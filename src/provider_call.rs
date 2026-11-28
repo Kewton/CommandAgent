@@ -521,6 +521,7 @@ where
         scrub_conversation(context, &mut messages);
         scrub_tool_specs(context, &mut tools);
     }
+    restore_size_refusals(&mut messages);
     if let Err(error) = crate::tools::profile_tools::schema::invocation::check_send(
         &tools,
         overrides.map(|_| worker_client.as_ref()),
@@ -973,6 +974,26 @@ fn scrub_tool_specs(context: &crate::sensitive_data::RedactionContext, tools: &m
     for tool in tools {
         tool.function.description = context.scrub_text(&tool.function.description);
         context.scrub_value_free(&mut tool.function.parameters);
+    }
+}
+
+/// Rebuild a size refusal's model-facing phrase and `size` from the typed details
+/// the validator measured, after the scrub (Issue #1098). Only a refusal whose
+/// nonce the validator registered is touched, so an ordinary output that copies a
+/// refusal's shape is scrubbed as before.
+fn restore_size_refusals(messages: &mut [ConversationMessage]) {
+    for message in messages {
+        let Some(nonce) =
+            crate::tools::profile_tools::schema::validate::refusal_nonce(&message.content)
+        else {
+            continue;
+        };
+        let Some(sizes) = crate::tools::profile_tools::schema::validate::bound_for_nonce(nonce)
+        else {
+            continue;
+        };
+        message.content =
+            crate::tools::profile_tools::schema::validate::restore_sizes(&message.content, &sizes);
     }
 }
 

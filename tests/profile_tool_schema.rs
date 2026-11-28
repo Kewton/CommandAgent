@@ -297,20 +297,28 @@ impl ChatClient for InjectedClient {
 #[derive(Debug, Default)]
 struct RecordingReader {
     calls: Mutex<Vec<Value>>,
+    output: String,
 }
 
 impl ProfileToolReadExecutor for RecordingReader {
     fn read(&self, _workspace_root: &Path, arguments: &Value) -> anyhow::Result<ReadToolOutput> {
         self.calls.lock().unwrap().push(arguments.clone());
         Ok(ReadToolOutput {
-            text: "accepted by the fake".to_string(),
+            text: self.output.clone(),
             usage: None,
         })
     }
 }
 
 fn install_reader() -> Arc<RecordingReader> {
-    let reader = Arc::new(RecordingReader::default());
+    install_reader_with("accepted by the fake")
+}
+
+fn install_reader_with(output: &str) -> Arc<RecordingReader> {
+    let reader = Arc::new(RecordingReader {
+        output: output.to_string(),
+        ..RecordingReader::default()
+    });
     register_read_executor(RUNTIME, reader.clone());
     reader
 }
@@ -630,6 +638,26 @@ fn run_with_config(
     responder: Option<Responder>,
 ) -> (Arc<RecordingReader>, Vec<String>, Result<String, String>) {
     let reader = install_reader();
+    let (requests, result) = run_with_config_installed(config, replies, responder);
+    (reader, requests, result)
+}
+
+fn run_with_config_output(
+    config: &Config,
+    replies: Vec<String>,
+    responder: Option<Responder>,
+    output: &str,
+) -> (Arc<RecordingReader>, Vec<String>, Result<String, String>) {
+    let reader = install_reader_with(output);
+    let (requests, result) = run_with_config_installed(config, replies, responder);
+    (reader, requests, result)
+}
+
+fn run_with_config_installed(
+    config: &Config,
+    replies: Vec<String>,
+    responder: Option<Responder>,
+) -> (Vec<String>, Result<String, String>) {
     let http =
         FakeHttp::with_responder(replies, responder.unwrap_or_else(|| Arc::new(|_, _| None)));
     let mut config = config.clone();
@@ -646,7 +674,7 @@ fn run_with_config(
     .map(|outcome| outcome.final_text)
     .map_err(|error| format!("{error:#}"));
     let (requests, _) = http.finish();
-    (reader, requests, result)
+    (requests, result)
 }
 
 fn session(
@@ -1973,66 +2001,133 @@ fn a_size_refusal_on_the_validate_path_reports_the_limit_and_the_measured_value(
     set_env(REGISTRY_ENV, None);
 }
 
-/// Issue #1098: a run can register a value equal to part of a size-refusal phrase
-/// (for example `513 elements`). The violation carries the count, the limit and the
-/// unit as data, so the numbers survive the scrub; the history rebuilds the phrase
-/// from that data after its scrub, and the same registered value is still scrubbed
-/// from any other text, such as a key the model supplied.
+/// Issue #1098 review fix 1 (blocker 1): the typed size the host measured reaches
+/// the pre-send scrub as data, so registering both the phrase and the measured JSON
+/// field still leaves the count, the limit, the unit and the floor flag readable,
+/// and the refusal JSON valid. The same registered values are still scrubbed from a
+/// key the model supplied.
 #[test]
-fn a_registered_value_equal_to_the_size_phrase_keeps_the_count_and_unit() {
+fn a_registered_size_phrase_and_measured_field_keep_the_count_and_unit() {
     let _guard = lock();
-    let phrase = "513 elements";
+    let cases: Value = serde_json::from_str(SIZE_LIMIT_CASES).unwrap();
+    let registered = cases["registered_phrase"]["registered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let expect = &cases["registered_phrase"]["expect"];
     let schema = schema_declaration(closed(json!({
         "a": {"type": "array", "items": {"type": "integer"}},
     })));
 
     let env = Env::new();
-    env.write_tool(schema.clone());
-    let config = env.config("http://unused", Wire::Native);
-    let mut catalog = SecretCatalog::new();
-    catalog
-        .register_credential("DUMMY_API_KEY", phrase)
-        .unwrap();
-    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
-    let raw = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
-    let (reader, requests, result) = run_with_config(
-        &config,
-        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
-        None,
-    );
-    assert!(reader.calls.lock().unwrap().is_empty(), "the executor ran");
-    assert_eq!(result.as_deref(), Ok("done"));
-    let body: Value = serde_json::from_str(&requests[1]).unwrap();
-    let feedback = body["messages"].as_array().unwrap().last().unwrap()["content"]
-        .as_str()
-        .unwrap();
-    let violation = violation_of(feedback);
-    assert_eq!(violation["code"], "too_many_elements", "{feedback}");
-    assert_eq!(violation["size"]["measured"], 513, "{feedback}");
-    assert_eq!(violation["size"]["limit"], 512, "{feedback}");
-    assert_eq!(violation["size"]["unit"], "elements", "{feedback}");
-    assert_eq!(violation["size"]["at_least"], true, "{feedback}");
-    assert!(feedback.contains("\"measured\":513"), "{feedback}");
-    assert!(feedback.contains("\"unit\":\"elements\""), "{feedback}");
-    assert!(feedback.contains("\"limit\":512"), "{feedback}");
-
-    let env = Env::new();
     env.write_tool(schema);
     let config = env.config("http://unused", Wire::Native);
     let mut catalog = SecretCatalog::new();
-    catalog
-        .register_credential("DUMMY_API_KEY", phrase)
-        .unwrap();
+    for value in &registered {
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+    }
     install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
-    let (_, requests, result) = run_with_config(
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let unknown = r#"{"a":[],"513 elements":1,"\"measured\":513":1}"#;
+    let (reader, requests, result) = run_with_config(
         &config,
         vec![
-            Wire::Native.call(CONFIG_TOOL, &format!(r#"{{"{phrase}":1}}"#)),
+            Wire::Native.call(CONFIG_TOOL, &over_limit),
+            Wire::Native.call(CONFIG_TOOL, unknown),
             text_reply("done"),
         ],
         None,
     );
-    assert_eq!(result.as_deref(), Ok("done"));
+    assert!(reader.calls.lock().unwrap().is_empty(), "the executor ran");
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+
+    let size_message = {
+        let body: Value = serde_json::from_str(&requests[1]).unwrap();
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let violation = violation_of(&size_message);
+    assert_eq!(violation["code"], expect["code"], "{size_message}");
+    assert_eq!(violation["detail"], expect["detail"], "{size_message}");
+    assert_eq!(
+        violation["size"]["measured"], expect["measured"],
+        "{size_message}"
+    );
+    assert_eq!(
+        violation["size"]["limit"], expect["limit"],
+        "{size_message}"
+    );
+    assert_eq!(violation["size"]["unit"], expect["unit"], "{size_message}");
+    assert_eq!(
+        violation["size"]["at_least"], expect["at_least"],
+        "{size_message}"
+    );
+
+    let else_message = {
+        let body: Value = serde_json::from_str(&requests[2]).unwrap();
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for value in &registered {
+        assert!(
+            !else_message.contains(value.as_str()),
+            "{value}: {else_message}"
+        );
+    }
+    assert!(
+        else_message.contains(
+            cases["registered_phrase"]["scrubbed_elsewhere"]
+                .as_str()
+                .unwrap()
+        ),
+        "{else_message}"
+    );
+    set_current(None);
+}
+
+/// Issue #1098 review fix 1 (blocker 2): an ordinary tool output that contains a
+/// refusal-shaped text and a size object is not a typed violation. It is scrubbed
+/// as before, so a registered value never returns to the history or the request.
+#[test]
+fn an_ordinary_output_with_a_refusal_shape_does_not_restore_a_registered_value() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let refusal_shaped = format!(
+        "profile_tool_refused: schema_violation: {}",
+        json!({
+            "stage": "received_native",
+            "violations": [{
+                "code": "too_many_elements",
+                "detail": "at least 513 elements, limit 512",
+                "path": "/",
+                "size": {"at_least": true, "limit": 512, "measured": 513, "unit": "elements"},
+            }],
+        })
+    );
+    let env = Env::new();
+    env.write_tool(schema_declaration(closed(json!({"s": {"type": "string"}}))));
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config_output(
+        &config,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, r#"{"s":"ok"}"#),
+            text_reply("done"),
+        ],
+        None,
+        &refusal_shaped,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
     let body: Value = serde_json::from_str(&requests[1]).unwrap();
     let feedback = body["messages"].as_array().unwrap().last().unwrap()["content"]
         .as_str()

@@ -153,7 +153,7 @@ impl SchemaGuard {
         match self.shared.take(&self.name) {
             Some(Ok(value)) if value == *arguments => Ok(()),
             Some(Err(diagnostics)) => Err(refused(diagnostics)),
-            Some(Ok(_)) | None => Err(refused(validate::render(
+            Some(Ok(_)) | None => Err(refused(validate::render_typed(
                 STAGE_RECEIVED,
                 &[violation("arguments_without_receipt")],
             ))),
@@ -164,11 +164,14 @@ impl SchemaGuard {
     /// ignored the schema and a direct caller of the registry both stop here.
     pub(crate) fn check_before_execution(&self, arguments: &Value) -> anyhow::Result<()> {
         self.verify_binding(STAGE_EXECUTION)?;
+        let session = self.shared.in_session.load(Ordering::SeqCst);
         validate::validate(self.adoption.schema(), arguments).map_err(|violations| {
-            anyhow::Error::new(ProfileToolRefusal::new(
-                RefusalKind::SchemaViolation,
-                validate::render(STAGE_EXECUTION, &violations),
-            ))
+            let data = if session {
+                validate::render_typed(STAGE_EXECUTION, &violations)
+            } else {
+                validate::render(STAGE_EXECUTION, &violations)
+            };
+            anyhow::Error::new(ProfileToolRefusal::new(RefusalKind::SchemaViolation, data))
         })
     }
 
@@ -184,7 +187,7 @@ impl SchemaGuard {
                     .map_err(|(error, detail)| vec![violation_with_detail(error.code(), detail)])
             })
             .and_then(|value| validate::validate(self.adoption.schema(), &value).map(|()| value))
-            .map_err(|violations| validate::render(STAGE_NATIVE, &violations));
+            .map_err(|violations| validate::render_typed(STAGE_NATIVE, &violations));
         let arguments = outcome
             .as_ref()
             .map_or_else(|_| Value::Object(Map::new()), Value::clone);

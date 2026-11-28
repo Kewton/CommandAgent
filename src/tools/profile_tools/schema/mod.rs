@@ -97,25 +97,6 @@ impl SizeDetail {
         })
     }
 
-    /// Reads the data a violation carries back into a size detail, accepting only
-    /// the units this protocol writes, so a rebuilt phrase never repeats words it
-    /// did not choose.
-    pub(crate) fn from_data(data: &Value) -> Option<Self> {
-        let measured = usize::try_from(data.get("measured")?.as_u64()?).ok()?;
-        let limit = usize::try_from(data.get("limit")?.as_u64()?).ok()?;
-        let unit = data.get("unit")?.as_str()?;
-        let unit = [UNIT_ELEMENTS, UNIT_LEVELS, UNIT_BYTES]
-            .into_iter()
-            .find(|known| *known == unit)?;
-        let at_least = data.get("at_least")?.as_bool()?;
-        Some(Self {
-            measured,
-            limit,
-            unit,
-            at_least,
-        })
-    }
-
     /// Reads a phrase back, accepting only the units this protocol writes, so a
     /// summary never repeats words it did not choose.
     pub(crate) fn parse_phrase(text: &str) -> Option<Self> {

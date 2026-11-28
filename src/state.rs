@@ -103,12 +103,21 @@ impl ConversationMessage {
         content: impl Into<String>,
     ) -> Self {
         let name = name.into();
-        let content = tool_history::history_content(Some(&name), &content.into());
+        let content = content.into();
+        let tool_call_id = tool_call_id.map(Into::into);
+        let content = match crate::tools::profile_tools::schema::validate::take_pending(&content) {
+            Some((nonce, sizes)) => {
+                crate::tools::profile_tools::schema::validate::bind_nonce(nonce, sizes.clone());
+                crate::tools::profile_tools::schema::validate::strip_sizes(&content, &sizes)
+            }
+            None => content,
+        };
+        let content = tool_history::history_content(Some(&name), &content);
         Self {
             role: "tool".to_string(),
             content,
             name: Some(name),
-            tool_call_id: tool_call_id.map(Into::into),
+            tool_call_id,
             tool_calls: Vec::new(),
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
@@ -422,5 +431,46 @@ mod tests {
         assert_eq!(loaded.id, session.id);
         let saved = store.save(&loaded).unwrap();
         assert!(saved.starts_with(canonical));
+    }
+
+    /// Issue #1098 review fix 1 (blocker 2): an ordinary tool output that contains
+    /// a refusal-shaped text and a size object is not a typed violation. The history
+    /// scrubs it as before, so a registered value never returns to the stored history.
+    #[test]
+    fn an_ordinary_output_with_a_refusal_shape_does_not_restore_a_registered_value() {
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", "513 elements")
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, None, None);
+
+        let refusal_shaped = format!(
+            "profile_tool_refused: schema_violation: {}",
+            serde_json::json!({
+                "stage": "received_native",
+                "violations": [{
+                    "code": "too_many_elements",
+                    "detail": "at least 513 elements, limit 512",
+                    "path": "/",
+                    "size": {"at_least": true, "limit": 512, "measured": 513, "unit": "elements"},
+                }],
+            })
+        );
+        let message = ConversationMessage::tool_result(
+            "SubmitConfig",
+            Some("call-issue-1098"),
+            refusal_shaped,
+        );
+        crate::sensitive_data::set_current(None);
+        assert!(
+            !message.content.contains("513 elements"),
+            "{}",
+            message.content
+        );
+        assert!(
+            message.content.contains("<redacted>"),
+            "{}",
+            message.content
+        );
     }
 }

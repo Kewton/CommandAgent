@@ -222,5 +222,20 @@
       "code": "malformed_json",
       "note": "a member needs a quoted key after the comma, so no 513th value exists (Issue #1099)"
     }
-  ]
+  ],
+  "registered_phrase": {
+    "issue": "#1098",
+    "registered": ["513 elements", "\"measured\":513"],
+    "size_fields": ["measured", "limit", "unit", "at_least"],
+    "expect": {
+      "code": "too_many_elements",
+      "detail": "at least 513 elements, limit 512",
+      "measured": 513,
+      "limit": 512,
+      "unit": "elements",
+      "at_least": true
+    },
+    "scrubbed_elsewhere": "<redacted>",
+    "note": "the typed count, limit, unit and floor flag survive a registered value equal to the phrase or to the measured JSON field; every other occurrence is still scrubbed"
+  }
 }
