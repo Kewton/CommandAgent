@@ -1617,120 +1617,52 @@ mod off_control {
         }
     }
 
-    /// Issue #1104: removes `provider_finish_reason` and `provider_native_finish_reason` from a
-    /// `provider_turn_duration` line's **text**, and only those two members, leaving every other
-    /// byte (whitespace, key order) exactly as it was. A member is cut only when its parsed value
-    /// is a JSON string (the shape a reported one has); a `null`, a number, or another type stays,
-    /// so it remains a difference. Any other line, a line that is not JSON, or a line that carries
-    /// neither name is returned unchanged.
-    pub(super) fn without_turn_provider_finish_reasons(line: &str) -> String {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return line.to_string();
+    /// Whether one raw event line is a `provider_turn_duration` line.
+    pub(super) fn is_turn_line(line: &str) -> bool {
+        serde_json::from_str::<Value>(line)
+            .is_ok_and(|value| value["event"] == "provider_turn_duration")
+    }
+
+    /// Issue #1104: the comparison of one `provider_turn_duration` line with the frozen record's
+    /// line, at the JSON level — never by cutting the line's text.
+    ///
+    /// The two provider finish reasons are read at the event's own top level only, and each is
+    /// removed only when it is a JSON string (the shape a reported one has); a `null`, a number,
+    /// another type, or a nested same-named key stays where it is and is a difference. The line
+    /// without them — plus #1006's cache-write fields, taken as the record always did — is written
+    /// as one canonical line (keys sorted, no whitespace) and compared byte for byte with the
+    /// record. The original line must already be that canonical form, so a difference only in
+    /// whitespace or key order is reported, never normalized away. Returns the difference, or
+    /// `None` when the line is the record's.
+    pub(super) fn turn_line_difference(base: &str, now: &str) -> Option<String> {
+        let Ok(value) = serde_json::from_str::<Value>(now) else {
+            return Some(line_difference(base, now));
         };
-        if value["event"] != "provider_turn_duration" {
-            return line.to_string();
+        let Some(object) = value.as_object() else {
+            return Some(line_difference(base, now));
+        };
+        // The line as written must be its own canonical form: whitespace or key order that differs
+        // from the canonical serialization is a difference of its own.
+        let canonical = value.to_string();
+        if canonical != now {
+            return Some(format!(
+                "(provider_turn_duration): the line is not its canonical form (whitespace or key \
+                 order differs): base {base} now {now}"
+            ));
         }
-        let mut text = line.to_string();
+        // Only the event's own top level is touched. A nested same-named key, or a string that
+        // merely equals a name, is left exactly where it is.
+        let mut stripped = object.clone();
+        for key in NEW_FIELDS {
+            stripped.remove(key);
+        }
         for key in PROVIDER_FINISH_REASON_FIELDS {
-            if value.get(key).is_some_and(Value::is_string) {
-                text = remove_member_by_name(&text, key);
+            if stripped.get(key).is_some_and(Value::is_string) {
+                stripped.remove(key);
             }
         }
-        text
-    }
-
-    /// `text` with the one member `"key"` and its value cut out, and nothing else changed: the
-    /// member's own bytes (its key, colon, whitespace, value) plus the one comma that joined it to
-    /// a neighbour. Whitespace elsewhere, and the key order, are kept as they are. A name that
-    /// appears zero times or more than once leaves `text` as it is.
-    fn remove_member_by_name(text: &str, key: &str) -> String {
-        let needle = format!("\"{key}\"");
-        let mut found = text.match_indices(&needle);
-        let Some((start, _)) = found.next() else {
-            return text.to_string();
-        };
-        if found.next().is_some() {
-            return text.to_string();
-        }
-        let bytes = text.as_bytes();
-        let mut index = start + needle.len();
-        let skip_spaces = |from: usize| {
-            let mut at = from;
-            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-                at += 1;
-            }
-            at
-        };
-        index = skip_spaces(index);
-        if index >= bytes.len() || bytes[index] != b':' {
-            return text.to_string();
-        }
-        index = skip_spaces(index + 1);
-        let Some(value_end) = json_value_end(bytes, index) else {
-            return text.to_string();
-        };
-        // Take the trailing comma with the whitespace after it, else the comma before the member
-        // with the whitespace around it. Only the member's own bytes and one joining comma go.
-        let after_comma = skip_spaces(value_end);
-        let mut cut_start = start;
-        let cut_end = if bytes.get(after_comma) == Some(&b',') {
-            skip_spaces(after_comma + 1)
-        } else {
-            let mut before = cut_start;
-            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-                before -= 1;
-            }
-            if before > 0 && bytes[before - 1] == b',' {
-                cut_start = before - 1;
-                while cut_start > 0 && bytes[cut_start - 1].is_ascii_whitespace() {
-                    cut_start -= 1;
-                }
-            }
-            value_end
-        };
-        format!("{}{}", &text[..cut_start], &text[cut_end..])
-    }
-
-    /// The byte offset just past the JSON value starting at `start`: a string (with escapes), an
-    /// object or array (balanced), or a scalar run up to a comma, a closing bracket, or the end.
-    fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
-        let mut index = start;
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if byte == b'\\' {
-                    escaped = true;
-                } else if byte == b'"' {
-                    in_string = false;
-                    if depth == 0 {
-                        return Some(index + 1);
-                    }
-                }
-            } else {
-                match byte {
-                    b'"' => in_string = true,
-                    b'{' | b'[' => depth += 1,
-                    b'}' | b']' => {
-                        if depth == 0 {
-                            return Some(index);
-                        }
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(index + 1);
-                        }
-                    }
-                    b',' if depth == 0 => return Some(index),
-                    _ => {}
-                }
-            }
-            index += 1;
-        }
-        (depth == 0 && !in_string).then_some(index)
+        let comparable = Value::Object(stripped).to_string();
+        (comparable != base).then(|| line_difference(base, &comparable))
     }
 
     /// Issue #1104: asserts, on the run's own event lines and before any name is removed, that
@@ -1835,6 +1767,15 @@ mod off_control {
         }
         for (index, (base, now)) in golden_events.iter().zip(&current_events).enumerate() {
             let (base, now) = (base.as_str().unwrap(), now.as_str().unwrap());
+            // Issue #1104: only a `provider_turn_duration` line takes the JSON-level comparison
+            // that removes its two provider finish reasons; every other line is compared exactly
+            // as before, through the cache-write step.
+            if is_turn_line(now) {
+                if let Some(difference) = turn_line_difference(base, now) {
+                    found.push(format!("{id}: event line {index} {difference}"));
+                }
+                continue;
+            }
             let has_new = NEW_FIELDS
                 .iter()
                 .any(|key| now.contains(&format!("\"{key}\"")));
@@ -1843,10 +1784,6 @@ mod off_control {
             } else {
                 now.to_string()
             };
-            // Issue #1104: only a `provider_turn_duration` line is touched, and only its two
-            // provider finish reason members are cut out of the text; every other line, and every
-            // other byte of a turn line, is compared exactly as the cache-write step left it.
-            let comparable = without_turn_provider_finish_reasons(&comparable);
             if comparable != base {
                 found.push(format!(
                     "{id}: event line {index} {}",
@@ -2100,29 +2037,86 @@ fn ac7_provider_finish_reasons_are_removed_from_the_turn_line_only() {
     );
 }
 
-/// Issue #1104 reviewer blocker (r2-2): removing the two members must not re-serialize the line.
-/// A line that differs only in whitespace, or only in key order, from the base is still reported
-/// as a difference; and a turn line's other bytes, once the two members are cut, match literally.
+/// Issue #1104 reviewer blocker (r3): the turn line is compared as JSON, not by cutting its text.
+/// The two provider finish reasons are removed from the event's own top level only and only when
+/// they are strings; a nested same-named key and a string that merely equals a name are left where
+/// they are; and a difference only in whitespace or key order is reported, never normalized away.
 #[test]
-fn ac7_removing_the_finish_reasons_keeps_every_other_byte_of_the_line() {
-    let base = r#"{"event":"provider_turn_duration","ok":true,"provider_finish_reason":"stop","provider_native_finish_reason":"tool_use"}"#;
-    // Only the two members are cut; the rest of the line is byte-for-byte as given.
-    assert_eq!(
-        off_control::without_turn_provider_finish_reasons(base),
-        r#"{"event":"provider_turn_duration","ok":true}"#
-    );
-    // Whitespace is kept, not re-serialized: what remains is exactly the input's own bytes. The
-    // whitespace that preceded the cut member's comma goes with the comma.
-    let spaced = r#"{ "event" : "provider_turn_duration" , "ok" : true , "provider_finish_reason" : "stop" }"#;
-    let cut = off_control::without_turn_provider_finish_reasons(spaced);
-    assert_eq!(
-        cut,
-        r#"{ "event" : "provider_turn_duration" , "ok" : true }"#
-    );
-    assert!(cut.contains(" : ") && cut.contains(", "), "{cut}");
+fn ac7_turn_line_is_compared_as_json_without_cutting_its_text() {
+    // The base line is the canonical form (keys sorted, compact), as the record holds it.
+    let base = r#"{"event":"provider_turn_duration","finish_reason":"stop"}"#;
+    // A turn line that adds the two reported strings, in canonical form, matches the base.
+    let added = r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":"stop","provider_native_finish_reason":"tool_use"}"#;
+    assert!(off_control::is_turn_line(added));
+    assert_eq!(off_control::turn_line_difference(base, added), None);
 
-    // The comparison sees a whitespace-only difference and a key-order-only difference. The two
-    // lines below parse to the same JSON object; only their bytes differ.
+    // A whitespace-only difference is reported: the line is not its own canonical form.
+    let spaced = r#"{"event": "provider_turn_duration", "finish_reason": "stop"}"#;
+    assert_eq!(
+        serde_json::from_str::<Value>(spaced).unwrap(),
+        serde_json::from_str::<Value>(base).unwrap(),
+        "the two lines hold the same JSON"
+    );
+    assert!(
+        off_control::turn_line_difference(base, spaced).is_some(),
+        "a whitespace-only change must be reported"
+    );
+    // A key-order-only difference is reported too.
+    let reordered = r#"{"finish_reason":"stop","event":"provider_turn_duration"}"#;
+    assert_eq!(
+        serde_json::from_str::<Value>(reordered).unwrap(),
+        serde_json::from_str::<Value>(base).unwrap(),
+        "the two lines hold the same JSON"
+    );
+    assert!(
+        off_control::turn_line_difference(base, reordered).is_some(),
+        "a key-order-only change must be reported"
+    );
+
+    // A nested same-named key is not removed: it stays, and is a difference.
+    let nested = r#"{"event":"provider_turn_duration","finish_reason":"stop","details":{"provider_finish_reason":"stop"}}"#;
+    assert!(
+        off_control::turn_line_difference(base, nested).is_some(),
+        "a nested same-named key must not be removed"
+    );
+    // The record itself holding a nested same-named key, and the run adding the top-level one:
+    // only the top level is removed, so the lines match. A text cut that counted the name twice
+    // would leave the top-level member in place and report a false difference.
+    let nested_base = r#"{"details":{"provider_finish_reason":"stop"},"event":"provider_turn_duration","finish_reason":"stop"}"#;
+    let nested_plus_top = r#"{"details":{"provider_finish_reason":"stop"},"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":"stop"}"#;
+    assert_eq!(
+        off_control::turn_line_difference(nested_base, nested_plus_top),
+        None,
+        "only the event's own top-level member is removed, even alongside a nested same-named key"
+    );
+    // A value string that merely equals a name is not treated as a member: it stays.
+    let inner_string = r#"{"event":"provider_turn_duration","finish_reason":"stop","note":"\"provider_finish_reason\":\"stop\""}"#;
+    assert!(
+        off_control::turn_line_difference(base, inner_string).is_some(),
+        "a string value that equals a name must not be removed"
+    );
+    // Whitespace next to the added member: the line is not canonical, so it is reported — a text
+    // cut that swallowed the comma and its space would hide exactly this difference.
+    let space_by_member = r#"{"event":"provider_turn_duration","finish_reason":"stop", "provider_finish_reason":"stop"}"#;
+    assert!(
+        off_control::turn_line_difference(base, space_by_member).is_some(),
+        "a whitespace difference beside the added member must be reported, not cut away"
+    );
+
+    // A non-string value is not removed either: it stays, and is a difference.
+    for wrong in [
+        r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":null}"#,
+        r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":7}"#,
+        r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_native_finish_reason":8}"#,
+    ] {
+        assert!(
+            off_control::turn_line_difference(base, wrong).is_some(),
+            "a non-string value must not be removed: {wrong}"
+        );
+    }
+
+    // End to end through the recorded path: the recorded line, with the two strings added in
+    // canonical form, is not a difference; the same with a whitespace difference is.
     let golden: Value =
         serde_json::from_str(&std::fs::read_to_string(off_control::GOLDEN).unwrap()).unwrap();
     let path = golden["paths"]
@@ -2136,41 +2130,26 @@ fn ac7_removing_the_finish_reasons_keeps_every_other_byte_of_the_line() {
         .as_array()
         .unwrap()
         .iter()
-        .position(|line| {
-            line.as_str()
-                .unwrap()
-                .contains("\"event\":\"provider_turn_duration\"")
-        })
+        .position(|line| off_control::is_turn_line(line.as_str().unwrap()))
         .unwrap();
     let with_event = |raw: &str| {
         let mut current = path.clone();
         current["events"][turn] = json!(raw);
         current
     };
-    let first = r#"{"event":"provider_turn_duration","finish_reason":"stop","ok":true}"#;
-    let base_at = with_event(first);
-    assert!(off_control::differences(&base_at, &base_at).is_empty());
-    // One extra space after a comma: the same JSON, a different byte.
-    let spaced = r#"{"event":"provider_turn_duration","finish_reason":"stop", "ok":true}"#;
-    assert_eq!(
-        serde_json::from_str::<Value>(first).unwrap(),
-        serde_json::from_str::<Value>(spaced).unwrap(),
-        "the two lines hold the same JSON"
-    );
+    let mut canonical: Value =
+        serde_json::from_str(path["events"][turn].as_str().unwrap()).unwrap();
+    canonical["provider_finish_reason"] = json!("stop");
+    canonical["provider_native_finish_reason"] = json!("tool_use");
+    let canonical_line = canonical.to_string();
     assert!(
-        !off_control::differences(&base_at, &with_event(spaced)).is_empty(),
-        "a whitespace-only change must be reported"
+        off_control::differences(&path, &with_event(&canonical_line)).is_empty(),
+        "the two reported strings, in canonical form, are not a difference"
     );
-    // The same two members in the other order: the same JSON, a different byte.
-    let reordered = r#"{"event":"provider_turn_duration","ok":true,"finish_reason":"stop"}"#;
-    assert_eq!(
-        serde_json::from_str::<Value>(first).unwrap(),
-        serde_json::from_str::<Value>(reordered).unwrap(),
-        "the two lines hold the same JSON"
-    );
+    let spaced_line = canonical_line.replacen(',', ", ", 1);
     assert!(
-        !off_control::differences(&base_at, &with_event(reordered)).is_empty(),
-        "a key-order-only change must be reported"
+        !off_control::differences(&path, &with_event(&spaced_line)).is_empty(),
+        "the same members with one extra space must be reported"
     );
 }
 
