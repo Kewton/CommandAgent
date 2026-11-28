@@ -977,21 +977,20 @@ fn scrub_tool_specs(context: &crate::sensitive_data::RedactionContext, tools: &m
     }
 }
 
-/// Rebuild a size refusal's model-facing phrase and `size` from the typed details
-/// the validator measured, after the scrub (Issue #1098). Only a refusal whose
-/// nonce the validator registered is touched, so an ordinary output that copies a
-/// refusal's shape is scrubbed as before.
+/// Rebuild a size refusal's model-facing phrase and `size` from the typed field
+/// the validator put on the tool message, after the scrub (Issue #1098). Only a
+/// message that carries that field is touched, so an ordinary output that copies
+/// a refusal's shape is scrubbed as before.
 fn restore_size_refusals(messages: &mut [ConversationMessage]) {
     for message in messages {
-        let Some(nonce) =
-            crate::tools::profile_tools::schema::validate::refusal_nonce(&message.content)
-        else {
+        if message.measured_sizes.is_empty() {
             continue;
-        };
-        let Some(sizes) = crate::tools::profile_tools::schema::validate::bound_for_nonce(nonce)
-        else {
-            continue;
-        };
+        }
+        let sizes = message
+            .measured_sizes
+            .iter()
+            .map(|size| size.map(crate::state::MeasuredSize::to_detail))
+            .collect::<Vec<_>>();
         message.content =
             crate::tools::profile_tools::schema::validate::restore_sizes(&message.content, &sizes);
     }

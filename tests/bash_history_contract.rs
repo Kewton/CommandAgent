@@ -60,6 +60,7 @@ fn direct(content: &str) -> ConversationMessage {
         name: Some("Bash".to_string()),
         tool_call_id: Some("call-direct".to_string()),
         tool_calls: Vec::new(),
+        measured_sizes: Vec::new(),
         reasoning: Default::default(),
         reasoning_unsaved_blocks: 0,
     }

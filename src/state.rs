@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::tools::profile_tools::schema::SizeDetail;
+
 pub(crate) mod tool_history;
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -28,6 +30,67 @@ impl ToolCall {
     }
 }
 
+/// The unit a host-measured size refusal reports (Issue #1098).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SizeUnit {
+    Elements,
+    Levels,
+    Bytes,
+}
+
+impl SizeUnit {
+    pub(crate) fn of(unit: &str) -> Self {
+        match unit {
+            "levels" => Self::Levels,
+            "bytes" => Self::Bytes,
+            _ => Self::Elements,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Elements => "elements",
+            Self::Levels => "levels",
+            Self::Bytes => "bytes",
+        }
+    }
+}
+
+/// The count, limit, unit and floor flag the validator measured, carried on the
+/// tool message as typed data apart from the content the scrub sees (Issue #1098).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredSize {
+    #[serde(rename = "count")]
+    pub(crate) measured: usize,
+    #[serde(rename = "max")]
+    pub(crate) limit: usize,
+    #[serde(rename = "unit")]
+    pub(crate) unit: SizeUnit,
+    #[serde(rename = "floor")]
+    pub(crate) at_least: bool,
+}
+
+impl MeasuredSize {
+    pub(crate) fn from_detail(detail: SizeDetail) -> Self {
+        Self {
+            measured: detail.measured,
+            limit: detail.limit,
+            unit: SizeUnit::of(detail.unit),
+            at_least: detail.at_least,
+        }
+    }
+
+    pub(crate) fn to_detail(self) -> SizeDetail {
+        SizeDetail {
+            measured: self.measured,
+            limit: self.limit,
+            unit: self.unit.as_str(),
+            at_least: self.at_least,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationMessage {
     pub role: String,
@@ -38,6 +101,10 @@ pub struct ConversationMessage {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
+    /// The validator's typed sizes, aligned with the refusal's violations. An
+    /// ordinary output or a model message never has one (Issue #1098).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measured_sizes: Vec<Option<MeasuredSize>>,
     /// The provider's own reasoning blocks for this assistant message, kept
     /// opaque and replayed unchanged on every later request (Issue #1103).
     /// Empty unless replay is enabled and this client carried one. It is
@@ -88,6 +155,7 @@ impl ConversationMessage {
             name: None,
             tool_call_id: None,
             tool_calls,
+            measured_sizes: Vec::new(),
             reasoning,
             reasoning_unsaved_blocks: 0,
         }
@@ -105,13 +173,19 @@ impl ConversationMessage {
         let name = name.into();
         let content = content.into();
         let tool_call_id = tool_call_id.map(Into::into);
-        let content = match crate::tools::profile_tools::schema::validate::take_pending(&content) {
-            Some((nonce, sizes)) => {
-                crate::tools::profile_tools::schema::validate::bind_nonce(nonce, sizes.clone());
-                crate::tools::profile_tools::schema::validate::strip_sizes(&content, &sizes)
+        let typed = crate::tools::profile_tools::schema::invocation::take_typed(&content);
+        let content = match &typed {
+            Some(sizes) => {
+                crate::tools::profile_tools::schema::validate::strip_sizes(&content, sizes)
             }
             None => content,
         };
+        let measured_sizes = typed.map_or_else(Vec::new, |sizes| {
+            sizes
+                .into_iter()
+                .map(|size| size.map(MeasuredSize::from_detail))
+                .collect()
+        });
         let content = tool_history::history_content(Some(&name), &content);
         Self {
             role: "tool".to_string(),
@@ -119,6 +193,7 @@ impl ConversationMessage {
             name: Some(name),
             tool_call_id,
             tool_calls: Vec::new(),
+            measured_sizes,
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }
@@ -131,6 +206,7 @@ impl ConversationMessage {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            measured_sizes: Vec::new(),
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }

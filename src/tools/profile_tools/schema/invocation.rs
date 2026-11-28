@@ -46,6 +46,9 @@ pub(crate) struct Shared {
     receipts: Mutex<Vec<Receipt>>,
     /// Which reply of the model this session is on.
     reply: AtomicU64,
+    /// The typed sizes a validator rendered, waiting for the tool message that
+    /// receives the same text. Per session, never process-wide (Issue #1098).
+    typed: Mutex<Vec<(String, Vec<Option<SizeDetail>>)>>,
 }
 
 impl Shared {
@@ -70,6 +73,34 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.typed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Remembers the typed sizes of a refusal the validator just rendered.
+    fn remember_typed(&self, text: &str, violations: &[Violation]) {
+        let sizes = validate::sized(violations);
+        if !sizes.iter().any(Option::is_some) {
+            return;
+        }
+        let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
+        typed.push((text.to_string(), sizes));
+        while typed.len() > 32 {
+            typed.remove(0);
+        }
+    }
+
+    /// Takes the typed sizes of the refusal this session rendered, when the tool
+    /// message carries its text. Only the validator path remembers one, and it is
+    /// removed here, so an ordinary output never matches (Issue #1098).
+    fn take_typed(&self, content: &str) -> Option<Vec<Option<SizeDetail>>> {
+        let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
+        let position = typed
+            .iter()
+            .position(|(text, _)| content.contains(text.as_str()))?;
+        Some(typed.remove(position).1)
     }
 }
 
@@ -153,7 +184,7 @@ impl SchemaGuard {
         match self.shared.take(&self.name) {
             Some(Ok(value)) if value == *arguments => Ok(()),
             Some(Err(diagnostics)) => Err(refused(diagnostics)),
-            Some(Ok(_)) | None => Err(refused(validate::render_typed(
+            Some(Ok(_)) | None => Err(refused(validate::render(
                 STAGE_RECEIVED,
                 &[violation("arguments_without_receipt")],
             ))),
@@ -166,11 +197,10 @@ impl SchemaGuard {
         self.verify_binding(STAGE_EXECUTION)?;
         let session = self.shared.in_session.load(Ordering::SeqCst);
         validate::validate(self.adoption.schema(), arguments).map_err(|violations| {
-            let data = if session {
-                validate::render_typed(STAGE_EXECUTION, &violations)
-            } else {
-                validate::render(STAGE_EXECUTION, &violations)
-            };
+            let data = validate::render(STAGE_EXECUTION, &violations);
+            if session {
+                self.shared.remember_typed(&data, &violations);
+            }
             anyhow::Error::new(ProfileToolRefusal::new(RefusalKind::SchemaViolation, data))
         })
     }
@@ -187,7 +217,11 @@ impl SchemaGuard {
                     .map_err(|(error, detail)| vec![violation_with_detail(error.code(), detail)])
             })
             .and_then(|value| validate::validate(self.adoption.schema(), &value).map(|()| value))
-            .map_err(|violations| validate::render_typed(STAGE_NATIVE, &violations));
+            .map_err(|violations| {
+                let data = validate::render(STAGE_NATIVE, &violations);
+                self.shared.remember_typed(&data, &violations);
+                data
+            });
         let arguments = outcome
             .as_ref()
             .map_or_else(|_| Value::Object(Map::new()), Value::clone);
@@ -307,6 +341,14 @@ fn current() -> Option<Arc<ReceiveState>> {
 
 fn with_current<T>(read: impl FnOnce(&ReceiveState) -> Option<T>) -> Option<T> {
     CURRENT.with(|current| current.borrow().as_deref().and_then(read))
+}
+
+/// Takes the typed sizes of the refusal this session rendered, when the tool
+/// message carries its text. Only the validator path remembers one, and the
+/// session's own state is consulted, so a copied text from another session or an
+/// ordinary output never matches (Issue #1098).
+pub(crate) fn take_typed(content: &str) -> Option<Vec<Option<SizeDetail>>> {
+    with_current(|state| state.shared.take_typed(content))
 }
 
 /// Holds a session's state on its thread, and puts the previous one back. With a stage set,

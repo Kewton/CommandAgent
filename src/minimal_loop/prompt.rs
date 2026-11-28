@@ -207,6 +207,7 @@ mod tests {
             name: Some("Write".to_string()),
             tool_call_id: Some("tool-call-1".to_string()),
             tool_calls: Vec::new(),
+            measured_sizes: Vec::new(),
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }];

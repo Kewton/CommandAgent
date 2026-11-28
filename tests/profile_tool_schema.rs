@@ -38,7 +38,7 @@ use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan, render_ultra_plan
 use commandagent::providers::profile_tool_schema::ProfileToolSchemaWire;
 use commandagent::providers::{AssistantReply, ChatClient, client_from_config};
 use commandagent::sensitive_data::{SecretCatalog, install_scope, set_current};
-use commandagent::state::{ConversationMessage, SessionSnapshot};
+use commandagent::state::{ConversationMessage, SessionSnapshot, SessionStore};
 use commandagent::tools::profile_tools::{
     ProfileToolReadExecutor, ProfileToolSchemaCompiler, ReadToolOutput, SchemaCompileInput,
     admit_selected, register_read_executor, register_schema_compiler,
@@ -658,6 +658,15 @@ fn run_with_config_installed(
     replies: Vec<String>,
     responder: Option<Responder>,
 ) -> (Vec<String>, Result<String, String>) {
+    run_with_config_session_installed(config, &mut SessionSnapshot::new(), replies, responder)
+}
+
+fn run_with_config_session_installed(
+    config: &Config,
+    session: &mut SessionSnapshot,
+    replies: Vec<String>,
+    responder: Option<Responder>,
+) -> (Vec<String>, Result<String, String>) {
     let http =
         FakeHttp::with_responder(replies, responder.unwrap_or_else(|| Arc::new(|_, _| None)));
     let mut config = config.clone();
@@ -665,7 +674,7 @@ fn run_with_config_installed(
     let mut client = client_from_config(&config, false).unwrap();
     let result = run_session_with_outcome_with_ui(
         client.as_mut(),
-        &mut SessionSnapshot::new(),
+        session,
         "Submit the object.",
         &[],
         &config,
@@ -675,6 +684,40 @@ fn run_with_config_installed(
     .map_err(|error| format!("{error:#}"));
     let (requests, _) = http.finish();
     (requests, result)
+}
+
+fn last_message(requests: &[String], request: usize) -> String {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn tool_message(requests: &[String], request: usize) -> String {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// The old in-body nonce, when the message still carries one.
+fn embedded_size_refusal(content: &str) -> Option<u64> {
+    let after = content
+        .split_once("profile_tool_refused: schema_violation: ")?
+        .1;
+    let start = after.find('{')?;
+    let value: Value = serde_json::Deserializer::from_str(&after[start..])
+        .into_iter()
+        .next()?
+        .ok()?;
+    value.get("size_refusal")?.as_u64()
 }
 
 fn session(
@@ -2030,7 +2073,7 @@ fn a_registered_size_phrase_and_measured_field_keep_the_count_and_unit() {
     }
     install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
     let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
-    let unknown = r#"{"a":[],"513 elements":1,"\"measured\":513":1}"#;
+    let unknown = r#"{"a":[],"513 elements":1,"\"measured\":513":1,"size_refusal":1}"#;
     let (reader, requests, result) = run_with_config(
         &config,
         vec![
@@ -2135,6 +2178,190 @@ fn an_ordinary_output_with_a_refusal_shape_does_not_restore_a_registered_value()
     assert!(!feedback.contains(phrase), "{feedback}");
     assert!(feedback.contains("<redacted>"), "{feedback}");
     set_current(None);
+}
+
+/// Issue #1098 review fix 2 (blocker 2): another session on another thread cannot
+/// get its numbers from an ordinary output that copies a refusal shape, even when
+/// it names the first session's old in-body nonce.
+#[test]
+fn another_sessions_ordinary_output_cannot_restore_the_first_sessions_numbers() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, &over_limit),
+            text_reply("done"),
+        ],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let nonce = first
+        .messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .and_then(|message| embedded_size_refusal(&message.content))
+        .unwrap_or(0);
+
+    let phrase_for_b = phrase.to_string();
+    let handle = std::thread::spawn(move || {
+        let env = Env::new();
+        env.write_tool(schema_declaration(closed(json!({"s": {"type": "string"}}))));
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", &phrase_for_b)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let ordinary = format!(
+            "profile_tool_refused: schema_violation: {}",
+            json!({
+                "size_refusal": nonce,
+                "stage": "received_native",
+                "violations": [{
+                    "code": "too_many_elements",
+                    "detail": "at least 513 elements, limit 512",
+                    "path": "/",
+                    "size": {"at_least": true, "limit": 512, "measured": 513, "unit": "elements"},
+                }],
+            })
+        );
+        let (_, requests, result) = run_with_config_output(
+            &config,
+            vec![
+                Wire::Native.call(CONFIG_TOOL, r#"{"s":"ok"}"#),
+                text_reply("done"),
+            ],
+            None,
+            &ordinary,
+        );
+        set_current(None);
+        set_env(REGISTRY_ENV, None);
+        (requests, result)
+    });
+    let (requests, result) = handle.join().unwrap();
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = last_message(&requests, 1);
+    assert!(!feedback.contains(phrase), "{feedback}");
+    set_current(None);
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1098 review fix 2 (blocker 3): the typed sizes are carried on the tool
+/// message, so they survive `SessionStore` save/load without a registered value in
+/// the saved file, and a new state rebuilds the same numbers.
+#[test]
+fn typed_sizes_survive_save_and_load_without_a_registered_value() {
+    let _guard = lock();
+    let cases: Value = serde_json::from_str(SIZE_LIMIT_CASES).unwrap();
+    let registered = cases["registered_phrase"]["registered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let expect = &cases["registered_phrase"]["expect"];
+    let env = Env::new();
+    env.write_tool(schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    }))));
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    for value in &registered {
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+    }
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, &over_limit),
+            text_reply("done"),
+        ],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let path = store.save(&first).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for value in &registered {
+        assert!(!saved.contains(value.as_str()), "{value}: {saved}");
+    }
+    assert!(saved.contains("\"count\": 513"), "{saved}");
+    assert!(saved.contains("\"max\": 512"), "{saved}");
+    assert!(saved.contains("\"unit\": \"elements\""), "{saved}");
+    assert!(saved.contains("\"floor\": true"), "{saved}");
+
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(&first.id)
+        .unwrap();
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = tool_message(&requests, 0);
+    let violation = violation_of(&feedback);
+    assert_eq!(violation["detail"], expect["detail"], "{feedback}");
+    assert_eq!(
+        violation["size"]["measured"], expect["measured"],
+        "{feedback}"
+    );
+    assert_eq!(violation["size"]["limit"], expect["limit"], "{feedback}");
+    assert_eq!(violation["size"]["unit"], expect["unit"], "{feedback}");
+    assert_eq!(
+        violation["size"]["at_least"], expect["at_least"],
+        "{feedback}"
+    );
+    set_current(None);
+}
+
+/// Issue #1098 review fix 2: a session saved before the typed field existed still
+/// loads and a request from it runs.
+#[test]
+fn an_old_session_without_the_typed_field_still_loads() {
+    let _guard = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "018f-1098-old";
+    let session_dir = dir.path().join("sessions").join(id);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(
+        session_dir.join("session.json"),
+        format!(
+            r#"{{"schema_version":1,"id":"{id}","messages":[{{"role":"tool","content":"old refusal","name":"SubmitConfig","tool_call_id":"call-1","tool_calls":[]}}],"native_tools_disabled":false}}"#
+        ),
+    )
+    .unwrap();
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(id)
+        .unwrap();
+    assert_eq!(loaded.messages.len(), 1);
+
+    let env = Env::new();
+    env.write_tool(schema_declaration(closed(json!({"s": {"type": "string"}}))));
+    let config = env.config("http://unused", Wire::Native);
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    assert!(!requests.is_empty());
+    set_env(REGISTRY_ENV, None);
 }
 
 /// Issue #1087 review fix 1, through the real tool: at exactly the element limit, a

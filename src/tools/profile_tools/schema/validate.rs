@@ -2,10 +2,6 @@
 //! execution both call [`validate`]. It only answers: it never
 //! changes, fills in, or removes a value.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use serde_json::Value;
 
 use super::MAX_DIAGNOSTICS;
@@ -16,26 +12,6 @@ const MAX_PATH_BYTES: usize = 128;
 
 /// The marker the tool feedback writes before a schema refusal's data.
 pub(crate) const REFUSAL_MARKER: &str = "profile_tool_refused: schema_violation: ";
-/// The size details a typed refusal carries, aligned with its violations.
-pub(crate) type SizeRefusal = Vec<Option<SizeDetail>>;
-/// Nonces of typed refusals that have not reached a tool message yet.
-const MAX_PENDING: usize = 256;
-/// Refusal nonces whose typed details still have to be rendered into a request.
-const MAX_BOUND: usize = 4096;
-
-fn pending() -> &'static Mutex<BTreeMap<u64, SizeRefusal>> {
-    static PENDING: std::sync::OnceLock<Mutex<BTreeMap<u64, SizeRefusal>>> =
-        std::sync::OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn bound() -> &'static Mutex<BTreeMap<u64, SizeRefusal>> {
-    static BOUND: std::sync::OnceLock<Mutex<BTreeMap<u64, SizeRefusal>>> =
-        std::sync::OnceLock::new();
-    BOUND.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// One reason an argument was refused. A path can hold a key the model sent, so
 /// it is bounded data and is never read as an instruction. A size refusal also
@@ -255,23 +231,12 @@ pub(crate) fn render(stage: &str, violations: &[Violation]) -> String {
     refusal_value(stage, violations).to_string()
 }
 
-/// The same refusal for a session. A size refusal is registered as typed data,
-/// and the text carries a nonce so the tool message can take the data and leave
-/// only a placeholder: the pre-send scrub never sees the numbers, and the phrase
-/// is built from them after it (Issue #1098).
-pub(crate) fn render_typed(stage: &str, violations: &[Violation]) -> String {
-    let sizes: SizeRefusal = violations
+/// The typed sizes a set of violations carries, aligned with their order.
+pub(crate) fn sized(violations: &[Violation]) -> Vec<Option<SizeDetail>> {
+    violations
         .iter()
         .map(|violation| violation.detail)
-        .collect();
-    if !sizes.iter().any(Option::is_some) {
-        return render(stage, violations);
-    }
-    let nonce = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
-    register_pending(nonce, sizes);
-    let mut value = refusal_value(stage, violations);
-    value["size_refusal"] = serde_json::json!(nonce);
-    value.to_string()
+        .collect()
 }
 
 fn refusal_value(stage: &str, violations: &[Violation]) -> Value {
@@ -290,55 +255,8 @@ fn refusal_value(stage: &str, violations: &[Violation]) -> Value {
     serde_json::json!({"stage": stage, "violations": violations})
 }
 
-fn register_pending(nonce: u64, sizes: SizeRefusal) {
-    let mut map = pending()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.insert(nonce, sizes);
-    while map.len() > MAX_PENDING {
-        let _ = map.pop_first();
-    }
-}
-
-/// Takes the typed size details a session feedback carries, by its nonce. Only a
-/// refusal the validator produced has a nonce here, so an ordinary output that
-/// copies a refusal's shape never matches (Issue #1098).
-pub(crate) fn take_pending(content: &str) -> Option<(u64, SizeRefusal)> {
-    let nonce = refusal_nonce(content)?;
-    let sizes = pending()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&nonce)?;
-    Some((nonce, sizes))
-}
-
-/// The validator's nonce on a refusal, if the text carries one.
-pub(crate) fn refusal_nonce(content: &str) -> Option<u64> {
-    parsed_refusal(content)?.get("size_refusal")?.as_u64()
-}
-
-/// Binds the typed details to the nonce the tool message keeps.
-pub(crate) fn bind_nonce(nonce: u64, sizes: SizeRefusal) {
-    let mut map = bound()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.insert(nonce, sizes);
-    while map.len() > MAX_BOUND {
-        let _ = map.pop_first();
-    }
-}
-
-/// The typed details for a refusal nonce, if it was registered.
-pub(crate) fn bound_for_nonce(nonce: u64) -> Option<SizeRefusal> {
-    bound()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&nonce)
-        .cloned()
-}
-
 /// Removes the phrase and the size data from a typed refusal, leaving the
-/// scrubbable path, code and nonce. The pre-send scrub then sees no numbers.
+/// scrubbable path and code. The pre-send scrub then sees no numbers.
 pub(crate) fn strip_sizes(content: &str, sizes: &[Option<SizeDetail>]) -> String {
     rewrite_refusal(content, |value| {
         let Some(violations) = value.get_mut("violations").and_then(Value::as_array_mut) else {
@@ -360,9 +278,6 @@ pub(crate) fn strip_sizes(content: &str, sizes: &[Option<SizeDetail>]) -> String
 /// on the scrubbed path and code the placeholder kept.
 pub(crate) fn restore_sizes(content: &str, sizes: &[Option<SizeDetail>]) -> String {
     rewrite_refusal(content, |value| {
-        if let Some(object) = value.as_object_mut() {
-            object.remove("size_refusal");
-        }
         let Some(violations) = value.get_mut("violations").and_then(Value::as_array_mut) else {
             return;
         };
@@ -398,12 +313,6 @@ fn rewrite_refusal(content: &str, change: impl FnOnce(&mut Value)) -> String {
     out.push_str(&value.to_string());
     out.push_str(&content[start + end..]);
     out
-}
-
-fn parsed_refusal(content: &str) -> Option<Value> {
-    let (_, after) = content.split_once(REFUSAL_MARKER)?;
-    let start = after.find('{')?;
-    first_json_value(&after[start..]).map(|(value, _)| value)
 }
 
 fn first_json_value(text: &str) -> Option<(Value, usize)> {

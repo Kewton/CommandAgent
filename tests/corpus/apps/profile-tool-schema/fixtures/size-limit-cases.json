@@ -225,7 +225,7 @@
   ],
   "registered_phrase": {
     "issue": "#1098",
-    "registered": ["513 elements", "\"measured\":513"],
+    "registered": ["513 elements", "\"measured\":513", "size_refusal"],
     "size_fields": ["measured", "limit", "unit", "at_least"],
     "expect": {
       "code": "too_many_elements",
@@ -236,6 +236,8 @@
       "at_least": true
     },
     "scrubbed_elsewhere": "<redacted>",
-    "note": "the typed count, limit, unit and floor flag survive a registered value equal to the phrase or to the measured JSON field; every other occurrence is still scrubbed"
+    "saved_field": "measured_sizes",
+    "saved_keys": ["count", "max", "unit", "floor"],
+    "note": "the typed count, limit, unit and floor flag survive a registered value equal to the phrase, the measured JSON field or the old size_refusal key; every other occurrence is still scrubbed"
   }
 }
