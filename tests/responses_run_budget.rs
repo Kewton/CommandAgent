@@ -1149,16 +1149,18 @@ mod off_control {
 
     pub(super) const GOLDEN: &str =
         "tests/corpus/apps/responses-run-budget/fixtures/off-golden.json";
-    /// The additive fields a compared event line may carry beyond the base record, removed by
-    /// their exact names: #1006's three cache-write fields and #1104's two provider-reported
-    /// finish reasons. Every other field, line, and order stays byte-identical.
-    pub(super) const NEW_FIELDS: [&str; 5] = [
+    /// #1006's three additive cache-write fields, removed by their exact names from any event
+    /// line before the comparison. Every other field, line, and order stays byte-identical.
+    pub(super) const NEW_FIELDS: [&str; 3] = [
         "provider_cache_write_input_tokens",
         "provider_cache_write_input_tokens_30m",
         "provider_cache_write_input_tokens_12h",
-        "provider_finish_reason",
-        "provider_native_finish_reason",
     ];
+    /// Issue #1104: the two provider-reported finish reasons. Unlike the cache-write fields they
+    /// may appear on a `provider_turn_duration` line only, only with the value its fake reported,
+    /// and are removed from that line alone; on any other event's line they are a difference.
+    pub(super) const PROVIDER_FINISH_REASON_FIELDS: [&str; 2] =
+        ["provider_finish_reason", "provider_native_finish_reason"];
     /// What differs between two runs of the base itself, and the build's own identity, and only
     /// that. Each is listed with its evidence in the corpus's `source-manifest.json`.
     pub(super) const NORMALIZED: [&str; 8] = [
@@ -1555,11 +1557,10 @@ mod off_control {
         value.to_string()
     }
 
-    /// Issue #1104: the value each off path's fake reports as its finish reason, before the two
-    /// names are removed for the base comparison. `None` is a turn whose reply reported none: the
-    /// Responses bodies here omit `finish_reason`, and the direct path (the proxy closes every
-    /// CONNECT) has no parsed response at all. Every turn's `provider_native_finish_reason` is
-    /// unreported here because no fake sends one.
+    /// Issue #1104: the value each off path's fake reports as its finish reason. `None` is a turn
+    /// whose reply reported none: the Responses bodies here omit `finish_reason`, and the direct
+    /// path (the proxy closes every CONNECT) has no parsed response at all. Every turn's
+    /// `provider_native_finish_reason` is unreported here because no fake sends one.
     pub(super) fn expected_provider_finish_reason(id: &str) -> Option<&'static str> {
         match id {
             "chat-ordinary-reply" => Some("stop"),
@@ -1567,29 +1568,86 @@ mod off_control {
         }
     }
 
-    /// Asserts, on the run's own event lines and before any name is removed, that each
-    /// `provider_turn_duration` carries exactly the finish reason its fake reported: present with
-    /// that value when reported, absent when not, and `provider_native_finish_reason` absent.
+    /// Issue #1104: the first way one event value is not what its fake reported, or `None` when it
+    /// is. A `provider_turn_duration` value must carry its reported finish reason as a JSON
+    /// **string** with that exact value, and an unreported one as **absent** (not `null`, not a
+    /// number, not another type); `provider_native_finish_reason` is unreported here. Any other
+    /// event's value must carry neither name at all. Pure, so a test can pin each failure.
+    pub(super) fn provider_finish_reason_problem(id: &str, value: &Value) -> Option<String> {
+        if value["event"] == "provider_turn_duration" {
+            match expected_provider_finish_reason(id) {
+                Some(reason) => {
+                    if value.get("provider_finish_reason")
+                        != Some(&Value::String(reason.to_string()))
+                    {
+                        return Some(format!(
+                            "{id}: a reported finish reason must be the string {reason:?}: {value}"
+                        ));
+                    }
+                }
+                None => {
+                    if value.get("provider_finish_reason").is_some() {
+                        return Some(format!(
+                            "{id}: an unreported finish reason must leave the field absent, never null or another type: {value}"
+                        ));
+                    }
+                }
+            }
+            if value.get("provider_native_finish_reason").is_some() {
+                return Some(format!(
+                    "{id}: a fake sent no native finish reason: {value}"
+                ));
+            }
+            return None;
+        }
+        for key in PROVIDER_FINISH_REASON_FIELDS {
+            if value.get(key).is_some() {
+                return Some(format!(
+                    "{id}: {key} is a turn-only field, but this {value} carries it"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Asserts [`provider_finish_reason_problem`] holds for one value.
+    pub(super) fn check_provider_finish_reasons(id: &str, value: &Value) {
+        if let Some(problem) = provider_finish_reason_problem(id, value) {
+            panic!("{problem}");
+        }
+    }
+
+    /// Issue #1104: removes `provider_finish_reason` from a `provider_turn_duration` line, and
+    /// only that name, and only when it is a JSON string (the shape a reported one has). A
+    /// `null`, a number, another type, `provider_native_finish_reason` present, or either name on
+    /// any other event's line is left in place, so the byte comparison itself reports it.
+    pub(super) fn without_turn_provider_finish_reason(value: &Value) -> Value {
+        let mut stripped = value.clone();
+        if value["event"] == "provider_turn_duration"
+            && value
+                .get("provider_finish_reason")
+                .is_some_and(Value::is_string)
+            && let Some(object) = stripped.as_object_mut()
+        {
+            object.remove("provider_finish_reason");
+        }
+        stripped
+    }
+
+    /// Issue #1104: asserts, on the run's own event lines and before any name is removed, that
+    /// each turn carries exactly the finish reason its fake reported, and that no other event
+    /// line carries either of the two names at all.
     pub(super) fn assert_provider_finish_reasons(id: &str, path: &Value) {
-        let expected = expected_provider_finish_reason(id);
         let mut turns = 0;
         for line in path["events"].as_array().unwrap() {
-            let Ok(event) = serde_json::from_str::<Value>(line.as_str().unwrap()) else {
+            let line = line.as_str().unwrap();
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if event["event"] != "provider_turn_duration" {
-                continue;
+            if event["event"] == "provider_turn_duration" {
+                turns += 1;
             }
-            turns += 1;
-            assert_eq!(
-                event.get("provider_finish_reason").and_then(Value::as_str),
-                expected,
-                "{id}: {event}"
-            );
-            assert!(
-                event.get("provider_native_finish_reason").is_none(),
-                "{id}: a fake sent no native finish reason: {event}"
-            );
+            check_provider_finish_reasons(id, &event);
         }
         assert!(turns > 0, "{id}: no provider_turn_duration line");
     }
@@ -1686,6 +1744,14 @@ mod off_control {
             } else {
                 now.to_string()
             };
+            // Issue #1104: the reported finish reason is a turn's own; removed from that line
+            // only, and only when it is a string. Anything else — a stray name on another line, a
+            // null, a number, the native name present — stays and is a difference here.
+            let comparable = if let Ok(value) = serde_json::from_str::<Value>(&comparable) {
+                without_turn_provider_finish_reason(&value).to_string()
+            } else {
+                comparable
+            };
             if comparable != base {
                 found.push(format!(
                     "{id}: event line {index} {}",
@@ -1731,14 +1797,16 @@ fn ac7_with_no_wallet_a_run_is_what_the_base_recorded() {
     let current = off_control::record_all();
     assert_eq!(current.len(), paths.len());
     let mut found = Vec::new();
-    let mut new_field_lines = 0;
+    let mut cache_write_lines = 0;
     for (base, now) in paths.iter().zip(&current) {
         // Issue #1104: before the two provider fields are removed for the byte comparison, each
-        // turn carries the value its fake reported (or no field when none was reported).
+        // turn carries the value its fake reported (or no field when none was reported), and no
+        // other event line carries either name.
         off_control::assert_provider_finish_reasons(now["id"].as_str().unwrap(), now);
         found.extend(off_control::differences(base, now));
         assert_eq!(now["ledger_files"], json!(0), "no ledger with no wallet");
-        new_field_lines += now["events"]
+        // The count is of #1006's own fields only: the two #1104 names never make it pass.
+        cache_write_lines += now["events"]
             .as_array()
             .unwrap()
             .iter()
@@ -1751,7 +1819,7 @@ fn ac7_with_no_wallet_a_run_is_what_the_base_recorded() {
     }
     assert_eq!(found, Vec::<String>::new());
     // The comparison did meet the new fields: the replies that report a cache write.
-    assert!(new_field_lines > 0);
+    assert!(cache_write_lines > 0);
 }
 
 #[test]
@@ -1832,7 +1900,7 @@ fn ac7_the_off_comparison_sees_every_other_change() {
             "{name}"
         );
     }
-    // Only the exact new names come out.
+    // Only the exact cache-write names come out, wherever they are.
     let mut current = base.clone();
     let mut event: Value = serde_json::from_str(&line(&current, last)).unwrap();
     for key in off_control::NEW_FIELDS {
@@ -1840,6 +1908,100 @@ fn ac7_the_off_comparison_sees_every_other_change() {
     }
     current["events"][last] = json!(event.to_string());
     assert!(off_control::differences(&base, &current).is_empty());
+}
+
+/// Issue #1104 reviewer blocker 1: the two provider finish reasons are a turn's own. They are
+/// removed only from a `provider_turn_duration` line; the same names on another event's line (here
+/// `provider_response`) are a difference, and so is changing the turn's own value.
+#[test]
+fn ac7_provider_finish_reasons_are_removed_from_the_turn_line_only() {
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(off_control::GOLDEN).unwrap()).unwrap();
+    // `chat-ordinary-reply` is the one off path whose fake reports a finish reason.
+    let base = golden["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|path| path["id"] == "chat-ordinary-reply")
+        .unwrap()
+        .clone();
+    assert!(off_control::differences(&base, &base).is_empty());
+    let events = base["events"].as_array().unwrap();
+    let find = |name: &str| {
+        events
+            .iter()
+            .position(|line| {
+                line.as_str()
+                    .unwrap()
+                    .contains(&format!("\"event\":\"{name}\""))
+            })
+            .unwrap()
+    };
+    let (response, turn) = (find("provider_response"), find("provider_turn_duration"));
+    let raw = |index: usize, change: &dyn Fn(&mut Value)| {
+        let mut event: Value = serde_json::from_str(events[index].as_str().unwrap()).unwrap();
+        change(&mut event);
+        let mut current = base.clone();
+        current["events"][index] = json!(event.to_string());
+        current
+    };
+    // On the turn line the reported value is removed, so it stays equal to the base record.
+    let turn_with_the_value = raw(turn, &|v| {
+        v["provider_finish_reason"] = json!("stop");
+    });
+    assert!(
+        off_control::differences(&base, &turn_with_the_value).is_empty(),
+        "a turn's own reported value is additive"
+    );
+    // The same names on another event's line are not removed: a difference.
+    for key in off_control::PROVIDER_FINISH_REASON_FIELDS {
+        for (label, index) in [("provider_response", response), ("turn", turn)] {
+            if label == "turn" && key == "provider_finish_reason" {
+                continue;
+            }
+            let changed = raw(index, &|v| v[key] = json!("stop"));
+            assert!(
+                !off_control::differences(&base, &changed).is_empty(),
+                "{key} on {label}: only a turn's reported finish reason is additive"
+            );
+        }
+    }
+    // A turn's reported value must be a string: another type is a difference, not additive.
+    for wrong in [json!(null), json!(7), json!(true), json!(["stop"])] {
+        let changed = raw(turn, &|v| v["provider_finish_reason"] = wrong.clone());
+        assert!(
+            !off_control::differences(&base, &changed).is_empty(),
+            "a non-string finish reason must not be removed: {wrong}"
+        );
+    }
+    // The pure check pins the same rules directly. The golden record predates the field, so the
+    // reported value is set here, as a run would write it.
+    let mut turn_value: Value = serde_json::from_str(events[turn].as_str().unwrap()).unwrap();
+    turn_value["provider_finish_reason"] = json!("stop");
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &turn_value).is_none()
+    );
+    let mut missing = turn_value.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("provider_finish_reason");
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &missing).is_some(),
+        "a reported turn must carry the string"
+    );
+    let mut nulled = turn_value.clone();
+    nulled["provider_finish_reason"] = json!(null);
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &nulled).is_some(),
+        "null is not the reported string"
+    );
+    let mut other_line: Value = serde_json::from_str(events[response].as_str().unwrap()).unwrap();
+    other_line["provider_native_finish_reason"] = json!("tool_use");
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &other_line).is_some(),
+        "a non-turn line never carries the field"
+    );
 }
 
 /// Review 3, should 2: the off comparison's preprocessing normalizes a value only when it has the

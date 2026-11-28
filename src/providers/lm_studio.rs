@@ -3319,27 +3319,23 @@ mod billed_cost_telemetry_tests {
     }
 
     /// Issue #1104: `provider_finish_reason` and `provider_native_finish_reason`
-    /// are additive on `provider_turn_duration`. Before a byte comparison with
-    /// the base recording, assert that a turn line carries exactly the finish
-    /// reason its fake reported (always `"stop"` here; no fake sends a native
-    /// one); then remove that member by its exact name so every other byte still
-    /// compares. Another event line is returned unchanged.
+    /// are additive on `provider_turn_duration`, the reported one a JSON
+    /// **string** and the native one **absent** (no fake here sends one). Before
+    /// a byte comparison with the base recording, `provider_finish_reason` is
+    /// removed from a turn line only when it is exactly the string its fake
+    /// reported; anything else — `null`, a number, another string, the native
+    /// name present, or either name on another event's line — is left in place,
+    /// so the comparison itself fails. Every other byte still compares.
     fn without_provider_finish_reasons(line: &str) -> String {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return line.to_string();
         };
-        if value["event"] != "provider_turn_duration" {
+        if value["event"] != "provider_turn_duration"
+            || value.get("provider_finish_reason") != Some(&json!("stop"))
+            || value.get("provider_native_finish_reason").is_some()
+        {
             return line.to_string();
         }
-        assert_eq!(
-            value.get("provider_finish_reason").and_then(Value::as_str),
-            Some("stop"),
-            "{line}"
-        );
-        assert!(
-            value.get("provider_native_finish_reason").is_none(),
-            "{line}"
-        );
         // The provider's value as its own JSON token, e.g. `"stop"`.
         let member = format!(
             "\"provider_finish_reason\":{}",
@@ -3551,6 +3547,37 @@ mod billed_cost_telemetry_tests {
                 }
             }
         }
+    }
+
+    /// Issue #1104 reviewer blocker 2: the turn check tells "the field is absent"
+    /// apart from `null` and from another type, and leaves either name on a
+    /// non-turn line in place (a difference), rather than removing it.
+    #[test]
+    fn a_provider_finish_reason_is_a_string_or_absent_never_null_or_another_type() {
+        let turn = |value: Value| {
+            format!(r#"{{"event":"provider_turn_duration","provider_finish_reason":{value}}}"#)
+        };
+        assert_eq!(
+            without_provider_finish_reasons(&turn(json!("stop"))),
+            r#"{"event":"provider_turn_duration"}"#
+        );
+        let nulled = turn(json!(null));
+        assert_eq!(
+            without_provider_finish_reasons(&nulled),
+            nulled,
+            "a null is not the reported string, so it is not removed"
+        );
+        assert_eq!(
+            without_provider_finish_reasons(&turn(json!(7))),
+            turn(json!(7)),
+            "a number is not the reported string"
+        );
+        // The native name, absent or another type, is never removed.
+        let native = r#"{"event":"provider_turn_duration","provider_native_finish_reason":null}"#;
+        assert_eq!(without_provider_finish_reasons(native), native);
+        // Either name on another event's line stays: only a turn's own value is removed.
+        let other = r#"{"event":"provider_response","provider_finish_reason":"stop"}"#;
+        assert_eq!(without_provider_finish_reasons(other), other);
     }
 
     #[test]

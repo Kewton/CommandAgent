@@ -33,6 +33,39 @@ const TIMING_KEYS: &str = "duration_ms occurred_at_epoch_ms executor_ms provider
                            time_profile_provider_ms time_profile_total_ms";
 const SANDBOX_BACKENDS: &str = "seatbelt landlock none";
 
+/// Issue #1104: the two provider-reported finish reasons. They are a `provider_turn_duration`
+/// line's own: removed from that line alone, and only after their value was checked.
+const PROVIDER_FINISH_REASON_FIELDS: [&str; 2] =
+    ["provider_finish_reason", "provider_native_finish_reason"];
+
+/// Issue #1104: the first way a turn's two #1104 values are not what its fake reported, or `None`
+/// when they are. A reported finish reason is a JSON **string** with that exact value; an
+/// unreported one is **absent** (not `null`, not a number, not another type).
+/// `provider_native_finish_reason` is unreported here because no fake sends one. Pure, so a test
+/// can pin each failure.
+fn provider_finish_reason_problem(expected: Option<&str>, value: &Value) -> Option<String> {
+    match expected {
+        Some(reason) => {
+            if value.get("provider_finish_reason") != Some(&json!(reason)) {
+                return Some(format!(
+                    "a reported finish reason must be the string {reason:?}: {value}"
+                ));
+            }
+        }
+        None => {
+            if value.get("provider_finish_reason").is_some() {
+                return Some(format!(
+                    "an unreported finish reason must leave the field absent, never null or another type: {value}"
+                ));
+            }
+        }
+    }
+    if value.get("provider_native_finish_reason").is_some() {
+        return Some(format!("a fake sent no native finish reason: {value}"));
+    }
+    None
+}
+
 fn named(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|item| item == name)
 }
@@ -218,16 +251,21 @@ impl Normalize<'_> {
         let Ok(mut value) = serde_json::from_str::<Value>(line) else {
             return format!("<NOT JSON> {}", self.text(line));
         };
-        if let Some(expected) = turn {
-            assert_eq!(
-                value.get("provider_finish_reason").and_then(Value::as_str),
-                expected,
-                "a turn's provider finish reason differs from its fake: {line}"
-            );
-            assert!(
-                value.get("provider_native_finish_reason").is_none(),
-                "a fake sent no native finish reason: {line}"
-            );
+        match turn {
+            Some(expected) => {
+                if let Some(problem) = provider_finish_reason_problem(expected, &value) {
+                    panic!("{problem}");
+                }
+            }
+            // Not a scripted turn: this line must not carry either #1104 name at all.
+            None => {
+                for key in PROVIDER_FINISH_REASON_FIELDS {
+                    assert!(
+                        value.get(key).is_none(),
+                        "{key} is a turn-only field, but this line carries it: {line}"
+                    );
+                }
+            }
         }
         if self.on {
             Self::value(&mut value);
@@ -241,8 +279,9 @@ impl Normalize<'_> {
             }
             if turn.is_some() {
                 let object = value.as_object_mut().unwrap();
-                object.remove("provider_finish_reason");
-                object.remove("provider_native_finish_reason");
+                for key in PROVIDER_FINISH_REASON_FIELDS {
+                    object.remove(key);
+                }
             }
         }
         self.text(&value.to_string())
@@ -382,6 +421,52 @@ fn sha256(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Issue #1104 reviewer blocker 2: the turn check tells "the field is absent" apart from `null`
+/// and from another type, for a reported turn and for an unreported one. Pinned on the pure
+/// check, so it cannot pass merely because the frozen record also lacks the name.
+#[test]
+fn a_provider_finish_reason_is_a_string_or_absent_never_null_or_another_type() {
+    // Reported: exactly the string.
+    let reported = |value: Value| {
+        let mut event = json!({"event": "provider_turn_duration"});
+        event["provider_finish_reason"] = value;
+        provider_finish_reason_problem(Some("stop"), &event)
+    };
+    assert!(reported(json!("stop")).is_none());
+    for wrong in [
+        json!(null),
+        json!(7),
+        json!(true),
+        json!(["stop"]),
+        json!({"r": "stop"}),
+    ] {
+        assert!(reported(wrong.clone()).is_some(), "reported {wrong}");
+    }
+    assert!(
+        provider_finish_reason_problem(Some("stop"), &json!({"event": "provider_turn_duration"}))
+            .is_some(),
+        "a reported turn must carry the string"
+    );
+    // Unreported: absent, and only absent.
+    let unreported = |value: Option<Value>| {
+        let mut event = json!({"event": "provider_turn_duration"});
+        if let Some(value) = value {
+            event["provider_finish_reason"] = value;
+        }
+        provider_finish_reason_problem(None, &event)
+    };
+    assert!(unreported(None).is_none());
+    for wrong in [json!(null), json!(7), json!("stop"), json!(true)] {
+        assert!(
+            unreported(Some(wrong.clone())).is_some(),
+            "unreported {wrong}"
+        );
+    }
+    // The native name is never reported here.
+    let native = json!({"event": "provider_turn_duration", "provider_native_finish_reason": null});
+    assert!(provider_finish_reason_problem(None, &native).is_some());
 }
 
 /// The committed golden is the record whose digest the recording of each build gave, and the
