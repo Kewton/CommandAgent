@@ -3320,37 +3320,77 @@ mod billed_cost_telemetry_tests {
 
     /// Issue #1104: `provider_finish_reason` and `provider_native_finish_reason`
     /// are additive on `provider_turn_duration`, the reported one a JSON
-    /// **string** and the native one **absent** (no fake here sends one). Before
-    /// a byte comparison with the base recording, `provider_finish_reason` is
-    /// removed from a turn line only when it is exactly the string its fake
-    /// reported; anything else — `null`, a number, another string, the native
-    /// name present, or either name on another event's line — is left in place,
-    /// so the comparison itself fails. Every other byte still compares.
+    /// **string** and the native one **absent** (no fake here sends one). A turn
+    /// line must carry exactly `"stop"` and no native name; a line missing it, or
+    /// carrying another value or type, is refused rather than passed through, so
+    /// the comparison cannot miss a reported value that went away. Only then is
+    /// `provider_finish_reason` removed by its exact name; every other byte still
+    /// compares. Anything on another event's line is left in place.
     fn without_provider_finish_reasons(line: &str) -> String {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return line.to_string();
         };
-        if value["event"] != "provider_turn_duration"
-            || value.get("provider_finish_reason") != Some(&json!("stop"))
-            || value.get("provider_native_finish_reason").is_some()
-        {
+        if value["event"] != "provider_turn_duration" {
             return line.to_string();
         }
-        // The provider's value as its own JSON token, e.g. `"stop"`.
-        let member = format!(
-            "\"provider_finish_reason\":{}",
-            value["provider_finish_reason"]
+        assert_eq!(
+            value.get("provider_finish_reason"),
+            Some(&json!("stop")),
+            "a reported finish reason must be the string \"stop\": {line}"
         );
-        assert_eq!(line.matches(&member).count(), 1, "{line}");
-        let leading = format!("{member},");
-        let trailing = format!(",{member}");
-        let removed = if line.contains(&leading) {
-            line.replacen(&leading, "", 1)
-        } else {
-            line.replacen(&trailing, "", 1)
+        assert!(
+            value.get("provider_native_finish_reason").is_none(),
+            "a fake sent no native finish reason: {line}"
+        );
+        // The reported value is removed by its exact member, whitespace between the key, colon
+        // and value allowed, so every other byte of the line still compares.
+        let value_token = value["provider_finish_reason"].to_string();
+        removed_provider_finish_reason_member(line, &value_token)
+            .unwrap_or_else(|| panic!("the reported member is not in the line: {line}"))
+    }
+
+    /// `line` without the one `"provider_finish_reason":<value_token>` member, whitespace around
+    /// the key, colon and value allowed, plus the one comma joining it to a neighbour. `None` when
+    /// the member is not present exactly once.
+    fn removed_provider_finish_reason_member(line: &str, value_token: &str) -> Option<String> {
+        let key = "\"provider_finish_reason\"";
+        let mut found = line.match_indices(key);
+        let (start, _) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        let bytes = line.as_bytes();
+        let skip_spaces = |from: usize| {
+            let mut at = from;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            at
         };
-        assert!(!removed.contains("\"provider_finish_reason\""), "{removed}");
-        removed
+        let mut index = skip_spaces(start + key.len());
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index = skip_spaces(index + 1);
+        if !line[index..].starts_with(value_token) {
+            return None;
+        }
+        let value_end = index + value_token.len();
+        let after_comma = skip_spaces(value_end);
+        let mut cut_start = start;
+        let cut_end = if bytes.get(after_comma) == Some(&b',') {
+            skip_spaces(after_comma + 1)
+        } else {
+            let mut before = cut_start;
+            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            if before > 0 && bytes[before - 1] == b',' {
+                cut_start = before - 1;
+            }
+            value_end
+        };
+        Some(format!("{}{}", &line[..cut_start], &line[cut_end..]))
     }
 
     fn assert_no_credential_sent(heads: &[String], turns: usize) {
@@ -3549,11 +3589,13 @@ mod billed_cost_telemetry_tests {
         }
     }
 
-    /// Issue #1104 reviewer blocker 2: the turn check tells "the field is absent"
-    /// apart from `null` and from another type, and leaves either name on a
-    /// non-turn line in place (a difference), rather than removing it.
+    /// Issue #1104 reviewer blocker (r2-1): every fake here reports `"stop"`, so a
+    /// turn line that lost the field, or carries another value or type, must be
+    /// refused — not passed through to the byte comparison, where the base
+    /// record lacks the name and would hide the loss. A reported value is removed;
+    /// a line on another event is left as it is.
     #[test]
-    fn a_provider_finish_reason_is_a_string_or_absent_never_null_or_another_type() {
+    fn a_turn_missing_its_reported_finish_reason_is_refused_not_passed_through() {
         let turn = |value: Value| {
             format!(r#"{{"event":"provider_turn_duration","provider_finish_reason":{value}}}"#)
         };
@@ -3561,23 +3603,28 @@ mod billed_cost_telemetry_tests {
             without_provider_finish_reasons(&turn(json!("stop"))),
             r#"{"event":"provider_turn_duration"}"#
         );
-        let nulled = turn(json!(null));
-        assert_eq!(
-            without_provider_finish_reasons(&nulled),
-            nulled,
-            "a null is not the reported string, so it is not removed"
-        );
-        assert_eq!(
-            without_provider_finish_reasons(&turn(json!(7))),
+        // The reported "stop" gone, `null`, and another string are each refused.
+        for missing in [
+            r#"{"event":"provider_turn_duration"}"#.to_string(),
+            turn(json!(null)),
+            turn(json!("tool_calls")),
             turn(json!(7)),
-            "a number is not the reported string"
-        );
-        // The native name, absent or another type, is never removed.
-        let native = r#"{"event":"provider_turn_duration","provider_native_finish_reason":null}"#;
-        assert_eq!(without_provider_finish_reasons(native), native);
+        ] {
+            let refused = std::panic::catch_unwind(|| without_provider_finish_reasons(&missing));
+            assert!(refused.is_err(), "not refused: {missing}");
+        }
+        // The native name present is refused on a turn line.
+        let native = r#"{"event":"provider_turn_duration","provider_finish_reason":"stop","provider_native_finish_reason":null}"#;
+        assert!(std::panic::catch_unwind(|| without_provider_finish_reasons(native)).is_err());
         // Either name on another event's line stays: only a turn's own value is removed.
         let other = r#"{"event":"provider_response","provider_finish_reason":"stop"}"#;
         assert_eq!(without_provider_finish_reasons(other), other);
+        // Every other byte of the turn line is kept, so a difference elsewhere still shows.
+        let spaced = r#"{ "event" : "provider_turn_duration", "provider_finish_reason" : "stop", "ok" : true }"#;
+        assert_eq!(
+            without_provider_finish_reasons(spaced),
+            r#"{ "event" : "provider_turn_duration", "ok" : true }"#
+        );
     }
 
     #[test]

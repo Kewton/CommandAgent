@@ -1617,21 +1617,120 @@ mod off_control {
         }
     }
 
-    /// Issue #1104: removes `provider_finish_reason` from a `provider_turn_duration` line, and
-    /// only that name, and only when it is a JSON string (the shape a reported one has). A
-    /// `null`, a number, another type, `provider_native_finish_reason` present, or either name on
-    /// any other event's line is left in place, so the byte comparison itself reports it.
-    pub(super) fn without_turn_provider_finish_reason(value: &Value) -> Value {
-        let mut stripped = value.clone();
-        if value["event"] == "provider_turn_duration"
-            && value
-                .get("provider_finish_reason")
-                .is_some_and(Value::is_string)
-            && let Some(object) = stripped.as_object_mut()
-        {
-            object.remove("provider_finish_reason");
+    /// Issue #1104: removes `provider_finish_reason` and `provider_native_finish_reason` from a
+    /// `provider_turn_duration` line's **text**, and only those two members, leaving every other
+    /// byte (whitespace, key order) exactly as it was. A member is cut only when its parsed value
+    /// is a JSON string (the shape a reported one has); a `null`, a number, or another type stays,
+    /// so it remains a difference. Any other line, a line that is not JSON, or a line that carries
+    /// neither name is returned unchanged.
+    pub(super) fn without_turn_provider_finish_reasons(line: &str) -> String {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return line.to_string();
+        };
+        if value["event"] != "provider_turn_duration" {
+            return line.to_string();
         }
-        stripped
+        let mut text = line.to_string();
+        for key in PROVIDER_FINISH_REASON_FIELDS {
+            if value.get(key).is_some_and(Value::is_string) {
+                text = remove_member_by_name(&text, key);
+            }
+        }
+        text
+    }
+
+    /// `text` with the one member `"key"` and its value cut out, and nothing else changed: the
+    /// member's own bytes (its key, colon, whitespace, value) plus the one comma that joined it to
+    /// a neighbour. Whitespace elsewhere, and the key order, are kept as they are. A name that
+    /// appears zero times or more than once leaves `text` as it is.
+    fn remove_member_by_name(text: &str, key: &str) -> String {
+        let needle = format!("\"{key}\"");
+        let mut found = text.match_indices(&needle);
+        let Some((start, _)) = found.next() else {
+            return text.to_string();
+        };
+        if found.next().is_some() {
+            return text.to_string();
+        }
+        let bytes = text.as_bytes();
+        let mut index = start + needle.len();
+        let skip_spaces = |from: usize| {
+            let mut at = from;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            at
+        };
+        index = skip_spaces(index);
+        if index >= bytes.len() || bytes[index] != b':' {
+            return text.to_string();
+        }
+        index = skip_spaces(index + 1);
+        let Some(value_end) = json_value_end(bytes, index) else {
+            return text.to_string();
+        };
+        // Take the trailing comma with the whitespace after it, else the comma before the member
+        // with the whitespace around it. Only the member's own bytes and one joining comma go.
+        let after_comma = skip_spaces(value_end);
+        let mut cut_start = start;
+        let cut_end = if bytes.get(after_comma) == Some(&b',') {
+            skip_spaces(after_comma + 1)
+        } else {
+            let mut before = cut_start;
+            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            if before > 0 && bytes[before - 1] == b',' {
+                cut_start = before - 1;
+                while cut_start > 0 && bytes[cut_start - 1].is_ascii_whitespace() {
+                    cut_start -= 1;
+                }
+            }
+            value_end
+        };
+        format!("{}{}", &text[..cut_start], &text[cut_end..])
+    }
+
+    /// The byte offset just past the JSON value starting at `start`: a string (with escapes), an
+    /// object or array (balanced), or a scalar run up to a comma, a closing bracket, or the end.
+    fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+        let mut index = start;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        if depth == 0 {
+                            return Some(index);
+                        }
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(index + 1);
+                        }
+                    }
+                    b',' if depth == 0 => return Some(index),
+                    _ => {}
+                }
+            }
+            index += 1;
+        }
+        (depth == 0 && !in_string).then_some(index)
     }
 
     /// Issue #1104: asserts, on the run's own event lines and before any name is removed, that
@@ -1744,14 +1843,10 @@ mod off_control {
             } else {
                 now.to_string()
             };
-            // Issue #1104: the reported finish reason is a turn's own; removed from that line
-            // only, and only when it is a string. Anything else — a stray name on another line, a
-            // null, a number, the native name present — stays and is a difference here.
-            let comparable = if let Ok(value) = serde_json::from_str::<Value>(&comparable) {
-                without_turn_provider_finish_reason(&value).to_string()
-            } else {
-                comparable
-            };
+            // Issue #1104: only a `provider_turn_duration` line is touched, and only its two
+            // provider finish reason members are cut out of the text; every other line, and every
+            // other byte of a turn line, is compared exactly as the cache-write step left it.
+            let comparable = without_turn_provider_finish_reasons(&comparable);
             if comparable != base {
                 found.push(format!(
                     "{id}: event line {index} {}",
@@ -1953,18 +2048,19 @@ fn ac7_provider_finish_reasons_are_removed_from_the_turn_line_only() {
         off_control::differences(&base, &turn_with_the_value).is_empty(),
         "a turn's own reported value is additive"
     );
-    // The same names on another event's line are not removed: a difference.
+    // Both #1104 names are a turn's own (a reported string one is additive), but on another
+    // event's line neither is removed: a difference.
     for key in off_control::PROVIDER_FINISH_REASON_FIELDS {
-        for (label, index) in [("provider_response", response), ("turn", turn)] {
-            if label == "turn" && key == "provider_finish_reason" {
-                continue;
-            }
-            let changed = raw(index, &|v| v[key] = json!("stop"));
-            assert!(
-                !off_control::differences(&base, &changed).is_empty(),
-                "{key} on {label}: only a turn's reported finish reason is additive"
-            );
-        }
+        let added = raw(turn, &|v| v[key] = json!("stop"));
+        assert!(
+            off_control::differences(&base, &added).is_empty(),
+            "{key} on a turn: a reported string finish reason is additive"
+        );
+        let on_other = raw(response, &|v| v[key] = json!("stop"));
+        assert!(
+            !off_control::differences(&base, &on_other).is_empty(),
+            "{key} on provider_response: only a turn carries the field"
+        );
     }
     // A turn's reported value must be a string: another type is a difference, not additive.
     for wrong in [json!(null), json!(7), json!(true), json!(["stop"])] {
@@ -2001,6 +2097,80 @@ fn ac7_provider_finish_reasons_are_removed_from_the_turn_line_only() {
     assert!(
         off_control::provider_finish_reason_problem("chat-ordinary-reply", &other_line).is_some(),
         "a non-turn line never carries the field"
+    );
+}
+
+/// Issue #1104 reviewer blocker (r2-2): removing the two members must not re-serialize the line.
+/// A line that differs only in whitespace, or only in key order, from the base is still reported
+/// as a difference; and a turn line's other bytes, once the two members are cut, match literally.
+#[test]
+fn ac7_removing_the_finish_reasons_keeps_every_other_byte_of_the_line() {
+    let base = r#"{"event":"provider_turn_duration","ok":true,"provider_finish_reason":"stop","provider_native_finish_reason":"tool_use"}"#;
+    // Only the two members are cut; the rest of the line is byte-for-byte as given.
+    assert_eq!(
+        off_control::without_turn_provider_finish_reasons(base),
+        r#"{"event":"provider_turn_duration","ok":true}"#
+    );
+    // Whitespace is kept, not re-serialized: what remains is exactly the input's own bytes. The
+    // whitespace that preceded the cut member's comma goes with the comma.
+    let spaced = r#"{ "event" : "provider_turn_duration" , "ok" : true , "provider_finish_reason" : "stop" }"#;
+    let cut = off_control::without_turn_provider_finish_reasons(spaced);
+    assert_eq!(
+        cut,
+        r#"{ "event" : "provider_turn_duration" , "ok" : true }"#
+    );
+    assert!(cut.contains(" : ") && cut.contains(", "), "{cut}");
+
+    // The comparison sees a whitespace-only difference and a key-order-only difference. The two
+    // lines below parse to the same JSON object; only their bytes differ.
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(off_control::GOLDEN).unwrap()).unwrap();
+    let path = golden["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|path| path["id"] == "chat-ordinary-reply")
+        .unwrap()
+        .clone();
+    let turn = path["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|line| {
+            line.as_str()
+                .unwrap()
+                .contains("\"event\":\"provider_turn_duration\"")
+        })
+        .unwrap();
+    let with_event = |raw: &str| {
+        let mut current = path.clone();
+        current["events"][turn] = json!(raw);
+        current
+    };
+    let first = r#"{"event":"provider_turn_duration","finish_reason":"stop","ok":true}"#;
+    let base_at = with_event(first);
+    assert!(off_control::differences(&base_at, &base_at).is_empty());
+    // One extra space after a comma: the same JSON, a different byte.
+    let spaced = r#"{"event":"provider_turn_duration","finish_reason":"stop", "ok":true}"#;
+    assert_eq!(
+        serde_json::from_str::<Value>(first).unwrap(),
+        serde_json::from_str::<Value>(spaced).unwrap(),
+        "the two lines hold the same JSON"
+    );
+    assert!(
+        !off_control::differences(&base_at, &with_event(spaced)).is_empty(),
+        "a whitespace-only change must be reported"
+    );
+    // The same two members in the other order: the same JSON, a different byte.
+    let reordered = r#"{"event":"provider_turn_duration","ok":true,"finish_reason":"stop"}"#;
+    assert_eq!(
+        serde_json::from_str::<Value>(first).unwrap(),
+        serde_json::from_str::<Value>(reordered).unwrap(),
+        "the two lines hold the same JSON"
+    );
+    assert!(
+        !off_control::differences(&base_at, &with_event(reordered)).is_empty(),
+        "a key-order-only change must be reported"
     );
 }
 
