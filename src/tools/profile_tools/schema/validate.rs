@@ -220,8 +220,10 @@ fn truncate(path: &str) -> &str {
 }
 
 /// The data a refusal carries: a stage and at most [`MAX_DIAGNOSTICS`] bounded
-/// violations. A size refusal adds the limit and the measured value; every other
-/// code's JSON is unchanged (Issue #1087).
+/// violations. A size refusal adds the limit and the measured value as data, and
+/// the phrase for callers that do not pass through the tool history; the history
+/// rebuilds the phrase from the data after its scrub (Issue #1098). Every other
+/// code's JSON is unchanged.
 pub(crate) fn render(stage: &str, violations: &[Violation]) -> String {
     let violations = violations
         .iter()
@@ -230,6 +232,7 @@ pub(crate) fn render(stage: &str, violations: &[Violation]) -> String {
                 "path": violation.path,
                 "code": violation.code,
                 "detail": detail.phrase(),
+                "size": detail.data(),
             }),
             None => serde_json::json!({"path": violation.path, "code": violation.code}),
         })
@@ -417,8 +420,9 @@ mod tests {
         );
     }
 
-    /// Issue #1087: a size refusal carries the limit and the measured value in the
-    /// model-facing JSON, and every other code's JSON stays exactly as it was.
+    /// Issue #1087, Issue #1098: a size refusal carries the limit and the measured
+    /// value both as the phrase and as data, so the history can rebuild the phrase
+    /// after its scrub. Every other code's JSON stays exactly as it was.
     #[test]
     fn a_size_refusal_reports_the_limit_and_the_measured_value() {
         let limits = Limits {
@@ -435,21 +439,24 @@ mod tests {
             limits,
         )
         .unwrap();
-        for (value, code, detail) in [
+        for (value, code, detail, size) in [
             (
                 json!({"a": [[]]}),
                 "arguments_too_deep",
                 "3 levels, limit 2",
+                json!({"measured": 3, "limit": 2, "unit": "levels", "at_least": false}),
             ),
             (
                 json!({"a": 1, "b": 2, "c": 3}),
                 "too_many_elements",
                 "4 elements, limit 3",
+                json!({"measured": 4, "limit": 3, "unit": "elements", "at_least": false}),
             ),
             (
                 json!({"s": "0123456789"}),
                 "arguments_too_large",
                 "18 bytes, limit 16",
+                json!({"measured": 18, "limit": 16, "unit": "bytes", "at_least": false}),
             ),
         ] {
             let rendered: Value = serde_json::from_str(&render(
@@ -459,7 +466,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 rendered["violations"][0],
-                json!({"path": "/", "code": code, "detail": detail}),
+                json!({"path": "/", "code": code, "detail": detail, "size": size}),
                 "{value}"
             );
         }

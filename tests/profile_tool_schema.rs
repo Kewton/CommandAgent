@@ -37,7 +37,7 @@ use commandagent::planner::step_plan::{PlanStep, StepPlan, render_step_plan};
 use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan, render_ultra_plan};
 use commandagent::providers::profile_tool_schema::ProfileToolSchemaWire;
 use commandagent::providers::{AssistantReply, ChatClient, client_from_config};
-use commandagent::sensitive_data::{SecretCatalog, install_scope};
+use commandagent::sensitive_data::{SecretCatalog, install_scope, set_current};
 use commandagent::state::{ConversationMessage, SessionSnapshot};
 use commandagent::tools::profile_tools::{
     ProfileToolReadExecutor, ProfileToolSchemaCompiler, ReadToolOutput, SchemaCompileInput,
@@ -1971,6 +1971,75 @@ fn a_size_refusal_on_the_validate_path_reports_the_limit_and_the_measured_value(
         );
     }
     set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1098: a run can register a value equal to part of a size-refusal phrase
+/// (for example `513 elements`). The violation carries the count, the limit and the
+/// unit as data, so the numbers survive the scrub; the history rebuilds the phrase
+/// from that data after its scrub, and the same registered value is still scrubbed
+/// from any other text, such as a key the model supplied.
+#[test]
+fn a_registered_value_equal_to_the_size_phrase_keeps_the_count_and_unit() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+
+    let env = Env::new();
+    env.write_tool(schema.clone());
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let raw = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let (reader, requests, result) = run_with_config(
+        &config,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert!(reader.calls.lock().unwrap().is_empty(), "the executor ran");
+    assert_eq!(result.as_deref(), Ok("done"));
+    let body: Value = serde_json::from_str(&requests[1]).unwrap();
+    let feedback = body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let violation = violation_of(feedback);
+    assert_eq!(violation["code"], "too_many_elements", "{feedback}");
+    assert_eq!(violation["size"]["measured"], 513, "{feedback}");
+    assert_eq!(violation["size"]["limit"], 512, "{feedback}");
+    assert_eq!(violation["size"]["unit"], "elements", "{feedback}");
+    assert_eq!(violation["size"]["at_least"], true, "{feedback}");
+    assert!(feedback.contains("\"measured\":513"), "{feedback}");
+    assert!(feedback.contains("\"unit\":\"elements\""), "{feedback}");
+    assert!(feedback.contains("\"limit\":512"), "{feedback}");
+
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config(
+        &config,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, &format!(r#"{{"{phrase}":1}}"#)),
+            text_reply("done"),
+        ],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"));
+    let body: Value = serde_json::from_str(&requests[1]).unwrap();
+    let feedback = body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(!feedback.contains(phrase), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+    set_current(None);
 }
 
 /// Issue #1087 review fix 1, through the real tool: at exactly the element limit, a

@@ -14,6 +14,8 @@
 mod bash;
 pub(crate) mod stage;
 
+use crate::tools::profile_tools::schema::SizeDetail;
+
 const READ_TOOL_NAME: &str = "Read";
 const BASH_TOOL_NAME: &str = "Bash";
 
@@ -32,9 +34,79 @@ pub(crate) fn history_content(name: Option<&str>, content: &str) -> String {
     match name {
         Some(READ_TOOL_NAME) => read_history_content(content),
         Some(BASH_TOOL_NAME) => bash::bash_history_content(content),
-        Some(name) if stage::is_stage_tool(name) => stage::stage_history_content(content),
-        _ => crate::eval_events::body_snippet_whole_tokens(content),
+        Some(name) if stage::is_stage_tool(name) => {
+            restore_size_details(&stage::stage_history_content(content))
+        }
+        _ => restore_size_details(&crate::eval_events::body_snippet_whole_tokens(content)),
     }
+}
+
+/// The marker a schema refusal's data follows.
+const SCHEMA_REFUSAL_MARKER: &str = "profile_tool_refused: schema_violation: ";
+
+/// Rebuild a size refusal's model-facing phrase from the count, limit and unit the
+/// violation carries as data, after the history's scrub (Issue #1098). A registered
+/// value equal to the phrase can then no longer erase the numbers. Only a violation
+/// carrying valid size data is changed; every other byte stays as it was.
+fn restore_size_details(text: &str) -> String {
+    if !text.contains(SCHEMA_REFUSAL_MARKER) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once(SCHEMA_REFUSAL_MARKER) {
+        out.push_str(before);
+        out.push_str(SCHEMA_REFUSAL_MARKER);
+        let Some(start) = after.find('{') else {
+            out.push_str(after);
+            return out;
+        };
+        out.push_str(&after[..start]);
+        let data = &after[start..];
+        let Some((value, end)) = first_json_value(data) else {
+            out.push_str(data);
+            return out;
+        };
+        match rebuild_refusal(&value) {
+            Some(rebuilt) => out.push_str(&rebuilt),
+            None => out.push_str(&data[..end]),
+        }
+        rest = &data[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One JSON value and the byte offset just past it.
+fn first_json_value(text: &str) -> Option<(serde_json::Value, usize)> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+    let value = stream.next()?.ok()?;
+    Some((value, stream.byte_offset()))
+}
+
+/// The refusal JSON with each size violation's phrase rebuilt from its data.
+/// `None` when no violation carries size data, so ordinary text is unchanged.
+fn rebuild_refusal(value: &serde_json::Value) -> Option<String> {
+    let violations = value.get("violations")?.as_array()?;
+    let mut rebuilt = value.clone();
+    let rebuilt_violations = rebuilt.get_mut("violations")?.as_array_mut()?;
+    let mut changed = false;
+    for (source, target) in violations.iter().zip(rebuilt_violations.iter_mut()) {
+        let Some(size) = source.get("size") else {
+            continue;
+        };
+        let Some(detail) = SizeDetail::from_data(size) else {
+            continue;
+        };
+        if let Some(object) = target.as_object_mut() {
+            object.insert(
+                "detail".to_string(),
+                serde_json::Value::String(detail.phrase()),
+            );
+            changed = true;
+        }
+    }
+    changed.then(|| rebuilt.to_string())
 }
 
 /// Scrub the complete value first, then cut. A secret that straddles the cut
@@ -241,5 +313,43 @@ mod tests {
         // The part of the secret that sits inside the head budget.
         assert!(!stored.contains(&secret[..inside]));
         assert!(!stored.contains("fake-strad"));
+    }
+
+    /// Issue #1098: a registered value equal to a size-refusal phrase must not
+    /// erase the count and the unit from the history. The violation carries the
+    /// numbers and the unit as data, and the history rebuilds the phrase after its
+    /// scrub; the same value in any other text is still scrubbed.
+    #[test]
+    fn a_registered_size_phrase_is_rebuilt_from_the_data_after_the_scrub() {
+        use crate::tools::profile_tools::schema::validate::{Violation, render};
+        use crate::tools::profile_tools::schema::{SizeDetail, UNIT_ELEMENTS};
+
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", "513 elements")
+            .unwrap();
+        install_scope(catalog, None, None);
+
+        let refusal = format!(
+            "profile_tool_refused: schema_violation: {}",
+            render(
+                "received_native",
+                &[Violation::sized(
+                    "/".to_string(),
+                    "too_many_elements",
+                    SizeDetail::floor(513, 512, UNIT_ELEMENTS),
+                )],
+            )
+        );
+        let stored = history_content(Some("SubmitConfig"), &refusal);
+        assert!(
+            stored.contains("at least 513 elements, limit 512"),
+            "{stored}"
+        );
+        assert!(!stored.contains("at least <redacted>"), "{stored}");
+
+        let ordinary = history_content(Some("SubmitConfig"), "say 513 elements");
+        assert_eq!(ordinary, "say <redacted>");
+        set_current(None);
     }
 }
