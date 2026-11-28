@@ -1,0 +1,99 @@
+{
+  "issue": "#1104",
+  "event": "provider_turn_duration",
+  "event_field": "provider_finish_reason",
+  "event_field_native": "provider_native_finish_reason",
+  "synthesized_field": "finish_reason",
+  "synthesized_value": "stop",
+  "note": "The provider's own finish reason, recorded beside the synthesized finish_reason CommandAgent writes. Every body here is synthetic and served from a loopback stand-in on 127.0.0.1; no case reaches a real provider. An unreported value leaves the field absent, never null and never a made-up word.",
+  "cases": [
+    {
+      "id": "chat-tool-call",
+      "kind": "synthetic",
+      "api": "chat_completions",
+      "shape": "tool_call",
+      "provider_finish_reason": "tool_calls",
+      "provider_native_finish_reason": "tool_use",
+      "expected_provider_finish_reason": "tool_calls",
+      "expected_provider_native_finish_reason": "tool_use",
+      "expected_synthesized_finish_reason": "stop"
+    },
+    {
+      "id": "chat-length",
+      "kind": "synthetic",
+      "api": "chat_completions",
+      "shape": "length",
+      "provider_finish_reason": "length",
+      "provider_native_finish_reason": null,
+      "expected_provider_finish_reason": "length",
+      "expected_provider_native_finish_reason": null,
+      "expected_synthesized_finish_reason": "stop"
+    },
+    {
+      "id": "chat-stop",
+      "kind": "synthetic",
+      "api": "chat_completions",
+      "shape": "stop",
+      "provider_finish_reason": "stop",
+      "provider_native_finish_reason": null,
+      "expected_provider_finish_reason": "stop",
+      "expected_provider_native_finish_reason": null,
+      "expected_synthesized_finish_reason": "stop"
+    },
+    {
+      "id": "chat-unreported",
+      "kind": "synthetic",
+      "api": "chat_completions",
+      "shape": "unreported",
+      "provider_finish_reason": null,
+      "provider_native_finish_reason": null,
+      "expected_provider_finish_reason": null,
+      "expected_provider_native_finish_reason": null,
+      "expected_synthesized_finish_reason": "stop"
+    },
+    {
+      "id": "responses-tool-call",
+      "kind": "synthetic",
+      "api": "responses",
+      "shape": "tool_call",
+      "provider_finish_reason": "tool_calls",
+      "provider_native_finish_reason": "tool_use",
+      "expected_provider_finish_reason": "tool_calls",
+      "expected_provider_native_finish_reason": "tool_use",
+      "expected_synthesized_finish_reason": "stop"
+    },
+    {
+      "id": "responses-length",
+      "kind": "synthetic",
+      "api": "responses",
+      "shape": "length",
+      "provider_finish_reason": "length",
+      "provider_native_finish_reason": null,
+      "expected_provider_finish_reason": "length",
+      "expected_provider_native_finish_reason": null,
+      "expected_synthesized_finish_reason": "stop"
+    },
+    {
+      "id": "responses-stop",
+      "kind": "synthetic",
+      "api": "responses",
+      "shape": "stop",
+      "provider_finish_reason": "stop",
+      "provider_native_finish_reason": null,
+      "expected_provider_finish_reason": "stop",
+      "expected_provider_native_finish_reason": null,
+      "expected_synthesized_finish_reason": "stop"
+    },
+    {
+      "id": "responses-unreported",
+      "kind": "synthetic",
+      "api": "responses",
+      "shape": "unreported",
+      "provider_finish_reason": null,
+      "provider_native_finish_reason": null,
+      "expected_provider_finish_reason": null,
+      "expected_provider_native_finish_reason": null,
+      "expected_synthesized_finish_reason": "stop"
+    }
+  ]
+}

@@ -37,6 +37,11 @@ const FIXTURE: &str = include_str!("corpus/apps/output-limit-feedback/fixtures/e
 const MODEL: &str = "compatible-model-958";
 const EVENT: &str = "output_limit_feedback";
 const REASONING_FIELD: &str = "provider_reasoning_tokens";
+/// Issue #1104: the finish reason the provider itself reported, additive on
+/// `provider_turn_duration` beside the synthesized `finish_reason`.
+const PROVIDER_FINISH_REASON_FIELD: &str = "provider_finish_reason";
+/// Issue #1104: the provider's own native finish reason; no fake here sends one.
+const PROVIDER_NATIVE_FINISH_REASON_FIELD: &str = "provider_native_finish_reason";
 
 /// Event numbers the digest does not compare: wall-clock values and the
 /// prompt-size estimates, which count the system prompt that names the
@@ -403,7 +408,8 @@ impl Trace {
     }
 
     /// The events without the new event and with the newly reported
-    /// reasoning count left out of `provider_turn_duration`.
+    /// reasoning count and provider finish reason left out of
+    /// `provider_turn_duration`.
     fn events_as_at_base(&self) -> Vec<Value> {
         self.events
             .iter()
@@ -411,7 +417,12 @@ impl Trace {
             .map(|event| {
                 let mut event = event.clone();
                 if event["event"] == "provider_turn_duration" {
-                    event.as_object_mut().unwrap().remove(REASONING_FIELD);
+                    let object = event.as_object_mut().unwrap();
+                    object.remove(REASONING_FIELD);
+                    // Issue #1104: the provider-reported finish reason, additive and only when
+                    // reported; the synthesized `finish_reason` is untouched.
+                    object.remove(PROVIDER_FINISH_REASON_FIELD);
+                    object.remove(PROVIDER_NATIVE_FINISH_REASON_FIELD);
                 }
                 event
             })
@@ -586,10 +597,21 @@ fn check(id: &str) {
     for (index, turn) in turns.iter().enumerate() {
         // A body that fails to parse (`fails`) and a request beyond the
         // script have no metadata.
-        let want = script
-            .get(index)
-            .filter(|step| step["fails"] != true)
-            .and_then(kept_reasoning);
+        let step = script.get(index).filter(|step| step["fails"] != true);
+        // Issue #1104: every parsed reply here reports `finish_reason: "stop"`, and none sends a
+        // native one; a step that fails to parse reports nothing, so the field is absent.
+        let want_finish = step.map(|_| "stop");
+        assert_eq!(
+            turn.get(PROVIDER_FINISH_REASON_FIELD)
+                .and_then(|value| value.as_str()),
+            want_finish,
+            "{id}: turn {index} provider finish reason"
+        );
+        assert!(
+            turn.get(PROVIDER_NATIVE_FINISH_REASON_FIELD).is_none(),
+            "{id}: turn {index} a fake sent no native finish reason"
+        );
+        let want = step.and_then(kept_reasoning);
         assert_eq!(
             turn.get(REASONING_FIELD)
                 .map(|value| value.as_u64().unwrap()),

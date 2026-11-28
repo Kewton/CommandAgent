@@ -3318,6 +3318,45 @@ mod billed_cost_telemetry_tests {
         }
     }
 
+    /// Issue #1104: `provider_finish_reason` and `provider_native_finish_reason`
+    /// are additive on `provider_turn_duration`. Before a byte comparison with
+    /// the base recording, assert that a turn line carries exactly the finish
+    /// reason its fake reported (always `"stop"` here; no fake sends a native
+    /// one); then remove that member by its exact name so every other byte still
+    /// compares. Another event line is returned unchanged.
+    fn without_provider_finish_reasons(line: &str) -> String {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return line.to_string();
+        };
+        if value["event"] != "provider_turn_duration" {
+            return line.to_string();
+        }
+        assert_eq!(
+            value.get("provider_finish_reason").and_then(Value::as_str),
+            Some("stop"),
+            "{line}"
+        );
+        assert!(
+            value.get("provider_native_finish_reason").is_none(),
+            "{line}"
+        );
+        // The provider's value as its own JSON token, e.g. `"stop"`.
+        let member = format!(
+            "\"provider_finish_reason\":{}",
+            value["provider_finish_reason"]
+        );
+        assert_eq!(line.matches(&member).count(), 1, "{line}");
+        let leading = format!("{member},");
+        let trailing = format!(",{member}");
+        let removed = if line.contains(&leading) {
+            line.replacen(&leading, "", 1)
+        } else {
+            line.replacen(&trailing, "", 1)
+        };
+        assert!(!removed.contains("\"provider_finish_reason\""), "{removed}");
+        removed
+    }
+
     fn assert_no_credential_sent(heads: &[String], turns: usize) {
         assert_eq!(heads.len(), turns, "one request per turn: {heads:?}");
         for head in heads {
@@ -3353,7 +3392,7 @@ mod billed_cost_telemetry_tests {
                 let expected = case["expected_provider_billed_cost_usd"].as_str();
                 for (index, line) in pair.iter().enumerate() {
                     let label = format!("{path:?} {id} event {index}");
-                    let line = normalize(line);
+                    let line = without_provider_finish_reasons(&normalize(line));
                     let base_line = base[id][index]
                         .as_str()
                         .unwrap_or_else(|| panic!("{label}: no base line"));
@@ -3428,7 +3467,7 @@ mod billed_cost_telemetry_tests {
                 let id = case["id"].as_str().unwrap();
                 assert!(case["expected_provider_billed_cost_usd"].is_null(), "{id}");
                 for (index, line) in pair.iter().enumerate() {
-                    let line = normalize(line).replace(
+                    let line = without_provider_finish_reasons(&normalize(line)).replace(
                         &format!("\"model\":\"{OVERLAP_MODEL}\""),
                         &format!("\"model\":\"{MODEL}\""),
                     );

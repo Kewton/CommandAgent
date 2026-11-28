@@ -1139,8 +1139,9 @@ fn ac8_a_sum_over_turn_events_alone_counts_each_reported_write_once() {
 /// The base's record is `tests/corpus/apps/responses-run-budget/fixtures/off-golden.json`, written
 /// by [`off_control::records_the_off_golden`] in a git-archive copy of ff920681 (see that corpus's
 /// `source-manifest.json`). The only differences allowed are the values named in
-/// [`off_control::NORMALIZED`], each shown to vary between two runs of the base, and the three new
-/// event fields, removed by their exact names before an event line is compared.
+/// [`off_control::NORMALIZED`], each shown to vary between two runs of the base, and the new
+/// event fields named in [`off_control::NEW_FIELDS`], removed by their exact names before an
+/// event line is compared.
 mod off_control {
     use std::collections::{BTreeMap, VecDeque};
 
@@ -1148,10 +1149,15 @@ mod off_control {
 
     pub(super) const GOLDEN: &str =
         "tests/corpus/apps/responses-run-budget/fixtures/off-golden.json";
-    pub(super) const NEW_FIELDS: [&str; 3] = [
+    /// The additive fields a compared event line may carry beyond the base record, removed by
+    /// their exact names: #1006's three cache-write fields and #1104's two provider-reported
+    /// finish reasons. Every other field, line, and order stays byte-identical.
+    pub(super) const NEW_FIELDS: [&str; 5] = [
         "provider_cache_write_input_tokens",
         "provider_cache_write_input_tokens_30m",
         "provider_cache_write_input_tokens_12h",
+        "provider_finish_reason",
+        "provider_native_finish_reason",
     ];
     /// What differs between two runs of the base itself, and the build's own identity, and only
     /// that. Each is listed with its evidence in the corpus's `source-manifest.json`.
@@ -1538,7 +1544,7 @@ mod off_control {
         paths().iter().map(record).collect()
     }
 
-    /// An event line with the three new names taken out, by those exact names only.
+    /// An event line with the new names taken out, by those exact names only.
     pub(super) fn without_new_fields(line: &str) -> String {
         let mut value: Value = serde_json::from_str(line).unwrap();
         if let Some(object) = value.as_object_mut() {
@@ -1547,6 +1553,45 @@ mod off_control {
             }
         }
         value.to_string()
+    }
+
+    /// Issue #1104: the value each off path's fake reports as its finish reason, before the two
+    /// names are removed for the base comparison. `None` is a turn whose reply reported none: the
+    /// Responses bodies here omit `finish_reason`, and the direct path (the proxy closes every
+    /// CONNECT) has no parsed response at all. Every turn's `provider_native_finish_reason` is
+    /// unreported here because no fake sends one.
+    pub(super) fn expected_provider_finish_reason(id: &str) -> Option<&'static str> {
+        match id {
+            "chat-ordinary-reply" => Some("stop"),
+            _ => None,
+        }
+    }
+
+    /// Asserts, on the run's own event lines and before any name is removed, that each
+    /// `provider_turn_duration` carries exactly the finish reason its fake reported: present with
+    /// that value when reported, absent when not, and `provider_native_finish_reason` absent.
+    pub(super) fn assert_provider_finish_reasons(id: &str, path: &Value) {
+        let expected = expected_provider_finish_reason(id);
+        let mut turns = 0;
+        for line in path["events"].as_array().unwrap() {
+            let Ok(event) = serde_json::from_str::<Value>(line.as_str().unwrap()) else {
+                continue;
+            };
+            if event["event"] != "provider_turn_duration" {
+                continue;
+            }
+            turns += 1;
+            assert_eq!(
+                event.get("provider_finish_reason").and_then(Value::as_str),
+                expected,
+                "{id}: {event}"
+            );
+            assert!(
+                event.get("provider_native_finish_reason").is_none(),
+                "{id}: a fake sent no native finish reason: {event}"
+            );
+        }
+        assert!(turns > 0, "{id}: no provider_turn_duration line");
     }
 
     /// The first place, in key order, where `now` is not `base`: its path from `at` and both
@@ -1688,6 +1733,9 @@ fn ac7_with_no_wallet_a_run_is_what_the_base_recorded() {
     let mut found = Vec::new();
     let mut new_field_lines = 0;
     for (base, now) in paths.iter().zip(&current) {
+        // Issue #1104: before the two provider fields are removed for the byte comparison, each
+        // turn carries the value its fake reported (or no field when none was reported).
+        off_control::assert_provider_finish_reasons(now["id"].as_str().unwrap(), now);
         found.extend(off_control::differences(base, now));
         assert_eq!(now["ledger_files"], json!(0), "no ledger with no wallet");
         new_field_lines += now["events"]
@@ -1784,7 +1832,7 @@ fn ac7_the_off_comparison_sees_every_other_change() {
             "{name}"
         );
     }
-    // Only the three exact names come out.
+    // Only the exact new names come out.
     let mut current = base.clone();
     let mut event: Value = serde_json::from_str(&line(&current, last)).unwrap();
     for key in off_control::NEW_FIELDS {

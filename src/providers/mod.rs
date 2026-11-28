@@ -54,6 +54,16 @@ pub struct ProviderResponseMetadata {
     /// When the amount text equals or contains a registered secret value, both
     /// events leave the field out, exactly as for an unreported amount.
     pub billed_cost_usd: Option<BilledCostUsd>,
+    /// The finish reason the provider itself reported for this response (Issue #1104), kept
+    /// separate from the `finish_reason` CommandAgent synthesizes. `None` means the provider
+    /// reported none. The turn's `provider_turn_duration` carries it as
+    /// `provider_finish_reason`; the synthesized `finish_reason` stays as it was.
+    pub finish_reason: Option<String>,
+    /// The provider's own native finish reason, when it reports one (Issue #1104; e.g. a
+    /// Chat Completions `native_finish_reason` such as `tool_use`). `None` means none was
+    /// reported. The turn's `provider_turn_duration` carries it as
+    /// `provider_native_finish_reason`.
+    pub native_finish_reason: Option<String>,
     /// The cache write this response reported, validated by the reader the wallet shares (Issue
     /// #1006). `None` is not reported or not valid, never zero. The `provider_response` event of
     /// the response carries it as the three `provider_cache_write_input_tokens*` fields; the

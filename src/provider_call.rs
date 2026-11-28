@@ -1336,6 +1336,15 @@ fn emit_provider_turn_duration(config: &Config, telemetry: ProviderTurnTelemetry
         if metadata.total_tokens.is_some() {
             value["provider_total_tokens"] = json!(metadata.total_tokens);
         }
+        // Issue #1104: the finish reason the provider itself reported, additive and only when
+        // reported, beside the synthesized `finish_reason` above which never changes. A provider
+        // that reports none leaves both names absent, as before.
+        if metadata.finish_reason.is_some() {
+            value["provider_finish_reason"] = json!(metadata.finish_reason);
+        }
+        if metadata.native_finish_reason.is_some() {
+            value["provider_native_finish_reason"] = json!(metadata.native_finish_reason);
+        }
         // Issue #947: the provider-reported billed amount, additive and only
         // when reported, as a JSON string of the decimal text the provider
         // sent (e.g. "0.012345"); an aggregator reads it as a decimal, never

@@ -202,9 +202,33 @@ impl Normalize<'_> {
     }
 
     fn event(&self, line: &str) -> String {
+        self.event_inner(line, None)
+    }
+
+    /// Issue #1104: a `provider_turn_duration` line. Asserts, before any name is removed, that it
+    /// carries exactly the finish reason its fake reported (or the field is absent when none was
+    /// reported, and `provider_native_finish_reason` is always absent because no fake sends one);
+    /// then, when the record is normalized, removes those two names by their exact names so the
+    /// rest of the line still compares byte for byte with the v0.1.0 record.
+    fn turn_event(&self, line: &str, expected: Option<&'static str>) -> String {
+        self.event_inner(line, Some(expected))
+    }
+
+    fn event_inner(&self, line: &str, turn: Option<Option<&'static str>>) -> String {
         let Ok(mut value) = serde_json::from_str::<Value>(line) else {
             return format!("<NOT JSON> {}", self.text(line));
         };
+        if let Some(expected) = turn {
+            assert_eq!(
+                value.get("provider_finish_reason").and_then(Value::as_str),
+                expected,
+                "a turn's provider finish reason differs from its fake: {line}"
+            );
+            assert!(
+                value.get("provider_native_finish_reason").is_none(),
+                "a fake sent no native finish reason: {line}"
+            );
+        }
         if self.on {
             Self::value(&mut value);
             let sandbox = value["event"] == "bash_sandbox_status";
@@ -214,6 +238,11 @@ impl Normalize<'_> {
                     .is_some_and(|name| named(SANDBOX_BACKENDS, name))
             {
                 *backend = json!("<SANDBOX_BACKEND>");
+            }
+            if turn.is_some() {
+                let object = value.as_object_mut().unwrap();
+                object.remove("provider_finish_reason");
+                object.remove("provider_native_finish_reason");
             }
         }
         self.text(&value.to_string())
@@ -231,6 +260,21 @@ impl Normalize<'_> {
         value["pid"] = json!("<PID>");
         value["run_id"] = json!("<RUN>");
         self.text(&value.to_string())
+    }
+}
+
+/// Issue #1104: each path's `provider_turn_duration` lines in order, as the finish reason its
+/// fake reported. `None` is a turn whose reply reported none: the client-error path's 400 body
+/// never parses, so the provider reported nothing and the synthesized reason stays `error`. No
+/// fake sends a `native_finish_reason`, so that field is absent on every turn here.
+fn expected_turn_finish_reasons(id: &str) -> &'static [Option<&'static str>] {
+    match id {
+        "compatible-chat-tool-call" | "lm-studio-chat-tool-call" => {
+            &[Some("tool_calls"), Some("stop")]
+        }
+        "compatible-chat-retry" | "compatible-chat-ordinary-reply" => &[Some("stop")],
+        "compatible-chat-client-error" => &[None],
+        other => panic!("no expected finish reasons for {other}"),
     }
 }
 
@@ -281,7 +325,29 @@ fn record(id: &str, provider: &str, replies: Replies, retries: &str, on: bool) -
         .map(|(line, body)| json!({"line": line, "body": n.text(&body)}))
         .collect();
     let events = std::fs::read_to_string(base.join("events.jsonl")).unwrap_or_default();
-    let events: Vec<String> = events.lines().map(|line| n.event(line)).collect();
+    let expected_turns = expected_turn_finish_reasons(id);
+    let mut turn = 0;
+    let events: Vec<String> = events
+        .lines()
+        .map(|line| {
+            let is_turn = serde_json::from_str::<Value>(line)
+                .is_ok_and(|value| value["event"] == "provider_turn_duration");
+            if !is_turn {
+                return n.event(line);
+            }
+            let expected = expected_turns
+                .get(turn)
+                .copied()
+                .unwrap_or_else(|| panic!("{id}: an unscripted provider turn"));
+            turn += 1;
+            n.turn_event(line, expected)
+        })
+        .collect();
+    assert_eq!(
+        turn,
+        expected_turns.len(),
+        "{id}: the turns this run recorded differ from its fakes"
+    );
     let artifacts: BTreeMap<String, String> = (files_under(&base.join("workspace")).into_iter())
         .map(|(name, content)| (name.clone(), n.file(&name, content)))
         .collect();
