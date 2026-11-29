@@ -68,11 +68,22 @@ impl ConversationMessage {
     /// handoff is replaced on every provider call and taken once here, so no
     /// other reply's carry is ever attached; a message built with none (any
     /// caller outside a replied turn, and every test) carries none.
+    /// The assistant message of a reply. It carries the reasoning that only the
+    /// reply with this content and these call ids owns (Issue #1103 (1)); the
+    /// carry is keyed to the reply, so an unrelated assistant message built
+    /// right after a reply has a different key and receives nothing. A message
+    /// built with no matching reply carries none.
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
-        match crate::providers::reasoning_replay::take_handed_off() {
-            Some(reasoning) => Self::assistant_with_reasoning(content, tool_calls, reasoning),
-            None => Self::assistant_with_reasoning(content, tool_calls, Default::default()),
-        }
+        let content = content.into();
+        let key = crate::providers::reasoning_replay::reply_key(&content, &tool_calls);
+        let reasoning = crate::providers::reasoning_replay::take_owned_by(&key).unwrap_or_default();
+        Self::assistant_with_reasoning(content, tool_calls, reasoning)
+    }
+
+    /// [`Self::assistant`] for a reply, which is the same message the loop
+    /// stores: the reply's content, its calls, and the carry it owns.
+    pub fn assistant_for_reply(reply: &crate::providers::AssistantReply) -> Self {
+        Self::assistant(reply.content.clone(), reply.tool_calls.clone())
     }
 
     /// The assistant message of a reply, carrying that reply's own reasoning

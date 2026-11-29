@@ -196,6 +196,13 @@ impl LmStudioClient {
         self
     }
 
+    /// The client's events path, for a test that reads the events it emits.
+    #[cfg(test)]
+    pub(crate) fn with_events_path_for_test(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.eval_events_path = path;
+        self
+    }
+
     pub(crate) fn new(
         base_url: String,
         api_token: Option<String>,
@@ -297,6 +304,33 @@ impl LmStudioClient {
         tools: &[ToolSpec],
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        // Issue #1103 (7): replay and a provider-billed wallet cannot both be on
+        // for this route. On the wallet path the request body is re-serialized
+        // from a Value, which would lose a replayed block's exact bytes, so the
+        // combination is refused here — before the body is built, before any
+        // reservation, and before any HTTP. The refusal is the usual provider
+        // error, with a fixed reason that never names a value.
+        if self.replay_reasoning && self.run_budget.is_some() {
+            let api = "chat_completions";
+            let reason = "compatible_reasoning_replay_with_run_budget";
+            eval_events::emit(
+                self.eval_events_path.as_deref(),
+                json!({
+                    "event": "provider_error",
+                    "provider": self.kind.label(),
+                    "model": model,
+                    "api": api,
+                    "error_kind": "unsupported_combination",
+                    "reason": reason,
+                    "replay_reasoning": true,
+                    "run_budget": true,
+                }),
+            );
+            anyhow::bail!(
+                "{reason}: compatible reasoning replay is not supported together with a run budget on the Chat Completions route; unset {} or run without a wallet",
+                super::reasoning_replay::REPLAY_ENV
+            );
+        }
         let body = match self.reasoning_effort {
             Some(effort) => openai_chat_completions::build_lm_studio_request_with_effort(
                 model,
@@ -349,7 +383,7 @@ impl LmStudioClient {
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
                 let record = if self.replay_reasoning {
-                    Some(self.capture_reasoning(&body))
+                    Some(self.capture_reasoning(&body, &reply))
                 } else {
                     None
                 };
@@ -419,11 +453,20 @@ impl LmStudioClient {
     /// reach another turn, and a client without replay hands off nothing. A
     /// block the scrub would rewrite is dropped here and again before the send,
     /// and only a counted type is recorded; the text reaches no event or trace.
-    fn capture_reasoning(&self, body: &str) -> super::reasoning_replay::ReplayRecord {
+    fn capture_reasoning(
+        &self,
+        body: &str,
+        reply: &AssistantReply,
+    ) -> super::reasoning_replay::ReplayRecord {
         let carry = super::reasoning_replay::carry_from_body(body);
         let (kept, record) =
             super::reasoning_replay::ReplayRecord::of_scrubbed(&carry, &self.reasoning_scrubber());
-        crate::providers::reasoning_replay::hand_off(kept);
+        // The carry is owned by this reply, keyed by its own content and call
+        // ids; only the message built for this reply can take it (Issue #1103 (1)).
+        crate::providers::reasoning_replay::own_by_reply(
+            crate::providers::reasoning_replay::reply_key(&reply.content, &reply.tool_calls),
+            kept,
+        );
         record
     }
 
@@ -1997,6 +2040,50 @@ mod run_budget_tests {
             assert_eq!(first.finish().len(), 1, "{status}");
             assert_eq!(target.finish()[0].body, b"control-976", "{status}");
         }
+    }
+
+    /// Issue #1103 (7): replay and a run budget together are refused at the Chat
+    /// Completions entry — before the body is built, before any reservation, and
+    /// before any HTTP. The fake listener is never reached; the fixed reason is
+    /// on the usual `provider_error` event.
+    #[test]
+    fn replay_with_a_run_budget_is_refused_before_any_request() {
+        let world = World::new();
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let config = world.config(&fake.url(), Some(world.handle.clone()));
+        let mut client = world.client_of(&config).with_replay_reasoning(true);
+
+        let error = world.say_hello(&mut client).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("compatible_reasoning_replay_with_run_budget"),
+            "{text}"
+        );
+        // Nothing was reserved, and nothing was sent.
+        assert_eq!(world.sends(), 0);
+        assert_eq!(fake.finish().len(), 0);
+
+        // The refusal event is the usual provider_error, with the fixed reason
+        // and the two facts, through the client's own events path.
+        let events_path = world.workspace.join("refusal-events.jsonl");
+        let mut client = client
+            .with_replay_reasoning(true)
+            .with_events_path_for_test(Some(events_path.clone()));
+        let _ = world.say_hello(&mut client);
+        let events = std::fs::read_to_string(&events_path).unwrap_or_default();
+        let line = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "provider_error")
+            .expect("a provider_error was recorded");
+        assert_eq!(line["error_kind"], "unsupported_combination");
+        assert_eq!(
+            line["reason"],
+            "compatible_reasoning_replay_with_run_budget"
+        );
+        assert_eq!(line["replay_reasoning"], true);
+        assert_eq!(line["run_budget"], true);
+        assert_eq!(line["api"], "chat_completions");
     }
 
     /// What is consumed is the larger, and what was billed stays what was billed.

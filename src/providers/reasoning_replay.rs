@@ -211,6 +211,17 @@ pub(crate) fn carry_from_body(body: &str) -> ReasoningCarry {
             }
         };
     }
+    // A repeated `reasoning_details` is not an absent one: a strict decode keeps
+    // one value and the raw text carries several, so which is "the" reasoning is
+    // not knowable. It does not fall back to a string member (Issue #1103 (2)).
+    if matches!(
+        serde_json::from_str::<Members<'_>>(message.get())
+            .ok()
+            .map(|members| members.get(DETAILS_KEY)),
+        Some(Member::Repeated)
+    ) {
+        return ReasoningCarry::default();
+    }
     // Absent `reasoning_details`: a bare string under its own member name.
     let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let message_value = parsed
@@ -447,10 +458,17 @@ pub(crate) fn without_scrubbed_blocks(
             if probe == Value::String(text.clone()) {
                 (carry.clone(), Vec::new())
             } else {
-                (
-                    ReasoningCarry { shape: None },
-                    vec![ReasoningShape::text_type().to_string()],
-                )
+                // A dropped fallback string is classified by the same rule as a
+                // dropped block: its fixed type, or `unknown` when a registered
+                // value would rewrite that name (Issue #1103 (6)).
+                let mut name = Value::String(ReasoningShape::text_type().to_string());
+                scrub(&mut name);
+                let counted = if name == Value::String(ReasoningShape::text_type().to_string()) {
+                    ReasoningShape::text_type().to_string()
+                } else {
+                    UNKNOWN_TYPE.to_string()
+                };
+                (ReasoningCarry { shape: None }, vec![counted])
             }
         }
     }
@@ -625,28 +643,64 @@ impl ReplayRecord {
     }
 }
 
+/// What identifies the reply a carry belongs to: the reply's visible text and
+/// its tool-call ids. A provider's call ids are unique, so an entry can only be
+/// read for the very reply it was recorded with.
+pub(crate) type ReplyKey = (String, Vec<String>);
+
+/// The key of a reply, from the parts a stored message is built from.
+pub(crate) fn reply_key(content: &str, tool_calls: &[crate::state::ToolCall]) -> ReplyKey {
+    (
+        content.to_string(),
+        tool_calls.iter().map(|call| call.id.clone()).collect(),
+    )
+}
+
+/// The carry of the one reply last parsed, with the identity it belongs to.
+///
+/// The carry is owned by that reply and by no other: it is handed on with the
+/// reply's key, and only a message built for that same key can take it. An
+/// unrelated assistant message built right after a reply has a different key,
+/// so it receives nothing (Issue #1103 (1)). It is not a process-wide table of
+/// many replies, and not a bare thread slot that any message could drain.
+struct OwnedCarry {
+    key: ReplyKey,
+    carry: ReasoningCarry,
+}
+
 thread_local! {
-    /// The carry of the reply just parsed, on the thread that read it, for the
-    /// assistant message the loop stores next for that same call (Issue #1103).
-    ///
-    /// It is per call, not a process-wide table: the provider call runs on its
-    /// own worker thread and returns the reply to the thread that stores the
-    /// message, so a carry written on a worker is moved to the caller before it
-    /// is read. Every call replaces the slot, so no earlier reply's carry can be
-    /// read for a later one.
-    static HANDOFF: std::cell::RefCell<Option<ReasoningCarry>> =
-        const { std::cell::RefCell::new(None) };
+    static OWNED: std::cell::RefCell<Option<OwnedCarry>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Put `carry` in the slot of the calling thread, replacing whatever call last
-/// wrote one.
-pub(crate) fn hand_off(carry: ReasoningCarry) {
-    HANDOFF.with(|slot| *slot.borrow_mut() = Some(carry));
+/// The carry the worker holds, regardless of its key, taken whole. The worker
+/// hands it to the caller with the reply; the caller keys it to that reply.
+pub(crate) fn take_owned_carry() -> Option<ReasoningCarry> {
+    OWNED
+        .with(|slot| slot.borrow_mut().take())
+        .map(|owned| owned.carry)
 }
 
-/// Take the carry the thread holds, if any, leaving the slot empty.
-pub(crate) fn take_handed_off() -> Option<ReasoningCarry> {
-    HANDOFF.with(|slot| slot.borrow_mut().take())
+/// Give `carry` to the reply with `key`, replacing whatever reply last owned one.
+pub(crate) fn own_by_reply(key: ReplyKey, carry: ReasoningCarry) {
+    OWNED.with(|slot| *slot.borrow_mut() = Some(OwnedCarry { key, carry }));
+}
+
+/// The carry of the reply with `key`, taken so it is read exactly once. `None`
+/// when the last reply was a different one, so an unrelated message takes none.
+pub(crate) fn take_owned_by(key: &ReplyKey) -> Option<ReasoningCarry> {
+    OWNED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_ref() {
+            Some(owned) if owned.key == *key => slot.take().map(|owned| owned.carry),
+            _ => None,
+        }
+    })
+}
+
+/// Drop whatever reply owns a carry. Used when a reply did not survive, so a
+/// failed turn can never lend its carry to a later message.
+pub(crate) fn forget_owned() {
+    OWNED.with(|slot| *slot.borrow_mut() = None);
 }
 
 #[cfg(test)]
@@ -888,6 +942,67 @@ mod tests {
     }
 
     #[test]
+    fn an_unrelated_assistant_message_after_a_reply_takes_no_carry() {
+        // The carry belongs to the reply with this key; a different message
+        // built right after it takes nothing (Issue #1103 (1)).
+        let carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(r#"{"type":"reasoning.text","text":"t"}"#).unwrap(),
+            ])),
+        };
+        let key = reply_key("the reply", &[]);
+        own_by_reply(key.clone(), carry.clone());
+        assert!(
+            crate::state::ConversationMessage::assistant("unrelated", Vec::new())
+                .reasoning
+                .is_empty(),
+            "an unrelated message takes no carry"
+        );
+        // The reply's own message still takes it, once.
+        assert_eq!(
+            crate::state::ConversationMessage::assistant("the reply", Vec::new()).reasoning,
+            carry
+        );
+        assert!(
+            crate::state::ConversationMessage::assistant("the reply", Vec::new())
+                .reasoning
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn two_null_details_members_do_not_fall_back() {
+        let body = r#"{"choices":[{"message":{"reasoning_details":null,"reasoning_details":null,"reasoning":"r"}}]}"#;
+        assert!(
+            carry_from_body(body).is_empty(),
+            "a repeated member is not absent"
+        );
+    }
+
+    #[test]
+    fn a_dropped_fallback_string_is_counted_by_a_known_or_unknown_type() {
+        // A fallback string that a value would rewrite is dropped, and its
+        // recorded type is the fixed reasoning.text, never a marker or a
+        // free-form type (Issue #1103 (6)).
+        let carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Text {
+                field: "reasoning".to_string(),
+                text: "fake-reasoning-secret-1103".to_string(),
+            }),
+        };
+        let scrub = |value: &mut Value| {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog.register("fake-reasoning-secret-1103");
+            catalog.scrub_value_free(value);
+        };
+        let (kept, record) = ReplayRecord::of_scrubbed(&carry, &scrub);
+        assert!(kept.is_empty());
+        assert_eq!(record.dropped_types, vec!["reasoning.text"]);
+        assert!(!format!("{record:?}").contains("redacted"));
+        assert!(!format!("{record:?}").contains("fake-reasoning-secret-1103"));
+    }
+
+    #[test]
     fn a_present_but_null_details_does_not_fall_back() {
         let carry = carry_from_body(
             r#"{"choices":[{"message":{"reasoning_details":null,"reasoning":"r"}}]}"#,
@@ -910,6 +1025,29 @@ mod tests {
         assert_eq!(text.matches("\"messages\"").count(), 1, "{text}");
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_fallback_dropped_type_equal_to_a_value_is_unknown() {
+        // A value equal to the fixed type name: the recorded type must not be a
+        // redaction marker or the name itself (Issue #1103 (6)).
+        let carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Text {
+                field: "reasoning".to_string(),
+                text: "fake-reasoning-secret-1103".to_string(),
+            }),
+        };
+        let scrub = |value: &mut Value| {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            let _ = catalog.register_credential("FAKE", "reasoning.text");
+            catalog.register("fake-reasoning-secret-1103");
+            catalog.scrub_value_free(value);
+        };
+        let (kept, record) = ReplayRecord::of_scrubbed(&carry, &scrub);
+        assert!(kept.is_empty());
+        assert_eq!(record.dropped_types, vec![UNKNOWN_TYPE]);
+        assert!(!format!("{record:?}").contains("redacted"));
+        assert!(!format!("{record:?}").contains("reasoning.text"));
     }
 
     #[test]

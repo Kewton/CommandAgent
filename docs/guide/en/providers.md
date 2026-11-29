@@ -274,6 +274,15 @@ Scope:
 - It applies to **Chat Completions only**. The Responses path is unaffected.
 - Each turn is **non-streaming**, like every other turn of this transport.
 
+Replay and a **provider-billed run budget (wallet)** cannot both be on for this
+route. On the wallet path the request body is re-serialized before it is
+reserved and sent, which would lose a replayed block's exact bytes, so the
+combination is refused at the Chat Completions entry — before the body is built,
+before any reservation, and before any request — with the usual `provider_error`
+event (`error_kind: "unsupported_combination"`,
+`reason: "compatible_reasoning_replay_with_run_budget"`). Unset the replay
+setting or run without a wallet.
+
 Replay and a reasoning effort are independent: a non-`none` value of
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` (or a preset's value) is sent
 together with the replayed blocks, and `none` keeps working as before.

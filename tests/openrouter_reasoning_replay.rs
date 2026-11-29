@@ -256,7 +256,9 @@ fn turn(
     let reply = outcome
         .result
         .unwrap_or_else(|error| panic!("turn failed: {error:#}"));
-    let stored = ConversationMessage::assistant(reply.content.clone(), reply.tool_calls.clone());
+    // The loop's own constructor for a reply's assistant message: it takes the
+    // carry that only this reply owns.
+    let stored = ConversationMessage::assistant_for_reply(&reply);
     (reply, stored)
 }
 
@@ -384,6 +386,41 @@ fn a_replay_off_client_never_picks_up_another_clients_carry() {
     );
     // And the on client's earlier carry never reached that body.
     assert!(!String::from_utf8_lossy(&requests[2].body).contains("reasoning"));
+}
+
+/// Issue #1103 (1): the generic openai-compatible client's real send, with
+/// replay off, is the body the base code (61e590bf) built for the same input —
+/// compared against the fixture that was written from that code, byte for byte.
+/// The send is the client's own, with no tools, which is the fixture's shape.
+#[test]
+fn the_generic_compatible_real_send_is_the_base_body_bytes() {
+    let fixture = corpus()["default_off_bodies"].clone();
+    assert_eq!(fixture["written_from"], "61e590bf");
+    let expected = fixture["compatible"].as_str().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![reply(false, None, None)]);
+    let mut config = config_for(server.address, dir.path());
+    // The fixture was written from these very messages and this token budget.
+    config.num_predict = 128;
+    let mut client = client(&config, server.address, false);
+    // The same call the loop makes, through the same path, with no tools.
+    let outcome = provider_call::chat(
+        &mut client,
+        &config,
+        ProviderCallScope::Executor,
+        MODEL,
+        &default_off_messages(),
+        &[],
+        true,
+    );
+    assert!(outcome.result.is_ok(), "{:?}", outcome.result.err());
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        String::from_utf8(requests[0].body.clone()).unwrap(),
+        expected,
+        "the generic client's real send is the base body"
+    );
 }
 
 /// Issue #1103 (1): a replay-on history handed to a replay-off client sends no

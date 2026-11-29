@@ -239,6 +239,13 @@ off のままです。off のときは何も記録・付与・送信せず、LM 
 - 対象は **Chat Completions だけ**で、Responses の経路は変わりません。
 - 各 turn はこの transport の他の turn と同じく **non-streaming** です。
 
+replay と **provider 請求の run budget（wallet）** はこの経路では同時に使えません。wallet の経路では
+request body が予約・送信の前に再シリアライズされるため、replay する block の生のバイトが失われます。
+そのためこの組み合わせは Chat Completions の入口で、body を組む前・予約の前・request の前に拒否し、
+いつもの `provider_error` event（`error_kind: "unsupported_combination"`、
+`reason: "compatible_reasoning_replay_with_run_budget"`）に固定の理由を記録します。replay の設定を
+外すか、wallet なしで実行してください。
+
 replay と reasoning effort は独立です。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`（または preset の値）
 が `none` 以外でも replay する block と一緒に送り、`none` は今まで通り動きます。
 

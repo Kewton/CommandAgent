@@ -563,13 +563,16 @@ where
             };
             let timing = worker_client.take_response_timing();
             let response_metadata = worker_client.take_response_metadata();
+            let reasoning = crate::providers::reasoning_replay::take_owned_carry();
             ProviderWorkerResult {
                 result,
                 timing,
                 response_metadata,
                 response: take_settled_on_worker(),
                 cache_write: take_cache_write_on_worker(),
-                reasoning: crate::providers::reasoning_replay::take_handed_off(),
+                // The carry the worker holds, still keyed to the reply it was
+                // parsed from; it moves to the caller with the reply.
+                reasoning,
             }
         }));
         let message = match worker_result {
@@ -761,13 +764,20 @@ where
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
                 let response = response.filter(|_| result.is_ok());
-                // A reply that did not survive carries nothing, so a failed
-                // turn can never attach reasoning to a message.
-                crate::providers::reasoning_replay::take_handed_off();
+                // The carry belongs to the reply, keyed by its own content and
+                // call ids, so only the message built for this exact reply can
+                // take it. A reply that did not survive lends nothing.
+                crate::providers::reasoning_replay::forget_owned();
                 if result.is_ok()
-                    && let Some(carry) = reasoning
+                    && let (Some(carry), Ok(reply)) = (reasoning, &result)
                 {
-                    crate::providers::reasoning_replay::hand_off(carry);
+                    crate::providers::reasoning_replay::own_by_reply(
+                        crate::providers::reasoning_replay::reply_key(
+                            &reply.content,
+                            &reply.tool_calls,
+                        ),
+                        carry,
+                    );
                 }
                 let elapsed = clock.elapsed();
                 crate::tui::status_bus::publish_provider_finished(elapsed);
