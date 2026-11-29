@@ -24,13 +24,31 @@ use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use serde_json::Value;
 
 use super::fixed_identifiers::{
-    FIXED_SCHEMA_CONTAINERS, is_fixed_container, is_fixed_identifier, is_fixed_schema_key,
+    FIXED_SCHEMA_CONTAINERS, is_event_schema_key, is_fixed_container, is_fixed_identifier,
+    is_fixed_schema_key,
 };
 use super::{MAX_DOTENV_BYTES, MAX_DOTENV_FILES, MIN_GENERIC_SECRET_LEN, SecretCatalog};
 
 /// Schema keys that are never renamed, even when a registered value matches.
-fn is_protected_key(key: &str) -> bool {
-    is_fixed_schema_key(key) || FIXED_SCHEMA_CONTAINERS.contains(&key)
+///
+/// `event` is the root record's event name and is `Some` only at the root
+/// object, so a per-event schema key (Issue #1106) is protected in its own
+/// event alone. A nested object, another event, and a non-event document see an
+/// ordinary dynamic key.
+fn is_protected_key(key: &str, event: Option<&str>) -> bool {
+    is_fixed_schema_key(key)
+        || FIXED_SCHEMA_CONTAINERS.contains(&key)
+        || event.is_some_and(|event| is_event_schema_key(event, key))
+}
+
+/// The event name at the root of a record when the root is an object with a
+/// string `event`. Used only to scope a per-event schema key to that record.
+fn root_event(value: &Value) -> Option<String> {
+    value
+        .as_object()
+        .and_then(|object| object.get("event"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// A strict projection refusal. The message names the position, never the
@@ -260,7 +278,8 @@ pub fn scrub_value_strict(
     value: &mut Value,
 ) -> Result<(), SecretScrubError> {
     let mut position = vec!["root".to_string()];
-    strict_at(catalog, value, false, true, &mut position)
+    let event = root_event(value);
+    strict_at(catalog, value, false, true, event.as_deref(), &mut position)
 }
 
 fn strict_at(
@@ -268,6 +287,7 @@ fn strict_at(
     value: &mut Value,
     fixed: bool,
     fixed_container: bool,
+    event: Option<&str>,
     position: &mut Vec<String>,
 ) -> Result<(), SecretScrubError> {
     match value {
@@ -278,14 +298,14 @@ fn strict_at(
         Value::Array(items) => {
             for (index, item) in items.iter_mut().enumerate() {
                 position.push(format!("[{index}]"));
-                strict_at(catalog, item, false, false, position)?;
+                strict_at(catalog, item, false, false, None, position)?;
                 position.pop();
             }
             Ok(())
         }
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                let protected = fixed_container && is_protected_key(key);
+                let protected = fixed_container && is_protected_key(key, event);
                 if !protected && catalog.contains(key) {
                     return Err(SecretScrubError::DynamicKey {
                         position: position.join("."),
@@ -294,7 +314,7 @@ fn strict_at(
                 let child_fixed = fixed_container && is_fixed_schema_key(key);
                 let child_container = fixed_container && is_fixed_container(key);
                 position.push("{}".to_string());
-                strict_at(catalog, item, child_fixed, child_container, position)?;
+                strict_at(catalog, item, child_fixed, child_container, None, position)?;
                 position.pop();
             }
             Ok(())
@@ -307,39 +327,46 @@ fn strict_at(
 /// secret is projected to a distinct safe key without renaming an unrelated
 /// key, and a fixed schema identifier is preserved.
 pub fn scrub_value_lenient(catalog: &SecretCatalog, value: &mut Value) {
-    lenient_at(catalog, value, false, true);
+    let event = root_event(value);
+    lenient_at(catalog, value, false, true, event.as_deref());
 }
 
 /// Lenient recursive scrub for arbitrary free input (a tool call's arguments).
 /// No key is treated as a fixed schema identifier, so a registered secret is
 /// never preserved by name.
 pub fn scrub_value_free(catalog: &SecretCatalog, value: &mut Value) {
-    lenient_at(catalog, value, false, false);
+    lenient_at(catalog, value, false, false, None);
 }
 
-fn lenient_at(catalog: &SecretCatalog, value: &mut Value, fixed: bool, fixed_container: bool) {
+fn lenient_at(
+    catalog: &SecretCatalog,
+    value: &mut Value,
+    fixed: bool,
+    fixed_container: bool,
+    event: Option<&str>,
+) {
     match value {
         Value::String(text) => *text = scrub_string(catalog, fixed, text),
         Value::Array(items) => items
             .iter_mut()
-            .for_each(|item| lenient_at(catalog, item, false, false)),
+            .for_each(|item| lenient_at(catalog, item, false, false, None)),
         Value::Object(map) => {
             let entries = std::mem::take(map);
             // Reserve every key that keeps its original name, so a projected key
             // can never rename an unrelated existing key.
             let mut used = BTreeSet::new();
             for (key, _) in &entries {
-                let protected = fixed_container && is_protected_key(key);
+                let protected = fixed_container && is_protected_key(key, event);
                 if protected || scrub_key(catalog, key) == *key {
                     used.insert(key.clone());
                 }
             }
             let mut cleaned = serde_json::Map::with_capacity(entries.len());
             for (key, mut item) in entries {
-                let protected = fixed_container && is_protected_key(&key);
+                let protected = fixed_container && is_protected_key(&key, event);
                 let child_fixed = fixed_container && is_fixed_schema_key(&key);
                 let child_container = fixed_container && is_fixed_container(&key);
-                lenient_at(catalog, &mut item, child_fixed, child_container);
+                lenient_at(catalog, &mut item, child_fixed, child_container, None);
                 let key = if protected || scrub_key(catalog, &key) == key {
                     key
                 } else {
@@ -426,7 +453,8 @@ fn scrub_yaml_at(
 }
 
 fn yaml_key_protected(key: &serde_yaml::Value, fixed_container: bool) -> bool {
-    fixed_container && matches!(key, serde_yaml::Value::String(name) if is_protected_key(name))
+    fixed_container
+        && matches!(key, serde_yaml::Value::String(name) if is_protected_key(name, None))
 }
 
 fn yaml_key_identity(key: &serde_yaml::Value) -> String {
