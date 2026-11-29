@@ -243,6 +243,26 @@ fn string_pairs(value: &Value) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// The short, fixed base every scenario's workspace root is created under.
+///
+/// The root must not follow `TMPDIR`, `CARGO_TARGET_DIR`, or the home directory. A long
+/// base pushes `wrote <root>/greeting.txt` past the 500-character tool-history snippet,
+/// and a root below the home directory is rewritten when the tool history is scrubbed, so
+/// the test could no longer normalize it to `<ROOT>`. Canonicalized `/tmp` is short on
+/// every host this suite runs on (macOS resolves it below `/private`). If it is missing or
+/// too long, the test fails with that reason instead of silently choosing another place.
+fn short_root_base() -> PathBuf {
+    let base = Path::new("/tmp").canonicalize().unwrap_or_else(|err| {
+        panic!("the requirement-plan tests need a canonical /tmp for their workspace: {err}")
+    });
+    let len = base.as_os_str().len();
+    assert!(
+        len + 1 < FIXED_ROOT_LEN,
+        "canonical /tmp is {len} bytes; a {FIXED_ROOT_LEN}-byte root cannot be built from it"
+    );
+    base
+}
+
 impl Scenario {
     fn from_row(row: &Value, prompts: &Value) -> Self {
         assert_eq!(row["kind"], "synthetic", "{row}");
@@ -358,17 +378,20 @@ impl Scenario {
     /// different length on macOS (below the symlinked `/var`…, canonicalized to
     /// `/private/var/…`) and on Linux (`/tmp/…`), which moves a turn across the 240-character
     /// budget of the compaction rows and changes whether the over-budget event fires. The row's
-    /// canonical root is padded up to [`FIXED_ROOT_LEN`] with nested subdirectories when the
-    /// base is shorter, so the history's byte lengths — and so the event sequence — are the same
-    /// everywhere. The comparison against the golden is not loosened.
+    /// canonical root is padded to exactly [`FIXED_ROOT_LEN`] with one subdirectory, so the
+    /// history's byte lengths — and so the event sequence — are the same everywhere. The
+    /// comparison against the golden is not loosened.
     fn fixed_length_root(&self, dir: &Path) -> PathBuf {
-        let mut root = dir.canonicalize().unwrap();
-        while root.as_os_str().len() < FIXED_ROOT_LEN {
-            let pad = (FIXED_ROOT_LEN - root.as_os_str().len()).min(8);
-            let extended = root.join("r".repeat(pad));
-            std::fs::create_dir(&extended).unwrap();
-            root = extended;
-        }
+        let root = dir.canonicalize().unwrap();
+        let len = root.as_os_str().len();
+        assert!(
+            len + 1 < FIXED_ROOT_LEN,
+            "workspace base is {len} bytes; a {FIXED_ROOT_LEN}-byte root cannot be built from it"
+        );
+        // `join` adds one separator byte, so the component is one byte shorter than the gap.
+        let root = root.join("r".repeat(FIXED_ROOT_LEN - len - 1));
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(root.as_os_str().len(), FIXED_ROOT_LEN);
         root
     }
 
@@ -401,12 +424,13 @@ impl Scenario {
         adjust: impl FnOnce(ScriptedClient) -> ScriptedClient,
         earlier: Option<SessionSnapshot>,
     ) -> Trace {
-        // The workspace root must not depend on `TMPDIR`: a very long temp path would push
-        // the root itself past the 500-character tool-history snippet, which would drop the
-        // path from `wrote <root>/greeting.txt` and change the golden digests. Integration
-        // tests get `CARGO_TARGET_TMPDIR` below the cargo target directory, so the root is
-        // fixed per checkout instead of following the caller's `TMPDIR`.
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        // The workspace root must not follow `TMPDIR`, `CARGO_TARGET_DIR`, or the home
+        // directory: a long base pushes `wrote <root>/greeting.txt` past the 500-character
+        // snippet, and a home path is scrubbed before the test can normalize it. Pinning a
+        // short base makes the padded root, and so every digest, independent of all three.
+        let dir = tempfile::tempdir_in(short_root_base()).unwrap_or_else(|err| {
+            panic!("cannot create the requirement-plan workspace under canonical /tmp: {err}")
+        });
         let root = self.fixed_length_root(dir.path());
         for (path, content) in &self.seed {
             let target = root.join(path);
