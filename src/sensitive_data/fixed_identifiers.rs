@@ -34,6 +34,12 @@ pub const FIXED_SCHEMA_KEYS: &[&str] = &[
     "judgement",
     "direction",
     "action",
+    "reasoning_replay_blocks",
+    "reasoning_replay_dropped_blocks",
+    "reasoning_replay_dropped_types",
+    "reasoning_replay_send_dropped_blocks",
+    "reasoning_replay_send_dropped_types",
+    "reasoning_replay_unsaved_blocks",
 ];
 
 /// Keys whose direct children are themselves a fixed schema (their schema keys

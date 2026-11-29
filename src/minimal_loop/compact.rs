@@ -25,7 +25,7 @@ pub fn compact_if_needed(
     context_budget: usize,
 ) -> CompactionOutcome {
     let approx_chars = context_budget.saturating_mul(4);
-    let mut total: usize = messages.iter().map(|m| m.content.len()).sum();
+    let mut total: usize = messages.iter().map(message_chars).sum();
     while total > approx_chars {
         let protected = protected_indices(messages);
         let pinned = pinned_indices(messages);
@@ -67,10 +67,7 @@ pub fn compact_if_needed(
         let Some(group) = group else {
             break;
         };
-        let removed_chars: usize = messages[group.clone()]
-            .iter()
-            .map(|message| message.content.len())
-            .sum();
+        let removed_chars: usize = messages[group.clone()].iter().map(message_chars).sum();
         for index in group.rev() {
             messages.remove(index);
         }
@@ -117,6 +114,16 @@ pub fn compact_and_record(
         );
     }
     outcome
+}
+
+/// The size a message costs the history: its visible text, plus, for an assistant message, the
+/// replayed reasoning it carries (Issue #1103). Compaction counts those bytes because they leave
+/// with the message and are sent on every later request.
+fn message_chars(message: &ConversationMessage) -> usize {
+    message
+        .content
+        .len()
+        .saturating_add(message.reasoning.bytes())
 }
 
 /// Whether a group is a call-and-output run: an assistant message with calls plus at least one

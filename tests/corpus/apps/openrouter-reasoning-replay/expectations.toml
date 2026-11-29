@@ -1,0 +1,65 @@
+case_id = "openrouter-reasoning-replay"
+source = "Issue #1103: the Chat Completions client of the openai-compatible transport records choices[0].message.reasoning_details (or, when absent, reasoning / reasoning_content) on the assistant message and replays those blocks unchanged, in the same order, on every later request, only when COMMANDAGENT_COMPATIBLE_REASONING_REPLAY is opt-in on. Replay is off by default, so the request body is byte-for-byte the body of before this change. A reasoning block the active secret scrub would change is dropped from replay and counted by type only; its text never reaches a tool feedback, the TUI, the assistant content, an event, or the trace."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[json_fields]
+fixtures/cases.json:event = "provider_response"
+fixtures/cases.json:provider = "openai-compatible"
+fixtures/cases.json:api = "chat_completions"
+fixtures/cases.json:replay_env = "COMMANDAGENT_COMPATIBLE_REASONING_REPLAY"
+fixtures/cases.json:default_off = "true"
+
+[fixture_contains]
+fixtures/cases.json = [
+  "\"id\": \"text-no-signature\"",
+  "\"id\": \"text-with-signature\"",
+  "\"id\": \"encrypted\"",
+  "\"id\": \"overlaps-registered-value\"",
+  "\"id\": \"replay-text-and-encrypted\"",
+  "\"id\": \"replay-string-fallback\"",
+  "\"id\": \"default-off\"",
+  "\"id\": \"dropped-on-registered-value\"",
+  "\"type\": \"reasoning.text\"",
+  "\"type\": \"reasoning.encrypted\"",
+  "\"sent_back\": true",
+  "\"reasoning_replay_dropped_blocks\"",
+  "\"reasoning_replay_dropped_types\"",
+  "\"reasoning_replay_send_dropped_blocks\"",
+  "\"reasoning_replay_send_dropped_types\"",
+  "\"reasoning_replay_unsaved_blocks\"",
+  "\"default_off_bodies\"",
+  "\"written_from\": \"61e590bf\"",
+  "\"sent_back\": false",
+  "\"replay_enabled\": false"
+]
+
+[fixture_ordered]
+fixtures/cases.json = [
+  "\"id\": \"text-no-signature\"",
+  "\"id\": \"text-with-signature\"",
+  "\"id\": \"encrypted\"",
+  "\"id\": \"overlaps-registered-value\"",
+  "\"id\": \"replay-text-and-encrypted\"",
+  "\"id\": \"replay-string-fallback\"",
+  "\"id\": \"default-off\"",
+  "\"id\": \"dropped-on-registered-value\""
+]

@@ -714,6 +714,12 @@ where
         self.inner.take_response_timing()
     }
 
+    fn take_reasoning_carry(
+        &mut self,
+    ) -> Option<crate::providers::reasoning_replay::ReasoningCarry> {
+        self.inner.take_reasoning_carry()
+    }
+
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         self.inner.take_response_metadata()
     }

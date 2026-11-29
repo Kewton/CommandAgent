@@ -239,6 +239,82 @@ openrouter_provider = { only = ["open-inference/fp4"], allow_fallbacks = false }
 - Reasoning effort is unchanged and can be combined with routing, for example
   `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low`.
 
+### Replaying reasoning through a tool loop
+
+Some compatible models (OpenRouter models such as Qwen and Claude are the
+motivating case) return their own thinking on the assistant message. The Chat
+Completions client can record that thinking and send it back on the same
+assistant message in every later request of the run, so the model can think
+across tool calls instead of losing its reasoning each turn.
+
+This is opt-in and **off by default**. Set
+
+```bash
+export COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1
+```
+
+`1`, `true`, `on`, and `yes` (case-insensitive) turn it on; anything else,
+including unset and empty, leaves it off. With it off nothing is recorded,
+attached, or sent, and the request body of LM Studio and every other compatible
+server is byte-for-byte what it was before this setting existed.
+
+Scope:
+
+- Only the generic **`openai-compatible`** transport replays reasoning. LM
+  Studio, Ollama native, OpenAI, and Gemini roles never do, even with the
+  setting on.
+- Replay reads `choices[0].message.reasoning_details` when the reply carries
+  it, otherwise a `reasoning` or `reasoning_content` string. An array is
+  replayed block for block, in the same order and as the exact JSON bytes
+  received (key order, whitespace, and escapes survive), and the request holds
+  exactly one `messages` array. A bare string is returned under the same member
+  name it arrived by. When `reasoning_details` is present it decides: an empty
+  array, `null`, or any other shape sends nothing back and does not fall back to
+  a string member. Blocks are never edited and never rendered as content.
+- It applies to **Chat Completions only**. The Responses path is unaffected.
+- Each turn is **non-streaming**, like every other turn of this transport.
+
+Replay and a **provider-billed run budget (wallet)** cannot both be on for this
+route. On the wallet path the request body is re-serialized before it is
+reserved and sent, which would lose a replayed block's exact bytes, so the
+combination is refused at the Chat Completions entry — before the body is built,
+before any reservation, and before any request — with the usual `provider_error`
+event (`error_kind: "unsupported_combination"`,
+`reason: "compatible_reasoning_replay_with_run_budget"`). Unset the replay
+setting or run without a wallet. The one POST site repeats the refusal as a last
+guard, so exact bytes never reach the wire under a wallet
+(`error_kind: "unsupported_combination"`, `reason: "exact_json_with_run_budget"`).
+
+Replay and a reasoning effort are independent: a non-`none` value of
+`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` (or a preset's value) is sent
+together with the replayed blocks, and `none` keeps working as before.
+
+The thinking is treated as opaque harness state, not as text. It never appears
+in the assistant's content, the TUI, tool feedback, an event, or a run trace;
+the events record only counts and block types. A block that the existing
+free-value secret scrub would change cannot be sent edited, so it is dropped
+instead — both when the reply is parsed and again immediately before each send,
+so a value registered between the two also drops its block. The reply's
+`provider_response` event adds `reasoning_replay_blocks`,
+`reasoning_replay_dropped_blocks`, and, when any block was dropped,
+`reasoning_replay_dropped_types`; a block dropped only at send time is recorded
+on that request's `provider_request` event as
+`reasoning_replay_send_dropped_blocks` and `reasoning_replay_send_dropped_types`.
+Dropped types are always a known type or the fixed name `unknown` — a type
+name a registered value would rewrite is also `unknown` — never a block's own
+free-form type string, and no reasoning text is recorded. A block that repeats a
+member name is dropped whole on both boundaries. Both count and type fields are
+always present on a replaying client's request event, even at zero.
+
+A session saves only the number of blocks an assistant message carried
+(`reasoning_unsaved_blocks`), never their text, so a resumed run replays none of
+them; re-saving a loaded session keeps that count, and the next request reports
+it as `reasoning_replay_unsaved_blocks`. A replay-only client is the one that
+puts these on the wire: handing a replay-on history to a client without replay
+sends no carry at all. The replayed bytes count toward the compaction budget
+as the JSON text that is sent. Compaction keeps an assistant message's reasoning with that message's
+tool calls, and drops them only together.
+
 `commandagent --doctor` reports the requested object, its source preset, and
 the roles that send it in `config.openrouter_provider_routing`, with
 `server_support_verified: false`; the check sends no request. With routing

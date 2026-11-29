@@ -968,10 +968,9 @@ fn run_session_planned(
             empty_feedbacks = 0;
             empty_fresh_retry_pending = false;
         }
-        session.messages.push(ConversationMessage::assistant(
-            reply.content.clone(),
-            tool_calls.clone(),
-        ));
+        let mut message = ConversationMessage::assistant(reply.content.clone(), tool_calls.clone());
+        message.reasoning = chat_outcome.reasoning.unwrap_or_default();
+        session.messages.push(message);
         if tool_calls.is_empty() {
             let mut missing = missing_paths(&config.workspace_root, &required_paths);
             if !missing.is_empty() {
