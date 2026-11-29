@@ -40,6 +40,12 @@ pub const FIXED_SCHEMA_KEYS: &[&str] = &[
     "reasoning_replay_send_dropped_blocks",
     "reasoning_replay_send_dropped_types",
     "reasoning_replay_unsaved_blocks",
+    // Issue #1106: the over-budget event's three number keys are the event's schema, so a
+    // registered value equal to one of them never renames the key. They are schema keys only,
+    // never fixed identifiers: the same value is still masked wherever it appears as a value.
+    "budget_chars",
+    "context_budget",
+    "remaining_chars",
 ];
 
 /// Keys whose direct children are themselves a fixed schema (their schema keys
@@ -2057,5 +2063,85 @@ mod compaction_over_budget_field_tests {
         assert_eq!(value["budget_chars"], 4_000);
         assert_eq!(value["context_budget"], 1_000);
         assert_eq!(value.as_object().unwrap().len(), 5, "{value}");
+    }
+}
+
+/// Issue #1106: the three number keys of `compaction_over_budget` are fixed schema keys only.
+/// Adding them to `FIXED_IDENTIFIERS` would make `register_plain` skip a config value equal to
+/// one of them, leaving that value unmasked in every other event. They stay schema keys instead,
+/// so a config value or credential equal to a key is still registered and masked as a value,
+/// while only the event's own field name is kept (the #1103 fix-5 shape).
+#[cfg(test)]
+mod compaction_over_budget_schema_key_tests {
+    use serde_json::json;
+
+    use super::{
+        FIXED_IDENTIFIERS, FIXED_SCHEMA_KEYS, collides_with_fixed_identifier, is_fixed_identifier,
+        is_fixed_schema_key,
+    };
+    use crate::sensitive_data::SecretCatalog;
+
+    const KEYS: [&str; 3] = ["budget_chars", "context_budget", "remaining_chars"];
+
+    #[test]
+    fn each_key_is_a_schema_key_and_not_a_fixed_identifier() {
+        for key in KEYS {
+            assert!(is_fixed_schema_key(key), "{key}");
+            assert_eq!(
+                FIXED_SCHEMA_KEYS
+                    .iter()
+                    .filter(|schema| **schema == key)
+                    .count(),
+                1,
+                "{key}"
+            );
+            assert!(!is_fixed_identifier(key), "{key}");
+            assert!(!FIXED_IDENTIFIERS.contains(&key), "{key}");
+            assert!(!collides_with_fixed_identifier(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_config_value_or_credential_equal_to_a_key_is_still_registered() {
+        for key in KEYS {
+            let mut config = SecretCatalog::new();
+            config
+                .register_plain(key)
+                .expect("a config value is not reserved");
+            assert!(config.contains(key), "{key}");
+
+            let mut credential = SecretCatalog::new();
+            credential
+                .register_credential("COMPAT_API_KEY", key)
+                .expect("a schema key is not a reserved identifier");
+            assert!(credential.contains(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_keys_stay_readable_while_the_same_value_is_masked() {
+        for key in KEYS {
+            let mut catalog = SecretCatalog::new();
+            catalog.register_plain(key).unwrap();
+            let mut event = json!({
+                "event": "compaction_over_budget",
+                "remaining_chars": 5_000,
+                "budget_chars": 4_000,
+                "context_budget": 1_000,
+            });
+            catalog.scrub_value_lenient(&mut event);
+            assert_eq!(event["remaining_chars"], 5_000, "{key}");
+            assert_eq!(event["budget_chars"], 4_000, "{key}");
+            assert_eq!(event["context_budget"], 1_000, "{key}");
+
+            let mut other = json!({
+                "event": "provider_request",
+                "model": key,
+                "note": format!("model {key}"),
+            });
+            catalog.scrub_value_lenient(&mut other);
+            assert_eq!(other["model"], "<redacted>", "{key}");
+            assert_eq!(other["note"], "model <redacted>", "{key}");
+        }
     }
 }
