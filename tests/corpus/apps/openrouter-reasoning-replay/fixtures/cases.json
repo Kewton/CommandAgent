@@ -1,0 +1,113 @@
+{
+  "issue": "#1103",
+  "event": "provider_response",
+  "event_fields": [
+    "reasoning_replay_blocks",
+    "reasoning_replay_dropped_blocks",
+    "reasoning_replay_dropped_types",
+    "reasoning_replay_send_dropped_blocks",
+    "reasoning_replay_send_dropped_types",
+    "reasoning_replay_unsaved_blocks"
+  ],
+  "provider": "openai-compatible",
+  "api": "chat_completions",
+  "replay_env": "COMMANDAGENT_COMPATIBLE_REASONING_REPLAY",
+  "default_off": true,
+  "note": "Every body here is synthetic and served from a loopback stand-in bound to 127.0.0.1; no case reaches a real provider, and no prompt, credential, or response of a real provider is stored. The reasoning text is invented, and the test asserts that none of it appears in an event, a trace, tool feedback, or the assistant content.",
+  "blocks": [
+    {
+      "id": "text-no-signature",
+      "block": {
+        "type": "reasoning.text",
+        "text": "synthetic thinking one",
+        "format": "unknown"
+      },
+      "sent_back": true
+    },
+    {
+      "id": "text-with-signature",
+      "block": {
+        "type": "reasoning.text",
+        "text": "synthetic thinking two",
+        "format": "unknown",
+        "signature": "synthetic-signature-1103"
+      },
+      "sent_back": true
+    },
+    {
+      "id": "encrypted",
+      "block": {
+        "type": "reasoning.encrypted",
+        "data": "synthetic-opaque-1103"
+      },
+      "sent_back": true
+    },
+    {
+      "id": "overlaps-registered-value",
+      "block": {
+        "type": "reasoning.text",
+        "text": "synthetic thinking <FAKE_CREDENTIAL>",
+        "format": "unknown",
+        "signature": "synthetic-signature-secret"
+      },
+      "sent_back": false,
+      "fake_credential": "fake-reasoning-credential-1103"
+    }
+  ],
+  "cases": [
+    {
+      "id": "replay-text-and-encrypted",
+      "kind": "synthetic",
+      "blocks": [
+        "text-no-signature",
+        "text-with-signature",
+        "encrypted"
+      ],
+      "replayed": 3,
+      "expected_order": [
+        "text-no-signature",
+        "text-with-signature",
+        "encrypted"
+      ]
+    },
+    {
+      "id": "replay-string-fallback",
+      "kind": "synthetic",
+      "string_field": "reasoning_content",
+      "string_text": "synthetic thinking fallback",
+      "replayed": 1
+    },
+    {
+      "id": "default-off",
+      "kind": "synthetic",
+      "blocks": [
+        "text-no-signature"
+      ],
+      "replay_enabled": false,
+      "replayed": 0
+    },
+    {
+      "id": "dropped-on-registered-value",
+      "kind": "synthetic",
+      "blocks": [
+        "text-no-signature",
+        "overlaps-registered-value"
+      ],
+      "replayed": 1,
+      "dropped": 1,
+      "dropped_types": [
+        "reasoning.text"
+      ]
+    }
+  ],
+  "default_off_bodies": {
+    "written_from": "61e590bf",
+    "note": "The request body the base code built for the same messages, with no carry anywhere. Replay off must send exactly these bytes.",
+    "compatible": "{\"max_tokens\":128,\"messages\":[{\"content\":\"inspect notes.md\",\"role\":\"user\"},{\"content\":\"\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"notes.md\\\"}\",\"name\":\"Read\"},\"id\":\"call-default-off\",\"type\":\"function\"}]},{\"content\":\"notes contents\",\"role\":\"tool\",\"tool_call_id\":\"call-default-off\"}],\"model\":\"openrouter-model-1103\"}",
+    "openai_chat": "{\"max_completion_tokens\":128,\"messages\":[{\"content\":\"inspect notes.md\",\"role\":\"user\"},{\"content\":\"\",\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"path\\\":\\\"notes.md\\\"}\",\"name\":\"Read\"},\"id\":\"call-default-off\",\"type\":\"function\"}]},{\"content\":\"notes contents\",\"role\":\"tool\",\"tool_call_id\":\"call-default-off\"}],\"model\":\"openrouter-model-1103\"}"
+  },
+  "raw_block": {
+    "note": "A block written non-canonically on purpose (spacing, key order, an escape), to prove the replay sends the received bytes, not a re-serialization.",
+    "json": "{ \"text\" : \"synthetic raw\\u0021\", \"type\" : \"reasoning.text\", \"format\" : \"unknown\" }"
+  }
+}

@@ -67,8 +67,17 @@ pub struct LmStudioClient {
     /// The preset's `openrouter_provider`, fixed at construction for generic
     /// roles only (Issue #939); `None` sends and records nothing new.
     openrouter_routing: Option<ClientRouting>,
+    /// Whether this client records and replays the provider's reasoning blocks
+    /// (Issue #1103). Snapshot of `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY`,
+    /// and only ever true for the generic `openai-compatible` transport.
+    replay_reasoning: bool,
     /// The run's wallet (Issue #976). `None` is off, and then the wire stays as it was.
     run_budget: Option<Arc<RunBudgetHandle>>,
+    /// The reasoning parsed from the reply of the call this client just served
+    /// (Issue #1103). Cleared at the entry of every call, set only when the
+    /// call's parse succeeded and replay is on, and taken once by the caller
+    /// that stores the reply.
+    reasoning_carry: Option<super::reasoning_replay::ReasoningCarry>,
 }
 
 impl fmt::Debug for LmStudioClient {
@@ -86,6 +95,7 @@ impl fmt::Debug for LmStudioClient {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("provider_role", &self.provider_role)
             .field("openrouter_routing", &self.openrouter_routing)
+            .field("replay_reasoning", &self.replay_reasoning)
             .finish_non_exhaustive()
     }
 }
@@ -96,6 +106,25 @@ pub(crate) fn process_api_token() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// A request body at the one POST site (Issue #1103 (7)). `Json` is the plain
+/// `Value`, re-serialized as it always was. `ExactJson` carries the bytes a
+/// replayed reasoning block must leave as received, so the body is not
+/// re-serialized. A wallet cannot count exact bytes, so the two together are
+/// refused before anything is reserved or sent.
+enum Json<'a> {
+    Json,
+    ExactJson(&'a [u8]),
+}
+
+impl Json<'_> {
+    fn exact(&self) -> Option<&[u8]> {
+        match self {
+            Json::Json => None,
+            Json::ExactJson(bytes) => Some(bytes),
+        }
+    }
 }
 
 impl LmStudioClient {
@@ -146,6 +175,9 @@ impl LmStudioClient {
         .and_then(|client| {
             let mut client = client.with_reasoning_effort(reasoning_effort, role);
             client.openrouter_routing = ClientRouting::for_role(compatible, role);
+            // Issue #1103: only the generic `openai-compatible` transport replays
+            // reasoning, and only when the opt-in setting is on.
+            client.replay_reasoning = super::reasoning_replay::enabled_from_process_env();
             match &config.field_sources.run_budget {
                 Some(handle) => client.under_run_budget(handle, config.chat_timeout_secs),
                 None => Ok(client),
@@ -168,13 +200,30 @@ impl LmStudioClient {
         Ok(self)
     }
 
-    pub(crate) fn with_reasoning_effort(
+    /// The declared compatible reasoning effort this client sends, and the role it sends as. A
+    /// declared value and reasoning replay are independent (Issue #1103): both are sent together.
+    pub fn with_reasoning_effort(
         mut self,
         reasoning_effort: Option<&'static str>,
         role: ProviderRole,
     ) -> Self {
         self.reasoning_effort = reasoning_effort;
         self.provider_role = role;
+        self
+    }
+
+    /// Issue #1103: have this client record and replay the provider's reasoning blocks. Only the
+    /// generic `openai-compatible` transport is given it by `from_openai_compatible_env`, from the
+    /// opt-in setting; a client left alone never replays and its body stays as it was.
+    pub fn with_replay_reasoning(mut self, replay: bool) -> Self {
+        self.replay_reasoning = replay;
+        self
+    }
+
+    /// The client's events path, for a test that reads the events it emits.
+    #[cfg(test)]
+    pub(crate) fn with_events_path_for_test(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.eval_events_path = path;
         self
     }
 
@@ -201,7 +250,7 @@ impl LmStudioClient {
     }
 
     #[allow(clippy::too_many_arguments, reason = "mirrors provider config fields")]
-    pub(crate) fn new_openai_compatible(
+    pub fn new_openai_compatible(
         base_url: String,
         api_key_env: Option<String>,
         api_token: Option<String>,
@@ -253,7 +302,9 @@ impl LmStudioClient {
             reasoning_effort: None,
             provider_role: ProviderRole::Executor,
             openrouter_routing: None,
+            replay_reasoning: false,
             run_budget: None,
+            reasoning_carry: None,
         })
     }
 
@@ -278,6 +329,33 @@ impl LmStudioClient {
         tools: &[ToolSpec],
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        // Issue #1103 (7): replay and a provider-billed wallet cannot both be on
+        // for this route. On the wallet path the request body is re-serialized
+        // from a Value, which would lose a replayed block's exact bytes, so the
+        // combination is refused here — before the body is built, before any
+        // reservation, and before any HTTP. The refusal is the usual provider
+        // error, with a fixed reason that never names a value.
+        if self.replay_reasoning && self.run_budget.is_some() {
+            let api = "chat_completions";
+            let reason = "compatible_reasoning_replay_with_run_budget";
+            eval_events::emit(
+                self.eval_events_path.as_deref(),
+                json!({
+                    "event": "provider_error",
+                    "provider": self.kind.label(),
+                    "model": model,
+                    "api": api,
+                    "error_kind": "unsupported_combination",
+                    "reason": reason,
+                    "replay_reasoning": true,
+                    "run_budget": true,
+                }),
+            );
+            anyhow::bail!(
+                "{reason}: compatible reasoning replay is not supported together with a run budget on the Chat Completions route; unset {} or run without a wallet",
+                super::reasoning_replay::REPLAY_ENV
+            );
+        }
         let body = match self.reasoning_effort {
             Some(effort) => openai_chat_completions::build_lm_studio_request_with_effort(
                 model,
@@ -296,17 +374,124 @@ impl LmStudioClient {
             ),
         };
         let body = self.route(body)?;
-        self.emit_request(model, "chat_completions", tools, native_tools_enabled);
-        let (body, attempt) =
-            self.post_json("/v1/chat/completions", model, "chat_completions", &body)?;
+        // Issue #1103: a call starts with no carry, so nothing from an earlier
+        // call can be read for this one's reply.
+        self.reasoning_carry = None;
+        // Issue #1103: on the send side each message's blocks are judged here,
+        // against the registered values as they are now — a value registered
+        // after the reply was parsed still drops its block. The body is then
+        // assembled with the surviving blocks' raw bytes. With no carry this is
+        // the untouched body, so the send is what it was.
+        let (send_body, send_drop) = self.prepare_reasoning_send(&body, messages);
+        // The send-side exclusion is done here, once, and its count and types
+        // go on this request's event, together with any loaded session's
+        // unreplayable count.
+        let unsaved = messages
+            .iter()
+            .map(|message| message.reasoning_unsaved_blocks)
+            .sum::<usize>();
+        self.emit_request_with_additions(
+            model,
+            "chat_completions",
+            tools,
+            native_tools_enabled,
+            // Only a client that replays says anything, so an off client's
+            // request event is as it was; a replaying one always carries both
+            // pairs (count and types) even at zero.
+            self.replay_reasoning
+                .then(|| send_drop.send_additions(unsaved)),
+        );
+        let (body, attempt) = self.post_json(
+            "/v1/chat/completions",
+            model,
+            "chat_completions",
+            &body,
+            match send_body.as_deref() {
+                Some(bytes) => Json::ExactJson(bytes),
+                None => Json::Json,
+            },
+        )?;
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
+                let record = if self.replay_reasoning {
+                    Some(self.capture_reasoning(&body))
+                } else {
+                    None
+                };
                 self.response_metadata = Some(metadata.clone());
-                self.emit_response(model, "chat_completions", attempt, &reply, &metadata);
+                self.emit_response(
+                    model,
+                    "chat_completions",
+                    attempt,
+                    &reply,
+                    &metadata,
+                    record.as_ref(),
+                );
                 Ok(reply)
             }
             Err(error) => self.parse_error(model, "chat_completions", error),
         }
+    }
+
+    /// The scrub that drops a replayed block the run's registered values would
+    /// rewrite (Issue #1103). It is the existing free-value scrub over the
+    /// decoded block; the block's raw text itself is never rewritten.
+    fn reasoning_scrubber(&self) -> impl Fn(&mut Value) + use<> {
+        let context = crate::sensitive_data::active_for(self.eval_events_path.as_deref());
+        move |value: &mut Value| {
+            if let Some(context) = context.as_ref() {
+                context.scrub_value_free(value);
+            }
+        }
+    }
+
+    /// The exact body bytes to send, with the reasoning each message still may
+    /// send spliced in by its raw block text, and the record of what the
+    /// send-side scrub dropped. `None` means no message carries anything, so the
+    /// caller sends the untouched body exactly as before.
+    fn prepare_reasoning_send(
+        &self,
+        body: &Value,
+        messages: &[ConversationMessage],
+    ) -> (Option<Vec<u8>>, super::reasoning_replay::ReplayRecord) {
+        if !messages.iter().any(|message| !message.reasoning.is_empty()) {
+            return (None, Default::default());
+        }
+        let scrub = self.reasoning_scrubber();
+        let mut scrubbed = Vec::with_capacity(messages.len());
+        let mut record = super::reasoning_replay::ReplayRecord::default();
+        for message in messages {
+            let (kept, one) =
+                super::reasoning_replay::ReplayRecord::of_scrubbed(&message.reasoning, &scrub);
+            record.dropped_blocks += one.dropped_blocks;
+            record.dropped_types.extend(one.dropped_types);
+            let mut message = message.clone();
+            message.reasoning = kept;
+            scrubbed.push(message);
+        }
+        // Only a client that replays for its own role puts a carry on the wire,
+        // so a replay-on history handed to a replay-off client sends nothing.
+        // The spliced bytes are sent as they are: decoding them back into a
+        // `Value` would re-serialize the blocks and lose their exact text.
+        let bytes =
+            super::reasoning_replay::splice_reasoning_when(body, &scrubbed, self.replay_reasoning);
+        (bytes, record)
+    }
+
+    /// Issue #1103: read the reply's own reasoning and hand it, on this thread,
+    /// to the assistant message the loop stores for this very call. The handle
+    /// is per call and replaced on every call, so a reply's carry can never
+    /// reach another turn, and a client without replay hands off nothing. A
+    /// block the scrub would rewrite is dropped here and again before the send,
+    /// and only a counted type is recorded; the text reaches no event or trace.
+    fn capture_reasoning(&mut self, body: &str) -> super::reasoning_replay::ReplayRecord {
+        let carry = super::reasoning_replay::carry_from_body(body);
+        let (kept, record) =
+            super::reasoning_replay::ReplayRecord::of_scrubbed(&carry, &self.reasoning_scrubber());
+        // The carry is the call's own: it lives in the client until the caller
+        // that stores this reply takes it, once (Issue #1103 (1)).
+        self.reasoning_carry = (!kept.is_empty()).then_some(kept);
+        record
     }
 
     fn responses(
@@ -343,7 +528,8 @@ impl LmStudioClient {
         };
         let body = self.route(body)?;
         self.emit_request(model, "responses", tools, native_tools_enabled);
-        let (body, attempt) = self.post_json("/v1/responses", model, "responses", &body)?;
+        let (body, attempt) =
+            self.post_json("/v1/responses", model, "responses", &body, Json::Json)?;
         match openai_responses::parse_session_response(&body, messages, &state) {
             Ok(parsed) => {
                 self.responses_state
@@ -351,7 +537,14 @@ impl LmStudioClient {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .record(&parsed);
                 self.response_metadata = Some(parsed.metadata.clone());
-                self.emit_response(model, "responses", attempt, &parsed.reply, &parsed.metadata);
+                self.emit_response(
+                    model,
+                    "responses",
+                    attempt,
+                    &parsed.reply,
+                    &parsed.metadata,
+                    None,
+                );
                 Ok(parsed.reply)
             }
             Err(error) => self.parse_error(model, "responses", error),
@@ -373,6 +566,19 @@ impl LmStudioClient {
     }
 
     fn emit_request(&self, model: &str, api: &str, tools: &[ToolSpec], native_tools_enabled: bool) {
+        self.emit_request_with_additions(model, api, tools, native_tools_enabled, None);
+    }
+
+    /// [`Self::emit_request`] plus the additive fields of a send-time reasoning
+    /// drop (Issue #1103). The fields are only ever counts and counted types.
+    fn emit_request_with_additions(
+        &self,
+        model: &str,
+        api: &str,
+        tools: &[ToolSpec],
+        native_tools_enabled: bool,
+        additions: Option<serde_json::Map<String, Value>>,
+    ) {
         let mut event = json!({
             "event": "provider_request",
             "provider": self.kind.label(),
@@ -390,6 +596,13 @@ impl LmStudioClient {
         if let Some(routing) = &self.openrouter_routing {
             routing.annotate_request(&mut event);
         }
+        if let Some(additions) = additions
+            && let Some(object) = event.as_object_mut()
+        {
+            for (key, value) in additions {
+                object.insert(key, value);
+            }
+        }
         eval_events::emit(self.eval_events_path.as_deref(), event);
     }
 
@@ -400,6 +613,7 @@ impl LmStudioClient {
         attempt: usize,
         reply: &AssistantReply,
         metadata: &ProviderResponseMetadata,
+        replay: Option<&super::reasoning_replay::ReplayRecord>,
     ) {
         let mut event = json!({
             "event": "provider_response",
@@ -433,16 +647,49 @@ impl LmStudioClient {
             &mut event,
             metadata.cache_write.as_ref(),
         );
+        // Issue #1103: additive and only when this reply carried reasoning and replay is on.
+        // Counts and block types only: a reasoning block's text is never recorded here.
+        if let Some(replay) = replay
+            && let Some(object) = event.as_object_mut()
+        {
+            for (key, value) in replay.response_additions() {
+                object.insert(key, value);
+            }
+        }
         eval_events::emit(self.eval_events_path.as_deref(), event);
     }
 
+    /// The one POST site. The body is either a plain `Value` to serialize or the
+    /// exact bytes to send as they are (Issue #1103: a replayed block's text must
+    /// leave as received). A plain body is the request before this change.
     fn post_json(
         &self,
         endpoint: &str,
         model: &str,
         api: &str,
         body: &Value,
+        payload: Json<'_>,
     ) -> anyhow::Result<(String, usize)> {
+        let exact = payload.exact();
+        // Issue #1103 (7): a wallet counts what leaves, but exact bytes are not
+        // re-serialized, so the two cannot both be honoured here. Refuse before
+        // anything is reserved or sent; the callers also refuse earlier, at the
+        // route, and this is the last guard before the wire.
+        if exact.is_some() && self.run_budget.is_some() {
+            let reason = "exact_json_with_run_budget";
+            eval_events::emit(
+                self.eval_events_path.as_deref(),
+                json!({
+                    "event": "provider_error",
+                    "provider": self.kind.label(),
+                    "model": model,
+                    "api": api,
+                    "error_kind": "unsupported_combination",
+                    "reason": reason,
+                }),
+            );
+            anyhow::bail!("{reason}: exact request bytes cannot be sent under a run budget");
+        }
         let call = HttpCall::new(&self.cancel)?;
         let budgeted = self
             .run_budget
@@ -457,7 +704,15 @@ impl LmStudioClient {
                     let (request, send) = budgeted.begin(request).map_err(transport::refused)?;
                     (request, Some(send))
                 }
-                None => (request.json(body), None),
+                None => match exact {
+                    Some(bytes) => (
+                        request
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .body(bytes.to_vec()),
+                        None,
+                    ),
+                    None => (request.json(body), None),
+                },
             };
             let request = self.authorize(request);
             let outcome = call.run(async { request.send().await })?;
@@ -630,11 +885,19 @@ impl ChatClient for LmStudioClient {
     }
 
     fn boxed_clone(&self) -> Box<dyn ChatClient> {
-        Box::new(self.clone())
+        // A clone is a fresh client: a carry the original parsed is not its own,
+        // so it starts empty and can only carry its own reply's reasoning.
+        let mut clone = self.clone();
+        clone.reasoning_carry = None;
+        Box::new(clone)
     }
 
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         self.response_metadata.take()
+    }
+
+    fn take_reasoning_carry(&mut self) -> Option<super::reasoning_replay::ReasoningCarry> {
+        self.reasoning_carry.take()
     }
 
     fn set_cancel_token(&mut self, token: CancelToken) {
@@ -1004,7 +1267,7 @@ mod run_budget_tests {
 
     use serde_json::{Value, json};
 
-    use super::{LmStudioClient, openai_chat_completions};
+    use super::{Json, LmStudioClient, openai_chat_completions};
     use crate::config::{Config, ProviderRole};
     use crate::planner::structured_stages::receipt::sha256_hex;
     use crate::provider_call::{self, ProviderCallOutcome, ProviderCallScope, ProviderChatRequest};
@@ -1829,6 +2092,85 @@ mod run_budget_tests {
             assert_eq!(first.finish().len(), 1, "{status}");
             assert_eq!(target.finish()[0].body, b"control-976", "{status}");
         }
+    }
+
+    /// Issue #1103 (7): the last guard at the one POST site refuses exact bytes
+    /// with a wallet, before anything is reserved or sent, so no caller can route
+    /// around it. The reason is fixed and the event is the usual one.
+    #[test]
+    fn the_post_site_refuses_exact_bytes_with_a_wallet_before_sending() {
+        let world = World::new();
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let events_path = world.workspace.join("post-site-events.jsonl");
+        let client = world
+            .client(&fake.url())
+            .with_events_path_for_test(Some(events_path.clone()));
+        let body = serde_json::json!({"model": "served-model", "messages": []});
+        let error = client
+            .post_json(
+                "/v1/chat/completions",
+                "served-model",
+                "chat_completions",
+                &body,
+                Json::ExactJson(b"{\"model\":\"served-model\"}"),
+            )
+            .expect_err("exact bytes under a wallet are refused");
+        assert!(error.to_string().contains("exact_json_with_run_budget"));
+        // Nothing left the client, and nothing was reserved.
+        assert_eq!(fake.finish().len(), 0);
+        assert_eq!(world.sends(), 0);
+        let events = std::fs::read_to_string(&events_path).unwrap_or_default();
+        let line = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "provider_error")
+            .expect("a provider_error was recorded");
+        assert_eq!(line["error_kind"], "unsupported_combination");
+        assert_eq!(line["reason"], "exact_json_with_run_budget");
+    }
+
+    /// Issue #1103 (7): replay and a run budget together are refused at the Chat
+    /// Completions entry — before the body is built, before any reservation, and
+    /// before any HTTP. The fake listener is never reached; the fixed reason is
+    /// on the usual `provider_error` event.
+    #[test]
+    fn replay_with_a_run_budget_is_refused_before_any_request() {
+        let world = World::new();
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let config = world.config(&fake.url(), Some(world.handle.clone()));
+        let mut client = world.client_of(&config).with_replay_reasoning(true);
+
+        let error = world.say_hello(&mut client).unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("compatible_reasoning_replay_with_run_budget"),
+            "{text}"
+        );
+        // Nothing was reserved, and nothing was sent.
+        assert_eq!(world.sends(), 0);
+        assert_eq!(fake.finish().len(), 0);
+
+        // The refusal event is the usual provider_error, with the fixed reason
+        // and the two facts, through the client's own events path.
+        let events_path = world.workspace.join("refusal-events.jsonl");
+        let mut client = client
+            .with_replay_reasoning(true)
+            .with_events_path_for_test(Some(events_path.clone()));
+        let _ = world.say_hello(&mut client);
+        let events = std::fs::read_to_string(&events_path).unwrap_or_default();
+        let line = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "provider_error")
+            .expect("a provider_error was recorded");
+        assert_eq!(line["error_kind"], "unsupported_combination");
+        assert_eq!(
+            line["reason"],
+            "compatible_reasoning_replay_with_run_budget"
+        );
+        assert_eq!(line["replay_reasoning"], true);
+        assert_eq!(line["run_budget"], true);
+        assert_eq!(line["api"], "chat_completions");
     }
 
     /// What is consumed is the larger, and what was billed stays what was billed.
@@ -3318,6 +3660,81 @@ mod billed_cost_telemetry_tests {
         }
     }
 
+    /// Issue #1104: `provider_finish_reason` and `provider_native_finish_reason`
+    /// are additive on `provider_turn_duration`, the reported one a JSON
+    /// **string** and the native one **absent** (no fake here sends one). A turn
+    /// line must carry exactly `"stop"` and no native name; a line missing it, or
+    /// carrying another value or type, is refused rather than passed through, so
+    /// the comparison cannot miss a reported value that went away. Only then is
+    /// `provider_finish_reason` removed by its exact name; every other byte still
+    /// compares. Anything on another event's line is left in place.
+    fn without_provider_finish_reasons(line: &str) -> String {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return line.to_string();
+        };
+        if value["event"] != "provider_turn_duration" {
+            return line.to_string();
+        }
+        assert_eq!(
+            value.get("provider_finish_reason"),
+            Some(&json!("stop")),
+            "a reported finish reason must be the string \"stop\": {line}"
+        );
+        assert!(
+            value.get("provider_native_finish_reason").is_none(),
+            "a fake sent no native finish reason: {line}"
+        );
+        // The reported value is removed by its exact member, whitespace between the key, colon
+        // and value allowed, so every other byte of the line still compares.
+        let value_token = value["provider_finish_reason"].to_string();
+        removed_provider_finish_reason_member(line, &value_token)
+            .unwrap_or_else(|| panic!("the reported member is not in the line: {line}"))
+    }
+
+    /// `line` without the one `"provider_finish_reason":<value_token>` member, whitespace around
+    /// the key, colon and value allowed, plus the one comma joining it to a neighbour. `None` when
+    /// the member is not present exactly once.
+    fn removed_provider_finish_reason_member(line: &str, value_token: &str) -> Option<String> {
+        let key = "\"provider_finish_reason\"";
+        let mut found = line.match_indices(key);
+        let (start, _) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        let bytes = line.as_bytes();
+        let skip_spaces = |from: usize| {
+            let mut at = from;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            at
+        };
+        let mut index = skip_spaces(start + key.len());
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index = skip_spaces(index + 1);
+        if !line[index..].starts_with(value_token) {
+            return None;
+        }
+        let value_end = index + value_token.len();
+        let after_comma = skip_spaces(value_end);
+        let mut cut_start = start;
+        let cut_end = if bytes.get(after_comma) == Some(&b',') {
+            skip_spaces(after_comma + 1)
+        } else {
+            let mut before = cut_start;
+            while before > 0 && bytes[before - 1].is_ascii_whitespace() {
+                before -= 1;
+            }
+            if before > 0 && bytes[before - 1] == b',' {
+                cut_start = before - 1;
+            }
+            value_end
+        };
+        Some(format!("{}{}", &line[..cut_start], &line[cut_end..]))
+    }
+
     fn assert_no_credential_sent(heads: &[String], turns: usize) {
         assert_eq!(heads.len(), turns, "one request per turn: {heads:?}");
         for head in heads {
@@ -3353,7 +3770,7 @@ mod billed_cost_telemetry_tests {
                 let expected = case["expected_provider_billed_cost_usd"].as_str();
                 for (index, line) in pair.iter().enumerate() {
                     let label = format!("{path:?} {id} event {index}");
-                    let line = normalize(line);
+                    let line = without_provider_finish_reasons(&normalize(line));
                     let base_line = base[id][index]
                         .as_str()
                         .unwrap_or_else(|| panic!("{label}: no base line"));
@@ -3428,7 +3845,7 @@ mod billed_cost_telemetry_tests {
                 let id = case["id"].as_str().unwrap();
                 assert!(case["expected_provider_billed_cost_usd"].is_null(), "{id}");
                 for (index, line) in pair.iter().enumerate() {
-                    let line = normalize(line).replace(
+                    let line = without_provider_finish_reasons(&normalize(line)).replace(
                         &format!("\"model\":\"{OVERLAP_MODEL}\""),
                         &format!("\"model\":\"{MODEL}\""),
                     );
@@ -3512,6 +3929,44 @@ mod billed_cost_telemetry_tests {
                 }
             }
         }
+    }
+
+    /// Issue #1104 reviewer blocker (r2-1): every fake here reports `"stop"`, so a
+    /// turn line that lost the field, or carries another value or type, must be
+    /// refused — not passed through to the byte comparison, where the base
+    /// record lacks the name and would hide the loss. A reported value is removed;
+    /// a line on another event is left as it is.
+    #[test]
+    fn a_turn_missing_its_reported_finish_reason_is_refused_not_passed_through() {
+        let turn = |value: Value| {
+            format!(r#"{{"event":"provider_turn_duration","provider_finish_reason":{value}}}"#)
+        };
+        assert_eq!(
+            without_provider_finish_reasons(&turn(json!("stop"))),
+            r#"{"event":"provider_turn_duration"}"#
+        );
+        // The reported "stop" gone, `null`, and another string are each refused.
+        for missing in [
+            r#"{"event":"provider_turn_duration"}"#.to_string(),
+            turn(json!(null)),
+            turn(json!("tool_calls")),
+            turn(json!(7)),
+        ] {
+            let refused = std::panic::catch_unwind(|| without_provider_finish_reasons(&missing));
+            assert!(refused.is_err(), "not refused: {missing}");
+        }
+        // The native name present is refused on a turn line.
+        let native = r#"{"event":"provider_turn_duration","provider_finish_reason":"stop","provider_native_finish_reason":null}"#;
+        assert!(std::panic::catch_unwind(|| without_provider_finish_reasons(native)).is_err());
+        // Either name on another event's line stays: only a turn's own value is removed.
+        let other = r#"{"event":"provider_response","provider_finish_reason":"stop"}"#;
+        assert_eq!(without_provider_finish_reasons(other), other);
+        // Every other byte of the turn line is kept, so a difference elsewhere still shows.
+        let spaced = r#"{ "event" : "provider_turn_duration", "provider_finish_reason" : "stop", "ok" : true }"#;
+        assert_eq!(
+            without_provider_finish_reasons(spaced),
+            r#"{ "event" : "provider_turn_duration", "ok" : true }"#
+        );
     }
 
     #[test]

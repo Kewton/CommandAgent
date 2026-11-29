@@ -111,6 +111,14 @@ fn build_request_with_token_field(
     body
 }
 
+/// One message of a Chat Completions request, without any reasoning carry.
+///
+/// Issue #1103 deliberately does not add replayed `reasoning_details` here: a
+/// [`Value`] cannot hold a block's exact bytes (key order, whitespace, escapes),
+/// so the carry is spliced in raw on the sending side by
+/// [`crate::providers::reasoning_replay::splice_reasoning`]. With no carry that
+/// splice returns the untouched body, so this function alone builds every LM
+/// Studio and compatible body exactly as before.
 fn chat_message(message: &ConversationMessage, native_tools_enabled: bool) -> Value {
     if !native_tools_enabled {
         let role = if message.role == "tool" {
@@ -192,6 +200,10 @@ pub(crate) fn parse_response(
             .and_then(Value::as_u64),
         completion_tokens,
     };
+    let choice = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first());
     let metadata = ProviderResponseMetadata {
         response_id: optional_string(&value, "id"),
         model_id: optional_string(&value, "model"),
@@ -202,6 +214,14 @@ pub(crate) fn parse_response(
         reasoning_tokens: reasoning_tokens(usage, reply.completion_tokens),
         total_tokens: None,
         billed_cost_usd: billed_cost_usd(body),
+        finish_reason: choice
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        native_finish_reason: choice
+            .and_then(|choice| choice.get("native_finish_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         cache_write,
     };
     Ok((reply, metadata))

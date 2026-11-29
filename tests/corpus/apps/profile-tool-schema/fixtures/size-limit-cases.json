@@ -1,0 +1,226 @@
+{
+  "issue": "#1087",
+  "kind": "synthetic",
+  "detail_format": "<measured> <unit>, limit <limit>, with \"at least \" prefixed when a count or depth is a floor because the walk stopped there",
+  "rows": [
+    {
+      "id": "depth on the raw decode path",
+      "route": "raw",
+      "shape": {"kind": "depth", "schema_depth": 32, "raw_depth": 33},
+      "code": "arguments_too_deep",
+      "detail": "at least 33 levels, limit 32"
+    },
+    {
+      "id": "elements on the raw decode path",
+      "route": "raw",
+      "shape": {"kind": "elements", "count": 513},
+      "code": "too_many_elements",
+      "detail": "at least 513 elements, limit 512"
+    },
+    {
+      "id": "bytes on the raw decode path",
+      "route": "raw",
+      "shape": {"kind": "bytes", "bytes": 65537},
+      "code": "arguments_too_large",
+      "detail": "65537 bytes, limit 65536"
+    },
+    {
+      "id": "depth on the validate path",
+      "route": "validate",
+      "shape": {"kind": "depth", "schema_depth": 32, "value_depth": 33},
+      "code": "arguments_too_deep",
+      "detail": "33 levels, limit 32"
+    },
+    {
+      "id": "elements on the validate path",
+      "route": "validate",
+      "shape": {"kind": "elements", "count": 513},
+      "code": "too_many_elements",
+      "detail": "513 elements, limit 512"
+    },
+    {
+      "id": "bytes on the validate path",
+      "route": "validate",
+      "shape": {"kind": "bytes", "value": "{\"s\":\"aaa\"}", "max_argument_bytes": 10},
+      "code": "arguments_too_large",
+      "detail": "11 bytes, limit 10"
+    }
+  ],
+  "malformed_at_limit": [
+    {
+      "id": "closing bracket after the value at the limit",
+      "ending": "close",
+      "note": "a value at the limit closed by its container is accepted, not refused"
+    },
+    {
+      "id": "trailing comma and closing bracket after the value at the limit",
+      "ending": "comma_close",
+      "note": "malformed_json; the count must not add a value the walk never read"
+    },
+    {
+      "id": "end of input after the value at the limit",
+      "ending": "end",
+      "note": "malformed_json; the count must not add a value the walk never read"
+    }
+  ],
+  "out_of_range_numbers": [
+    {
+      "id": "an exponent out of the f64 range after the 512 values at the limit",
+      "ending": "1e400]}",
+      "detail": "at least 513 elements, limit 512",
+      "note": "`1e400` is a JSON number though no f64 holds it, so its token is confirmed by its lexical form and it counts as the 513th value"
+    },
+    {
+      "id": "an incomplete exponent after the 512 values at the limit",
+      "ending": "1e]}",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`1e` is not a number, so it is not counted"
+    }
+  ],
+  "truncated_candidates": [
+    {
+      "id": "n run-off after the 512 values at the limit",
+      "ending": "n_run_off",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`n]` is not null, so the walk stops at 512 confirmed values instead of inventing a 513th"
+    },
+    {
+      "id": "minus run-off after the 512 values at the limit",
+      "ending": "minus_run_off",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`-]` is not a number, so it is not counted"
+    },
+    {
+      "id": "exponent run-off after the 512 values at the limit",
+      "ending": "exponent_run_off",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`1e]` is not a number, so it is not counted"
+    },
+    {
+      "id": "unterminated string after the 512 values at the limit",
+      "ending": "unterminated_string",
+      "detail": "at least 512 elements, limit 512",
+      "note": "an unterminated string is not a value, so it is not counted"
+    },
+    {
+      "id": "a genuine 513th value after the 512 values at the limit",
+      "ending": "value",
+      "detail": "at least 513 elements, limit 512",
+      "note": "a candidate that is a value is still counted, as before"
+    }
+  ],
+  "incomplete_containers": [
+    {
+      "id": "an opening bracket ending the input after the 512 values at the limit",
+      "ending": "open_bracket_end",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`[` alone opens a container the walk never sees closed, so it is not a value (Issue #1101)"
+    },
+    {
+      "id": "a mismatched close after the 512 values at the limit",
+      "ending": "open_brace_mismatch",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`{]` closes a brace that `{` opened with the wrong bracket, so the container is not complete (Issue #1101)"
+    }
+  ],
+  "undelimited_scalars": [
+    {
+      "id": "a null run-on after the 512 values at the limit",
+      "ending": "null_run_on",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`nullx` is not the value `null` because no delimiter follows it (Issue #1101)"
+    },
+    {
+      "id": "a zero run-on after the 512 values at the limit",
+      "ending": "zero_run_on",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`0x` is not the number `0` because no delimiter follows it (Issue #1101)"
+    },
+    {
+      "id": "a true run-on after the 512 values at the limit",
+      "ending": "true_run_on",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`truex` is not the value `true` because no delimiter follows it (Issue #1101)"
+    }
+  ],
+  "completed_candidates": [
+    {
+      "id": "an empty object as the 513th value at the limit",
+      "ending": "empty_object",
+      "detail": "at least 513 elements, limit 512",
+      "note": "a completed container is the 513th value, as before"
+    },
+    {
+      "id": "an empty array as the 513th value at the limit",
+      "ending": "empty_array",
+      "detail": "at least 513 elements, limit 512",
+      "note": "a completed container is the 513th value, as before"
+    },
+    {
+      "id": "a nested array as the 513th value at the limit",
+      "ending": "nested_array",
+      "detail": "at least 513 elements, limit 512",
+      "note": "a completed nested container is the 513th value, as before"
+    }
+  ],
+  "malformed_candidate_containers": [
+    {
+      "id": "an array with a doubled comma as the 513th candidate",
+      "ending": "[1,,2]]}",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`[1,,2]` is not a completed array, so its brackets alone do not make it a value (Issue #1101 review fix 1)"
+    },
+    {
+      "id": "an object without a colon as the 513th candidate",
+      "ending": "{\"a\"}]}",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`{\"a\"}` is missing its colon and value, so its grammar is not complete (Issue #1101 review fix 1)"
+    },
+    {
+      "id": "an array holding an invalid escape as the 513th candidate",
+      "ending": "[\"\\q\"]]}",
+      "detail": "at least 512 elements, limit 512",
+      "note": "`\"\\q\"` holds an escape JSON does not define, so the array is not a value (Issue #1101 review fix 1)"
+    }
+  ],
+  "deep_candidate_containers": [
+    {
+      "id": "a candidate one level past the depth limit",
+      "nest": 31,
+      "detail": "at least 512 elements, limit 512",
+      "note": "the root, its array, and 31 nested arrays reach depth 33 past the limit 32, so the candidate is not a value (Issue #1101 review fix 1)"
+    },
+    {
+      "id": "a candidate exactly at the depth limit",
+      "nest": 30,
+      "detail": "at least 513 elements, limit 512",
+      "note": "the root, its array, and 30 nested arrays reach depth 32, exactly the limit, so it is the 513th value (Issue #1101 review fix 1)"
+    },
+    {
+      "id": "a candidate running far past the depth limit",
+      "nest": 31000,
+      "detail": "at least 512 elements, limit 512",
+      "note": "confirmation stops at the depth limit, so a 31000-level candidate costs no more than one at 33 (Issue #1101 review fix 1)"
+    }
+  ],
+  "trailing_comma_at_limit": [
+    {
+      "id": "a trailing comma and the end of input after the 512 values at the limit",
+      "form": "array_comma_end",
+      "code": "malformed_json",
+      "note": "RFC 8259 has no trailing comma and there is no 513th value, so the refusal is malformed_json, not too_many_elements (Issue #1099)"
+    },
+    {
+      "id": "a trailing comma and the closing bracket after the 512 values at the limit",
+      "form": "array_comma_close",
+      "code": "malformed_json",
+      "note": "the walk reads the comma and then the `]`, which cannot start a value, so no 513th value exists (Issue #1099)"
+    },
+    {
+      "id": "a trailing comma and the closing brace inside an object after the 512 values at the limit",
+      "form": "object_comma_close",
+      "code": "malformed_json",
+      "note": "a member needs a quoted key after the comma, so no 513th value exists (Issue #1099)"
+    }
+  ]
+}

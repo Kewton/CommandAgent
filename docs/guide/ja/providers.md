@@ -209,6 +209,67 @@ openrouter_provider = { only = ["open-inference/fp4"], allow_fallbacks = false }
   merge しません。`openrouter_provider = {}` は継承した routing を解除し、`provider` key を送りません。
 - reasoning effort は変わらず、`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low` などと併用できます。
 
+### tool loop をまたいで reasoning を replay する
+
+互換サーバーの model（OpenRouter の Qwen や Claude など）は、assistant メッセージに自身の思考を
+返すことがあります。Chat Completions client はその思考を記録し、同じ assistant メッセージに付け直して
+同一 run の後続 request すべてで送り返せるため、model は turn ごとに思考を失わずに tool call を
+またいで考えられます。
+
+これは opt-in で、**既定は off** です。
+
+```bash
+export COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1
+```
+
+`1`、`true`、`on`、`yes`（大文字小文字を問わない）で on になり、それ以外（未設定・空文字を含む）は
+off のままです。off のときは何も記録・付与・送信せず、LM Studio とほかの互換サーバーの request body は
+この設定ができる前とバイト単位で同じです。
+
+範囲:
+
+- reasoning を replay するのは汎用 **`openai-compatible`** transport だけです。LM Studio、Ollama
+  native、OpenAI、Gemini の役割は設定が on でも replay しません。
+- 応答に `choices[0].message.reasoning_details` があればそれを、無ければ `reasoning` または
+  `reasoning_content` の文字列を読きます。配列は受け取った生の JSON バイトのまま（キー順・空白・
+  エスケープも保って）、同じ順で block ごとに付け直し、request の `messages` は 1 本だけになります。
+  文字列だけのときは、届いたのと同じ欄名でそのまま返します。`reasoning_details` があればそれが優先で、
+  空配列・`null`・その他の形は何も返さず文字列へ fallback しません。block は書き換えも content としての
+  描画もしません。
+- 対象は **Chat Completions だけ**で、Responses の経路は変わりません。
+- 各 turn はこの transport の他の turn と同じく **non-streaming** です。
+
+replay と **provider 請求の run budget（wallet）** はこの経路では同時に使えません。wallet の経路では
+request body が予約・送信の前に再シリアライズされるため、replay する block の生のバイトが失われます。
+そのためこの組み合わせは Chat Completions の入口で、body を組む前・予約の前・request の前に拒否し、
+いつもの `provider_error` event（`error_kind: "unsupported_combination"`、
+`reason: "compatible_reasoning_replay_with_run_budget"`）に固定の理由を記録します。replay の設定を
+外すか、wallet なしで実行してください。POST の 1 か所でも同じ拒否を最後の番人として行い、
+wallet があるのに生のバイトを送ることはありません（`error_kind: "unsupported_combination"`、
+`reason: "exact_json_with_run_budget"`）。
+
+replay と reasoning effort は独立です。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`（または preset の値）
+が `none` 以外でも replay する block と一緒に送り、`none` は今まで通り動きます。
+
+思考は文章ではなく不透明な harness の状態として扱います。assistant の content、TUI、tool feedback、
+event、run trace には出しません。event は数と block の型だけを記録します。既存の free-value の scrub
+が変えてしまう block は書き換えて送れないため replay から外します。これは応答を parse したときと、
+各 send の直前に再度行うので、その間に登録された値でもその block を外します。その応答の
+`provider_response` event に `reasoning_replay_blocks`、`reasoning_replay_dropped_blocks`、外した
+block がある場合は `reasoning_replay_dropped_types` を足し、send の直前にだけ外した block はその
+request の `provider_request` event に `reasoning_replay_send_dropped_blocks` と
+`reasoning_replay_send_dropped_types` として記録します。外した型は既知の型か固定名 `unknown` だけで（登録値と重なる型名も `unknown`）、
+block 自身の自由記述の型名は出しません。同じキーを繰り返す block は両方の境界で丸ごと外します。
+replay する client の request event には数と型の両欄が 0 でも必ず載ります。reasoning の文は記録しません。
+
+session には assistant メッセージが持っていた block の数（`reasoning_unsaved_blocks`）だけを保存し、
+本文は保存しないため、resume した run は replay しません。読み込んだ session を再保存しても件数は保たれ、
+次の request が `reasoning_replay_unsaved_blocks` として報告します。replay on の履歴を replay off の
+client に渡しても何も送りません。replay するバイトは送る JSON テキストの長さとして compaction の予算に
+数えます。compaction は assistant メッセージの
+reasoning をその tool call の組と一緒にだけ消し、reasoning だけを消すことはありません。compaction は assistant メッセージの reasoning をその tool call の組と
+一緒にだけ消し、reasoning だけを消すことはありません。
+
 `commandagent --doctor` の `config.openrouter_provider_routing` は、要求した object、宣言元の
 preset、送信する役割を `server_support_verified: false` とともに表示し、この check は request を
 送りません。routing を宣言すると `provider_request` に `requested_provider`、

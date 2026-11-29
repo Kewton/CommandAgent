@@ -31,6 +31,8 @@ source-manifest.json:base_sha = "29d4d369536eda948a226a1af74d6038a2203389"
 source-manifest.json:origin = "synthetic"
 fixtures/responses-cases.json:issue = "#1005"
 fixtures/responses-cases.json:kind = "synthetic"
+fixtures/size-limit-cases.json:issue = "#1087"
+fixtures/size-limit-cases.json:kind = "synthetic"
 
 [fixture_contains]
 fixtures/cases.json = [
@@ -54,6 +56,37 @@ fixtures/responses-cases.json = [
   "\"tool_protocol\": \"native\"",
   "\"chat_control\": \"config-object-profile\"",
   "\"chat_control\": \"document-index-profile\""
+]
+fixtures/size-limit-cases.json = [
+  "\"code\": \"arguments_too_deep\"",
+  "\"code\": \"too_many_elements\"",
+  "\"code\": \"arguments_too_large\"",
+  "\"detail\": \"at least 513 elements, limit 512\"",
+  "\"detail\": \"at least 512 elements, limit 512\"",
+  "\"detail\": \"65537 bytes, limit 65536\"",
+  "\"route\": \"raw\"",
+  "\"route\": \"validate\"",
+  "\"ending\": \"comma_close\"",
+  "\"ending\": \"end\"",
+  "\"ending\": \"n_run_off\"",
+  "\"ending\": \"unterminated_string\"",
+  "\"ending\": \"1e400]}\"",
+  "\"ending\": \"1e]}\"",
+  "\"ending\": \"open_bracket_end\"",
+  "\"ending\": \"open_brace_mismatch\"",
+  "\"ending\": \"null_run_on\"",
+  "\"ending\": \"zero_run_on\"",
+  "\"ending\": \"true_run_on\"",
+  "\"ending\": \"empty_object\"",
+  "\"ending\": \"empty_array\"",
+  "\"ending\": \"nested_array\"",
+  "\"ending\": \"[1,,2]]}\"",
+  "\"form\": \"array_comma_end\"",
+  "\"form\": \"array_comma_close\"",
+  "\"form\": \"object_comma_close\"",
+  "\"nest\": 31",
+  "\"nest\": 30",
+  "\"nest\": 31000"
 ]
 fixtures/off-golden.json = [
   "\"id\": \"chat-native-recovery-and-last-value\"",

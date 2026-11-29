@@ -11,6 +11,7 @@ mod openai_responses;
 pub(crate) mod openrouter_routing;
 pub mod parsing;
 pub mod profile_tool_schema;
+pub(crate) mod reasoning_replay;
 pub(crate) mod startup;
 pub mod streaming;
 pub mod usage_observation;
@@ -54,6 +55,16 @@ pub struct ProviderResponseMetadata {
     /// When the amount text equals or contains a registered secret value, both
     /// events leave the field out, exactly as for an unreported amount.
     pub billed_cost_usd: Option<BilledCostUsd>,
+    /// The finish reason the provider itself reported for this response (Issue #1104), kept
+    /// separate from the `finish_reason` CommandAgent synthesizes. `None` means the provider
+    /// reported none. The turn's `provider_turn_duration` carries it as
+    /// `provider_finish_reason`; the synthesized `finish_reason` stays as it was.
+    pub finish_reason: Option<String>,
+    /// The provider's own native finish reason, when it reports one (Issue #1104; e.g. a
+    /// Chat Completions `native_finish_reason` such as `tool_use`). `None` means none was
+    /// reported. The turn's `provider_turn_duration` carries it as
+    /// `provider_native_finish_reason`.
+    pub native_finish_reason: Option<String>,
     /// The cache write this response reported, validated by the reader the wallet shares (Issue
     /// #1006). `None` is not reported or not valid, never zero. The `provider_response` event of
     /// the response carries it as the three `provider_cache_write_input_tokens*` fields; the
@@ -234,6 +245,16 @@ pub trait ChatClient: Send {
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         None
     }
+    /// The reasoning this client parsed from the reply of the call it just
+    /// served, taken once (Issue #1103). A client that does not replay, or that
+    /// has not completed such a call, returns `None`. The carry belongs to the
+    /// call, not to a message, so a message built later cannot take it by
+    /// accident; the caller that stores the reply attaches it explicitly.
+    fn take_reasoning_carry(
+        &mut self,
+    ) -> Option<crate::providers::reasoning_replay::ReasoningCarry> {
+        None
+    }
     /// Receive the cancel signal for the next call. Clients that own their HTTP
     /// transport close the connection when it fires; others may ignore it.
     fn set_cancel_token(&mut self, _token: streaming::CancelToken) {}
@@ -331,6 +352,38 @@ pub(crate) fn client_from_config_for_role(
         )?)),
         Provider::Openai => Ok(Box::new(openai::OpenAiClient::from_env(config)?)),
         Provider::Gemini => Ok(Box::new(gemini::GeminiClient::from_env(config)?)),
+    }
+}
+
+/// Issue #1103: the Chat Completions request body the given client would send,
+/// for a byte-exact check of the default-off body (and of the spliced replay)
+/// without a live provider. `lm_studio` selects the compatible transport's
+/// `max_tokens` body; otherwise the direct OpenAI `max_completion_tokens` body.
+pub fn chat_completions_body_for_inspection(
+    model: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolSpec],
+    native_tools_enabled: bool,
+    max_predict: usize,
+    lm_studio: bool,
+) -> serde_json::Value {
+    if lm_studio {
+        openai_chat_completions::build_lm_studio_request(
+            model,
+            messages,
+            tools,
+            native_tools_enabled,
+            max_predict,
+        )
+    } else {
+        openai_chat_completions::build_request(
+            model,
+            messages,
+            tools,
+            native_tools_enabled,
+            max_predict,
+            None,
+        )
     }
 }
 
