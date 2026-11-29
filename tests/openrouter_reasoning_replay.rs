@@ -1,0 +1,649 @@
+//! Issue #1103: OpenRouter reasoning is replayed through the Chat Completions
+//! client of the `openai-compatible` transport, so a compatible model can think
+//! across a tool loop.
+//!
+//! Every turn here is served from a loopback stand-in bound to `127.0.0.1:0`
+//! with no credentials, and every request goes through the real client and the
+//! real `provider_call` entry, so no case reaches a real provider. The
+//! reasoning text is synthetic; the tests assert that it reaches the next
+//! request unchanged and in order, and appears nowhere a human or the model
+//! reads as prose.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use commandagent::config::{Config, OpenAiApi};
+use commandagent::provider_call::{self, ProviderCallScope};
+use commandagent::provider_cli;
+use commandagent::providers::{AssistantReply, ChatClient, lm_studio::LmStudioClient};
+use commandagent::state::{ConversationMessage, SessionSnapshot, SessionStore};
+use commandagent::tools::registry::ToolRegistry;
+use serde_json::{Value, json};
+
+const CORPUS: &str = "tests/corpus/apps/openrouter-reasoning-replay";
+const MODEL: &str = "openrouter-model-1103";
+
+fn corpus_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(CORPUS)
+}
+
+fn corpus() -> Value {
+    let path = corpus_root().join("fixtures/cases.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn block(id: &str) -> Value {
+    corpus()["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|block| block["id"] == id)
+        .unwrap_or_else(|| panic!("no block {id}"))["block"]
+        .clone()
+}
+
+/// One synthetic Chat Completions reply. `tool_call` decides whether the reply
+/// asks for a tool (so the loop continues) or answers. The reasoning member is
+/// `reasoning_details` when `details` is given, otherwise `reasoning_content`.
+fn reply_for(
+    tool_call: bool,
+    call_id: &str,
+    details: Option<Vec<Value>>,
+    string: Option<&str>,
+) -> String {
+    let mut message = if tool_call {
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": "Read", "arguments": "{\"path\":\"notes.md\"}"}
+            }]
+        })
+    } else {
+        json!({"role": "assistant", "content": "synthetic answer"})
+    };
+    if let Some(details) = details {
+        message["reasoning_details"] = json!(details);
+    }
+    if let Some(text) = string {
+        message["reasoning_content"] = json!(text);
+    }
+    json!({
+        "id": "chatcmpl-1103",
+        "object": "chat.completion",
+        "model": MODEL,
+        "created": 1_790_000_000,
+        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+    })
+    .to_string()
+}
+
+fn reply(tool_call: bool, details: Option<Vec<Value>>, string: Option<&str>) -> String {
+    reply_for(tool_call, "call-1103", details, string)
+}
+
+struct Request {
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("request body is JSON")
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Request {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let mut data = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = stream.read(&mut buffer).expect("request");
+        assert!(read > 0, "client closed before sending the request");
+        data.extend_from_slice(&buffer[..read]);
+        let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if data.len() >= end + 4 + length {
+            return Request {
+                head,
+                body: data[end + 4..end + 4 + length].to_vec(),
+            };
+        }
+    }
+}
+
+struct Server {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<Vec<Request>>,
+}
+
+impl Server {
+    fn spawn(bodies: Vec<String>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut bodies = bodies.into_iter();
+            let mut requests = Vec::new();
+            while !thread_stop.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                };
+                stream.set_nonblocking(false).expect("blocking stream");
+                requests.push(read_request(&mut stream));
+                let (status, body) = match bodies.next() {
+                    Some(body) => ("200 OK", body),
+                    None => (
+                        "400 Bad Request",
+                        r#"{"error":"script exhausted"}"#.to_string(),
+                    ),
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("response");
+                stream.flush().expect("flush");
+            }
+            requests
+        });
+        Self {
+            address,
+            stop,
+            handle,
+        }
+    }
+
+    fn finish(self) -> Vec<Request> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.handle.join().expect("server thread")
+    }
+}
+
+fn config_for(address: SocketAddr, root: &Path) -> Config {
+    let parsed = provider_cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &root.to_string_lossy(),
+        "--state-dir",
+        &root.join("state").to_string_lossy(),
+        "--model",
+        MODEL,
+        "--provider",
+        "openai-compatible",
+        "--api",
+        "chat-completions",
+        "--base-url",
+        &format!("http://{address}/v1"),
+        "--chat-timeout-secs",
+        "30",
+    ])
+    .expect("arguments");
+    let mut config = Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+        .expect("config");
+    config.eval_events_path = Some(root.join("events.jsonl"));
+    config
+}
+
+/// The generic `openai-compatible` client of `config`, with replay on or off.
+/// The factory reads the opt-in from the process environment, which a test
+/// leaves alone; this builds the same client and sets the switch directly.
+fn client(config: &Config, address: SocketAddr, replay: bool) -> LmStudioClient {
+    LmStudioClient::new_openai_compatible(
+        format!("http://{address}/v1"),
+        None,
+        None,
+        config.chat_timeout_secs,
+        config.num_predict,
+        0,
+        OpenAiApi::ChatCompletions,
+        config.eval_events_path.clone(),
+    )
+    .expect("client")
+    .with_replay_reasoning(replay)
+}
+
+/// One agentic turn: the reply, and the assistant message a caller stores for it,
+/// exactly as the minimal loop does through `ConversationMessage::assistant`.
+fn turn(
+    client: &mut dyn ChatClient,
+    config: &Config,
+    messages: &[ConversationMessage],
+) -> (AssistantReply, ConversationMessage) {
+    let registry = ToolRegistry::default();
+    let outcome = provider_call::chat(
+        client,
+        config,
+        ProviderCallScope::Executor,
+        MODEL,
+        messages,
+        registry.specs(),
+        true,
+    );
+    let reply = outcome
+        .result
+        .unwrap_or_else(|error| panic!("turn failed: {error:#}"));
+    let stored = ConversationMessage::assistant(reply.content.clone(), reply.tool_calls.clone());
+    (reply, stored)
+}
+
+fn sent_details(request: &Request) -> Vec<Value> {
+    let body = request.json();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| {
+            message
+                .get("reasoning_details")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn events(config: &Config) -> String {
+    config
+        .eval_events_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
+#[test]
+fn reasoning_text_with_and_without_signature_and_encrypted_replay_unchanged_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let first_details = vec![
+        block("text-no-signature"),
+        block("text-with-signature"),
+        block("encrypted"),
+    ];
+    let server = Server::spawn(vec![
+        reply_for(true, "call-replay-text", Some(first_details.clone()), None),
+        reply(false, None, None),
+    ]);
+    let config = config_for(server.address, dir.path());
+    let mut client = client(&config, server.address, true);
+
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect notes.md")],
+    );
+    let second: [ConversationMessage; 3] = [
+        ConversationMessage::user("inspect notes.md"),
+        stored.clone(),
+        ConversationMessage::tool_result("Read", Some("call-replay-text"), "notes contents"),
+    ];
+    turn(&mut client, &config, &second);
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2, "one request per turn");
+    // The first request carries no reasoning: nothing was parsed yet.
+    assert!(sent_details(&requests[0]).is_empty());
+    // The second replays every block of the first reply, unchanged and in order.
+    assert_eq!(sent_details(&requests[1]), first_details);
+    // The replayed member sits on the assistant message it came from, not a new one.
+    let body = requests[1].json();
+    let with_reasoning = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message.get("reasoning_details").is_some())
+        .count();
+    assert_eq!(with_reasoning, 1);
+    // Nothing of the reasoning reaches the reply the caller sees, nor an event.
+    assert!(!stored.content.contains("synthetic thinking"));
+    let events = events(&config);
+    assert!(!events.contains("synthetic thinking"), "{events}");
+    assert!(!events.contains("synthetic-signature-1103"), "{events}");
+    assert!(!events.contains("synthetic-opaque-1103"), "{events}");
+}
+
+#[test]
+fn a_bare_reasoning_string_is_replayed_as_one_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![
+        reply_for(
+            true,
+            "call-string",
+            None,
+            Some("synthetic thinking fallback"),
+        ),
+        reply(false, None, None),
+    ]);
+    let config = config_for(server.address, dir.path());
+    let mut client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect"), stored],
+    );
+
+    let requests = server.finish();
+    let details = sent_details(&requests[1]);
+    assert_eq!(details.len(), 1, "one block from the string form");
+    assert_eq!(details[0]["type"], "reasoning.text");
+    assert_eq!(details[0]["text"], "synthetic thinking fallback");
+    // And it is not offered to the model as prose either.
+    let body = requests[1].json();
+    assert!(
+        !body
+            .to_string()
+            .contains("content\":\"synthetic thinking fallback\"")
+    );
+}
+
+#[test]
+fn replay_off_sends_the_body_of_before_this_change() {
+    let details = vec![block("text-no-signature")];
+    let bodies = || {
+        vec![
+            reply_for(true, "call-replay-off", Some(details.clone()), None),
+            reply(false, None, None),
+        ]
+    };
+
+    // Off: what the wire carries with replay disabled, even though the server
+    // sent reasoning on the first reply.
+    let dir_off = tempfile::tempdir().unwrap();
+    let server = Server::spawn(bodies());
+    let config = config_for(server.address, dir_off.path());
+    let mut off_client = client(&config, server.address, false);
+    let (_, stored) = turn(
+        &mut off_client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    assert!(stored.reasoning.is_empty(), "off records nothing");
+    turn(
+        &mut off_client,
+        &config,
+        &[ConversationMessage::user("inspect"), stored],
+    );
+    let off = server.finish();
+
+    // The base-shaped body: the same turn with replay on, but the carry taken off
+    // the message, which is exactly the message the code built before this change.
+    let dir_base = tempfile::tempdir().unwrap();
+    let server = Server::spawn(bodies());
+    let config_base = config_for(server.address, dir_base.path());
+    let mut on_client = client(&config_base, server.address, true);
+    let (_, mut stored) = turn(
+        &mut on_client,
+        &config_base,
+        &[ConversationMessage::user("inspect")],
+    );
+    assert!(!stored.reasoning.is_empty());
+    stored.reasoning = Default::default();
+    turn(
+        &mut on_client,
+        &config_base,
+        &[ConversationMessage::user("inspect"), stored],
+    );
+    let base = server.finish();
+
+    assert_eq!(off.len(), 2);
+    assert_eq!(base.len(), 2);
+    assert!(sent_details(&off[1]).is_empty());
+    assert_eq!(off[1].body, base[1].body, "replay off changes no byte");
+    let without_host = |request: &Request| {
+        request
+            .head
+            .lines()
+            .filter(|line| !line.starts_with("host:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        without_host(&off[1]),
+        without_host(&base[1]),
+        "replay off changes no header but the ephemeral port"
+    );
+}
+
+#[test]
+fn a_non_none_effort_is_sent_together_with_replay_and_none_still_works() {
+    use commandagent::config::ProviderRole;
+
+    for (effort, expected) in [("high", "high"), ("none", "none")] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::spawn(vec![
+            reply_for(
+                true,
+                "call-effort",
+                Some(vec![block("text-no-signature")]),
+                None,
+            ),
+            reply(false, None, None),
+        ]);
+        let config = config_for(server.address, dir.path());
+        let mut client = client(&config, server.address, true)
+            .with_reasoning_effort(Some(effort), ProviderRole::Executor);
+        let (_, stored) = turn(
+            &mut client,
+            &config,
+            &[ConversationMessage::user("inspect")],
+        );
+        turn(
+            &mut client,
+            &config,
+            &[ConversationMessage::user("inspect"), stored],
+        );
+        let requests = server.finish();
+        let body = requests[1].json();
+        // The declared effort is unchanged by replay, and replay is unchanged by it.
+        assert_eq!(body["reasoning_effort"], expected, "{effort}");
+        assert_eq!(
+            sent_details(&requests[1]),
+            vec![block("text-no-signature")],
+            "{effort}: replay still goes with a non-none effort"
+        );
+    }
+}
+
+#[test]
+fn compaction_drops_reasoning_with_its_tool_call_group_and_never_alone() {
+    use commandagent::minimal_loop::compact::compact_if_needed;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![reply_for(
+        true,
+        "call-compaction",
+        Some(vec![block("text-no-signature")]),
+        None,
+    )]);
+    let config = config_for(server.address, dir.path());
+    let mut client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    server.finish();
+    assert!(!stored.reasoning.is_empty(), "the reply carried reasoning");
+
+    let mut messages: Vec<ConversationMessage> = vec![
+        ConversationMessage::system("system"),
+        stored.clone(),
+        ConversationMessage::tool_result("Read", Some("call-compaction"), "x".repeat(4000)),
+        ConversationMessage::user("latest user"),
+    ];
+    compact_if_needed(&mut messages, 1);
+
+    // The run went whole: no call, no output, and none of its reasoning is left.
+    assert!(
+        messages.iter().all(|message| message.tool_calls.is_empty()),
+        "the call left with its group"
+    );
+    assert!(
+        messages.iter().all(|message| message.reasoning.is_empty()),
+        "reasoning never outlives its group, and is never dropped alone"
+    );
+}
+
+#[test]
+fn a_block_overlapping_a_registered_value_is_dropped_and_only_its_type_recorded() {
+    use commandagent::sensitive_data::{SecretCatalog, install_scope, set_current};
+
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("events.jsonl");
+    // A fake credential only, matching what the corpus block carries.
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("FAKE_KEY_1103", "fake-reasoning-credential-1103")
+        .expect("fake credential");
+    install_scope(catalog, Some(dir.path()), Some(&events_path));
+    set_current(None);
+
+    let kept = block("text-no-signature");
+    let secret_bearing = json!({
+        "type": "reasoning.text",
+        "text": "synthetic thinking fake-reasoning-credential-1103",
+        "format": "unknown",
+        "signature": "synthetic-signature-secret",
+    });
+    let server = Server::spawn(vec![
+        reply_for(
+            true,
+            "call-secret",
+            Some(vec![kept.clone(), secret_bearing]),
+            None,
+        ),
+        reply(false, None, None),
+    ]);
+    let mut config = config_for(server.address, dir.path());
+    config.eval_events_path = Some(events_path);
+    let mut client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect"), stored],
+    );
+
+    let requests = server.finish();
+    let sent = sent_details(&requests[1]);
+    assert_eq!(
+        sent,
+        vec![kept],
+        "only the block the scrub leaves unchanged"
+    );
+
+    let events = events(&config);
+    assert!(
+        events.contains("\"reasoning_replay_dropped_blocks\":1"),
+        "{events}"
+    );
+    assert!(events.contains("\"reasoning_replay_blocks\":1"), "{events}");
+    assert!(
+        events.contains("\"reasoning_replay_dropped_types\":[\"reasoning.text\"]"),
+        "{events}"
+    );
+    assert!(events.contains("reasoning.text"), "{events}");
+    // The reasoning text and the secret are nowhere in the events.
+    assert!(!events.contains("synthetic thinking"), "{events}");
+    assert!(
+        !events.contains("fake-reasoning-credential-1103"),
+        "{events}"
+    );
+    assert!(!events.contains("synthetic-signature-secret"), "{events}");
+    set_current(None);
+}
+
+#[test]
+fn the_session_file_never_carries_the_opaque_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![reply_for(
+        true,
+        "call-session",
+        Some(vec![block("text-with-signature")]),
+        None,
+    )]);
+    let config = config_for(server.address, dir.path());
+    let mut client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    server.finish();
+    assert!(!stored.reasoning.is_empty());
+
+    // The session file never carries the opaque carry, so a resumed session
+    // replays nothing it did not observe itself.
+    let store = SessionStore::new(dir.path().join("sessions"));
+    let mut session = SessionSnapshot::new();
+    session.messages.push(stored);
+    let path = store.save(&session).unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(!text.contains("synthetic thinking"), "{text}");
+    assert!(!text.contains("synthetic-signature-1103"), "{text}");
+    let loaded = store.load(&session.id).unwrap();
+    assert!(loaded.messages[0].reasoning.is_empty());
+}
+
+#[test]
+fn the_corpus_is_synthetic_and_names_no_real_provider() {
+    let corpus = corpus();
+    assert_eq!(corpus["issue"], "#1103");
+    assert_eq!(corpus["provider"], "openai-compatible");
+    assert_eq!(corpus["api"], "chat_completions");
+    assert_eq!(
+        corpus["replay_env"],
+        "COMMANDAGENT_COMPATIBLE_REASONING_REPLAY"
+    );
+    assert_eq!(corpus["default_off"], true);
+    let bytes = std::fs::read(corpus_root().join("fixtures/cases.json")).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    for forbidden in [
+        "/Users/",
+        "/Volumes/",
+        "/home/",
+        "Bearer",
+        "sk-",
+        "api_key",
+        "authorization",
+    ] {
+        assert!(!text.contains(forbidden), "fixture contains {forbidden}");
+    }
+    for case in corpus["cases"].as_array().unwrap() {
+        assert_eq!(case["kind"], "synthetic", "{case}");
+    }
+}

@@ -209,6 +209,43 @@ openrouter_provider = { only = ["open-inference/fp4"], allow_fallbacks = false }
   merge しません。`openrouter_provider = {}` は継承した routing を解除し、`provider` key を送りません。
 - reasoning effort は変わらず、`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low` などと併用できます。
 
+### tool loop をまたいで reasoning を replay する
+
+互換サーバーの model（OpenRouter の Qwen や Claude など）は、assistant メッセージに自身の思考を
+返すことがあります。Chat Completions client はその思考を記録し、同じ assistant メッセージに付け直して
+同一 run の後続 request すべてで送り返せるため、model は turn ごとに思考を失わずに tool call を
+またいで考えられます。
+
+これは opt-in で、**既定は off** です。
+
+```bash
+export COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1
+```
+
+`1`、`true`、`on`、`yes`（大文字小文字を問わない）で on になり、それ以外（未設定・空文字を含む）は
+off のままです。off のときは何も記録・付与・送信せず、LM Studio とほかの互換サーバーの request body は
+この設定ができる前とバイト単位で同じです。
+
+範囲:
+
+- reasoning を replay するのは汎用 **`openai-compatible`** transport だけです。LM Studio、Ollama
+  native、OpenAI、Gemini の役割は設定が on でも replay しません。
+- 応答に `choices[0].message.reasoning_details` があればそれを、無ければ `reasoning` または
+  `reasoning_content` の文字列を読きます。block は来た assistant メッセージに、同じ順・同じ値のまま
+  付け直し、書き換えも content としての描画もしません。
+- 対象は **Chat Completions だけ**で、Responses の経路は変わりません。
+- 各 turn はこの transport の他の turn と同じく **non-streaming** です。
+
+replay と reasoning effort は独立です。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`（または preset の値）
+が `none` 以外でも replay する block と一緒に送り、`none` は今まで通り動きます。
+
+思考は文章ではなく不透明な harness の状態として扱います。assistant の content、TUI、tool feedback、
+event、run trace には出しません。event は数と block の型だけを記録します。登録値の scrub が変えて
+しまう block は書き換えて送れないため replay から外し、その応答の `provider_response` event に
+`reasoning_replay_blocks`、`reasoning_replay_dropped_blocks`、外した block がある場合は
+`reasoning_replay_dropped_types` を足して記録します。reasoning の文は記録しません。compaction は assistant メッセージの reasoning をその tool call の組と
+一緒にだけ消し、reasoning だけを消すことはありません。
+
 `commandagent --doctor` の `config.openrouter_provider_routing` は、要求した object、宣言元の
 preset、送信する役割を `server_support_verified: false` とともに表示し、この check は request を
 送りません。routing を宣言すると `provider_request` に `requested_provider`、

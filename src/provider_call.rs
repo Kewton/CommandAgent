@@ -931,7 +931,25 @@ fn scrub_conversation(
             call.id = context.scrub_text(&call.id);
             context.scrub_value_free(&mut call.arguments);
         }
+        drop_changed_reasoning(context, message);
     }
+}
+
+/// Issue #1103: a replayed reasoning block is opaque and must be sent exactly as the provider sent
+/// it. A block this scrub would rewrite cannot be sent edited, so it is dropped from the outgoing
+/// copy instead; the carried blocks themselves are never scrubbed into a marker. A block that
+/// would have been dropped is already counted and recorded when the reply was parsed.
+fn drop_changed_reasoning(
+    context: &crate::sensitive_data::RedactionContext,
+    message: &mut ConversationMessage,
+) {
+    if message.reasoning.is_empty() {
+        return;
+    }
+    message
+        .reasoning
+        .blocks
+        .retain(|block| context.scrub_text(block) == *block);
 }
 
 /// Scrub the tool schema copy sent with a provider request. `kind` and

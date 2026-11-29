@@ -11,6 +11,7 @@ mod openai_responses;
 pub(crate) mod openrouter_routing;
 pub mod parsing;
 pub mod profile_tool_schema;
+pub(crate) mod reasoning_replay;
 pub(crate) mod startup;
 pub mod streaming;
 pub mod usage_observation;

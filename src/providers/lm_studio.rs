@@ -67,6 +67,10 @@ pub struct LmStudioClient {
     /// The preset's `openrouter_provider`, fixed at construction for generic
     /// roles only (Issue #939); `None` sends and records nothing new.
     openrouter_routing: Option<ClientRouting>,
+    /// Whether this client records and replays the provider's reasoning blocks
+    /// (Issue #1103). Snapshot of `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY`,
+    /// and only ever true for the generic `openai-compatible` transport.
+    replay_reasoning: bool,
     /// The run's wallet (Issue #976). `None` is off, and then the wire stays as it was.
     run_budget: Option<Arc<RunBudgetHandle>>,
 }
@@ -86,6 +90,7 @@ impl fmt::Debug for LmStudioClient {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("provider_role", &self.provider_role)
             .field("openrouter_routing", &self.openrouter_routing)
+            .field("replay_reasoning", &self.replay_reasoning)
             .finish_non_exhaustive()
     }
 }
@@ -146,6 +151,9 @@ impl LmStudioClient {
         .and_then(|client| {
             let mut client = client.with_reasoning_effort(reasoning_effort, role);
             client.openrouter_routing = ClientRouting::for_role(compatible, role);
+            // Issue #1103: only the generic `openai-compatible` transport replays
+            // reasoning, and only when the opt-in setting is on.
+            client.replay_reasoning = super::reasoning_replay::enabled_from_process_env();
             match &config.field_sources.run_budget {
                 Some(handle) => client.under_run_budget(handle, config.chat_timeout_secs),
                 None => Ok(client),
@@ -168,13 +176,23 @@ impl LmStudioClient {
         Ok(self)
     }
 
-    pub(crate) fn with_reasoning_effort(
+    /// The declared compatible reasoning effort this client sends, and the role it sends as. A
+    /// declared value and reasoning replay are independent (Issue #1103): both are sent together.
+    pub fn with_reasoning_effort(
         mut self,
         reasoning_effort: Option<&'static str>,
         role: ProviderRole,
     ) -> Self {
         self.reasoning_effort = reasoning_effort;
         self.provider_role = role;
+        self
+    }
+
+    /// Issue #1103: have this client record and replay the provider's reasoning blocks. Only the
+    /// generic `openai-compatible` transport is given it by `from_openai_compatible_env`, from the
+    /// opt-in setting; a client left alone never replays and its body stays as it was.
+    pub fn with_replay_reasoning(mut self, replay: bool) -> Self {
+        self.replay_reasoning = replay;
         self
     }
 
@@ -201,7 +219,7 @@ impl LmStudioClient {
     }
 
     #[allow(clippy::too_many_arguments, reason = "mirrors provider config fields")]
-    pub(crate) fn new_openai_compatible(
+    pub fn new_openai_compatible(
         base_url: String,
         api_key_env: Option<String>,
         api_token: Option<String>,
@@ -253,6 +271,7 @@ impl LmStudioClient {
             reasoning_effort: None,
             provider_role: ProviderRole::Executor,
             openrouter_routing: None,
+            replay_reasoning: false,
             run_budget: None,
         })
     }
@@ -301,12 +320,55 @@ impl LmStudioClient {
             self.post_json("/v1/chat/completions", model, "chat_completions", &body)?;
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
+                let replay = self
+                    .replay_reasoning
+                    .then(|| self.record_reasoning(&body, &reply))
+                    .flatten();
                 self.response_metadata = Some(metadata.clone());
-                self.emit_response(model, "chat_completions", attempt, &reply, &metadata);
+                self.emit_response(
+                    model,
+                    "chat_completions",
+                    attempt,
+                    &reply,
+                    &metadata,
+                    replay.as_ref(),
+                );
                 Ok(reply)
             }
             Err(error) => self.parse_error(model, "chat_completions", error),
         }
+    }
+
+    /// Issue #1103: keep the reply's own reasoning blocks for the assistant message the loop stores
+    /// for it, so every later request replays them on that message unchanged. A block the active
+    /// secret scrub would rewrite is dropped from replay rather than sent edited (a signed block
+    /// cannot be edited), and only its count and type are recorded. The text of a block is never
+    /// recorded, and never reaches the reply, an event, or the trace.
+    fn record_reasoning(&self, body: &str, reply: &AssistantReply) -> Option<ReplayRecord> {
+        let carry = super::reasoning_replay::blocks_from_body(body);
+        if carry.is_empty() {
+            return None;
+        }
+        let (kept, dropped) =
+            match crate::sensitive_data::active_for(self.eval_events_path.as_deref()) {
+                Some(context) => super::reasoning_replay::without_changed_blocks(&carry, |block| {
+                    context.scrub_text(block)
+                }),
+                None => (carry, Vec::new()),
+            };
+        let record = ReplayRecord {
+            replayed_blocks: kept.blocks.len(),
+            dropped_blocks: dropped.len(),
+            dropped_types: dropped,
+        };
+        super::reasoning_replay::record(
+            &reply.content,
+            &reply.tool_calls,
+            super::reasoning_replay::ReasoningCarry {
+                blocks: kept.blocks,
+            },
+        );
+        Some(record)
     }
 
     fn responses(
@@ -351,7 +413,14 @@ impl LmStudioClient {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .record(&parsed);
                 self.response_metadata = Some(parsed.metadata.clone());
-                self.emit_response(model, "responses", attempt, &parsed.reply, &parsed.metadata);
+                self.emit_response(
+                    model,
+                    "responses",
+                    attempt,
+                    &parsed.reply,
+                    &parsed.metadata,
+                    None,
+                );
                 Ok(parsed.reply)
             }
             Err(error) => self.parse_error(model, "responses", error),
@@ -400,6 +469,7 @@ impl LmStudioClient {
         attempt: usize,
         reply: &AssistantReply,
         metadata: &ProviderResponseMetadata,
+        replay: Option<&ReplayRecord>,
     ) {
         let mut event = json!({
             "event": "provider_response",
@@ -433,6 +503,15 @@ impl LmStudioClient {
             &mut event,
             metadata.cache_write.as_ref(),
         );
+        // Issue #1103: additive and only when this reply carried reasoning and replay is on.
+        // Counts and block types only: a reasoning block's text is never recorded here.
+        if let Some(replay) = replay {
+            event["reasoning_replay_blocks"] = json!(replay.replayed_blocks);
+            event["reasoning_replay_dropped_blocks"] = json!(replay.dropped_blocks);
+            if !replay.dropped_types.is_empty() {
+                event["reasoning_replay_dropped_types"] = json!(replay.dropped_types);
+            }
+        }
         eval_events::emit(self.eval_events_path.as_deref(), event);
     }
 
@@ -987,6 +1066,16 @@ mod tests {
         assert!(!evidence.contains(secret), "{evidence}");
         assert!(!debug.contains(secret), "{debug}");
     }
+}
+
+/// Issue #1103: what one reply's reasoning carry did, recorded on the reply's
+/// `provider_response` event as additive fields. Counts and block types only;
+/// the text of a block is never part of it.
+struct ReplayRecord {
+    replayed_blocks: usize,
+    dropped_blocks: usize,
+    /// The `type` of each block the scrub would have changed, in order.
+    dropped_types: Vec<String>,
 }
 
 /// One send under a wallet, through the real client and the real ledger, against a disposable

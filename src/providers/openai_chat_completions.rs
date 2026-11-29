@@ -112,6 +112,32 @@ fn build_request_with_token_field(
 }
 
 fn chat_message(message: &ConversationMessage, native_tools_enabled: bool) -> Value {
+    let mut value = chat_message_without_reasoning(message, native_tools_enabled);
+    // Issue #1103: an assistant message's own reasoning blocks are replayed on that
+    // message, in the order and with the values the provider sent them. An empty
+    // carry adds no member, so a body with replay off (or no reasoning) is unchanged.
+    if let Some(object) = value.as_object_mut()
+        && !message.reasoning.is_empty()
+    {
+        object.insert(
+            crate::providers::reasoning_replay::DETAILS_KEY.to_string(),
+            Value::Array(
+                message
+                    .reasoning
+                    .blocks
+                    .iter()
+                    .filter_map(|block| serde_json::from_str::<Value>(block).ok())
+                    .collect(),
+            ),
+        );
+    }
+    value
+}
+
+fn chat_message_without_reasoning(
+    message: &ConversationMessage,
+    native_tools_enabled: bool,
+) -> Value {
     if !native_tools_enabled {
         let role = if message.role == "tool" {
             "user"

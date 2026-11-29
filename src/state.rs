@@ -38,6 +38,13 @@ pub struct ConversationMessage {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
+    /// The provider's own reasoning blocks for this assistant message, kept
+    /// opaque and replayed unchanged on every later request (Issue #1103).
+    /// Empty unless replay is enabled and this client recorded one. It is
+    /// skipped by serde, so it is absent from the session file and the run
+    /// trace, and it is never rendered as content.
+    #[serde(skip)]
+    pub reasoning: crate::providers::reasoning_replay::ReasoningCarry,
 }
 
 impl ConversationMessage {
@@ -50,12 +57,19 @@ impl ConversationMessage {
     }
 
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        let content = content.into();
+        // Issue #1103: the assistant message of a parsed compatible reply carries
+        // that reply's own reasoning blocks, so every later request replays them
+        // unchanged on this message. Empty when replay is off or nothing was
+        // recorded, which leaves the message exactly as it was.
+        let reasoning = crate::providers::reasoning_replay::take_for(&content, &tool_calls);
         Self {
             role: "assistant".to_string(),
-            content: content.into(),
+            content,
             name: None,
             tool_call_id: None,
             tool_calls,
+            reasoning,
         }
     }
 
@@ -76,6 +90,7 @@ impl ConversationMessage {
             name: Some(name),
             tool_call_id: tool_call_id.map(Into::into),
             tool_calls: Vec::new(),
+            reasoning: Default::default(),
         }
     }
 
@@ -86,6 +101,7 @@ impl ConversationMessage {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            reasoning: Default::default(),
         }
     }
 }

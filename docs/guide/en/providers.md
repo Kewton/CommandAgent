@@ -239,6 +239,50 @@ openrouter_provider = { only = ["open-inference/fp4"], allow_fallbacks = false }
 - Reasoning effort is unchanged and can be combined with routing, for example
   `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT=low`.
 
+### Replaying reasoning through a tool loop
+
+Some compatible models (OpenRouter models such as Qwen and Claude are the
+motivating case) return their own thinking on the assistant message. The Chat
+Completions client can record that thinking and send it back on the same
+assistant message in every later request of the run, so the model can think
+across tool calls instead of losing its reasoning each turn.
+
+This is opt-in and **off by default**. Set
+
+```bash
+export COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1
+```
+
+`1`, `true`, `on`, and `yes` (case-insensitive) turn it on; anything else,
+including unset and empty, leaves it off. With it off nothing is recorded,
+attached, or sent, and the request body of LM Studio and every other compatible
+server is byte-for-byte what it was before this setting existed.
+
+Scope:
+
+- Only the generic **`openai-compatible`** transport replays reasoning. LM
+  Studio, Ollama native, OpenAI, and Gemini roles never do, even with the
+  setting on.
+- Replay reads `choices[0].message.reasoning_details` when the reply carries
+  it, otherwise the `reasoning` or `reasoning_content` string. The blocks are
+  replayed unchanged, in the same order, on the assistant message they came
+  from; they are never edited and never rendered as content.
+- It applies to **Chat Completions only**. The Responses path is unaffected.
+- Each turn is **non-streaming**, like every other turn of this transport.
+
+Replay and a reasoning effort are independent: a non-`none` value of
+`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` (or a preset's value) is sent
+together with the replayed blocks, and `none` keeps working as before.
+
+The thinking is treated as opaque harness state, not as text. It never appears
+in the assistant's content, the TUI, tool feedback, an event, or a run trace;
+the events record only counts and block types. A block that a registered secret
+scrub would change cannot be sent edited, so it is dropped from replay instead,
+and the reply's `provider_response` event adds `reasoning_replay_blocks`,
+`reasoning_replay_dropped_blocks`, and, when any block was dropped,
+`reasoning_replay_dropped_types`; no reasoning text is recorded. Compaction keeps an assistant message's reasoning
+with that message's tool calls, and drops them only together.
+
 `commandagent --doctor` reports the requested object, its source preset, and
 the roles that send it in `config.openrouter_provider_routing`, with
 `server_support_verified: false`; the check sends no request. With routing

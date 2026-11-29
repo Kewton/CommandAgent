@@ -135,6 +135,7 @@ fn history(corpus: &Value) -> Vec<ConversationMessage> {
             name: Some("Read".to_string()),
             tool_call_id: Some("call-936".to_string()),
             tool_calls: Vec::new(),
+            reasoning: Default::default(),
         },
     ]
 }
