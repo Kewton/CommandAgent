@@ -223,6 +223,22 @@ fn tool_reply(calls: &[(&str, &str)]) -> String {
         .to_string()
 }
 
+/// A reply whose calls carry the given ids, in the reply's order.
+fn tool_reply_ids(calls: &[(&str, &str, &str)]) -> String {
+    let calls = calls
+        .iter()
+        .map(|(id, name, raw)| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": raw},
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": calls}}]})
+        .to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wire {
     Native,
@@ -719,6 +735,18 @@ fn tool_content_by_call(requests: &[String], request: usize, call_id: &str) -> S
         .as_str()
         .unwrap()
         .to_string()
+}
+
+/// Every tool message's content in a request, in order.
+fn tool_contents(requests: &[String], request: usize) -> Vec<String> {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap().to_string())
+        .collect()
 }
 
 /// The old in-body nonce, when the message still carries one.
@@ -2271,6 +2299,123 @@ fn an_ordinary_output_in_the_same_reply_as_a_size_refusal_takes_no_numbers() {
         assert_eq!(violation["size"]["at_least"], true, "{real_message}");
         set_current(None);
     }
+}
+
+/// Issue #1098 review fix 4 (B1): Chat Completions lets a reply repeat a call id.
+/// With two calls sharing one id (non-empty, or both empty), one an ordinary output
+/// copying the real refusal's text and the other the genuine 513-element refusal, no
+/// message may receive the typed sizes: both fall to the redacted side and the
+/// registered value never returns. Measured on the second request the fake provider
+/// received, in both orders.
+#[test]
+fn calls_that_share_an_id_in_one_reply_take_no_numbers() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let valid = r#"{"a":[1]}"#;
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let real_refusal = json!({
+        "stage": "received_native",
+        "violations": [{
+            "path": "/",
+            "code": "too_many_elements",
+            "detail": "at least 513 elements, limit 512",
+            "size": {"measured": 513, "limit": 512, "unit": "elements", "at_least": true},
+        }],
+    });
+    let copied = format!("note: profile_tool_refused: schema_violation: {real_refusal}");
+
+    for (id, ordinary_first) in [("dup-id", true), ("dup-id", false), ("", true), ("", false)] {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", phrase)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let (ordinary, real) = if ordinary_first {
+            (valid, over_limit.as_str())
+        } else {
+            (over_limit.as_str(), valid)
+        };
+        let reply = tool_reply_ids(&[(id, CONFIG_TOOL, ordinary), (id, CONFIG_TOOL, real)]);
+        let (_, requests, result) =
+            run_with_config_output(&config, vec![reply, text_reply("done")], None, &copied);
+        assert_eq!(
+            result.as_deref(),
+            Ok("done"),
+            "id={id:?} ordinary_first={ordinary_first}"
+        );
+
+        for message in tool_contents(&requests, 1) {
+            assert!(
+                !message.contains(phrase),
+                "id={id:?} ordinary_first={ordinary_first}: the registered value returned: {message}"
+            );
+        }
+        set_current(None);
+    }
+}
+
+/// Issue #1098 review fix 4 (B3): a reply with 33 size refusals (each followed by a
+/// passing call) must keep every refusal's numbers. The old 32-entry cap dropped the
+/// first, so its phrase and size would vanish. Each refusal is a distinct byte count,
+/// so each is its own recoverable error. Measured on the second request.
+#[test]
+fn thirty_three_size_refusals_in_one_reply_keep_the_first_numbers() {
+    let _guard = lock();
+    let registered = ["101 bytes", "\"measured\":101"];
+    let mut declaration = schema_declaration(closed(json!({"s": {"type": "string"}})));
+    declaration["limits"] = json!({"max_argument_bytes": 100});
+    let env = Env::new();
+    env.write_tool(declaration);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    for value in registered {
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+    }
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+
+    // 33 refusals of 101..133 bytes, each followed by a passing call, all with unique ids.
+    let mut calls: Vec<(String, &str, String)> = Vec::new();
+    for (index, bytes) in (101usize..=133).enumerate() {
+        let filler = "a".repeat(bytes - r#"{"s":""}"#.len());
+        let over = format!(r#"{{"s":"{filler}"}}"#);
+        assert_eq!(
+            over.len(),
+            bytes,
+            "the filler must reach exactly {bytes} bytes"
+        );
+        calls.push((format!("refuse-{index}"), CONFIG_TOOL, over));
+        calls.push((
+            format!("pass-{index}"),
+            CONFIG_TOOL,
+            r#"{"s":"ok"}"#.to_string(),
+        ));
+    }
+    let borrowed = calls
+        .iter()
+        .map(|(id, name, raw)| (id.as_str(), *name, raw.as_str()))
+        .collect::<Vec<_>>();
+    let reply = tool_reply_ids(&borrowed);
+    let (_, requests, result) =
+        run_with_config_output(&config, vec![reply, text_reply("done")], None, "");
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+
+    let first = tool_content_by_call(&requests, 1, "refuse-0");
+    let violation = violation_of(&first);
+    assert_eq!(
+        violation["detail"], "101 bytes, limit 100",
+        "the first refusal lost its phrase: {first}"
+    );
+    assert_eq!(violation["size"]["measured"], 101, "{first}");
+    assert_eq!(violation["size"]["limit"], 100, "{first}");
+    assert_eq!(violation["size"]["unit"], "bytes", "{first}");
+    assert_eq!(violation["size"]["at_least"], false, "{first}");
+    set_current(None);
 }
 
 /// Issue #1098 review fix 2 (blocker 2): another session on another thread cannot

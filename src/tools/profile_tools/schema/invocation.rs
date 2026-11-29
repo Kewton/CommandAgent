@@ -50,6 +50,11 @@ pub(crate) struct Shared {
     /// them, waiting for the tool message of that same call. Per session, never
     /// process-wide (Issue #1098).
     typed: Mutex<Vec<(String, Vec<Option<SizeDetail>>)>>,
+    /// How many tool calls of the current reply carried each id. Reset when a new
+    /// provider call starts. A call id Chat Completions let repeat must never hand
+    /// its sizes to any message, so an ordinary output that copies a refusal's text
+    /// cannot take them (Issue #1098).
+    call_counts: Mutex<BTreeMap<String, usize>>,
 }
 
 impl Shared {
@@ -78,36 +83,63 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        *self
+            .call_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = BTreeMap::new();
+    }
+
+    /// Counts one schema call of the current reply by its id (Issue #1098).
+    fn note_call(&self, call_id: &str) {
+        let mut counts = self
+            .call_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *counts.entry(call_id.to_string()).or_insert(0) += 1;
+    }
+
+    /// Whether this call id appeared exactly once in the reply. A repeated id hands
+    /// its sizes to no message, so an ordinary output that copies a refusal's text
+    /// cannot take them (Issue #1098).
+    fn is_unambiguous(&self, call_id: &str) -> bool {
+        self.call_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(call_id)
+            .copied()
+            .unwrap_or(0)
+            == 1
     }
 
     /// Remembers the typed sizes of a refusal the validator just rendered, keyed by
     /// the call whose raw text was refused. A refusal with no call id (the
     /// before-execution path) is kept unkeyed and so is never handed to a message
-    /// (Issue #1098).
+    /// (Issue #1098). Whether the id was unique in the reply is decided when the
+    /// message takes the sizes, after every call of the reply has been counted.
     fn remember_typed(&self, call_id: Option<&str>, violations: &[Violation]) {
         let sizes = validate::sized(violations);
         if !sizes.iter().any(Option::is_some) {
             return;
         }
+        let key = match call_id {
+            Some(call_id) if !call_id.is_empty() => key_of(call_id),
+            _ => String::new(),
+        };
         let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        typed.push(match call_id {
-            Some(call_id) => (key_of(call_id), sizes),
-            None => (String::new(), sizes),
-        });
-        while typed.len() > 32 {
-            typed.remove(0);
-        }
+        typed.push((key, sizes));
     }
 
-    /// Takes the typed sizes recorded for this exact call. A copied refusal text or
-    /// another call's refusal carries a different key, so it takes nothing
-    /// (Issue #1098).
-    fn take_typed(&self, key: &str) -> Option<Vec<Option<SizeDetail>>> {
-        if key.is_empty() {
+    /// Takes the typed sizes recorded for this exact call, once the whole reply has
+    /// been parsed. A refusal whose id repeated in the reply, a copied refusal text,
+    /// or another call's refusal takes nothing, so both the ordinary output and the
+    /// refusal fall to the redacted side (Issue #1098).
+    fn take_typed(&self, call_id: &str) -> Option<Vec<Option<SizeDetail>>> {
+        if call_id.is_empty() || !self.is_unambiguous(call_id) {
             return None;
         }
+        let key = key_of(call_id);
         let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        let position = typed.iter().position(|(held, _)| held == key)?;
+        let position = typed.iter().position(|(held, _)| held == &key)?;
         Some(typed.remove(position).1)
     }
 }
@@ -218,6 +250,7 @@ impl SchemaGuard {
     /// empty object, because the raw text is not valid data. The flag says whether the
     /// call was accepted here, as the receipt records it.
     fn receive(&self, raw: Result<&str, &'static str>, call_id: &str) -> (Value, bool) {
+        self.shared.note_call(call_id);
         let outcome = raw
             .map_err(|code| vec![violation(code)])
             .and_then(|raw| {
@@ -357,13 +390,13 @@ pub(crate) fn key_of(call_id: &str) -> String {
     format!("call\u{1f}{call_id}")
 }
 
-/// Takes the typed sizes of the refusal this session recorded for `call_id`. The
-/// sizes are keyed by the call whose own raw text was refused, so another call's
-/// output or an ordinary output that copies a refusal's text carries a different
-/// key and takes nothing (Issue #1098).
+/// Takes the typed sizes of the refusal this session recorded for `call_id`, once the
+/// whole reply has been parsed. The sizes are keyed by the call whose own raw text was
+/// refused and only handed out when that id was unique in the reply, so another call's
+/// output, an ordinary output that copies a refusal's text, or a repeated id takes
+/// nothing (Issue #1098).
 pub(crate) fn take_typed(call_id: &str) -> Option<Vec<Option<SizeDetail>>> {
-    let key = key_of(call_id);
-    with_current(|state| state.shared.take_typed(&key))
+    with_current(|state| state.shared.take_typed(call_id))
 }
 
 /// Holds a session's state on its thread, and puts the previous one back. With a stage set,
