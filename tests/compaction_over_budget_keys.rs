@@ -64,6 +64,13 @@ fn object_with_key(key: &str) -> Map<String, Value> {
     object
 }
 
+/// A caller-supplied document that claims to be the over-budget event.
+fn user_claim(key: &str) -> Value {
+    let mut object = object_with_key(key);
+    object.insert("event".to_string(), json!(OVER_BUDGET_EVENT));
+    Value::Object(object)
+}
+
 /// The key test: a config value equal to each key name is registered through the config path,
 /// and the over-budget event still carries all three number keys. This fails on the #1096 merge
 /// commit, where the scrub renames each key to the marker.
@@ -180,6 +187,31 @@ fn a_non_event_document_refuses_and_masks_a_credential_key() {
 
         let mut lenient = Value::Object(object_with_key(key));
         catalog.scrub_value_lenient(&mut lenient);
+        assert!(lenient.get(key).is_none(), "{key} stayed: {lenient}");
+        assert_eq!(lenient["note"], "<redacted>", "{key}: {lenient}");
+        assert_eq!(lenient["<redacted>"], 17, "{key}: {lenient}");
+    }
+}
+
+/// A user-supplied document that writes `"event": "compaction_over_budget"` at its root cannot
+/// claim the per-event schema keys: the GUI's evidence path uses the ordinary strict/lenient
+/// scrub, so the credential key is refused by strict and masked by lenient. This fails on
+/// e0e70cc2, where the root event was honoured by every scrub.
+#[test]
+fn a_user_document_cannot_claim_the_event_schema_keys() {
+    for key in KEYS {
+        let mut catalog = SecretCatalog::new();
+        catalog.register_credential("COMPAT_API_KEY", key).unwrap();
+
+        let mut strict = user_claim(key);
+        let error = catalog
+            .scrub_value(&mut strict)
+            .expect_err("the user document's key is dynamic");
+        assert!(!error.to_string().contains(key), "{error}");
+
+        let mut lenient = user_claim(key);
+        catalog.scrub_value_lenient(&mut lenient);
+        assert_eq!(lenient["event"], OVER_BUDGET_EVENT, "{key}");
         assert!(lenient.get(key).is_none(), "{key} stayed: {lenient}");
         assert_eq!(lenient["note"], "<redacted>", "{key}: {lenient}");
         assert_eq!(lenient["<redacted>"], 17, "{key}: {lenient}");

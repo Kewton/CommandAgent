@@ -31,10 +31,11 @@ use super::{MAX_DOTENV_BYTES, MAX_DOTENV_FILES, MIN_GENERIC_SECRET_LEN, SecretCa
 
 /// Schema keys that are never renamed, even when a registered value matches.
 ///
-/// `event` is the root record's event name and is `Some` only at the root
-/// object, so a per-event schema key (Issue #1106) is protected in its own
-/// event alone. A nested object, another event, and a non-event document see an
-/// ordinary dynamic key.
+/// `event` is the root record's event name and is `Some` only in
+/// `scrub_event_lenient`, the eval-events writer's own entry point (Issue
+/// #1106). Every other caller passes `None`, so a per-event schema key is
+/// protected only in a row that writer emits — a user-supplied document, a
+/// nested object, and any other event keep the ordinary dynamic-key rule.
 fn is_protected_key(key: &str, event: Option<&str>) -> bool {
     is_fixed_schema_key(key)
         || FIXED_SCHEMA_CONTAINERS.contains(&key)
@@ -278,8 +279,7 @@ pub fn scrub_value_strict(
     value: &mut Value,
 ) -> Result<(), SecretScrubError> {
     let mut position = vec!["root".to_string()];
-    let event = root_event(value);
-    strict_at(catalog, value, false, true, event.as_deref(), &mut position)
+    strict_at(catalog, value, false, true, None, &mut position)
 }
 
 fn strict_at(
@@ -325,8 +325,17 @@ fn strict_at(
 
 /// Lenient recursive scrub for a schema document. A dynamic key that contains a
 /// secret is projected to a distinct safe key without renaming an unrelated
-/// key, and a fixed schema identifier is preserved.
+/// key, and a fixed schema identifier is preserved. The root's `event` is not
+/// consulted, so a caller-supplied document cannot claim a per-event schema key.
 pub fn scrub_value_lenient(catalog: &SecretCatalog, value: &mut Value) {
+    lenient_at(catalog, value, false, true, None);
+}
+
+/// Lenient scrub for a row the eval-events writer is emitting itself. Only here
+/// is the root record's `event` used to scope the per-event schema keys (Issue
+/// #1106); every other boundary uses [`scrub_value_lenient`] or
+/// [`scrub_value_strict`], so a user-supplied document cannot claim them.
+pub fn scrub_event_lenient(catalog: &SecretCatalog, value: &mut Value) {
     let event = root_event(value);
     lenient_at(catalog, value, false, true, event.as_deref());
 }
