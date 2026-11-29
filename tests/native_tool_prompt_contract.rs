@@ -136,6 +136,7 @@ fn history(corpus: &Value) -> Vec<ConversationMessage> {
             tool_call_id: Some("call-936".to_string()),
             tool_calls: Vec::new(),
             reasoning: Default::default(),
+            reasoning_unsaved_blocks: 0,
         },
     ]
 }

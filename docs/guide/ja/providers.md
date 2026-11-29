@@ -231,8 +231,10 @@ off のままです。off のときは何も記録・付与・送信せず、LM 
 - reasoning を replay するのは汎用 **`openai-compatible`** transport だけです。LM Studio、Ollama
   native、OpenAI、Gemini の役割は設定が on でも replay しません。
 - 応答に `choices[0].message.reasoning_details` があればそれを、無ければ `reasoning` または
-  `reasoning_content` の文字列を読きます。block は来た assistant メッセージに、同じ順・同じ値のまま
-  付け直し、書き換えも content としての描画もしません。
+  `reasoning_content` の文字列を読きます。配列は受け取った生の JSON バイトのまま（キー順・空白・
+  エスケープも保って）、同じ順で block ごとに付け直します。文字列だけのときは、届いたのと同じ欄名で
+  そのまま返します。空の `reasoning_details` は何も返さず、文字列へ fallback しません。block は
+  書き換えも content としての描画もしません。
 - 対象は **Chat Completions だけ**で、Responses の経路は変わりません。
 - 各 turn はこの transport の他の turn と同じく **non-streaming** です。
 
@@ -240,10 +242,18 @@ replay と reasoning effort は独立です。`COMMANDAGENT_COMPATIBLE_REASONING
 が `none` 以外でも replay する block と一緒に送り、`none` は今まで通り動きます。
 
 思考は文章ではなく不透明な harness の状態として扱います。assistant の content、TUI、tool feedback、
-event、run trace には出しません。event は数と block の型だけを記録します。登録値の scrub が変えて
-しまう block は書き換えて送れないため replay から外し、その応答の `provider_response` event に
-`reasoning_replay_blocks`、`reasoning_replay_dropped_blocks`、外した block がある場合は
-`reasoning_replay_dropped_types` を足して記録します。reasoning の文は記録しません。compaction は assistant メッセージの reasoning をその tool call の組と
+event、run trace には出しません。event は数と block の型だけを記録します。既存の free-value の scrub
+が変えてしまう block は書き換えて送れないため replay から外します。これは応答を parse したときと、
+各 send の直前に再度行うので、その間に登録された値でもその block を外します。その応答の
+`provider_response` event に `reasoning_replay_blocks`、`reasoning_replay_dropped_blocks`、外した
+block がある場合は `reasoning_replay_dropped_types` を足し、send の直前にだけ外した block はその
+request の `provider_request` event に `reasoning_replay_send_dropped_blocks` と
+`reasoning_replay_send_dropped_types` として記録します。外した型は既知の型か固定名 `unknown` だけで、
+block 自身の自由記述の型名は出しません。reasoning の文は記録しません。
+
+session には assistant メッセージが持っていた block の数（`reasoning_unsaved_blocks`）だけを保存し、
+本文は保存しないため、resume した run は replay しません。compaction は assistant メッセージの
+reasoning をその tool call の組と一緒にだけ消し、reasoning だけを消すことはありません。compaction は assistant メッセージの reasoning をその tool call の組と
 一緒にだけ消し、reasoning だけを消すことはありません。
 
 `commandagent --doctor` の `config.openrouter_provider_routing` は、要求した object、宣言元の

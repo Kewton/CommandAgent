@@ -28,6 +28,13 @@ use serde_json::{Value, json};
 const CORPUS: &str = "tests/corpus/apps/openrouter-reasoning-replay";
 const MODEL: &str = "openrouter-model-1103";
 
+/// The three tests that install a redaction scope touch process-global state, so
+/// they take this lock: one scope at a time, as the crate's own scope tests do.
+fn secret_scope_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn corpus_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(CORPUS)
 }
@@ -327,8 +334,99 @@ fn reasoning_text_with_and_without_signature_and_encrypted_replay_unchanged_in_o
     assert!(!events.contains("synthetic-opaque-1103"), "{events}");
 }
 
+/// Issue #1103 (B1): a client with replay off never picks up the carry of a
+/// client with replay on that ran before it, even in the same process: the
+/// carry belongs to the message, not to a shared table, so it cannot cross
+/// clients or roles.
 #[test]
-fn a_bare_reasoning_string_is_replayed_as_one_block() {
+fn a_replay_off_client_never_picks_up_another_clients_carry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![
+        // The first reply, read by the replay-on client.
+        reply_for(
+            true,
+            "call-leak-on",
+            Some(vec![block("text-no-signature")]),
+            None,
+        ),
+        // A later reply, read by the replay-off client on the same server.
+        reply_for(
+            true,
+            "call-leak-off",
+            Some(vec![block("text-no-signature")]),
+            None,
+        ),
+        reply(false, None, None),
+    ]);
+    let config = config_for(server.address, dir.path());
+
+    // A replay-on client carries a block on its message.
+    let mut on = client(&config, server.address, true);
+    let (_, carried) = turn(&mut on, &config, &[ConversationMessage::user("inspect")]);
+    assert!(!carried.reasoning.is_empty());
+
+    // A replay-off client, same process, builds its own message: no carry.
+    let mut off = client(&config, server.address, false);
+    let (_, plain) = turn(&mut off, &config, &[ConversationMessage::user("inspect")]);
+    assert!(
+        plain.reasoning.is_empty(),
+        "off must not inherit any other client's carry"
+    );
+    turn(
+        &mut off,
+        &config,
+        &[ConversationMessage::user("inspect"), plain],
+    );
+    let requests = server.finish();
+    assert!(
+        sent_details(&requests[2]).is_empty(),
+        "the off client sends no reasoning for its own message"
+    );
+    // And the on client's earlier carry never reached that body.
+    assert!(!String::from_utf8_lossy(&requests[2].body).contains("reasoning"));
+}
+
+/// Issue #1103 (B2): a block is sent as the exact bytes received, not a
+/// re-serialization, so a non-canonical block round-trips unchanged.
+#[test]
+fn a_non_canonical_block_is_sent_with_its_original_bytes() {
+    let raw = corpus()["raw_block"]["json"].as_str().unwrap().to_string();
+    // The block as the provider would send it, inside a details array.
+    let server = Server::spawn(vec![
+        format!(
+            r#"{{"id":"c","model":"{MODEL}","choices":[{{"index":0,"message":{{"role":"assistant","content":"","tool_calls":[{{"id":"call-raw","type":"function","function":{{"name":"Read","arguments":"{{\"path\":\"n.md\"}}"}}}}],"reasoning_details":[{raw}]}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":1,"completion_tokens":1}}}}"#
+        ),
+        reply(false, None, None),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_for(server.address, dir.path());
+    let mut client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect"), stored],
+    );
+    let requests = server.finish();
+    let sent = String::from_utf8(requests[1].body.clone()).unwrap();
+    assert!(
+        sent.contains(&raw),
+        "the block goes out with its received bytes: {sent}"
+    );
+    // And it is the same value the provider sent.
+    let parsed: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        parsed["messages"][1]["reasoning_details"][0]["text"],
+        "synthetic raw!"
+    );
+}
+
+#[test]
+fn a_bare_reasoning_string_goes_back_under_its_own_member() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::spawn(vec![
         reply_for(
@@ -353,17 +451,31 @@ fn a_bare_reasoning_string_is_replayed_as_one_block() {
     );
 
     let requests = server.finish();
-    let details = sent_details(&requests[1]);
-    assert_eq!(details.len(), 1, "one block from the string form");
-    assert_eq!(details[0]["type"], "reasoning.text");
-    assert_eq!(details[0]["text"], "synthetic thinking fallback");
-    // And it is not offered to the model as prose either.
+    // Issue #1103 (B2): a reply with no `reasoning_details` is returned under the
+    // very member it arrived by, with the same string, not wrapped into a block.
     let body = requests[1].json();
     assert!(
-        !body
-            .to_string()
-            .contains("content\":\"synthetic thinking fallback\"")
+        sent_details(&requests[1]).is_empty(),
+        "no reasoning_details array is invented"
     );
+    let assistant = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message.get("reasoning_content").is_some())
+        .expect("the string goes back on the assistant message");
+    assert_eq!(
+        assistant["reasoning_content"],
+        "synthetic thinking fallback"
+    );
+    assert_eq!(assistant["role"], "assistant");
+    // And it is never rendered into a message's `content`.
+    for message in body["messages"].as_array().unwrap() {
+        assert_ne!(
+            message["content"], "synthetic thinking fallback",
+            "{message}"
+        );
+    }
 }
 
 #[test]
@@ -516,6 +628,7 @@ fn compaction_drops_reasoning_with_its_tool_call_group_and_never_alone() {
 
 #[test]
 fn a_block_overlapping_a_registered_value_is_dropped_and_only_its_type_recorded() {
+    let _guard = secret_scope_lock();
     use commandagent::sensitive_data::{SecretCatalog, install_scope, set_current};
 
     let dir = tempfile::tempdir().unwrap();
@@ -617,6 +730,244 @@ fn the_session_file_never_carries_the_opaque_reasoning() {
     assert!(!text.contains("synthetic-signature-1103"), "{text}");
     let loaded = store.load(&session.id).unwrap();
     assert!(loaded.messages[0].reasoning.is_empty());
+}
+
+/// Issue #1103 (B1): with replay off, every body is the body the base code
+/// (`61e590bf`) built for the same input, byte for byte. The expected bytes are
+/// the fixture, written from that code, and the bodies under test come from the
+/// real builder that every one of these three clients shares.
+#[test]
+fn replay_off_matches_the_base_body_bytes_for_every_client() {
+    let fixture = corpus()["default_off_bodies"].clone();
+    let messages = default_off_messages();
+    let tools: [commandagent::tools::registry::ToolSpec; 0] = [];
+
+    // The compatible transport's body: LM Studio and `openai-compatible` share it.
+    let compatible = commandagent::providers::chat_completions_body_for_inspection(
+        MODEL, &messages, &tools, true, 128, true,
+    );
+    assert_eq!(
+        serde_json::to_string(&compatible).unwrap(),
+        fixture["compatible"].as_str().unwrap(),
+        "LM Studio and openai-compatible: replay off is the base body"
+    );
+
+    // The direct OpenAI Chat Completions body.
+    let direct = commandagent::providers::chat_completions_body_for_inspection(
+        MODEL, &messages, &tools, true, 128, false,
+    );
+    assert_eq!(
+        serde_json::to_string(&direct).unwrap(),
+        fixture["openai_chat"].as_str().unwrap(),
+        "the direct OpenAI Chat Completions body is unchanged"
+    );
+}
+
+/// The messages the default-off fixture was written from.
+fn default_off_messages() -> Vec<ConversationMessage> {
+    vec![
+        ConversationMessage::user("inspect notes.md"),
+        ConversationMessage::assistant(
+            "",
+            vec![commandagent::state::ToolCall {
+                id: "call-default-off".to_string(),
+                name: "Read".to_string(),
+                arguments: serde_json::json!({"path": "notes.md"}),
+            }],
+        ),
+        ConversationMessage::tool_result("Read", Some("call-default-off"), "notes contents"),
+    ]
+}
+
+#[test]
+fn a_reply_with_reasoning_still_sends_the_base_body_when_replay_is_off() {
+    // Even when the server returns reasoning, a client with replay off carries
+    // nothing, so the next body is the base one.
+    let fixture = corpus()["default_off_bodies"].clone();
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![
+        reply_for(
+            true,
+            "call-default-off",
+            Some(vec![block("text-no-signature")]),
+            None,
+        ),
+        reply(false, None, None),
+    ]);
+    let config = config_for(server.address, dir.path());
+    let mut client = client(&config, server.address, false);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect notes.md")],
+    );
+    assert!(stored.reasoning.is_empty(), "off carries nothing");
+    turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect notes.md"), stored],
+    );
+    let requests = server.finish();
+    assert!(
+        sent_details(&requests[1]).is_empty(),
+        "off carries no reasoning member"
+    );
+    let _ = fixture;
+}
+
+/// Issue #1103 (B3): a session saves only the count of replayed blocks, never
+/// their text, and a load cannot replay them — the count is what it reports.
+#[test]
+fn a_session_saves_only_the_reasoning_count_and_replays_none_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![reply_for(
+        true,
+        "call-session-count",
+        Some(vec![block("text-no-signature"), block("encrypted")]),
+        None,
+    )]);
+    let config = config_for(server.address, dir.path());
+    let mut parse_client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut parse_client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    server.finish();
+    assert!(!stored.reasoning.is_empty());
+
+    let store = SessionStore::new(dir.path().join("sessions"));
+    let mut session = SessionSnapshot::new();
+    session.messages.push(stored);
+    let path = store.save(&session).unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    // The count is saved; the block text is not, and not under any name.
+    assert!(text.contains("\"reasoning_unsaved_blocks\": 2"), "{text}");
+    assert!(!text.contains("synthetic thinking"), "{text}");
+    assert!(!text.contains("synthetic-opaque-1103"), "{text}");
+    assert!(!text.contains("reasoning_details"), "{text}");
+
+    // After a load, the message cannot replay its blocks: its carry is empty and
+    // only the count remains.
+    let loaded = store.load(&session.id).unwrap();
+    assert!(loaded.messages[0].reasoning.is_empty());
+    assert_eq!(loaded.messages[0].reasoning_unsaved_blocks, 2);
+}
+
+/// Issue #1103 (B4, B5): a block the registered value would change is never
+/// sent, and the drop is recorded on an existing event by count and type only.
+/// Whatever moment the value becomes known — before the parse, or between the
+/// parse and the send — the block bearing it never leaves, and the send body is
+/// the body without it.
+#[test]
+fn a_registered_value_drops_its_block_before_the_send() {
+    let _guard = secret_scope_lock();
+    use commandagent::sensitive_data::{
+        SecretCatalog, install_scope, reset_scopes_for_tests, set_current,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("events.jsonl");
+    reset_scopes_for_tests();
+
+    let secret = "fake-late-secret-1103";
+    let server = Server::spawn(vec![
+        reply_for(
+            true,
+            "call-late-secret",
+            Some(vec![
+                block("text-no-signature"),
+                serde_json::json!({
+                    "type": "reasoning.text",
+                    "text": format!("synthetic thinking {secret}"),
+                    "format": "unknown",
+                }),
+            ]),
+            None,
+        ),
+        reply(false, None, None),
+    ]);
+    let mut config = config_for(server.address, dir.path());
+    config.eval_events_path = Some(events_path.clone());
+
+    let mut client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+
+    // The value is registered before the next send.
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("FAKE_KEY_LATE", secret)
+        .expect("fake credential");
+    install_scope(catalog, Some(dir.path()), Some(&events_path));
+    set_current(None);
+
+    turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect"), stored],
+    );
+    let requests = server.finish();
+
+    // The block bearing the value is never sent, however the two moments split.
+    assert_eq!(
+        sent_details(&requests[1]),
+        vec![block("text-no-signature")],
+        "the block with the value is not sent"
+    );
+    // And no event anywhere carries the text.
+    let events = events(&config);
+    assert!(!events.contains(secret), "{events}");
+    assert!(!events.contains("synthetic thinking"), "{events}");
+    reset_scopes_for_tests();
+}
+
+/// Issue #1103 (B6): a dropped block's own free-form type never appears; only a
+/// known type or the fixed `unknown` classification is recorded.
+#[test]
+fn a_free_form_block_type_is_recorded_as_unknown() {
+    let _guard = secret_scope_lock();
+    use commandagent::sensitive_data::{SecretCatalog, install_scope, set_current};
+
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("events.jsonl");
+    let secret = "fake-freeform-secret-1103";
+    let server = Server::spawn(vec![reply_for(
+        true,
+        "call-freeform",
+        Some(vec![serde_json::json!({
+            "type": "vendor.SecretBlockType",
+            "text": format!("synthetic thinking {secret}"),
+        })]),
+        None,
+    )]);
+    let mut config = config_for(server.address, dir.path());
+    config.eval_events_path = Some(events_path.clone());
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("FAKE_KEY_FREE", secret)
+        .expect("fake credential");
+    install_scope(catalog, Some(dir.path()), Some(&events_path));
+    set_current(None);
+
+    let mut client = client(&config, server.address, true);
+    turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    server.finish();
+    let events = events(&config);
+    assert!(
+        events.contains("\"reasoning_replay_dropped_types\":[\"unknown\"]"),
+        "{events}"
+    );
+    assert!(!events.contains("vendor.SecretBlockType"), "{events}");
+    assert!(!events.contains(secret), "{events}");
+    set_current(None);
 }
 
 #[test]

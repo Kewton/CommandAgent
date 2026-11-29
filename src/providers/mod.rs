@@ -345,6 +345,38 @@ pub(crate) fn client_from_config_for_role(
     }
 }
 
+/// Issue #1103: the Chat Completions request body the given client would send,
+/// for a byte-exact check of the default-off body (and of the spliced replay)
+/// without a live provider. `lm_studio` selects the compatible transport's
+/// `max_tokens` body; otherwise the direct OpenAI `max_completion_tokens` body.
+pub fn chat_completions_body_for_inspection(
+    model: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolSpec],
+    native_tools_enabled: bool,
+    max_predict: usize,
+    lm_studio: bool,
+) -> serde_json::Value {
+    if lm_studio {
+        openai_chat_completions::build_lm_studio_request(
+            model,
+            messages,
+            tools,
+            native_tools_enabled,
+            max_predict,
+        )
+    } else {
+        openai_chat_completions::build_request(
+            model,
+            messages,
+            tools,
+            native_tools_enabled,
+            max_predict,
+            None,
+        )
+    }
+}
+
 pub fn model_for(config: &Config, planner: bool) -> &str {
     if planner {
         &config.planner_model

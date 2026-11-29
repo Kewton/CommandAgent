@@ -40,11 +40,17 @@ pub struct ConversationMessage {
     pub tool_calls: Vec<ToolCall>,
     /// The provider's own reasoning blocks for this assistant message, kept
     /// opaque and replayed unchanged on every later request (Issue #1103).
-    /// Empty unless replay is enabled and this client recorded one. It is
+    /// Empty unless replay is enabled and this client carried one. It is
     /// skipped by serde, so it is absent from the session file and the run
-    /// trace, and it is never rendered as content.
+    /// trace, and it is never rendered as content. Only an assistant message
+    /// of a compatible Chat Completions reply ever holds one.
     #[serde(skip)]
     pub reasoning: crate::providers::reasoning_replay::ReasoningCarry,
+    /// How many reasoning blocks this message had when its session was loaded
+    /// but the text could not be saved (Issue #1103). Recorded as a count only;
+    /// such a block cannot be replayed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reasoning_unsaved_blocks: usize,
 }
 
 impl ConversationMessage {
@@ -56,20 +62,37 @@ impl ConversationMessage {
         Self::new("user", content)
     }
 
+    /// The assistant message of a reply. It carries the reasoning the provider
+    /// call handed off on this thread for this reply, so every later request
+    /// replays those blocks unchanged on this message (Issue #1103). The
+    /// handoff is replaced on every provider call and taken once here, so no
+    /// other reply's carry is ever attached; a message built with none (any
+    /// caller outside a replied turn, and every test) carries none.
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
-        let content = content.into();
-        // Issue #1103: the assistant message of a parsed compatible reply carries
-        // that reply's own reasoning blocks, so every later request replays them
-        // unchanged on this message. Empty when replay is off or nothing was
-        // recorded, which leaves the message exactly as it was.
-        let reasoning = crate::providers::reasoning_replay::take_for(&content, &tool_calls);
+        match crate::providers::reasoning_replay::take_handed_off() {
+            Some(reasoning) => Self::assistant_with_reasoning(content, tool_calls, reasoning),
+            None => Self::assistant_with_reasoning(content, tool_calls, Default::default()),
+        }
+    }
+
+    /// The assistant message of a reply, carrying that reply's own reasoning
+    /// blocks so every later request replays them unchanged on this message
+    /// (Issue #1103). The carry is handed straight here from the reply that
+    /// produced it, so no other turn or client can ever receive it. A caller
+    /// that has no carry uses [`Self::assistant`], which is this with none.
+    pub fn assistant_with_reasoning(
+        content: impl Into<String>,
+        tool_calls: Vec<ToolCall>,
+        reasoning: crate::providers::reasoning_replay::ReasoningCarry,
+    ) -> Self {
         Self {
             role: "assistant".to_string(),
-            content,
+            content: content.into(),
             name: None,
             tool_call_id: None,
             tool_calls,
             reasoning,
+            reasoning_unsaved_blocks: 0,
         }
     }
 
@@ -91,6 +114,7 @@ impl ConversationMessage {
             tool_call_id: tool_call_id.map(Into::into),
             tool_calls: Vec::new(),
             reasoning: Default::default(),
+            reasoning_unsaved_blocks: 0,
         }
     }
 
@@ -102,8 +126,13 @@ impl ConversationMessage {
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning: Default::default(),
+            reasoning_unsaved_blocks: 0,
         }
     }
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,11 +233,23 @@ fn session_file(root: &Path, id: &str) -> PathBuf {
 
 /// Scrub every stored message and tool-call field with the active run scope so
 /// a registered secret never reaches `session.json`.
+///
+/// Issue #1103: a message's replayed reasoning blocks are never saved. Their
+/// text is opaque provider state and a resumed run cannot replay it faithfully,
+/// so only their count survives (as `reasoning_unsaved_blocks`), while the
+/// carry itself is emptied.
 fn scrubbed_session(session: &SessionSnapshot) -> SessionSnapshot {
-    let Some(context) = crate::sensitive_data::current() else {
-        return session.clone();
-    };
     let mut scrubbed = session.clone();
+    for message in &mut scrubbed.messages {
+        message.reasoning_unsaved_blocks = message.reasoning.shape.as_ref().map_or(
+            0,
+            crate::providers::reasoning_replay::ReasoningShape::blocks,
+        );
+        message.reasoning = Default::default();
+    }
+    let Some(context) = crate::sensitive_data::current() else {
+        return scrubbed;
+    };
     for message in &mut scrubbed.messages {
         // A tool protocol name (`message.name`, `call.name`) is a fixed
         // identifier and is preserved.

@@ -61,6 +61,7 @@ fn direct(content: &str) -> ConversationMessage {
         tool_call_id: Some("call-direct".to_string()),
         tool_calls: Vec::new(),
         reasoning: Default::default(),
+        reasoning_unsaved_blocks: 0,
     }
 }
 

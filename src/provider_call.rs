@@ -265,6 +265,10 @@ struct ProviderWorkerResult {
     response_metadata: Option<ProviderResponseMetadata>,
     response: Option<ResponseIdentity>,
     cache_write: Option<CacheWriteObservation>,
+    /// The reply's own reasoning, taken from the worker thread before it ends and
+    /// carried here to the caller that stores the reply's assistant message
+    /// (Issue #1103). `None` when the client carried none.
+    reasoning: Option<crate::providers::reasoning_replay::ReasoningCarry>,
 }
 
 enum ProviderWorkerMessage {
@@ -565,6 +569,7 @@ where
                 response_metadata,
                 response: take_settled_on_worker(),
                 cache_write: take_cache_write_on_worker(),
+                reasoning: crate::providers::reasoning_replay::take_handed_off(),
             }
         }));
         let message = match worker_result {
@@ -752,9 +757,18 @@ where
                     response_metadata,
                     response,
                     cache_write,
+                    reasoning,
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
                 let response = response.filter(|_| result.is_ok());
+                // A reply that did not survive carries nothing, so a failed
+                // turn can never attach reasoning to a message.
+                crate::providers::reasoning_replay::take_handed_off();
+                if result.is_ok()
+                    && let Some(carry) = reasoning
+                {
+                    crate::providers::reasoning_replay::hand_off(carry);
+                }
                 let elapsed = clock.elapsed();
                 crate::tui::status_bus::publish_provider_finished(elapsed);
                 if result.is_ok() {
@@ -936,9 +950,11 @@ fn scrub_conversation(
 }
 
 /// Issue #1103: a replayed reasoning block is opaque and must be sent exactly as the provider sent
-/// it. A block this scrub would rewrite cannot be sent edited, so it is dropped from the outgoing
-/// copy instead; the carried blocks themselves are never scrubbed into a marker. A block that
-/// would have been dropped is already counted and recorded when the reply was parsed.
+/// it. A block the existing free-value scrub would rewrite cannot be sent edited, so it is dropped
+/// from the outgoing copy instead; the carried block itself is never scrubbed into a marker. This
+/// runs on every send, so a value registered after the reply was parsed still drops its block
+/// (the parse-time record does not see such a value; the send-time drop is recorded on its own
+/// `provider_response` fields).
 fn drop_changed_reasoning(
     context: &crate::sensitive_data::RedactionContext,
     message: &mut ConversationMessage,
@@ -946,10 +962,8 @@ fn drop_changed_reasoning(
     if message.reasoning.is_empty() {
         return;
     }
-    message
-        .reasoning
-        .blocks
-        .retain(|block| context.scrub_text(block) == *block);
+    let scrub = |value: &mut serde_json::Value| context.scrub_value_free(value);
+    message.reasoning = crate::providers::reasoning_replay::scrub_carry(&message.reasoning, &scrub);
 }
 
 /// Scrub the tool schema copy sent with a provider request. `kind` and

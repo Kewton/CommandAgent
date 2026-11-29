@@ -177,6 +177,7 @@ fn constructor_and_request_each_apply_the_policy_to_a_direct_or_loaded_history()
         tool_call_id: Some("call-direct".to_string()),
         tool_calls: Vec::new(),
         reasoning: Default::default(),
+        reasoning_unsaved_blocks: 0,
     };
     let constructed = ConversationMessage::tool_result("Read", Some("call-ctor"), long.clone());
     assert!(constructed.content.contains("TAIL_EXPORT"));
@@ -209,6 +210,7 @@ fn history_saved_at_500_characters_is_not_restored() {
         tool_call_id: Some("call-old".to_string()),
         tool_calls: Vec::new(),
         reasoning: Default::default(),
+        reasoning_unsaved_blocks: 0,
     };
     let messages = request_for(std::slice::from_ref(&old), ToolPromptMode::Native);
     assert_eq!(messages[1].content, old.content);
@@ -316,6 +318,7 @@ fn tools_other_than_read_keep_the_flattened_snippet() {
             tool_call_id: None,
             tool_calls: Vec::new(),
             reasoning: Default::default(),
+            reasoning_unsaved_blocks: 0,
         };
         assert_eq!(
             request_for(&[direct], ToolPromptMode::Native)[1].content,
@@ -330,6 +333,7 @@ fn tools_other_than_read_keep_the_flattened_snippet() {
         tool_call_id: None,
         tool_calls: Vec::new(),
         reasoning: Default::default(),
+        reasoning_unsaved_blocks: 0,
     };
     assert_eq!(
         request_for(&[unnamed], ToolPromptMode::Native)[1].content,
@@ -422,6 +426,7 @@ fn secrets_never_reach_store_request_or_session_file() {
         tool_call_id: Some("call-direct".to_string()),
         tool_calls: Vec::new(),
         reasoning: Default::default(),
+        reasoning_unsaved_blocks: 0,
     };
     for history in [&[stored.clone()][..], &[direct][..]] {
         for mode in [ToolPromptMode::Native, ToolPromptMode::XmlFallback] {

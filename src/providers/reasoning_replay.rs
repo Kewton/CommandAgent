@@ -5,39 +5,45 @@
 //! `choices[0].message.reasoning_details` (an array), or, when that is absent,
 //! as `reasoning` / `reasoning_content` (a string). The provider requires the
 //! whole sequence of consecutive reasoning blocks to be sent back unchanged on
-//! every later request, on the assistant message it came from, so a model can
-//! think across tool calls.
+//! every later request, on the assistant message it came from.
 //!
-//! This module owns that opaque carry. A block is kept as the exact JSON text
-//! the provider sent, never edited and never rendered as content; the request
-//! builder splices the blocks back in the same array order with the same
-//! values. Replay is opt-in and off by default: `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY`
-//! enables it, and without it nothing is recorded, attached, or sent, so the
-//! request body of LM Studio and every other compatible server stays as it was.
-//! Only the generic `openai-compatible` transport records at all; LM Studio
-//! never does.
+//! The carry lives on the [`ConversationMessage`] of the reply it belongs to and
+//! nowhere else: the parsed reply hands it straight to the message the loop
+//! stores, so no process-wide table can mix one reply's reasoning into a later
+//! turn or another client. A block is held as the exact JSON text the provider
+//! sent and is spliced back verbatim, in array order, where the body is
+//! assembled. Replay is opt-in (`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY`, off
+//! by default) and only the generic `openai-compatible` transport records at
+//! all, so with it off the request body is the body of before this change.
 //!
-//! The carry never reaches a place a human or a model reads as prose:
-//! `ConversationMessage::reasoning` is skipped by serde, so it is absent from
-//! the run trace and the session file; and a block whose text a registered
-//! secret scrub would change is dropped from replay rather than sent edited
-//! (see [`without_changed_blocks`]), with only its count and type recorded.
+//! The carry never reaches a place a human or a model reads as prose. A block
+//! whose decoded keys or strings the existing free-value scrub would change is
+//! dropped whole (it cannot be sent edited) and only its counted type is
+//! recorded, both when the reply is parsed and again immediately before the
+//! send. Only the count is saved with a session, never the text.
 
-use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
-
-use serde_json::Value;
-
-use crate::state::ToolCall;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 
 /// The opt-in setting. Unset, empty, `0`, `false`, `off`, and `no` leave replay
 /// off; `1`, `true`, `on`, `yes` (case-insensitive, trimmed) turn it on. Any
 /// other value is treated as off, so a typo never turns replay on silently.
 pub(crate) const REPLAY_ENV: &str = "COMMANDAGENT_COMPATIBLE_REASONING_REPLAY";
 
-/// The JSON member that carries the assistant message's reasoning blocks, in
-/// the order the provider sent them.
+/// The array member the provider sends and expects back.
 pub(crate) const DETAILS_KEY: &str = "reasoning_details";
+
+/// The string members, in the order a missing `reasoning_details` is searched.
+/// The one a reply used is remembered, so it is returned under the same name.
+pub(crate) const STRING_KEYS: [&str; 2] = ["reasoning", "reasoning_content"];
+
+/// The block types this module recognises. Any other type is recorded as
+/// [`UNKNOWN_TYPE`], so a free-form type string can never surface.
+pub(crate) const KNOWN_TYPES: [&str; 2] = ["reasoning.text", "reasoning.encrypted"];
+
+/// The classification recorded for a block type this module does not know.
+pub(crate) const UNKNOWN_TYPE: &str = "unknown";
 
 /// Whether replay is enabled for this process by the opt-in setting.
 pub(crate) fn enabled_from_process_env() -> bool {
@@ -58,218 +64,544 @@ pub(crate) fn parse(raw: Option<&std::ffi::OsStr>) -> bool {
     )
 }
 
-/// The reasoning of one parsed reply, ready to be attached to the assistant
-/// message the loop stores for it.
+/// The form a reply's reasoning takes, which decides how it is written back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReasoningShape {
+    /// `reasoning_details`: an ordered list of opaque blocks, each the exact
+    /// JSON text the provider sent.
+    Details(Vec<RawBlock>),
+    /// A bare string under this member name, returned under the same name.
+    Text { field: String, text: String },
+}
+
+impl ReasoningShape {
+    /// The number of blocks this shape replays.
+    pub fn blocks(&self) -> usize {
+        match self {
+            Self::Details(blocks) => blocks.len(),
+            Self::Text { .. } => 1,
+        }
+    }
+}
+
+/// One `reasoning_details` element, kept as the raw JSON text it arrived as.
+///
+/// The text is compared and sent verbatim, so a block's key order, whitespace,
+/// and escapes survive the round trip. It is never rendered as content and
+/// never parsed back into an edited form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawBlock(String);
+
+impl RawBlock {
+    /// A block from the JSON text it arrived as, when that text is one JSON
+    /// value. `None` for anything else, so a malformed element is not carried.
+    pub(crate) fn from_json_text(text: &str) -> Option<Self> {
+        RawValue::from_string(text.to_string())
+            .ok()
+            .map(|_| Self(text.to_string()))
+    }
+
+    /// The exact text, for a byte comparison in a test.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> &str {
+        &self.0
+    }
+
+    /// The decoded value, for the scrub check only. Never written back.
+    fn decoded(&self) -> Option<Value> {
+        serde_json::from_str(&self.0).ok()
+    }
+
+    /// The block's `type`, mapped to a known type or [`UNKNOWN_TYPE`].
+    fn counted_type(&self) -> String {
+        self.decoded()
+            .as_ref()
+            .and_then(|value| value.get("type"))
+            .and_then(Value::as_str)
+            .filter(|kind| KNOWN_TYPES.contains(kind))
+            .unwrap_or(UNKNOWN_TYPE)
+            .to_string()
+    }
+
+    /// Whether the existing free-value scrub would rewrite any key or string of
+    /// this block. Only then is it dropped; the decoded value is a probe and is
+    /// discarded, so the raw text sent back is always the text received.
+    fn would_be_scrubbed(&self, scrub: &dyn Fn(&mut Value)) -> bool {
+        let Some(decoded) = self.decoded() else {
+            return true;
+        };
+        let mut probe = decoded.clone();
+        scrub(&mut probe);
+        probe != decoded
+    }
+}
+
+/// The reasoning of one assistant message.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReasoningCarry {
-    /// The exact JSON text of each block, in array order.
-    pub blocks: Vec<String>,
+    pub shape: Option<ReasoningShape>,
 }
 
 impl ReasoningCarry {
     pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
+        self.shape.is_none()
     }
 
     /// The replayed bytes, which the compaction budget counts.
     pub fn bytes(&self) -> usize {
-        self.blocks.iter().map(String::len).sum()
+        match &self.shape {
+            Some(ReasoningShape::Details(blocks)) => blocks.iter().map(|block| block.0.len()).sum(),
+            Some(ReasoningShape::Text { text, .. }) => text.len(),
+            None => 0,
+        }
     }
 }
 
-/// The reasoning blocks of a Chat Completions body's `choices[0].message`.
+/// The reasoning of a Chat Completions body's `choices[0].message`, read from
+/// the body's own text so a block keeps the exact bytes it arrived as.
 ///
-/// `reasoning_details` wins when it is a non-empty array: each element is kept
-/// as its exact JSON text. When it is absent (or not a non-empty array), a
-/// non-empty `reasoning` string, then `reasoning_content`, is wrapped as the
-/// one block the provider wants back. Anything else is no reasoning at all.
-pub(crate) fn blocks_from_body(body: &str) -> ReasoningCarry {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
+/// A non-empty `reasoning_details` array wins, each element kept as its raw
+/// JSON text. An empty array is no reasoning: it does not fall back. Only when
+/// the member is absent is a non-empty `reasoning`, then `reasoning_content`
+/// string used, remembering which member it came from. Anything else is none.
+pub(crate) fn carry_from_body(body: &str) -> ReasoningCarry {
+    let Some(message) = raw_path(body, &["choices", "[0]", "message"]) else {
         return ReasoningCarry::default();
     };
-    let Some(message) = value
+    // `reasoning_details`: the raw array text, split into its element texts.
+    if let Some(details) = raw_member(&message, DETAILS_KEY) {
+        let details = details.get();
+        let trimmed = details.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            let blocks = split_raw_array(inner)
+                .into_iter()
+                .filter_map(|text| RawBlock::from_json_text(text.trim()))
+                .collect::<Vec<_>>();
+            return if blocks.is_empty() {
+                ReasoningCarry::default()
+            } else {
+                ReasoningCarry {
+                    shape: Some(ReasoningShape::Details(blocks)),
+                }
+            };
+        }
+    }
+    // Absent `reasoning_details`: a bare string under its own member name.
+    let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let message_value = parsed
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-    else {
-        return ReasoningCarry::default();
-    };
-    blocks_from_message(message)
-}
-
-/// [`blocks_from_body`] on an already-parsed message.
-pub(crate) fn blocks_from_message(message: &Value) -> ReasoningCarry {
-    if let Some(details) = message.get(DETAILS_KEY).and_then(Value::as_array)
-        && !details.is_empty()
-    {
-        return ReasoningCarry {
-            blocks: details.iter().map(Value::to_string).collect(),
-        };
-    }
-    for key in ["reasoning", "reasoning_content"] {
-        if let Some(text) = message.get(key).and_then(Value::as_str)
+        .and_then(|choice| choice.get("message"));
+    for key in STRING_KEYS {
+        if let Some(text) = message_value
+            .and_then(|message| message.get(key))
+            .and_then(Value::as_str)
             && !text.is_empty()
         {
             return ReasoningCarry {
-                blocks: vec![reasoning_text_block(text).to_string()],
+                shape: Some(ReasoningShape::Text {
+                    field: key.to_string(),
+                    text: text.to_string(),
+                }),
             };
         }
     }
     ReasoningCarry::default()
 }
 
-/// The block a bare `reasoning` string is replayed as. OpenRouter documents the
-/// string as the summary form of the same carry; it is sent as one
-/// `reasoning.text` block so the array the provider receives has the shape its
-/// own `reasoning_details` uses.
-fn reasoning_text_block(text: &str) -> Value {
-    serde_json::json!({
-        "type": "reasoning.text",
-        "text": text,
-        "format": "unknown",
-    })
-}
-
-/// The block's `type`, for a record that names a dropped block without its text.
-pub(crate) fn block_type(block: &str) -> String {
-    serde_json::from_str::<Value>(block)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "unparsed".to_string())
-}
-
-/// The blocks of `carry` that `scrub` leaves unchanged, and the types of the
-/// blocks dropped because the scrub would have changed them. A signed block
-/// cannot be edited, so one the scrub would rewrite is dropped whole, never
-/// sent edited. The kept blocks keep their array order.
-pub(crate) fn without_changed_blocks(
-    carry: &ReasoningCarry,
-    scrub: impl Fn(&str) -> String,
-) -> (ReasoningCarry, Vec<String>) {
-    let mut kept = Vec::with_capacity(carry.blocks.len());
-    let mut dropped_types = Vec::new();
-    for block in &carry.blocks {
-        if scrub(block) == *block {
-            kept.push(block.clone());
+/// [`carry_from_body`] on an already-parsed message. The block text is the
+/// value's own serialization, which is what a caller with no body has.
+#[cfg(test)]
+pub(crate) fn carry_from_message(message: &Value) -> ReasoningCarry {
+    if let Some(details) = message.get(DETAILS_KEY).and_then(Value::as_array) {
+        let blocks = details
+            .iter()
+            .filter_map(|detail| RawBlock::from_json_text(&detail.to_string()))
+            .collect::<Vec<_>>();
+        return if blocks.is_empty() {
+            ReasoningCarry::default()
         } else {
-            dropped_types.push(block_type(block));
+            ReasoningCarry {
+                shape: Some(ReasoningShape::Details(blocks)),
+            }
+        };
+    }
+    for key in STRING_KEYS {
+        if let Some(text) = message.get(key).and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            return ReasoningCarry {
+                shape: Some(ReasoningShape::Text {
+                    field: key.to_string(),
+                    text: text.to_string(),
+                }),
+            };
         }
     }
-    (ReasoningCarry { blocks: kept }, dropped_types)
+    ReasoningCarry::default()
 }
 
-/// What identifies the reply a carry belongs to. Tool calls do: their IDs
-/// survive the argument recovery the loop applies before it stores the message,
-/// while the arguments and the visible text may change, and a provider's call
-/// IDs are unique. A reply without calls is identified by its text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Key {
-    Calls(Vec<String>),
-    Text(String),
+/// The raw JSON value at `path` of `body`, if that path exists. Each step is a
+/// member name or a `[n]` index, resolved on the raw text so nothing is
+/// re-serialized on the way.
+fn raw_path(body: &str, path: &[&str]) -> Option<Box<RawValue>> {
+    let mut current = RawValue::from_string(body.to_string()).ok()?;
+    for step in path {
+        if let Some(index) = step
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            let index: usize = index.parse().ok()?;
+            let element = split_raw_array(array_inner(current.get())?)
+                .get(index)?
+                .trim()
+                .to_string();
+            current = RawValue::from_string(element).ok()?;
+        } else {
+            current = raw_member(&current, step)?;
+        }
+    }
+    Some(current)
 }
 
-fn key(content: &str, tool_calls: &[ToolCall]) -> Key {
-    if tool_calls.is_empty() {
-        Key::Text(content.to_string())
-    } else {
-        Key::Calls(tool_calls.iter().map(|call| call.id.clone()).collect())
+/// The raw value of `key` in the object `object`, if there is exactly one.
+fn raw_member(object: &RawValue, key: &str) -> Option<Box<RawValue>> {
+    let members = serde_json::from_str::<Members<'_>>(object.get()).ok()?;
+    match members.get(key) {
+        Member::Once(value) => Some(RawValue::from_string(value.get().to_string()).ok()?),
+        Member::Absent | Member::Repeated => None,
     }
 }
 
-struct Entry {
-    key: Key,
-    carry: ReasoningCarry,
+/// The text between an array's brackets, or `None` for anything but an array.
+fn array_inner(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
 }
 
-/// How many replies the carry remembers. A reply's entry is taken when the loop
-/// stores its assistant message, so this bound only keeps an abandoned entry
-/// (a reply no message was built for) from accumulating.
-const STORE_CAPACITY: usize = 64;
-
-fn store() -> &'static Mutex<VecDeque<Entry>> {
-    static STORE: OnceLock<Mutex<VecDeque<Entry>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn lock() -> std::sync::MutexGuard<'static, VecDeque<Entry>> {
-    store()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Remember the reasoning of the reply just parsed, for the assistant message
-/// the loop stores next. A repeated key keeps its latest carry. An empty carry
-/// means this reply has none: any entry of the same key is removed, so a stale
-/// carry is never attached to a later message that happens to share the key.
-pub(crate) fn record(content: &str, tool_calls: &[ToolCall], carry: ReasoningCarry) {
-    let key = key(content, tool_calls);
-    let mut entries = lock();
-    entries.retain(|entry| entry.key != key);
-    if carry.is_empty() {
-        return;
+/// The top-level element texts of an array's inner text, in order. A string or
+/// a nested container is skipped over whole, so its commas are not split.
+fn split_raw_array(inner: &str) -> Vec<&str> {
+    let bytes = inner.as_bytes();
+    let mut elements = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if in_string {
+            match byte {
+                b'\\' if !escaped => escaped = true,
+                b'"' if !escaped => in_string = false,
+                _ => escaped = false,
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                elements.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
     }
-    entries.push_back(Entry { key, carry });
-    while entries.len() > STORE_CAPACITY {
-        entries.pop_front();
+    if inner[start..].trim().is_empty() && elements.is_empty() {
+        return Vec::new();
+    }
+    elements.push(&inner[start..]);
+    elements
+}
+
+/// An object's members as raw values, preserving order and repeats.
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> serde::Deserialize<'de> for Members<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Members<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value: &'de RawValue = map.next_value()?;
+                    members.push((key, value));
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visit)
     }
 }
 
-/// The carry recorded for a reply of this content and these calls, removed from
-/// the store so it is attached exactly once. Empty when the setting was off, or
-/// no such reply was parsed.
-pub(crate) fn take_for(content: &str, tool_calls: &[ToolCall]) -> ReasoningCarry {
-    let key = key(content, tool_calls);
-    let mut entries = lock();
-    let Some(position) = entries.iter().position(|entry| entry.key == key) else {
-        return ReasoningCarry::default();
+enum Member<'a> {
+    Absent,
+    Once(&'a RawValue),
+    Repeated,
+}
+
+impl<'a> Members<'a> {
+    fn get(&self, key: &str) -> Member<'a> {
+        let mut found = self.0.iter().filter(|(name, _)| name == key);
+        match (found.next(), found.next()) {
+            (None, _) => Member::Absent,
+            (Some((_, value)), None) => Member::Once(value),
+            (Some(_), Some(_)) => Member::Repeated,
+        }
+    }
+}
+
+/// The carry with every block the scrub would change removed, and the counted
+/// types of the blocks dropped. A text shape is dropped whole when the scrub
+/// would change it.
+pub(crate) fn without_scrubbed_blocks(
+    carry: &ReasoningCarry,
+    scrub: &dyn Fn(&mut Value),
+) -> (ReasoningCarry, Vec<String>) {
+    match &carry.shape {
+        None => (ReasoningCarry::default(), Vec::new()),
+        Some(ReasoningShape::Details(blocks)) => {
+            let mut kept = Vec::with_capacity(blocks.len());
+            let mut dropped = Vec::new();
+            for block in blocks {
+                if block.would_be_scrubbed(scrub) {
+                    dropped.push(block.counted_type());
+                } else {
+                    kept.push(block.clone());
+                }
+            }
+            let shape = (!kept.is_empty()).then_some(ReasoningShape::Details(kept));
+            (ReasoningCarry { shape }, dropped)
+        }
+        Some(ReasoningShape::Text { field: _, text }) => {
+            let mut probe = Value::String(text.clone());
+            scrub(&mut probe);
+            if probe == Value::String(text.clone()) {
+                (carry.clone(), Vec::new())
+            } else {
+                (
+                    ReasoningCarry { shape: None },
+                    vec![ReasoningShape::text_type().to_string()],
+                )
+            }
+        }
+    }
+}
+
+impl ReasoningShape {
+    /// The counted type recorded for a dropped text shape.
+    const fn text_type() -> &'static str {
+        "reasoning.text"
+    }
+}
+
+/// The carry with the blocks the scrub would change removed. The send path
+/// uses this so a block dropped there can never be sent edited.
+pub(crate) fn scrub_carry(carry: &ReasoningCarry, scrub: &dyn Fn(&mut Value)) -> ReasoningCarry {
+    without_scrubbed_blocks(carry, scrub).0
+}
+
+/// A body whose `messages` are pre-rendered, so a message carrying raw blocks
+/// keeps their exact bytes. Every other member serializes as usual.
+#[derive(Serialize)]
+struct SplicedBody<'a> {
+    #[serde(flatten)]
+    other: &'a Map<String, Value>,
+    messages: Vec<Box<RawValue>>,
+}
+
+/// `body` with each message that carries reasoning rendered so its blocks are
+/// the exact text received; a message without a carry renders exactly as the
+/// plain serializer would. `None` when no message carries anything, which is
+/// how the caller keeps the untouched body for the off case.
+pub(crate) fn splice_reasoning(
+    body: &Value,
+    messages: &[crate::state::ConversationMessage],
+) -> Option<Vec<u8>> {
+    let mut rendered = Vec::with_capacity(messages.len());
+    let mut any = false;
+    for (index, message) in messages.iter().enumerate() {
+        let plain = body.get("messages")?.get(index)?.clone();
+        match message.reasoning.shape.as_ref() {
+            Some(shape) => {
+                any = true;
+                rendered.push(message_text_with(&plain, shape)?)
+            }
+            None => rendered.push(RawValue::from_string(serde_json::to_string(&plain).ok()?).ok()?),
+        }
+    }
+    if !any {
+        return None;
+    }
+    serde_json::to_vec(&SplicedBody {
+        other: body.as_object()?,
+        messages: rendered,
+    })
+    .ok()
+}
+
+/// The message `plain`, as JSON text, with `shape` added after its members.
+fn message_text_with(plain: &Value, shape: &ReasoningShape) -> Option<Box<RawValue>> {
+    let member = match shape {
+        ReasoningShape::Details(blocks) => {
+            let raws = blocks
+                .iter()
+                .map(|block| block.0.as_str())
+                .collect::<Vec<_>>();
+            format!(",\"{DETAILS_KEY}\":[{}]", raws.join(","))
+        }
+        ReasoningShape::Text { field, text } => format!(
+            ",{}:{}",
+            serde_json::to_string(field).ok()?,
+            serde_json::to_string(text).ok()?
+        ),
     };
-    entries
-        .remove(position)
-        .map(|entry| entry.carry)
-        .unwrap_or_default()
+    let mut spliced = serde_json::to_string(plain).ok()?;
+    // `plain` is an object, so its last byte is `}`.
+    spliced.pop()?;
+    spliced.push_str(&member);
+    spliced.push('}');
+    RawValue::from_string(spliced).ok()
 }
 
-/// Empty the store. Tests only: a test process shares one store across cases.
-#[cfg(test)]
-pub(crate) fn reset_for_test() {
-    lock().clear();
+/// What one reply's reasoning did: the blocks it carries and those dropped
+/// because the scrub would have changed them. Counts and counted types only;
+/// the text of a block is never part of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReplayRecord {
+    pub replayed_blocks: usize,
+    pub dropped_blocks: usize,
+    pub dropped_types: Vec<String>,
+}
+
+impl ReplayRecord {
+    /// The record of `carry` once `scrub` has been applied, and the carry that
+    /// survives.
+    pub(crate) fn of_scrubbed(
+        carry: &ReasoningCarry,
+        scrub: &dyn Fn(&mut Value),
+    ) -> (ReasoningCarry, Self) {
+        let (kept, dropped) = without_scrubbed_blocks(carry, scrub);
+        let record = Self {
+            replayed_blocks: kept.shape.as_ref().map_or(0, ReasoningShape::blocks),
+            dropped_blocks: dropped.len(),
+            dropped_types: dropped,
+        };
+        (kept, record)
+    }
+
+    /// The additive `provider_response` fields, or none when nothing was carried
+    /// or dropped at parse time.
+    pub(crate) fn response_additions(&self) -> Map<String, Value> {
+        let mut map = Map::new();
+        if self.replayed_blocks == 0 && self.dropped_blocks == 0 {
+            return map;
+        }
+        map.insert(
+            "reasoning_replay_blocks".to_string(),
+            Value::from(self.replayed_blocks),
+        );
+        map.insert(
+            "reasoning_replay_dropped_blocks".to_string(),
+            Value::from(self.dropped_blocks),
+        );
+        if !self.dropped_types.is_empty() {
+            map.insert(
+                "reasoning_replay_dropped_types".to_string(),
+                Value::from(self.dropped_types.clone()),
+            );
+        }
+        map
+    }
+
+    /// The additive `provider_request` fields of a send-time drop: counts and
+    /// counted types only, so a value registered between parse and send is
+    /// still visible.
+    pub(crate) fn send_additions(&self) -> Map<String, Value> {
+        let mut map = Map::new();
+        if self.dropped_blocks == 0 {
+            return map;
+        }
+        map.insert(
+            "reasoning_replay_send_dropped_blocks".to_string(),
+            Value::from(self.dropped_blocks),
+        );
+        map.insert(
+            "reasoning_replay_send_dropped_types".to_string(),
+            Value::from(self.dropped_types.clone()),
+        );
+        map
+    }
+}
+
+thread_local! {
+    /// The carry of the reply just parsed, on the thread that read it, for the
+    /// assistant message the loop stores next for that same call (Issue #1103).
+    ///
+    /// It is per call, not a process-wide table: the provider call runs on its
+    /// own worker thread and returns the reply to the thread that stores the
+    /// message, so a carry written on a worker is moved to the caller before it
+    /// is read. Every call replaces the slot, so no earlier reply's carry can be
+    /// read for a later one.
+    static HANDOFF: std::cell::RefCell<Option<ReasoningCarry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Put `carry` in the slot of the calling thread, replacing whatever call last
+/// wrote one.
+pub(crate) fn hand_off(carry: ReasoningCarry) {
+    HANDOFF.with(|slot| *slot.borrow_mut() = Some(carry));
+}
+
+/// Take the carry the thread holds, if any, leaving the slot empty.
+pub(crate) fn take_handed_off() -> Option<ReasoningCarry> {
+    HANDOFF.with(|slot| slot.borrow_mut().take())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard};
-
     use super::*;
+    use serde_json::json;
 
-    const SIGNED: &str =
-        r#"{"type":"reasoning.text","text":"think","format":"unknown","signature":"sig-1"}"#;
-    const PLAIN: &str = r#"{"type":"reasoning.text","text":"think","format":"unknown"}"#;
-    const ENCRYPTED: &str = r#"{"type":"reasoning.encrypted","data":"opaque"}"#;
-
-    fn guard() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// The existing free-value scrub, driven by one registered fake value.
+    fn scrub(value: &mut Value) {
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register("fake-reasoning-secret-1103");
+        catalog.scrub_value_free(value);
     }
 
-    fn call(id: &str) -> ToolCall {
-        ToolCall {
-            id: id.to_string(),
-            name: "Read".to_string(),
-            arguments: serde_json::json!({"path": "a"}),
+    fn quoted_scrub(value: &mut Value) {
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register("fake-quote-secret");
+        catalog.scrub_value_free(value);
+    }
+
+    fn message(reasoning: ReasoningCarry) -> crate::state::ConversationMessage {
+        crate::state::ConversationMessage {
+            role: "assistant".to_string(),
+            content: "c".to_string(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+            reasoning,
+            reasoning_unsaved_blocks: 0,
         }
-    }
-
-    /// A block as this module keeps it: the parsed value's own text. `serde_json`
-    /// writes object members in key order, so a kept block is that canonical text,
-    /// which is stable across every request that replays it.
-    fn kept(block: &str) -> String {
-        serde_json::from_str::<Value>(block).unwrap().to_string()
     }
 
     #[test]
@@ -285,110 +617,168 @@ mod tests {
     }
 
     #[test]
-    fn details_win_and_keep_their_order_and_values() {
-        let message: Value = serde_json::from_str(&format!(
-            r#"{{"content":"c","reasoning_details":[{SIGNED},{ENCRYPTED},{PLAIN}],"reasoning":"ignored"}}"#
-        ))
-        .unwrap();
-        let carry = blocks_from_message(&message);
-        assert_eq!(
-            carry.blocks,
-            vec![kept(SIGNED), kept(ENCRYPTED), kept(PLAIN)],
-            "the same blocks in the same array order, values unchanged"
+    fn details_keep_their_raw_text_and_order() {
+        // Non-canonical on purpose: spacing, a tab, and an escape.
+        let first = "{ \"type\" : \"reasoning.text\",\t\"text\":\"a\\u0041\" }";
+        let second = r#"{"data":"opaque","type":"reasoning.encrypted"}"#;
+        let body = format!(
+            r#"{{"choices":[{{"message":{{"content":"c","reasoning_details":[{first},{second}],"reasoning":"ignored"}}}}]}}"#
         );
-        assert_eq!(
-            carry.bytes(),
-            carry.blocks.iter().map(String::len).sum::<usize>()
-        );
-        assert_eq!(
-            carry,
-            blocks_from_body(&format!(r#"{{"choices":[{{"message":{message}}}]}}"#))
-        );
-        // A signature is a value like any other, kept as sent.
-        let signed: Value = serde_json::from_str(&carry.blocks[0]).unwrap();
-        assert_eq!(signed["signature"], "sig-1");
-    }
-
-    #[test]
-    fn an_absent_or_empty_details_falls_back_to_the_string_forms() {
-        for key in ["reasoning", "reasoning_content"] {
-            let mut message = serde_json::json!({ "content": "c" });
-            message[key] = serde_json::json!("the string");
-            let carry = blocks_from_message(&message);
-            assert_eq!(carry.blocks.len(), 1, "{key}");
-            let block: Value = serde_json::from_str(&carry.blocks[0]).unwrap();
-            assert_eq!(block["text"], "the string", "{key}");
-            assert_eq!(block["type"], "reasoning.text", "{key}");
-        }
-        let empty_details = serde_json::json!({"reasoning_details": [], "reasoning": "r"});
-        assert_eq!(blocks_from_message(&empty_details).blocks.len(), 1);
-        for message in [
-            serde_json::json!({"content": "c"}),
-            serde_json::json!({"reasoning": ""}),
-            serde_json::json!({"reasoning_details": [], "reasoning": ""}),
-            serde_json::json!({"reasoning": 7}),
-        ] {
-            assert!(blocks_from_message(&message).is_empty(), "{message}");
-        }
-        assert!(blocks_from_body("not json").is_empty());
-        assert!(blocks_from_body(r#"{"choices":[]}"#).is_empty());
-    }
-
-    #[test]
-    fn a_block_the_scrub_would_change_is_dropped_and_only_its_type_kept() {
-        let carry = ReasoningCarry {
-            blocks: vec![kept(SIGNED), kept(PLAIN), kept(ENCRYPTED)],
+        let carry = carry_from_body(&body);
+        let Some(ReasoningShape::Details(blocks)) = &carry.shape else {
+            panic!("details expected");
         };
-        let (kept_blocks, dropped) =
-            without_changed_blocks(&carry, |block| block.replace("sig-1", "<redacted>"));
-        assert_eq!(kept_blocks.blocks, vec![kept(PLAIN), kept(ENCRYPTED)]);
-        assert_eq!(dropped, vec!["reasoning.text".to_string()]);
-        // The record names the dropped block only by its type, never by its text.
-        assert!(!format!("{dropped:?}").contains("sig-1"));
-        assert!(!format!("{dropped:?}").contains("think"));
+        assert_eq!(blocks[0].text(), first, "the raw bytes, not the parse");
+        assert_eq!(blocks[1].text(), second);
+        assert_eq!(carry.bytes(), first.len() + second.len());
     }
 
     #[test]
-    fn a_carry_is_attached_once_to_the_reply_it_belongs_to() {
-        let _guard = guard();
-        reset_for_test();
+    fn an_empty_details_array_does_not_fall_back() {
+        let carry = carry_from_body(
+            r#"{"choices":[{"message":{"reasoning_details":[],"reasoning":"r"}}]}"#,
+        );
+        assert!(carry.is_empty(), "{carry:?}");
+    }
+
+    #[test]
+    fn a_bare_string_is_remembered_under_the_name_it_came_by() {
+        for key in STRING_KEYS {
+            let mut parsed = json!({"content": "c"});
+            parsed[key] = json!("the string");
+            let carry = carry_from_message(&parsed);
+            assert_eq!(
+                carry.shape,
+                Some(ReasoningShape::Text {
+                    field: key.to_string(),
+                    text: "the string".to_string()
+                }),
+                "{key}"
+            );
+            assert_eq!(carry.bytes(), "the string".len());
+        }
+        assert!(carry_from_message(&json!({"reasoning": ""})).is_empty());
+        assert!(carry_from_body("not json").is_empty());
+        assert!(carry_from_body(r#"{"choices":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn a_block_the_scrub_would_change_is_dropped_and_counted_by_known_type() {
+        let body = r#"{"choices":[{"message":{"reasoning_details":[
+            {"type":"reasoning.text","text":"safe"},
+            {"type":"reasoning.text","text":"fake-reasoning-secret-1103"},
+            {"type":"vendor.Custom","text":"fake-reasoning-secret-1103"}
+        ]}}]}"#;
+        let (kept, record) = ReplayRecord::of_scrubbed(&carry_from_body(body), &scrub);
+        assert_eq!(record.replayed_blocks, 1);
+        assert_eq!(record.dropped_blocks, 2);
+        assert_eq!(record.dropped_types, vec!["reasoning.text", UNKNOWN_TYPE]);
+        // A free-form type never appears; only the classified names do.
+        assert!(!format!("{record:?}").contains("vendor.Custom"));
+        assert!(!format!("{kept:?}").contains("fake-reasoning-secret-1103"));
+    }
+
+    #[test]
+    fn a_quoted_registered_value_inside_a_block_drops_it() {
+        let body = json!({"choices":[{"message":{"reasoning_details":[
+            {"type":"reasoning.text","text":"say \"fake-quote-secret\" loudly"}
+        ]}}]})
+        .to_string();
+        let (kept, record) = ReplayRecord::of_scrubbed(&carry_from_body(&body), &quoted_scrub);
+        assert!(kept.is_empty());
+        assert_eq!(record.dropped_types, vec!["reasoning.text"]);
+    }
+
+    #[test]
+    fn the_splice_reproduces_the_raw_block_bytes_exactly() {
+        let raw = "{ \"type\" : \"reasoning.text\",\t\"text\":\"a\\u0041\" }";
         let carry = ReasoningCarry {
-            blocks: vec![kept(PLAIN)],
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(raw).unwrap(),
+            ])),
         };
-        record("done", &[call("call-1")], carry.clone());
-        // The stored message's text may change, but its call IDs do not.
-        assert_eq!(take_for("rewritten", &[call("call-1")]), carry);
+        let plain = json!({"role": "assistant", "content": "c"});
+        let body = json!({"model": "m", "messages": [plain]});
+        let bytes = splice_reasoning(&body, &[message(carry)]).expect("a carry");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(raw), "the block is sent as received: {text}");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["messages"][0]["reasoning_details"][0]["text"], "aA");
+        assert_eq!(parsed["model"], "m", "the other members are kept");
+    }
+
+    #[test]
+    fn a_string_shape_goes_back_under_its_own_member() {
+        let carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Text {
+                field: "reasoning_content".to_string(),
+                text: "think".to_string(),
+            }),
+        };
+        let body = json!({"messages": [{"role": "assistant", "content": "c"}]});
+        let text = String::from_utf8(splice_reasoning(&body, &[message(carry)]).unwrap()).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["messages"][0]["reasoning_content"], "think");
+        assert!(parsed["messages"][0].get(DETAILS_KEY).is_none());
+    }
+
+    #[test]
+    fn a_body_without_a_carry_is_not_spliced() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
         assert!(
-            take_for("rewritten", &[call("call-1")]).is_empty(),
-            "attached once"
+            splice_reasoning(&body, &[crate::state::ConversationMessage::user("hello")]).is_none()
         );
-        assert!(take_for("done", &[]).is_empty(), "another key has none");
     }
 
     #[test]
-    fn a_reply_without_calls_is_matched_by_its_text() {
-        let _guard = guard();
-        reset_for_test();
+    fn a_text_blocks_scrubbed_value_is_detected() {
+        let raw = r#"{"type":"reasoning.text","text":"synthetic thinking fake-reasoning-secret-1103","format":"unknown"}"#;
         let carry = ReasoningCarry {
-            blocks: vec![kept(PLAIN)],
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(raw).unwrap(),
+            ])),
         };
-        record("answer", &[], carry.clone());
-        assert!(take_for("other", &[]).is_empty());
-        assert_eq!(take_for("answer", &[]), carry);
+        let scrub = |value: &mut Value| {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog.register("fake-reasoning-secret-1103");
+            catalog.scrub_value_free(value);
+        };
+        assert!(carry.shape.as_ref().is_some());
+        let (kept, record) = ReplayRecord::of_scrubbed(&carry, &scrub);
+        assert!(kept.is_empty(), "the block is dropped");
+        assert_eq!(record.dropped_blocks, 1);
     }
 
     #[test]
-    fn an_empty_carry_clears_the_store_rather_than_lingering() {
-        let _guard = guard();
-        reset_for_test();
-        record(
-            "done",
-            &[call("call-1")],
-            ReasoningCarry {
-                blocks: vec![kept(PLAIN)],
-            },
+    fn the_response_record_names_counts_and_counted_types_only() {
+        let record = ReplayRecord {
+            replayed_blocks: 2,
+            dropped_blocks: 1,
+            dropped_types: vec!["reasoning.encrypted".to_string()],
+        };
+        let additions = record.response_additions();
+        assert_eq!(additions["reasoning_replay_blocks"], 2);
+        assert_eq!(additions["reasoning_replay_dropped_blocks"], 1);
+        assert_eq!(
+            additions["reasoning_replay_dropped_types"],
+            json!(["reasoning.encrypted"])
         );
-        record("done", &[call("call-1")], ReasoningCarry::default());
-        assert!(take_for("done", &[call("call-1")]).is_empty());
+        assert!(ReplayRecord::default().response_additions().is_empty());
+    }
+
+    #[test]
+    fn the_send_record_names_counts_and_counted_types_only() {
+        let sent = ReplayRecord {
+            replayed_blocks: 0,
+            dropped_blocks: 1,
+            dropped_types: vec![UNKNOWN_TYPE.to_string()],
+        };
+        let additions = sent.send_additions();
+        assert_eq!(additions["reasoning_replay_send_dropped_blocks"], 1);
+        assert_eq!(
+            additions["reasoning_replay_send_dropped_types"],
+            json!([UNKNOWN_TYPE])
+        );
+        assert!(ReplayRecord::default().send_additions().is_empty());
     }
 }

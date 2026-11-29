@@ -315,15 +315,33 @@ impl LmStudioClient {
             ),
         };
         let body = self.route(body)?;
-        self.emit_request(model, "chat_completions", tools, native_tools_enabled);
-        let (body, attempt) =
-            self.post_json("/v1/chat/completions", model, "chat_completions", &body)?;
+        // Issue #1103: on the send side each message's blocks are judged here,
+        // against the registered values as they are now — a value registered
+        // after the reply was parsed still drops its block. The body is then
+        // assembled with the surviving blocks' raw bytes. With no carry this is
+        // the untouched body, so the send is what it was.
+        let (send_body, send_drop) = self.prepare_reasoning_send(&body, messages);
+        self.emit_request_with_additions(
+            model,
+            "chat_completions",
+            tools,
+            native_tools_enabled,
+            (send_drop.dropped_blocks > 0).then(|| send_drop.send_additions()),
+        );
+        let (body, attempt) = self.post_json(
+            "/v1/chat/completions",
+            model,
+            "chat_completions",
+            &body,
+            send_body.as_deref(),
+        )?;
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
-                let replay = self
-                    .replay_reasoning
-                    .then(|| self.record_reasoning(&body, &reply))
-                    .flatten();
+                let record = if self.replay_reasoning {
+                    Some(self.capture_reasoning(&body))
+                } else {
+                    None
+                };
                 self.response_metadata = Some(metadata.clone());
                 self.emit_response(
                     model,
@@ -331,7 +349,7 @@ impl LmStudioClient {
                     attempt,
                     &reply,
                     &metadata,
-                    replay.as_ref(),
+                    record.as_ref(),
                 );
                 Ok(reply)
             }
@@ -339,36 +357,62 @@ impl LmStudioClient {
         }
     }
 
-    /// Issue #1103: keep the reply's own reasoning blocks for the assistant message the loop stores
-    /// for it, so every later request replays them on that message unchanged. A block the active
-    /// secret scrub would rewrite is dropped from replay rather than sent edited (a signed block
-    /// cannot be edited), and only its count and type are recorded. The text of a block is never
-    /// recorded, and never reaches the reply, an event, or the trace.
-    fn record_reasoning(&self, body: &str, reply: &AssistantReply) -> Option<ReplayRecord> {
-        let carry = super::reasoning_replay::blocks_from_body(body);
-        if carry.is_empty() {
-            return None;
+    /// The scrub that drops a replayed block the run's registered values would
+    /// rewrite (Issue #1103). It is the existing free-value scrub over the
+    /// decoded block; the block's raw text itself is never rewritten.
+    fn reasoning_scrubber(&self) -> impl Fn(&mut Value) + use<> {
+        let context = crate::sensitive_data::active_for(self.eval_events_path.as_deref());
+        move |value: &mut Value| {
+            if let Some(context) = context.as_ref() {
+                context.scrub_value_free(value);
+            }
         }
-        let (kept, dropped) =
-            match crate::sensitive_data::active_for(self.eval_events_path.as_deref()) {
-                Some(context) => super::reasoning_replay::without_changed_blocks(&carry, |block| {
-                    context.scrub_text(block)
-                }),
-                None => (carry, Vec::new()),
-            };
-        let record = ReplayRecord {
-            replayed_blocks: kept.blocks.len(),
-            dropped_blocks: dropped.len(),
-            dropped_types: dropped,
-        };
-        super::reasoning_replay::record(
-            &reply.content,
-            &reply.tool_calls,
-            super::reasoning_replay::ReasoningCarry {
-                blocks: kept.blocks,
-            },
-        );
-        Some(record)
+    }
+
+    /// The exact body bytes to send, with the reasoning each message still may
+    /// send spliced in by its raw block text, and the record of what the
+    /// send-side scrub dropped. `None` means no message carries anything, so the
+    /// caller sends the untouched body exactly as before.
+    fn prepare_reasoning_send(
+        &self,
+        body: &Value,
+        messages: &[ConversationMessage],
+    ) -> (Option<Vec<u8>>, super::reasoning_replay::ReplayRecord) {
+        if !messages.iter().any(|message| !message.reasoning.is_empty()) {
+            return (None, Default::default());
+        }
+        let scrub = self.reasoning_scrubber();
+        let mut scrubbed = Vec::with_capacity(messages.len());
+        let mut record = super::reasoning_replay::ReplayRecord::default();
+        for message in messages {
+            let (kept, one) =
+                super::reasoning_replay::ReplayRecord::of_scrubbed(&message.reasoning, &scrub);
+            record.dropped_blocks += one.dropped_blocks;
+            record.dropped_types.extend(one.dropped_types);
+            let mut message = message.clone();
+            message.reasoning = kept;
+            scrubbed.push(message);
+        }
+        // The spliced bytes are sent as they are: decoding them back into a
+        // `Value` would re-serialize the blocks and lose their exact text.
+        (
+            super::reasoning_replay::splice_reasoning(body, &scrubbed),
+            record,
+        )
+    }
+
+    /// Issue #1103: read the reply's own reasoning and hand it, on this thread,
+    /// to the assistant message the loop stores for this very call. The handle
+    /// is per call and replaced on every call, so a reply's carry can never
+    /// reach another turn, and a client without replay hands off nothing. A
+    /// block the scrub would rewrite is dropped here and again before the send,
+    /// and only a counted type is recorded; the text reaches no event or trace.
+    fn capture_reasoning(&self, body: &str) -> super::reasoning_replay::ReplayRecord {
+        let carry = super::reasoning_replay::carry_from_body(body);
+        let (kept, record) =
+            super::reasoning_replay::ReplayRecord::of_scrubbed(&carry, &self.reasoning_scrubber());
+        crate::providers::reasoning_replay::hand_off(kept);
+        record
     }
 
     fn responses(
@@ -405,7 +449,7 @@ impl LmStudioClient {
         };
         let body = self.route(body)?;
         self.emit_request(model, "responses", tools, native_tools_enabled);
-        let (body, attempt) = self.post_json("/v1/responses", model, "responses", &body)?;
+        let (body, attempt) = self.post_json("/v1/responses", model, "responses", &body, None)?;
         match openai_responses::parse_session_response(&body, messages, &state) {
             Ok(parsed) => {
                 self.responses_state
@@ -442,6 +486,19 @@ impl LmStudioClient {
     }
 
     fn emit_request(&self, model: &str, api: &str, tools: &[ToolSpec], native_tools_enabled: bool) {
+        self.emit_request_with_additions(model, api, tools, native_tools_enabled, None);
+    }
+
+    /// [`Self::emit_request`] plus the additive fields of a send-time reasoning
+    /// drop (Issue #1103). The fields are only ever counts and counted types.
+    fn emit_request_with_additions(
+        &self,
+        model: &str,
+        api: &str,
+        tools: &[ToolSpec],
+        native_tools_enabled: bool,
+        additions: Option<serde_json::Map<String, Value>>,
+    ) {
         let mut event = json!({
             "event": "provider_request",
             "provider": self.kind.label(),
@@ -459,6 +516,13 @@ impl LmStudioClient {
         if let Some(routing) = &self.openrouter_routing {
             routing.annotate_request(&mut event);
         }
+        if let Some(additions) = additions
+            && let Some(object) = event.as_object_mut()
+        {
+            for (key, value) in additions {
+                object.insert(key, value);
+            }
+        }
         eval_events::emit(self.eval_events_path.as_deref(), event);
     }
 
@@ -469,7 +533,7 @@ impl LmStudioClient {
         attempt: usize,
         reply: &AssistantReply,
         metadata: &ProviderResponseMetadata,
-        replay: Option<&ReplayRecord>,
+        replay: Option<&super::reasoning_replay::ReplayRecord>,
     ) {
         let mut event = json!({
             "event": "provider_response",
@@ -505,22 +569,27 @@ impl LmStudioClient {
         );
         // Issue #1103: additive and only when this reply carried reasoning and replay is on.
         // Counts and block types only: a reasoning block's text is never recorded here.
-        if let Some(replay) = replay {
-            event["reasoning_replay_blocks"] = json!(replay.replayed_blocks);
-            event["reasoning_replay_dropped_blocks"] = json!(replay.dropped_blocks);
-            if !replay.dropped_types.is_empty() {
-                event["reasoning_replay_dropped_types"] = json!(replay.dropped_types);
+        if let Some(replay) = replay
+            && let Some(object) = event.as_object_mut()
+        {
+            for (key, value) in replay.response_additions() {
+                object.insert(key, value);
             }
         }
         eval_events::emit(self.eval_events_path.as_deref(), event);
     }
 
+    /// The one POST site. `exact` bytes, when given, are sent as they are instead
+    /// of re-serializing `body` (Issue #1103: a replayed block's text must leave
+    /// as received). With `None` the request is exactly the request before this
+    /// change.
     fn post_json(
         &self,
         endpoint: &str,
         model: &str,
         api: &str,
         body: &Value,
+        exact: Option<&[u8]>,
     ) -> anyhow::Result<(String, usize)> {
         let call = HttpCall::new(&self.cancel)?;
         let budgeted = self
@@ -536,7 +605,15 @@ impl LmStudioClient {
                     let (request, send) = budgeted.begin(request).map_err(transport::refused)?;
                     (request, Some(send))
                 }
-                None => (request.json(body), None),
+                None => match exact {
+                    Some(bytes) => (
+                        request
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .body(bytes.to_vec()),
+                        None,
+                    ),
+                    None => (request.json(body), None),
+                },
             };
             let request = self.authorize(request);
             let outcome = call.run(async { request.send().await })?;
@@ -1066,16 +1143,6 @@ mod tests {
         assert!(!evidence.contains(secret), "{evidence}");
         assert!(!debug.contains(secret), "{debug}");
     }
-}
-
-/// Issue #1103: what one reply's reasoning carry did, recorded on the reply's
-/// `provider_response` event as additive fields. Counts and block types only;
-/// the text of a block is never part of it.
-struct ReplayRecord {
-    replayed_blocks: usize,
-    dropped_blocks: usize,
-    /// The `type` of each block the scrub would have changed, in order.
-    dropped_types: Vec<String>,
 }
 
 /// One send under a wallet, through the real client and the real ledger, against a disposable

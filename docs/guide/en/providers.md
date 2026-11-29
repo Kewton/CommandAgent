@@ -264,9 +264,12 @@ Scope:
   Studio, Ollama native, OpenAI, and Gemini roles never do, even with the
   setting on.
 - Replay reads `choices[0].message.reasoning_details` when the reply carries
-  it, otherwise the `reasoning` or `reasoning_content` string. The blocks are
-  replayed unchanged, in the same order, on the assistant message they came
-  from; they are never edited and never rendered as content.
+  it, otherwise a `reasoning` or `reasoning_content` string. An array is
+  replayed block for block, in the same order and as the exact JSON bytes
+  received (key order, whitespace, and escapes survive). A bare string is
+  returned under the same member name it arrived by; an empty
+  `reasoning_details` array sends nothing back and does not fall back to a
+  string. Blocks are never edited and never rendered as content.
 - It applies to **Chat Completions only**. The Responses path is unaffected.
 - Each turn is **non-streaming**, like every other turn of this transport.
 
@@ -276,12 +279,22 @@ together with the replayed blocks, and `none` keeps working as before.
 
 The thinking is treated as opaque harness state, not as text. It never appears
 in the assistant's content, the TUI, tool feedback, an event, or a run trace;
-the events record only counts and block types. A block that a registered secret
-scrub would change cannot be sent edited, so it is dropped from replay instead,
-and the reply's `provider_response` event adds `reasoning_replay_blocks`,
+the events record only counts and block types. A block that the existing
+free-value secret scrub would change cannot be sent edited, so it is dropped
+instead — both when the reply is parsed and again immediately before each send,
+so a value registered between the two also drops its block. The reply's
+`provider_response` event adds `reasoning_replay_blocks`,
 `reasoning_replay_dropped_blocks`, and, when any block was dropped,
-`reasoning_replay_dropped_types`; no reasoning text is recorded. Compaction keeps an assistant message's reasoning
-with that message's tool calls, and drops them only together.
+`reasoning_replay_dropped_types`; a block dropped only at send time is recorded
+on that request's `provider_request` event as
+`reasoning_replay_send_dropped_blocks` and `reasoning_replay_send_dropped_types`.
+Dropped types are always a known type or the fixed name `unknown`, never a
+block's own free-form type string, and no reasoning text is recorded.
+
+A session saves only the number of blocks an assistant message carried
+(`reasoning_unsaved_blocks`), never their text, so a resumed run replays none of
+them. Compaction keeps an assistant message's reasoning with that message's
+tool calls, and drops them only together.
 
 `commandagent --doctor` reports the requested object, its source preset, and
 the roles that send it in `config.openrouter_provider_routing`, with
