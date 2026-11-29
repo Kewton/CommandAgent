@@ -245,6 +245,16 @@ pub trait ChatClient: Send {
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         None
     }
+    /// The reasoning this client parsed from the reply of the call it just
+    /// served, taken once (Issue #1103). A client that does not replay, or that
+    /// has not completed such a call, returns `None`. The carry belongs to the
+    /// call, not to a message, so a message built later cannot take it by
+    /// accident; the caller that stores the reply attaches it explicitly.
+    fn take_reasoning_carry(
+        &mut self,
+    ) -> Option<crate::providers::reasoning_replay::ReasoningCarry> {
+        None
+    }
     /// Receive the cancel signal for the next call. Clients that own their HTTP
     /// transport close the connection when it fires; others may ignore it.
     fn set_cancel_token(&mut self, _token: streaming::CancelToken) {}

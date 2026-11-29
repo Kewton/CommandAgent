@@ -180,6 +180,11 @@ pub struct ProviderCallOutcome {
     /// The send this very call's reply came from, when a wallet settled it (Issue #976). Only a
     /// reply that is this call's result has one: a call that gave up, failed, or was cut has none.
     pub(crate) response: Option<ResponseIdentity>,
+    /// The reasoning the provider returned with this call's reply, kept so the
+    /// caller that stores that reply can attach it to its assistant message
+    /// (Issue #1103). Set only when the call succeeded and its reply passed the
+    /// response limit; a message built any other way stays empty.
+    pub reasoning: Option<crate::providers::reasoning_replay::ReasoningCarry>,
 }
 
 pub struct ProviderChatRequest<'a> {
@@ -435,6 +440,7 @@ where
                 timed_out: false,
                 aborted_by_user: false,
                 response: None,
+                reasoning: None,
             };
         }
     };
@@ -525,6 +531,7 @@ where
             timed_out: false,
             aborted_by_user: false,
             response: None,
+            reasoning: None,
         };
     }
     let schema_tools = crate::tools::profile_tools::schema::invocation::for_provider_worker();
@@ -563,15 +570,16 @@ where
             };
             let timing = worker_client.take_response_timing();
             let response_metadata = worker_client.take_response_metadata();
-            let reasoning = crate::providers::reasoning_replay::take_owned_carry();
+            // The reasoning of this call, taken from the client that served it.
+            // Only a replaying client holds one, and only after its parse
+            // succeeded (Issue #1103 (1)).
+            let reasoning = worker_client.take_reasoning_carry();
             ProviderWorkerResult {
                 result,
                 timing,
                 response_metadata,
                 response: take_settled_on_worker(),
                 cache_write: take_cache_write_on_worker(),
-                // The carry the worker holds, still keyed to the reply it was
-                // parsed from; it moves to the caller with the reply.
                 reasoning,
             }
         }));
@@ -688,6 +696,7 @@ where
                     timed_out: true,
                     aborted_by_user: false,
                     response: None,
+                    reasoning: None,
                 };
             }
             wait_clock::WaitStep::Message(ProviderWorkerMessage::Chunk(chunk)) => {
@@ -741,6 +750,7 @@ where
                         timed_out: false,
                         aborted_by_user: false,
                         response: None,
+                        reasoning: None,
                     };
                 }
             }
@@ -764,21 +774,13 @@ where
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
                 let response = response.filter(|_| result.is_ok());
-                // The carry belongs to the reply, keyed by its own content and
-                // call ids, so only the message built for this exact reply can
-                // take it. A reply that did not survive lends nothing.
-                crate::providers::reasoning_replay::forget_owned();
-                if result.is_ok()
-                    && let (Some(carry), Ok(reply)) = (reasoning, &result)
-                {
-                    crate::providers::reasoning_replay::own_by_reply(
-                        crate::providers::reasoning_replay::reply_key(
-                            &reply.content,
-                            &reply.tool_calls,
-                        ),
-                        carry,
-                    );
-                }
+                // Only a reply that survived both the limit and its own parse
+                // keeps the reasoning of this call; a failed or cut turn lends
+                // nothing to a message.
+                let reasoning = match (&result, reasoning) {
+                    (Ok(_), Some(carry)) => Some(carry),
+                    _ => None,
+                };
                 let elapsed = clock.elapsed();
                 crate::tui::status_bus::publish_provider_finished(elapsed);
                 if result.is_ok() {
@@ -826,6 +828,7 @@ where
                     timed_out: false,
                     aborted_by_user: false,
                     response,
+                    reasoning,
                 };
             }
             wait_clock::WaitStep::Message(ProviderWorkerMessage::Panicked(payload)) => {
@@ -932,6 +935,7 @@ where
                     timed_out: false,
                     aborted_by_user: false,
                     response: None,
+                    reasoning: None,
                 };
             }
         }
@@ -1238,6 +1242,62 @@ fn provider_aborted_by_user(
         timed_out: false,
         aborted_by_user: true,
         response: None,
+        reasoning: None,
+    }
+}
+
+#[cfg(test)]
+mod reasoning_carry_tests {
+    /// Issue #1103 (1): the carry of a call stays on that call's outcome and is
+    /// never attached to a message built elsewhere. A plain assistant message
+    /// with the very same content and the very same call id as a reply that
+    /// carried reasoning stays empty; only the storing site that has the
+    /// outcome attaches it. At 7abadb68 the plain constructor took the carry
+    /// from a process slot keyed on content and call id, so this message would
+    /// have been non-empty.
+    #[test]
+    fn a_same_content_same_call_message_is_empty_and_only_the_outcome_carries() {
+        let carry = crate::providers::reasoning_replay::ReasoningCarry {
+            shape: Some(crate::providers::reasoning_replay::ReasoningShape::Details(
+                vec![
+                    crate::providers::reasoning_replay::RawBlock::from_json_text(
+                        r#"{"type":"reasoning.text","text":"t"}"#,
+                    )
+                    .unwrap(),
+                ],
+            )),
+        };
+        let call = crate::state::ToolCall {
+            id: "call-same".to_string(),
+            name: "Read".to_string(),
+            arguments: serde_json::json!({"path": "notes.md"}),
+        };
+        let reply = crate::providers::AssistantReply {
+            content: "the reply".to_string(),
+            tool_calls: vec![call.clone()],
+            prompt_tokens: None,
+            completion_tokens: None,
+        };
+        // The message a caller could build from the reply's own parts, without
+        // the outcome: it carries nothing.
+        let plain = crate::state::ConversationMessage::assistant(
+            reply.content.clone(),
+            reply.tool_calls.clone(),
+        );
+        assert!(
+            plain.reasoning.is_empty(),
+            "a plain message carries nothing"
+        );
+        // The storing site that has the outcome attaches it explicitly.
+        let stored = crate::state::ConversationMessage::assistant_with_reasoning(
+            reply.content.clone(),
+            reply.tool_calls.clone(),
+            carry.clone(),
+        );
+        assert_eq!(stored.reasoning, carry);
+        // And a second plain message with the same parts still carries nothing.
+        let again = crate::state::ConversationMessage::assistant(reply.content, vec![call]);
+        assert!(again.reasoning.is_empty());
     }
 }
 

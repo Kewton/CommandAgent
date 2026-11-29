@@ -281,7 +281,9 @@ combination is refused at the Chat Completions entry — before the body is buil
 before any reservation, and before any request — with the usual `provider_error`
 event (`error_kind: "unsupported_combination"`,
 `reason: "compatible_reasoning_replay_with_run_budget"`). Unset the replay
-setting or run without a wallet.
+setting or run without a wallet. The one POST site repeats the refusal as a last
+guard, so exact bytes never reach the wire under a wallet
+(`error_kind: "unsupported_combination"`, `reason: "exact_json_with_run_budget"`).
 
 Replay and a reasoning effort are independent: a non-`none` value of
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` (or a preset's value) is sent

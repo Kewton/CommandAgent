@@ -62,28 +62,14 @@ impl ConversationMessage {
         Self::new("user", content)
     }
 
-    /// The assistant message of a reply. It carries the reasoning the provider
-    /// call handed off on this thread for this reply, so every later request
-    /// replays those blocks unchanged on this message (Issue #1103). The
-    /// handoff is replaced on every provider call and taken once here, so no
-    /// other reply's carry is ever attached; a message built with none (any
-    /// caller outside a replied turn, and every test) carries none.
-    /// The assistant message of a reply. It carries the reasoning that only the
-    /// reply with this content and these call ids owns (Issue #1103 (1)); the
-    /// carry is keyed to the reply, so an unrelated assistant message built
-    /// right after a reply has a different key and receives nothing. A message
-    /// built with no matching reply carries none.
+    /// The plain assistant message: the reply's text and its calls, and no
+    /// reasoning. Reasoning is never taken from anywhere implicit here, so an
+    /// unrelated message — even one with the same content and the same call id
+    /// as a reply — stays empty. Only the site that stores a reply attaches its
+    /// carry, explicitly, through [`Self::assistant_with_reasoning`]
+    /// (Issue #1103 (1)).
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
-        let content = content.into();
-        let key = crate::providers::reasoning_replay::reply_key(&content, &tool_calls);
-        let reasoning = crate::providers::reasoning_replay::take_owned_by(&key).unwrap_or_default();
-        Self::assistant_with_reasoning(content, tool_calls, reasoning)
-    }
-
-    /// [`Self::assistant`] for a reply, which is the same message the loop
-    /// stores: the reply's content, its calls, and the carry it owns.
-    pub fn assistant_for_reply(reply: &crate::providers::AssistantReply) -> Self {
-        Self::assistant(reply.content.clone(), reply.tool_calls.clone())
+        Self::assistant_with_reasoning(content, tool_calls, Default::default())
     }
 
     /// The assistant message of a reply, carrying that reply's own reasoning

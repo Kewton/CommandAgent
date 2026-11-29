@@ -244,7 +244,9 @@ request body が予約・送信の前に再シリアライズされるため、r
 そのためこの組み合わせは Chat Completions の入口で、body を組む前・予約の前・request の前に拒否し、
 いつもの `provider_error` event（`error_kind: "unsupported_combination"`、
 `reason: "compatible_reasoning_replay_with_run_budget"`）に固定の理由を記録します。replay の設定を
-外すか、wallet なしで実行してください。
+外すか、wallet なしで実行してください。POST の 1 か所でも同じ拒否を最後の番人として行い、
+wallet があるのに生のバイトを送ることはありません（`error_kind: "unsupported_combination"`、
+`reason: "exact_json_with_run_budget"`）。
 
 replay と reasoning effort は独立です。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`（または preset の値）
 が `none` 以外でも replay する block と一緒に送り、`none` は今まで通り動きます。

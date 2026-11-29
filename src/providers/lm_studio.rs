@@ -73,6 +73,11 @@ pub struct LmStudioClient {
     replay_reasoning: bool,
     /// The run's wallet (Issue #976). `None` is off, and then the wire stays as it was.
     run_budget: Option<Arc<RunBudgetHandle>>,
+    /// The reasoning parsed from the reply of the call this client just served
+    /// (Issue #1103). Cleared at the entry of every call, set only when the
+    /// call's parse succeeded and replay is on, and taken once by the caller
+    /// that stores the reply.
+    reasoning_carry: Option<super::reasoning_replay::ReasoningCarry>,
 }
 
 impl fmt::Debug for LmStudioClient {
@@ -101,6 +106,25 @@ pub(crate) fn process_api_token() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+/// A request body at the one POST site (Issue #1103 (7)). `Json` is the plain
+/// `Value`, re-serialized as it always was. `ExactJson` carries the bytes a
+/// replayed reasoning block must leave as received, so the body is not
+/// re-serialized. A wallet cannot count exact bytes, so the two together are
+/// refused before anything is reserved or sent.
+enum Json<'a> {
+    Json,
+    ExactJson(&'a [u8]),
+}
+
+impl Json<'_> {
+    fn exact(&self) -> Option<&[u8]> {
+        match self {
+            Json::Json => None,
+            Json::ExactJson(bytes) => Some(bytes),
+        }
+    }
 }
 
 impl LmStudioClient {
@@ -280,6 +304,7 @@ impl LmStudioClient {
             openrouter_routing: None,
             replay_reasoning: false,
             run_budget: None,
+            reasoning_carry: None,
         })
     }
 
@@ -349,6 +374,9 @@ impl LmStudioClient {
             ),
         };
         let body = self.route(body)?;
+        // Issue #1103: a call starts with no carry, so nothing from an earlier
+        // call can be read for this one's reply.
+        self.reasoning_carry = None;
         // Issue #1103: on the send side each message's blocks are judged here,
         // against the registered values as they are now — a value registered
         // after the reply was parsed still drops its block. The body is then
@@ -378,12 +406,15 @@ impl LmStudioClient {
             model,
             "chat_completions",
             &body,
-            send_body.as_deref(),
+            match send_body.as_deref() {
+                Some(bytes) => Json::ExactJson(bytes),
+                None => Json::Json,
+            },
         )?;
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
                 let record = if self.replay_reasoning {
-                    Some(self.capture_reasoning(&body, &reply))
+                    Some(self.capture_reasoning(&body))
                 } else {
                     None
                 };
@@ -453,20 +484,13 @@ impl LmStudioClient {
     /// reach another turn, and a client without replay hands off nothing. A
     /// block the scrub would rewrite is dropped here and again before the send,
     /// and only a counted type is recorded; the text reaches no event or trace.
-    fn capture_reasoning(
-        &self,
-        body: &str,
-        reply: &AssistantReply,
-    ) -> super::reasoning_replay::ReplayRecord {
+    fn capture_reasoning(&mut self, body: &str) -> super::reasoning_replay::ReplayRecord {
         let carry = super::reasoning_replay::carry_from_body(body);
         let (kept, record) =
             super::reasoning_replay::ReplayRecord::of_scrubbed(&carry, &self.reasoning_scrubber());
-        // The carry is owned by this reply, keyed by its own content and call
-        // ids; only the message built for this reply can take it (Issue #1103 (1)).
-        crate::providers::reasoning_replay::own_by_reply(
-            crate::providers::reasoning_replay::reply_key(&reply.content, &reply.tool_calls),
-            kept,
-        );
+        // The carry is the call's own: it lives in the client until the caller
+        // that stores this reply takes it, once (Issue #1103 (1)).
+        self.reasoning_carry = (!kept.is_empty()).then_some(kept);
         record
     }
 
@@ -504,7 +528,8 @@ impl LmStudioClient {
         };
         let body = self.route(body)?;
         self.emit_request(model, "responses", tools, native_tools_enabled);
-        let (body, attempt) = self.post_json("/v1/responses", model, "responses", &body, None)?;
+        let (body, attempt) =
+            self.post_json("/v1/responses", model, "responses", &body, Json::Json)?;
         match openai_responses::parse_session_response(&body, messages, &state) {
             Ok(parsed) => {
                 self.responses_state
@@ -634,18 +659,37 @@ impl LmStudioClient {
         eval_events::emit(self.eval_events_path.as_deref(), event);
     }
 
-    /// The one POST site. `exact` bytes, when given, are sent as they are instead
-    /// of re-serializing `body` (Issue #1103: a replayed block's text must leave
-    /// as received). With `None` the request is exactly the request before this
-    /// change.
+    /// The one POST site. The body is either a plain `Value` to serialize or the
+    /// exact bytes to send as they are (Issue #1103: a replayed block's text must
+    /// leave as received). A plain body is the request before this change.
     fn post_json(
         &self,
         endpoint: &str,
         model: &str,
         api: &str,
         body: &Value,
-        exact: Option<&[u8]>,
+        payload: Json<'_>,
     ) -> anyhow::Result<(String, usize)> {
+        let exact = payload.exact();
+        // Issue #1103 (7): a wallet counts what leaves, but exact bytes are not
+        // re-serialized, so the two cannot both be honoured here. Refuse before
+        // anything is reserved or sent; the callers also refuse earlier, at the
+        // route, and this is the last guard before the wire.
+        if exact.is_some() && self.run_budget.is_some() {
+            let reason = "exact_json_with_run_budget";
+            eval_events::emit(
+                self.eval_events_path.as_deref(),
+                json!({
+                    "event": "provider_error",
+                    "provider": self.kind.label(),
+                    "model": model,
+                    "api": api,
+                    "error_kind": "unsupported_combination",
+                    "reason": reason,
+                }),
+            );
+            anyhow::bail!("{reason}: exact request bytes cannot be sent under a run budget");
+        }
         let call = HttpCall::new(&self.cancel)?;
         let budgeted = self
             .run_budget
@@ -841,11 +885,19 @@ impl ChatClient for LmStudioClient {
     }
 
     fn boxed_clone(&self) -> Box<dyn ChatClient> {
-        Box::new(self.clone())
+        // A clone is a fresh client: a carry the original parsed is not its own,
+        // so it starts empty and can only carry its own reply's reasoning.
+        let mut clone = self.clone();
+        clone.reasoning_carry = None;
+        Box::new(clone)
     }
 
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         self.response_metadata.take()
+    }
+
+    fn take_reasoning_carry(&mut self) -> Option<super::reasoning_replay::ReasoningCarry> {
+        self.reasoning_carry.take()
     }
 
     fn set_cancel_token(&mut self, token: CancelToken) {
@@ -1215,7 +1267,7 @@ mod run_budget_tests {
 
     use serde_json::{Value, json};
 
-    use super::{LmStudioClient, openai_chat_completions};
+    use super::{Json, LmStudioClient, openai_chat_completions};
     use crate::config::{Config, ProviderRole};
     use crate::planner::structured_stages::receipt::sha256_hex;
     use crate::provider_call::{self, ProviderCallOutcome, ProviderCallScope, ProviderChatRequest};
@@ -2040,6 +2092,41 @@ mod run_budget_tests {
             assert_eq!(first.finish().len(), 1, "{status}");
             assert_eq!(target.finish()[0].body, b"control-976", "{status}");
         }
+    }
+
+    /// Issue #1103 (7): the last guard at the one POST site refuses exact bytes
+    /// with a wallet, before anything is reserved or sent, so no caller can route
+    /// around it. The reason is fixed and the event is the usual one.
+    #[test]
+    fn the_post_site_refuses_exact_bytes_with_a_wallet_before_sending() {
+        let world = World::new();
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let events_path = world.workspace.join("post-site-events.jsonl");
+        let client = world
+            .client(&fake.url())
+            .with_events_path_for_test(Some(events_path.clone()));
+        let body = serde_json::json!({"model": "served-model", "messages": []});
+        let error = client
+            .post_json(
+                "/v1/chat/completions",
+                "served-model",
+                "chat_completions",
+                &body,
+                Json::ExactJson(b"{\"model\":\"served-model\"}"),
+            )
+            .expect_err("exact bytes under a wallet are refused");
+        assert!(error.to_string().contains("exact_json_with_run_budget"));
+        // Nothing left the client, and nothing was reserved.
+        assert_eq!(fake.finish().len(), 0);
+        assert_eq!(world.sends(), 0);
+        let events = std::fs::read_to_string(&events_path).unwrap_or_default();
+        let line = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "provider_error")
+            .expect("a provider_error was recorded");
+        assert_eq!(line["error_kind"], "unsupported_combination");
+        assert_eq!(line["reason"], "exact_json_with_run_budget");
     }
 
     /// Issue #1103 (7): replay and a run budget together are refused at the Chat

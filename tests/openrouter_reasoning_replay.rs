@@ -253,12 +253,17 @@ fn turn(
         registry.specs(),
         true,
     );
+    let reasoning = outcome.reasoning.clone();
     let reply = outcome
         .result
         .unwrap_or_else(|error| panic!("turn failed: {error:#}"));
-    // The loop's own constructor for a reply's assistant message: it takes the
-    // carry that only this reply owns.
-    let stored = ConversationMessage::assistant_for_reply(&reply);
+    // The loop's own shape for a reply's assistant message: the plain message,
+    // with this call's reasoning attached explicitly at the storing site.
+    let stored = ConversationMessage::assistant_with_reasoning(
+        reply.content.clone(),
+        reply.tool_calls.clone(),
+        reasoning.unwrap_or_default(),
+    );
     (reply, stored)
 }
 
