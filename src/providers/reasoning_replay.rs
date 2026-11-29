@@ -1005,7 +1005,15 @@ mod tests {
     }
 
     #[test]
-    fn the_six_field_names_are_refused_as_credentials_and_survive_the_scrub() {
+    fn the_six_field_names_keep_their_names_and_their_values_still_scrub() {
+        // The six names are fixed schema keys only, never fixed identifiers: a
+        // configuration value equal to one of them is an ordinary value, not a
+        // reserved word, so it must still be masked (Issue #1103 (5), #1096).
+        // Each is registered as a plain value and as a credential, then written
+        // through the real event writer and read back from the JSONL.
+        crate::sensitive_data::reset_scopes_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
         for name in [
             "reasoning_replay_blocks",
             "reasoning_replay_dropped_blocks",
@@ -1014,26 +1022,48 @@ mod tests {
             "reasoning_replay_send_dropped_types",
             "reasoning_replay_unsaved_blocks",
         ] {
+            // A plain value of the same string is accepted, and a forced
+            // credential of the same string is accepted too: neither is refused,
+            // and neither may exempt the field from the scrub.
             let mut catalog = crate::sensitive_data::SecretCatalog::new();
-            assert!(
-                catalog.register_credential("FAKE", name).is_err(),
-                "{name} is a fixed identifier"
+            catalog
+                .register_plain(name)
+                .expect("a schema key is not a reserved identifier");
+            catalog.register(name);
+            crate::sensitive_data::install_scope(catalog, None, Some(&events));
+
+            let path = events.clone();
+            crate::eval_events::emit(
+                Some(&path),
+                serde_json::json!({
+                    "event": "provider_request",
+                    name: 7,
+                    "other_field": name,
+                    "array": [name],
+                    "free_text": format!("echo {name}"),
+                    "action": name,
+                }),
             );
-            // A forced registration cannot rename the field; a value, an array
-            // element and a free string still scrub as before.
-            catalog.register("fake-secret-value-1103");
-            let mut event = serde_json::json!({
-                "event": "provider_request",
-                name: 1,
-                "placeholder": ["fake-secret-value-1103"],
-                "free": "fake-secret-value-1103",
-            });
-            catalog.scrub_value_lenient(&mut event);
-            assert!(event.get(name).is_some(), "{name} keeps its name");
-            assert!(
-                !event.to_string().contains("fake-secret-value-1103"),
-                "the value still scrubs"
+            crate::sensitive_data::reset_scopes_for_tests();
+
+            let line = std::fs::read_to_string(&events)
+                .unwrap_or_default()
+                .lines()
+                .last()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .expect("an event line");
+            // The field keeps its name and its number.
+            assert_eq!(line[name], 7, "{name} keeps its name");
+            // The same string, in a value, an array element, free text, and an
+            // existing fixed field's value, still scrubs. Only the field's own
+            // name may remain; every value that held the string is masked.
+            assert_eq!(line["other_field"], "<redacted>", "{name} in a value");
+            assert_eq!(line["array"][0], "<redacted>", "{name} in an array element");
+            assert_eq!(
+                line["free_text"], "echo <redacted>",
+                "{name} is masked inside free text"
             );
+            assert_eq!(line["action"], "<redacted>", "{name} in an existing field");
         }
     }
 
