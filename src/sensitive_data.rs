@@ -264,6 +264,16 @@ impl SecretCatalog {
         redaction::scrub_value_lenient(self, value);
     }
 
+    /// Lenient scrub for a row the eval-events writer is emitting itself. Only
+    /// this entry point scopes the per-event schema keys by the root record's
+    /// `event` (Issue #1106), so no other caller can claim them.
+    pub fn scrub_event_lenient(&self, value: &mut serde_json::Value) {
+        if self.is_empty() {
+            return;
+        }
+        redaction::scrub_event_lenient(self, value);
+    }
+
     /// Lenient recursive scrub for arbitrary free input (a tool call's
     /// arguments). No key is treated as a fixed schema identifier, so a
     /// registered secret is never preserved by name.
@@ -402,6 +412,11 @@ impl RedactionContext {
     /// The lenient scrub for boundaries that cannot fail.
     pub fn scrub_value_lenient(&self, value: &mut serde_json::Value) {
         self.catalog.scrub_value_lenient(value);
+    }
+
+    /// The lenient scrub reserved to the eval-events writer's own rows.
+    pub fn scrub_event_lenient(&self, value: &mut serde_json::Value) {
+        self.catalog.scrub_event_lenient(value);
     }
 
     /// The lenient scrub for arbitrary free input (a tool call's arguments).
