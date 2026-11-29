@@ -173,7 +173,9 @@ impl ConversationMessage {
         let name = name.into();
         let content = content.into();
         let tool_call_id = tool_call_id.map(Into::into);
-        let typed = crate::tools::profile_tools::schema::invocation::take_typed(&content);
+        let typed = tool_call_id
+            .as_deref()
+            .and_then(crate::tools::profile_tools::schema::invocation::take_typed);
         let content = match &typed {
             Some(sizes) => {
                 crate::tools::profile_tools::schema::validate::strip_sizes(&content, sizes)

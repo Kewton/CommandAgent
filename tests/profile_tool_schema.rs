@@ -707,6 +707,20 @@ fn tool_message(requests: &[String], request: usize) -> String {
         .to_string()
 }
 
+/// A tool message's content in a request, chosen by the call it answers.
+fn tool_content_by_call(requests: &[String], request: usize, call_id: &str) -> String {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+        .unwrap_or_else(|| panic!("no tool message for {call_id}"))["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 /// The old in-body nonce, when the message still carries one.
 fn embedded_size_refusal(content: &str) -> Option<u64> {
     let after = content
@@ -2178,6 +2192,85 @@ fn an_ordinary_output_with_a_refusal_shape_does_not_restore_a_registered_value()
     assert!(!feedback.contains(phrase), "{feedback}");
     assert!(feedback.contains("<redacted>"), "{feedback}");
     set_current(None);
+}
+
+/// Issue #1098 review fix 3 (blocker): one reply holds two calls of the same schema
+/// tool. One call's executor returns an ordinary output that copies the real refusal's
+/// text, and the other is a genuine 513-element refusal. The typed sizes are keyed by
+/// the call that produced them, so the ordinary output cannot take them: its detail
+/// stays `<redacted>` and the registered value never returns. The real refusal keeps
+/// its count, limit, unit and floor flag. Measured on the second request the fake
+/// provider received. Both orders of the two calls are checked.
+#[test]
+fn an_ordinary_output_in_the_same_reply_as_a_size_refusal_takes_no_numbers() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let valid = r#"{"a":[1]}"#;
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let real_refusal = json!({
+        "stage": "received_native",
+        "violations": [{
+            "path": "/",
+            "code": "too_many_elements",
+            "detail": "at least 513 elements, limit 512",
+            "size": {"measured": 513, "limit": 512, "unit": "elements", "at_least": true},
+        }],
+    });
+    let copied = format!("note: profile_tool_refused: schema_violation: {real_refusal}");
+
+    for ordinary_first in [true, false] {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", phrase)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let (ordinary, real) = if ordinary_first {
+            (valid, over_limit.as_str())
+        } else {
+            (over_limit.as_str(), valid)
+        };
+        let (ordinary_id, real_id) = if ordinary_first {
+            ("call-0", "call-1")
+        } else {
+            ("call-1", "call-0")
+        };
+        let reply = tool_reply(&[(CONFIG_TOOL, ordinary), (CONFIG_TOOL, real)]);
+        let (_, requests, result) =
+            run_with_config_output(&config, vec![reply, text_reply("done")], None, &copied);
+        assert_eq!(
+            result.as_deref(),
+            Ok("done"),
+            "ordinary_first={ordinary_first}"
+        );
+
+        let ordinary_message = tool_content_by_call(&requests, 1, ordinary_id);
+        assert!(
+            !ordinary_message.contains(phrase),
+            "ordinary_first={ordinary_first}: the registered value returned: {ordinary_message}"
+        );
+        assert!(
+            ordinary_message.contains("at least <redacted>, limit 512"),
+            "ordinary_first={ordinary_first}: the ordinary output's detail was not scrubbed: {ordinary_message}"
+        );
+
+        let real_message = tool_content_by_call(&requests, 1, real_id);
+        let violation = violation_of(&real_message);
+        assert_eq!(
+            violation["detail"], "at least 513 elements, limit 512",
+            "ordinary_first={ordinary_first}: {real_message}"
+        );
+        assert_eq!(violation["size"]["measured"], 513, "{real_message}");
+        assert_eq!(violation["size"]["limit"], 512, "{real_message}");
+        assert_eq!(violation["size"]["unit"], "elements", "{real_message}");
+        assert_eq!(violation["size"]["at_least"], true, "{real_message}");
+        set_current(None);
+    }
 }
 
 /// Issue #1098 review fix 2 (blocker 2): another session on another thread cannot

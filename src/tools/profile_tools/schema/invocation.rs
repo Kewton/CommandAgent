@@ -46,8 +46,9 @@ pub(crate) struct Shared {
     receipts: Mutex<Vec<Receipt>>,
     /// Which reply of the model this session is on.
     reply: AtomicU64,
-    /// The typed sizes a validator rendered, waiting for the tool message that
-    /// receives the same text. Per session, never process-wide (Issue #1098).
+    /// The typed sizes a validator rendered, keyed by the tool call that produced
+    /// them, waiting for the tool message of that same call. Per session, never
+    /// process-wide (Issue #1098).
     typed: Mutex<Vec<(String, Vec<Option<SizeDetail>>)>>,
 }
 
@@ -79,27 +80,34 @@ impl Shared {
             .clear();
     }
 
-    /// Remembers the typed sizes of a refusal the validator just rendered.
-    fn remember_typed(&self, text: &str, violations: &[Violation]) {
+    /// Remembers the typed sizes of a refusal the validator just rendered, keyed by
+    /// the call whose raw text was refused. A refusal with no call id (the
+    /// before-execution path) is kept unkeyed and so is never handed to a message
+    /// (Issue #1098).
+    fn remember_typed(&self, call_id: Option<&str>, violations: &[Violation]) {
         let sizes = validate::sized(violations);
         if !sizes.iter().any(Option::is_some) {
             return;
         }
         let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        typed.push((text.to_string(), sizes));
+        typed.push(match call_id {
+            Some(call_id) => (key_of(call_id), sizes),
+            None => (String::new(), sizes),
+        });
         while typed.len() > 32 {
             typed.remove(0);
         }
     }
 
-    /// Takes the typed sizes of the refusal this session rendered, when the tool
-    /// message carries its text. Only the validator path remembers one, and it is
-    /// removed here, so an ordinary output never matches (Issue #1098).
-    fn take_typed(&self, content: &str) -> Option<Vec<Option<SizeDetail>>> {
+    /// Takes the typed sizes recorded for this exact call. A copied refusal text or
+    /// another call's refusal carries a different key, so it takes nothing
+    /// (Issue #1098).
+    fn take_typed(&self, key: &str) -> Option<Vec<Option<SizeDetail>>> {
+        if key.is_empty() {
+            return None;
+        }
         let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        let position = typed
-            .iter()
-            .position(|(text, _)| content.contains(text.as_str()))?;
+        let position = typed.iter().position(|(held, _)| held == key)?;
         Some(typed.remove(position).1)
     }
 }
@@ -199,7 +207,7 @@ impl SchemaGuard {
         validate::validate(self.adoption.schema(), arguments).map_err(|violations| {
             let data = validate::render(STAGE_EXECUTION, &violations);
             if session {
-                self.shared.remember_typed(&data, &violations);
+                self.shared.remember_typed(None, &violations);
             }
             anyhow::Error::new(ProfileToolRefusal::new(RefusalKind::SchemaViolation, data))
         })
@@ -209,7 +217,7 @@ impl SchemaGuard {
     /// execution attempt will meet. A refused call stays visible to the loop as an
     /// empty object, because the raw text is not valid data. The flag says whether the
     /// call was accepted here, as the receipt records it.
-    fn receive(&self, raw: Result<&str, &'static str>) -> (Value, bool) {
+    fn receive(&self, raw: Result<&str, &'static str>, call_id: &str) -> (Value, bool) {
         let outcome = raw
             .map_err(|code| vec![violation(code)])
             .and_then(|raw| {
@@ -219,7 +227,7 @@ impl SchemaGuard {
             .and_then(|value| validate::validate(self.adoption.schema(), &value).map(|()| value))
             .map_err(|violations| {
                 let data = validate::render(STAGE_NATIVE, &violations);
-                self.shared.remember_typed(&data, &violations);
+                self.shared.remember_typed(Some(call_id), &violations);
                 data
             });
         let arguments = outcome
@@ -343,12 +351,19 @@ fn with_current<T>(read: impl FnOnce(&ReceiveState) -> Option<T>) -> Option<T> {
     CURRENT.with(|current| current.borrow().as_deref().and_then(read))
 }
 
-/// Takes the typed sizes of the refusal this session rendered, when the tool
-/// message carries its text. Only the validator path remembers one, and the
-/// session's own state is consulted, so a copied text from another session or an
-/// ordinary output never matches (Issue #1098).
-pub(crate) fn take_typed(content: &str) -> Option<Vec<Option<SizeDetail>>> {
-    with_current(|state| state.shared.take_typed(content))
+/// The key a call id is held under, kept separate from raw ids so an empty id
+/// never matches the unkeyed before-execution refusal (Issue #1098).
+pub(crate) fn key_of(call_id: &str) -> String {
+    format!("call\u{1f}{call_id}")
+}
+
+/// Takes the typed sizes of the refusal this session recorded for `call_id`. The
+/// sizes are keyed by the call whose own raw text was refused, so another call's
+/// output or an ordinary output that copies a refusal's text carries a different
+/// key and takes nothing (Issue #1098).
+pub(crate) fn take_typed(call_id: &str) -> Option<Vec<Option<SizeDetail>>> {
+    let key = key_of(call_id);
+    with_current(|state| state.shared.take_typed(&key))
 }
 
 /// Holds a session's state on its thread, and puts the previous one back. With a stage set,
@@ -528,10 +543,11 @@ pub(crate) fn receive_native_judged(
         Some(Some(raw)) => Ok(raw),
         _ => Err("malformed_json"),
     };
-    let (arguments, accepted) = guard.receive(raw);
+    let id = id();
+    let (arguments, accepted) = guard.receive(raw, &id);
     Some((
         ToolCall {
-            id: id(),
+            id,
             name: name.to_string(),
             arguments,
         },
