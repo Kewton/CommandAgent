@@ -1009,11 +1009,23 @@ mod tests {
         // The six names are fixed schema keys only, never fixed identifiers: a
         // configuration value equal to one of them is an ordinary value, not a
         // reserved word, so it must still be masked (Issue #1103 (5), #1096).
-        // Each is registered as a plain value and as a credential, then written
-        // through the real event writer and read back from the JSONL.
-        crate::sensitive_data::reset_scopes_for_tests();
+        //
+        // This test touches only its own thread's current scope. It never calls
+        // `install_scope` and never clears the process registry, so a scope a
+        // concurrent test installed — keyed by that test's own path — is left
+        // alone. Its own writes go to its own temporary JSONL.
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
+        let previous = crate::sensitive_data::current();
+
+        // A scope another caller installed, keyed by its own path, before this
+        // test runs — what a concurrent test's own `install_scope` leaves in the
+        // process registry. It is not this test's to clear.
+        let neighbor = dir.path().join("neighbor");
+        let mut sentinel = crate::sensitive_data::SecretCatalog::new();
+        sentinel.register("sentinel-value-1103");
+        crate::sensitive_data::install_scope(sentinel, Some(&neighbor), None);
+
         for name in [
             "reasoning_replay_blocks",
             "reasoning_replay_dropped_blocks",
@@ -1022,49 +1034,77 @@ mod tests {
             "reasoning_replay_send_dropped_types",
             "reasoning_replay_unsaved_blocks",
         ] {
-            // A plain value of the same string is accepted, and a forced
-            // credential of the same string is accepted too: neither is refused,
-            // and neither may exempt the field from the scrub.
-            let mut catalog = crate::sensitive_data::SecretCatalog::new();
-            catalog
-                .register_plain(name)
-                .expect("a schema key is not a reserved identifier");
-            catalog.register(name);
-            crate::sensitive_data::install_scope(catalog, None, Some(&events));
+            // A plain value of the same string and a forced credential of the
+            // same string are tried in their own catalogs, so neither can hide
+            // the other's failure. Neither may exempt the field from the scrub.
+            for forced in [false, true] {
+                let mut catalog = crate::sensitive_data::SecretCatalog::new();
+                if forced {
+                    catalog.register(name);
+                } else {
+                    catalog
+                        .register_plain(name)
+                        .expect("not a reserved identifier");
+                }
+                // Only this thread's current scope; the registry is untouched.
+                crate::sensitive_data::set_current(Some(
+                    crate::sensitive_data::RedactionContext::from_catalog(catalog),
+                ));
 
-            let path = events.clone();
-            crate::eval_events::emit(
-                Some(&path),
-                serde_json::json!({
-                    "event": "provider_request",
-                    name: 7,
-                    "other_field": name,
-                    "array": [name],
-                    "free_text": format!("echo {name}"),
-                    "action": name,
-                }),
-            );
-            crate::sensitive_data::reset_scopes_for_tests();
+                crate::eval_events::emit(
+                    Some(&events),
+                    serde_json::json!({
+                        "event": "provider_request",
+                        name: 7,
+                        "other_field": name,
+                        "array": [name],
+                        "free_text": format!("echo {name}"),
+                        "action": name,
+                    }),
+                );
 
-            let line = std::fs::read_to_string(&events)
-                .unwrap_or_default()
-                .lines()
-                .last()
-                .map(|line| serde_json::from_str::<Value>(line).unwrap())
-                .expect("an event line");
-            // The field keeps its name and its number.
-            assert_eq!(line[name], 7, "{name} keeps its name");
-            // The same string, in a value, an array element, free text, and an
-            // existing fixed field's value, still scrubs. Only the field's own
-            // name may remain; every value that held the string is masked.
-            assert_eq!(line["other_field"], "<redacted>", "{name} in a value");
-            assert_eq!(line["array"][0], "<redacted>", "{name} in an array element");
-            assert_eq!(
-                line["free_text"], "echo <redacted>",
-                "{name} is masked inside free text"
-            );
-            assert_eq!(line["action"], "<redacted>", "{name} in an existing field");
+                let line = std::fs::read_to_string(&events)
+                    .unwrap_or_default()
+                    .lines()
+                    .last()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .expect("an event line");
+                let why = if forced { "forced" } else { "plain" };
+                // The field keeps its name and its number.
+                assert_eq!(line[name], 7, "{name} ({why}) keeps its name");
+                // The same string, in a value, an array element, free text, and
+                // an existing fixed field's value, still scrubs. Only the field's
+                // own name may remain; every value that held the string is masked.
+                assert_eq!(
+                    line["other_field"], "<redacted>",
+                    "{name} ({why}) in a value"
+                );
+                assert_eq!(
+                    line["array"][0], "<redacted>",
+                    "{name} ({why}) in an array element"
+                );
+                assert_eq!(
+                    line["free_text"], "echo <redacted>",
+                    "{name} ({why}) is masked inside free text"
+                );
+                assert_eq!(
+                    line["action"], "<redacted>",
+                    "{name} ({why}) in an existing field"
+                );
+            }
         }
+
+        // The other caller's scope is still registered for its own path, and its
+        // value still masks. A test that cleared the whole process registry would
+        // have lost it here, un-masking a concurrent run's value.
+        let still = crate::sensitive_data::active_for(Some(&neighbor))
+            .expect("the neighbor's scope survived this test");
+        assert_eq!(
+            still.scrub_text("echo sentinel-value-1103"),
+            "echo <redacted>"
+        );
+        // This test restores only the thread-local scope it found.
+        crate::sensitive_data::set_current(previous);
     }
 
     #[test]
