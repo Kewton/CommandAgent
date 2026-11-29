@@ -1006,9 +1006,12 @@ mod tests {
 
     #[test]
     fn the_six_field_names_keep_their_names_and_their_values_still_scrub() {
-        // The six names are fixed schema keys only, never fixed identifiers: a
-        // configuration value equal to one of them is an ordinary value, not a
+        // The six names are per-event schema keys only, never fixed identifiers:
+        // a configuration value equal to one of them is an ordinary value, not a
         // reserved word, so it must still be masked (Issue #1103 (5), #1096).
+        // Each name is protected only in the event that owns it (Issue #1128):
+        // the three reply-time counts in `provider_response`, the three
+        // send-time counts in `provider_request`.
         //
         // This test is self-contained on its own thread: it sets only the
         // thread-local current scope, writes to its own temporary JSONL, and
@@ -1019,13 +1022,13 @@ mod tests {
         let events = dir.path().join("events.jsonl");
         let previous = crate::sensitive_data::current();
 
-        for name in [
-            "reasoning_replay_blocks",
-            "reasoning_replay_dropped_blocks",
-            "reasoning_replay_dropped_types",
-            "reasoning_replay_send_dropped_blocks",
-            "reasoning_replay_send_dropped_types",
-            "reasoning_replay_unsaved_blocks",
+        for (event, name) in [
+            ("provider_response", "reasoning_replay_blocks"),
+            ("provider_response", "reasoning_replay_dropped_blocks"),
+            ("provider_response", "reasoning_replay_dropped_types"),
+            ("provider_request", "reasoning_replay_send_dropped_blocks"),
+            ("provider_request", "reasoning_replay_send_dropped_types"),
+            ("provider_request", "reasoning_replay_unsaved_blocks"),
         ] {
             // The plain registration and the forced registration are tried in
             // their own catalogs, so one cannot hide the other's failure.
@@ -1046,7 +1049,7 @@ mod tests {
                 crate::eval_events::emit(
                     Some(&events),
                     serde_json::json!({
-                        "event": "provider_request",
+                        "event": event,
                         name: 7,
                         "other_field": name,
                         "array": [name],
