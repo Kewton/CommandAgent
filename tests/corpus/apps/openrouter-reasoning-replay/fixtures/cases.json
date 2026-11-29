@@ -109,5 +109,16 @@
   "raw_block": {
     "note": "A block written non-canonically on purpose (spacing, key order, an escape), to prove the replay sends the received bytes, not a re-serialization.",
     "json": "{ \"text\" : \"synthetic raw\\u0021\", \"type\" : \"reasoning.text\", \"format\" : \"unknown\" }"
+  },
+  "run_budget": {
+    "note": "Issue #1124: under a v1 provider-billed wallet the same block replays byte-for-byte. The ledger's body_sha256 is the SHA-256 of the posted body and input_bound is its byte count plus the policy's overhead, so the reserved bytes, the sent bytes, and the digest are one body. Replay off keeps the body without any reasoning member, byte-for-byte what the same turn sent before this change. Served by a loopback stand-in on 127.0.0.1; no case reaches a real provider.",
+    "test_file": "tests/compatible_reasoning_replay_run_budget.rs",
+    "wallet_protocol": "run-budget.policy/v1",
+    "ledger_field": "body_sha256",
+    "bound_field": "input_bound",
+    "input_overhead": 4,
+    "replayed": 1,
+    "sent_back": true,
+    "replay_off_sent_back": false
   }
 }
