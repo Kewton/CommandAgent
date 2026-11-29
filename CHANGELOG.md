@@ -8,12 +8,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-29
+
+### Added
+
+- Replay compatible reasoning (`reasoning_details`, `reasoning`,
+  `reasoning_content`) on the `openai-compatible` Chat Completions client
+  during tool loops, opt-in with `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1`.
+  With the variable unset the request body is unchanged. Replay together with
+  a run budget stops with an explicit error for now (#1103; follow-up #1124).
+- Record the provider's own finish reason as `provider_finish_reason` in
+  `provider_turn_duration` for Chat Completions, Responses and LM Studio; the
+  field is left out when the provider returns none (#1104).
+- Report the limit and the measured count when a profile tool's arguments are
+  refused for size (`too_many_elements`, `arguments_too_deep`,
+  `arguments_too_large`). Limits and refusal codes are unchanged (#1087).
+
 ### Fixed
 
+- Compaction at the four-message floor removes a removable protected run
+  instead of sending over budget, and records `compaction_over_budget`
+  (numbers only) when the request stays over budget (#1096).
+- Compaction removes a single-call reply together with its unprotected output
+  instead of one message at a time (#1097).
 - Refuse exactly 512 raw JSON values followed by a trailing comma at the end of
   input, or before a closing `]`, as `malformed_json` instead of
   `too_many_elements`. The same input before a closing `}` inside an object was
   already `malformed_json` and is now pinned by a test (#1099).
+- At the element limit, count a number by its JSON lexical form, so a valid
+  token outside the `serde_json` range (for example `1e400`) is counted (#1100).
+- At the element limit, count only a complete value: an opening bracket alone
+  or an undelimited scalar (`nullx`, `0x`) is no longer counted (#1101).
 
 ## [0.1.1] - 2026-11-27
 
