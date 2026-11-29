@@ -354,13 +354,13 @@ impl Scenario {
     /// A workspace root whose canonical length is fixed regardless of the host.
     ///
     /// A tool result records the path it acted on (`wrote <root>/greeting.txt`), so the root's
-    /// length feeds the compaction budget. A temp dir is a different length on macOS (below the
-    /// symlinked `/var`…, canonicalized to `/private/var/…`) and on Linux (`/tmp/…`), which moves
-    /// a turn across the 240-character budget of the compaction rows and changes whether the
-    /// over-budget event fires. The row's canonical root is padded up to [`FIXED_ROOT_LEN`] with
-    /// nested subdirectories (every host's temp dir is shorter than that) so the history's byte
-    /// lengths — and so the event sequence — are the same everywhere. The comparison against the
-    /// golden is not loosened.
+    /// length feeds the compaction budget and the 500-character snippet. A temp dir is a
+    /// different length on macOS (below the symlinked `/var`…, canonicalized to
+    /// `/private/var/…`) and on Linux (`/tmp/…`), which moves a turn across the 240-character
+    /// budget of the compaction rows and changes whether the over-budget event fires. The row's
+    /// canonical root is padded up to [`FIXED_ROOT_LEN`] with nested subdirectories when the
+    /// base is shorter, so the history's byte lengths — and so the event sequence — are the same
+    /// everywhere. The comparison against the golden is not loosened.
     fn fixed_length_root(&self, dir: &Path) -> PathBuf {
         let mut root = dir.canonicalize().unwrap();
         while root.as_os_str().len() < FIXED_ROOT_LEN {
@@ -401,9 +401,12 @@ impl Scenario {
         adjust: impl FnOnce(ScriptedClient) -> ScriptedClient,
         earlier: Option<SessionSnapshot>,
     ) -> Trace {
-        let dir = tempfile::tempdir().unwrap();
-        // macOS hands out temp dirs below a symlinked /var; use the canonical
-        // path so the workspace root is the same kind of path as on Linux.
+        // The workspace root must not depend on `TMPDIR`: a very long temp path would push
+        // the root itself past the 500-character tool-history snippet, which would drop the
+        // path from `wrote <root>/greeting.txt` and change the golden digests. Integration
+        // tests get `CARGO_TARGET_TMPDIR` below the cargo target directory, so the root is
+        // fixed per checkout instead of following the caller's `TMPDIR`.
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let root = self.fixed_length_root(dir.path());
         for (path, content) in &self.seed {
             let target = root.join(path);
