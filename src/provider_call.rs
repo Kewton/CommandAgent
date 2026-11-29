@@ -945,25 +945,11 @@ fn scrub_conversation(
             call.id = context.scrub_text(&call.id);
             context.scrub_value_free(&mut call.arguments);
         }
-        drop_changed_reasoning(context, message);
+        // Issue #1103: a replayed reasoning block is opaque and is never
+        // rewritten here. The single send-time exclusion happens where the body
+        // is assembled (the client's own send path), so a block a registered
+        // value would change is dropped there, whole, and counted once.
     }
-}
-
-/// Issue #1103: a replayed reasoning block is opaque and must be sent exactly as the provider sent
-/// it. A block the existing free-value scrub would rewrite cannot be sent edited, so it is dropped
-/// from the outgoing copy instead; the carried block itself is never scrubbed into a marker. This
-/// runs on every send, so a value registered after the reply was parsed still drops its block
-/// (the parse-time record does not see such a value; the send-time drop is recorded on its own
-/// `provider_response` fields).
-fn drop_changed_reasoning(
-    context: &crate::sensitive_data::RedactionContext,
-    message: &mut ConversationMessage,
-) {
-    if message.reasoning.is_empty() {
-        return;
-    }
-    let scrub = |value: &mut serde_json::Value| context.scrub_value_free(value);
-    message.reasoning = crate::providers::reasoning_replay::scrub_carry(&message.reasoning, &scrub);
 }
 
 /// Scrub the tool schema copy sent with a provider request. `kind` and

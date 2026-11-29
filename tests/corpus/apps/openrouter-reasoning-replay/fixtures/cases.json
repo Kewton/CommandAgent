@@ -6,7 +6,8 @@
     "reasoning_replay_dropped_blocks",
     "reasoning_replay_dropped_types",
     "reasoning_replay_send_dropped_blocks",
-    "reasoning_replay_send_dropped_types"
+    "reasoning_replay_send_dropped_types",
+    "reasoning_replay_unsaved_blocks"
   ],
   "provider": "openai-compatible",
   "api": "chat_completions",

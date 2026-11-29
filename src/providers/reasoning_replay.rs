@@ -112,21 +112,41 @@ impl RawBlock {
         serde_json::from_str(&self.0).ok()
     }
 
-    /// The block's `type`, mapped to a known type or [`UNKNOWN_TYPE`].
-    fn counted_type(&self) -> String {
-        self.decoded()
+    /// The block's `type`, as a known name or [`UNKNOWN_TYPE`]. A type this module
+    /// does not know, and a known name that a registered value would rewrite, are
+    /// both `unknown`, so a free-form type and a secret that happens to equal a
+    /// known name never appear in evidence.
+    fn counted_type(&self, scrub: &dyn Fn(&mut Value)) -> String {
+        let Some(kind) = self
+            .decoded()
             .as_ref()
             .and_then(|value| value.get("type"))
             .and_then(Value::as_str)
-            .filter(|kind| KNOWN_TYPES.contains(kind))
-            .unwrap_or(UNKNOWN_TYPE)
-            .to_string()
+            .map(str::to_string)
+        else {
+            return UNKNOWN_TYPE.to_string();
+        };
+        if !KNOWN_TYPES.contains(&kind.as_str()) {
+            return UNKNOWN_TYPE.to_string();
+        }
+        let mut probe = Value::String(kind.clone());
+        scrub(&mut probe);
+        if probe != Value::String(kind.clone()) {
+            return UNKNOWN_TYPE.to_string();
+        }
+        kind
     }
 
     /// Whether the existing free-value scrub would rewrite any key or string of
     /// this block. Only then is it dropped; the decoded value is a probe and is
     /// discarded, so the raw text sent back is always the text received.
     fn would_be_scrubbed(&self, scrub: &dyn Fn(&mut Value)) -> bool {
+        // A block that repeats a member name is dropped whole: a strict decode
+        // keeps only the last value, so a secret in the earlier one would be
+        // scrubbed out of view and then sent in the raw text.
+        if has_duplicate_keys(&self.0) {
+            return true;
+        }
         let Some(decoded) = self.decoded() else {
             return true;
         };
@@ -151,7 +171,11 @@ impl ReasoningCarry {
     pub fn bytes(&self) -> usize {
         match &self.shape {
             Some(ReasoningShape::Details(blocks)) => blocks.iter().map(|block| block.0.len()).sum(),
-            Some(ReasoningShape::Text { text, .. }) => text.len(),
+            // Counted as the JSON text that is sent, so a quote or escape counts
+            // what the request carries rather than the bare string.
+            Some(ReasoningShape::Text { text, .. }) => {
+                serde_json::to_string(text).map_or(text.len(), |json| json.len())
+            }
             None => 0,
         }
     }
@@ -170,24 +194,22 @@ pub(crate) fn carry_from_body(body: &str) -> ReasoningCarry {
     };
     // `reasoning_details`: the raw array text, split into its element texts.
     if let Some(details) = raw_member(&message, DETAILS_KEY) {
-        let details = details.get();
-        let trimmed = details.trim();
-        if let Some(inner) = trimmed
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-        {
-            let blocks = split_raw_array(inner)
-                .into_iter()
-                .filter_map(|text| RawBlock::from_json_text(text.trim()))
-                .collect::<Vec<_>>();
-            return if blocks.is_empty() {
-                ReasoningCarry::default()
-            } else {
-                ReasoningCarry {
-                    shape: Some(ReasoningShape::Details(blocks)),
-                }
-            };
-        }
+        // The member is present: it decides, and an empty array, `null`, or any
+        // other shape is no reasoning. It never falls back to a string member.
+        let Some(inner) = array_inner(details.get()) else {
+            return ReasoningCarry::default();
+        };
+        let blocks = split_raw_array(inner)
+            .into_iter()
+            .filter_map(|text| RawBlock::from_json_text(text.trim()))
+            .collect::<Vec<_>>();
+        return if blocks.is_empty() {
+            ReasoningCarry::default()
+        } else {
+            ReasoningCarry {
+                shape: Some(ReasoningShape::Details(blocks)),
+            }
+        };
     }
     // Absent `reasoning_details`: a bare string under its own member name.
     let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -274,6 +296,36 @@ fn raw_member(object: &RawValue, key: &str) -> Option<Box<RawValue>> {
     match members.get(key) {
         Member::Once(value) => Some(RawValue::from_string(value.get().to_string()).ok()?),
         Member::Absent | Member::Repeated => None,
+    }
+}
+
+/// Whether any object anywhere in `text` repeats a member name. A strict decode
+/// keeps only the last value, so a repeated name is a place a value the scrub
+/// checked can differ from the raw text that would be sent; such a block is
+/// dropped whole on both boundaries.
+fn has_duplicate_keys(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        let Ok(members) = serde_json::from_str::<Members<'_>>(trimmed) else {
+            return true;
+        };
+        let mut names = members
+            .0
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return true;
+        }
+        return members
+            .0
+            .iter()
+            .any(|(_, value)| has_duplicate_keys(value.get()));
+    }
+    match array_inner(trimmed) {
+        Some(inner) => split_raw_array(inner).into_iter().any(has_duplicate_keys),
+        None => false,
     }
 }
 
@@ -381,7 +433,7 @@ pub(crate) fn without_scrubbed_blocks(
             let mut dropped = Vec::new();
             for block in blocks {
                 if block.would_be_scrubbed(scrub) {
-                    dropped.push(block.counted_type());
+                    dropped.push(block.counted_type(scrub));
                 } else {
                     kept.push(block.clone());
                 }
@@ -411,12 +463,6 @@ impl ReasoningShape {
     }
 }
 
-/// The carry with the blocks the scrub would change removed. The send path
-/// uses this so a block dropped there can never be sent edited.
-pub(crate) fn scrub_carry(carry: &ReasoningCarry, scrub: &dyn Fn(&mut Value)) -> ReasoningCarry {
-    without_scrubbed_blocks(carry, scrub).0
-}
-
 /// A body whose `messages` are pre-rendered, so a message carrying raw blocks
 /// keeps their exact bytes. Every other member serializes as usual.
 #[derive(Serialize)]
@@ -430,10 +476,22 @@ struct SplicedBody<'a> {
 /// the exact text received; a message without a carry renders exactly as the
 /// plain serializer would. `None` when no message carries anything, which is
 /// how the caller keeps the untouched body for the off case.
-pub(crate) fn splice_reasoning(
+///
+/// Every member of `body` but `messages` is copied as it is, and exactly one
+/// `messages` array is written: the original one is never left beside the new
+/// one, so the body holds one messages member, not two.
+/// The body with each message's carry spliced in by its raw text, only when
+/// `own_replay`: unless the client sending this body replays for its own role,
+/// no carry goes out, whatever an earlier client's history holds (Issue #1103
+/// (1)). With `false` the body is untouched, and `None` is returned.
+pub(crate) fn splice_reasoning_when(
     body: &Value,
     messages: &[crate::state::ConversationMessage],
+    own_replay: bool,
 ) -> Option<Vec<u8>> {
+    if !own_replay {
+        return None;
+    }
     let mut rendered = Vec::with_capacity(messages.len());
     let mut any = false;
     for (index, message) in messages.iter().enumerate() {
@@ -449,8 +507,10 @@ pub(crate) fn splice_reasoning(
     if !any {
         return None;
     }
+    let mut other = body.as_object()?.clone();
+    other.remove("messages");
     serde_json::to_vec(&SplicedBody {
-        other: body.as_object()?,
+        other: &other,
         messages: rendered,
     })
     .ok()
@@ -530,12 +590,27 @@ impl ReplayRecord {
         map
     }
 
-    /// The additive `provider_request` fields of a send-time drop: counts and
-    /// counted types only, so a value registered between parse and send is
-    /// still visible.
-    pub(crate) fn send_additions(&self) -> Map<String, Value> {
+    /// The additive `provider_request` fields of a send: the blocks a send-time
+    /// drop removed, and the blocks a loaded session could not replay. Counts
+    /// and counted types only. Both pairs of fields are always written, even at
+    /// zero, so a reader can tell "none" from "this build did not say".
+    pub(crate) fn send_additions(&self, unsaved_blocks: usize) -> Map<String, Value> {
         let mut map = Map::new();
-        if self.dropped_blocks == 0 {
+        map.insert(
+            "reasoning_replay_send_dropped_blocks".to_string(),
+            Value::from(self.dropped_blocks),
+        );
+        map.insert(
+            "reasoning_replay_send_dropped_types".to_string(),
+            Value::from(self.dropped_types.clone()),
+        );
+        map.insert(
+            "reasoning_replay_unsaved_blocks".to_string(),
+            Value::from(unsaved_blocks),
+        );
+        if self.dropped_blocks == 0 && unsaved_blocks == 0 {
+            // Nothing was dropped and nothing was lost: the two pairs above are
+            // the zeros, so no other field is added.
             return map;
         }
         map.insert(
@@ -655,11 +730,26 @@ mod tests {
                 }),
                 "{key}"
             );
-            assert_eq!(carry.bytes(), "the string".len());
+            // Counted as the JSON text that is sent, so a quote or escape counts
+            // what the request carries.
+            assert_eq!(
+                carry.bytes(),
+                serde_json::to_string("the string").unwrap().len()
+            );
         }
         assert!(carry_from_message(&json!({"reasoning": ""})).is_empty());
         assert!(carry_from_body("not json").is_empty());
         assert!(carry_from_body(r#"{"choices":[]}"#).is_empty());
+    }
+
+    #[test]
+    fn a_quoted_fallback_string_counts_its_encoded_length() {
+        let carry = carry_from_message(&json!({"reasoning": "say \"hi\""}));
+        assert_eq!(
+            carry.bytes(),
+            serde_json::to_string("say \"hi\"").unwrap().len()
+        );
+        assert!(carry.bytes() > "say \"hi\"".len());
     }
 
     #[test]
@@ -699,7 +789,7 @@ mod tests {
         };
         let plain = json!({"role": "assistant", "content": "c"});
         let body = json!({"model": "m", "messages": [plain]});
-        let bytes = splice_reasoning(&body, &[message(carry)]).expect("a carry");
+        let bytes = splice_reasoning_when(&body, &[message(carry)], true).expect("a carry");
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains(raw), "the block is sent as received: {text}");
         let parsed: Value = serde_json::from_str(&text).unwrap();
@@ -716,7 +806,9 @@ mod tests {
             }),
         };
         let body = json!({"messages": [{"role": "assistant", "content": "c"}]});
-        let text = String::from_utf8(splice_reasoning(&body, &[message(carry)]).unwrap()).unwrap();
+        let text =
+            String::from_utf8(splice_reasoning_when(&body, &[message(carry)], true).unwrap())
+                .unwrap();
         let parsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed["messages"][0]["reasoning_content"], "think");
         assert!(parsed["messages"][0].get(DETAILS_KEY).is_none());
@@ -726,7 +818,12 @@ mod tests {
     fn a_body_without_a_carry_is_not_spliced() {
         let body = json!({"model": "m", "messages": [{"role": "user", "content": "hello"}]});
         assert!(
-            splice_reasoning(&body, &[crate::state::ConversationMessage::user("hello")]).is_none()
+            splice_reasoning_when(
+                &body,
+                &[crate::state::ConversationMessage::user("hello")],
+                true
+            )
+            .is_none()
         );
     }
 
@@ -747,6 +844,72 @@ mod tests {
         let (kept, record) = ReplayRecord::of_scrubbed(&carry, &scrub);
         assert!(kept.is_empty(), "the block is dropped");
         assert_eq!(record.dropped_blocks, 1);
+    }
+
+    #[test]
+    fn a_repeated_member_name_drops_the_block_whole() {
+        // A strict decode keeps the last `text`; the secret sits in the first, so
+        // the decoded probe would look clean while the raw text still carried it.
+        let raw = r#"{"type":"reasoning.text","text":"fake-reasoning-secret-1103","text":"safe"}"#;
+        let carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(raw).unwrap(),
+            ])),
+        };
+        let scrub = |value: &mut Value| {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog.register("fake-reasoning-secret-1103");
+            catalog.scrub_value_free(value);
+        };
+        let (kept, record) = ReplayRecord::of_scrubbed(&carry, &scrub);
+        assert!(kept.is_empty(), "a repeated key drops the block whole");
+        assert_eq!(record.dropped_blocks, 1);
+        assert_eq!(record.dropped_types, vec!["reasoning.text"]);
+    }
+
+    #[test]
+    fn a_known_type_that_a_value_would_rewrite_is_unknown() {
+        let raw = r#"{"type":"reasoning.text","text":"safe"}"#;
+        let carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(raw).unwrap(),
+            ])),
+        };
+        // A value equal to the type name itself: the name must not surface.
+        let scrub = |value: &mut Value| {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog.register("reasoning.text");
+            catalog.scrub_value_free(value);
+        };
+        let (_, record) = ReplayRecord::of_scrubbed(&carry, &scrub);
+        assert_eq!(record.dropped_types, vec![UNKNOWN_TYPE]);
+        assert!(!format!("{record:?}").contains("redacted"));
+        assert!(!format!("{record:?}").contains("reasoning.text"));
+    }
+
+    #[test]
+    fn a_present_but_null_details_does_not_fall_back() {
+        let carry = carry_from_body(
+            r#"{"choices":[{"message":{"reasoning_details":null,"reasoning":"r"}}]}"#,
+        );
+        assert!(carry.is_empty(), "{carry:?}");
+    }
+
+    #[test]
+    fn the_splice_writes_one_messages_member() {
+        let raw = r#"{"type":"reasoning.text","text":"t"}"#;
+        let carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(raw).unwrap(),
+            ])),
+        };
+        let body = json!({"model": "m", "messages": [{"role": "assistant", "content": "c"}]});
+        let text =
+            String::from_utf8(splice_reasoning_when(&body, &[message(carry)], true).unwrap())
+                .unwrap();
+        assert_eq!(text.matches("\"messages\"").count(), 1, "{text}");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["messages"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -773,12 +936,22 @@ mod tests {
             dropped_blocks: 1,
             dropped_types: vec![UNKNOWN_TYPE.to_string()],
         };
-        let additions = sent.send_additions();
+        let additions = sent.send_additions(0);
         assert_eq!(additions["reasoning_replay_send_dropped_blocks"], 1);
         assert_eq!(
             additions["reasoning_replay_send_dropped_types"],
             json!([UNKNOWN_TYPE])
         );
-        assert!(ReplayRecord::default().send_additions().is_empty());
+        // Both pairs are always written so a zero is a fact, not an omission.
+        let none = ReplayRecord::default().send_additions(0);
+        assert_eq!(none["reasoning_replay_send_dropped_blocks"], 0);
+        assert_eq!(none["reasoning_replay_unsaved_blocks"], 0);
+        assert_eq!(none["reasoning_replay_send_dropped_types"], json!([]));
+
+        // A loaded session's unreplayable count is reported with the send, never
+        // its text.
+        let loaded = ReplayRecord::default().send_additions(3);
+        assert_eq!(loaded["reasoning_replay_unsaved_blocks"], 3);
+        assert!(loaded.contains_key("reasoning_replay_send_dropped_blocks"));
     }
 }

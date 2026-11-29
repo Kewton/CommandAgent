@@ -266,10 +266,11 @@ Scope:
 - Replay reads `choices[0].message.reasoning_details` when the reply carries
   it, otherwise a `reasoning` or `reasoning_content` string. An array is
   replayed block for block, in the same order and as the exact JSON bytes
-  received (key order, whitespace, and escapes survive). A bare string is
-  returned under the same member name it arrived by; an empty
-  `reasoning_details` array sends nothing back and does not fall back to a
-  string. Blocks are never edited and never rendered as content.
+  received (key order, whitespace, and escapes survive), and the request holds
+  exactly one `messages` array. A bare string is returned under the same member
+  name it arrived by. When `reasoning_details` is present it decides: an empty
+  array, `null`, or any other shape sends nothing back and does not fall back to
+  a string member. Blocks are never edited and never rendered as content.
 - It applies to **Chat Completions only**. The Responses path is unaffected.
 - Each turn is **non-streaming**, like every other turn of this transport.
 
@@ -288,12 +289,19 @@ so a value registered between the two also drops its block. The reply's
 `reasoning_replay_dropped_types`; a block dropped only at send time is recorded
 on that request's `provider_request` event as
 `reasoning_replay_send_dropped_blocks` and `reasoning_replay_send_dropped_types`.
-Dropped types are always a known type or the fixed name `unknown`, never a
-block's own free-form type string, and no reasoning text is recorded.
+Dropped types are always a known type or the fixed name `unknown` — a type
+name a registered value would rewrite is also `unknown` — never a block's own
+free-form type string, and no reasoning text is recorded. A block that repeats a
+member name is dropped whole on both boundaries. Both count and type fields are
+always present on a replaying client's request event, even at zero.
 
 A session saves only the number of blocks an assistant message carried
 (`reasoning_unsaved_blocks`), never their text, so a resumed run replays none of
-them. Compaction keeps an assistant message's reasoning with that message's
+them; re-saving a loaded session keeps that count, and the next request reports
+it as `reasoning_replay_unsaved_blocks`. A replay-only client is the one that
+puts these on the wire: handing a replay-on history to a client without replay
+sends no carry at all. The replayed bytes count toward the compaction budget
+as the JSON text that is sent. Compaction keeps an assistant message's reasoning with that message's
 tool calls, and drops them only together.
 
 `commandagent --doctor` reports the requested object, its source preset, and

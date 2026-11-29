@@ -45,6 +45,7 @@ fixtures/cases.json = [
   "\"reasoning_replay_dropped_types\"",
   "\"reasoning_replay_send_dropped_blocks\"",
   "\"reasoning_replay_send_dropped_types\"",
+  "\"reasoning_replay_unsaved_blocks\"",
   "\"default_off_bodies\"",
   "\"written_from\": \"61e590bf\"",
   "\"sent_back\": false",

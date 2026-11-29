@@ -386,6 +386,81 @@ fn a_replay_off_client_never_picks_up_another_clients_carry() {
     assert!(!String::from_utf8_lossy(&requests[2].body).contains("reasoning"));
 }
 
+/// Issue #1103 (1): a replay-on history handed to a replay-off client sends no
+/// reasoning at all — the builder only puts a carry on the wire for a client
+/// that replays for its own role.
+#[test]
+fn a_replay_off_client_sends_nothing_for_a_history_that_carries_reasoning() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![
+        reply_for(
+            true,
+            "call-gate",
+            Some(vec![block("text-no-signature")]),
+            None,
+        ),
+        reply(false, None, None),
+    ]);
+    let config = config_for(server.address, dir.path());
+
+    // A replay-on client builds a message that carries a block.
+    let mut on = client(&config, server.address, true);
+    let (_, carried) = turn(&mut on, &config, &[ConversationMessage::user("inspect")]);
+    assert!(!carried.reasoning.is_empty());
+
+    // That very message goes to a replay-off client: nothing is spliced.
+    let mut off = client(&config, server.address, false);
+    turn(
+        &mut off,
+        &config,
+        &[ConversationMessage::user("inspect"), carried],
+    );
+    let requests = server.finish();
+    assert!(
+        sent_details(&requests[1]).is_empty(),
+        "an off client sends no carry, whatever its history holds"
+    );
+    let body = String::from_utf8(requests[1].body.clone()).unwrap();
+    assert!(!body.contains("reasoning_details"), "{body}");
+    assert!(!body.contains("reasoning_content"), "{body}");
+}
+
+/// Issue #1103 (3): a session saves only the count, and a re-save keeps it, so
+/// a chain of save/load never loses or invents the number of blocks that could
+/// not be replayed.
+#[test]
+fn a_reloaded_session_keeps_its_unreplayable_count_across_a_resave() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::spawn(vec![reply_for(
+        true,
+        "call-resave",
+        Some(vec![block("text-no-signature"), block("encrypted")]),
+        None,
+    )]);
+    let config = config_for(server.address, dir.path());
+    let mut client = client(&config, server.address, true);
+    let (_, stored) = turn(
+        &mut client,
+        &config,
+        &[ConversationMessage::user("inspect")],
+    );
+    server.finish();
+
+    let store = SessionStore::new(dir.path().join("sessions"));
+    let mut session = SessionSnapshot::new();
+    session.messages.push(stored);
+    store.save(&session).unwrap();
+
+    let loaded = store.load(&session.id).unwrap();
+    assert!(loaded.messages[0].reasoning.is_empty());
+    assert_eq!(loaded.messages[0].reasoning_unsaved_blocks, 2);
+
+    // Re-saving the loaded session keeps the count rather than resetting it.
+    store.save(&loaded).unwrap();
+    let again = store.load(&session.id).unwrap();
+    assert_eq!(again.messages[0].reasoning_unsaved_blocks, 2);
+}
+
 /// Issue #1103 (B2): a block is sent as the exact bytes received, not a
 /// re-serialization, so a non-canonical block round-trips unchanged.
 #[test]

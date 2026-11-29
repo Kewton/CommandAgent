@@ -321,12 +321,23 @@ impl LmStudioClient {
         // assembled with the surviving blocks' raw bytes. With no carry this is
         // the untouched body, so the send is what it was.
         let (send_body, send_drop) = self.prepare_reasoning_send(&body, messages);
+        // The send-side exclusion is done here, once, and its count and types
+        // go on this request's event, together with any loaded session's
+        // unreplayable count.
+        let unsaved = messages
+            .iter()
+            .map(|message| message.reasoning_unsaved_blocks)
+            .sum::<usize>();
         self.emit_request_with_additions(
             model,
             "chat_completions",
             tools,
             native_tools_enabled,
-            (send_drop.dropped_blocks > 0).then(|| send_drop.send_additions()),
+            // Only a client that replays says anything, so an off client's
+            // request event is as it was; a replaying one always carries both
+            // pairs (count and types) even at zero.
+            self.replay_reasoning
+                .then(|| send_drop.send_additions(unsaved)),
         );
         let (body, attempt) = self.post_json(
             "/v1/chat/completions",
@@ -393,12 +404,13 @@ impl LmStudioClient {
             message.reasoning = kept;
             scrubbed.push(message);
         }
+        // Only a client that replays for its own role puts a carry on the wire,
+        // so a replay-on history handed to a replay-off client sends nothing.
         // The spliced bytes are sent as they are: decoding them back into a
         // `Value` would re-serialize the blocks and lose their exact text.
-        (
-            super::reasoning_replay::splice_reasoning(body, &scrubbed),
-            record,
-        )
+        let bytes =
+            super::reasoning_replay::splice_reasoning_when(body, &scrubbed, self.replay_reasoning);
+        (bytes, record)
     }
 
     /// Issue #1103: read the reply's own reasoning and hand it, on this thread,

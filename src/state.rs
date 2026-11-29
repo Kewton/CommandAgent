@@ -241,10 +241,14 @@ fn session_file(root: &Path, id: &str) -> PathBuf {
 fn scrubbed_session(session: &SessionSnapshot) -> SessionSnapshot {
     let mut scrubbed = session.clone();
     for message in &mut scrubbed.messages {
-        message.reasoning_unsaved_blocks = message.reasoning.shape.as_ref().map_or(
+        // The count a session keeps is its blocks plus any it already carried as
+        // unsaved, so a message written from one loaded from disk keeps its
+        // count rather than resetting it (Issue #1103 (3)).
+        let now = message.reasoning.shape.as_ref().map_or(
             0,
             crate::providers::reasoning_replay::ReasoningShape::blocks,
         );
+        message.reasoning_unsaved_blocks = message.reasoning_unsaved_blocks.saturating_add(now);
         message.reasoning = Default::default();
     }
     let Some(context) = crate::sensitive_data::current() else {
