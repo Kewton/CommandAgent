@@ -274,16 +274,16 @@ Scope:
 - It applies to **Chat Completions only**. The Responses path is unaffected.
 - Each turn is **non-streaming**, like every other turn of this transport.
 
-Replay and a **provider-billed run budget (wallet)** cannot both be on for this
-route. On the wallet path the request body is re-serialized before it is
-reserved and sent, which would lose a replayed block's exact bytes, so the
-combination is refused at the Chat Completions entry — before the body is built,
-before any reservation, and before any request — with the usual `provider_error`
-event (`error_kind: "unsupported_combination"`,
-`reason: "compatible_reasoning_replay_with_run_budget"`). Unset the replay
-setting or run without a wallet. The one POST site repeats the refusal as a last
-guard, so exact bytes never reach the wire under a wallet
-(`error_kind: "unsupported_combination"`, `reason: "exact_json_with_run_budget"`).
+Replay and a **provider-billed run budget (wallet)** can both be on for this
+route. Under a wallet the body is no longer re-serialized before it is reserved
+and sent: the exact bytes, a replayed block's included, go through
+`BudgetedBody::from_bytes`, so the bytes that are reserved, the bytes that are
+sent, and the ledger's `body_sha256` are one and the same. The reservation's
+`input_bound` counts those bytes, so a replayed block's bytes are inside the
+bound. With replay off, or with no wallet, the request body is byte-for-byte
+what it was before this option existed. (Before Issue #1124 the two were refused
+together with `reason: "compatible_reasoning_replay_with_run_budget"` /
+`reason: "exact_json_with_run_budget"`; those refusals are gone.)
 
 Replay and a reasoning effort are independent: a non-`none` value of
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` (or a preset's value) is sent
