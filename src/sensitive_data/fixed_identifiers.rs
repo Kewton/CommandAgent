@@ -34,30 +34,44 @@ pub const FIXED_SCHEMA_KEYS: &[&str] = &[
     "judgement",
     "direction",
     "action",
-    "reasoning_replay_blocks",
-    "reasoning_replay_dropped_blocks",
-    "reasoning_replay_dropped_types",
-    "reasoning_replay_send_dropped_blocks",
-    "reasoning_replay_send_dropped_types",
-    "reasoning_replay_unsaved_blocks",
 ];
 
 /// Keys whose direct children are themselves a fixed schema (their schema keys
 /// are fixed at depth two). `evidence_envelope` is the real product case.
 pub const FIXED_SCHEMA_CONTAINERS: &[&str] = &["evidence_envelope"];
 
-/// Per-event schema keys (Issue #1106).
+/// Per-event schema keys (Issues #1106, #1128).
 ///
 /// A key listed for an event is protected only in the **root object** of a
 /// record whose `event` names that event: the scrub never renames it and the
 /// strict scrub never refuses it. In another event, in a non-event document,
 /// and in a nested object the key is an ordinary dynamic key — refused by the
 /// strict scrub and projected by the lenient one. This keeps the over-budget
-/// event readable without weakening the scrub for any other JSON.
-pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[(
-    "compaction_over_budget",
-    &["budget_chars", "context_budget", "remaining_chars"],
-)];
+/// event's number keys and the `reasoning_replay_*` field names of
+/// `provider_request` and `provider_response` readable without weakening the
+/// scrub for any other JSON.
+pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
+    (
+        "compaction_over_budget",
+        &["budget_chars", "context_budget", "remaining_chars"],
+    ),
+    (
+        "provider_request",
+        &[
+            "reasoning_replay_send_dropped_blocks",
+            "reasoning_replay_send_dropped_types",
+            "reasoning_replay_unsaved_blocks",
+        ],
+    ),
+    (
+        "provider_response",
+        &[
+            "reasoning_replay_blocks",
+            "reasoning_replay_dropped_blocks",
+            "reasoning_replay_dropped_types",
+        ],
+    ),
+];
 
 /// Whether `key` is part of the root schema of the record whose event is `event`.
 pub fn is_event_schema_key(event: &str, key: &str) -> bool {
@@ -2116,6 +2130,80 @@ mod compaction_over_budget_schema_key_tests {
     #[test]
     fn a_config_value_or_credential_equal_to_a_key_is_still_registered() {
         for key in KEYS {
+            let mut config = SecretCatalog::new();
+            config
+                .register_plain(key)
+                .expect("a config value is not reserved");
+            assert!(config.contains(key), "{key}");
+
+            let mut credential = SecretCatalog::new();
+            credential
+                .register_credential("COMPAT_API_KEY", key)
+                .expect("a schema key is not a reserved identifier");
+            assert!(credential.contains(key), "{key}");
+        }
+    }
+}
+
+/// Issue #1128: the six `reasoning_replay_*` field names are per-event schema keys only. The
+/// reply-time counts belong to `provider_response` and the send-time counts to
+/// `provider_request`; each is protected only in the root of the row that its owner emits. A
+/// config value or credential equal to a name is still registered and masked as a value. Leaving
+/// the names in `FIXED_SCHEMA_KEYS` protected them in every JSON root, which leaked a credential
+/// in a non-event document.
+#[cfg(test)]
+mod reasoning_replay_schema_key_tests {
+    use super::{
+        FIXED_IDENTIFIERS, FIXED_SCHEMA_KEYS, collides_with_fixed_identifier, is_event_schema_key,
+        is_fixed_identifier, is_fixed_schema_key,
+    };
+    use crate::sensitive_data::SecretCatalog;
+
+    const RESPONSE_EVENT: &str = "provider_response";
+    const REQUEST_EVENT: &str = "provider_request";
+    const RESPONSE_KEYS: [&str; 3] = [
+        "reasoning_replay_blocks",
+        "reasoning_replay_dropped_blocks",
+        "reasoning_replay_dropped_types",
+    ];
+    const REQUEST_KEYS: [&str; 3] = [
+        "reasoning_replay_send_dropped_blocks",
+        "reasoning_replay_send_dropped_types",
+        "reasoning_replay_unsaved_blocks",
+    ];
+
+    fn owned() -> impl Iterator<Item = (&'static str, &'static str)> {
+        RESPONSE_KEYS
+            .into_iter()
+            .map(|key| (RESPONSE_EVENT, key))
+            .chain(REQUEST_KEYS.into_iter().map(|key| (REQUEST_EVENT, key)))
+    }
+
+    #[test]
+    fn the_field_names_are_per_event_schema_and_not_fixed_identifiers() {
+        for (event, key) in owned() {
+            assert!(is_event_schema_key(event, key), "{event}.{key}");
+            let other = if event == RESPONSE_EVENT {
+                REQUEST_EVENT
+            } else {
+                RESPONSE_EVENT
+            };
+            assert!(!is_event_schema_key(other, key), "{other}.{key}");
+            assert!(!is_fixed_schema_key(key), "{key}");
+            assert!(!FIXED_SCHEMA_KEYS.contains(&key), "{key}");
+            assert!(!is_fixed_identifier(key), "{key}");
+            assert!(!FIXED_IDENTIFIERS.contains(&key), "{key}");
+            assert!(!collides_with_fixed_identifier(key), "{key}");
+        }
+        // Only the listed names of the listed event are schema.
+        assert!(!is_event_schema_key(RESPONSE_EVENT, "event"));
+        assert!(!is_event_schema_key(RESPONSE_EVENT, "model"));
+        assert!(!is_event_schema_key("run_stop", "reasoning_replay_blocks"));
+    }
+
+    #[test]
+    fn a_config_value_or_credential_equal_to_a_name_is_still_registered() {
+        for (_, key) in owned() {
             let mut config = SecretCatalog::new();
             config
                 .register_plain(key)
