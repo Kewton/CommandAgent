@@ -1010,21 +1010,14 @@ mod tests {
         // configuration value equal to one of them is an ordinary value, not a
         // reserved word, so it must still be masked (Issue #1103 (5), #1096).
         //
-        // This test touches only its own thread's current scope. It never calls
-        // `install_scope` and never clears the process registry, so a scope a
-        // concurrent test installed — keyed by that test's own path — is left
-        // alone. Its own writes go to its own temporary JSONL.
+        // This test is self-contained on its own thread: it sets only the
+        // thread-local current scope, writes to its own temporary JSONL, and
+        // restores the thread-local scope it found. It never registers into the
+        // process-wide path registry and never clears it, so it neither disturbs
+        // nor depends on a concurrent test that owns that registry.
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         let previous = crate::sensitive_data::current();
-
-        // A scope another caller installed, keyed by its own path, before this
-        // test runs — what a concurrent test's own `install_scope` leaves in the
-        // process registry. It is not this test's to clear.
-        let neighbor = dir.path().join("neighbor");
-        let mut sentinel = crate::sensitive_data::SecretCatalog::new();
-        sentinel.register("sentinel-value-1103");
-        crate::sensitive_data::install_scope(sentinel, Some(&neighbor), None);
 
         for name in [
             "reasoning_replay_blocks",
@@ -1034,9 +1027,8 @@ mod tests {
             "reasoning_replay_send_dropped_types",
             "reasoning_replay_unsaved_blocks",
         ] {
-            // A plain value of the same string and a forced credential of the
-            // same string are tried in their own catalogs, so neither can hide
-            // the other's failure. Neither may exempt the field from the scrub.
+            // The plain registration and the forced registration are tried in
+            // their own catalogs, so one cannot hide the other's failure.
             for forced in [false, true] {
                 let mut catalog = crate::sensitive_data::SecretCatalog::new();
                 if forced {
@@ -1094,16 +1086,7 @@ mod tests {
             }
         }
 
-        // The other caller's scope is still registered for its own path, and its
-        // value still masks. A test that cleared the whole process registry would
-        // have lost it here, un-masking a concurrent run's value.
-        let still = crate::sensitive_data::active_for(Some(&neighbor))
-            .expect("the neighbor's scope survived this test");
-        assert_eq!(
-            still.scrub_text("echo sentinel-value-1103"),
-            "echo <redacted>"
-        );
-        // This test restores only the thread-local scope it found.
+        // Restore only the thread-local scope this test found.
         crate::sensitive_data::set_current(previous);
     }
 
