@@ -302,6 +302,11 @@ fn parse_response_with(
         // Issue #947 reads a billed amount from Chat Completions only; the
         // Responses API keeps reporting none.
         billed_cost_usd: None,
+        // Issue #1104: a Responses body that reports its own `finish_reason` and
+        // `native_finish_reason` (as the stateless OpenRouter translation can)
+        // keeps them as sent; a body that reports neither stays `None`.
+        finish_reason: optional_string(&value, "finish_reason"),
+        native_finish_reason: optional_string(&value, "native_finish_reason"),
         cache_write,
     };
     Ok(ParsedResponse {

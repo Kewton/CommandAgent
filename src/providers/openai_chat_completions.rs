@@ -192,6 +192,10 @@ pub(crate) fn parse_response(
             .and_then(Value::as_u64),
         completion_tokens,
     };
+    let choice = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first());
     let metadata = ProviderResponseMetadata {
         response_id: optional_string(&value, "id"),
         model_id: optional_string(&value, "model"),
@@ -202,6 +206,14 @@ pub(crate) fn parse_response(
         reasoning_tokens: reasoning_tokens(usage, reply.completion_tokens),
         total_tokens: None,
         billed_cost_usd: billed_cost_usd(body),
+        finish_reason: choice
+            .and_then(|choice| choice.get("finish_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        native_finish_reason: choice
+            .and_then(|choice| choice.get("native_finish_reason"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
         cache_write,
     };
     Ok((reply, metadata))

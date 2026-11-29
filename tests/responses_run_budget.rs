@@ -1139,8 +1139,9 @@ fn ac8_a_sum_over_turn_events_alone_counts_each_reported_write_once() {
 /// The base's record is `tests/corpus/apps/responses-run-budget/fixtures/off-golden.json`, written
 /// by [`off_control::records_the_off_golden`] in a git-archive copy of ff920681 (see that corpus's
 /// `source-manifest.json`). The only differences allowed are the values named in
-/// [`off_control::NORMALIZED`], each shown to vary between two runs of the base, and the three new
-/// event fields, removed by their exact names before an event line is compared.
+/// [`off_control::NORMALIZED`], each shown to vary between two runs of the base, and the new
+/// event fields named in [`off_control::NEW_FIELDS`], removed by their exact names before an
+/// event line is compared.
 mod off_control {
     use std::collections::{BTreeMap, VecDeque};
 
@@ -1148,11 +1149,18 @@ mod off_control {
 
     pub(super) const GOLDEN: &str =
         "tests/corpus/apps/responses-run-budget/fixtures/off-golden.json";
+    /// #1006's three additive cache-write fields, removed by their exact names from any event
+    /// line before the comparison. Every other field, line, and order stays byte-identical.
     pub(super) const NEW_FIELDS: [&str; 3] = [
         "provider_cache_write_input_tokens",
         "provider_cache_write_input_tokens_30m",
         "provider_cache_write_input_tokens_12h",
     ];
+    /// Issue #1104: the two provider-reported finish reasons. Unlike the cache-write fields they
+    /// may appear on a `provider_turn_duration` line only, only with the value its fake reported,
+    /// and are removed from that line alone; on any other event's line they are a difference.
+    pub(super) const PROVIDER_FINISH_REASON_FIELDS: [&str; 2] =
+        ["provider_finish_reason", "provider_native_finish_reason"];
     /// What differs between two runs of the base itself, and the build's own identity, and only
     /// that. Each is listed with its evidence in the corpus's `source-manifest.json`.
     pub(super) const NORMALIZED: [&str; 8] = [
@@ -1538,7 +1546,7 @@ mod off_control {
         paths().iter().map(record).collect()
     }
 
-    /// An event line with the three new names taken out, by those exact names only.
+    /// An event line with the new names taken out, by those exact names only.
     pub(super) fn without_new_fields(line: &str) -> String {
         let mut value: Value = serde_json::from_str(line).unwrap();
         if let Some(object) = value.as_object_mut() {
@@ -1547,6 +1555,132 @@ mod off_control {
             }
         }
         value.to_string()
+    }
+
+    /// Issue #1104: the value each off path's fake reports as its finish reason. `None` is a turn
+    /// whose reply reported none: the Responses bodies here omit `finish_reason`, and the direct
+    /// path (the proxy closes every CONNECT) has no parsed response at all. Every turn's
+    /// `provider_native_finish_reason` is unreported here because no fake sends one.
+    pub(super) fn expected_provider_finish_reason(id: &str) -> Option<&'static str> {
+        match id {
+            "chat-ordinary-reply" => Some("stop"),
+            _ => None,
+        }
+    }
+
+    /// Issue #1104: the first way one event value is not what its fake reported, or `None` when it
+    /// is. A `provider_turn_duration` value must carry its reported finish reason as a JSON
+    /// **string** with that exact value, and an unreported one as **absent** (not `null`, not a
+    /// number, not another type); `provider_native_finish_reason` is unreported here. Any other
+    /// event's value must carry neither name at all. Pure, so a test can pin each failure.
+    pub(super) fn provider_finish_reason_problem(id: &str, value: &Value) -> Option<String> {
+        if value["event"] == "provider_turn_duration" {
+            match expected_provider_finish_reason(id) {
+                Some(reason) => {
+                    if value.get("provider_finish_reason")
+                        != Some(&Value::String(reason.to_string()))
+                    {
+                        return Some(format!(
+                            "{id}: a reported finish reason must be the string {reason:?}: {value}"
+                        ));
+                    }
+                }
+                None => {
+                    if value.get("provider_finish_reason").is_some() {
+                        return Some(format!(
+                            "{id}: an unreported finish reason must leave the field absent, never null or another type: {value}"
+                        ));
+                    }
+                }
+            }
+            if value.get("provider_native_finish_reason").is_some() {
+                return Some(format!(
+                    "{id}: a fake sent no native finish reason: {value}"
+                ));
+            }
+            return None;
+        }
+        for key in PROVIDER_FINISH_REASON_FIELDS {
+            if value.get(key).is_some() {
+                return Some(format!(
+                    "{id}: {key} is a turn-only field, but this {value} carries it"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Asserts [`provider_finish_reason_problem`] holds for one value.
+    pub(super) fn check_provider_finish_reasons(id: &str, value: &Value) {
+        if let Some(problem) = provider_finish_reason_problem(id, value) {
+            panic!("{problem}");
+        }
+    }
+
+    /// Whether one raw event line is a `provider_turn_duration` line.
+    pub(super) fn is_turn_line(line: &str) -> bool {
+        serde_json::from_str::<Value>(line)
+            .is_ok_and(|value| value["event"] == "provider_turn_duration")
+    }
+
+    /// Issue #1104: the comparison of one `provider_turn_duration` line with the frozen record's
+    /// line, at the JSON level — never by cutting the line's text.
+    ///
+    /// The two provider finish reasons are read at the event's own top level only, and each is
+    /// removed only when it is a JSON string (the shape a reported one has); a `null`, a number,
+    /// another type, or a nested same-named key stays where it is and is a difference. The line
+    /// without them — plus #1006's cache-write fields, taken as the record always did — is written
+    /// as one canonical line (keys sorted, no whitespace) and compared byte for byte with the
+    /// record. The original line must already be that canonical form, so a difference only in
+    /// whitespace or key order is reported, never normalized away. Returns the difference, or
+    /// `None` when the line is the record's.
+    pub(super) fn turn_line_difference(base: &str, now: &str) -> Option<String> {
+        let Ok(value) = serde_json::from_str::<Value>(now) else {
+            return Some(line_difference(base, now));
+        };
+        let Some(object) = value.as_object() else {
+            return Some(line_difference(base, now));
+        };
+        // The line as written must be its own canonical form: whitespace or key order that differs
+        // from the canonical serialization is a difference of its own.
+        let canonical = value.to_string();
+        if canonical != now {
+            return Some(format!(
+                "(provider_turn_duration): the line is not its canonical form (whitespace or key \
+                 order differs): base {base} now {now}"
+            ));
+        }
+        // Only the event's own top level is touched. A nested same-named key, or a string that
+        // merely equals a name, is left exactly where it is.
+        let mut stripped = object.clone();
+        for key in NEW_FIELDS {
+            stripped.remove(key);
+        }
+        for key in PROVIDER_FINISH_REASON_FIELDS {
+            if stripped.get(key).is_some_and(Value::is_string) {
+                stripped.remove(key);
+            }
+        }
+        let comparable = Value::Object(stripped).to_string();
+        (comparable != base).then(|| line_difference(base, &comparable))
+    }
+
+    /// Issue #1104: asserts, on the run's own event lines and before any name is removed, that
+    /// each turn carries exactly the finish reason its fake reported, and that no other event
+    /// line carries either of the two names at all.
+    pub(super) fn assert_provider_finish_reasons(id: &str, path: &Value) {
+        let mut turns = 0;
+        for line in path["events"].as_array().unwrap() {
+            let line = line.as_str().unwrap();
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if event["event"] == "provider_turn_duration" {
+                turns += 1;
+            }
+            check_provider_finish_reasons(id, &event);
+        }
+        assert!(turns > 0, "{id}: no provider_turn_duration line");
     }
 
     /// The first place, in key order, where `now` is not `base`: its path from `at` and both
@@ -1633,6 +1767,15 @@ mod off_control {
         }
         for (index, (base, now)) in golden_events.iter().zip(&current_events).enumerate() {
             let (base, now) = (base.as_str().unwrap(), now.as_str().unwrap());
+            // Issue #1104: only a `provider_turn_duration` line takes the JSON-level comparison
+            // that removes its two provider finish reasons; every other line is compared exactly
+            // as before, through the cache-write step.
+            if is_turn_line(now) {
+                if let Some(difference) = turn_line_difference(base, now) {
+                    found.push(format!("{id}: event line {index} {difference}"));
+                }
+                continue;
+            }
             let has_new = NEW_FIELDS
                 .iter()
                 .any(|key| now.contains(&format!("\"{key}\"")));
@@ -1686,11 +1829,16 @@ fn ac7_with_no_wallet_a_run_is_what_the_base_recorded() {
     let current = off_control::record_all();
     assert_eq!(current.len(), paths.len());
     let mut found = Vec::new();
-    let mut new_field_lines = 0;
+    let mut cache_write_lines = 0;
     for (base, now) in paths.iter().zip(&current) {
+        // Issue #1104: before the two provider fields are removed for the byte comparison, each
+        // turn carries the value its fake reported (or no field when none was reported), and no
+        // other event line carries either name.
+        off_control::assert_provider_finish_reasons(now["id"].as_str().unwrap(), now);
         found.extend(off_control::differences(base, now));
         assert_eq!(now["ledger_files"], json!(0), "no ledger with no wallet");
-        new_field_lines += now["events"]
+        // The count is of #1006's own fields only: the two #1104 names never make it pass.
+        cache_write_lines += now["events"]
             .as_array()
             .unwrap()
             .iter()
@@ -1703,7 +1851,7 @@ fn ac7_with_no_wallet_a_run_is_what_the_base_recorded() {
     }
     assert_eq!(found, Vec::<String>::new());
     // The comparison did meet the new fields: the replies that report a cache write.
-    assert!(new_field_lines > 0);
+    assert!(cache_write_lines > 0);
 }
 
 #[test]
@@ -1784,7 +1932,7 @@ fn ac7_the_off_comparison_sees_every_other_change() {
             "{name}"
         );
     }
-    // Only the three exact names come out.
+    // Only the exact cache-write names come out, wherever they are.
     let mut current = base.clone();
     let mut event: Value = serde_json::from_str(&line(&current, last)).unwrap();
     for key in off_control::NEW_FIELDS {
@@ -1792,6 +1940,217 @@ fn ac7_the_off_comparison_sees_every_other_change() {
     }
     current["events"][last] = json!(event.to_string());
     assert!(off_control::differences(&base, &current).is_empty());
+}
+
+/// Issue #1104 reviewer blocker 1: the two provider finish reasons are a turn's own. They are
+/// removed only from a `provider_turn_duration` line; the same names on another event's line (here
+/// `provider_response`) are a difference, and so is changing the turn's own value.
+#[test]
+fn ac7_provider_finish_reasons_are_removed_from_the_turn_line_only() {
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(off_control::GOLDEN).unwrap()).unwrap();
+    // `chat-ordinary-reply` is the one off path whose fake reports a finish reason.
+    let base = golden["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|path| path["id"] == "chat-ordinary-reply")
+        .unwrap()
+        .clone();
+    assert!(off_control::differences(&base, &base).is_empty());
+    let events = base["events"].as_array().unwrap();
+    let find = |name: &str| {
+        events
+            .iter()
+            .position(|line| {
+                line.as_str()
+                    .unwrap()
+                    .contains(&format!("\"event\":\"{name}\""))
+            })
+            .unwrap()
+    };
+    let (response, turn) = (find("provider_response"), find("provider_turn_duration"));
+    let raw = |index: usize, change: &dyn Fn(&mut Value)| {
+        let mut event: Value = serde_json::from_str(events[index].as_str().unwrap()).unwrap();
+        change(&mut event);
+        let mut current = base.clone();
+        current["events"][index] = json!(event.to_string());
+        current
+    };
+    // On the turn line the reported value is removed, so it stays equal to the base record.
+    let turn_with_the_value = raw(turn, &|v| {
+        v["provider_finish_reason"] = json!("stop");
+    });
+    assert!(
+        off_control::differences(&base, &turn_with_the_value).is_empty(),
+        "a turn's own reported value is additive"
+    );
+    // Both #1104 names are a turn's own (a reported string one is additive), but on another
+    // event's line neither is removed: a difference.
+    for key in off_control::PROVIDER_FINISH_REASON_FIELDS {
+        let added = raw(turn, &|v| v[key] = json!("stop"));
+        assert!(
+            off_control::differences(&base, &added).is_empty(),
+            "{key} on a turn: a reported string finish reason is additive"
+        );
+        let on_other = raw(response, &|v| v[key] = json!("stop"));
+        assert!(
+            !off_control::differences(&base, &on_other).is_empty(),
+            "{key} on provider_response: only a turn carries the field"
+        );
+    }
+    // A turn's reported value must be a string: another type is a difference, not additive.
+    for wrong in [json!(null), json!(7), json!(true), json!(["stop"])] {
+        let changed = raw(turn, &|v| v["provider_finish_reason"] = wrong.clone());
+        assert!(
+            !off_control::differences(&base, &changed).is_empty(),
+            "a non-string finish reason must not be removed: {wrong}"
+        );
+    }
+    // The pure check pins the same rules directly. The golden record predates the field, so the
+    // reported value is set here, as a run would write it.
+    let mut turn_value: Value = serde_json::from_str(events[turn].as_str().unwrap()).unwrap();
+    turn_value["provider_finish_reason"] = json!("stop");
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &turn_value).is_none()
+    );
+    let mut missing = turn_value.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("provider_finish_reason");
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &missing).is_some(),
+        "a reported turn must carry the string"
+    );
+    let mut nulled = turn_value.clone();
+    nulled["provider_finish_reason"] = json!(null);
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &nulled).is_some(),
+        "null is not the reported string"
+    );
+    let mut other_line: Value = serde_json::from_str(events[response].as_str().unwrap()).unwrap();
+    other_line["provider_native_finish_reason"] = json!("tool_use");
+    assert!(
+        off_control::provider_finish_reason_problem("chat-ordinary-reply", &other_line).is_some(),
+        "a non-turn line never carries the field"
+    );
+}
+
+/// Issue #1104 reviewer blocker (r3): the turn line is compared as JSON, not by cutting its text.
+/// The two provider finish reasons are removed from the event's own top level only and only when
+/// they are strings; a nested same-named key and a string that merely equals a name are left where
+/// they are; and a difference only in whitespace or key order is reported, never normalized away.
+#[test]
+fn ac7_turn_line_is_compared_as_json_without_cutting_its_text() {
+    // The base line is the canonical form (keys sorted, compact), as the record holds it.
+    let base = r#"{"event":"provider_turn_duration","finish_reason":"stop"}"#;
+    // A turn line that adds the two reported strings, in canonical form, matches the base.
+    let added = r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":"stop","provider_native_finish_reason":"tool_use"}"#;
+    assert!(off_control::is_turn_line(added));
+    assert_eq!(off_control::turn_line_difference(base, added), None);
+
+    // A whitespace-only difference is reported: the line is not its own canonical form.
+    let spaced = r#"{"event": "provider_turn_duration", "finish_reason": "stop"}"#;
+    assert_eq!(
+        serde_json::from_str::<Value>(spaced).unwrap(),
+        serde_json::from_str::<Value>(base).unwrap(),
+        "the two lines hold the same JSON"
+    );
+    assert!(
+        off_control::turn_line_difference(base, spaced).is_some(),
+        "a whitespace-only change must be reported"
+    );
+    // A key-order-only difference is reported too.
+    let reordered = r#"{"finish_reason":"stop","event":"provider_turn_duration"}"#;
+    assert_eq!(
+        serde_json::from_str::<Value>(reordered).unwrap(),
+        serde_json::from_str::<Value>(base).unwrap(),
+        "the two lines hold the same JSON"
+    );
+    assert!(
+        off_control::turn_line_difference(base, reordered).is_some(),
+        "a key-order-only change must be reported"
+    );
+
+    // A nested same-named key is not removed: it stays, and is a difference.
+    let nested = r#"{"event":"provider_turn_duration","finish_reason":"stop","details":{"provider_finish_reason":"stop"}}"#;
+    assert!(
+        off_control::turn_line_difference(base, nested).is_some(),
+        "a nested same-named key must not be removed"
+    );
+    // The record itself holding a nested same-named key, and the run adding the top-level one:
+    // only the top level is removed, so the lines match. A text cut that counted the name twice
+    // would leave the top-level member in place and report a false difference.
+    let nested_base = r#"{"details":{"provider_finish_reason":"stop"},"event":"provider_turn_duration","finish_reason":"stop"}"#;
+    let nested_plus_top = r#"{"details":{"provider_finish_reason":"stop"},"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":"stop"}"#;
+    assert_eq!(
+        off_control::turn_line_difference(nested_base, nested_plus_top),
+        None,
+        "only the event's own top-level member is removed, even alongside a nested same-named key"
+    );
+    // A value string that merely equals a name is not treated as a member: it stays.
+    let inner_string = r#"{"event":"provider_turn_duration","finish_reason":"stop","note":"\"provider_finish_reason\":\"stop\""}"#;
+    assert!(
+        off_control::turn_line_difference(base, inner_string).is_some(),
+        "a string value that equals a name must not be removed"
+    );
+    // Whitespace next to the added member: the line is not canonical, so it is reported — a text
+    // cut that swallowed the comma and its space would hide exactly this difference.
+    let space_by_member = r#"{"event":"provider_turn_duration","finish_reason":"stop", "provider_finish_reason":"stop"}"#;
+    assert!(
+        off_control::turn_line_difference(base, space_by_member).is_some(),
+        "a whitespace difference beside the added member must be reported, not cut away"
+    );
+
+    // A non-string value is not removed either: it stays, and is a difference.
+    for wrong in [
+        r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":null}"#,
+        r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_finish_reason":7}"#,
+        r#"{"event":"provider_turn_duration","finish_reason":"stop","provider_native_finish_reason":8}"#,
+    ] {
+        assert!(
+            off_control::turn_line_difference(base, wrong).is_some(),
+            "a non-string value must not be removed: {wrong}"
+        );
+    }
+
+    // End to end through the recorded path: the recorded line, with the two strings added in
+    // canonical form, is not a difference; the same with a whitespace difference is.
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(off_control::GOLDEN).unwrap()).unwrap();
+    let path = golden["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|path| path["id"] == "chat-ordinary-reply")
+        .unwrap()
+        .clone();
+    let turn = path["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|line| off_control::is_turn_line(line.as_str().unwrap()))
+        .unwrap();
+    let with_event = |raw: &str| {
+        let mut current = path.clone();
+        current["events"][turn] = json!(raw);
+        current
+    };
+    let mut canonical: Value =
+        serde_json::from_str(path["events"][turn].as_str().unwrap()).unwrap();
+    canonical["provider_finish_reason"] = json!("stop");
+    canonical["provider_native_finish_reason"] = json!("tool_use");
+    let canonical_line = canonical.to_string();
+    assert!(
+        off_control::differences(&path, &with_event(&canonical_line)).is_empty(),
+        "the two reported strings, in canonical form, are not a difference"
+    );
+    let spaced_line = canonical_line.replacen(',', ", ", 1);
+    assert!(
+        !off_control::differences(&path, &with_event(&spaced_line)).is_empty(),
+        "the same members with one extra space must be reported"
+    );
 }
 
 /// Review 3, should 2: the off comparison's preprocessing normalizes a value only when it has the

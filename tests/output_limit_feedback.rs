@@ -37,6 +37,11 @@ const FIXTURE: &str = include_str!("corpus/apps/output-limit-feedback/fixtures/e
 const MODEL: &str = "compatible-model-958";
 const EVENT: &str = "output_limit_feedback";
 const REASONING_FIELD: &str = "provider_reasoning_tokens";
+/// Issue #1104: the finish reason the provider itself reported, additive on
+/// `provider_turn_duration` beside the synthesized `finish_reason`.
+const PROVIDER_FINISH_REASON_FIELD: &str = "provider_finish_reason";
+/// Issue #1104: the provider's own native finish reason; no fake here sends one.
+const PROVIDER_NATIVE_FINISH_REASON_FIELD: &str = "provider_native_finish_reason";
 
 /// Event numbers the digest does not compare: wall-clock values and the
 /// prompt-size estimates, which count the system prompt that names the
@@ -403,7 +408,8 @@ impl Trace {
     }
 
     /// The events without the new event and with the newly reported
-    /// reasoning count left out of `provider_turn_duration`.
+    /// reasoning count and provider finish reason left out of
+    /// `provider_turn_duration`.
     fn events_as_at_base(&self) -> Vec<Value> {
         self.events
             .iter()
@@ -411,7 +417,12 @@ impl Trace {
             .map(|event| {
                 let mut event = event.clone();
                 if event["event"] == "provider_turn_duration" {
-                    event.as_object_mut().unwrap().remove(REASONING_FIELD);
+                    let object = event.as_object_mut().unwrap();
+                    object.remove(REASONING_FIELD);
+                    // Issue #1104: the provider-reported finish reason, additive and only when
+                    // reported; the synthesized `finish_reason` is untouched.
+                    object.remove(PROVIDER_FINISH_REASON_FIELD);
+                    object.remove(PROVIDER_NATIVE_FINISH_REASON_FIELD);
                 }
                 event
             })
@@ -477,12 +488,55 @@ fn kept_reasoning(step: &Value) -> Option<u64> {
     }
 }
 
+/// Issue #1104: the first way one turn's provider finish reason is not what its
+/// scripted step reported, or `None` when it is. A parsed step reports the
+/// string `"stop"`; a step that fails to parse (`step` is `None`) reports
+/// nothing, so the field is **absent**, never `null` or another type. No fake
+/// here sends a native finish reason. Pure, so a test pins each failure.
+fn provider_finish_reason_problem(step: Option<&Value>, turn: &Value) -> Option<String> {
+    match step {
+        Some(_) => {
+            if turn.get(PROVIDER_FINISH_REASON_FIELD) != Some(&json!("stop")) {
+                return Some(format!(
+                    "a parsed reply must report the string \"stop\": {turn}"
+                ));
+            }
+        }
+        None => {
+            if turn.get(PROVIDER_FINISH_REASON_FIELD).is_some() {
+                return Some(format!(
+                    "an unparsed reply must leave the field absent, never null or another type: {turn}"
+                ));
+            }
+        }
+    }
+    if turn.get(PROVIDER_NATIVE_FINISH_REASON_FIELD).is_some() {
+        return Some(format!("a fake sent no native finish reason: {turn}"));
+    }
+    None
+}
+
 /// Runs one row and checks it against its recorded base and its
 /// expectations.
 fn check(id: &str) {
     let row = row(id);
     let num_predict = row["num_predict"].as_u64().unwrap();
     let trace = run(&row);
+    // Issue #1104: the per-turn provider finish reason is checked before the base
+    // comparison, so a `null` or another type on an unreported turn cannot hide
+    // behind the removal `base_view` performs.
+    let turns: Vec<&Value> = trace
+        .events
+        .iter()
+        .filter(|event| event["event"] == "provider_turn_duration")
+        .collect();
+    let script = row["script"].as_array().unwrap();
+    for (index, turn) in turns.iter().enumerate() {
+        let step = script.get(index).filter(|step| step["fails"] != true);
+        if let Some(problem) = provider_finish_reason_problem(step, turn) {
+            panic!("{id}: turn {index} {problem}");
+        }
+    }
     let view = trace.base_view(num_predict);
     if view != row["base"] {
         println!("observed {id}: {view}");
@@ -576,7 +630,8 @@ fn check(id: &str) {
     }
 
     // The reasoning count reaches `provider_turn_duration` only when the
-    // turn's response reported a value the #928 rule keeps.
+    // turn's response reported a value the #928 rule keeps. (The two #1104
+    // provider finish reasons were checked above, before the base comparison.)
     let turns: Vec<&Value> = trace
         .events
         .iter()
@@ -586,10 +641,8 @@ fn check(id: &str) {
     for (index, turn) in turns.iter().enumerate() {
         // A body that fails to parse (`fails`) and a request beyond the
         // script have no metadata.
-        let want = script
-            .get(index)
-            .filter(|step| step["fails"] != true)
-            .and_then(kept_reasoning);
+        let step = script.get(index).filter(|step| step["fails"] != true);
+        let want = step.and_then(kept_reasoning);
         assert_eq!(
             turn.get(REASONING_FIELD)
                 .map(|value| value.as_u64().unwrap()),
@@ -752,6 +805,40 @@ fn with_the_closing_notice_the_sentence_follows_it_in_the_same_request() {
     assert_eq!(feedback.len(), 1, "{feedback:?}");
     assert_eq!(feedback[0]["attempt"], 1);
     assert_eq!(feedback[0][REASONING_FIELD], 96);
+}
+
+/// Issue #1104 reviewer blocker 2: the per-turn check tells "the field is absent" apart from
+/// `null` and from another type, for a parsed turn and for one whose body failed to parse.
+#[test]
+fn a_provider_finish_reason_is_a_string_or_absent_never_null_or_another_type() {
+    let parsed = json!({"event": "provider_turn_duration", "provider_finish_reason": "stop"});
+    assert!(provider_finish_reason_problem(Some(&json!({})), &parsed).is_none());
+    for wrong in [json!(null), json!(7), json!(true), json!("tool_calls")] {
+        let mut turn = parsed.clone();
+        turn["provider_finish_reason"] = wrong.clone();
+        assert!(
+            provider_finish_reason_problem(Some(&json!({})), &turn).is_some(),
+            "a parsed reply with {wrong}"
+        );
+    }
+    let missing = json!({"event": "provider_turn_duration"});
+    assert!(
+        provider_finish_reason_problem(Some(&json!({})), &missing).is_some(),
+        "a parsed reply must carry the string"
+    );
+    // An unparsed reply reports nothing: absent only.
+    assert!(provider_finish_reason_problem(None, &missing).is_none());
+    for wrong in [json!(null), json!(7), json!("stop"), json!(true)] {
+        let mut turn = json!({"event": "provider_turn_duration"});
+        turn["provider_finish_reason"] = wrong.clone();
+        assert!(
+            provider_finish_reason_problem(None, &turn).is_some(),
+            "an unparsed reply with {wrong}"
+        );
+    }
+    // The native name is never reported here.
+    let native = json!({"event": "provider_turn_duration", "provider_native_finish_reason": null});
+    assert!(provider_finish_reason_problem(None, &native).is_some());
 }
 
 #[test]
