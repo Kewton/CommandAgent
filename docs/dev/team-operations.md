@@ -19,8 +19,8 @@ Lessons and procedures that every session must follow belong here.
   or with an in-brief yes that has no outward effect; the user keeps real
   provider sends and spending, push, PR creation and merge, deletes outside
   the worktree or a scratch root, `.env` and keys, CommandMate start and stop,
-  Issue edits, and gate changes. First use: the PM answered "No" to a
-  musubi-ca-pack #6 worker probe that would have posted to api.openai.com.
+  Issue edits, and gate changes. First use: the PM answered "No" to another
+  repository's #6 worker probe that would have posted to api.openai.com.
   See `CLAUDE.md` (exit-10 rule) and harness section 4.
 - **Team reorganized to the CommandMate team-setup layout** (2026-11-21,
   「ガイドの標準構成（claude-2 を PM にするなど）に合わせ」「推奨で良い」). The PM is
@@ -53,7 +53,7 @@ Lessons and procedures that every session must follow belong here.
 - **The PM starts and stops dev-team instances** (2026-11-11, 「開発体制の各
   セッションの停止と起動を許可します」). Record each in the ledger. Starting or
   stopping the CommandMate server stays with the user.
-- **Reviewers** (2026-10-30, 「Issueのレビューはcodex-3で、Musubi の factory は
+- **Reviewers** (2026-10-30, 「Issueのレビューはcodex-3で、別リポジトリの factory は
   codexにレビュー依頼して」; since 2026-11-21 the reviewer is `codex` and the
   `claude-2` fallback below is withdrawn because `claude-2` is the PM: when
   `codex` stops midway, the PM tells the user). Issue and PR reviews go to `codex-3`. If `codex-3`
@@ -115,7 +115,7 @@ Lessons and procedures that every session must follow belong here.
   - A monitor started with `&` never delivered its notification. Start
     monitors with the harness's background execution (for example the Bash
     tool's `run_in_background`), not with a shell `&`.
-- Pitfalls from the 2026-11-26 musubi-ca-pack run (leader and worker
+- Pitfalls from the 2026-11-26 run in the other repository (leader and worker
   operating errors), each with the step that prevents it:
   - A worker read measurement records, team-setup reports, briefs and
     reviews it had been told not to read, in every dispatch of one Issue. Fix

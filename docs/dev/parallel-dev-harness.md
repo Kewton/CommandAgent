@@ -28,12 +28,12 @@ User ──> PM ──> Development leader ──> Workers (one per Issue worktr
 | Judge (role `judge`) | `commandagent-develop` / `claude-4` | Claude Code (Opus 5.5, effort medium) | receives briefs | GO / NO-GO per Issue on integrated `develop` or a milestone. Reads only |
 | Worker (role `worker`) | each Issue worktree, primary instance | Command Code (DeepSeek V4.1 Flash) | `cmate-worker-development` | Implementing exactly one Issue inside its worktree |
 
-The same chain also runs `Kewton/musubi-ca-pack` (worktree `musubi-ca-pack`,
-base branch `main`) with its own development leader `musubi-ca-pack` /
-`claude-3`, the profile `.commandmate/profile.json` in that repository, and
-the gate in its `.commandmate/verify.yaml`. Read "develop" as `main` for that
-repository. Milestones and releases follow the "Milestones and releases"
-section of `CLAUDE.md`.
+The same chain also runs another repository, with its own development leader,
+that repository's profile (`.commandmate/profile.json`) and the gate in its
+`.commandmate/verify.yaml`. Its name, base branch and leader destination are in
+the untracked local document `CLAUDE.local.md`. Read "develop" as that
+repository's base branch. Milestones and releases follow the "Milestones and
+releases" section of `CLAUDE.md`.
 
 Instance ids are the source of truth; re-check them with
 `commandmate instances commandagent-develop --json` before sending. Never send
@@ -507,13 +507,13 @@ workers under `cmate-orchestrate`.
 
 ## 6a. CommandMate launcher
 
-In this environment the running CommandMate server is the development build
-from `MyCodeBranchDesk` (`commandmatedev`), not the globally installed
-`commandmate` package. `commandmatedev` is a shell alias, so runners cannot
-resolve it. Pass the launcher explicitly:
+In this environment the running CommandMate server is a local development build
+from the CommandMate source checkout (`commandmatedev`), not the globally
+installed `commandmate` package. `commandmatedev` is a shell alias, so runners
+cannot resolve it. Pass the launcher explicitly:
 
 ```bash
-CM="node /Users/maenokota/share/work/github_kewton/MyCodeBranchDesk/bin/commandmate.js"
+CM="node <commandmate-checkout>/bin/commandmate.js"
 node .agents/skills/cmate-orchestrate/scripts/dispatch.mjs --cli "$CM" ...
 ```
 

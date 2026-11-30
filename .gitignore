@@ -22,3 +22,4 @@ workspace/management/runs/**/run*.log
 /.claude/skills/cmate-*/
 /.agents/skills/cmate-*/
 /.commandmate/tasks/
+CLAUDE.local.md

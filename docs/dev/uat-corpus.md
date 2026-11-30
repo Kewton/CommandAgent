@@ -11,7 +11,7 @@ Harvest a UAT workspace with:
 
 ```sh
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0704_003 \
+  <local-corpus-root>/test0704_003 \
   test0704_003
 ```
 
@@ -19,7 +19,7 @@ The first ambiguous no-profile harvest from G3 is:
 
 ```sh
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0704-4030444542434647484814950515354_001 \
+  <local-corpus-root>/test0704-4030444542434647484814950515354_001 \
   test0704-4030444542434647484814950515354_001
 ```
 
@@ -31,11 +31,11 @@ The Q1-final quality-track harvests are:
 
 ```sh
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0704-999-Q1-62_001/tool_a \
+  <local-corpus-root>/test0704-999-Q1-62_001/tool_a \
   q1-final-tool-a-persistence-not-evaluated
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0704-999-Q1-62_001/game_b \
+  <local-corpus-root>/test0704-999-Q1-62_001/game_b \
   q1-final-game-b-rendered-hidden-probe-limit
 ```
 
@@ -54,11 +54,11 @@ The local-tier Q1 round harvests are:
 
 ```sh
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0704-999-Q1-6264656667686970_001/game_b \
+  <local-corpus-root>/test0704-999-Q1-6264656667686970_001/game_b \
   local-q1-game-b-artifact-stagnation
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0704-999-Q1-6264656667686970_001/tool_b \
+  <local-corpus-root>/test0704-999-Q1-6264656667686970_001/tool_b \
   local-q1-tool-b-output-pipe-verify
 ```
 
@@ -76,7 +76,7 @@ The local single-model GAME golden harvest is:
 
 ```sh
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0707_009 \
+  <local-corpus-root>/test0707_009 \
   local-single-qwen36-game-full-pass
 ```
 
@@ -96,15 +96,15 @@ The post-95/96 residual harvests are:
 
 ```sh
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0708_010 \
+  <local-corpus-root>/test0708_010 \
   test0708_010
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0708_011 \
+  <local-corpus-root>/test0708_011 \
   test0708_011
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0708_012 \
+  <local-corpus-root>/test0708_012 \
   test0708_012
 ```
 
@@ -121,15 +121,15 @@ The post-97 five-run residual harvests are:
 
 ```sh
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0708_013 \
+  <local-corpus-root>/test0708_013 \
   test0708_013
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0708_016 \
+  <local-corpus-root>/test0708_016 \
   test0708_016
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/test0708_017 \
+  <local-corpus-root>/test0708_017 \
   test0708_017
 ```
 
@@ -164,19 +164,19 @@ The confirmed Q1-full diagnosis harvests are:
 tests/fixtures/q1_full/cli_a_verify_redirect_command.txt
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/q1-full/tool_a \
+  <local-corpus-root>/q1-full/tool_a \
   q1-full-tool-a-read-only-stagnation
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/q1-full/game_b \
+  <local-corpus-root>/q1-full/game_b \
   q1-full-game-b-evidence-repair-inspect-only
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/q1-full/content_b \
+  <local-corpus-root>/q1-full/content_b \
   q1-full-content-b-timeout-loop
 
 scripts/snapshot-uat-corpus.sh \
-  /Users/maenokota/share/work/localwork/commandagent_mvp/01/q1-full/tool_a \
+  <local-corpus-root>/q1-full/tool_a \
   q1-full-tool-a-orphan-port-in-use
 ```
 
