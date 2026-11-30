@@ -42,6 +42,43 @@ pub(crate) fn planner_uses_builtin_default(
     uses_builtin_default(planner_source, planner_model)
 }
 
+/// Whether the classifier used the built-in default. A classifier running with
+/// overrides is the classifier role even when its call scope is a planner step,
+/// so the classifier's own source decides. `config::resolution` records
+/// `default:planner` for a classifier that inherited the planner model, so an
+/// inherited classifier traces the planner, and a planner that inherited the
+/// executor traces the executor. An explicit classifier model keeps its own
+/// guidance even when its ID equals the built-in default.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one role per argument keeps the inherit chain readable"
+)]
+pub(crate) fn classifier_uses_builtin_default(
+    classifier_source: &str,
+    classifier_model: &str,
+    classifier_provider: Provider,
+    planner_source: &str,
+    planner_model: &str,
+    planner_provider: Provider,
+    executor_source: &str,
+    executor_model: &str,
+    executor_provider: Provider,
+) -> bool {
+    if classifier_source == "default:planner" {
+        return classifier_provider == planner_provider
+            && classifier_model == planner_model
+            && planner_uses_builtin_default(
+                planner_source,
+                planner_model,
+                planner_provider,
+                executor_source,
+                executor_model,
+                executor_provider,
+            );
+    }
+    uses_builtin_default(classifier_source, classifier_model)
+}
+
 /// Fixed, actionable guidance shown when the built-in default model is absent
 /// from the Ollama host. It names the model, says the built-in default was
 /// used, and gives the three ways forward without pulling anything.
@@ -151,6 +188,80 @@ mod tests {
             DEFAULT_MODEL,
             Provider::Ollama,
             "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+        ));
+    }
+
+    #[test]
+    fn classifier_own_source_decides_even_for_a_planner_step() {
+        assert!(classifier_uses_builtin_default(
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "flag",
+            "planner",
+            Provider::Ollama,
+            "flag",
+            "executor",
+            Provider::Ollama,
+        ));
+        assert!(!classifier_uses_builtin_default(
+            "preset:same",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+        ));
+        assert!(!classifier_uses_builtin_default(
+            "flag",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+        ));
+    }
+
+    #[test]
+    fn inherited_classifier_traces_the_planner_then_the_executor() {
+        assert!(classifier_uses_builtin_default(
+            "default:planner",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+        ));
+        assert!(!classifier_uses_builtin_default(
+            "default:planner",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "flag",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+        ));
+        assert!(!classifier_uses_builtin_default(
+            "default:planner",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "default",
+            DEFAULT_MODEL,
+            Provider::Ollama,
+            "preset:same",
             DEFAULT_MODEL,
             Provider::Ollama,
         ));
