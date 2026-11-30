@@ -325,22 +325,31 @@ impl Assembler {
         else {
             return Ok(Chunk::Quiet);
         };
-        // A usable choice is an object that carries a `delta` or a `message`.
-        // `[null]`, a bare scalar, or an empty object is not a choice, so a
-        // reply of only those (then `[DONE]`) is not read as a success.
-        let usable = choice
-            .as_object()
-            .is_some_and(|object| object.get("delta").is_some() || object.get("message").is_some());
-        if !usable {
-            return Ok(Chunk::Quiet);
-        }
-        self.received.choice = true;
+        // The finish reasons are the turn's metadata and come on a choice of
+        // their own, often with no `delta` at all, so they are collected before
+        // and independently of the "carries a choice" test below.
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.finish_reason = Some(reason.to_string());
         }
         if let Some(reason) = choice.get("native_finish_reason").and_then(Value::as_str) {
             self.native_finish_reason = Some(reason.to_string());
         }
+        // A choice carries content only if its `delta` or `message` is an object
+        // with a member. `[null]`, a bare scalar, `delta: null`, or `delta: {}`
+        // is not a choice that delivered anything, so a reply of only those
+        // (then `[DONE]`) is a failure, not an empty success.
+        let delta = choice
+            .get("delta")
+            .and_then(Value::as_object)
+            .filter(|delta| !delta.is_empty());
+        let message = choice
+            .get("message")
+            .and_then(Value::as_object)
+            .filter(|message| !message.is_empty());
+        if delta.is_none() && message.is_none() {
+            return Ok(Chunk::Quiet);
+        }
+        self.received.choice = true;
         let Some(delta) = choice.get("delta") else {
             return Ok(Chunk::Quiet);
         };
@@ -684,12 +693,38 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no choices"), "{err}");
+        // A `delta` that is null or an empty object carries no content, so it is
+        // not a choice either; `[DONE]` then is a failure.
+        for choice in ["{\"delta\":null}", "{\"delta\":{}}"] {
+            let source = format!("data: {{\"choices\":[{choice}]}}\n\ndata: [DONE]\n\n");
+            let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no choices"), "{choice}: {err}");
+        }
         // A cut stream without DONE is a failure, never a success.
         let source = String::from("data: {\"screen\":\"x\"}\n\n");
         let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
             .unwrap_err()
             .to_string();
         assert!(err.contains("without [DONE]"), "{err}");
+    }
+
+    #[test]
+    fn a_finish_only_choice_still_carries_the_finish_reasons() {
+        // Content arrives, then a final choice carries only the finish reasons
+        // with no `delta`. They must still reach the turn's metadata.
+        let payloads = [
+            r#"{"choices":[{"delta":{"content":"x"}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop","native_finish_reason":"end_turn"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(parsed.reply.content, "x");
+        assert_eq!(parsed.metadata.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            parsed.metadata.native_finish_reason.as_deref(),
+            Some("end_turn")
+        );
     }
 
     #[test]

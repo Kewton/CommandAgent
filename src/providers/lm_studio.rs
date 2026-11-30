@@ -873,6 +873,17 @@ impl LmStudioClient {
                             );
                             eval_events::emit(self.eval_events_path.as_deref(), event);
                         }
+                        // A cancel is judged first: it is never a retry, and it
+                        // records no provider_retry, provider_response, or
+                        // provider_parse_error. The body reader's cancel shows as
+                        // a read error after `call.is_cancelled()` is set.
+                        if call.is_cancelled()
+                            || parsed.as_ref().err().is_some_and(|error| {
+                                crate::provider_call::is_aborted_by_user(&error.to_string())
+                            })
+                        {
+                            return Err(super::streaming::aborted_by_user());
+                        }
                         // Issue #1142: a body I/O error or a cut before the first
                         // data line is a pre-first-chunk failure, retried within
                         // `retries` like a 503. Once a chunk was delivered, the
@@ -5427,5 +5438,90 @@ mod stream_tests {
         assert!(!text.contains("provider_response"), "{text}");
         assert!(!text.contains("provider_parse_error"), "{text}");
         assert!(!text.contains("provider_retry"), "{text}");
+    }
+
+    #[test]
+    fn a_cancel_before_the_first_chunk_is_not_retried_and_records_no_retry() {
+        // The server sends the 200 header and holds the body: no data line ever
+        // arrives. The call is cancelled with retries still available. The
+        // cancel is decided first, so the withheld body's read error is not a
+        // pre-first-chunk retry: no `provider_retry` is written.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .expect("headers");
+            stream.flush().expect("flush");
+            started_tx.send(()).expect("started");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("timeout");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let eof = loop {
+                let mut sink = [0_u8; 64];
+                match stream.read(&mut sink) {
+                    Ok(0) => break Some(Instant::now()),
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break Some(Instant::now()),
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+            };
+            let _ = eof_tx.send(eof);
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events = dir.path().join("events.jsonl");
+        let mut client = LmStudioClient::new_openai_compatible(
+            format!("http://{address}/v1"),
+            None,
+            None,
+            5,
+            64,
+            // Retries available, to prove the cancel is not taken as one.
+            1,
+            OpenAiApi::ChatCompletions,
+            Some(events.clone()),
+        )
+        .expect("client");
+        let token = CancelToken::default();
+        client.set_cancel_token(token.clone());
+        let canceller = token.clone();
+        std::thread::spawn(move || {
+            started_rx.recv().expect("server holds");
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let result = client.chat_stream(
+            "m",
+            &[ConversationMessage::user("hi")],
+            &[],
+            false,
+            &mut |_| Ok(()),
+        );
+        assert!(result.is_err(), "a cancelled call must not return a reply");
+        let eof = eof_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("server finished")
+            .expect("server never observed the connection closing");
+        assert!(eof.duration_since(started) < Duration::from_secs(1));
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(!text.contains("provider_retry"), "{text}");
+        assert!(!text.contains("provider_response"), "{text}");
+        assert!(!text.contains("provider_parse_error"), "{text}");
     }
 }
