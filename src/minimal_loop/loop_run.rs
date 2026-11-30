@@ -778,8 +778,8 @@ fn run_session_planned(
                 duration_ms: provider_turn_elapsed.as_millis(),
             },
         );
-        let provider_turn_timed_out = chat_outcome.timed_out
-            || provider_turn_elapsed >= Duration::from_secs(config.chat_timeout_secs);
+        let provider_turn_timed_out =
+            chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
         let chat_result = chat_outcome.result;
         if provider_turn_timed_out {
             provider_turn_timeouts += 1;

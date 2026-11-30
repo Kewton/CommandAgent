@@ -245,8 +245,9 @@ CommandAgent はこの field を外して再送しません。
 ストリームとして運び、長いターンがアイドルのプロキシで切断されないようにします。
 生のチャンクを描画するのは従来どおり stdin と stdout がともに対話型 TTY の
 ときだけです。未指定または `"off"`、LM Studio、`responses` API、および
-`usage_tariff` の wallet 有効時の実行は、いずれも単一の非ストリーミング応答の
-ままです。`--stream` フラグは [CLI リファレンス](cli-reference.md) を参照してください。
+`usage_tariff` の wallet または provider-billed の wallet（`run_budget`）が
+有効な実行は、いずれも単一の非ストリーミング応答のままです。`--stream` フラグは
+[CLI リファレンス](cli-reference.md) を参照してください。
 
 ```toml
 extension_root = "extensions"

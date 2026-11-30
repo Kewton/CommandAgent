@@ -48,12 +48,11 @@ pub(crate) fn build_lm_studio_request(
     )
 }
 
-/// Issue #1142: the same body as [`build_lm_studio_request`], with
-/// `"stream": true` and `"stream_options": {"include_usage": true}` added.
-/// Every other member is the one the non-streaming builder writes, in the same
-/// order, so the two bodies differ only by these two members. They are added
-/// before any reasoning replay splices its raw blocks (`lm_studio`), so an
-/// `ExactJson` body carries them too.
+/// Issue #1142: [`build_lm_studio_request`] plus only `"stream": true` and
+/// `"stream_options": {"include_usage": true}`. Every other member, in the same
+/// order, is the non-streaming builder's; the two bodies differ only by these
+/// two. Added before any reasoning replay splices its raw blocks (`lm_studio`),
+/// so an `ExactJson` body carries them too.
 pub(crate) fn build_lm_studio_stream_request(
     model: &str,
     messages: &[ConversationMessage],
@@ -61,8 +60,33 @@ pub(crate) fn build_lm_studio_stream_request(
     native_tools_enabled: bool,
     max_predict: usize,
 ) -> Value {
-    let mut body =
-        build_lm_studio_request(model, messages, tools, native_tools_enabled, max_predict);
+    let body = build_lm_studio_request(model, messages, tools, native_tools_enabled, max_predict);
+    with_stream(body)
+}
+
+/// Issue #1142: [`build_lm_studio_request_with_effort`] plus the same two SSE
+/// members. The declared `reasoning_effort` a non-streaming turn would send is
+/// still sent, so a run with `high` loses nothing in the stream.
+pub(crate) fn build_lm_studio_stream_request_with_effort(
+    model: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolSpec],
+    native_tools_enabled: bool,
+    max_predict: usize,
+    reasoning_effort: &str,
+) -> Value {
+    let body = build_lm_studio_request_with_effort(
+        model,
+        messages,
+        tools,
+        native_tools_enabled,
+        max_predict,
+        reasoning_effort,
+    );
+    with_stream(body)
+}
+
+fn with_stream(mut body: Value) -> Value {
     body["stream"] = Value::Bool(true);
     body["stream_options"] = json!({"include_usage": true});
     body

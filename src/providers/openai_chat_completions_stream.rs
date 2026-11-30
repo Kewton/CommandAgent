@@ -48,44 +48,53 @@ use super::streaming::{SseOutcome, StreamControl, read_sse_with_done};
 /// put into it, so no secret it carries reaches the redaction boundary unproven.
 const INLINE_ERROR: &str = "OpenAI-compatible stream failed with an inline error";
 
+/// A reply that reached `[DONE]` but never carried a usable choice: an empty
+/// success would hide it, so it is a failure and no `provider_response` is kept.
+const NO_CHOICE: &str = "OpenAI-compatible stream carried no choices";
+
 /// The prefix of the one error [`read_stream`] returns when the reply was cut
-/// before its `[DONE]` marker. Every other error a reply that did reach the
-/// marker can return is a chunk it read whole, such as an argument the
-/// provider cut off, which keeps its own type.
+/// before its `[DONE]` marker. Every other error a reply that reached the end
+/// can return is a chunk it read whole, such as an argument the provider cut
+/// off, which keeps its own type.
 const CUT_BEFORE_DONE: &str = "OpenAI-compatible stream ended without [DONE]";
 
-/// Whether `error` is a stream cut before its `[DONE]` marker, rather than a
-/// chunk a reply that reached its marker could not read whole.
-pub(crate) fn is_cut_before_done(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string().starts_with(CUT_BEFORE_DONE))
-}
+/// The fixed prefix of the terminal error a stream that had already delivered
+/// content then cut, failed inline, or hit the deadline returns. It is the
+/// same [`super::streaming::after_first_chunk`] the other transports use, so
+/// the callers above stop retrying it.
+const RECEIVED_THEN_FAILED: &str = "provider stream failed after partial output:";
+
+/// The furthest nesting the G2 pre-check reads. A chunk deeper than this is
+/// refused before any field is read, so a deep, small body cannot reach the
+/// recursive decoder without a bound.
+const ENVELOPE_DEPTH: usize = 128;
 
 /// The G2 envelope rule for one stream chunk. A chunk that repeats a member
-/// name is refused here, whatever session is installed, so a repeated key can
-/// never be folded into one value before a field is read. A schema session's
-/// own check (`invocation::envelope_is_clean`) also bounds the envelope, so it
-/// is applied on top and can only refuse more.
+/// name, or nests deeper than [`ENVELOPE_DEPTH`], is refused here before any
+/// field of it is read, so a repeated key can never be folded into one value
+/// and a deep body never reaches the decoder unbounded. A schema session's own
+/// check (`invocation::envelope_is_clean`) also bounds the envelope, so it is
+/// applied on top and can only refuse more.
 fn clean_envelope(data: &str) -> bool {
     !raw_json_repeats_a_key(data) && invocation::envelope_is_clean(data)
 }
 
-/// Whether any object in `data` repeats a member name, the strict decode's own
-/// rule (`invocation::envelope_is_clean` applies it inside a schema session).
+/// Whether any object in `data` repeats a member name or nests past
+/// [`ENVELOPE_DEPTH`], the strict decode's own rule with a finite depth.
 fn raw_json_repeats_a_key(data: &str) -> bool {
     use crate::tools::profile_tools::schema::raw_json::{self, DecodeError, DecodeLimits};
-    raw_json::decode(
-        data,
-        DecodeLimits {
-            bytes: usize::MAX,
-            depth: usize::MAX,
-            elements: usize::MAX,
-            lossless_numbers: false,
-        },
+    matches!(
+        raw_json::decode(
+            data,
+            DecodeLimits {
+                bytes: usize::MAX,
+                depth: ENVELOPE_DEPTH,
+                elements: usize::MAX,
+                lossless_numbers: false,
+            },
+        ),
+        Err(DecodeError::DuplicateKey | DecodeError::TooDeep)
     )
-    .err()
-        == Some(DecodeError::DuplicateKey)
 }
 
 /// What one chunk is, once read.
@@ -118,14 +127,6 @@ pub(crate) struct StreamedReply {
     /// The scrubbed carry of the joined reasoning, for the turn's message.
     pub(crate) reasoning: Option<ReasoningCarry>,
     pub(crate) replay: ReplayRecord,
-    /// Whether the reply was carried to its `[DONE]` marker. `false` means the
-    /// stream was cut before it; only then is an incomplete tool call read as
-    /// a broken connection rather than as the provider's own cut.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "read only by the leaf's own tests")
-    )]
-    pub(crate) done: bool,
     /// The first chunk of the stream that carried a top-level `provider`, for
     /// the OpenRouter observation, kept as its own minimal body; empty when
     /// none did.
@@ -180,6 +181,28 @@ struct PendingCall {
     arguments: String,
 }
 
+/// What has been received so far, which decides whether a later failure is a
+/// quiet pre-content failure (retryable) or a terminal one.
+#[derive(Debug, Default)]
+struct Received {
+    /// Content, a thought, or a tool-call fragment has arrived.
+    chunks: bool,
+    /// A chunk carried a usable choice, so this is a real reply in progress.
+    choice: bool,
+}
+
+impl Received {
+    /// The terminal decision for a failure seen now: content received before it
+    /// means the stream is past its retryable point.
+    fn terminal_with(&self, err: anyhow::Error) -> anyhow::Error {
+        if self.chunks {
+            anyhow::anyhow!("{RECEIVED_THEN_FAILED} {err:#}")
+        } else {
+            err
+        }
+    }
+}
+
 #[derive(Default)]
 struct Assembler {
     content: String,
@@ -187,7 +210,8 @@ struct Assembler {
     /// fallback, whether or not it held a block.
     details_seen: bool,
     details: Vec<RawBlock>,
-    /// The first string member that supplied a non-empty piece, and its text.
+    /// The highest-priority string member seen so far, and its text. The first
+    /// of `reasoning` then `reasoning_content` that arrives wins for good.
     string_field: Option<&'static str>,
     string_text: String,
     envelope: Map<String, Value>,
@@ -197,11 +221,19 @@ struct Assembler {
     native_finish_reason: Option<String>,
     calls: std::collections::BTreeMap<u64, PendingCall>,
     seen_done: bool,
+    received: Received,
 }
 
-/// Read and assemble one SSE reply. `scrub` is the run's free-value scrub, the
-/// same one the body parse uses on its own reasoning. `on_chunk` is told each
-/// [`Frame`] worth delivering.
+/// Read and assemble one SSE reply while it arrives. `scrub` is the run's
+/// free-value scrub, the same one the body parse uses on its own reasoning.
+/// `on_chunk` is told each [`Frame`] worth delivering, at the moment its chunk
+/// is read, so a caller sees the first chunk without waiting for the body.
+///
+/// A failure after content was received is returned marked with
+/// [`RECEIVED_THEN_FAILED`], so the transport can classify it as terminal; a
+/// failure before any content is returned as it is, for the transport's own
+/// pre-first-chunk retry. A reply that reached `[DONE]` without a usable choice
+/// is [`NO_CHOICE`], a failure and not an empty success.
 pub(crate) fn read_stream<R: Read>(
     reader: R,
     scrub: &dyn Fn(&mut Value),
@@ -209,7 +241,7 @@ pub(crate) fn read_stream<R: Read>(
 ) -> anyhow::Result<StreamedReply> {
     let mut assembler = Assembler::default();
     let mut assemble_error: Option<anyhow::Error> = None;
-    let outcome: SseOutcome = read_sse_with_done(reader, |data| match assembler.push(data) {
+    let outcome: SseOutcome = match read_sse_with_done(reader, |data| match assembler.push(data) {
         Ok(Chunk::Deliver(frame)) => {
             on_chunk(frame)?;
             Ok(StreamControl::Continue)
@@ -220,15 +252,28 @@ pub(crate) fn read_stream<R: Read>(
             assemble_error = Some(err);
             Ok(StreamControl::Stop)
         }
-    })?;
+    }) {
+        Ok(outcome) => outcome,
+        // The read itself failed (a network error or the deadline) after some
+        // content: terminal. Before it: handed back for the pre-chunk retry.
+        Err(err) => {
+            let received = assembler.received;
+            return Err(received.terminal_with(err));
+        }
+    };
     if let Some(err) = assemble_error {
-        return Err(err);
+        let received = assembler.received;
+        return Err(received.terminal_with(err));
     }
     // The marker is not delivered to `push` (the reader stops on it), so its
     // observation is what tells the reply it was carried to completion.
     assembler.seen_done |= outcome.done;
     if !assembler.seen_done {
-        anyhow::bail!("{CUT_BEFORE_DONE}");
+        let received = assembler.received;
+        return Err(received.terminal_with(anyhow::anyhow!("{CUT_BEFORE_DONE}")));
+    }
+    if !assembler.received.choice {
+        anyhow::bail!("{NO_CHOICE}");
     }
     assembler.finish(scrub)
 }
@@ -244,9 +289,9 @@ impl Assembler {
             return Ok(Chunk::Done);
         }
         // The G2 envelope rule first: no field is read before it, so a repeated
-        // member is never folded into one value.
+        // member is never folded into one value and a too-deep body is refused.
         if !clean_envelope(data) {
-            anyhow::bail!("OpenAI-compatible stream chunk repeats a member name; refused");
+            anyhow::bail!("OpenAI-compatible stream chunk is not a clean envelope; refused");
         }
         let chunk: Value = serde_json::from_str(data).map_err(|error| {
             anyhow::anyhow!("OpenAI-compatible stream chunk is not JSON: {error}")
@@ -277,6 +322,7 @@ impl Assembler {
         else {
             return Ok(Chunk::Quiet);
         };
+        self.received.choice = true;
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.finish_reason = Some(reason.to_string());
         }
@@ -294,13 +340,14 @@ impl Assembler {
         progress |= self.collect_tool_calls(delta)?;
         if !content.is_empty() {
             self.content.push_str(content);
+            self.received.chunks = true;
             return Ok(Chunk::Deliver(Frame::Content(content.to_string())));
         }
-        Ok(if progress {
-            Chunk::Deliver(Frame::Progress)
-        } else {
-            Chunk::Quiet
-        })
+        if progress {
+            self.received.chunks = true;
+            return Ok(Chunk::Deliver(Frame::Progress));
+        }
+        Ok(Chunk::Quiet)
     }
 
     fn collect_envelope(&mut self, chunk: &Value) {
@@ -320,11 +367,11 @@ impl Assembler {
         }
     }
 
-    /// The reasoning of one delta, whether it carried any. As `reasoning_replay`:
-    /// any `reasoning_details` stops the string fallback; its complete blocks
-    /// are kept as their raw JSON (read from `chunk`, the chunk's own text);
-    /// otherwise the first string member (higher priority wins) that supplies a
-    /// non-empty piece is joined.
+    /// The reasoning of one delta, whether it carried any, following the same
+    /// priority across chunks as `reasoning_replay` does within one message:
+    /// any `reasoning_details` stops the string fallback; of the two strings,
+    /// `reasoning` outranks `reasoning_content`, so the first that supplies a
+    /// non-empty piece is the one kept for the whole reply, in either order.
     fn collect_reasoning(&mut self, chunk: &str, delta: &Value) -> bool {
         if let Some(blocks) = replay::stream_details_blocks(chunk) {
             self.details_seen = true;
@@ -334,22 +381,41 @@ impl Assembler {
         if self.details_seen {
             return false;
         }
+        let mut carried = false;
         for field in replay::STRING_KEYS {
             let Some(text) = delta.get(field).and_then(Value::as_str) else {
                 continue;
             };
-            if self.string_field.is_none() {
-                if text.is_empty() {
-                    continue;
-                }
-                self.string_field = Some(field);
+            if text.is_empty() {
+                continue;
             }
-            if self.string_field == Some(field) && !text.is_empty() {
-                self.string_text.push_str(text);
-                return true;
+            match self.string_field {
+                None => {
+                    // No string member has been taken yet: this one wins.
+                    self.string_field = Some(field);
+                    self.string_text.push_str(text);
+                    carried = true;
+                }
+                Some(chosen) if chosen == field => {
+                    self.string_text.push_str(text);
+                    carried = true;
+                }
+                // A lower-priority member after a higher one is ignored, and a
+                // higher-priority member that arrives later replaces the lower
+                // one it outranks (the later, higher-priority name wins, as the
+                // body parse would have used it from the start).
+                Some(chosen) => {
+                    let rank = |name: &str| replay::STRING_KEYS.iter().position(|k| *k == name);
+                    if rank(field) < rank(chosen) {
+                        self.string_field = Some(field);
+                        self.string_text.clear();
+                        self.string_text.push_str(text);
+                        carried = true;
+                    }
+                }
             }
         }
-        false
+        carried
     }
 
     fn collect_tool_calls(&mut self, delta: &Value) -> anyhow::Result<bool> {
@@ -392,6 +458,12 @@ impl Assembler {
     fn finish(self, scrub: &dyn Fn(&mut Value)) -> anyhow::Result<StreamedReply> {
         let usage = self.usage_value();
         let completion_tokens = openai_chat_completions::completion_tokens(usage.as_ref());
+        // As the body parse does before it reads any tool argument, so a turn
+        // whose arguments then fail to parse still carries its cache write.
+        let usage_raw = self.usage_raw.as_deref().unwrap_or("{}");
+        crate::provider_call::note_cache_write(
+            crate::providers::usage_observation::observe_chat_cache_write(usage_raw),
+        );
         let mut tool_calls = Vec::with_capacity(self.calls.len());
         for (index, call) in self.calls {
             let name = if call.name.is_empty() {
@@ -419,7 +491,6 @@ impl Assembler {
             prompt_tokens: openai_chat_completions::prompt_tokens(usage.as_ref()),
             completion_tokens,
         };
-        let usage_raw = self.usage_raw.as_deref().unwrap_or("{}");
         let envelope = Value::Object(self.envelope.clone());
         let metadata = ProviderResponseMetadata {
             response_id: openai_chat_completions::optional_string(&envelope, "id"),
@@ -457,15 +528,11 @@ impl Assembler {
             }
             None => (None, ReplayRecord::default()),
         };
-        // As the body parse does before it reads any tool argument, so a turn
-        // whose arguments then fail to parse still carries its cache write.
-        crate::provider_call::note_cache_write(metadata.cache_write);
         Ok(StreamedReply {
             reply,
             metadata,
             reasoning,
             replay: record,
-            done: self.seen_done,
             observed_provider_chunk: self.provider_raw.unwrap_or_default(),
             observed_usage_chunk: self.usage_raw.unwrap_or_default(),
         })
@@ -564,21 +631,19 @@ mod tests {
         assert_eq!(parsed.metadata.finish_reason.as_deref(), Some("stop"));
         assert_eq!(parsed.metadata.response_id.as_deref(), Some("c1"));
         assert_eq!(parsed.metadata.model_id.as_deref(), Some("m"));
-        assert!(parsed.done);
     }
 
     #[test]
     fn a_reply_with_only_done_and_no_choice_is_not_an_empty_success() {
-        let mut source = String::from("data: {\"screen\":\"x\"}\n\ndata: [DONE]\n\n");
-        let parsed = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(())).unwrap();
-        // No choice arrived, so no provider message: the caller must not take
-        // an empty reply as the answer.
-        assert!(parsed.reply.content.is_empty());
-        assert!(parsed.reply.tool_calls.is_empty());
-        assert_eq!(parsed.metadata.finish_reason, None);
-        assert!(parsed.done);
+        // A reply that reached [DONE] but never carried a usable choice is a
+        // failure, not an empty reply the caller could store.
+        let source = String::from("data: {\"screen\":\"x\"}\n\ndata: [DONE]\n\n");
+        let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no choices"), "{err}");
         // A cut stream without DONE is a failure, never a success.
-        source = String::from("data: {\"screen\":\"x\"}\n\n");
+        let source = String::from("data: {\"screen\":\"x\"}\n\n");
         let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
             .unwrap_err()
             .to_string();
@@ -684,8 +749,9 @@ mod tests {
             }
             other => panic!("expected text reasoning, got {other:?}"),
         }
-        // The reverse: reasoning_content first, then reasoning. The lower
-        // priority name is the one first seen supplying text, so it is kept.
+        // The reverse: reasoning_content first, then reasoning. As the body
+        // parse prefers `reasoning` over `reasoning_content`, the later higher
+        // priority name replaces the lower one, so the lower's text is dropped.
         let payloads = [
             r#"{"choices":[{"delta":{"reasoning_content":"lower"}}]}"#,
             r#"{"choices":[{"delta":{"reasoning":"higher"},"finish_reason":"stop"}]}"#,
@@ -693,8 +759,8 @@ mod tests {
         let (parsed, _) = assemble(&payloads).unwrap();
         match parsed.reasoning.and_then(|carry| carry.shape) {
             Some(ReasoningShape::Text { field, text }) => {
-                assert_eq!(field, "reasoning_content");
-                assert_eq!(text, "lower");
+                assert_eq!(field, "reasoning");
+                assert_eq!(text, "higher");
             }
             other => panic!("expected text reasoning, got {other:?}"),
         }
@@ -752,12 +818,66 @@ mod tests {
         let err = assemble(&[r#"{"choices":[],"choices":[]}"#])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("repeats a member name"), "{err}");
+        assert!(err.contains("not a clean envelope"), "{err}");
         // Also a repeated member nested under a field the reader would use.
         let err = assemble(&[r#"{"choices":[{"delta":{"content":"a","content":"b"}}]}"#])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("repeats a member name"), "{err}");
+        assert!(err.contains("not a clean envelope"), "{err}");
+    }
+
+    #[test]
+    fn a_chunk_nested_past_the_bound_is_refused_before_any_field() {
+        // A deep, small chunk cannot reach the recursive decoder unbounded: the
+        // pre-check's finite depth refuses it before any field is read.
+        let mut deep = String::from("1");
+        for _ in 0..400 {
+            deep = format!("[{deep}]");
+        }
+        let chunk = format!(r#"{{"choices":{{"x":{deep}}},"usage":null}}"#);
+        let err = assemble(&[&chunk]).unwrap_err().to_string();
+        assert!(err.contains("not a clean envelope"), "{err}");
+    }
+
+    #[test]
+    fn cache_write_is_noted_before_a_cut_tool_arguments_parse() {
+        // The usage chunk carries a cache write, and the tool arguments are cut
+        // off, so the reply fails to parse. The cache write is still noted, as
+        // the non-streaming parse notes it before reading any argument.
+        let payloads = [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Write","arguments":"{\"path\":\"a"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":1000,"completion_tokens":4096,"prompt_tokens_details":{"cached_tokens":10,"cache_write_tokens":40}}}"#,
+        ];
+        // `note_cache_write` is thread-local; open it here as the worker does.
+        crate::provider_call::open_cache_write_on_worker_for_test();
+        let err = assemble(&payloads).unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::providers::ToolArgumentsParseError>()
+                .is_some(),
+            "a typed parse error"
+        );
+        let noted = crate::provider_call::take_cache_write_on_worker_for_test();
+        assert_eq!(noted.map(|observation| observation.total), Some(40));
+    }
+
+    #[test]
+    fn an_inline_error_after_content_is_terminal() {
+        // Content arrived, then an inline error: the failure carries the
+        // after-first-chunk marker, so the callers above stop retrying.
+        let payloads = [
+            r#"{"choices":[{"delta":{"content":"partial"}}]}"#,
+            r#"{"error":{"message":"boom"}}"#,
+        ];
+        let mut source = String::new();
+        for payload in &payloads {
+            source.push_str("data: ");
+            source.push_str(payload);
+            source.push_str("\n\n");
+        }
+        let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with(super::RECEIVED_THEN_FAILED), "{err}");
     }
 
     #[test]
@@ -777,7 +897,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("without [DONE]"), "{err}");
-        // A reply that did reach its marker is reported as complete.
-        assert!(assemble(&[r#"{"choices":[]}"#]).unwrap().0.done);
+        assert!(err.starts_with(super::RECEIVED_THEN_FAILED), "{err}");
+        // A reply that did reach its marker parses to a complete reply.
+        assert!(
+            assemble(&[r#"{"choices":[{"delta":{"content":"x"},"finish_reason":"stop"}]}"#])
+                .is_ok()
+        );
     }
 }

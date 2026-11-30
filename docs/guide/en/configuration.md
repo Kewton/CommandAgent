@@ -225,8 +225,9 @@ An explicit `stream = "on"` (from `--stream on`, a preset, or this key) also
 carries the `openai-compatible` provider's `chat_completions` transport as a
 server-sent event stream, so a slow turn is not cut off by an idle proxy. The
 raw chunks are still rendered only for an interactive stdin and stdout TTY. An
-absent or `"off"` value, LM Studio, the `responses` API, and a run under a
-`usage_tariff` wallet all stay on the single non-streaming response. See
+absent or `"off"` value, LM Studio, the `responses` API, and any run under a
+`usage_tariff` wallet or a provider-billed wallet (`run_budget`) all stay on the
+single non-streaming response. See
 [CLI reference](cli-reference.md) for the `--stream` flag.
 
 ```toml

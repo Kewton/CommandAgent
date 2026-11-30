@@ -450,7 +450,7 @@ impl PhasePlanPipeline {
                     },
                 )))
             }
-            Err(_) => {
+            Err(err) => {
                 emit_pipeline_event(
                     config,
                     "speculative_phase_plan_discarded",
@@ -459,7 +459,19 @@ impl PhasePlanPipeline {
                     "prefetch_failed",
                 );
                 account.emit_records("prefetch_failed", &calls.close().records, None);
-                None
+                // Issue #1142: a prefetch that got its first chunk and then
+                // failed is terminal; the same input's POST is not repeated. The
+                // error is kept and returned on the planner's next use, so the
+                // fallback never sends it again. A quiet failure still falls
+                // back, as before.
+                if crate::providers::streaming::is_after_first_chunk_error(&err.to_string()) {
+                    Some(Box::new(PrefetchedPlanner::failed(
+                        fallback,
+                        err.to_string(),
+                    )))
+                } else {
+                    None
+                }
             }
         }
     }
@@ -1032,6 +1044,9 @@ struct PrefetchedPlanner {
     first_reply: Arc<Mutex<ReplaySlot>>,
     fallback: Box<dyn ChatClient>,
     last_call: LastCall,
+    /// Issue #1142: the terminal error a prefetch failed with after its first
+    /// chunk. It is returned once, so the same input is never POSTed again.
+    terminal_error: Option<String>,
 }
 
 impl PrefetchedPlanner {
@@ -1051,6 +1066,24 @@ impl PrefetchedPlanner {
             })),
             fallback: fallback.boxed_clone(),
             last_call: LastCall::NoCall,
+            terminal_error: None,
+        }
+    }
+
+    /// A planner whose prefetch failed after its first chunk: the one next call
+    /// returns that terminal error instead of POSTing the same input again.
+    fn failed(fallback: &dyn ChatClient, error: String) -> Self {
+        Self {
+            id: 0,
+            first_reply: Arc::new(Mutex::new(ReplaySlot {
+                reply: None,
+                awaiting_turn: None,
+                latest_clone: std::collections::BTreeMap::new(),
+                next_id: 1,
+            })),
+            fallback: fallback.boxed_clone(),
+            last_call: LastCall::NoCall,
+            terminal_error: Some(error),
         }
     }
 
@@ -1103,6 +1136,7 @@ impl ChatClient for PrefetchedPlanner {
             first_reply: Arc::clone(&self.first_reply),
             fallback: self.fallback.boxed_clone(),
             last_call: LastCall::NoCall,
+            terminal_error: self.terminal_error.clone(),
         })
     }
 
@@ -1167,6 +1201,9 @@ impl ChatClient for PrefetchedPlanner {
         native_tools_enabled: bool,
         on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     ) -> anyhow::Result<AssistantReply> {
+        if let Some(error) = self.terminal_error.take() {
+            return Err(anyhow::anyhow!("{error}"));
+        }
         if let Some(reply) = self.replay() {
             return Ok(reply);
         }
@@ -1182,6 +1219,9 @@ impl ChatClient for PrefetchedPlanner {
         tools: &[ToolSpec],
         native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        if let Some(error) = self.terminal_error.take() {
+            return Err(anyhow::anyhow!("{error}"));
+        }
         if let Some(reply) = self.replay() {
             return Ok(reply);
         }
