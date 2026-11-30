@@ -727,7 +727,9 @@ mod tests {
     #[test]
     fn the_provider_early_chunk_is_what_the_observation_keeps() {
         // The provider field arrives on an early chunk and never again; a later
-        // chunk carries only usage. The observation reads the early chunk.
+        // chunk carries only usage. The leaf keeps the early one and hands the
+        // existing (top-level) `observe` a body it reads, so a router that
+        // reports it only early is not missed.
         let (parsed, _) = assemble(&[
             r#"{"provider":"OpenInference","choices":[{"delta":{"content":"a"}}]}"#,
             r#"{"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
@@ -735,6 +737,12 @@ mod tests {
         .unwrap();
         let observed: Value = serde_json::from_str(parsed.observed_body()).unwrap();
         assert_eq!(observed["provider"], "OpenInference");
+        assert_eq!(
+            crate::providers::openrouter_routing::observe(parsed.observed_body()),
+            crate::providers::openrouter_routing::Observation::Reported(
+                "OpenInference".to_string()
+            )
+        );
     }
 
     #[test]

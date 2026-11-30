@@ -141,21 +141,13 @@ pub(crate) enum Observation {
     Unparseable,
 }
 
-/// Reads only the `provider` field, top level or on `choices[0]`; nothing else
-/// in the body is inspected or kept. The two spellings are one observation, so
-/// a router that reports it on the choice it names is not missed.
+/// Reads only the top-level `provider` field; nothing else in the body is
+/// inspected or kept.
 pub(crate) fn observe(body: &str) -> Observation {
     let Ok(Value::Object(object)) = serde_json::from_str::<Value>(body) else {
         return Observation::Unparseable;
     };
-    let reported = object.get("provider").or_else(|| {
-        object
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .and_then(|choice| choice.get("provider"))
-    });
-    match reported {
+    match object.get("provider") {
         None | Some(Value::Null) => Observation::Missing,
         Some(Value::String(name))
             if !name.trim().is_empty()
