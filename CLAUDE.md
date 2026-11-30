@@ -2,6 +2,12 @@
 
 # Claude Code in this repository
 
+> **Audience.** The Team, Issue-driven parallel development, CommandMate, and
+> memory sections below describe the maintainers' internal multi-agent workflow.
+> External contributors do not need them: follow
+> [`CONTRIBUTING.md`](CONTRIBUTING.md) instead, and see the
+> [repository layout](docs/README.md) for what to read and what to ignore.
+
 The repository rules above (`AGENTS.md`) apply to every Claude Code session.
 Issue-driven parallel development follows
 [`docs/dev/parallel-dev-harness.md`](docs/dev/parallel-dev-harness.md).

@@ -5,6 +5,39 @@ contributor material in [`dev/`](dev/) and repository-level contracts kept at
 stable paths. Start with the root [English](../README.md) or
 [Japanese](../README.ja.md) README if you are new to the project.
 
+## Repository layout
+
+The repository mixes product code, documentation, and maintainer-only internal
+records. This table separates them so external visitors know what to read and
+what they can ignore. Every directory below exists in the current tree.
+
+| Path | Contents | Audience |
+| --- | --- | --- |
+| [`src/`](../src/) | Rust crate and the `commandagent` binary. | Product code |
+| [`gui/`](../gui/) | Web GUI sources. | Product code |
+| [`tests/`](../tests/) | Rust and Python test suites, including corpus fixtures. | Product code |
+| [`packs/`](../packs/) | Pack definitions and fixtures. | Product code |
+| [`intents/`](../intents/) | Intent specifications. | Product code |
+| [`workflows/`](../workflows/) | Declarative workflow definitions. | Product code |
+| [`examples/`](../examples/) | Runnable examples and rehearsal fixtures. | Product code |
+| [`guide/`](guide/README.md) | Bilingual user guide (EN/JA). | User docs |
+| [`user/`](user/) | End-user task documents. | User docs |
+| [`dev/`](dev/) | Contributor contracts, guardrails, and harness documents. | Contributor docs |
+| [`dev-reports/`](../dev-reports/) | Per-Issue development reports, kept as an internal read-only archive. | Internal records |
+| [`workspace/`](../workspace/) | Maintainer runtime state and management records (`management/`, `tmp/`). | Internal records |
+
+External contributors need the product code, `tests/`, `docs/guide/`,
+`docs/user/`, and `docs/dev/`. They can ignore `dev-reports/` and `workspace/`:
+both are internal maintainer records that remain in the tree as a read-only
+archive. Read them as historical evidence, not as current instructions, and do
+not treat them as a deliverable.
+
+Maintainer policy (decision of 2026-11-30): `dev-reports/` and `workspace/`
+stay in-tree as internal records that end users and most contributors need not
+read. Whether to move them out of the tree is deferred; it will be decided in a
+separate Issue only if the need arises. Historical evidence under
+`workspace/management/runs/` and `docs/migration/` is immutable.
+
 The end-user route is [getting started](user/getting-started-cli.md) →
 [detailed tutorial](guide/en/tutorial.md) →
 [CLI reference](guide/en/cli-reference.md). The bilingual

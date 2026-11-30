@@ -13,6 +13,20 @@ requests, and the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) when
 you open a pull request. Report security vulnerabilities as described in
 [`SECURITY.md`](SECURITY.md), not in a public issue.
 
+## What to read, and what to ignore
+
+Product code lives under `src/`, `gui/`, `tests/`, `packs/`, `intents/`,
+`workflows/`, and `examples/`. User and contributor documents live under
+`docs/guide/`, `docs/user/`, and `docs/dev/`. [`docs/README.md`](docs/README.md)
+has the full repository layout table.
+
+`dev-reports/` and `workspace/` are internal maintainer records that stay in the
+tree as a read-only archive; you do not need to read them to contribute. The
+team, CommandMate, and memory sections of `AGENTS.md` and `CLAUDE.md` describe
+the maintainers' internal multi-agent workflow and do not apply to external
+contributors. Historical evidence under `workspace/management/runs/` and
+`docs/migration/` is immutable.
+
 ## Development environment
 
 Install these tools before working on the repository:
