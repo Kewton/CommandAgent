@@ -63,7 +63,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 
 ## Preset
 
-`--preset <name>` で preset を選択します。preset セクションでは、現在の 22 キーすべてを
+`--preset <name>` で preset を選択します。preset セクションでは、現在の 23 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -90,6 +90,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `prompt_layout` | `"stable"` または `"legacy"` | トップレベル値、その後 `"legacy"` |
 | `plan_preset` | `"none"` または `"profile"` | トップレベル／計算された planner 値 |
 | `openrouter_provider` | `only`・`order`（provider slug の配列）と `allow_fallbacks`（boolean）だけを持つ 1 行の inline table。`openai-compatible` の役割が `provider` object として送る。例：`api = "chat_completions"` と `{ only = ["open-inference/fp4"], allow_fallbacks = false }`。`{}` は継承した table を解除（[プロバイダ](providers.md) を参照） | routing なし |
+| `classifier_disable_thinking` | `true` または `false`。`true` のとき、generic `openai-compatible` の Classifier 役割が Chat Completions の本文に `"chat_template_kwargs": {"enable_thinking": false}` を付け、`reasoning_effort` を送らない。思考ありモデルが 64 トークンの classifier 上限内で答えられる。少なくとも 1 つの `openai-compatible` 役割を要求し、`Executor`／`Planner`、LM Studio、OpenAI、Ollama、Gemini、Responses API には送らない | `false` |
 
 `extends` は単一継承です。子が定義したフィールドを優先し、不足フィールドを親から継承します。
 親も 1 個の親を継承できますが、親が見つからない場合や `a -> b -> a` のような循環はエラーです。

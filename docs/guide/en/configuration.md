@@ -65,7 +65,7 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 22 current
+Select a preset with `--preset <name>`. A preset section accepts all 23 current
 keys below. String/enumeration values must be double-quoted; numeric values are
 unquoted integers.
 
@@ -93,6 +93,7 @@ unquoted integers.
 | `prompt_layout` | `"stable"` or `"legacy"` | top-level value, then `"legacy"` |
 | `plan_preset` | `"none"` or `"profile"` | top-level/computed planner value |
 | `openrouter_provider` | one-line inline table with only `only`, `order` (provider slug arrays), and `allow_fallbacks` (boolean), sent as the `provider` object by `openai-compatible` roles; for example with `api = "chat_completions"`, `{ only = ["open-inference/fp4"], allow_fallbacks = false }`; `{}` clears an inherited table (see [Providers](providers.md)) | no routing |
+| `classifier_disable_thinking` | `true` or `false`; when `true`, the generic `openai-compatible` Classifier role adds `"chat_template_kwargs": {"enable_thinking": false}` to its Chat Completions body and sends no `reasoning_effort`, so a thinking model can answer within the 64-token classifier cap; requires at least one `openai-compatible` role and is never sent to `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, or the Responses API | `false` |
 
 `extends` performs single inheritance. The child wins for every field it
 defines, while missing fields come from the parent. Parents may themselves
