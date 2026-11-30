@@ -27,6 +27,11 @@ fixtures/cases.json:provider = "openai-compatible"
 fixtures/cases.json:api = "chat_completions"
 fixtures/cases.json:replay_env = "COMMANDAGENT_COMPATIBLE_REASONING_REPLAY"
 fixtures/cases.json:default_off = "true"
+fixtures/cases.json:run_budget.wallet_protocol = "run-budget.policy/v1"
+fixtures/cases.json:run_budget.ledger_field = "body_sha256"
+fixtures/cases.json:run_budget.bound_field = "input_bound"
+fixtures/cases.json:run_budget.sent_back = "true"
+fixtures/cases.json:run_budget.replay_off_sent_back = "false"
 
 [fixture_contains]
 fixtures/cases.json = [

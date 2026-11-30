@@ -8,6 +8,45 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-30
+
+### Added
+
+- Opt-in repair session policy for the first step repair and the first final
+  acceptance repair: `COMMANDAGENT_REPAIR_SESSION_POLICY` (`default`,
+  `compact_first`, `compact_over_messages:<N>`). With the variable unset, empty
+  or `default`, behavior is unchanged. `repair_session_mode` records the
+  session actually used. Experimental, for A/B measurement (#1121).
+- Opt-in phase session policy for UltraPlan phase boundaries:
+  `COMMANDAGENT_PHASE_SESSION_POLICY` (`shared`, `fresh_per_phase`). With the
+  variable unset, empty or `shared`, all phases share one session as before.
+  With `fresh_per_phase`, phase 2 and later start from a fresh session and keep
+  the structured handoff. Experimental, for A/B measurement (#1122).
+
+Invalid values of either variable fail before the first model call, with a
+fixed message that does not echo the input.
+
+### Changed
+
+- Compatible reasoning replay (`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1`)
+  now works together with a v1 provider-billed wallet instead of being refused
+  before the request. The wallet reserves and counts exactly the posted bytes.
+  Replay stays off by default; with replay off or without a wallet the request
+  body is unchanged (#1124).
+
+### Fixed
+
+- In the eval-events JSONL, the numbers of `compaction_over_budget`
+  (`remaining_chars`, `budget_chars`, `context_budget`) stay readable when a
+  registered config value equals one of those key names. The value is still
+  masked everywhere else (#1106).
+- The six `reasoning_replay_*` field names are protected only on the events
+  that write them (`provider_request`, `provider_response`). A credential equal
+  to one of these names is no longer returned as a plain dynamic key by the GUI
+  evidence projection (#1128).
+- The requirement-plan tests no longer depend on the length of `TMPDIR` or
+  `CARGO_TARGET_DIR` (#1109).
+
 ## [0.1.2] - 2026-11-29
 
 ### Added

@@ -43,7 +43,6 @@ fn compile_error_final_acceptance_skips_readiness_probe() {
     assert!(!event_text.contains("\"event\":\"dev_server_lifecycle\""));
     assert!(!dir.path().join("browser-readiness.json").exists());
 }
-
 #[test]
 #[cfg(unix)]
 fn compile_error_repair_prompt_anchors_file_and_then_runs_readiness() {
@@ -192,7 +191,6 @@ fn compile_error_repair_prompt_anchors_file_and_then_runs_readiness() {
         "{event_text}"
     );
 }
-
 #[test]
 #[cfg(unix)]
 fn step_verify_api_mismatch_prompt_and_poll_fix_passes_build() {
@@ -254,7 +252,6 @@ fn step_verify_api_mismatch_prompt_and_poll_fix_passes_build() {
     assert!(event_text.contains("\"repair_session_mode\":\"appended\""));
     assert!(event_text.contains("\"ok\":true"), "{event_text}");
 }
-
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_repair_recovers_in_compact_session_after_appended_no_edit() {
@@ -315,7 +312,6 @@ fn step_verify_compile_repair_recovers_in_compact_session_after_appended_no_edit
     );
     assert!(event_text.contains("\"ok\":true"), "{event_text}");
 }
-
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_regeneration_recovers_after_compact_zero_edit() {
@@ -383,7 +379,6 @@ fn step_verify_compile_regeneration_recovers_after_compact_zero_edit() {
         "{event_text}"
     );
 }
-
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_regeneration_fires_after_edit_but_fail_then_compact_zero_edit() {
@@ -1266,4 +1261,20 @@ Type error: Cannot find name 'player'. Did you mean 'PLAYER_W'?\n\n\
         prompt.contains("Cannot-find-name repair for `player`"),
         "{prompt}"
     );
+}
+#[test]
+#[cfg(unix)]
+fn step_repair_first_attempt_uses_compact_session_under_compact_first() {
+    use crate::planner::runner::phase::repair_session_policy as policy;
+    let dir = tempfile::tempdir().unwrap();
+    let events = dir.path().join("events.jsonl");
+    write_api_mismatch_build_shim(dir.path());
+    let mut cfg = config(dir.path().to_path_buf());
+    cfg.profile = "nextjs".to_string();
+    cfg.eval_events_path = Some(events);
+    let mut execution = FakeClient::new(vec![
+        api_mismatch_initial_reply(3011),
+        api_mismatch_poll_fix_reply(),
+    ]);
+    policy::assert_first_step_repair_compact(&mut execution, &api_mismatch_step_plan(), &cfg);
 }

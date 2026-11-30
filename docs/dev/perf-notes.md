@@ -188,3 +188,154 @@ replays full file/command bodies.
 | tool-result echoes | file contents, build output, browser transcripts | bound at source and on request assembly |
 | model text | plan/repair narration and step explanations | stable prefix hoisting; tail-only variability |
 | fresh feedback | missing-path lists, repair hints, and progress nudges | keep the tail concise and objective-first |
+
+## Repair Session A/B Protocol (Issue #1121)
+
+Step verify repair and final acceptance repair start on the appended session and
+switch to a fresh `SessionSnapshot::new()` (`compact`) only after a stall with
+zero edits. On local models the first appended turn can burn minutes of
+generation before the already-implemented compact path is reached. The
+`COMMANDAGENT_REPAIR_SESSION_POLICY` environment variable is an experimental,
+opt-in way to enter the existing compact path earlier:
+
+- unset, empty, or `default`: unchanged behavior;
+- `compact_first`: the first step repair and the first final acceptance repair
+  start in a compact fresh session;
+- `compact_over_messages:<N>`: the first repair starts compact only when the
+  current session already holds at least `N` messages;
+- any other value, invalid UTF-8, an empty threshold, or an overflowing
+  threshold fails configuration resolution with a fixed message that never
+  echoes the input.
+
+Only the first repair turn is affected. Later retry conditions and limits,
+verification, the zero-edit fallback, compile re-anchoring, and the repair
+prompt wording are unchanged, and `repair_session_mode` records the session that
+was actually used (`compact` or `appended`).
+
+### Measurement protocol
+
+Compare at equal scope: same model, same host, same profile, same context
+budget, same Ollama residency/keep-alive setting, and the same scenario prompt.
+Run each arm on a clean workspace, with enough repetitions to separate model
+variance from the policy effect.
+
+- Arm A (baseline): `COMMANDAGENT_REPAIR_SESSION_POLICY` unset or `default`.
+- Arm B: `COMMANDAGENT_REPAIR_SESSION_POLICY=compact_first`, and separately
+  `compact_over_messages:<N>` for the low-message threshold that fits the
+  scenario.
+
+For every completed run record, from the `Time profile:` line and the eval
+events:
+
+- `generation_seconds` and `prefill_seconds`;
+- total wall-clock time;
+- zero-edit count: repair turns that changed no source path;
+- completion rate: runs that reach full success and the acceptance gates.
+
+Use late-turn `prefill_seconds` together with prompt growth as the cache
+signal. Do not use Ollama `prompt_eval_count` as a cache signal: on Ollama
+0.31.1 it reports the total prompt equivalent even on cache hits.
+
+### Go/No-Go criteria
+
+Go for `compact_first` (or a `compact_over_messages:<N>` preset) only when all
+of the following hold at equal scope:
+
+- completion rate and acceptance are not worse than the baseline;
+- zero-edit count is not worse than the baseline;
+- worst-case total wall-clock time is not worse, and the median
+  `generation_seconds` and total wall-clock time improve.
+
+No-Go when completion rate or acceptance regresses, when zero-edit count grows,
+or when the wall-clock gain is within run-to-run noise. Until a Go verdict is
+recorded with evidence, the default stays `default` and the variable remains
+opt-in.
+
+## Phase Session A/B Protocol (Issue #1122)
+
+An UltraPlan run reuses one `SessionSnapshot` across every phase, step, and
+repair, while `UltraRunContext` and `StepPromptContext` already carry the
+structured cross-phase state. On long runs the earlier phases' raw tool output
+and error logs stay in the prompt, which raises prefill and compaction pressure
+and can erode late-phase instruction adherence. The
+`COMMANDAGENT_PHASE_SESSION_POLICY` environment variable is an experimental,
+opt-in way to start each phase from a fresh session:
+
+- unset, empty, or `shared`: unchanged single-session behavior;
+- `fresh_per_phase`: phase 2 and later start from `SessionSnapshot::new()`
+  while `UltraRunContext` and `StepPromptContext` keep carrying the structured
+  handoff (completed phases, created/changed paths, pending artifacts and
+  evidence, contracts);
+- any other value or invalid UTF-8 fails configuration resolution at the run
+  entry points, before the first model call, with a fixed message that never
+  echoes the input.
+
+Only the phase boundary is affected. Steps inside one phase and the
+intermediate profile repair share that phase's session, the final acceptance
+repair keeps the last phase's session, and `ultra_phase_context_attached`
+keeps its name, fields, and `shared_execution_session: true`; its
+`session_message_count` is `0` at a fresh phase start. Verification, gates, and
+the acceptance semantics are unchanged.
+
+### Measurement protocol
+
+Two parts, pre-committed here before any live run.
+
+**Offline two-point measurement** (already recorded for this change, base
+`develop` extracted under `target/` and run with the same synthetic client):
+base and head (`unset`) sent byte-identical phase one, phase two step plan, and
+phase two execution requests in the two-phase, three-step scene, and emitted
+identical `ultra_phase_context_attached` events (`session_message_count` `0`
+then `6`). The committed tests keep the falsifiable parts:
+
+- with the variable unset, empty, or `shared`, the same scene must show
+  `session_message_count` `6` at the phase two attach, phase two's first
+  execution request must replay the six-message `user,assistant,tool` sequence,
+  and the empty and `shared` spellings must send the same requests as unset;
+- the `fresh_per_phase` scenes assert the new behavior in that same scene:
+  `session_message_count` is `0` at every fresh phase start and phase two's
+  first execution request carries no phase one tool transcript while the
+  structured handoff stays in the phase prompt.
+
+**Paired local runs** for the completion-rate and wall-clock verdict: same
+model, same host, same profile, same context budget, same Ollama
+residency/keep-alive setting, and the same scenario prompt. Run each arm on a
+clean workspace, with enough repetitions to separate model variance from the
+policy effect.
+
+- Arm A (baseline): `COMMANDAGENT_PHASE_SESSION_POLICY` unset, empty, or
+  `shared`.
+- Arm B: `COMMANDAGENT_PHASE_SESSION_POLICY=fresh_per_phase`.
+
+For every completed run record, from the `Time profile:` line and the eval
+events:
+
+- `generation_seconds` and `prefill_seconds`;
+- total wall-clock time;
+- re-read turn count: turns whose Read/Grep targets were created or reported in
+  an earlier phase and are re-inspected after the reset;
+- compaction count: compaction events that fired during the run;
+- completion rate: runs that reach full success and the acceptance gates.
+
+Use late-turn `prefill_seconds` together with prompt growth as the cache
+signal. Do not use Ollama `prompt_eval_count` as a cache signal: on Ollama
+0.31.1 it reports the total prompt equivalent even on cache hits.
+
+### Go/No-Go criteria
+
+Pre-committed rule. Go for `fresh_per_phase` only when all of the following
+hold at equal scope:
+
+- completion rate and acceptance are not worse than the baseline;
+- total wall-clock time and median `generation_seconds` improve beyond
+  run-to-run noise;
+- the re-read turn count and the compaction count do not grow enough to erode
+  the wall-clock gain;
+- `prefill_seconds` does not regress after the first turn of a phase.
+
+No-Go when completion rate or acceptance regresses, when the wall-clock gain is
+within run-to-run noise, or when re-reads and compaction consume the gain.
+Until a Go verdict is recorded with evidence, the default stays `shared` and
+the variable remains opt-in. If re-reads erode the gain, the follow-up is a
+lightweight host-side file/export summary in `UltraRunContext`, not LLM
+summarization.

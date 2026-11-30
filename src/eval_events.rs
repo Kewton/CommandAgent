@@ -166,7 +166,7 @@ pub fn emit(path: Option<&Path>, mut event: Value) {
 /// secret only by name and is rewritten in place.
 fn redact_event(path: Option<&Path>, event: &mut Value) {
     if let Some(context) = crate::sensitive_data::active_for(path) {
-        context.scrub_value_lenient(event);
+        context.scrub_event_lenient(event);
     }
 }
 

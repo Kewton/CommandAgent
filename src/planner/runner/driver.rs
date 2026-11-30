@@ -934,6 +934,7 @@ pub fn generate_and_run_step_plan_with_ui(
     config: &Config,
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
+    super::phase::repair_session_policy::resolve_from_env()?;
     crate::tools::profile_tools::refuse_for_client(config, &*execution)?;
     let plan = generate_step_plan_with_ui(planner, goal, config, ui)?;
     save_step_plan(&config.workspace_root, &plan)?;
@@ -954,6 +955,7 @@ pub fn run_step_plan_with_ui(
     config: &Config,
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
+    super::phase::repair_session_policy::resolve_from_env()?;
     crate::tools::profile_tools::refuse_for_client(config, &*client)?;
     let mut session = SessionSnapshot::new();
     run_step_plan_with_session_with_ui(

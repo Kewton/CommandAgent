@@ -687,14 +687,38 @@ impl BudgetedBody {
         body: &Value,
         purpose: SendPurpose,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
+        Ok(Self::from_bytes(
+            handle,
+            &serde_json::to_vec(body)?,
+            purpose,
+        ))
+    }
+
+    /// The exact bytes a request sends, reserved and started as they are (Issue #1124). They are
+    /// carried through untouched, so what the wallet counts, hashes, and admits is what leaves —
+    /// the path a replayed reasoning block needs, since re-serializing it would lose its bytes.
+    pub(crate) fn from_bytes(
+        handle: &Arc<RunBudgetHandle>,
+        bytes: &[u8],
+        purpose: SendPurpose,
+    ) -> Self {
+        Self::with_bytes(handle, bytes.to_vec(), purpose)
+    }
+
+    /// [`Self::from_bytes`] on bytes already owned, so an exact body is copied once.
+    pub(crate) fn with_bytes(
+        handle: &Arc<RunBudgetHandle>,
+        bytes: Vec<u8>,
+        purpose: SendPurpose,
+    ) -> Self {
+        Self {
             handle: handle.clone(),
             command: handle.command_now(),
-            bytes: serde_json::to_vec(body)?,
+            bytes,
             purpose,
             final_repair: None,
             endpoint: None,
-        })
+        }
     }
 
     /// The bytes of one Responses request of a `usage_tariff` wallet, posted to `endpoint`. A v1

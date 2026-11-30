@@ -239,14 +239,13 @@ off のままです。off のときは何も記録・付与・送信せず、LM 
 - 対象は **Chat Completions だけ**で、Responses の経路は変わりません。
 - 各 turn はこの transport の他の turn と同じく **non-streaming** です。
 
-replay と **provider 請求の run budget（wallet）** はこの経路では同時に使えません。wallet の経路では
-request body が予約・送信の前に再シリアライズされるため、replay する block の生のバイトが失われます。
-そのためこの組み合わせは Chat Completions の入口で、body を組む前・予約の前・request の前に拒否し、
-いつもの `provider_error` event（`error_kind: "unsupported_combination"`、
-`reason: "compatible_reasoning_replay_with_run_budget"`）に固定の理由を記録します。replay の設定を
-外すか、wallet なしで実行してください。POST の 1 か所でも同じ拒否を最後の番人として行い、
-wallet があるのに生のバイトを送ることはありません（`error_kind: "unsupported_combination"`、
-`reason: "exact_json_with_run_budget"`）。
+replay と **provider 請求の run budget（wallet）** はこの経路で同時に使えます。wallet の経路では
+request body を予約・送信の前に再シリアライズしなくなりました。replay する block を含む生のバイトが
+`BudgetedBody::from_bytes` を通るため、予約するバイト・送るバイト・ledger の `body_sha256` は同一です。
+予約の `input_bound` はそのバイトを数えるため、replay する block のバイトも bound に入ります。replay off、
+または wallet なしのときの request body は、この設定ができる前とバイト単位で同じです。（Issue #1124 より前は
+この組み合わせを `reason: "compatible_reasoning_replay_with_run_budget"` /
+`reason: "exact_json_with_run_budget"` で拒否していましたが、その拒否は無くなりました。）
 
 replay と reasoning effort は独立です。`COMMANDAGENT_COMPATIBLE_REASONING_EFFORT`（または preset の値）
 が `none` 以外でも replay する block と一緒に送り、`none` は今まで通り動きます。
