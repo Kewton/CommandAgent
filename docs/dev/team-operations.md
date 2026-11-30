@@ -53,7 +53,7 @@ Lessons and procedures that every session must follow belong here.
 - **The PM starts and stops dev-team instances** (2026-11-11, 「開発体制の各
   セッションの停止と起動を許可します」). Record each in the ledger. Starting or
   stopping the CommandMate server stays with the user.
-- **Reviewers** (2026-10-30, 「Issueのレビューはcodex-3で、別リポジトリの factory は
+- **Reviewers** (2026-10-30, 「Issueのレビューはcodex-3で、Musubi の factory は
   codexにレビュー依頼して」; since 2026-11-21 the reviewer is `codex` and the
   `claude-2` fallback below is withdrawn because `claude-2` is the PM: when
   `codex` stops midway, the PM tells the user). Issue and PR reviews go to `codex-3`. If `codex-3`
