@@ -213,7 +213,11 @@ fn push(out: &mut Vec<Violation>, path: &str, code: &'static str) {
         return;
     }
     let path = if path.is_empty() { "/" } else { path };
-    out.push(Violation::new(truncate(path).to_string(), code));
+    // The path holds keys the model sent. Scrub the whole value before the bound,
+    // so a registered value that straddles the cut is never left as a fragment
+    // (Issue #1129 review B1). The bound and the JSON encoding come after.
+    let scrubbed = crate::sensitive_data::scrub_active(path);
+    out.push(Violation::new(truncate(&scrubbed).to_string(), code));
 }
 
 fn truncate(path: &str) -> &str {

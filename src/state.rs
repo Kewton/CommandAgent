@@ -143,6 +143,7 @@ impl RefusalDiagnostic {
             .collect()
     }
 
+    /// Whether any violation carries a typed size to put back after the scrub.
     pub(crate) fn has_size(&self) -> bool {
         self.violations
             .iter()
@@ -343,10 +344,16 @@ impl ConversationMessage {
         let stripped =
             crate::tools::profile_tools::schema::validate::strip_sizes(&content.into(), &sizes);
         let content = tool_history::history_content(Some(&name), &stripped);
-        let measured_sizes = sizes
-            .into_iter()
-            .map(|size| size.map(MeasuredSize::from_detail))
-            .collect();
+        // A refusal with no typed size keeps the field empty, so the message and
+        // its trace keep the shape they had before the typed refusal existed.
+        let measured_sizes = if sizes.iter().any(Option::is_some) {
+            sizes
+                .into_iter()
+                .map(|size| size.map(MeasuredSize::from_detail))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
             role: "tool".to_string(),
             content,

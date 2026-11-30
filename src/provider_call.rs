@@ -1000,6 +1000,10 @@ fn restore_size_refusals(
         ) {
             message.content = restored;
         } else if redaction.is_some() && diagnostic.has_size() {
+            // Only a refusal with numbers to put back is rebuilt whole. A size-less
+            // refusal gets the same whole-path scrub before its bound at the
+            // receiving boundary, so its stored, bounded body is already safe and
+            // keeps today's summary (Issue #1129 review B1).
             let data =
                 crate::tools::profile_tools::schema::validate::render_scrubbed(&diagnostic, &scrub);
             message.content = crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_refusal(
@@ -1021,12 +1025,27 @@ fn record_provider_trace(
     native_tools_enabled: bool,
     result: &anyhow::Result<AssistantReply>,
 ) {
+    if !crate::run_trace::enabled() {
+        return;
+    }
+    // The run trace's request shape is fixed (`commandagent.run-trace/v1`) and
+    // predates the typed refusal. Project each message back to the fields it had,
+    // so the trace keeps the same keys; the session file keeps the new one
+    // (Issue #1129 review B2).
+    let messages = messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            message.refusal = None;
+            message
+        })
+        .collect::<Vec<_>>();
     if let Err(error) = crate::run_trace::record_provider_exchange(
         config.eval_events_path.as_deref(),
         scope.as_str(),
         provider,
         model,
-        messages,
+        &messages,
         tools,
         native_tools_enabled,
         result,
@@ -2474,6 +2493,70 @@ mod tests {
         assert!(traces[0].contains("\"scope\": \"executor\""));
         assert!(traces[0].contains("/Users/<user>/project"));
         assert!(!traces[0].contains("sk-test-secret"));
+    }
+
+    /// Issue #1129 review B2: the run trace's request messages keep exactly the
+    /// keys the base shape had, even when the message carries a typed refusal. The
+    /// session file keeps the new field; only the trace projection drops it.
+    #[test]
+    fn provider_trace_request_messages_keep_the_base_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let events_path = tmp.path().join("run/events.jsonl");
+        std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+        let mut config = crate::tools::profile_tools::effects::config_for_test(tmp.path());
+        config.eval_events_path = Some(events_path);
+        let _trace = crate::run_trace::install(true);
+        let diagnostic = crate::state::RefusalDiagnostic::new(
+            "received_native",
+            vec![crate::state::RefusalViolation::new(
+                "too_many_elements",
+                "/".to_string(),
+                Some(crate::state::MeasuredSize::from_detail(
+                    crate::tools::profile_tools::schema::SizeDetail::floor(513, 512, "elements"),
+                )),
+            )],
+        );
+        let message = ConversationMessage::tool_refusal(
+            "SubmitConfig",
+            Some("call-1"),
+            "profile_tool_refused: schema_violation: {}",
+            diagnostic,
+        );
+        record_provider_trace(
+            &config,
+            ProviderCallScope::Executor,
+            "trace-model",
+            "trace-model",
+            &[message],
+            &[],
+            false,
+            &Ok(AssistantReply::text("done")),
+        );
+        let traces = std::fs::read_dir(tmp.path().join("run/trace"))
+            .unwrap()
+            .flatten()
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        let document: serde_json::Value = serde_json::from_str(&traces[0]).unwrap();
+        let keys = document["request"]["messages"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = [
+            "content",
+            "measured_sizes",
+            "name",
+            "role",
+            "tool_call_id",
+            "tool_calls",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys, expected, "{}", traces[0]);
     }
 
     #[test]

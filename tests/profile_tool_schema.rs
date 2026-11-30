@@ -2571,6 +2571,77 @@ fn a_later_reply_of_the_same_tool_takes_no_previous_diagnostic() {
     set_current(None);
 }
 
+/// Issue #1129 review B1: a registered value that crosses the 128-byte path bound
+/// is scrubbed whole before the path is bounded, so no fragment of it reaches the
+/// fake provider in the refusal body.
+#[test]
+fn a_registered_value_crossing_the_path_bound_is_not_sent_in_the_refusal() {
+    let _guard = lock();
+    let secret = format!("STRADDLE1129{}", "x".repeat(180));
+    assert!(secret.len() > 128);
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config(
+        &config,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let message = tool_message(&requests, 1);
+    let path = violation_of(&message)["path"].as_str().unwrap().to_string();
+    assert!(
+        !path.contains(&secret[..64]),
+        "the path kept a fragment of the registered value: {path}"
+    );
+    assert!(!path.contains(&secret), "{path}");
+    assert!(!message.contains(&secret[..64]), "{message}");
+    set_current(None);
+}
+
+/// Issue #1129 review B1: a registered value that contains a quote and is used as
+/// an unknown key is scrubbed before the refusal JSON escapes it, so decoding the
+/// body does not bring the value back.
+#[test]
+fn a_registered_quote_key_is_scrubbed_before_the_refusal_json_is_encoded() {
+    let _guard = lock();
+    let secret = "quote\"secret-1129-alpha".to_string();
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config(
+        &config,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let message = tool_message(&requests, 1);
+    let path = violation_of(&message)["path"].as_str().unwrap().to_string();
+    assert!(!path.contains("secret-1129"), "{path}");
+    assert!(!message.contains("secret-1129"), "{message}");
+    set_current(None);
+}
+
 /// Issue #1098 review fix 4 (B3): a reply with 33 size refusals (each followed by a
 /// passing call) must keep every refusal's numbers. The old 32-entry cap dropped the
 /// first, so its phrase and size would vanish. Each refusal is a distinct byte count,
