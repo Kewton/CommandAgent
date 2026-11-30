@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::config::{Config, OllamaThink, Provider};
 use crate::eval_events;
+use crate::providers::guidance::default_model;
 use crate::providers::streaming::CancelToken;
 use crate::providers::usage_observation::CacheWriteObservation;
 use crate::providers::{AssistantReply, ChatClient, ProviderResponseMetadata, ResponseTiming};
@@ -773,6 +774,7 @@ where
                     reasoning,
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
+                let result = apply_default_model_guidance(config, scope, &model, result);
                 let response = response.filter(|_| result.is_ok());
                 // Only a reply that survived both the limit and its own parse
                 // keeps the reasoning of this call; a failed or cut turn lends
@@ -1039,6 +1041,44 @@ fn enforce_response_limit(
         ));
     }
     Ok(reply)
+}
+
+/// Whether the call's model came from the built-in default, traced through the
+/// executor for a planner that inherited it. Only the configuration source is
+/// read here; whether the error is an Ollama model-not-found is decided by the
+/// guidance leaf.
+fn model_uses_builtin_default(config: &Config, scope: ProviderCallScope, model: &str) -> bool {
+    if scope.is_planner() {
+        default_model::planner_uses_builtin_default(
+            &config.field_sources.planner_model,
+            &config.planner_model,
+            config.planner_provider,
+            &config.field_sources.model,
+            &config.model,
+            config.provider,
+        )
+    } else {
+        model == config.model
+            && default_model::uses_builtin_default(&config.field_sources.model, &config.model)
+    }
+}
+
+fn apply_default_model_guidance(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    result: anyhow::Result<AssistantReply>,
+) -> anyhow::Result<AssistantReply> {
+    match result {
+        Ok(reply) => Ok(reply),
+        Err(error) => {
+            if model_uses_builtin_default(config, scope, model) {
+                Err(default_model::rewrite_ollama_model_not_found(error, model))
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 pub fn is_aborted_by_user(error: &str) -> bool {
@@ -1855,6 +1895,84 @@ mod tests {
         let request = server.join().expect("server");
         assert!(request.get("think").is_none(), "{request}");
         assert_eq!(provider_turn(&events_path)["think"], "omitted");
+    }
+
+    fn ollama_not_found(model: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "Ollama request failed: HTTP 404 Not Found\nHint: Model `{model}` was not found. Run `ollama pull {model}`, then run `commandagent --doctor`."
+        )
+    }
+
+    #[test]
+    fn default_source_rewrites_the_missing_model_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+
+        let result = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            Err(ollama_not_found(&config.model)),
+        );
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+    }
+
+    #[test]
+    fn explicit_same_id_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "flag".to_string();
+
+        let result = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            Err(ollama_not_found(&config.model)),
+        );
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    #[test]
+    fn inherited_planner_follows_the_executor_source() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "default".to_string();
+        config.field_sources.model = "preset:same".to_string();
+
+        let explicit = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.planner_model,
+            Err(ollama_not_found(&config.planner_model)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(explicit.contains("ollama pull"), "{explicit}");
+        assert!(!explicit.contains("built-in default"), "{explicit}");
+
+        config.field_sources.model = "default".to_string();
+        let inherited = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.planner_model,
+            Err(ollama_not_found(&config.planner_model)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(inherited.contains("built-in default"), "{inherited}");
+        assert!(!inherited.contains("ollama pull"), "{inherited}");
     }
 
     #[test]

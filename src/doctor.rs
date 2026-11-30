@@ -669,9 +669,13 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
             "planner",
             config.planner_provider,
             config.planner_model.as_str(),
-            default_model::uses_builtin_default(
+            default_model::planner_uses_builtin_default(
                 &config.field_sources.planner_model,
                 &config.planner_model,
+                config.planner_provider,
+                &config.field_sources.model,
+                &config.model,
+                config.provider,
             ),
         ),
     ]
@@ -1112,7 +1116,6 @@ fn ollama_checks(host: &str, roles: &[(&str, &str, bool)]) -> Vec<DoctorCheck> {
                         "role": role,
                         "model": model,
                         "present": present,
-                        "builtin_default": *builtin_default,
                     }),
                 ));
             }
@@ -1959,7 +1962,6 @@ mod tests {
 
         let check = &checks[1];
         assert_eq!(check.status, CheckStatus::Fail);
-        assert_eq!(check.details["builtin_default"], true);
         let remediation = check.remediation.as_deref().unwrap();
         assert!(remediation.contains("built-in default"), "{remediation}");
         assert!(remediation.contains("ollama list"), "{remediation}");

@@ -54,18 +54,9 @@ fn status_hint(provider: Provider, model: &str, status: u16) -> String {
             ),
             None => "Check provider authentication and run `commandagent --doctor`.".to_string(),
         },
-        404 if provider == Provider::Ollama => {
-            if default_model::is_builtin_default(&model) {
-                format!(
-                    "{} Then run `commandagent --doctor`.",
-                    default_model::missing_default_model_guidance(&model)
-                )
-            } else {
-                format!(
-                    "Model `{model}` was not found. Run `ollama pull {model}`, then run `commandagent --doctor`."
-                )
-            }
-        }
+        404 if provider == Provider::Ollama => format!(
+            "Model `{model}` was not found. Run `ollama pull {model}`, then run `commandagent --doctor`."
+        ),
         404 if provider == Provider::LmStudio => format!(
             "Model `{model}` was not found. Load it in LM Studio or enable Just-In-Time loading, then run `commandagent --doctor`."
         ),
@@ -133,29 +124,6 @@ mod tests {
         assert_eq!(
             error,
             "Ollama request failed: HTTP 404 Not Found\nHint: Model `qwen3:latest` was not found. Run `ollama pull qwen3:latest`, then run `commandagent --doctor`."
-        );
-    }
-
-    #[test]
-    fn missing_built_in_default_model_reports_listing_and_selection() {
-        let error = http_status_error(
-            Provider::Ollama,
-            crate::config::DEFAULT_MODEL,
-            reqwest::StatusCode::NOT_FOUND,
-        )
-        .to_string();
-
-        assert!(error.contains("built-in default"), "{error}");
-        assert!(error.contains("ollama list"), "{error}");
-        assert!(
-            error.contains("commandagent --provider ollama --model"),
-            "{error}"
-        );
-        assert!(error.contains(".commandagent/config.toml"), "{error}");
-        assert!(!error.contains("ollama pull"), "{error}");
-        assert!(
-            error.ends_with("Then run `commandagent --doctor`."),
-            "{error}"
         );
     }
 

@@ -424,6 +424,87 @@ def test_missing_built_in_default_model_doctor_reports_ollama_list_guidance(
     assert not result.leaked_processes
 
 
+def doctor_json_command(extra: str = "", setup: str = "") -> str:
+    return "\n".join(
+        part
+        for part in [
+            setup,
+            http_mock_start(),
+            f'"$BIN" --doctor --json --ollama-host "http://127.0.0.1:$PORT" {extra} '
+            '</dev/null >"$T/doctor.json" 2>"$T/doctor.err"',
+            "rc=$?",
+            "read -r -t 20 -u 3 HIT || echo MOCK_NO_HIT",
+            'kill -TERM "$MPID" 2>/dev/null || true',
+            "read -r -t 20 -u 3 _ || true",
+            "jq -r '.checks[] | select(.id == \"provider.ollama.executor_model\" "
+            "or .id == \"provider.ollama.planner_model\") | [.id, (.remediation // \"\")] "
+            "| @tsv' \"$T/doctor.json\"",
+            'cat "$T/doctor.err"',
+            "exit $rc",
+        ]
+        if part
+    )
+
+
+def test_explicit_default_id_doctor_keeps_pull_for_the_inherited_planner(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    result = harness.run_case(
+        mock_case(
+            doctor_json_command(extra='--model "qwen3.6:27b-coding-nvfp4"'),
+            exit_code=1,
+            stdout_contains=[
+                "provider.ollama.executor_model\tpull 'qwen3.6:27b-coding-nvfp4'",
+                "provider.ollama.planner_model\tpull 'qwen3.6:27b-coding-nvfp4'",
+            ],
+            must_not_contain=[
+                "MOCK_NOT_READY",
+                "MOCK_NO_HIT",
+                "MOCK_NO_REPORT",
+                "built-in default",
+            ],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_preset_default_id_doctor_keeps_pull_for_the_inherited_planner(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    setup = "\n".join(
+        [
+            "mkdir -p .commandagent",
+            "printf '[preset.same]\\nmodel = \"qwen3.6:27b-coding-nvfp4\"\\n' "
+            "> .commandagent/config.toml",
+        ]
+    )
+    result = harness.run_case(
+        mock_case(
+            doctor_json_command(extra="--preset same", setup=setup),
+            exit_code=1,
+            stdout_contains=[
+                "provider.ollama.executor_model\tpull 'qwen3.6:27b-coding-nvfp4'",
+                "provider.ollama.planner_model\tpull 'qwen3.6:27b-coding-nvfp4'",
+            ],
+            must_not_contain=[
+                "MOCK_NOT_READY",
+                "MOCK_NO_HIT",
+                "MOCK_NO_REPORT",
+                "built-in default",
+            ],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
 def test_a_mock_left_running_fails_the_case(
     binary: Path, guard: harness.NetworkGuard, case_path: str
 ) -> None:
