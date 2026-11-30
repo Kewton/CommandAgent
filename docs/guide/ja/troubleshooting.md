@@ -4,7 +4,8 @@
 
 最初に、アクティブなワークスペース、選択した preset、プロバイダの役割、model ID を確認します。
 TUI の `/status` は実効設定と readiness、`/runs` は最近の run と recovery 情報を表示します。
-runtime evidence は通常 `<workspace>/.anvil/runs/<run-id>/` に書き込まれます。
+runtime evidence は通常 `<workspace>/.commandagent/runs/<run-id>/` に書き込まれます。既存の
+`.anvil/` run 入力は移行期間中も読み取り可能です。
 
 ## `GEMINI_API_KEY is not set`
 

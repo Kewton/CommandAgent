@@ -10,8 +10,9 @@
 **A local-first coding agent that turns a goal into verified code through a
 minimal loop or structured plans.**
 
-CommandAgent works inside a trusted local workspace, uses Ollama, LM Studio,
-Gemini, or OpenAI as its model provider, and keeps implementation tied to verification.
+CommandAgent works inside a trusted local workspace, uses Ollama, LM Studio, a
+generic OpenAI-compatible server (including OpenRouter routing), Gemini, or
+OpenAI as its model provider, and keeps implementation tied to verification.
 Start with a single prompt, generate a reusable YAML plan, or let an UltraPlan
 break a larger goal into phases and repair failures along the way.
 
@@ -61,8 +62,9 @@ walkthrough; it contacts no provider and is not a provider-backed run.
   `--ultra-plan-run`, and `--run-ultra-plan`.
 - **Task profiles** — use `generic`, `nextjs`, `python-cli`, or `data` guidance
   and verification contracts.
-- **Multiple providers** — run locally with Ollama or LM Studio, or connect to
-  Gemini and OpenAI.
+- **Multiple providers** — run locally with Ollama or LM Studio, connect to
+  Gemini or OpenAI, or use a generic `openai-compatible` server (including
+  OpenRouter routing).
 - **Verification and repair** — check claimed results, collect evidence, and
   feed failures into bounded repair loops.
 - **Interactive TUI** — get a fixed status footer, activity spinner, streaming
@@ -145,6 +147,7 @@ Other entry points:
 | Rust 1.88 or newer | Building and installing CommandAgent |
 | Ollama (optional) | Local model execution |
 | LM Studio (optional) | Local OpenAI-compatible model execution |
+| Generic OpenAI-compatible server (optional) | Local or gateway OpenAI-compatible execution, including OpenRouter routing |
 | `GEMINI_API_KEY` or `OPENAI_API_KEY` (optional) | Gemini or OpenAI execution |
 | Node.js and npm (optional) | Installing and running the interaction probe |
 | Python 3 (optional) | Evaluation tooling and Python-oriented checks |
@@ -171,11 +174,7 @@ The installer verifies SHA-256 and installs to `~/.local/bin`; use `--version`
 or `--prefix` to customize it. Without `--version` it installs the latest
 stable release, or the newest pre-release while no stable release exists. Piping a remote script has supply-chain risks.
 Unlike this binary download, `scripts/setup.sh` builds from source and prepares
-the development environment. crates.io metadata is prepared and checked with
-`cargo publish --dry-run`, but nothing is published; confirm the package name,
-included files, and irreversible yank policy before publishing. A future
-`Kewton/homebrew-tap` formula is proposed after releases stabilize; no external
-tap repository is created here.
+the development environment.
 
 For guided prerequisite checks, installation, and optional provider/probe
 setup, run `./scripts/setup.sh`. Use `--yes` for non-interactive safe defaults

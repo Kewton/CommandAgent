@@ -5,7 +5,8 @@
 Start by confirming the active workspace, selected preset, provider roles, and
 model IDs. In the TUI, `/status` shows effective configuration and readiness;
 `/runs` shows recent run and recovery information. Runtime evidence is normally
-written under `<workspace>/.anvil/runs/<run-id>/`.
+written under `<workspace>/.commandagent/runs/<run-id>/`; existing `.anvil/` run
+inputs remain readable during migration.
 
 ## `GEMINI_API_KEY is not set`
 
