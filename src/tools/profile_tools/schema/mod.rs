@@ -98,7 +98,9 @@ impl SizeDetail {
     }
 
     /// Reads a phrase back, accepting only the units this protocol writes, so a
-    /// summary never repeats words it did not choose.
+    /// summary never repeats words it did not choose. Test-only: the production
+    /// summary is built from the typed size, never by reading a phrase.
+    #[cfg(test)]
     pub(crate) fn parse_phrase(text: &str) -> Option<Self> {
         let (at_least, rest) = text
             .strip_prefix("at least ")

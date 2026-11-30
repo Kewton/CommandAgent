@@ -521,7 +521,7 @@ where
         scrub_conversation(context, &mut messages);
         scrub_tool_specs(context, &mut tools);
     }
-    restore_size_refusals(&mut messages);
+    restore_size_refusals(&mut messages, redaction.as_ref());
     if let Err(error) = crate::tools::profile_tools::schema::invocation::check_send(
         &tools,
         overrides.map(|_| worker_client.as_ref()),
@@ -977,22 +977,36 @@ fn scrub_tool_specs(context: &crate::sensitive_data::RedactionContext, tools: &m
     }
 }
 
-/// Rebuild a size refusal's model-facing phrase and `size` from the typed field
-/// the validator put on the tool message, after the scrub (Issue #1098). Only a
-/// message that carries that field is touched, so an ordinary output that copies
-/// a refusal's shape is scrubbed as before.
-fn restore_size_refusals(messages: &mut [ConversationMessage]) {
+/// Rebuild a size refusal's model-facing phrase and `size` from the typed refusal
+/// the host put on the tool message, after the scrub (Issue #1098, Issue #1129).
+/// Only a message that carries that field is touched, so an ordinary output that
+/// copies a refusal's shape is scrubbed as before. When a registered value changed
+/// the marker or the structure, the refusal is built from the typed data alone.
+fn restore_size_refusals(
+    messages: &mut [ConversationMessage],
+    redaction: Option<&crate::sensitive_data::RedactionContext>,
+) {
     for message in messages {
-        if message.measured_sizes.is_empty() {
+        let Some(diagnostic) = message.refusal.clone() else {
             continue;
+        };
+        let scrub = |path: &str| {
+            redaction.map_or_else(|| path.to_string(), |context| context.scrub_text(path))
+        };
+        if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
+            &message.content,
+            &diagnostic,
+            &scrub,
+        ) {
+            message.content = restored;
+        } else if redaction.is_some() && diagnostic.has_size() {
+            let data =
+                crate::tools::profile_tools::schema::validate::render_scrubbed(&diagnostic, &scrub);
+            message.content = crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_refusal(
+                message.name.as_deref().unwrap_or_default(),
+                &data,
+            );
         }
-        let sizes = message
-            .measured_sizes
-            .iter()
-            .map(|size| size.map(crate::state::MeasuredSize::to_detail))
-            .collect::<Vec<_>>();
-        message.content =
-            crate::tools::profile_tools::schema::validate::restore_sizes(&message.content, &sizes);
     }
 }
 

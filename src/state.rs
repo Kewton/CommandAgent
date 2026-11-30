@@ -91,6 +91,140 @@ impl MeasuredSize {
     }
 }
 
+/// One violation of a schema refusal, carried from the validator that made it to
+/// the tool message and the send-time assembly (Issue #1129). `size` is the typed
+/// count, limit, unit and floor flag; `path` is bounded data the model supplied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RefusalViolationWire", into = "RefusalViolationWire")]
+pub struct RefusalViolation {
+    pub(crate) code: String,
+    pub(crate) path: String,
+    pub(crate) size: Option<MeasuredSize>,
+}
+
+impl RefusalViolation {
+    pub(crate) fn new(code: &str, path: String, size: Option<MeasuredSize>) -> Self {
+        Self {
+            code: code.to_string(),
+            path,
+            size,
+        }
+    }
+
+    pub(crate) fn detail(&self) -> Option<SizeDetail> {
+        self.size.map(MeasuredSize::to_detail)
+    }
+}
+
+/// The typed refusal a schema tool handed back: its stage and, in order, each
+/// violation's code, bounded path and typed size (Issue #1129). It is the only
+/// thing the send-time assembly reads, so a registered value in the masked body
+/// cannot erase the numbers. It is saved as a tuple of values so the saved file
+/// carries none of the structural keys a registered value could equal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RefusalDiagnosticWire", into = "RefusalDiagnosticWire")]
+pub struct RefusalDiagnostic {
+    pub(crate) stage: String,
+    pub(crate) violations: Vec<RefusalViolation>,
+}
+
+impl RefusalDiagnostic {
+    pub(crate) fn new(stage: &str, violations: Vec<RefusalViolation>) -> Self {
+        Self {
+            stage: stage.to_string(),
+            violations,
+        }
+    }
+
+    pub(crate) fn sizes(&self) -> Vec<Option<SizeDetail>> {
+        self.violations
+            .iter()
+            .map(RefusalViolation::detail)
+            .collect()
+    }
+
+    pub(crate) fn has_size(&self) -> bool {
+        self.violations
+            .iter()
+            .any(|violation| violation.size.is_some())
+    }
+
+    /// The refusal JSON, in the order and shape `validate::render` writes, so a
+    /// rebuild from this data is byte-identical when nothing was scrubbed.
+    pub(crate) fn render(&self) -> String {
+        let violations = self
+            .violations
+            .iter()
+            .map(|violation| match violation.detail() {
+                Some(detail) => serde_json::json!({
+                    "path": violation.path,
+                    "code": violation.code,
+                    "detail": detail.phrase(),
+                    "size": detail.data(),
+                }),
+                None => serde_json::json!({"path": violation.path, "code": violation.code}),
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({"stage": self.stage, "violations": violations}).to_string()
+    }
+}
+
+impl std::fmt::Display for RefusalDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "profile_tool_refused: schema_violation: {}",
+            self.render()
+        )
+    }
+}
+
+impl std::error::Error for RefusalDiagnostic {}
+
+#[derive(Serialize, Deserialize)]
+struct RefusalViolationWire(String, String, Option<MeasuredSize>);
+
+impl From<RefusalViolationWire> for RefusalViolation {
+    fn from(wire: RefusalViolationWire) -> Self {
+        Self {
+            code: wire.0,
+            path: wire.1,
+            size: wire.2,
+        }
+    }
+}
+
+impl From<RefusalViolation> for RefusalViolationWire {
+    fn from(value: RefusalViolation) -> Self {
+        Self(value.code, value.path, value.size)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RefusalDiagnosticWire(String, Vec<RefusalViolationWire>);
+
+impl From<RefusalDiagnosticWire> for RefusalDiagnostic {
+    fn from(wire: RefusalDiagnosticWire) -> Self {
+        Self {
+            stage: wire.0,
+            violations: wire.1.into_iter().map(RefusalViolation::from).collect(),
+        }
+    }
+}
+
+impl From<RefusalDiagnostic> for RefusalDiagnosticWire {
+    fn from(value: RefusalDiagnostic) -> Self {
+        Self(
+            value.stage,
+            value
+                .violations
+                .into_iter()
+                .map(RefusalViolationWire::from)
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationMessage {
     pub role: String,
@@ -102,9 +236,17 @@ pub struct ConversationMessage {
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
     /// The validator's typed sizes, aligned with the refusal's violations. An
-    /// ordinary output or a model message never has one (Issue #1098).
+    /// ordinary output or a model message never has one (Issue #1098). A legacy
+    /// session can carry only this; it is not trusted to re-inject numbers
+    /// without the refusal below (Issue #1129).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measured_sizes: Vec<Option<MeasuredSize>>,
+    /// The typed refusal this tool message answered, built only from the host's
+    /// own refusal result (Issue #1129). It is the send-time assembly's only
+    /// source, so a registered marker or structural value cannot erase its
+    /// numbers. An ordinary output never has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<RefusalDiagnostic>,
     /// The provider's own reasoning blocks for this assistant message, kept
     /// opaque and replayed unchanged on every later request (Issue #1103).
     /// Empty unless replay is enabled and this client carried one. It is
@@ -156,6 +298,7 @@ impl ConversationMessage {
             tool_call_id: None,
             tool_calls,
             measured_sizes: Vec::new(),
+            refusal: None,
             reasoning,
             reasoning_unsaved_blocks: 0,
         }
@@ -171,31 +314,47 @@ impl ConversationMessage {
         content: impl Into<String>,
     ) -> Self {
         let name = name.into();
-        let content = content.into();
-        let tool_call_id = tool_call_id.map(Into::into);
-        let typed = tool_call_id
-            .as_deref()
-            .and_then(crate::tools::profile_tools::schema::invocation::take_typed);
-        let content = match &typed {
-            Some(sizes) => {
-                crate::tools::profile_tools::schema::validate::strip_sizes(&content, sizes)
-            }
-            None => content,
-        };
-        let measured_sizes = typed.map_or_else(Vec::new, |sizes| {
-            sizes
-                .into_iter()
-                .map(|size| size.map(MeasuredSize::from_detail))
-                .collect()
-        });
-        let content = tool_history::history_content(Some(&name), &content);
+        let content = tool_history::history_content(Some(&name), &content.into());
         Self {
             role: "tool".to_string(),
             content,
             name: Some(name),
-            tool_call_id,
+            tool_call_id: tool_call_id.map(Into::into),
+            tool_calls: Vec::new(),
+            measured_sizes: Vec::new(),
+            refusal: None,
+            reasoning: Default::default(),
+            reasoning_unsaved_blocks: 0,
+        }
+    }
+
+    /// The tool message of a refusal the host itself made (Issue #1129). Only this
+    /// constructor takes the typed refusal, and only from the refusal result; an
+    /// ordinary tool output never does. The numbers are stripped from the stored
+    /// text before its scrub and rebuilt from the typed data at send time.
+    pub fn tool_refusal(
+        name: impl Into<String>,
+        tool_call_id: Option<impl Into<String>>,
+        content: impl Into<String>,
+        refusal: RefusalDiagnostic,
+    ) -> Self {
+        let name = name.into();
+        let sizes = refusal.sizes();
+        let stripped =
+            crate::tools::profile_tools::schema::validate::strip_sizes(&content.into(), &sizes);
+        let content = tool_history::history_content(Some(&name), &stripped);
+        let measured_sizes = sizes
+            .into_iter()
+            .map(|size| size.map(MeasuredSize::from_detail))
+            .collect();
+        Self {
+            role: "tool".to_string(),
+            content,
+            name: Some(name),
+            tool_call_id: tool_call_id.map(Into::into),
             tool_calls: Vec::new(),
             measured_sizes,
+            refusal: Some(refusal),
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }
@@ -209,6 +368,7 @@ impl ConversationMessage {
             tool_call_id: None,
             tool_calls: Vec::new(),
             measured_sizes: Vec::new(),
+            refusal: None,
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }
@@ -344,6 +504,13 @@ fn scrubbed_session(session: &SessionSnapshot) -> SessionSnapshot {
         message.content = context.scrub_text(&message.content);
         if let Some(tool_call_id) = message.tool_call_id.as_mut() {
             *tool_call_id = context.scrub_text(tool_call_id);
+        }
+        // A refusal's path is the model's own text. The numbers beside it are schema
+        // limits and counts, so only the free text is scrubbed (Issue #1129).
+        if let Some(refusal) = message.refusal.as_mut() {
+            for violation in &mut refusal.violations {
+                violation.path = context.scrub_text(&violation.path);
+            }
         }
         for call in &mut message.tool_calls {
             call.id = context.scrub_text(&call.id);

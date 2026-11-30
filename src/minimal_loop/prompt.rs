@@ -208,6 +208,7 @@ mod tests {
             tool_call_id: Some("tool-call-1".to_string()),
             tool_calls: Vec::new(),
             measured_sizes: Vec::new(),
+            refusal: None,
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }];

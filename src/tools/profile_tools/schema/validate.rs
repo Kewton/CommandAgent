@@ -4,6 +4,8 @@
 
 use serde_json::Value;
 
+use crate::state::{MeasuredSize, RefusalDiagnostic, RefusalViolation};
+
 use super::MAX_DIAGNOSTICS;
 use super::admission::{CompiledSchema, Node, ScalarKind};
 use super::{SizeDetail, UNIT_BYTES, UNIT_ELEMENTS, UNIT_LEVELS};
@@ -222,37 +224,24 @@ fn truncate(path: &str) -> &str {
     &path[..end]
 }
 
-/// The data a refusal carries: a stage and at most [`MAX_DIAGNOSTICS`] bounded
-/// violations. A size refusal adds the limit and the measured value as data, and
-/// the phrase for callers that do not pass through the tool history; the history
-/// rebuilds the phrase from the data after its scrub (Issue #1098). Every other
-/// code's JSON is unchanged.
-pub(crate) fn render(stage: &str, violations: &[Violation]) -> String {
-    refusal_value(stage, violations).to_string()
-}
-
-/// The typed sizes a set of violations carries, aligned with their order.
-pub(crate) fn sized(violations: &[Violation]) -> Vec<Option<SizeDetail>> {
-    violations
-        .iter()
-        .map(|violation| violation.detail)
-        .collect()
-}
-
-fn refusal_value(stage: &str, violations: &[Violation]) -> Value {
-    let violations = violations
-        .iter()
-        .map(|violation| match violation.detail {
-            Some(detail) => serde_json::json!({
-                "path": violation.path,
-                "code": violation.code,
-                "detail": detail.phrase(),
-                "size": detail.data(),
-            }),
-            None => serde_json::json!({"path": violation.path, "code": violation.code}),
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({"stage": stage, "violations": violations})
+/// The typed refusal a set of violations makes, with the stage it was found at
+/// (Issue #1129). This is what the tool message carries and the send-time
+/// assembly reads, so the model-facing refusal no longer depends on the masked
+/// body.
+pub(crate) fn diagnostic(stage: &str, violations: &[Violation]) -> RefusalDiagnostic {
+    RefusalDiagnostic::new(
+        stage,
+        violations
+            .iter()
+            .map(|violation| {
+                RefusalViolation::new(
+                    violation.code,
+                    violation.path.clone(),
+                    violation.detail.map(MeasuredSize::from_detail),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// Removes the phrase and the size data from a typed refusal, leaving the
@@ -274,23 +263,86 @@ pub(crate) fn strip_sizes(content: &str, sizes: &[Option<SizeDetail>]) -> String
     })
 }
 
-/// Rebuilds the phrase and the size data from the typed details, after the scrub,
-/// on the scrubbed path and code the placeholder kept.
-pub(crate) fn restore_sizes(content: &str, sizes: &[Option<SizeDetail>]) -> String {
-    rewrite_refusal(content, |value| {
-        let Some(violations) = value.get_mut("violations").and_then(Value::as_array_mut) else {
-            return;
-        };
-        for (index, violation) in violations.iter_mut().enumerate() {
-            let Some(Some(detail)) = sizes.get(index).copied() else {
-                continue;
-            };
-            if let Some(violation) = violation.as_object_mut() {
+/// Puts the phrase and the size data back from the typed refusal, when the
+/// scrubbed body still holds the same stage, codes, paths and order. `None` when a
+/// registered value changed the marker or the structure, so the caller can build
+/// the refusal from the typed data alone instead (Issue #1129).
+pub(crate) fn restore_typed(
+    content: &str,
+    diagnostic: &RefusalDiagnostic,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let marker = content.find(REFUSAL_MARKER)?;
+    let after_marker = marker + REFUSAL_MARKER.len();
+    let relative = content[after_marker..].find('{')?;
+    let start = after_marker + relative;
+    let (mut value, end) = first_json_value(&content[start..])?;
+    if value.get("stage").and_then(Value::as_str) != Some(diagnostic.stage.as_str()) {
+        return None;
+    }
+    let current = value.get("violations")?.as_array()?;
+    if current.len() != diagnostic.violations.len() {
+        return None;
+    }
+    for (index, expected) in diagnostic.violations.iter().enumerate() {
+        let violation = current.get(index)?;
+        if violation.get("code").and_then(Value::as_str) != Some(expected.code.as_str()) {
+            return None;
+        }
+        let path = bounded(&scrub_path(&expected.path));
+        if violation.get("path").and_then(Value::as_str) != Some(path.as_str()) {
+            return None;
+        }
+    }
+    let violations = value.get_mut("violations")?.as_array_mut()?;
+    for (index, expected) in diagnostic.violations.iter().enumerate() {
+        let violation = violations.get_mut(index).and_then(Value::as_object_mut)?;
+        match expected.detail() {
+            Some(detail) => {
                 violation.insert("detail".to_string(), Value::String(detail.phrase()));
                 violation.insert("size".to_string(), detail.data());
             }
+            None => {
+                violation.remove("detail");
+                violation.remove("size");
+            }
         }
-    })
+    }
+    let mut out = String::with_capacity(content.len());
+    out.push_str(&content[..start]);
+    out.push_str(&value.to_string());
+    out.push_str(&content[start + end..]);
+    Some(out)
+}
+
+/// The refusal JSON built only from the typed refusal, for a body whose marker or
+/// structure a registered value changed (Issue #1129). A path is the model's own
+/// text: the whole value is scrubbed first, then bounded, then encoded.
+pub(crate) fn render_scrubbed(
+    diagnostic: &RefusalDiagnostic,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> String {
+    let violations = diagnostic
+        .violations
+        .iter()
+        .map(|violation| {
+            let path = bounded(&scrub_path(&violation.path));
+            match violation.detail() {
+                Some(detail) => serde_json::json!({
+                    "path": path,
+                    "code": violation.code,
+                    "detail": detail.phrase(),
+                    "size": detail.data(),
+                }),
+                None => serde_json::json!({"path": path, "code": violation.code}),
+            }
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({"stage": diagnostic.stage, "violations": violations}).to_string()
+}
+
+fn bounded(path: &str) -> String {
+    truncate(path).to_string()
 }
 
 /// The refusal JSON that follows the first marker, with the text around it kept
@@ -327,7 +379,7 @@ mod tests {
 
     use super::super::admission::{CompiledSchema, compile};
     use super::super::{Limits, MAX_DIAGNOSTICS};
-    use super::{render, validate};
+    use super::{diagnostic, validate};
 
     fn schema(root: Value) -> CompiledSchema {
         compile(&root, Limits::OPENING).unwrap()
@@ -467,7 +519,7 @@ mod tests {
         let refused = validate(&schema, &Value::Object(members)).unwrap_err();
         assert_eq!(refused.len(), MAX_DIAGNOSTICS);
         assert!(refused.iter().all(|violation| violation.path.len() <= 128));
-        assert!(render("received", &refused).len() <= 2048);
+        assert!(diagnostic("received", &refused).render().len() <= 2048);
     }
 
     #[test]
@@ -540,10 +592,9 @@ mod tests {
                 json!({"measured": 18, "limit": 16, "unit": "bytes", "at_least": false}),
             ),
         ] {
-            let rendered: Value = serde_json::from_str(&render(
-                "before_execution",
-                &validate(&schema, &value).unwrap_err(),
-            ))
+            let rendered: Value = serde_json::from_str(
+                &diagnostic("before_execution", &validate(&schema, &value).unwrap_err()).render(),
+            )
             .unwrap();
             assert_eq!(
                 rendered["violations"][0],
@@ -554,10 +605,13 @@ mod tests {
 
         // An ordinary refusal keeps its two fields, with no `detail`.
         let settings = settings();
-        let rendered: Value = serde_json::from_str(&render(
-            "before_execution",
-            &validate(&settings, &with("mode", json!("slow"))).unwrap_err(),
-        ))
+        let rendered: Value = serde_json::from_str(
+            &diagnostic(
+                "before_execution",
+                &validate(&settings, &with("mode", json!("slow"))).unwrap_err(),
+            )
+            .render(),
+        )
         .unwrap();
         assert_eq!(
             rendered["violations"][0],

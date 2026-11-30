@@ -2301,12 +2301,14 @@ fn an_ordinary_output_in_the_same_reply_as_a_size_refusal_takes_no_numbers() {
     }
 }
 
-/// Issue #1098 review fix 4 (B1): Chat Completions lets a reply repeat a call id.
-/// With two calls sharing one id (non-empty, or both empty), one an ordinary output
-/// copying the real refusal's text and the other the genuine 513-element refusal, no
-/// message may receive the typed sizes: both fall to the redacted side and the
-/// registered value never returns. Measured on the second request the fake provider
-/// received, in both orders.
+/// Issue #1098 review fix 4 (B1), restated by Issue #1129: Chat Completions lets a
+/// reply repeat a call id. With two calls sharing one id (non-empty, or both empty),
+/// one an ordinary output copying the real refusal's text and the other the genuine
+/// 513-element refusal, the ordinary output still never restores a registered value.
+/// The genuine refusal keeps its numbers, because the typed refusal is attached to
+/// the result the host made for that execution, not looked up by call id — which is
+/// also why a single refusal with an empty id keeps its phrase (Issue #1129).
+/// Measured on the second request the fake provider received, in both orders.
 #[test]
 fn calls_that_share_an_id_in_one_reply_take_no_numbers() {
     let _guard = lock();
@@ -2350,14 +2352,223 @@ fn calls_that_share_an_id_in_one_reply_take_no_numbers() {
             "id={id:?} ordinary_first={ordinary_first}"
         );
 
-        for message in tool_contents(&requests, 1) {
-            assert!(
-                !message.contains(phrase),
-                "id={id:?} ordinary_first={ordinary_first}: the registered value returned: {message}"
-            );
-        }
+        // Messages answer the calls in the order the reply made them.
+        let messages = tool_contents(&requests, 1);
+        let (ordinary_message, real_message) = if ordinary_first {
+            (&messages[0], &messages[1])
+        } else {
+            (&messages[1], &messages[0])
+        };
+        assert!(
+            !ordinary_message.contains(phrase),
+            "id={id:?} ordinary_first={ordinary_first}: the ordinary output returned the registered value: {ordinary_message}"
+        );
+        let violation = violation_of(real_message);
+        assert_eq!(
+            violation["detail"], "at least 513 elements, limit 512",
+            "id={id:?} ordinary_first={ordinary_first}: the genuine refusal lost its phrase: {real_message}"
+        );
+        assert_eq!(violation["size"]["measured"], 513, "{real_message}");
+        assert_eq!(violation["size"]["limit"], 512, "{real_message}");
+        assert_eq!(violation["size"]["unit"], "elements", "{real_message}");
         set_current(None);
     }
+}
+
+/// Issue #1129: a registered value equal to the refusal's marker, to one of its
+/// structural keys, or to the phrase leaves the numbers intact. The refusal the fake
+/// provider receives is built from the typed diagnostic the host made, so the
+/// masking of the body cannot erase the count, the limit or the unit. Measured on
+/// the second request for each value.
+#[test]
+fn each_registered_marker_or_structure_value_keeps_the_size_refusal_numbers() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    // The two values #1098 already covered, and the marker and structure values
+    // this Issue adds.
+    let values = [
+        "513 elements",
+        "\"measured\":513",
+        "profile_tool_refused: schema_violation: ",
+        "violations",
+        "\"path\":\"/\"}]",
+        "[{\"code\"",
+        "\"stage\":",
+    ];
+    for value in values {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let (reader, requests, result) = run_with_config(
+            &config,
+            vec![
+                Wire::Native.call(CONFIG_TOOL, &over_limit),
+                text_reply("done"),
+            ],
+            None,
+        );
+        assert!(
+            reader.calls.lock().unwrap().is_empty(),
+            "{value:?}: the executor ran"
+        );
+        assert_eq!(result.as_deref(), Ok("done"), "{value:?}: {result:?}");
+
+        let message = tool_message(&requests, 1);
+        let violation = violation_of(&message);
+        assert_eq!(
+            violation["code"], "too_many_elements",
+            "{value:?}: {message}"
+        );
+        assert_eq!(
+            violation["detail"], "at least 513 elements, limit 512",
+            "{value:?}: {message}"
+        );
+        assert_eq!(violation["size"]["measured"], 513, "{value:?}: {message}");
+        assert_eq!(violation["size"]["limit"], 512, "{value:?}: {message}");
+        assert_eq!(
+            violation["size"]["unit"], "elements",
+            "{value:?}: {message}"
+        );
+        assert_eq!(violation["size"]["at_least"], true, "{value:?}: {message}");
+        set_current(None);
+    }
+}
+
+/// Issue #1129: the same registered values are still masked in an ordinary tool
+/// output. Only the host's own refusal is rebuilt; a model-supplied result that
+/// copies the words is scrubbed as before.
+#[test]
+fn each_registered_marker_or_structure_value_is_still_masked_in_an_ordinary_output() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let values = [
+        "513 elements",
+        "\"measured\":513",
+        "profile_tool_refused: schema_violation: ",
+        "violations",
+        "\"path\":\"/\"}]",
+        "[{\"code\"",
+        "\"stage\":",
+    ];
+    for value in values {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let output = format!("note {value} end");
+        let (_, requests, result) = run_with_config_output(
+            &config,
+            vec![
+                Wire::Native.call(CONFIG_TOOL, r#"{"a":[1]}"#),
+                text_reply("done"),
+            ],
+            None,
+            &output,
+        );
+        assert_eq!(result.as_deref(), Ok("done"), "{value:?}: {result:?}");
+        let message = tool_message(&requests, 1);
+        assert!(
+            !message.contains(value),
+            "{value:?}: the registered value returned: {message}"
+        );
+        assert!(message.contains("<redacted>"), "{value:?}: {message}");
+        set_current(None);
+    }
+}
+
+/// Issue #1129: one legitimate refusal whose call id is empty keeps its phrase and
+/// size. The typed refusal no longer has to be matched back to a unique call id.
+#[test]
+fn a_single_refusal_with_an_empty_call_id_keeps_its_numbers() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", "513 elements")
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let reply = tool_reply_ids(&[("", CONFIG_TOOL, over_limit.as_str())]);
+    let (_, requests, result) =
+        run_with_config_output(&config, vec![reply, text_reply("done")], None, "");
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let message = tool_message(&requests, 1);
+    let violation = violation_of(&message);
+    assert_eq!(
+        violation["detail"], "at least 513 elements, limit 512",
+        "{message}"
+    );
+    assert_eq!(violation["size"]["measured"], 513, "{message}");
+    assert_eq!(violation["size"]["limit"], 512, "{message}");
+    assert_eq!(violation["size"]["unit"], "elements", "{message}");
+    set_current(None);
+}
+
+/// Issue #1129: a later reply that reuses a tool name takes no diagnostic from the
+/// earlier reply. Its ordinary output is scrubbed as usual, while the earlier
+/// refusal keeps its own numbers.
+#[test]
+fn a_later_reply_of_the_same_tool_takes_no_previous_diagnostic() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let phrase = "513 elements";
+    let copied = json!({
+        "stage": "received_native",
+        "violations": [{
+            "path": "/",
+            "code": "too_many_elements",
+            "detail": "at least 513 elements, limit 512",
+            "size": {"measured": 513, "limit": 512, "unit": "elements", "at_least": true},
+        }],
+    });
+    let output = format!("note: profile_tool_refused: schema_violation: {copied}");
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config_output(
+        &config,
+        vec![
+            tool_reply(&[(CONFIG_TOOL, &over_limit)]),
+            tool_reply(&[(CONFIG_TOOL, r#"{"a":[1]}"#)]),
+            text_reply("done"),
+        ],
+        None,
+        &output,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let messages = tool_contents(&requests, 2);
+    let violation = violation_of(&messages[0]);
+    assert_eq!(violation["size"]["measured"], 513, "{}", messages[0]);
+    assert!(
+        !messages[1].contains(phrase),
+        "the later reply took the previous diagnostic: {}",
+        messages[1]
+    );
+    assert!(messages[1].contains("<redacted>"), "{}", messages[1]);
+    set_current(None);
 }
 
 /// Issue #1098 review fix 4 (B3): a reply with 33 size refusals (each followed by a

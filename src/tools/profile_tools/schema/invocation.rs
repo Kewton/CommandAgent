@@ -23,6 +23,7 @@ use super::validate::{self, Violation};
 use crate::config::{Config, ToolProtocol};
 use crate::providers::ChatClient;
 use crate::providers::profile_tool_schema::{self, ProfileToolSchemaWire};
+use crate::state::RefusalDiagnostic;
 use crate::state::ToolCall;
 use crate::state::tool_history::stage::{StageNamesGuard, enter_stage_names};
 use crate::tools::args_recovery::{ToolArgsRecovery, recover_tool_arguments};
@@ -33,11 +34,12 @@ const STAGE_RECEIVED: &str = "received_call";
 const STAGE_EXECUTION: &str = "before_execution";
 const ENVELOPE_DEPTH: usize = 128;
 
-/// One tool call as received: the value exactly as decoded, or the refusal.
+/// One tool call as received: the value exactly as decoded, or the typed refusal
+/// the validator made for it.
 #[derive(Debug)]
 struct Receipt {
     name: String,
-    outcome: Result<Value, String>,
+    outcome: Result<Value, RefusalDiagnostic>,
 }
 
 #[derive(Debug, Default)]
@@ -46,19 +48,10 @@ pub(crate) struct Shared {
     receipts: Mutex<Vec<Receipt>>,
     /// Which reply of the model this session is on.
     reply: AtomicU64,
-    /// The typed sizes a validator rendered, keyed by the tool call that produced
-    /// them, waiting for the tool message of that same call. Per session, never
-    /// process-wide (Issue #1098).
-    typed: Mutex<Vec<(String, Vec<Option<SizeDetail>>)>>,
-    /// How many tool calls of the current reply carried each id. Reset when a new
-    /// provider call starts. A call id Chat Completions let repeat must never hand
-    /// its sizes to any message, so an ordinary output that copies a refusal's text
-    /// cannot take them (Issue #1098).
-    call_counts: Mutex<BTreeMap<String, usize>>,
 }
 
 impl Shared {
-    fn push(&self, name: &str, outcome: Result<Value, String>) {
+    fn push(&self, name: &str, outcome: Result<Value, RefusalDiagnostic>) {
         self.receipts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -68,10 +61,19 @@ impl Shared {
             });
     }
 
-    fn take(&self, name: &str) -> Option<Result<Value, String>> {
+    fn take(&self, name: &str) -> Option<Result<Value, RefusalDiagnostic>> {
         let mut receipts = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
         let position = receipts.iter().position(|receipt| receipt.name == name)?;
         Some(receipts.remove(position).outcome)
+    }
+
+    /// Drops the receipt of a call the loop skipped before it ran, so a later call
+    /// of the same name cannot take this call's record for its own (Issue #1129).
+    fn discard(&self, name: &str) {
+        let mut receipts = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = receipts.iter().position(|receipt| receipt.name == name) {
+            receipts.remove(position);
+        }
     }
 
     fn clear(&self) {
@@ -79,68 +81,6 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.typed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        *self
-            .call_counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = BTreeMap::new();
-    }
-
-    /// Counts one schema call of the current reply by its id (Issue #1098).
-    fn note_call(&self, call_id: &str) {
-        let mut counts = self
-            .call_counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *counts.entry(call_id.to_string()).or_insert(0) += 1;
-    }
-
-    /// Whether this call id appeared exactly once in the reply. A repeated id hands
-    /// its sizes to no message, so an ordinary output that copies a refusal's text
-    /// cannot take them (Issue #1098).
-    fn is_unambiguous(&self, call_id: &str) -> bool {
-        self.call_counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(call_id)
-            .copied()
-            .unwrap_or(0)
-            == 1
-    }
-
-    /// Remembers the typed sizes of a refusal the validator just rendered, keyed by
-    /// the call whose raw text was refused. A refusal with no call id (the
-    /// before-execution path) is kept unkeyed and so is never handed to a message
-    /// (Issue #1098). Whether the id was unique in the reply is decided when the
-    /// message takes the sizes, after every call of the reply has been counted.
-    fn remember_typed(&self, call_id: Option<&str>, violations: &[Violation]) {
-        let sizes = validate::sized(violations);
-        if !sizes.iter().any(Option::is_some) {
-            return;
-        }
-        let key = match call_id {
-            Some(call_id) if !call_id.is_empty() => key_of(call_id),
-            _ => String::new(),
-        };
-        let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        typed.push((key, sizes));
-    }
-
-    /// Takes the typed sizes recorded for this exact call, once the whole reply has
-    /// been parsed. A refusal whose id repeated in the reply, a copied refusal text,
-    /// or another call's refusal takes nothing, so both the ordinary output and the
-    /// refusal fall to the redacted side (Issue #1098).
-    fn take_typed(&self, call_id: &str) -> Option<Vec<Option<SizeDetail>>> {
-        if call_id.is_empty() || !self.is_unambiguous(call_id) {
-            return None;
-        }
-        let key = key_of(call_id);
-        let mut typed = self.typed.lock().unwrap_or_else(PoisonError::into_inner);
-        let position = typed.iter().position(|(held, _)| held == &key)?;
-        Some(typed.remove(position).1)
     }
 }
 
@@ -218,13 +158,10 @@ impl SchemaGuard {
             return Ok(());
         }
         self.verify_binding(STAGE_RECEIVED)?;
-        let refused = |data: String| {
-            anyhow::Error::new(ProfileToolRefusal::new(RefusalKind::SchemaViolation, data))
-        };
         match self.shared.take(&self.name) {
             Some(Ok(value)) if value == *arguments => Ok(()),
-            Some(Err(diagnostics)) => Err(refused(diagnostics)),
-            Some(Ok(_)) | None => Err(refused(validate::render(
+            Some(Err(diagnostic)) => Err(anyhow::Error::new(diagnostic)),
+            Some(Ok(_)) | None => Err(anyhow::Error::new(validate::diagnostic(
                 STAGE_RECEIVED,
                 &[violation("arguments_without_receipt")],
             ))),
@@ -232,16 +169,13 @@ impl SchemaGuard {
     }
 
     /// The pins and the validator, on the value about to run. A provider that
-    /// ignored the schema and a direct caller of the registry both stop here.
+    /// ignored the schema and a direct caller of the registry both stop here. The
+    /// same typed diagnostic the receiving boundary makes is what the caller gets
+    /// (Issue #1129).
     pub(crate) fn check_before_execution(&self, arguments: &Value) -> anyhow::Result<()> {
         self.verify_binding(STAGE_EXECUTION)?;
-        let session = self.shared.in_session.load(Ordering::SeqCst);
         validate::validate(self.adoption.schema(), arguments).map_err(|violations| {
-            let data = validate::render(STAGE_EXECUTION, &violations);
-            if session {
-                self.shared.remember_typed(None, &violations);
-            }
-            anyhow::Error::new(ProfileToolRefusal::new(RefusalKind::SchemaViolation, data))
+            anyhow::Error::new(validate::diagnostic(STAGE_EXECUTION, &violations))
         })
     }
 
@@ -249,8 +183,7 @@ impl SchemaGuard {
     /// execution attempt will meet. A refused call stays visible to the loop as an
     /// empty object, because the raw text is not valid data. The flag says whether the
     /// call was accepted here, as the receipt records it.
-    fn receive(&self, raw: Result<&str, &'static str>, call_id: &str) -> (Value, bool) {
-        self.shared.note_call(call_id);
+    fn receive(&self, raw: Result<&str, &'static str>) -> (Value, bool) {
         let outcome = raw
             .map_err(|code| vec![violation(code)])
             .and_then(|raw| {
@@ -258,11 +191,7 @@ impl SchemaGuard {
                     .map_err(|(error, detail)| vec![violation_with_detail(error.code(), detail)])
             })
             .and_then(|value| validate::validate(self.adoption.schema(), &value).map(|()| value))
-            .map_err(|violations| {
-                let data = validate::render(STAGE_NATIVE, &violations);
-                self.shared.remember_typed(Some(call_id), &violations);
-                data
-            });
+            .map_err(|violations| validate::diagnostic(STAGE_NATIVE, &violations));
         let arguments = outcome
             .as_ref()
             .map_or_else(|_| Value::Object(Map::new()), Value::clone);
@@ -384,19 +313,14 @@ fn with_current<T>(read: impl FnOnce(&ReceiveState) -> Option<T>) -> Option<T> {
     CURRENT.with(|current| current.borrow().as_deref().and_then(read))
 }
 
-/// The key a call id is held under, kept separate from raw ids so an empty id
-/// never matches the unkeyed before-execution refusal (Issue #1098).
-pub(crate) fn key_of(call_id: &str) -> String {
-    format!("call\u{1f}{call_id}")
-}
-
-/// Takes the typed sizes of the refusal this session recorded for `call_id`, once the
-/// whole reply has been parsed. The sizes are keyed by the call whose own raw text was
-/// refused and only handed out when that id was unique in the reply, so another call's
-/// output, an ordinary output that copies a refusal's text, or a repeated id takes
-/// nothing (Issue #1098).
-pub(crate) fn take_typed(call_id: &str) -> Option<Vec<Option<SizeDetail>>> {
-    with_current(|state| state.shared.take_typed(call_id))
+/// Drops the receipt of a call the loop skipped before it ran, so the next call of
+/// the same name is not judged against a record that was never its own
+/// (Issue #1129).
+pub(crate) fn discard_receipt(name: &str) {
+    with_current(|state| {
+        state.shared.discard(name);
+        Some(())
+    });
 }
 
 /// Holds a session's state on its thread, and puts the previous one back. With a stage set,
@@ -577,7 +501,7 @@ pub(crate) fn receive_native_judged(
         _ => Err("malformed_json"),
     };
     let id = id();
-    let (arguments, accepted) = guard.receive(raw, &id);
+    let (arguments, accepted) = guard.receive(raw);
     Some((
         ToolCall {
             id,

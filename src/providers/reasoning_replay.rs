@@ -675,6 +675,7 @@ mod tests {
             tool_call_id: None,
             tool_calls: Vec::new(),
             measured_sizes: Vec::new(),
+            refusal: None,
             reasoning,
             reasoning_unsaved_blocks: 0,
         }

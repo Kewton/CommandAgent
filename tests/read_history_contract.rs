@@ -177,6 +177,7 @@ fn constructor_and_request_each_apply_the_policy_to_a_direct_or_loaded_history()
         tool_call_id: Some("call-direct".to_string()),
         tool_calls: Vec::new(),
         measured_sizes: Vec::new(),
+        refusal: None,
         reasoning: Default::default(),
         reasoning_unsaved_blocks: 0,
     };
@@ -211,6 +212,7 @@ fn history_saved_at_500_characters_is_not_restored() {
         tool_call_id: Some("call-old".to_string()),
         tool_calls: Vec::new(),
         measured_sizes: Vec::new(),
+        refusal: None,
         reasoning: Default::default(),
         reasoning_unsaved_blocks: 0,
     };
@@ -320,6 +322,7 @@ fn tools_other_than_read_keep_the_flattened_snippet() {
             tool_call_id: None,
             tool_calls: Vec::new(),
             measured_sizes: Vec::new(),
+            refusal: None,
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         };
@@ -336,6 +339,7 @@ fn tools_other_than_read_keep_the_flattened_snippet() {
         tool_call_id: None,
         tool_calls: Vec::new(),
         measured_sizes: Vec::new(),
+        refusal: None,
         reasoning: Default::default(),
         reasoning_unsaved_blocks: 0,
     };
@@ -430,6 +434,7 @@ fn secrets_never_reach_store_request_or_session_file() {
         tool_call_id: Some("call-direct".to_string()),
         tool_calls: Vec::new(),
         measured_sizes: Vec::new(),
+        refusal: None,
         reasoning: Default::default(),
         reasoning_unsaved_blocks: 0,
     };

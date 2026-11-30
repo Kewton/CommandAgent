@@ -92,7 +92,11 @@ fixtures/size-limit-cases.json = [
   "\"form\": \"object_comma_close\"",
   "\"nest\": 31",
   "\"nest\": 30",
-  "\"nest\": 31000"
+  "\"nest\": 31000",
+  "\"issue\": \"#1129\"",
+  "\"marker_and_structure\"",
+  "\"profile_tool_refused: schema_violation: \"",
+  "\"violations\""
 ]
 fixtures/off-golden.json = [
   "\"id\": \"chat-native-recovery-and-last-value\"",
