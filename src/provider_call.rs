@@ -458,10 +458,27 @@ where
         .supports_ollama_think()
         .then_some(configured_think)
         .flatten();
-    let stream = on_chunk.is_some()
+    // Whether the selection rule without the Issue #1142 transport extension
+    // would have chosen a stream. It is what the visible chunks were rendered
+    // under, so they stay exactly there: the transport extension can carry a
+    // stream where nothing renders, never render where nothing did.
+    let selected = on_chunk.is_some()
         && worker_client.supports_streaming_for_model(model)
         && (scope.is_planner() || (stream_allowed && config.stream));
-    let render_stream_chunks = stream && scope.renders_stream_chunks();
+    let stream = selected
+        // Issue #1142: a client whose explicit `stream = "on"` opt-in enabled
+        // its transport also streams where the visible-display rule would not
+        // select it — a non-interactive Executor or Repair, or a non-TTY
+        // planner. Its chunks are still only rendered where they always were.
+        || (on_chunk.is_some()
+            && worker_client.supports_streaming_for_model(model)
+            && worker_client.transport_streaming());
+    // Issue #1142: the visible chunks keep the rule that always governed them —
+    // the selection rule without the transport-only extension, and never a
+    // planner. The caller's `stream_allowed` already carries the interactive
+    // TTY test, so a stream carried only by a client's explicit `stream = "on"`
+    // opt-in never renders where the old rule would not have.
+    let render_stream_chunks = selected && scope.renders_stream_chunks();
     let timeout = Duration::from_secs(config.chat_timeout_secs);
     let estimated_prompt_tokens =
         estimate_prompt_tokens_sent(messages, tools, native_tools_enabled);
@@ -1716,6 +1733,91 @@ mod tests {
             ProviderCallScope::PlannerUltra.timeout_kind(),
             "planner_ultra_timeout"
         );
+    }
+
+    /// A client whose explicit opt-in enabled its transport (Issue #1142): it
+    /// streams even where the visible-display rule would not select it.
+    #[derive(Clone)]
+    struct TransportStreamingClient {
+        chat_calls: Arc<AtomicUsize>,
+        stream_calls: Arc<AtomicUsize>,
+    }
+
+    impl ChatClient for TransportStreamingClient {
+        fn label(&self) -> &str {
+            "transport-streaming-mock"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn transport_streaming(&self) -> bool {
+            true
+        }
+
+        fn chat_stream(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+            on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+        ) -> anyhow::Result<AssistantReply> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            on_chunk("hi")?;
+            Ok(AssistantReply::text("hi"))
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AssistantReply::text("hi"))
+        }
+    }
+
+    #[test]
+    fn a_transport_streaming_client_streams_a_non_interactive_executor_without_rendering() {
+        // No TTY, `config.stream` off (a direct action's default): the old rule
+        // keeps this Executor on the batch transport. A client that enabled its
+        // own transport still streams, and its raw chunks never render.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 30);
+        assert!(!config.streaming_enabled());
+        let mut client = TransportStreamingClient {
+            chat_calls: Arc::new(AtomicUsize::new(0)),
+            stream_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut chunks = Vec::new();
+        let outcome = chat_with_cancel_and_stream(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: "m",
+                messages: &[ConversationMessage::user("execute")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |chunk| {
+                chunks.push(chunk.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.result.unwrap().content, "hi");
+        assert!(chunks.is_empty(), "raw chunks never render without a TTY");
+        assert_eq!(client.stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.chat_calls.load(Ordering::SeqCst), 0);
     }
 
     pub(super) fn test_config(

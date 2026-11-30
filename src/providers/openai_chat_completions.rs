@@ -48,6 +48,26 @@ pub(crate) fn build_lm_studio_request(
     )
 }
 
+/// Issue #1142: the same body as [`build_lm_studio_request`], with
+/// `"stream": true` and `"stream_options": {"include_usage": true}` added.
+/// Every other member is the one the non-streaming builder writes, in the same
+/// order, so the two bodies differ only by these two members. They are added
+/// before any reasoning replay splices its raw blocks (`lm_studio`), so an
+/// `ExactJson` body carries them too.
+pub(crate) fn build_lm_studio_stream_request(
+    model: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolSpec],
+    native_tools_enabled: bool,
+    max_predict: usize,
+) -> Value {
+    let mut body =
+        build_lm_studio_request(model, messages, tools, native_tools_enabled, max_predict);
+    body["stream"] = Value::Bool(true);
+    body["stream_options"] = json!({"include_usage": true});
+    body
+}
+
 /// The compatible request with an explicitly declared reasoning effort as the
 /// top-level `reasoning_effort`; the token field stays `max_tokens`.
 pub(crate) fn build_lm_studio_request_with_effort(
@@ -239,7 +259,7 @@ type RawMembers<'a> = std::collections::HashMap<String, &'a serde_json::value::R
 /// `1.00000000000000001` is not rounded. Anything but an unsigned, in-range
 /// number token is unreported (`None`) and changes no other field; an explicit
 /// zero stays a value.
-fn billed_cost_usd(body: &str) -> Option<BilledCostUsd> {
+pub(crate) fn billed_cost_usd(body: &str) -> Option<BilledCostUsd> {
     let response: RawMembers<'_> = serde_json::from_str(body).ok()?;
     let usage: RawMembers<'_> = serde_json::from_str(response.get("usage")?.get()).ok()?;
     BilledCostUsd::from_json_token(usage.get("cost")?.get())
@@ -248,7 +268,10 @@ fn billed_cost_usd(body: &str) -> Option<BilledCostUsd> {
 /// The provider-reported cached share of the prompt, already included in
 /// `prompt_tokens`. A missing or malformed count, or one above a known prompt
 /// total, is unreported (`None`); an explicit zero stays `Some(0)`.
-fn cached_input_tokens(usage: Option<&Value>, prompt_tokens: Option<u64>) -> Option<u64> {
+pub(crate) fn cached_input_tokens(
+    usage: Option<&Value>,
+    prompt_tokens: Option<u64>,
+) -> Option<u64> {
     let cached = usage?
         .get("prompt_tokens_details")?
         .get("cached_tokens")?
@@ -266,7 +289,10 @@ fn cached_input_tokens(usage: Option<&Value>, prompt_tokens: Option<u64>) -> Opt
 /// `Some(0)`, and a missing, null, negative, fractional, string, or
 /// out-of-range count, or one above a known completion total, is unreported
 /// (`None`). Nothing is clamped or estimated, and no value fails the parse.
-fn reasoning_tokens(usage: Option<&Value>, completion_tokens: Option<u64>) -> Option<u64> {
+pub(crate) fn reasoning_tokens(
+    usage: Option<&Value>,
+    completion_tokens: Option<u64>,
+) -> Option<u64> {
     let reasoning = usage?
         .get("completion_tokens_details")?
         .get("reasoning_tokens")?
@@ -277,8 +303,22 @@ fn reasoning_tokens(usage: Option<&Value>, completion_tokens: Option<u64>) -> Op
     }
 }
 
-fn optional_string(value: &Value, key: &str) -> Option<String> {
+pub(crate) fn optional_string(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The `prompt_tokens` of a parsed `usage` object, or `None`.
+pub(crate) fn prompt_tokens(usage: Option<&Value>) -> Option<u64> {
+    usage
+        .and_then(|usage| usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+}
+
+/// The `completion_tokens` of a parsed `usage` object, or `None`.
+pub(crate) fn completion_tokens(usage: Option<&Value>) -> Option<u64> {
+    usage
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
 }
 
 /// Issue #958: how the parse of one native tool call failed. Only a JSON
@@ -348,7 +388,7 @@ impl std::fmt::Display for ToolArgumentsParseError {
 
 impl std::error::Error for ToolArgumentsParseError {}
 
-fn parse_tool_call(
+pub(crate) fn parse_tool_call(
     value: &Value,
     completion_tokens: Option<u64>,
     envelope_clean: bool,

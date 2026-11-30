@@ -187,6 +187,14 @@ Only eight keys are valid at the top level of a `config.toml` file:
 | `request_pattern` | `"off"` or `"jev"`; jev classifies a direct `--prompt` request to add request guidance | `--request-pattern` |
 | `request_pattern_threshold` | number from `0` to `1` (default `0.8`); a lower jev confidence adds no guidance | none |
 
+An explicit `stream = "on"` (from `--stream on`, a preset, or this key) also
+carries the `openai-compatible` provider's `chat_completions` transport as a
+server-sent event stream, so a slow turn is not cut off by an idle proxy. The
+raw chunks are still rendered only for an interactive stdin and stdout TTY. An
+absent or `"off"` value, LM Studio, the `responses` API, and a run under a
+`usage_tariff` wallet all stay on the single non-streaming response. See
+[CLI reference](cli-reference.md) for the `--stream` flag.
+
 ```toml
 extension_root = "extensions"
 narration = "quiet"
