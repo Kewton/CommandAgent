@@ -339,12 +339,13 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
   reset はしません。
 - `once_fresh`（Issue #1123）：同じ最初の通常の final を延期しますが、見直しは独立した新しい
   `SessionSnapshot::new()` で走ります。host がその session の持つ唯一のメッセージを組み立てるため（元の依頼、
-  変えたファイルの一覧と範囲・byte 上限つきの scrub 済みの抜粋、観測した成功したコマンドの短い要約）、
-  見直しは実装の会話履歴を見ません。fresh の session は、表示と受理の両方を絞った registry（`Read` と読み取り
-  専用の `Bash` だけ）で同じ model に 1 回だけ要求します。`Write`/`Edit`、build・test・workspace の script は
-  拒み「確かめていない」として報告し、親の `--allow` policy は再許可せずそのまま効かせます。助言は上限つきで
-  scrub 済みのまま、`once` と同じ pending feedback の枠でメインの session に返します。拒否・時間切れは
-  「確かめていない」、wallet の失敗は既存の gate に返します。新しい sandbox の仕組みは足しません。
+  変えたファイルの一覧と範囲・byte 上限つきの scrub 済みの変更箇所の抜粋、観測した成功した `Bash` の短い要約）、
+  見直しは実装の会話履歴を見ません。fresh の session は、表示と受理の両方を絞った registry（`Read` だけ）で同じ
+  model に 1 回だけ要求します。初版は `Bash` を実行しません。`Bash`、`Write`/`Edit`、build・test・workspace の
+  script は拒み「確かめていない」として報告するので、見直しが shell に届いて workspace を変えることはなく、親の
+  `--allow` policy は再許可せずそのまま効かせます。助言は上限つきで scrub 済みのまま、`once` と同じ pending
+  feedback の枠でメインの session に返します。拒否・時間切れは「確かめていない」、wallet の失敗は既存の gate に
+  返します。新しい sandbox の仕組みは足しません。
 - host の観測：依頼の後に成功した Write/Edit と、代替されていない Bash の結果を、tool の status ではなく既存の
   実行進捗の分類で数え、最後に成功した編集より古い Bash の成功は失効させます。非 zero の終了、tool error、
   policy の拒否は成功に数えず、新しい blocker にもしません。成功したコマンドは実行されたことしか示しません。

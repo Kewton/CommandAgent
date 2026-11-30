@@ -982,8 +982,10 @@ const FRESH_MARKER: &str = "独立した新しい session の完了前レビュ�
 /// The fixed header of the fresh advisory the main session receives.
 const FRESH_ADVISORY_MARKER: &str = "[fresh completion obligation review v1:";
 
-/// A write-then-final-then-review `once_fresh` script. The review reply runs a
-/// read-only check and names a Write and a build command the host must refuse.
+/// A write-then-final-then-review `once_fresh` script. The review reply asks
+/// for one `Read` and several `Bash` forms the host must refuse (write, build,
+/// awk/sed, a pipe, a redirection, a substitution, an env prefix, npm, make, a
+/// `./script`), so none of them ever reaches a shell.
 fn once_fresh_scenario() -> Scenario {
     let mut row = scenario("once-triggered-executed-final");
     row.id = "once-fresh-scenario".to_string();
@@ -995,7 +997,15 @@ fn once_fresh_scenario() -> Scenario {
             {"name": "Read", "arguments": {"path": "greeting.txt"}},
             {"name": "Write", "arguments": {"path": "x.txt", "content": "no"}},
             {"name": "Bash", "arguments": {"command": "npm test"}},
-            {"name": "Bash", "arguments": {"command": "grep -q hello greeting.txt"}},
+            {"name": "Bash", "arguments": {"command": "cargo build"}},
+            {"name": "Bash", "arguments": {"command": "make"}},
+            {"name": "Bash", "arguments": {"command": "./script.sh"}},
+            {"name": "Bash", "arguments": {"command": "awk 'BEGIN{system(\"touch pwned.txt\")}'"}},
+            {"name": "Bash", "arguments": {"command": "sed -i s/hello/bye/ greeting.txt"}},
+            {"name": "Bash", "arguments": {"command": "cat greeting.txt | wc -l"}},
+            {"name": "Bash", "arguments": {"command": "echo x > out.txt"}},
+            {"name": "Bash", "arguments": {"command": "echo $(touch sub.txt)"}},
+            {"name": "Bash", "arguments": {"command": "LC_ALL=C touch env.txt"}},
         ], "content": "確認しました。"}),
         json!({"final": "fresh の見直しを踏まえて完了しました。"}),
     ];
@@ -1084,34 +1094,61 @@ fn once_fresh_runs_in_a_fresh_session_without_the_implementation_history() {
 }
 
 #[test]
-fn once_fresh_refuses_write_edit_and_build_test_and_reports_them_unverified() {
+fn once_fresh_refuses_every_bash_and_write_and_never_mutates_the_workspace() {
     let trace = once_fresh_scenario().run();
-    // Write never ran: its target does not exist.
-    assert!(
-        !trace.root.join("x.txt").exists(),
-        "the fresh review wrote a file"
+    // No requested Bash, Write, or Edit ran, and no shell side effect appeared:
+    // not the Write target, the awk `system(touch)`, the sed rewrite, the
+    // redirect, the substitution, or the env-prefixed touch.
+    for leaked in ["x.txt", "pwned.txt", "out.txt", "sub.txt", "env.txt"] {
+        assert!(
+            !trace.root.join(leaked).exists(),
+            "the fresh review mutated the workspace: {leaked}"
+        );
+    }
+    // The sed rewrite never happened: the moved file keeps its original bytes.
+    assert_eq!(
+        std::fs::read_to_string(trace.root.join("greeting.txt")).unwrap(),
+        "hello\n"
     );
-    // The advisory names the refused checks as unverified rather than claiming
-    // they ran.
-    let advisory_request = trace
+    // The advisory reports the refused `Bash` and `Write` as unverified rather
+    // than claiming they ran.
+    let advisory = trace
         .requests
         .iter()
-        .find(|messages| {
+        .find_map(|messages| {
             messages
                 .iter()
-                .any(|message| message.content.contains(FRESH_ADVISORY_MARKER))
+                .rev()
+                .find(|message| message.content.contains(FRESH_ADVISORY_MARKER))
+                .map(|message| message.content.clone())
         })
-        .expect("advisory request");
-    let advisory = advisory_request
-        .iter()
-        .rev()
-        .find(|message| message.content.contains(FRESH_ADVISORY_MARKER))
-        .unwrap()
-        .content
-        .clone();
+        .expect("advisory");
     assert!(advisory.contains("確かめていない"), "{advisory}");
     assert!(advisory.contains("Write"), "{advisory}");
     assert!(advisory.contains("Bash"), "{advisory}");
+}
+
+#[test]
+fn once_fresh_review_checks_write_no_command_body_to_eval_events() {
+    // A read-only check ran during the review (the `Read` of greeting.txt). The
+    // review must not hand an eval-events sink to its tools, so no tool event
+    // carries a command or path body from the review that a run event would not
+    // already carry.
+    let trace = once_fresh_scenario().run();
+    assert!(trace.result.is_ok(), "{:?}", trace.result);
+    let events = std::fs::read_to_string(trace.root.join("events.jsonl")).unwrap_or_default();
+    // The registry's inspect/args events name the command body; the review never
+    // gets a sink, so none of them is written during the review turn.
+    for forbidden in [
+        "\"event\":\"inspect_command_normalized\"",
+        "\"event\":\"workspace_cd_stripped\"",
+    ] {
+        assert!(!events.contains(forbidden), "{forbidden} in events");
+    }
+    // The review's probe commands never appear in events either.
+    for body in ["LC_ALL=C", "awk", "sed -i", "pwned"] {
+        assert!(!events.contains(body), "{body} leaked into events");
+    }
 }
 
 #[test]

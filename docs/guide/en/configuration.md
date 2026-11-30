@@ -349,16 +349,17 @@ no CLI flag), and a change during the run has no effect.
 - `once_fresh` (Issue #1123): the same first normal final is deferred, but the
   review runs in an isolated fresh `SessionSnapshot::new()`. The host builds the
   only messages that session holds — the original request, the changed-file
-  list and a bounded, scrubbed excerpt, and a short summary of observed
-  successful commands — so the review never sees the implementation
-  conversation. The fresh session sends the same model exactly one request
-  through a restricted registry that displays and accepts only `Read` and a
-  read-only `Bash`; `Write`/`Edit`, build, test, and workspace-script calls are
-  refused and reported as unverified, and the parent `--allow` policy still
-  applies without being re-granted. Its bounded, scrubbed advisory returns to
-  the main session through the same pending-feedback slot `once` uses; a
-  refusal or timeout is reported as unverified, and a wallet failure still goes
-  to the existing gate. No new sandbox mechanism is added.
+  list and a bounded, scrubbed excerpt of the changed region, and a short
+  summary of observed successful `Bash` commands — so the review never sees the
+  implementation conversation. The fresh session sends the same model exactly
+  one request through a restricted registry that displays and accepts only
+  `Read`. The initial version runs no `Bash`: `Bash`, `Write`/`Edit`, build,
+  test, and workspace-script calls are refused and reported as unverified, so a
+  review never reaches a shell or mutates the workspace, and the parent
+  `--allow` policy still applies without being re-granted. Its bounded, scrubbed
+  advisory returns to the main session through the same pending-feedback slot
+  `once` uses; a refusal or timeout is reported as unverified, and a wallet
+  failure still goes to the existing gate. No new sandbox mechanism is added.
 - Host observation: after the request the host counts successful Write/Edit
   calls and non-substituted Bash results, using the existing execution-progress
   classification, not the tool status, and drops successful Bash observations
