@@ -85,8 +85,22 @@ impl SizeDetail {
         )
     }
 
+    /// The count, the limit and the unit as data on the violation (Issue #1098).
+    /// Keeping them apart from the phrase lets the history build the phrase after
+    /// its scrub, so a registered value equal to the phrase cannot erase them.
+    pub(crate) fn data(&self) -> Value {
+        serde_json::json!({
+            "measured": self.measured,
+            "limit": self.limit,
+            "unit": self.unit,
+            "at_least": self.at_least,
+        })
+    }
+
     /// Reads a phrase back, accepting only the units this protocol writes, so a
-    /// summary never repeats words it did not choose.
+    /// summary never repeats words it did not choose. Test-only: the production
+    /// summary is built from the typed size, never by reading a phrase.
+    #[cfg(test)]
     pub(crate) fn parse_phrase(text: &str) -> Option<Self> {
         let (at_least, rest) = text
             .strip_prefix("at least ")
