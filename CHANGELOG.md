@@ -41,6 +41,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The GUI package version now follows the crate version (#1116).
+- On a streamed turn (the default for interactive Executor and Repair turns on
+  Ollama and Gemini, and the planner stream), a failure after the first chunk
+  now ends the turn instead of resending it, so output is never sent twice.
+  This includes a turn deadline reached mid-stream, which previously emitted
+  `provider_turn_timeout` and retried the turn; it now ends with an
+  "after partial output" error and no `provider_turn_timeout` event. A failure
+  before the first chunk is retried as before (#1142).
 - READMEs, troubleshooting guides and the documentation index are in sync and
   name `.commandagent/` as the runtime directory (#1114). Public docs no
   longer contain personal local paths or private repository names (#1113), and
