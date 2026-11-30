@@ -5,16 +5,15 @@
 //! file layering (`extends`, per-file merge, preset key parsing). Deciding the
 //! CLI action and starting a provider stay outside this leaf.
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 
 use super::{
     DEFAULT_MODEL, OllamaThink, OpenAiApi, OpenAiCompatibleConfig, PresetConfig, Provider,
     ProviderCliOptions, ProviderSelection, SUPPORTED_PRESET_KEYS, Sourced, ToolProtocol,
-    config_paths, normalize_openai_compatible_base_url, parse_config_file_if_present,
-    parse_footer_value, parse_narration_value, parse_ollama_think_value, parse_openai_api_value,
-    parse_plan_preset_value, parse_prompt_layout_value, parse_provider_value, parse_stream_value,
-    parse_string_value, parse_tool_protocol_value, parse_u64_value, parse_usize_value, sourced,
-    validate_api_key_env_name, validate_openai_model,
+    config_paths, parse_config_file_if_present, parse_footer_value, parse_narration_value,
+    parse_ollama_think_value, parse_openai_api_value, parse_plan_preset_value,
+    parse_prompt_layout_value, parse_provider_value, parse_stream_value, parse_string_value,
+    parse_tool_protocol_value, parse_u64_value, parse_usize_value, sourced, validate_openai_model,
 };
 use crate::cli::Cli;
 use std::path::Path;
@@ -174,23 +173,13 @@ pub(super) fn resolve_providers(
             .map(|value| value.value.clone())
     });
     let routing = super::openrouter_routing::resolve(preset.as_ref(), any_openai_compatible)?;
-    let openai_compatible = if any_openai_compatible {
-        let base_url = configured_base_url
-            .context("openai-compatible requires --base-url or preset key base_url")?;
-        let api_key_env = configured_api_key_env
-            .map(|value| validate_api_key_env_name(&value))
-            .transpose()?;
-        Some(OpenAiCompatibleConfig {
-            base_url: normalize_openai_compatible_base_url(&base_url)?,
-            api_key_env,
-            executor: openai_compatible_roles.0,
-            planner: openai_compatible_roles.1,
-            classifier: openai_compatible_roles.2,
-            openrouter_provider: routing,
-        })
-    } else {
-        None
-    };
+    let openai_compatible = super::compatible_classifier_thinking::resolve_config(
+        preset.as_ref(),
+        openai_compatible_roles,
+        configured_base_url,
+        configured_api_key_env,
+        routing,
+    )?;
     Ok(ProviderResolution {
         model,
         provider,
@@ -310,6 +299,10 @@ pub(super) fn merge_inherited_preset(target: &mut PresetConfig, source: &PresetC
     merge_preset_field(&mut target.footer, &source.footer);
     merge_preset_field(&mut target.stream, &source.stream);
     merge_preset_field(&mut target.openrouter_provider, &source.openrouter_provider);
+    merge_preset_field(
+        &mut target.classifier_disable_thinking,
+        &source.classifier_disable_thinking,
+    );
 }
 
 pub(super) fn merge_preset_field<T: Clone>(
@@ -469,6 +462,9 @@ pub(super) fn parse_preset_key(
         "openrouter_provider" => {
             super::openrouter_routing::parse_into(preset, path, line_no, &full_key, value, source)?
         }
+        "classifier_disable_thinking" => super::compatible_classifier_thinking::parse_into(
+            preset, path, line_no, &full_key, value, source,
+        )?,
         _ => unreachable!("SUPPORTED_PRESET_KEYS contains unhandled key '{key}'"),
     }
     Ok(())

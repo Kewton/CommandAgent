@@ -65,7 +65,7 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 22 current
+Select a preset with `--preset <name>`. A preset section accepts all 23 current
 keys below. String/enumeration values must be double-quoted; numeric values are
 unquoted integers.
 
@@ -93,6 +93,7 @@ unquoted integers.
 | `prompt_layout` | `"stable"` or `"legacy"` | top-level value, then `"legacy"` |
 | `plan_preset` | `"none"` or `"profile"` | top-level/computed planner value |
 | `openrouter_provider` | one-line inline table with only `only`, `order` (provider slug arrays), and `allow_fallbacks` (boolean), sent as the `provider` object by `openai-compatible` roles; for example with `api = "chat_completions"`, `{ only = ["open-inference/fp4"], allow_fallbacks = false }`; `{}` clears an inherited table (see [Providers](providers.md)) | no routing |
+| `classifier_disable_thinking` | `true` or `false`; when `true`, the generic `openai-compatible` Classifier role adds `"chat_template_kwargs": {"enable_thinking": false}` to its Chat Completions body and sends no `reasoning_effort`, so a thinking model can answer within the 64-token classifier cap; requires at least one `openai-compatible` role and is never sent to `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, or the Responses API | `false` |
 
 `extends` performs single inheritance. The child wins for every field it
 defines, while missing fields come from the parent. Parents may themselves
@@ -172,16 +173,38 @@ Preset merging stops early once these 11 fields are present: `model`,
 `stream`.
 
 `prompt_layout`, `api`, `tool_protocol`, `pack`, `planner_think`,
-`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`, and
-`extends` are
+`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`,
+`openrouter_provider`, `classifier_disable_thinking`, and `extends` are
 accepted but are **not** part
 of that completeness test. If a
 higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 22 accepted keys are the same as
+lower layer to be visited. Do not assume the 23 accepted keys are the same as
 the 11-key early-stop condition.
+
+### Disabling thinking for the classifier
+
+`classifier_disable_thinking` is a per-preset opt-in that is **off by default**.
+When `true`, only the generic `openai-compatible` provider's `ProviderRole::Classifier`
+Chat Completions request (both the `--model-probe` Task 12 path and the REPL
+`ambiguity.rs` route) gains the top-level `"chat_template_kwargs": {"enable_thinking": false}`,
+records `classifier_thinking_disabled: true` on `provider_request`, and sends no
+`reasoning_effort`, so a thinking model answers within the existing 64-token
+classifier cap. `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, and the
+Responses API are unaffected, and with the setting off the request body and
+events are byte-identical to before. A turn whose send the run wallet refuses does
+not carry `classifier_thinking_disabled`, though it still emits
+`provider_request`.
+
+`chat_template_kwargs` is a vLLM/Qwen-style extension, and it is a top-level field
+the target server may not know. Some endpoints reached through `openai-compatible`
+(the commercial OpenAI API, for example) reject unknown top-level fields with
+HTTP 400, so the default is off. Against a server that accepts the field the
+request succeeds normally (HTTP 200); only when the connected endpoint rejects
+it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
+non-retryable provider error, and CommandAgent does not resend without the field.
 
 ## Top-level keys
 

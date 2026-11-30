@@ -63,7 +63,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 
 ## Preset
 
-`--preset <name>` で preset を選択します。preset セクションでは、現在の 22 キーすべてを
+`--preset <name>` で preset を選択します。preset セクションでは、現在の 23 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -90,6 +90,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `prompt_layout` | `"stable"` または `"legacy"` | トップレベル値、その後 `"legacy"` |
 | `plan_preset` | `"none"` または `"profile"` | トップレベル／計算された planner 値 |
 | `openrouter_provider` | `only`・`order`（provider slug の配列）と `allow_fallbacks`（boolean）だけを持つ 1 行の inline table。`openai-compatible` の役割が `provider` object として送る。例：`api = "chat_completions"` と `{ only = ["open-inference/fp4"], allow_fallbacks = false }`。`{}` は継承した table を解除（[プロバイダ](providers.md) を参照） | routing なし |
+| `classifier_disable_thinking` | `true` または `false`。`true` のとき、generic `openai-compatible` の Classifier 役割が Chat Completions の本文に `"chat_template_kwargs": {"enable_thinking": false}` を付け、`reasoning_effort` を送らない。思考ありモデルが 64 トークンの classifier 上限内で答えられる。少なくとも 1 つの `openai-compatible` 役割を要求し、`Executor`／`Planner`、LM Studio、OpenAI、Ollama、Gemini、Responses API には送らない | `false` |
 
 `extends` は単一継承です。子が定義したフィールドを優先し、不足フィールドを親から継承します。
 親も 1 個の親を継承できますが、親が見つからない場合や `a -> b -> a` のような循環はエラーです。
@@ -197,12 +198,32 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 `stream` の 11 フィールドが揃った時点で早期停止します。
 
 `prompt_layout`、`api`、`tool_protocol`、`pack`、`planner_think`、
-`classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、`extends` は受け付けるキーですが、
+`classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、
+`openrouter_provider`、`classifier_disable_thinking`、`extends` は受け付けるキーですが、
 この完全性判定には**含まれません**。優先度の高い preset が
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 22 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 23 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+
+### 分類器の思考を無効化する
+
+`classifier_disable_thinking` は preset ごとの opt-in で、**既定は OFF** です。
+`true` のとき、generic `openai-compatible` プロバイダの `ProviderRole::Classifier`
+Chat Completions 呼び出し（`--model-probe` の Task 12 経路と REPL の `ambiguity.rs` 経路の
+両方）に限り、トップレベルの `"chat_template_kwargs": {"enable_thinking": false}` を付け、
+`provider_request` に `classifier_thinking_disabled: true` を記録し、`reasoning_effort` を送らな
+いため、思考ありモデルが既存の 64 トークンの分類器上限内で答えられます。`Executor`／`Planner`、
+LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設定が OFF のときは
+リクエスト本文とイベントが従来とバイト完全一致します。wallet が送信を拒んだターンでは
+`classifier_thinking_disabled` は付きません（`provider_request` 自体は出ます）。
+
+`chat_template_kwargs` は vLLM／Qwen 系の拡張で、接続先サーバーが知らない可能性のある
+トップレベル field です。`openai-compatible` で接続する先の一部（商用の OpenAI API など）は
+未知のトップレベル field を HTTP 400 で拒否するため、既定は OFF です。この field を受け付ける
+サーバーでは通常どおり HTTP 200 で成功し、接続先の endpoint がこの field を HTTP 400 で拒否
+した場合に限り、その Classifier の POST 1 件が通常の非リトライのプロバイダエラーとして失敗し、
+CommandAgent はこの field を外して再送しません。
 
 ## トップレベルキー
 
