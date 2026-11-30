@@ -1283,11 +1283,18 @@ fn run_session_planned(
                     }
                 }
             }
-            if let Some(review) =
-                obligation_review.before_normal_final(iterations_used, remaining_iterations)
-            {
+            if let Some(review) = obligation_review.after_normal_final(
+                iterations_used,
+                remaining_iterations,
+                client,
+                config,
+                ui,
+                user_prompt,
+                &changed_paths,
+                &session.messages,
+            )? {
                 session.messages.pop();
-                pending_feedback = Some(review.to_string());
+                pending_feedback = Some(review);
                 continue;
             }
             if let Some(feedback) =

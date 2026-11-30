@@ -253,6 +253,8 @@ impl Scenario {
                 };
                 if let Some(write) = step.get("write") {
                     call("Write", json!({"path": write[0], "content": write[1]}))
+                } else if let Some(read) = step.get("read") {
+                    call("Read", json!({"path": read}))
                 } else if let Some(edit) = step.get("edit") {
                     call(
                         "Edit",
@@ -262,6 +264,26 @@ impl Scenario {
                     call("Bash", json!({"command": command}))
                 } else if let Some(arguments) = step.get("bash_arguments") {
                     call("Bash", arguments.clone())
+                } else if let Some(calls) = step.get("calls") {
+                    AssistantReply {
+                        content: step
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        tool_calls: calls
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|call| ToolCall {
+                                id: id.clone(),
+                                name: call["name"].as_str().unwrap().to_string(),
+                                arguments: call["arguments"].clone(),
+                            })
+                            .collect(),
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                    }
                 } else if let Some(text) = step.get("final") {
                     AssistantReply {
                         content: text.as_str().unwrap().to_string(),
@@ -709,6 +731,9 @@ fn invalid_values_fail_before_any_request_without_echoing_the_value() {
         "true",
         "1",
         "once,once",
+        "ONCE_FRESH",
+        "once fresh",
+        "once,fresh",
         "sk-test-940-NOT-A-REAL-KEY",
     ] {
         let trace = base.with_setting(Some(value)).run();
@@ -716,7 +741,7 @@ fn invalid_values_fail_before_any_request_without_echoing_the_value() {
         // The same fixed text for every value: nothing of the value is echoed.
         assert_eq!(
             error,
-            &format!("invalid {ENV}: expected unset, empty, `off`, or `once`"),
+            &format!("invalid {ENV}: expected unset, empty, `off`, `once`, or `once_fresh`"),
             "{value}"
         );
         assert!(trace.requests.is_empty(), "{value}");
@@ -950,4 +975,185 @@ fn a_registered_credential_keeps_every_review_phase_reason_and_field() {
         assert!(review[1].get(key).is_some(), "{key}: {}", review[1]);
     }
     assert_eq!(review[1]["bash_results_after_prompt"], 1);
+}
+
+/// The opening phrase of the isolated fresh request the fresh leaf builds.
+const FRESH_MARKER: &str = "独立した新しい session の完了前レビューです。";
+/// The fixed header of the fresh advisory the main session receives.
+const FRESH_ADVISORY_MARKER: &str = "[fresh completion obligation review v1:";
+
+/// A write-then-final-then-review `once_fresh` script. The review reply runs a
+/// read-only check and names a Write and a build command the host must refuse.
+fn once_fresh_scenario() -> Scenario {
+    let mut row = scenario("once-triggered-executed-final");
+    row.id = "once-fresh-scenario".to_string();
+    row.setting = Some("once_fresh".to_string());
+    row.script = vec![
+        json!({"write": ["greeting.txt", "hello\n"]}),
+        json!({"final": "greeting.txt を作成しました。"}),
+        json!({"calls": [
+            {"name": "Read", "arguments": {"path": "greeting.txt"}},
+            {"name": "Write", "arguments": {"path": "x.txt", "content": "no"}},
+            {"name": "Bash", "arguments": {"command": "npm test"}},
+            {"name": "Bash", "arguments": {"command": "grep -q hello greeting.txt"}},
+        ], "content": "確認しました。"}),
+        json!({"final": "fresh の見直しを踏まえて完了しました。"}),
+    ];
+    row
+}
+
+impl Trace {
+    /// The request the isolated fresh review sent: the one carrying the fresh
+    /// marker and no implementation history.
+    fn fresh_request(&self) -> Option<&Vec<ConversationMessage>> {
+        self.requests.iter().find(|messages| {
+            messages
+                .iter()
+                .any(|message| message.content.contains(FRESH_MARKER))
+        })
+    }
+}
+
+#[test]
+fn once_fresh_runs_in_a_fresh_session_without_the_implementation_history() {
+    let scenario = once_fresh_scenario();
+    let trace = scenario.run();
+    let fresh = trace.fresh_request().expect("a fresh request was sent");
+    // The fresh request holds only the host-assembled user message; it never
+    // carries the earlier assistant finals or the original Write tool result.
+    let user_turns = fresh
+        .iter()
+        .filter(|message| message.role == "user")
+        .collect::<Vec<_>>();
+    assert_eq!(user_turns.len(), 1, "{user_turns:?}");
+    assert!(user_turns[0].content.contains(FRESH_MARKER));
+    for carved in ["greeting.txt を作成しました。", "Done."] {
+        assert!(
+            !fresh.iter().any(|message| message.content.contains(carved)),
+            "{carved} leaked into the fresh request"
+        );
+    }
+    // Exactly one fresh review request is sent, and the run still ends on the
+    // next normal final.
+    assert_eq!(
+        trace
+            .requests
+            .iter()
+            .filter(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message.content.contains(FRESH_MARKER))
+            })
+            .count(),
+        1
+    );
+    let outcome = trace.result.as_ref().unwrap();
+    assert_eq!(outcome.final_text, "fresh の見直しを踏まえて完了しました。");
+    // The advisory returns through the existing pending-feedback slot: the
+    // next request carries the bounded advisory, not the model's raw text.
+    let fresh_index = trace
+        .requests
+        .iter()
+        .position(|messages| {
+            messages
+                .iter()
+                .any(|message| message.content.contains(FRESH_MARKER))
+        })
+        .unwrap();
+    let next = trace
+        .requests
+        .iter()
+        .position(|messages| {
+            messages
+                .iter()
+                .any(|message| message.content.contains(FRESH_ADVISORY_MARKER))
+        })
+        .expect("the advisory returns to the main session");
+    assert!(next > fresh_index, "{next} vs {fresh_index}");
+    // The fresh review does not write an eval event of its own; the run's two
+    // existing phases are the only completion_obligation_review rows.
+    let phases = trace
+        .review_events()
+        .iter()
+        .map(|event| event["phase"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(phases, ["triggered", "closed"], "{phases:?}");
+    for event in trace.review_events() {
+        assert_fixed_shape(&event);
+    }
+}
+
+#[test]
+fn once_fresh_refuses_write_edit_and_build_test_and_reports_them_unverified() {
+    let trace = once_fresh_scenario().run();
+    // Write never ran: its target does not exist.
+    assert!(
+        !trace.root.join("x.txt").exists(),
+        "the fresh review wrote a file"
+    );
+    // The advisory names the refused checks as unverified rather than claiming
+    // they ran.
+    let advisory_request = trace
+        .requests
+        .iter()
+        .find(|messages| {
+            messages
+                .iter()
+                .any(|message| message.content.contains(FRESH_ADVISORY_MARKER))
+        })
+        .expect("advisory request");
+    let advisory = advisory_request
+        .iter()
+        .rev()
+        .find(|message| message.content.contains(FRESH_ADVISORY_MARKER))
+        .unwrap()
+        .content
+        .clone();
+    assert!(advisory.contains("確かめていない"), "{advisory}");
+    assert!(advisory.contains("Write"), "{advisory}");
+    assert!(advisory.contains("Bash"), "{advisory}");
+}
+
+#[test]
+fn once_fresh_off_and_once_are_unchanged_and_the_fresh_marker_is_new() {
+    // `off` and `once` keep the recorded corpus behavior (the fixture rows
+    // already assert it). The fresh marker appears only under `once_fresh`.
+    for setting in [None, Some("off"), Some("once")] {
+        let trace = scenario("once-triggered-executed-final")
+            .with_setting(setting)
+            .run();
+        assert!(
+            trace.fresh_request().is_none(),
+            "{setting:?} sent a fresh request"
+        );
+    }
+    let fresh = scenario("once-triggered-executed-final")
+        .with_setting(Some("once_fresh"))
+        .run();
+    assert!(fresh.fresh_request().is_some());
+}
+
+#[test]
+fn the_fresh_advisory_carries_no_secret_and_stays_bounded() {
+    const SECRET: &str = "sk-test-1123-NOT-A-REAL-KEY";
+    let mut scenario = once_fresh_scenario();
+    scenario.script = vec![
+        json!({"write": ["greeting.txt", format!("hello {SECRET}\n")]}),
+        json!({"final": format!("Wrote the greeting with {SECRET}.")}),
+        json!({"calls": [
+            {"name": "Read", "arguments": {"path": "greeting.txt"}},
+        ], "content": format!("Found {SECRET} in the file.")}),
+        json!({"final": "fresh の見直しを踏まえて完了しました。"}),
+    ];
+    let trace = with_credential(&scenario, SECRET).run();
+    assert!(trace.result.is_ok(), "{:?}", trace.result);
+    for messages in &trace.requests {
+        for message in messages {
+            assert!(!message.content.contains(SECRET), "secret in a request");
+        }
+    }
+    for event in trace.review_events() {
+        assert_fixed_shape(&event);
+        assert!(!event.to_string().contains(SECRET), "{event}");
+    }
 }

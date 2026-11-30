@@ -282,7 +282,7 @@ variables also affect normal user-visible behavior:
 | `COMMANDAGENT_UX_DEMO_FAST` / `ANVIL_UX_DEMO_FAST` | Speeds up the `--ux-demo` presentation waits for development and demos. The variable's presence, not its value, is tested. |
 | `COMMANDAGENT_SYSTEM_GUIDANCE` | Adds one common guidance text to the system prompt of every provider request of a direct `--prompt` run. Unset or empty changes nothing. See below. |
 | `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` | Declares a reasoning effort for the roles that use the OpenAI-compatible transport (`openai-compatible` and `lm-studio`). Unset or empty sends nothing. See below. |
-| `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | Experimental. `once` asks a generic edit run to review the request's obligations once before its first normal final answer. Unset, empty, or `off` (the default) changes nothing. See below. |
+| `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | Experimental. `once` asks a generic edit run to review the request's obligations once before its first normal final answer; `once_fresh` runs that review in an isolated fresh session. Unset, empty, or `off` (the default) changes nothing. See below. |
 | `COMMANDAGENT_ADAPTER_CONFIG_ROOT` | The operator root: an absolute directory outside the workspace that holds `profile-tools/<id>.json` and `run-budgets/<id>.json`. See [Operator Root, Profile Tools, and Run Budget](profile-tools.md). |
 | `COMMANDAGENT_RUN_BUDGET` | Selects a run budget by ID, read from `<operator root>/run-budgets/<id>.json`. Unset means off. See [Run Budget](profile-tools.md#run-budget). |
 | `COMMANDAGENT_REQUIREMENT_PLAN` | Experimental. `once` asks a new generic run to write a short requirement plan note before its first implementation step. Unset, empty, or `off` (the default) changes nothing. See below. |
@@ -323,9 +323,10 @@ no CLI flag), and a change during the run has no effect.
 - Values: unset, empty, whitespace-only, or `off` disables it, and the run is
   exactly the run without the variable: the same provider requests in the same
   order, the same events, stop reason, and assurance, and no new event. `once`
-  (surrounding whitespace trimmed, lowercase) enables it. Any other value,
-  including `ONCE` or non-UTF-8 bytes, fails the run before the first request
-  with a fixed error that names the variable but not the value.
+  (surrounding whitespace trimmed, lowercase) enables the in-session review;
+  `once_fresh` enables the isolated fresh-session review described below. Any
+  other value, including `ONCE` or non-UTF-8 bytes, fails the run before the
+  first request with a fixed error that names the variable but not the value.
 - Scope: a minimal-loop run (not a plan step) whose effective profile is `generic`, that
   has no completion contract, and in which a Write or Edit succeeded. Only the
   first normal assistant final is considered, after it passed every existing
@@ -345,6 +346,19 @@ no CLI flag), and a change during the run has no effect.
   answer is never returned. What the model says about the review (for example
   that it covered everything) neither releases nor blocks it. There is no
   second request, no extra iteration, and no reset of an existing counter.
+- `once_fresh` (Issue #1123): the same first normal final is deferred, but the
+  review runs in an isolated fresh `SessionSnapshot::new()`. The host builds the
+  only messages that session holds — the original request, the changed-file
+  list and a bounded, scrubbed excerpt, and a short summary of observed
+  successful commands — so the review never sees the implementation
+  conversation. The fresh session sends the same model exactly one request
+  through a restricted registry that displays and accepts only `Read` and a
+  read-only `Bash`; `Write`/`Edit`, build, test, and workspace-script calls are
+  refused and reported as unverified, and the parent `--allow` policy still
+  applies without being re-granted. Its bounded, scrubbed advisory returns to
+  the main session through the same pending-feedback slot `once` uses; a
+  refusal or timeout is reported as unverified, and a wallet failure still goes
+  to the existing gate. No new sandbox mechanism is added.
 - Host observation: after the request the host counts successful Write/Edit
   calls and non-substituted Bash results, using the existing execution-progress
   classification, not the tool status, and drops successful Bash observations
