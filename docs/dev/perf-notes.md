@@ -188,3 +188,65 @@ replays full file/command bodies.
 | tool-result echoes | file contents, build output, browser transcripts | bound at source and on request assembly |
 | model text | plan/repair narration and step explanations | stable prefix hoisting; tail-only variability |
 | fresh feedback | missing-path lists, repair hints, and progress nudges | keep the tail concise and objective-first |
+
+## Repair Session A/B Protocol (Issue #1121)
+
+Step verify repair and final acceptance repair start on the appended session and
+switch to a fresh `SessionSnapshot::new()` (`compact`) only after a stall with
+zero edits. On local models the first appended turn can burn minutes of
+generation before the already-implemented compact path is reached. The
+`COMMANDAGENT_REPAIR_SESSION_POLICY` environment variable is an experimental,
+opt-in way to enter the existing compact path earlier:
+
+- unset, empty, or `default`: unchanged behavior;
+- `compact_first`: the first step repair and the first final acceptance repair
+  start in a compact fresh session;
+- `compact_over_messages:<N>`: the first repair starts compact only when the
+  current session already holds at least `N` messages;
+- any other value, invalid UTF-8, an empty threshold, or an overflowing
+  threshold fails configuration resolution with a fixed message that never
+  echoes the input.
+
+Only the first repair turn is affected. Later retry conditions and limits,
+verification, the zero-edit fallback, compile re-anchoring, and the repair
+prompt wording are unchanged, and `repair_session_mode` records the session that
+was actually used (`compact` or `appended`).
+
+### Measurement protocol
+
+Compare at equal scope: same model, same host, same profile, same context
+budget, same Ollama residency/keep-alive setting, and the same scenario prompt.
+Run each arm on a clean workspace, with enough repetitions to separate model
+variance from the policy effect.
+
+- Arm A (baseline): `COMMANDAGENT_REPAIR_SESSION_POLICY` unset or `default`.
+- Arm B: `COMMANDAGENT_REPAIR_SESSION_POLICY=compact_first`, and separately
+  `compact_over_messages:<N>` for the low-message threshold that fits the
+  scenario.
+
+For every completed run record, from the `Time profile:` line and the eval
+events:
+
+- `generation_seconds` and `prefill_seconds`;
+- total wall-clock time;
+- zero-edit count: repair turns that changed no source path;
+- completion rate: runs that reach full success and the acceptance gates.
+
+Use late-turn `prefill_seconds` together with prompt growth as the cache
+signal. Do not use Ollama `prompt_eval_count` as a cache signal: on Ollama
+0.31.1 it reports the total prompt equivalent even on cache hits.
+
+### Go/No-Go criteria
+
+Go for `compact_first` (or a `compact_over_messages:<N>` preset) only when all
+of the following hold at equal scope:
+
+- completion rate and acceptance are not worse than the baseline;
+- zero-edit count is not worse than the baseline;
+- worst-case total wall-clock time is not worse, and the median
+  `generation_seconds` and total wall-clock time improve.
+
+No-Go when completion rate or acceptance regresses, when zero-edit count grows,
+or when the wall-clock gain is within run-to-run noise. Until a Go verdict is
+recorded with evidence, the default stays `default` and the variable remains
+opt-in.

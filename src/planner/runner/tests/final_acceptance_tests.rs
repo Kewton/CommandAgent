@@ -571,4 +571,16 @@ export default function Quiz() {
             "multi_file_compile_failure"
         );
     }
+    #[test]
+    fn final_acceptance_repair_selection_follows_repair_session_policy() {
+        use crate::planner::runner::phase::repair_session_policy as policy;
+        let select = policy::select_final_acceptance_repair_session_compact;
+        policy::set_thread_policy_env(Some("compact_first"));
+        assert!(select(false, 1, 0));
+        assert!(!select(false, 2, 0));
+        policy::set_thread_policy_env(Some("compact_over_messages:4"));
+        assert!(!select(false, 1, 3));
+        assert!(select(false, 1, 4));
+        policy::set_thread_policy_env(None);
+    }
 }

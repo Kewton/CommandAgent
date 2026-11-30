@@ -90,6 +90,8 @@ mod model_verifier_edit;
 mod plan_step_events;
 #[path = "phase/recovery_fix.rs"]
 pub(super) mod recovery_fix;
+#[path = "phase/repair_session_policy.rs"]
+pub(super) mod repair_session_policy;
 #[path = "phase/state.rs"]
 mod state;
 #[path = "phase/step_failure_handoff.rs"]
@@ -1456,18 +1458,23 @@ pub(super) fn run_step(
     }
     if current_reachability.reachable {
         for attempt in 1..=local_repair_turns {
-            let repair_session_mode =
-                if no_change_repairs > 0 && !current_report.compile_errors.is_empty() {
-                    RepairSessionMode::Compact
-                } else {
-                    RepairSessionMode::Appended
-                };
+            let compile_repair_compact =
+                no_change_repairs > 0 && !current_report.compile_errors.is_empty();
+            let repair_session_mode = if repair_session_policy::select_step_repair_session_compact(
+                compile_repair_compact,
+                attempt,
+                session.messages.len(),
+            ) {
+                RepairSessionMode::Compact
+            } else {
+                RepairSessionMode::Appended
+            };
             context.repair_attempt = Some(attempt);
-            context.compile_reanchored_retry = repair_session_mode == RepairSessionMode::Compact;
+            context.compile_reanchored_retry = compile_repair_compact;
             context.compile_narrow_no_snapshot_retry = false;
             let repair_options =
                 attach_to_options(step_options.clone(), escalation_carryover.clone());
-            let mut repair_prompt = if repair_session_mode == RepairSessionMode::Compact {
+            let mut repair_prompt = if compile_repair_compact {
                 build_compact_compile_repair_prompt_with_context(
                     &step.id,
                     &current_report,
@@ -1512,7 +1519,7 @@ pub(super) fn run_step(
             let repair = match repair_result {
                 Ok(repair) => repair,
                 Err(err)
-                    if repair_session_mode == RepairSessionMode::Compact
+                    if compile_repair_compact
                         && !current_report.compile_errors.is_empty()
                         && err
                             .to_string()
@@ -1860,7 +1867,7 @@ pub(super) fn run_step(
                     }
                 }
             }
-            if compile_repair_no_change && repair_session_mode == RepairSessionMode::Compact {
+            if compile_repair_no_change && compile_repair_compact {
                 match single_compile_regeneration_target(&retry) {
                     Ok(target_path) => {
                         let Some(target_abs) =
