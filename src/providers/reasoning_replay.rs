@@ -127,6 +127,16 @@ impl RawBlock {
         &self.0
     }
 
+    /// The block's `index`, when it carries one as an unsigned integer. A
+    /// stream sends an incremental fragment under a repeated `index`; a complete
+    /// block has its own. `None` for a block with no `index`.
+    fn index(&self) -> Option<u64> {
+        self.decoded()
+            .as_ref()
+            .and_then(|value| value.get("index"))
+            .and_then(Value::as_u64)
+    }
+
     /// The decoded value, for the scrub check only. Never written back.
     fn decoded(&self) -> Option<Value> {
         serde_json::from_str(&self.0).ok()
@@ -252,6 +262,36 @@ pub(crate) fn carry_from_body(body: &str) -> ReasoningCarry {
         }
     }
     ReasoningCarry::default()
+}
+
+/// The `reasoning_details` blocks of one delta's `details` field, each kept as
+/// the exact JSON text it arrived as (so no block is re-serialized and its key
+/// order, whitespace and escapes survive), paired with its `index` when it has
+/// one. A present but non-array `details` (an incremental fragment, `null`) is
+/// no block.
+///
+/// A block sent in pieces arrives under one repeated `index`; telling a
+/// fragment from a finished block is the caller's job (see the leaf, which
+/// drops an index it saw more than once). Valid JSON alone is not enough here.
+pub(crate) fn details_blocks(details: &RawValue) -> Vec<(Option<u64>, RawBlock)> {
+    let Some(inner) = array_inner(details.get()) else {
+        return Vec::new();
+    };
+    split_raw_array(inner)
+        .into_iter()
+        .filter_map(|text| RawBlock::from_json_text(text.trim()))
+        .map(|block| (block.index(), block))
+        .collect()
+}
+
+/// The `reasoning_details` blocks of a stream chunk's `choices[0].delta`, read
+/// from the chunk's own text so each block keeps the exact bytes it arrived as
+/// (never a re-serialized `Value`). `None` when the member is absent, so the
+/// string fallback may then apply; `Some(empty)` when it is present but empty,
+/// which decides and does not fall back.
+pub(crate) fn stream_details_blocks(chunk: &str) -> Option<Vec<(Option<u64>, RawBlock)>> {
+    let details = raw_path(chunk, &["choices", "[0]", "delta", DETAILS_KEY])?;
+    Some(details_blocks(&details))
 }
 
 /// [`carry_from_body`] on an already-parsed message. The block text is the

@@ -635,7 +635,7 @@ pub struct Cli {
         value_enum,
         value_name = "on|off",
         help_heading = "Display",
-        help = "Control visible executor and repair streaming; planner machine output stays hidden. Streaming still requires an interactive stdin and stdout TTY."
+        help = "Carry provider output as a stream and, where an interactive stdin and stdout TTY makes visible chunks possible, render executor and repair chunks (planner machine output stays hidden). An explicit `on` also streams the `openai-compatible` transport where nothing is rendered."
     )]
     pub stream: Option<StreamArg>,
     #[arg(

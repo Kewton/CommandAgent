@@ -240,6 +240,15 @@ CommandAgent はこの field を外して再送しません。
 | `request_pattern` | `"off"` または `"jev"`。jev は direct の `--prompt` の依頼を判定して案内を足します | `--request-pattern` |
 | `request_pattern_threshold` | `0` から `1` の数（既定 `0.8`）。jev の確信度がこれ未満なら案内を足しません | なし |
 
+明示的な `stream = "on"`（`--stream on`、preset、またはこのキー）は、
+`openai-compatible` プロバイダの `chat_completions` 輸送もサーバー送信イベントの
+ストリームとして運び、長いターンがアイドルのプロキシで切断されないようにします。
+生のチャンクを描画するのは従来どおり stdin と stdout がともに対話型 TTY の
+ときだけです。未指定または `"off"`、LM Studio、`responses` API、および
+`usage_tariff` の wallet または provider-billed の wallet（`run_budget`）が
+有効な実行は、いずれも単一の非ストリーミング応答のままです。`--stream` フラグは
+[CLI リファレンス](cli-reference.md) を参照してください。
+
 ```toml
 extension_root = "extensions"
 narration = "quiet"

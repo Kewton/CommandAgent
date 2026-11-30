@@ -155,6 +155,19 @@ fn take_cache_write_on_worker() -> Option<CacheWriteObservation> {
     CACHE_WRITE.with(std::cell::Cell::take).flatten()
 }
 
+/// Open this thread's cache-write record, as a call's worker does, for a test
+/// that checks what a parse noted.
+#[cfg(test)]
+pub(crate) fn open_cache_write_on_worker_for_test() {
+    open_cache_write_on_worker();
+}
+
+/// Take this thread's cache-write record, as the call's worker does, for a test.
+#[cfg(test)]
+pub(crate) fn take_cache_write_on_worker_for_test() -> Option<CacheWriteObservation> {
+    take_cache_write_on_worker()
+}
+
 /// What `run` noted as a call's worker would, for a test of a reader outside a call.
 #[cfg(test)]
 pub(crate) fn noting_cache_write<R>(run: impl FnOnce() -> R) -> (R, Option<CacheWriteObservation>) {
@@ -194,6 +207,19 @@ pub struct ProviderChatRequest<'a> {
     pub messages: &'a [ConversationMessage],
     pub tools: &'a [ToolSpec],
     pub native_tools_enabled: bool,
+}
+
+impl ProviderCallOutcome {
+    /// Issue #1142: whether this turn is a timeout the caller may feed back and
+    /// retry. A call whose stream had already delivered content and then hit
+    /// the deadline is a terminal cut (its result carries the
+    /// `after_first_chunk` marker), never a retryable timeout.
+    pub fn turn_timed_out(&self, chat_timeout_secs: u64, elapsed: Duration) -> bool {
+        (self.timed_out || elapsed >= Duration::from_secs(chat_timeout_secs))
+            && !self.result.as_ref().err().is_some_and(|error| {
+                crate::providers::streaming::is_after_first_chunk_error(&error.to_string())
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,10 +485,27 @@ where
         .supports_ollama_think()
         .then_some(configured_think)
         .flatten();
-    let stream = on_chunk.is_some()
+    // Whether the selection rule without the Issue #1142 transport extension
+    // would have chosen a stream. It is what the visible chunks were rendered
+    // under, so they stay exactly there: the transport extension can carry a
+    // stream where nothing renders, never render where nothing did.
+    let selected = on_chunk.is_some()
         && worker_client.supports_streaming_for_model(model)
         && (scope.is_planner() || (stream_allowed && config.stream));
-    let render_stream_chunks = stream && scope.renders_stream_chunks();
+    let stream = selected
+        // Issue #1142: a client whose explicit `stream = "on"` opt-in enabled
+        // its transport also streams where the visible-display rule would not
+        // select it — a non-interactive Executor or Repair, or a non-TTY
+        // planner. Its chunks are still only rendered where they always were.
+        || (on_chunk.is_some()
+            && worker_client.supports_streaming_for_model(model)
+            && worker_client.transport_streaming());
+    // Issue #1142: the visible chunks keep the rule that always governed them —
+    // the selection rule without the transport-only extension, and never a
+    // planner. The caller's `stream_allowed` already carries the interactive
+    // TTY test, so a stream carried only by a client's explicit `stream = "on"`
+    // opt-in never renders where the old rule would not have.
+    let render_stream_chunks = selected && scope.renders_stream_chunks();
     let timeout = Duration::from_secs(config.chat_timeout_secs);
     let estimated_prompt_tokens =
         estimate_prompt_tokens_sent(messages, tools, native_tools_enabled);
@@ -595,6 +638,10 @@ where
     let mut display_scrubber = redaction.as_ref().map(|context| context.stream_scrubber());
     let mut clock = InstantWaitClock { started };
     let mut boundary = ChannelWaitBoundary { receiver: &rx };
+    // Issue #1142: whether a stream chunk reached this call. A deadline after
+    // one is a terminal cut with content already delivered, not a quiet
+    // timeout the caller may retry.
+    let mut streamed = false;
     loop {
         let step = wait_clock::wait_step(
             &mut clock,
@@ -677,11 +724,24 @@ where
                 if scope.is_planner() {
                     emit_provider_turn_timeout(config, scope, &provider, &model, elapsed);
                 }
-                let result = Err(anyhow!(
-                    "{}: provider call exceeded configured deadline of {}s",
-                    scope.timeout_kind(),
-                    config.chat_timeout_secs
-                ));
+                // Issue #1142: a deadline after a stream chunk is a terminal
+                // cut with content already delivered. It is marked the way
+                // every other after-first-chunk failure is, and is not a
+                // timeout to retry, so the planner loop and the executor's
+                // feedback branch both stop.
+                let result = Err(if streamed {
+                    crate::providers::streaming::after_first_chunk(anyhow!(
+                        "{}: provider call exceeded configured deadline of {}s after partial output",
+                        scope.timeout_kind(),
+                        config.chat_timeout_secs
+                    ))
+                } else {
+                    anyhow!(
+                        "{}: provider call exceeded configured deadline of {}s",
+                        scope.timeout_kind(),
+                        config.chat_timeout_secs
+                    )
+                });
                 record_provider_trace(
                     config,
                     scope,
@@ -695,13 +755,14 @@ where
                 return ProviderCallOutcome {
                     result,
                     elapsed,
-                    timed_out: true,
+                    timed_out: !streamed,
                     aborted_by_user: false,
                     response: None,
                     reasoning: None,
                 };
             }
             wait_clock::WaitStep::Message(ProviderWorkerMessage::Chunk(chunk)) => {
+                streamed = true;
                 let scrubbed = match display_scrubber.as_mut() {
                     Some(scrubber) => scrubber.push(&chunk),
                     None => chunk,
@@ -1856,6 +1917,118 @@ mod tests {
             ProviderCallScope::PlannerUltra.timeout_kind(),
             "planner_ultra_timeout"
         );
+    }
+
+    #[test]
+    fn a_deadline_after_a_streamed_chunk_is_not_a_retryable_timeout() {
+        // Before any chunk, a deadline is the retryable timeout it always was.
+        let quiet = ProviderCallOutcome {
+            result: Err(anyhow!("deadline")),
+            elapsed: Duration::from_secs(60),
+            timed_out: true,
+            aborted_by_user: false,
+            response: None,
+            reasoning: None,
+        };
+        assert!(quiet.turn_timed_out(60, quiet.elapsed));
+        // After a chunk, the deadline error is `after_first_chunk`, so it is
+        // terminal: not a timeout the loop feeds back and retries.
+        let cut = ProviderCallOutcome {
+            result: Err(crate::providers::streaming::after_first_chunk(anyhow!(
+                "deadline"
+            ))),
+            elapsed: Duration::from_secs(60),
+            timed_out: false,
+            aborted_by_user: false,
+            response: None,
+            reasoning: None,
+        };
+        assert!(!cut.turn_timed_out(60, cut.elapsed));
+    }
+
+    /// A client whose explicit opt-in enabled its transport (Issue #1142): it
+    /// streams even where the visible-display rule would not select it.
+    #[derive(Clone)]
+    struct TransportStreamingClient {
+        chat_calls: Arc<AtomicUsize>,
+        stream_calls: Arc<AtomicUsize>,
+    }
+
+    impl ChatClient for TransportStreamingClient {
+        fn label(&self) -> &str {
+            "transport-streaming-mock"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn transport_streaming(&self) -> bool {
+            true
+        }
+
+        fn chat_stream(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+            on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+        ) -> anyhow::Result<AssistantReply> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            on_chunk("hi")?;
+            Ok(AssistantReply::text("hi"))
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AssistantReply::text("hi"))
+        }
+    }
+
+    #[test]
+    fn a_transport_streaming_client_streams_a_non_interactive_executor_without_rendering() {
+        // No TTY, `config.stream` off (a direct action's default): the old rule
+        // keeps this Executor on the batch transport. A client that enabled its
+        // own transport still streams, and its raw chunks never render.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 30);
+        assert!(!config.streaming_enabled());
+        let mut client = TransportStreamingClient {
+            chat_calls: Arc::new(AtomicUsize::new(0)),
+            stream_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut chunks = Vec::new();
+        let outcome = chat_with_cancel_and_stream(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: "m",
+                messages: &[ConversationMessage::user("execute")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |chunk| {
+                chunks.push(chunk.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.result.unwrap().content, "hi");
+        assert!(chunks.is_empty(), "raw chunks never render without a TTY");
+        assert_eq!(client.stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.chat_calls.load(Ordering::SeqCst), 0);
     }
 
     pub(super) fn test_config(
