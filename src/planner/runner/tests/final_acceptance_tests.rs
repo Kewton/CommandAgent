@@ -574,13 +574,13 @@ export default function Quiz() {
     #[test]
     fn final_acceptance_repair_selection_follows_repair_session_policy() {
         use crate::planner::runner::phase::repair_session_policy as policy;
-        let select = policy::select_final_acceptance_repair_session_compact;
         policy::set_thread_policy_env(Some("compact_first"));
-        assert!(select(false, 1, 0));
-        assert!(!select(false, 2, 0));
+        assert_eq!(policy::final_mode("appended", 1, 0), "compact");
+        assert_eq!(policy::final_mode("appended", 2, 0), "appended");
         policy::set_thread_policy_env(Some("compact_over_messages:4"));
-        assert!(!select(false, 1, 3));
-        assert!(select(false, 1, 4));
+        assert_eq!(policy::final_mode("appended", 1, 3), "appended");
+        assert_eq!(policy::final_mode("appended", 1, 4), "compact");
         policy::set_thread_policy_env(None);
+        assert_eq!(policy::final_mode("compact", 2, 0), "compact");
     }
 }

@@ -86,13 +86,18 @@ pub(crate) fn select_step_repair_session_compact(
     compile_repair_compact || prefers_compact_from_env(attempt == 1, session_message_count)
 }
 
-/// Whether the final acceptance repair at `attempt` starts in a compact session.
-pub(crate) fn select_final_acceptance_repair_session_compact(
-    evidence_compact_retry: bool,
+/// The final acceptance repair session for `attempt`. The existing evidence
+/// mode wins; otherwise the opt-in policy may make the first repair compact.
+pub(crate) fn final_mode(
+    existing_mode: &'static str,
     attempt: usize,
     session_message_count: usize,
-) -> bool {
-    evidence_compact_retry || prefers_compact_from_env(attempt == 1, session_message_count)
+) -> &'static str {
+    if existing_mode == "compact" || prefers_compact_from_env(attempt == 1, session_message_count) {
+        "compact"
+    } else {
+        "appended"
+    }
 }
 
 fn prefers_compact_from_env(first_repair: bool, session_message_count: usize) -> bool {
@@ -252,13 +257,285 @@ mod tests {
     #[test]
     fn final_acceptance_selection_keeps_evidence_compact_and_applies_policy_first() {
         set_thread_policy_env(None);
-        assert!(select_final_acceptance_repair_session_compact(true, 2, 0));
-        assert!(!select_final_acceptance_repair_session_compact(
-            false, 2, 100
-        ));
+        assert_eq!(final_mode("compact", 2, 0), "compact");
+        assert_eq!(final_mode("appended", 2, 100), "appended");
         set_thread_policy_env(Some("compact_over_messages:3"));
-        assert!(!select_final_acceptance_repair_session_compact(false, 1, 2));
-        assert!(select_final_acceptance_repair_session_compact(false, 1, 3));
+        assert_eq!(final_mode("appended", 1, 2), "appended");
+        assert_eq!(final_mode("appended", 1, 3), "compact");
         set_thread_policy_env(None);
+    }
+
+    use crate::config::{
+        Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
+        PromptLayout, Provider,
+    };
+    use crate::planner::runner::run_ultra_plan;
+    use crate::planner::step_plan::{PlanStep, StepPlan};
+    use crate::planner::ultra_plan::{UltraPhase, UltraPlan};
+    use crate::providers::{AssistantReply, ChatClient};
+    use crate::state::{ConversationMessage, ToolCall};
+    use crate::tools::registry::ToolSpec;
+    use std::collections::VecDeque;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    fn test_config(root: &Path) -> Config {
+        Config {
+            workspace_root: root.to_path_buf(),
+            state_dir: root.join("state"),
+            eval_events_path: Some(root.join("events.jsonl")),
+            completion_contract_path: None,
+            yes: true,
+            offline: false,
+            context_budget: 1000,
+            model: "m".to_string(),
+            provider: Provider::Ollama,
+            tool_protocol: None,
+            openai_api: OpenAiApi::ChatCompletions,
+            prompt_layout: PromptLayout::Stable,
+            plan_preset: PlanPreset::None,
+            intent_override: None,
+            planner_model: "m".to_string(),
+            planner_provider: Provider::Ollama,
+            planner_think: Some(OllamaThink::False),
+            classifier_model: "m".to_string(),
+            classifier_provider: Provider::Ollama,
+            openai_compatible: None,
+            ollama_host: "http://localhost:11434".to_string(),
+            ollama_think: None,
+            lm_studio_host: "http://localhost:1234".to_string(),
+            num_predict: 100,
+            max_iterations: 4,
+            recovery_plan_auto_runs: 0,
+            chat_timeout_secs: 1,
+            chat_timeout_source: "override:test".to_string(),
+            field_sources: ConfigFieldSources::default(),
+            chat_retries: 1,
+            stream: false,
+            resume: None,
+            fresh_session: false,
+            no_footer: false,
+            narration: NarrationMode::Normal,
+            profile: "generic".to_string(),
+            profile_explicit: false,
+            profile_inference: None,
+            style: "default".to_string(),
+            action: Action::Repl,
+        }
+    }
+
+    #[derive(Clone)]
+    struct Scene {
+        replies: Arc<Mutex<VecDeque<AssistantReply>>>,
+        requests: Arc<Mutex<Vec<Vec<ConversationMessage>>>>,
+    }
+
+    impl Scene {
+        fn new(replies: Vec<AssistantReply>) -> Self {
+            Self {
+                replies: Arc::new(Mutex::new(replies.into())),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn requests(&self) -> Vec<Vec<ConversationMessage>> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl ChatClient for Scene {
+        fn label(&self) -> &str {
+            "scene"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            self.requests.lock().unwrap().push(messages.to_vec());
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| anyhow::anyhow!("scene client exhausted"))
+        }
+    }
+
+    fn write_reply(path: &str, content: &str) -> AssistantReply {
+        AssistantReply {
+            content: String::new(),
+            tool_calls: vec![ToolCall::new(
+                "Write",
+                serde_json::json!({"path": path, "content": content}),
+            )],
+            prompt_tokens: None,
+            completion_tokens: None,
+        }
+    }
+
+    fn first_event(events: &str, name: &str) -> serde_json::Value {
+        events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == name)
+            .unwrap_or_else(|| panic!("missing event {name}: {events}"))
+    }
+
+    struct SceneReport {
+        request_bodies: Vec<String>,
+        repair_kept_tool_history: bool,
+        repair_kept_phase_prompt: bool,
+        start_mode: String,
+        complete_mode: String,
+    }
+
+    fn run_final_acceptance_scene(policy: Option<&str>) -> SceneReport {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let contract = dir.path().join("completion-contract.json");
+        std::fs::write(
+            &contract,
+            serde_json::json!({
+                "required_paths": ["artifact.txt"],
+                "verify_commands": [],
+                "profile": "generic",
+                "goal": "Build the artifact",
+                "required_capabilities": [],
+                "required_evidence": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut config = test_config(dir.path());
+        config.completion_contract_path = Some(contract);
+        let plan = UltraPlan {
+            goal: "Build the artifact".to_string(),
+            profile: "generic".to_string(),
+            style: "default".to_string(),
+            intent: "create".to_string(),
+            phases: vec![
+                UltraPhase {
+                    id: "build".to_string(),
+                    prompt: "Write the seed file".to_string(),
+                },
+                UltraPhase {
+                    id: "confirm".to_string(),
+                    prompt: "Confirm the seed".to_string(),
+                },
+            ],
+        };
+        let seed_plan = StepPlan {
+            goal: plan.goal.clone(),
+            steps: vec![PlanStep {
+                id: "write-seed".to_string(),
+                kind: "setup".to_string(),
+                expected_result: "seed exists".to_string(),
+                instruction: "Write seed.txt".to_string(),
+                expected_paths: vec!["seed.txt".to_string()],
+                verify: Vec::new(),
+            }],
+        };
+        let confirm_plan = StepPlan {
+            goal: plan.goal.clone(),
+            steps: vec![PlanStep {
+                id: "confirm-seed".to_string(),
+                kind: "report".to_string(),
+                expected_result: "seed confirmed".to_string(),
+                instruction: "Confirm seed.txt".to_string(),
+                expected_paths: Vec::new(),
+                verify: Vec::new(),
+            }],
+        };
+        let mut planner = Scene::new(vec![
+            AssistantReply::text(serde_json::to_string(&seed_plan).unwrap()),
+            AssistantReply::text(serde_json::to_string(&confirm_plan).unwrap()),
+        ]);
+        let mut execution = Scene::new(vec![
+            write_reply("seed.txt", "seed\n"),
+            write_reply("artifact.txt", "artifact\n"),
+        ]);
+        set_thread_policy_env(policy);
+        let _result = run_ultra_plan(&mut planner, &mut execution, &plan, &config);
+        let requests = execution.requests();
+        set_thread_policy_env(None);
+        let events = std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+        let start = first_event(&events, "final_acceptance_repair_start");
+        let complete = first_event(&events, "final_acceptance_repair_complete");
+        let repair = requests
+            .iter()
+            .find(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .content
+                        .contains("Repair the final acceptance failure for the current ultra run")
+                })
+            })
+            .unwrap_or_else(|| panic!("missing final repair request: {requests:?}"));
+        SceneReport {
+            request_bodies: requests
+                .iter()
+                .map(|messages| {
+                    messages
+                        .iter()
+                        .map(|message| message.content.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n---\n")
+                        .replace(&root, "<ROOT>")
+                })
+                .collect(),
+            repair_kept_tool_history: repair.iter().any(|message| message.role == "tool"),
+            repair_kept_phase_prompt: repair.iter().any(|message| {
+                message
+                    .content
+                    .contains("Execute exactly one StepPlan step")
+            }),
+            start_mode: start["repair_session_mode"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            complete_mode: complete["repair_session_mode"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+        }
+    }
+
+    #[test]
+    fn final_acceptance_first_repair_starts_in_a_compact_fresh_session() {
+        let compact = run_final_acceptance_scene(Some("compact_first"));
+        assert_eq!(compact.start_mode, "compact");
+        assert_eq!(compact.complete_mode, "compact");
+        assert!(
+            !compact.repair_kept_tool_history,
+            "{:?}",
+            compact.request_bodies
+        );
+        assert!(
+            !compact.repair_kept_phase_prompt,
+            "{:?}",
+            compact.request_bodies
+        );
+    }
+
+    #[test]
+    fn final_acceptance_default_bodies_and_events_ignore_a_non_firing_policy() {
+        let unset = run_final_acceptance_scene(None);
+        let explicit = run_final_acceptance_scene(Some("compact_over_messages:1000000"));
+        assert_eq!(unset.request_bodies, explicit.request_bodies);
+        assert_eq!(unset.start_mode, explicit.start_mode);
+        assert_eq!(unset.complete_mode, explicit.complete_mode);
+        assert_eq!(
+            unset.repair_kept_tool_history,
+            explicit.repair_kept_tool_history
+        );
+        assert_eq!(unset.start_mode, "appended");
+        assert!(unset.repair_kept_tool_history);
     }
 }

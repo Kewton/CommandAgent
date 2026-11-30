@@ -933,21 +933,16 @@ pub fn run_ultra_plan_with_ui(
             }
             let compile_reanchored_retry =
                 compile_no_source_change_count > 0 && !acceptance_report.compile_errors.is_empty();
-            let (_, evidence_reanchored_retry, evidence_compact_retry) = evidence_repair_retry_mode(
-                evidence_zero_edit_eligible,
-                evidence_no_source_change_count,
-            );
-            let use_compact_session =
-                super::repair_session_policy::select_final_acceptance_repair_session_compact(
-                    evidence_compact_retry,
-                    attempt,
-                    ultra_session.messages.len(),
+            let (existing_mode, evidence_reanchored_retry, evidence_compact_retry) =
+                evidence_repair_retry_mode(
+                    evidence_zero_edit_eligible,
+                    evidence_no_source_change_count,
                 );
-            let repair_session_mode = if use_compact_session {
-                "compact"
-            } else {
-                "appended"
-            };
+            let repair_session_mode = super::repair_session_policy::final_mode(
+                existing_mode,
+                attempt,
+                ultra_session.messages.len(),
+            );
             let compile_narrow_no_snapshot_retry = compile_no_snapshot_narrow_retry_used
                 && compile_no_source_change_count >= FINAL_ACCEPTANCE_REPAIR_MAX_ATTEMPTS
                 && !acceptance_report.compile_errors.is_empty();
@@ -1036,7 +1031,7 @@ pub fn run_ultra_plan_with_ui(
             );
             escalation_carryover
                 .bind_repair_targets(&acceptance_report.artifact_repair_paths.failed_targets);
-            let repair_outcome = match if use_compact_session {
+            let repair_outcome = match if repair_session_mode == "compact" {
                 let mut compact_session = SessionSnapshot::new();
                 run_final_acceptance_repair_with_carryover(
                     execution,
