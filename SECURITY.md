@@ -408,3 +408,19 @@ instead.
   per-workspace container or equivalent OS sandbox with a mounted workspace,
   minimal environment, and explicit network policy. Superseded in part by the
   #502 staging above; kept as the alternative with a fully mounted root.
+
+## Supported Versions
+
+Security fixes are provided for the latest `0.1.x` release line only, which is
+the current release. Older release lines do not receive security fixes.
+
+## Reporting a Vulnerability
+
+Do not report a suspected vulnerability in a public GitHub issue, pull request,
+or discussion. Report it privately instead.
+
+<!-- maintainer-confirm: reporting channel -->
+Use GitHub Private Vulnerability Reporting (Security tab's Report a vulnerability) to send the report.
+
+Include the affected version, the steps to reproduce the issue, and the impact
+you believe it has. We aim to acknowledge a new report within 7 days.
