@@ -183,13 +183,17 @@ records `classifier_thinking_disabled: true` on `provider_request`, and sends no
 `reasoning_effort`, so a thinking model answers within the existing 64-token
 classifier cap. `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, and the
 Responses API are unaffected, and with the setting off the request body and
-events are byte-identical to before.
+events are byte-identical to before. The `provider_request` item is added only on
+a turn that is actually sent; a turn whose send the run wallet refuses still emits
+`provider_request`, but without `classifier_thinking_disabled`.
 
-`chat_template_kwargs` is a vLLM/Qwen-style extension. Some endpoints reached
-through `openai-compatible` (the commercial OpenAI API, for example) reject
-unknown top-level fields with HTTP 400, so the default is off. Enable it only
-against a server known to accept the field; the turn then fails as an ordinary
-non-retryable provider error and CommandAgent does not resend without it.
+`chat_template_kwargs` is a vLLM/Qwen-style extension, and it is a top-level field
+the target server may not know. Some endpoints reached through `openai-compatible`
+(the commercial OpenAI API, for example) reject unknown top-level fields with
+HTTP 400, so the default is off. Against a server that accepts the field the
+request succeeds normally (HTTP 200); only when the connected endpoint rejects
+it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
+non-retryable provider error, and CommandAgent does not resend without the field.
 
 ## Top-level keys
 

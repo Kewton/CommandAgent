@@ -204,13 +204,16 @@ Chat Completions 呼び出し（`--model-probe` の Task 12 経路と REPL の `
 `provider_request` に `classifier_thinking_disabled: true` を記録し、`reasoning_effort` を送らな
 いため、思考ありモデルが既存の 64 トークンの分類器上限内で答えられます。`Executor`／`Planner`、
 LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設定が OFF のときは
-リクエスト本文とイベントが従来とバイト完全一致します。
+リクエスト本文とイベントが従来とバイト完全一致します。`provider_request` のこの項目は実際に
+送信されたターンにだけ付きます。wallet が送信を拒んだターンでも `provider_request` 自体は出ますが、
+`classifier_thinking_disabled` は付きません。
 
-`chat_template_kwargs` は vLLM／Qwen 系の拡張です。`openai-compatible` で接続する先の一部
-（商用の OpenAI API など）は未知のトップレベル field を HTTP 400 で拒否するため、既定は OFF
-です。この field を受け付けると分かっているサーバーに対してのみ有効にしてください。その場合
-ターンは通常の非リトライのプロバイダエラーとして失敗し、CommandAgent はこの field を外して
-再送しません。
+`chat_template_kwargs` は vLLM／Qwen 系の拡張で、接続先サーバーが知らない可能性のある
+トップレベル field です。`openai-compatible` で接続する先の一部（商用の OpenAI API など）は
+未知のトップレベル field を HTTP 400 で拒否するため、既定は OFF です。この field を受け付ける
+サーバーでは通常どおり HTTP 200 で成功し、接続先の endpoint がこの field を HTTP 400 で拒否
+した場合に限り、その Classifier の POST 1 件が通常の非リトライのプロバイダエラーとして失敗し、
+CommandAgent はこの field を外して再送しません。
 
 ## トップレベルキー
 
