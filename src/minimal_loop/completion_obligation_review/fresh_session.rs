@@ -318,26 +318,40 @@ fn assemble_request(input: &FreshInput<'_>, scrub: Option<&RedactionContext>) ->
     if listed == 0 {
         text.push_str("- (none)\n");
     }
+    // Build the closing blocks first and reserve their length, so a full load of
+    // excerpts can never push the observed-command summary or the fixed
+    // instruction past the whole-request cap. The reserve is the pre-scrub
+    // length, an upper bound, so scrubbing afterward (which only shortens) leaves
+    // them intact. The final cut is still scrub-then-truncate at the same 16 KiB.
+    let summary = format!(
+        "\n観測した成功したコマンドの要約: 成功した Bash は {} 件、最後に成功した編集以降は {} 件です。コマンドの本文は控えません。\n",
+        input.successful_bash, input.successful_bash_since_edit
+    );
+    let instruction = "\nこの session で使えるのは Read だけです。Bash・build・test・workspace の script・書き込みは許されていないので、確かめられなかった点は「確かめていない」と明記してください。矛盾を観測した場合だけ、その根拠と再現手順を短く述べてください。助言だけを返してください。";
+    let reserved = summary.len() + instruction.len();
     text.push_str("\n変更したファイルの抜粋:\n");
     for path in input.changed_paths.iter().take(MAX_CHANGED_FILES) {
-        if text.len() >= MAX_REQUEST_BYTES {
-            break;
-        }
         if is_sensitive(input.root, path) {
             continue;
         }
+        if text.len().saturating_add(reserved) >= MAX_REQUEST_BYTES {
+            break;
+        }
         if let Some(excerpt) = changed_excerpt(input.root, path, scrub) {
-            text.push_str(&format!("--- {path}\n{excerpt}\n"));
+            let block = format!("--- {path}\n{excerpt}\n");
+            if text
+                .len()
+                .saturating_add(block.len())
+                .saturating_add(reserved)
+                > MAX_REQUEST_BYTES
+            {
+                break;
+            }
+            text.push_str(&block);
         }
     }
-    let total = input.successful_bash;
-    let since_edit = input.successful_bash_since_edit;
-    text.push_str(&format!(
-        "\n観測した成功したコマンドの要約: 成功した Bash は {total} 件、最後に成功した編集以降は {since_edit} 件です。コマンドの本文は控えません。\n"
-    ));
-    text.push_str(
-        "\nこの session で使えるのは Read だけです。Bash・build・test・workspace の script・書き込みは許されていないので、確かめられなかった点は「確かめていない」と明記してください。矛盾を観測した場合だけ、その根拠と再現手順を短く述べてください。助言だけを返してください。",
-    );
+    text.push_str(&summary);
+    text.push_str(instruction);
     scrub_then_bytes(&text, MAX_REQUEST_BYTES, scrub)
 }
 
@@ -494,8 +508,8 @@ fn bound_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FRESH_MARKER, FreshInput, MAX_ADVISORY_CHARS, MAX_REQUEST_BYTES, MAX_TOOL_CALLS,
-        advisory_header, assemble_request, compose_advisory, restricted_registry,
+        FRESH_MARKER, FreshInput, MAX_ADVISORY_CHARS, MAX_EXCERPT_BYTES, MAX_REQUEST_BYTES,
+        MAX_TOOL_CALLS, advisory_header, assemble_request, compose_advisory, restricted_registry,
     };
 
     fn tool_context() -> crate::tools::registry::ToolContext {
@@ -642,5 +656,48 @@ mod tests {
         assert!(text.contains("成功した Bash は 2 件"), "{text}");
         assert!(text.contains("最後に成功した編集以降は 1 件"), "{text}");
         assert!(text.len() <= MAX_REQUEST_BYTES);
+    }
+
+    #[test]
+    fn a_full_load_of_excerpts_keeps_the_summary_and_the_instruction() {
+        // Five changed files, each excerpt bounded at MAX_EXCERPT_BYTES, fill the
+        // 16 KiB request. The observed-command summary and the fixed instruction
+        // must still be present after the whole-request cut.
+        let repo = scratch_dir("issue-1123-full-excerpts");
+        let big = "x".repeat(MAX_EXCERPT_BYTES + 512);
+        let mut paths = Vec::new();
+        for index in 0..5 {
+            let name = format!("big{index}.txt");
+            std::fs::write(repo.join(&name), &big).unwrap();
+            paths.push(name);
+        }
+        let input = FreshInput {
+            original_request: "Review the changed files.",
+            changed_paths: &paths,
+            root: &repo,
+            successful_bash: 3,
+            successful_bash_since_edit: 1,
+        };
+        let text = assemble_request(&input, None);
+        assert!(text.len() <= MAX_REQUEST_BYTES, "the cap is kept");
+        assert!(
+            text.contains("成功した Bash は 3 件"),
+            "the summary was cut: {}",
+            &text[text.len().saturating_sub(200)..]
+        );
+        assert!(
+            text.contains("最後に成功した編集以降は 1 件"),
+            "the summary was cut"
+        );
+        assert!(
+            text.contains("この session で使えるのは Read だけです。"),
+            "the fixed instruction was cut"
+        );
+        // The excerpts did not consume the reserved tail: the request ends with
+        // the fixed instruction.
+        assert!(
+            text.trim_end().ends_with("助言だけを返してください。"),
+            "{text}"
+        );
     }
 }

@@ -1504,9 +1504,11 @@ fn emit_provider_turn_duration(
             value["provider_response_id"] = json!(metadata.response_id);
             value["provider_model_id"] = json!(metadata.model_id);
             value["system_fingerprint"] = json!(metadata.system_fingerprint);
-            value["provider_created_epoch"] = json!(metadata.created_epoch);
             value["provider_service_tier"] = json!(metadata.service_tier);
         }
+        // The created epoch is an integer, not free text, so a review keeps it
+        // beside the numeric token, billing, and cache fields.
+        value["provider_created_epoch"] = json!(metadata.created_epoch);
         if metadata.cached_input_tokens.is_some() {
             value["provider_cached_input_tokens"] = json!(metadata.cached_input_tokens);
         }
@@ -2105,6 +2107,73 @@ mod tests {
         assert_eq!(turn["system_fingerprint"], "fp_f0");
         assert_eq!(turn["provider_created_epoch"], 1_785_456_000_i64);
         assert_eq!(turn["provider_service_tier"], "default");
+    }
+
+    /// Issue #1123: a review's turn keeps the integer `provider_created_epoch` and
+    /// the numeric token counts, and drops the free-text metadata.
+    #[test]
+    fn review_turn_keeps_the_created_epoch_but_drops_the_free_text_metadata() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let events_path = tmp.path().join("events.jsonl");
+        let mut config = test_config(tmp.path(), events_path.clone(), 2);
+        config.provider = Provider::Openai;
+        config.model = "gpt-review".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 8192];
+            let _ = stream.read(&mut request).expect("request");
+            let body = r#"{"id":"chatcmpl-SECRET","model":"model-SECRET","created":1785456000,"system_fingerprint":"fp_SECRET","service_tier":"tier_SECRET","choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("response");
+        });
+        let mut client = crate::providers::openai::OpenAiClient::for_test(
+            "sk-test-only-not-real-123456789",
+            format!("http://{address}"),
+            Some(events_path.clone()),
+        );
+        let outcome = chat_with_cancel_single_shot(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: &config.model,
+                messages: &[ConversationMessage::user("hello")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+        );
+        server.join().expect("server");
+        assert_eq!(outcome.result.unwrap().content, "hello");
+        let events = std::fs::read_to_string(events_path).expect("events");
+        let turn = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "provider_turn_duration")
+            .expect("provider turn event");
+        // The integer epoch stays, as do the numeric token counts.
+        assert_eq!(turn["provider_created_epoch"], 1_785_456_000_i64);
+        assert_eq!(turn["prompt_eval_count"], 3);
+        assert_eq!(turn["eval_count"], 1);
+        // The free-text metadata is gone.
+        for key in [
+            "provider_response_id",
+            "provider_model_id",
+            "system_fingerprint",
+            "provider_service_tier",
+            "provider_finish_reason",
+            "provider_native_finish_reason",
+        ] {
+            assert!(turn.get(key).is_none(), "{key} present: {turn}");
+        }
+        assert!(!events.contains("SECRET"), "free text leaked: {events}");
     }
 
     #[test]
