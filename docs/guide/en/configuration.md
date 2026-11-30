@@ -183,9 +183,9 @@ records `classifier_thinking_disabled: true` on `provider_request`, and sends no
 `reasoning_effort`, so a thinking model answers within the existing 64-token
 classifier cap. `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, and the
 Responses API are unaffected, and with the setting off the request body and
-events are byte-identical to before. The `provider_request` item is added only on
-a turn that is actually sent; a turn whose send the run wallet refuses still emits
-`provider_request`, but without `classifier_thinking_disabled`.
+events are byte-identical to before. A turn whose send the run wallet refuses does
+not carry `classifier_thinking_disabled`, though it still emits
+`provider_request`.
 
 `chat_template_kwargs` is a vLLM/Qwen-style extension, and it is a top-level field
 the target server may not know. Some endpoints reached through `openai-compatible`
