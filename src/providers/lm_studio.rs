@@ -788,7 +788,7 @@ impl LmStudioClient {
         api: &str,
         body: &Value,
         payload: Json<'_>,
-        stream: Option<StreamSink<'_>>,
+        mut stream: Option<StreamSink<'_>>,
     ) -> anyhow::Result<(PostOutcome, usize)> {
         let exact = payload.exact();
         let call = HttpCall::new(&self.cancel)?;
@@ -853,7 +853,7 @@ impl LmStudioClient {
                     // body arrives, so a chunk reaches the caller before the
                     // rest of it is read. Every other send reads the whole body
                     // as text, exactly as before.
-                    if let Some(stream) = stream {
+                    if let Some(stream) = stream.as_deref_mut() {
                         let mut reader = call.reader(response);
                         let (parsed, received) = stream(&mut reader);
                         // The SSE reply's identity is not a batch body; nothing
@@ -872,6 +872,28 @@ impl LmStudioClient {
                                 |value| self.redacted_value(value),
                             );
                             eval_events::emit(self.eval_events_path.as_deref(), event);
+                        }
+                        // Issue #1142: a body I/O error or a cut before the first
+                        // data line is a pre-first-chunk failure, retried within
+                        // `retries` like a 503. Once a chunk was delivered, the
+                        // failure is terminal and the leaf has already marked it.
+                        if !received
+                            && attempt < self.retries
+                            && let Err(error) = &parsed
+                        {
+                            eval_events::emit(
+                                self.eval_events_path.as_deref(),
+                                json!({
+                                    "event": "provider_retry",
+                                    "provider": self.kind.label(),
+                                    "model": model,
+                                    "api": api,
+                                    "error_kind": "provider_stream_error",
+                                    "attempt": attempt + 1,
+                                    "message": self.redacted_snippet(&error.to_string()),
+                                }),
+                            );
+                            continue;
                         }
                         return parsed
                             .map(|parsed| (PostOutcome::Stream(Box::new(parsed)), attempt + 1));
@@ -918,7 +940,19 @@ impl LmStudioClient {
                             "body_snippet": self.redacted_snippet(&response_body),
                         }),
                     );
-                    return Err(self.http_status_error(model, status));
+                    return Err({
+                        // Issue #1142: an SSE 307/308 is terminal. It is marked
+                        // with the after-first-chunk prefix so the planner's
+                        // existing stop condition ends its request retry, and so
+                        // an Executor's deadline branch leaves it alone; both
+                        // then keep the one POST that already went out.
+                        let error = self.http_status_error(model, status);
+                        if stream.is_some() && matches!(status.as_u16(), 307 | 308) {
+                            super::streaming::after_first_chunk(error)
+                        } else {
+                            error
+                        }
+                    });
                 }
                 Ok(response) => {
                     eval_events::emit(
@@ -4707,6 +4741,9 @@ mod stream_tests {
         Status(u16),
         Redirect(String),
         Redirect308(String),
+        /// A 200 with a declared length but no body: the body is cut before a
+        /// single data line arrives.
+        CutBody,
     }
 
     struct Fake {
@@ -4719,9 +4756,8 @@ mod stream_tests {
         fn spawn(replies: Vec<Reply>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
             let address = listener.local_addr().expect("address");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
+            // A blocking listener answers `accept` the instant a connection is
+            // queued, so a fast retry is never reset or delayed under load.
             let stop = Arc::new(AtomicBool::new(false));
             let halted = Arc::clone(&stop);
             let handle = std::thread::spawn(move || {
@@ -4729,29 +4765,23 @@ mod stream_tests {
                 while served < replies.len() && !halted.load(Ordering::SeqCst) {
                     let (mut stream, _) = match listener.accept() {
                         Ok(accepted) => accepted,
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-                        // Under the whole suite's load a peer may abort before
-                        // accept returns; that is not the fake's failure.
                         Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => {
                             continue;
                         }
+                        Err(_) if halted.load(Ordering::SeqCst) => break,
                         Err(err) => panic!("accept: {err}"),
                     };
                     stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .set_read_timeout(Some(Duration::from_secs(30)))
                         .expect("read timeout");
                     // A client may abort a connection (a retry that opened one
                     // and closed it); tolerate that instead of failing the fake.
                     if !read_request(&mut stream) {
                         continue;
                     }
-                    if !write_reply(&mut stream, &replies[served]) {
-                        // The client had already gone; try the next request.
-                        continue;
-                    }
+                    // Serve this reply even if the client has gone, so the reply
+                    // slots stay in the order the script wrote them.
+                    let _ = write_reply(&mut stream, &replies[served]);
                     served += 1;
                 }
                 served
@@ -4770,6 +4800,9 @@ mod stream_tests {
         /// Stop the server and return how many requests it answered.
         fn finish(self) -> usize {
             self.stop.store(true, Ordering::SeqCst);
+            // Unblock a blocking `accept` if the server is still waiting for more
+            // replies than the client sent.
+            let _ = std::net::TcpStream::connect(self.address);
             self.handle.join().expect("fake")
         }
     }
@@ -4802,6 +4835,14 @@ mod stream_tests {
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
+                )
+            }
+            Reply::CutBody => {
+                // Declare a body but send none, then close: the reader sees a
+                // short body, an I/O failure before any data line.
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
                 )
             }
             Reply::HeldSse {
@@ -5107,6 +5148,12 @@ mod stream_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("HTTP 307"), "{err}");
+        // Terminal for a planner too: the existing after-first-chunk stop
+        // condition ends its request retry, so the original URL sees one POST.
+        assert!(
+            super::super::streaming::is_after_first_chunk_error(&err),
+            "{err}"
+        );
         assert_eq!(fake.finish(), 1, "one POST to the original URL");
         assert!(
             target.accept().is_err(),
@@ -5136,6 +5183,10 @@ mod stream_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("HTTP 308"), "{err}");
+        assert!(
+            super::super::streaming::is_after_first_chunk_error(&err),
+            "{err}"
+        );
         assert_eq!(fake.finish(), 1, "one POST to the original URL");
         assert!(target.accept().is_err(), "no POST to a target");
     }
@@ -5159,6 +5210,31 @@ mod stream_tests {
             .expect("followed to the target");
         assert_eq!(reply.content, "from target");
         assert_eq!(fake.finish(), 1, "one POST to the original URL");
+    }
+
+    #[test]
+    fn a_body_cut_before_the_first_data_line_is_retried() {
+        // The 200 arrives, then the body is cut before a single data line: that
+        // is a pre-first-chunk failure, retried like a 503. The second attempt
+        // answers normally, so the call succeeds with two POSTs.
+        let fake = Fake::spawn(vec![
+            Reply::CutBody,
+            sse(&[r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]),
+        ]);
+        let mut config = config_with_source("flag", true);
+        config.chat_retries = 1;
+        let mut client = client_for(&fake.url(), &config);
+        let reply = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("retried after a cut body");
+        assert_eq!(reply.content, "ok");
+        assert_eq!(fake.finish(), 2, "two POSTs: the cut attempt and the retry");
     }
 
     #[test]

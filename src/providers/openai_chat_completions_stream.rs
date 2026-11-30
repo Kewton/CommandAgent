@@ -209,7 +209,10 @@ struct Assembler {
     /// `reasoning_details` was present on some chunk: alone it stops the string
     /// fallback, whether or not it held a block.
     details_seen: bool,
-    details: Vec<RawBlock>,
+    /// Every `reasoning_details` block received, with its `index` when it had
+    /// one. At `finish`, an index seen more than once is a fragment pair and is
+    /// dropped whole.
+    details: Vec<(Option<u64>, RawBlock)>,
     /// The highest-priority string member seen so far, and its text. The first
     /// of `reasoning` then `reasoning_content` that arrives wins for good.
     string_field: Option<&'static str>,
@@ -322,6 +325,15 @@ impl Assembler {
         else {
             return Ok(Chunk::Quiet);
         };
+        // A usable choice is an object that carries a `delta` or a `message`.
+        // `[null]`, a bare scalar, or an empty object is not a choice, so a
+        // reply of only those (then `[DONE]`) is not read as a success.
+        let usable = choice
+            .as_object()
+            .is_some_and(|object| object.get("delta").is_some() || object.get("message").is_some());
+        if !usable {
+            return Ok(Chunk::Quiet);
+        }
         self.received.choice = true;
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.finish_reason = Some(reason.to_string());
@@ -550,15 +562,30 @@ impl Assembler {
 /// `reasoning_details` blocks when any `reasoning_details` was present (an
 /// empty one is no reasoning and does not fall back), otherwise the one string
 /// member that supplied text.
+///
+/// A block whose `index` occurred more than once (within or across deltas) was
+/// sent in pieces: it is a fragment pair, not a completed block, and every copy
+/// is dropped. Valid JSON alone is not enough to be complete.
 fn reasoning_carry(
     details_seen: bool,
-    details: &[RawBlock],
+    details: &[(Option<u64>, RawBlock)],
     field: Option<&'static str>,
     text: &str,
 ) -> Option<ReasoningCarry> {
     if details_seen {
-        return (!details.is_empty()).then(|| ReasoningCarry {
-            shape: Some(ReasoningShape::Details(details.to_vec())),
+        let mut counts = std::collections::BTreeMap::<u64, usize>::new();
+        for (index, _) in details {
+            if let Some(index) = index {
+                *counts.entry(*index).or_default() += 1;
+            }
+        }
+        let kept = details
+            .iter()
+            .filter(|(index, _)| index.is_none_or(|index| counts[&index] == 1))
+            .map(|(_, block)| block.clone())
+            .collect::<Vec<_>>();
+        return (!kept.is_empty()).then_some(ReasoningCarry {
+            shape: Some(ReasoningShape::Details(kept)),
         });
     }
     let (Some(field), false) = (field, text.is_empty()) else {
@@ -638,6 +665,21 @@ mod tests {
         // A reply that reached [DONE] but never carried a usable choice is a
         // failure, not an empty reply the caller could store.
         let source = String::from("data: {\"screen\":\"x\"}\n\ndata: [DONE]\n\n");
+        let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no choices"), "{err}");
+        // `choices: [null]` followed by [DONE] is the same: a null element is
+        // not a usable choice, so the reply is a failure.
+        let source = String::from("data: {\"choices\":[null]}\n\ndata: [DONE]\n\n");
+        let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no choices"), "{err}");
+        // An element that is an object but carries neither delta nor message is
+        // also not a choice.
+        let source =
+            String::from("data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
         let err = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(()))
             .unwrap_err()
             .to_string();
@@ -764,6 +806,33 @@ mod tests {
             }
             other => panic!("expected text reasoning, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn two_reasoning_details_fragments_with_one_index_are_dropped() {
+        // A block split over two deltas, each element under `index: 0`, is a
+        // fragment pair, not two complete blocks; valid JSON alone is not
+        // enough. Neither copy is carried, and the reply still completes.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"par"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"tial"}],"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(parsed.reply.content, "done");
+        assert!(
+            parsed.reasoning.is_none(),
+            "two fragments under one index are not a completed block"
+        );
+    }
+
+    #[test]
+    fn two_reasoning_details_fragments_within_one_delta_are_dropped() {
+        // The same `index` twice inside one delta is the same fragment pair.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"text":"a"},{"index":0,"text":"b"}],"content":"x"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert!(parsed.reasoning.is_none(), "{:?}", parsed.reasoning);
     }
 
     #[test]
