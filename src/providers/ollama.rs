@@ -20,6 +20,8 @@ pub struct OllamaClient {
     think: Option<OllamaThink>,
     keep_alive: &'static str,
     retries: usize,
+    /// The run's timeout, kept so a single-shot review can rebuild its client.
+    timeout_secs: u64,
     last_response_timing: Option<ResponseTiming>,
 }
 
@@ -42,6 +44,7 @@ impl OllamaClient {
             think: None,
             keep_alive: "10m",
             retries,
+            timeout_secs,
             last_response_timing: None,
         })
     }
@@ -82,6 +85,8 @@ impl ChatClient for OllamaClient {
     }
 
     fn single_shot(&mut self) -> anyhow::Result<()> {
+        // One send, no redirect: the review's dedicated HTTP client.
+        self.http = super::streaming::single_shot_http_client(self.timeout_secs)?;
         self.retries = 0;
         Ok(())
     }

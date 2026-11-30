@@ -1166,6 +1166,36 @@ fn once_fresh_review_checks_write_no_command_body_to_eval_events() {
 }
 
 #[test]
+fn once_fresh_input_counts_a_successful_bash_observed_before_the_final() {
+    // Issue #1123 (f): a successful Bash before the first deferred final is
+    // counted in the fresh input, even though the trigger resets the prompted
+    // observations.
+    let mut row = scenario("once-triggered-executed-final");
+    row.setting = Some("once_fresh".to_string());
+    row.script = vec![
+        json!({"write": ["greeting.txt", "hello\n"]}),
+        json!({"bash": "true"}),
+        json!({"final": "greeting.txt を作成しました。"}),
+        json!({"calls": [{"name": "Read", "arguments": {"path": "greeting.txt"}}],
+               "content": "確認しました。"}),
+        json!({"final": "fresh の見直しを踏まえて完了しました。"}),
+    ];
+    let trace = row.run();
+    assert!(trace.result.is_ok(), "{:?}", trace.result);
+    let fresh = trace.fresh_request().expect("a fresh request was sent");
+    let request_text = fresh
+        .iter()
+        .find(|message| message.content.contains(FRESH_MARKER))
+        .unwrap()
+        .content
+        .clone();
+    assert!(
+        request_text.contains("成功した Bash は 1 件"),
+        "the fresh input should count the successful Bash: {request_text}"
+    );
+}
+
+#[test]
 fn once_fresh_fails_honestly_when_the_review_cannot_be_a_single_send() {
     // A client that cannot guarantee one send must not be used silently: the
     // fresh review fails, sends no fresh request, and the run still finishes

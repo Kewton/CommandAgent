@@ -352,9 +352,12 @@ no CLI flag), and a change during the run has no effect.
   list and a bounded, scrubbed excerpt of the changed region, and a short
   summary of observed successful `Bash` commands — so the review never sees the
   implementation conversation. The fresh session sends the same model exactly
-  one request — one actual send, with no retry, even when `--chat-retries` is
-  higher — through a restricted registry that displays and accepts only
-  `Read`. The initial version runs no `Bash`: `Bash`, `Write`/`Edit`, build,
+  one request — one actual send, with no retry and no redirect followed, even
+  when `--chat-retries` is higher — through a restricted registry that displays
+  and accepts only `Read`. Review events carry no provider free text (response
+  id, model id, fingerprint, service tier, finish reason) and no provider-origin
+  event, while the structured turn duration and the opt-in provider trace stay.
+  The initial version runs no `Bash`: `Bash`, `Write`/`Edit`, build,
   test, and workspace-script calls are refused and reported as unverified, so a
   review never reaches a shell or mutates the workspace, and the parent
   `--allow` policy still applies without being re-granted. Its bounded, scrubbed

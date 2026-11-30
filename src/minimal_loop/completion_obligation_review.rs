@@ -182,6 +182,13 @@ pub(crate) struct CompletionObligationReview {
     edit_observed: bool,
     triggered_iteration: usize,
     observations: Observations,
+    /// Issue #1123: the successful Bash counted while `once_fresh` is armed, and
+    /// how many of those came after the latest successful edit. They are kept
+    /// apart from the prompted `Observations` (which the trigger resets), so the
+    /// fresh review's input still sees the run's work up to the first deferred
+    /// final. A failed edit moves neither.
+    armed_successful_bash: usize,
+    armed_successful_bash_since_edit: usize,
 }
 
 impl CompletionObligationReview {
@@ -216,6 +223,8 @@ impl CompletionObligationReview {
             edit_observed: false,
             triggered_iteration: 0,
             observations: Observations::default(),
+            armed_successful_bash: 0,
+            armed_successful_bash_since_edit: 0,
         }
     }
 
@@ -226,6 +235,9 @@ impl CompletionObligationReview {
             return;
         }
         self.edit_observed = true;
+        // Issue #1123: the armed window's since-edit count starts over; the total
+        // and the prompted observations are untouched here.
+        self.armed_successful_bash_since_edit = 0;
         if self.phase == Phase::Prompted {
             self.observations.edits_after_prompt += 1;
             self.observations.successful_bash_since_latest_edit = 0;
@@ -238,6 +250,16 @@ impl CompletionObligationReview {
     /// A non-substituted Bash call produced a result; `successful` is the
     /// existing execution-progress classification, not the tool status.
     pub(crate) fn note_bash_result(&mut self, successful: bool) {
+        if self.phase == Phase::Disabled {
+            return;
+        }
+        if successful && self.mode == ReviewMode::OnceFresh {
+            // Issue #1123: count the run's successful Bash while armed, apart from
+            // the prompted observations the trigger resets. A failed Bash does
+            // not move either.
+            self.armed_successful_bash += 1;
+            self.armed_successful_bash_since_edit += 1;
+        }
         if self.phase != Phase::Prompted {
             return;
         }
@@ -356,10 +378,12 @@ impl CompletionObligationReview {
     /// edit. Both come from the loop's own observation points, so a failed edit
     /// never shifts either count. Counts only — no command body.
     fn successful_command_summary(&self) -> (usize, usize) {
+        // Issue #1123: the armed-window counts survive the trigger's reset of the
+        // prompted observations, so the fresh review sees the run's work up to
+        // the first deferred final.
         (
-            self.observations.successful_bash_after_prompt,
-            self.observations
-                .successful_bash_since_latest_successful_edit,
+            self.armed_successful_bash,
+            self.armed_successful_bash_since_edit,
         )
     }
 
@@ -647,24 +671,31 @@ mod tests {
     }
 
     #[test]
-    fn successful_command_summary_counts_only_observed_successes() {
+    fn successful_command_summary_counts_the_armed_window_separately_from_the_prompt() {
         let (_dir, mut review) = new_review(ReviewMode::OnceFresh, ELIGIBLE);
         review.note_successful_edit();
-        assert!(review.before_normal_final(2, 7).is_some());
-        // A successful Bash then a failed Bash: only the success counts, and it
-        // is after the latest successful edit.
+        // A successful Bash before the trigger is deferred: it belongs to the
+        // armed window and the fresh review must see it even after the trigger
+        // resets the prompted observations.
         review.note_bash_result(true);
         review.note_bash_result(false);
         assert_eq!(review.successful_command_summary(), (1, 1));
-        // A failed edit is not `note_successful_edit`, so the loop never calls it
-        // for a failed Write: the counts and the since-edit window are unchanged.
+        assert!(review.before_normal_final(2, 7).is_some());
+        // Still one, from the armed window, though the prompted count restarted.
+        assert_eq!(review.successful_command_summary(), (1, 1));
+        // A success after the trigger adds, a failure does not.
         review.note_bash_result(true);
+        review.note_bash_result(false);
         assert_eq!(review.successful_command_summary(), (2, 2));
+        // A failed edit is never `note_successful_edit`, so it moves neither the
+        // total nor the since-edit window.
+        review.note_bash_result(true);
+        assert_eq!(review.successful_command_summary(), (3, 3));
         // A successful edit resets only the since-edit window, not the total.
         review.note_successful_edit();
-        assert_eq!(review.successful_command_summary(), (2, 0));
+        assert_eq!(review.successful_command_summary(), (3, 0));
         review.note_bash_result(true);
-        assert_eq!(review.successful_command_summary(), (3, 1));
+        assert_eq!(review.successful_command_summary(), (4, 1));
     }
 
     #[test]

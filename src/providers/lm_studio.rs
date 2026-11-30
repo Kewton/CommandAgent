@@ -56,6 +56,12 @@ pub struct LmStudioClient {
     base_url: String,
     max_predict: usize,
     retries: usize,
+    /// The run's timeout, kept so a single-shot review can rebuild its client.
+    timeout_secs: u64,
+    /// Issue #1123: set on a review's single-shot clone, so this client emits no
+    /// eval event of its own during the review. The provider trace and the
+    /// `provider_turn_duration` are not the client's and stay.
+    evals_suppressed: bool,
     api: OpenAiApi,
     eval_events_path: Option<PathBuf>,
     response_metadata: Option<ProviderResponseMetadata>,
@@ -194,6 +200,7 @@ impl LmStudioClient {
         timeout_secs: u64,
     ) -> anyhow::Result<Self> {
         self.http = transport::no_redirect_client(timeout_secs)?;
+        self.timeout_secs = timeout_secs;
         if let Ok(ceiling) = usize::try_from(handle.max_output_tokens()) {
             self.max_predict = self.max_predict.min(ceiling);
         }
@@ -296,6 +303,8 @@ impl LmStudioClient {
             base_url,
             max_predict,
             retries,
+            timeout_secs,
+            evals_suppressed: false,
             api,
             eval_events_path,
             response_metadata: None,
@@ -577,7 +586,7 @@ impl LmStudioClient {
                 object.insert(key, value);
             }
         }
-        eval_events::emit(self.eval_events_path.as_deref(), event);
+        eval_events::emit(self.eval_path(), event);
     }
 
     fn emit_response(
@@ -630,7 +639,7 @@ impl LmStudioClient {
                 object.insert(key, value);
             }
         }
-        eval_events::emit(self.eval_events_path.as_deref(), event);
+        eval_events::emit(self.eval_path(), event);
     }
 
     /// The one POST site. The body is either a plain `Value` to serialize or the
@@ -706,7 +715,7 @@ impl LmStudioClient {
                             &text,
                             |value| self.redacted_value(value),
                         );
-                        eval_events::emit(self.eval_events_path.as_deref(), event);
+                        eval_events::emit(self.eval_path(), event);
                     }
                     return Ok((text, attempt + 1));
                 }
@@ -717,7 +726,7 @@ impl LmStudioClient {
                     let status = response.status();
                     let response_body = call.run(response.text())?.unwrap_or_default();
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": self.kind.label(),
@@ -735,7 +744,7 @@ impl LmStudioClient {
                 }
                 Ok(response) => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_retry",
                             "provider": self.kind.label(),
@@ -750,7 +759,7 @@ impl LmStudioClient {
                 }
                 Err(error) if attempt == self.retries => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": self.kind.label(),
@@ -766,7 +775,7 @@ impl LmStudioClient {
                 }
                 Err(error) => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_retry",
                             "provider": self.kind.label(),
@@ -785,7 +794,7 @@ impl LmStudioClient {
 
     fn parse_error<T>(&self, model: &str, api: &str, error: anyhow::Error) -> anyhow::Result<T> {
         eval_events::emit(
-            self.eval_events_path.as_deref(),
+            self.eval_path(),
             json!({
                 "event": "provider_parse_error",
                 "provider": self.kind.label(),
@@ -800,6 +809,17 @@ impl LmStudioClient {
 
     fn redacted_snippet(&self, value: &str) -> String {
         eval_events::body_snippet(&self.redacted_value(value))
+    }
+
+    /// Issue #1123: the sink for this client's own eval events. A single-shot
+    /// review clone returns `None`, so nothing of the review reaches eval
+    /// events, while the original path still backs the scrub context elsewhere.
+    fn eval_path(&self) -> Option<&std::path::Path> {
+        if self.evals_suppressed {
+            None
+        } else {
+            self.eval_events_path.as_deref()
+        }
     }
 
     fn redacted_value(&self, value: &str) -> String {
@@ -862,7 +882,13 @@ impl ChatClient for LmStudioClient {
     }
 
     fn single_shot(&mut self) -> anyhow::Result<()> {
+        // One send, no redirect: the review's dedicated HTTP client. The wallet
+        // still settles each send through it, and a fresh empty responses state
+        // keeps the review from reading or advancing the parent's turn.
+        self.http = super::streaming::single_shot_http_client(self.timeout_secs)?;
         self.retries = 0;
+        self.evals_suppressed = true;
+        self.responses_state = Arc::new(Mutex::new(openai_responses::ConversationState::default()));
         Ok(())
     }
 
@@ -1684,6 +1710,41 @@ mod run_budget_tests {
         assert_eq!(on_disk, &json!(of_the_post));
         assert_eq!(*count, Some(1));
         assert_eq!(world.handle.success_gate(), Ok(()));
+    }
+
+    /// Issue #1123 (d): a review's single-shot call under a wallet still reserves
+    /// and settles exactly once for its one successful send, through the same
+    /// dedicated HTTP client.
+    #[test]
+    fn a_single_shot_review_reserves_and_settles_once_under_a_wallet() {
+        let world = World::new();
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let mut client = world.client(&fake.url());
+        let mut config = world.config(&fake.url(), None);
+        config.chat_timeout_secs = 30;
+        let outcome = provider_call::chat_with_cancel_single_shot(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: "m-1",
+                messages: &[ConversationMessage::user("hello-1123")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+        );
+        let received = fake.finish();
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(received.len(), 1, "the review sent once");
+        let wallet = world.handle.wallet().unwrap();
+        assert_eq!(wallet.attempts.len(), 1, "one attempt reserved");
+        assert_eq!(
+            wallet.attempts[0].state,
+            AttemptState::Settled,
+            "the one send settled"
+        );
+        assert_eq!(world.sends(), 1, "one physical send");
     }
 
     /// A body under a wallet asks for what the policy allows, however much the run would ask for,
@@ -3307,7 +3368,7 @@ mod billed_cost_telemetry_tests {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -3459,129 +3520,265 @@ mod billed_cost_telemetry_tests {
         config
     }
 
-    /// Issue #1123 (B2): a single-shot review call sends the request once even
-    /// while a 503 would otherwise be retried, and the run's own client keeps
-    /// its retries. The retry count comes from `--chat-retries 1`, exactly as the
-    /// failing case the review named.
-    #[test]
-    fn single_shot_sends_one_post_while_a_normal_call_retries() {
-        use std::sync::atomic::AtomicUsize;
+    /// Issue #1123: a scripted loopback server for the review tests. It records
+    /// how many requests it received and answers each with the scripted reply
+    /// (`status`/`body`, a redirect, or a cut body), so a review's single send
+    /// can be counted exactly.
+    struct ScriptServer {
+        address: SocketAddr,
+        posts: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: JoinHandle<()>,
+    }
 
-        struct Always503 {
-            address: SocketAddr,
-            posts: Arc<AtomicUsize>,
-            stop: Arc<AtomicBool>,
-            handle: JoinHandle<()>,
-        }
+    #[derive(Clone)]
+    enum ScriptReply {
+        Status(u16, &'static str),
+        Redirect(u16, &'static str),
+        /// Sends `body` but claims more, then closes mid-body.
+        Cut(&'static str),
+    }
 
-        impl Always503 {
-            fn spawn() -> Self {
-                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let address = listener.local_addr().unwrap();
-                listener.set_nonblocking(true).unwrap();
-                let posts = Arc::new(AtomicUsize::new(0));
-                let stop = Arc::new(AtomicBool::new(false));
-                let thread_posts = Arc::clone(&posts);
-                let thread_stop = Arc::clone(&stop);
-                let handle = std::thread::spawn(move || {
-                    while !thread_stop.load(Ordering::SeqCst) {
-                        let mut stream = match listener.accept() {
-                            Ok((stream, _)) => stream,
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(10));
-                                continue;
-                            }
-                            Err(_) => break,
-                        };
-                        stream.set_nonblocking(false).unwrap();
-                        // Read the request head and body off the socket, so the
-                        // client sees a complete response and closes cleanly.
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(5)))
-                            .unwrap();
-                        let mut data = Vec::new();
-                        let mut buffer = [0_u8; 8192];
-                        loop {
-                            match stream.read(&mut buffer) {
-                                Ok(0) | Err(_) => break,
-                                Ok(read) => {
-                                    data.extend_from_slice(&buffer[..read]);
-                                    if data.windows(4).any(|w| w == b"\r\n\r\n") {
-                                        break;
-                                    }
+    impl ScriptServer {
+        fn spawn(reply: ScriptReply) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_posts = Arc::clone(&posts);
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    // Read the whole request off the socket so the client sees a
+                    // complete response and closes cleanly.
+                    let mut data = Vec::new();
+                    let mut buffer = [0_u8; 8192];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                data.extend_from_slice(&buffer[..read]);
+                                if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
                                 }
                             }
                         }
-                        thread_posts.fetch_add(1, Ordering::SeqCst);
-                        let body = r#"{"error":"busy"}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.flush();
                     }
-                });
-                Self {
-                    address,
-                    posts,
-                    stop,
-                    handle,
+                    thread_posts.fetch_add(1, Ordering::SeqCst);
+                    let text = match &reply {
+                        ScriptReply::Status(status, body) => format!(
+                            "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        ),
+                        ScriptReply::Redirect(status, location) => format!(
+                            "HTTP/1.1 {status} Scripted\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        ScriptReply::Cut(body) => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len() + 100
+                        ),
+                    };
+                    let _ = stream.write_all(text.as_bytes());
+                    let _ = stream.flush();
                 }
-            }
-
-            fn finish(self) -> usize {
-                self.stop.store(true, Ordering::SeqCst);
-                self.handle.join().unwrap();
-                self.posts.load(Ordering::SeqCst)
+            });
+            Self {
+                address,
+                posts,
+                stop,
+                handle,
             }
         }
 
-        // A fresh, uniquely named directory under git-ignored `target/`, never
-        // deleted: each run gets its own name, so there is no prior one to clear.
+        fn finish(self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            self.handle.join().unwrap();
+            self.posts.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A fresh, uniquely named directory under git-ignored `target/`, never
+    /// deleted.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("evidence")
-            .join(format!(
-                "issue-1123-single-shot-{}-{stamp}",
-                std::process::id()
-            ));
-        std::fs::create_dir_all(&root).unwrap();
+            .join(format!("{name}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
-        let request = |model: &'static str| ProviderChatRequest {
+    fn review_request() -> ProviderChatRequest<'static> {
+        ProviderChatRequest {
             scope: ProviderCallScope::Executor,
-            model,
+            model: "m",
             messages: &[],
             tools: &[],
             native_tools_enabled: false,
-        };
+        }
+    }
+
+    /// Issue #1123 (a) 503: the single-shot review sends one POST even with
+    /// `--chat-retries 1`, while a normal call retries, and both report failure.
+    #[test]
+    fn single_shot_sends_one_post_while_a_normal_call_retries() {
+        let root = scratch_dir("issue-1123-503");
 
         // A normal call honours the client's retry budget: 503s with retries=1
         // are two POSTs.
-        let server = Always503::spawn();
+        let server = ScriptServer::spawn(ScriptReply::Status(503, r#"{"error":"busy"}"#));
         let config = config_for(server.address, &root, "m");
         assert_eq!(config.chat_retries, 1, "the test intends retries=1");
         let mut boxed = super::super::client_from_config(&config, false).unwrap();
         let client: &mut dyn ChatClient = boxed.as_mut();
-        let outcome = provider_call::chat_with_cancel(client, &config, request("m"), || false);
+        let outcome = provider_call::chat_with_cancel(client, &config, review_request(), || false);
         assert!(outcome.result.is_err());
         drop(boxed);
         assert_eq!(server.finish(), 2, "a normal call retried on 503");
 
-        // The single-shot entry point sends exactly one POST for the same 503.
-        let server = Always503::spawn();
+        let server = ScriptServer::spawn(ScriptReply::Status(503, r#"{"error":"busy"}"#));
         let config = config_for(server.address, &root, "m");
         let mut boxed = super::super::client_from_config(&config, false).unwrap();
         let client: &mut dyn ChatClient = boxed.as_mut();
         let outcome =
-            provider_call::chat_with_cancel_single_shot(client, &config, request("m"), || false);
+            provider_call::chat_with_cancel_single_shot(client, &config, review_request(), || {
+                false
+            });
         assert!(outcome.result.is_err());
         drop(boxed);
         assert_eq!(server.finish(), 1, "the single-shot call did not retry");
+    }
+
+    /// Issue #1123 (a) 307: the single-shot review follows no redirect, so the
+    /// original endpoint sees one POST and the redirect target sees none.
+    #[test]
+    fn single_shot_does_not_follow_a_redirect() {
+        let root = scratch_dir("issue-1123-307");
+        let target = ScriptServer::spawn(ScriptReply::Status(200, r#"{"ok":true}"#));
+        let location = format!("http://{}/v1/chat/completions", target.address);
+        let server = ScriptServer::spawn(ScriptReply::Redirect(
+            307,
+            Box::leak(location.into_boxed_str()),
+        ));
+        let config = config_for(server.address, &root, "m");
+        let mut boxed = super::super::client_from_config(&config, false).unwrap();
+        let client: &mut dyn ChatClient = boxed.as_mut();
+        let outcome =
+            provider_call::chat_with_cancel_single_shot(client, &config, review_request(), || {
+                false
+            });
+        assert!(outcome.result.is_err());
+        drop(boxed);
+        assert_eq!(server.finish(), 1, "the review posted once to the original");
+        assert_eq!(target.finish(), 0, "the review followed the redirect");
+    }
+
+    /// Issue #1123 (a) cut-after-body: a reply cut after the body is read is one
+    /// POST, and it fails rather than pretending success.
+    #[test]
+    fn single_shot_is_one_post_when_the_body_is_cut() {
+        let root = scratch_dir("issue-1123-cut");
+        let server = ScriptServer::spawn(ScriptReply::Cut(r#"{"id":"c","choi"#));
+        let config = config_for(server.address, &root, "m");
+        let mut boxed = super::super::client_from_config(&config, false).unwrap();
+        let client: &mut dyn ChatClient = boxed.as_mut();
+        let outcome =
+            provider_call::chat_with_cancel_single_shot(client, &config, review_request(), || {
+                false
+            });
+        assert!(outcome.result.is_err());
+        drop(boxed);
+        assert_eq!(server.finish(), 1, "the cut review posted once");
+    }
+
+    /// Issue #1123 (b): a review's turn writes no provider-origin event, and its
+    /// `provider_turn_duration` drops the provider's free-text metadata
+    /// (response id, model id, fingerprint, service tier, both finish reasons)
+    /// while keeping the numeric token and duration fields. An ordinary call
+    /// keeps the free text.
+    #[test]
+    fn review_turn_drops_free_text_metadata_but_keeps_numeric_fields() {
+        // A success body carrying free-text metadata the review must not record.
+        let body = r#"{"id":"chatcmpl-SECRETID","model":"model-SECRETNAME","system_fingerprint":"fp-SECRETFP","service_tier":"tier-SECRETTIER","choices":[{"message":{"content":"done"},"finish_reason":"stop","native_finish_reason":"end_turn"}],"usage":{"prompt_tokens":11,"completion_tokens":4}}"#;
+        let root = scratch_dir("issue-1123-metadata");
+        let read_events = |root: &std::path::Path| -> String {
+            std::fs::read_to_string(root.join("events.jsonl")).unwrap_or_default()
+        };
+
+        // Review (single-shot): free text must be absent from every event line.
+        let server = ScriptServer::spawn(ScriptReply::Status(200, body));
+        let config = config_for(server.address, &root, "m");
+        let mut boxed = super::super::client_from_config(&config, false).unwrap();
+        let client: &mut dyn ChatClient = boxed.as_mut();
+        let _ =
+            provider_call::chat_with_cancel_single_shot(client, &config, review_request(), || {
+                false
+            });
+        drop(boxed);
+        let _ = server.finish();
+        let review_events = read_events(&root);
+        for marker in [
+            "SECRETID",
+            "SECRETNAME",
+            "SECRETFP",
+            "SECRETTIER",
+            "provider_response_id",
+            "provider_model_id",
+            "system_fingerprint",
+            "provider_service_tier",
+            "provider_finish_reason",
+            "provider_native_finish_reason",
+        ] {
+            assert!(
+                !review_events.contains(marker),
+                "review leaked {marker}: {review_events}"
+            );
+        }
+        // The structured duration event stays, with numeric token counts.
+        assert!(
+            review_events.contains("\"event\":\"provider_turn_duration\""),
+            "{review_events}"
+        );
+        assert!(
+            review_events.contains("\"prompt_eval_count\":11"),
+            "{review_events}"
+        );
+        assert!(
+            review_events.contains("\"eval_count\":4"),
+            "{review_events}"
+        );
+
+        // Ordinary call in a fresh directory: the free text is recorded.
+        let normal_root = scratch_dir("issue-1123-metadata-normal");
+        let server = ScriptServer::spawn(ScriptReply::Status(200, body));
+        let config = config_for(server.address, &normal_root, "m");
+        let mut boxed = super::super::client_from_config(&config, false).unwrap();
+        let client: &mut dyn ChatClient = boxed.as_mut();
+        let _ = provider_call::chat_with_cancel(client, &config, review_request(), || false);
+        drop(boxed);
+        let _ = server.finish();
+        let normal_events = read_events(&normal_root);
+        assert!(
+            normal_events.contains("provider_response_id"),
+            "an ordinary call should keep the free text: {normal_events}"
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
