@@ -1291,7 +1291,6 @@ fn run_session_planned(
                 ui,
                 user_prompt,
                 &changed_paths,
-                &session.messages,
             )? {
                 session.messages.pop();
                 pending_feedback = Some(review);

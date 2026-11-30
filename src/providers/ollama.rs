@@ -81,6 +81,11 @@ impl ChatClient for OllamaClient {
         Box::new(self.clone())
     }
 
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        self.retries = 0;
+        Ok(())
+    }
+
     fn supports_native_tools(&self, _model: &str) -> bool {
         true
     }

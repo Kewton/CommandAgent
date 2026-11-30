@@ -61,6 +61,9 @@ struct ScriptedClient {
     requests: Arc<Mutex<Vec<Vec<ConversationMessage>>>>,
     /// Sets the review variable to this value during the first chat call.
     env_change_on_first_call: Option<&'static str>,
+    /// When set, `single_shot` refuses, so a fresh review that cannot be bounded
+    /// to one send must fail honestly instead of silently retrying.
+    refuse_single_shot: bool,
 }
 
 impl ScriptedClient {
@@ -69,6 +72,7 @@ impl ScriptedClient {
             replies: Arc::new(Mutex::new(replies)),
             requests: Arc::new(Mutex::new(Vec::new())),
             env_change_on_first_call: None,
+            refuse_single_shot: false,
         }
     }
 }
@@ -84,6 +88,16 @@ impl ChatClient for ScriptedClient {
 
     fn boxed_clone(&self) -> Box<dyn ChatClient> {
         Box::new(self.clone())
+    }
+
+    // The scripted client never retries, so a single-shot call is already one
+    // send: it can honour the request without changing anything — unless the
+    // test asks it to refuse, to check the honest-failure path.
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        if self.refuse_single_shot {
+            anyhow::bail!("this chat client cannot guarantee a single send");
+        }
+        Ok(())
     }
 
     fn chat(
@@ -1149,6 +1163,36 @@ fn once_fresh_review_checks_write_no_command_body_to_eval_events() {
     for body in ["LC_ALL=C", "awk", "sed -i", "pwned"] {
         assert!(!events.contains(body), "{body} leaked into events");
     }
+}
+
+#[test]
+fn once_fresh_fails_honestly_when_the_review_cannot_be_a_single_send() {
+    // A client that cannot guarantee one send must not be used silently: the
+    // fresh review fails, sends no fresh request, and the run still finishes
+    // through its existing path with the unverified advisory.
+    let trace = scenario("once-triggered-executed-final")
+        .with_setting(Some("once_fresh"))
+        .run_with(|mut client| {
+            client.refuse_single_shot = true;
+            client
+        });
+    assert!(trace.result.is_ok(), "{:?}", trace.result);
+    assert!(
+        trace.fresh_request().is_none(),
+        "a refusing client still sent a fresh request"
+    );
+    let advisory = trace
+        .requests
+        .iter()
+        .find_map(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message.content.contains(FRESH_ADVISORY_MARKER))
+                .map(|message| message.content.clone())
+        })
+        .expect("advisory");
+    assert!(advisory.contains("確かめていない"), "{advisory}");
 }
 
 #[test]

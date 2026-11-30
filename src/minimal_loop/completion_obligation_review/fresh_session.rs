@@ -96,7 +96,11 @@ pub(crate) struct FreshInput<'a> {
     pub original_request: &'a str,
     pub changed_paths: &'a [String],
     pub root: &'a Path,
-    pub session_messages: &'a [ConversationMessage],
+    /// Successful Bash results the loop observed, and how many came after the
+    /// latest successful edit. Passed as counts so a failed edit never shifts
+    /// them and no command body is ever derived.
+    pub successful_bash: usize,
+    pub successful_bash_since_edit: usize,
 }
 
 /// Runs the isolated fresh review: one provider call on a fresh session, at most
@@ -141,7 +145,9 @@ pub(crate) fn run(
     };
     let label = format!("{} {} (fresh review)", client.label(), config.model);
     let guard = ui.before_model_call(&label);
-    let outcome = provider_call::chat_with_cancel(
+    // One call, and only one send: the review uses a clone whose retry budget
+    // is zeroed, so a provider that answers 503 cannot make it POST twice.
+    let outcome = provider_call::chat_with_cancel_single_shot(
         client,
         config,
         ProviderChatRequest {
@@ -183,7 +189,15 @@ pub(crate) fn run(
     {
         unverified = true;
     }
-    let observations = run_checks(&registry, config, ui, input, &tool_calls, &mut unverified);
+    let observations = run_checks(
+        &registry,
+        config,
+        ui,
+        input,
+        &tool_calls,
+        &mut unverified,
+        scrub.as_ref(),
+    );
     let refused_checks = tool_calls.len().saturating_sub(observations.len());
     let executed_checks = observations
         .iter()
@@ -201,7 +215,9 @@ pub(crate) fn run(
 
 /// Runs the host checks the reply asked for. Only `Read` runs; every other
 /// tool — `Bash` in particular — is refused and recorded as unverified, so a
-/// review can never reach a shell or mutate the workspace.
+/// review can never reach a shell or mutate the workspace. A `Read` result is
+/// scrubbed before it is truncated, so a registered secret never survives in
+/// the advisory's tail.
 fn run_checks(
     registry: &ToolRegistry,
     config: &Config,
@@ -209,6 +225,7 @@ fn run_checks(
     input: &FreshInput<'_>,
     tool_calls: &[ToolCall],
     unverified: &mut bool,
+    scrub: Option<&RedactionContext>,
 ) -> Vec<CheckObservation> {
     let context = ToolContext {
         root: config.workspace_root.clone(),
@@ -260,7 +277,7 @@ fn run_checks(
             Ok(output) => observations.push(CheckObservation {
                 name: call.name.clone(),
                 unverified: false,
-                outcome: bound_bytes(output.trim(), MAX_TOOL_OUTPUT_BYTES),
+                outcome: scrub_then_bytes(output.trim(), MAX_TOOL_OUTPUT_BYTES, scrub),
             }),
             Err(_) => {
                 *unverified = true;
@@ -313,7 +330,8 @@ fn assemble_request(input: &FreshInput<'_>, scrub: Option<&RedactionContext>) ->
             text.push_str(&format!("--- {path}\n{excerpt}\n"));
         }
     }
-    let (total, since_edit) = successful_bash_summary(input.session_messages);
+    let total = input.successful_bash;
+    let since_edit = input.successful_bash_since_edit;
     text.push_str(&format!(
         "\n観測した成功したコマンドの要約: 成功した Bash は {total} 件、最後に成功した編集以降は {since_edit} 件です。コマンドの本文は控えません。\n"
     ));
@@ -399,64 +417,48 @@ fn changed_excerpt(
     Some(scrub_then_bytes(&output, MAX_EXCERPT_BYTES, scrub))
 }
 
-/// The changed hunks of one path from `git diff`, or `None` when Git is
-/// unavailable or the path has no tracked change. Only the review host runs
-/// this; it never reaches the review's tools.
+/// The changed hunks of one path from `git diff HEAD`, or `None` when Git is
+/// unavailable or the path has no tracked change. `HEAD` means both unstaged
+/// and staged changes are included (the index is not consulted, so a run that
+/// staged nothing still sees its edits). External diff drivers and textconv are
+/// disabled, so no external program runs and no filter rewrites the bytes; the
+/// path is passed as one literal pathspec after `--`, so nothing in the name is
+/// read as an option or a glob. Only the review host runs this; it never reaches
+/// the review's tools. An untracked path yields no diff, and the caller falls
+/// back to a bounded read of the file.
 fn git_diff_hunks(root: &Path, relative: &str) -> Option<String> {
     let mut command = std::process::Command::new("git");
     command
         .arg("-C")
         .arg(root)
-        .args(["diff", "--no-color", "--unified=2", "--", relative])
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=2",
+            "HEAD",
+            "--",
+        ])
+        // The `:(literal)` magic makes the whole argument one literal path: no
+        // glob, no leading dash read as an option, and no reliance on an env
+        // variable the child's env allowlist might drop.
+        .arg(format!(":(literal){relative}"))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let output = bounded_process::run_with_timeout(&mut command, GIT_DIFF_TIMEOUT).ok()?;
     if output.kind != BoundedProcessOutcomeKind::Exited || !output.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    let diff = String::from_utf8_lossy(&output.stdout).into_owned();
+    // An untracked or unchanged path yields no hunks; report `None` so the
+    // caller falls back to a bounded read instead of an empty excerpt.
+    (!diff.trim().is_empty()).then_some(diff)
 }
 
 /// Whether a changed path is a credential path the host must not copy.
 fn is_sensitive(root: &Path, relative: &str) -> bool {
     crate::tools::sensitive_path::credential_refusal(root, &root.join(relative)).is_some()
-}
-
-/// Counts successful `Bash` tool results, and how many of them came after the
-/// latest successful Write/Edit. It keeps counts only, never a command or an
-/// output, and a non-Bash tool result is not a command. With no edit at all,
-/// every success is after the (empty) editing history and counts as such.
-fn successful_bash_summary(messages: &[ConversationMessage]) -> (usize, usize) {
-    let last_edit = messages.iter().rposition(is_successful_edit);
-    let mut total = 0usize;
-    let mut since_edit = 0usize;
-    for (index, message) in messages.iter().enumerate() {
-        if message.role != "tool"
-            || message.name.as_deref() != Some("Bash")
-            || !bash_result_succeeded(&message.content)
-        {
-            continue;
-        }
-        total += 1;
-        if last_edit.is_none_or(|edit| index > edit) {
-            since_edit += 1;
-        }
-    }
-    (total, since_edit)
-}
-
-fn bash_result_succeeded(content: &str) -> bool {
-    matches!(
-        content.lines().next(),
-        Some("outcome: Success" | "combined_outcome: Success")
-    )
-}
-
-fn is_successful_edit(message: &ConversationMessage) -> bool {
-    message
-        .tool_calls
-        .iter()
-        .any(|call| matches!(call.name.as_str(), "Write" | "Edit"))
 }
 
 fn scrub_text(text: &str, scrub: Option<&RedactionContext>) -> String {
@@ -494,9 +496,7 @@ mod tests {
     use super::{
         FRESH_MARKER, FreshInput, MAX_ADVISORY_CHARS, MAX_REQUEST_BYTES, MAX_TOOL_CALLS,
         advisory_header, assemble_request, compose_advisory, restricted_registry,
-        successful_bash_summary,
     };
-    use crate::state::{ConversationMessage, ToolCall};
 
     fn tool_context() -> crate::tools::registry::ToolContext {
         crate::tools::registry::ToolContext {
@@ -557,59 +557,71 @@ mod tests {
         assert_eq!(MAX_TOOL_CALLS, 4);
     }
 
+    /// A fresh, uniquely named scratch directory under the worktree's
+    /// git-ignored `target/`, never `/tmp`. It is never deleted: each test run
+    /// gets its own name, so there is no prior directory to clear.
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("evidence")
+            .join(format!("{name}-{}-{stamp}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn successful_bash_summary_counts_only_bash_and_respects_the_latest_edit() {
-        let bash_success = |command: &str| {
-            vec![
-                ConversationMessage::assistant(
-                    "",
-                    vec![ToolCall::new(
-                        "Bash",
-                        serde_json::json!({"command": command}),
-                    )],
-                ),
-                ConversationMessage::tool("Bash", "outcome: Success\nstatus: 0\nelapsed_ms: 1"),
-            ]
+    fn git_diff_hunks_takes_the_changed_region_and_handles_staged_and_untracked() {
+        use std::process::Command;
+
+        let repo = scratch_dir("issue-1123-excerpt");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
         };
-        let mut messages = vec![ConversationMessage::user("the original request")];
-        // One Bash success before any edit.
-        messages.extend(bash_success("cat greeting.txt"));
-        // The Write and its result.
-        messages.push(ConversationMessage::assistant(
-            "",
-            vec![ToolCall::new(
-                "Write",
-                serde_json::json!({"path": "greeting.txt", "content": "hi"}),
-            )],
-        ));
-        messages.push(ConversationMessage::tool("Write", "wrote greeting.txt"));
-        // A failed Bash is not counted.
-        messages.push(ConversationMessage::assistant(
-            "",
-            vec![ToolCall::new(
-                "Bash",
-                serde_json::json!({"command": "false"}),
-            )],
-        ));
-        messages.push(ConversationMessage::tool(
-            "Bash",
-            "outcome: CommandFailed\nstatus: 1\nelapsed_ms: 1",
-        ));
-        // Two Bash successes after the latest edit.
-        messages.extend(bash_success("grep -q hi greeting.txt"));
-        messages.extend(bash_success("wc -l greeting.txt"));
-        // A non-Bash success is not a command.
-        messages.push(ConversationMessage::assistant(
-            "",
-            vec![ToolCall::new(
-                "Read",
-                serde_json::json!({"path": "greeting.txt"}),
-            )],
-        ));
-        messages.push(ConversationMessage::tool("Read", "outcome: Success"));
-        // Three Bash successes total; the two after the latest edit count in the
-        // since-edit figure, and the Read success is never a command.
-        assert_eq!(successful_bash_summary(&messages), (3, 2));
+        git(&["init", "-q"]);
+        // A file whose head is unchanged and whose change is far below it.
+        let head = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\n";
+        std::fs::write(repo.join("edited.txt"), head).unwrap();
+        // A file that will be staged only.
+        std::fs::write(repo.join("staged.txt"), "old\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+
+        // Unstaged change to edited.txt, well after the head.
+        std::fs::write(
+            repo.join("edited.txt"),
+            format!("{head}CHANGED TAIL LINE\n"),
+        )
+        .unwrap();
+        // Staged change to staged.txt: `git diff` (index) would not show it, but
+        // `git diff HEAD` does.
+        std::fs::write(repo.join("staged.txt"), "staged-new\n").unwrap();
+        git(&["add", "staged.txt"]);
+        // An untracked file.
+        std::fs::write(repo.join("untracked.txt"), "untracked\n").unwrap();
+
+        let unstaged = super::git_diff_hunks(&repo, "edited.txt").expect("unstaged diff");
+        assert!(unstaged.contains("CHANGED TAIL LINE"), "{unstaged}");
+
+        let staged = super::git_diff_hunks(&repo, "staged.txt").expect("staged diff");
+        assert!(staged.contains("staged-new"), "{staged}");
+
+        // An untracked path has no tracked change, so the caller falls back to a
+        // bounded read of the file rather than reporting a false diff.
+        assert!(super::git_diff_hunks(&repo, "untracked.txt").is_none());
     }
 
     #[test]
@@ -618,12 +630,17 @@ mod tests {
             original_request: "Write a short greeting file.",
             changed_paths: &[],
             root: std::path::Path::new("/nonexistent"),
-            session_messages: &[],
+            successful_bash: 2,
+            successful_bash_since_edit: 1,
         };
         let text = assemble_request(&input, None);
         assert!(text.contains(FRESH_MARKER));
         assert!(text.contains("Write a short greeting file."));
         assert!(text.contains("Read だけ"));
+        // The observed-command summary is the counts the loop passed in, and it
+        // carries no command body.
+        assert!(text.contains("成功した Bash は 2 件"), "{text}");
+        assert!(text.contains("最後に成功した編集以降は 1 件"), "{text}");
         assert!(text.len() <= MAX_REQUEST_BYTES);
     }
 }

@@ -164,6 +164,11 @@ struct Observations {
     successful_bash_after_prompt: usize,
     unsuccessful_bash_after_prompt: usize,
     successful_bash_since_latest_edit: usize,
+    /// Issue #1123: successful edits, and the successful Bash that came after
+    /// the latest successful edit. The loop records both at its existing
+    /// observation points, so a failed edit moves neither.
+    successful_edits_after_prompt: usize,
+    successful_bash_since_latest_successful_edit: usize,
 }
 
 /// Per-run review state. Dropping it while the review is pending records the
@@ -224,6 +229,9 @@ impl CompletionObligationReview {
         if self.phase == Phase::Prompted {
             self.observations.edits_after_prompt += 1;
             self.observations.successful_bash_since_latest_edit = 0;
+            self.observations.successful_edits_after_prompt += 1;
+            self.observations
+                .successful_bash_since_latest_successful_edit = 0;
         }
     }
 
@@ -237,6 +245,8 @@ impl CompletionObligationReview {
         if successful {
             self.observations.successful_bash_after_prompt += 1;
             self.observations.successful_bash_since_latest_edit += 1;
+            self.observations
+                .successful_bash_since_latest_successful_edit += 1;
         } else {
             self.observations.unsuccessful_bash_after_prompt += 1;
         }
@@ -328,23 +338,29 @@ impl CompletionObligationReview {
         ui: &dyn crate::tui::InteractionUi,
         original_request: &str,
         changed_paths: &[String],
-        session_messages: &[crate::state::ConversationMessage],
     ) -> anyhow::Result<Option<String>> {
         let Some(review) = self.before_normal_final(iteration, remaining_iterations) else {
             return Ok(None);
         };
         let feedback = match review {
             NextFinalReview::Prompt(text) => text.to_string(),
-            NextFinalReview::Fresh => self.run_fresh(
-                client,
-                config,
-                ui,
-                original_request,
-                changed_paths,
-                session_messages,
-            )?,
+            NextFinalReview::Fresh => {
+                self.run_fresh(client, config, ui, original_request, changed_paths)?
+            }
         };
         Ok(Some(feedback))
+    }
+
+    /// The observed-successful-command summary the fresh review is given: the
+    /// count of successful Bash, and how many came after the latest successful
+    /// edit. Both come from the loop's own observation points, so a failed edit
+    /// never shifts either count. Counts only — no command body.
+    fn successful_command_summary(&self) -> (usize, usize) {
+        (
+            self.observations.successful_bash_after_prompt,
+            self.observations
+                .successful_bash_since_latest_successful_edit,
+        )
     }
 
     /// Runs the isolated fresh review once for the deferred final and returns
@@ -359,13 +375,14 @@ impl CompletionObligationReview {
         ui: &dyn crate::tui::InteractionUi,
         original_request: &str,
         changed_paths: &[String],
-        session_messages: &[crate::state::ConversationMessage],
     ) -> anyhow::Result<String> {
+        let (successful_bash, successful_bash_since_edit) = self.successful_command_summary();
         let input = fresh_session::FreshInput {
             original_request,
             changed_paths,
             root: &config.workspace_root,
-            session_messages,
+            successful_bash,
+            successful_bash_since_edit,
         };
         fresh_session::run(client, config, ui, &input).map(|review| review.advisory)
     }
@@ -627,6 +644,27 @@ mod tests {
                 None => assert_eq!(events[0]["phase"], "triggered"),
             }
         }
+    }
+
+    #[test]
+    fn successful_command_summary_counts_only_observed_successes() {
+        let (_dir, mut review) = new_review(ReviewMode::OnceFresh, ELIGIBLE);
+        review.note_successful_edit();
+        assert!(review.before_normal_final(2, 7).is_some());
+        // A successful Bash then a failed Bash: only the success counts, and it
+        // is after the latest successful edit.
+        review.note_bash_result(true);
+        review.note_bash_result(false);
+        assert_eq!(review.successful_command_summary(), (1, 1));
+        // A failed edit is not `note_successful_edit`, so the loop never calls it
+        // for a failed Write: the counts and the since-edit window are unchanged.
+        review.note_bash_result(true);
+        assert_eq!(review.successful_command_summary(), (2, 2));
+        // A successful edit resets only the since-edit window, not the total.
+        review.note_successful_edit();
+        assert_eq!(review.successful_command_summary(), (2, 0));
+        review.note_bash_result(true);
+        assert_eq!(review.successful_command_summary(), (3, 1));
     }
 
     #[test]

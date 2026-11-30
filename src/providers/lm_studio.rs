@@ -861,6 +861,11 @@ impl ChatClient for LmStudioClient {
         Box::new(clone)
     }
 
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        self.retries = 0;
+        Ok(())
+    }
+
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         self.response_metadata.take()
     }
@@ -3452,6 +3457,131 @@ mod billed_cost_telemetry_tests {
                 .expect("config");
         config.eval_events_path = Some(root.join("events.jsonl"));
         config
+    }
+
+    /// Issue #1123 (B2): a single-shot review call sends the request once even
+    /// while a 503 would otherwise be retried, and the run's own client keeps
+    /// its retries. The retry count comes from `--chat-retries 1`, exactly as the
+    /// failing case the review named.
+    #[test]
+    fn single_shot_sends_one_post_while_a_normal_call_retries() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Always503 {
+            address: SocketAddr,
+            posts: Arc<AtomicUsize>,
+            stop: Arc<AtomicBool>,
+            handle: JoinHandle<()>,
+        }
+
+        impl Always503 {
+            fn spawn() -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let posts = Arc::new(AtomicUsize::new(0));
+                let stop = Arc::new(AtomicBool::new(false));
+                let thread_posts = Arc::clone(&posts);
+                let thread_stop = Arc::clone(&stop);
+                let handle = std::thread::spawn(move || {
+                    while !thread_stop.load(Ordering::SeqCst) {
+                        let mut stream = match listener.accept() {
+                            Ok((stream, _)) => stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                            Err(_) => break,
+                        };
+                        stream.set_nonblocking(false).unwrap();
+                        // Read the request head and body off the socket, so the
+                        // client sees a complete response and closes cleanly.
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut data = Vec::new();
+                        let mut buffer = [0_u8; 8192];
+                        loop {
+                            match stream.read(&mut buffer) {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => {
+                                    data.extend_from_slice(&buffer[..read]);
+                                    if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        thread_posts.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"error":"busy"}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.flush();
+                    }
+                });
+                Self {
+                    address,
+                    posts,
+                    stop,
+                    handle,
+                }
+            }
+
+            fn finish(self) -> usize {
+                self.stop.store(true, Ordering::SeqCst);
+                self.handle.join().unwrap();
+                self.posts.load(Ordering::SeqCst)
+            }
+        }
+
+        // A fresh, uniquely named directory under git-ignored `target/`, never
+        // deleted: each run gets its own name, so there is no prior one to clear.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("evidence")
+            .join(format!(
+                "issue-1123-single-shot-{}-{stamp}",
+                std::process::id()
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let request = |model: &'static str| ProviderChatRequest {
+            scope: ProviderCallScope::Executor,
+            model,
+            messages: &[],
+            tools: &[],
+            native_tools_enabled: false,
+        };
+
+        // A normal call honours the client's retry budget: 503s with retries=1
+        // are two POSTs.
+        let server = Always503::spawn();
+        let config = config_for(server.address, &root, "m");
+        assert_eq!(config.chat_retries, 1, "the test intends retries=1");
+        let mut boxed = super::super::client_from_config(&config, false).unwrap();
+        let client: &mut dyn ChatClient = boxed.as_mut();
+        let outcome = provider_call::chat_with_cancel(client, &config, request("m"), || false);
+        assert!(outcome.result.is_err());
+        drop(boxed);
+        assert_eq!(server.finish(), 2, "a normal call retried on 503");
+
+        // The single-shot entry point sends exactly one POST for the same 503.
+        let server = Always503::spawn();
+        let config = config_for(server.address, &root, "m");
+        let mut boxed = super::super::client_from_config(&config, false).unwrap();
+        let client: &mut dyn ChatClient = boxed.as_mut();
+        let outcome =
+            provider_call::chat_with_cancel_single_shot(client, &config, request("m"), || false);
+        assert!(outcome.result.is_err());
+        drop(boxed);
+        assert_eq!(server.finish(), 1, "the single-shot call did not retry");
     }
 
     #[derive(Clone, Copy, Debug)]

@@ -449,6 +449,11 @@ impl ChatClient for OpenAiClient {
         Box::new(self.clone())
     }
 
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        self.retries = 0;
+        Ok(())
+    }
+
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
         self.response_metadata.take()
     }

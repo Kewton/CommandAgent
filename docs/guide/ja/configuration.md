@@ -341,7 +341,7 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
   `SessionSnapshot::new()` で走ります。host がその session の持つ唯一のメッセージを組み立てるため（元の依頼、
   変えたファイルの一覧と範囲・byte 上限つきの scrub 済みの変更箇所の抜粋、観測した成功した `Bash` の短い要約）、
   見直しは実装の会話履歴を見ません。fresh の session は、表示と受理の両方を絞った registry（`Read` だけ）で同じ
-  model に 1 回だけ要求します。初版は `Bash` を実行しません。`Bash`、`Write`/`Edit`、build・test・workspace の
+  model に 1 回だけ要求します（`--chat-retries` が大きくても再送しない実送信 1 回）。初版は `Bash` を実行しません。`Bash`、`Write`/`Edit`、build・test・workspace の
   script は拒み「確かめていない」として報告するので、見直しが shell に届いて workspace を変えることはなく、親の
   `--allow` policy は再許可せずそのまま効かせます。助言は上限つきで scrub 済みのまま、`once` と同じ pending
   feedback の枠でメインの session に返します。拒否・時間切れは「確かめていない」、wallet の失敗は既存の gate に

@@ -317,6 +317,43 @@ where
     chat_with_cancel_inner(client, config, request, is_cancelled, None, false, None)
 }
 
+/// Issue #1123: one call for the completion obligation review, bounded to a
+/// single send. The client is cloned, and only the clone is told
+/// [`ChatClient::single_shot`], so the run's own client keeps its configured
+/// retries. If the clone cannot guarantee one send, the call fails honestly
+/// instead of silently retrying. Wallet, role, model, auth, trace, and cancel
+/// are the run's, unchanged.
+pub fn chat_with_cancel_single_shot<F>(
+    client: &mut dyn ChatClient,
+    config: &Config,
+    request: ProviderChatRequest<'_>,
+    is_cancelled: F,
+) -> ProviderCallOutcome
+where
+    F: Fn() -> bool,
+{
+    let mut clone = client.boxed_clone();
+    if let Err(error) = clone.single_shot() {
+        return ProviderCallOutcome {
+            result: Err(error),
+            elapsed: Duration::ZERO,
+            timed_out: false,
+            aborted_by_user: false,
+            response: None,
+            reasoning: None,
+        };
+    }
+    chat_with_cancel_inner(
+        clone.as_mut(),
+        config,
+        request,
+        is_cancelled,
+        None,
+        false,
+        None,
+    )
+}
+
 pub fn chat_with_cancel_and_response_limit<F>(
     client: &mut dyn ChatClient,
     config: &Config,
