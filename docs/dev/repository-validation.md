@@ -79,6 +79,14 @@ build or provenance failure, the previously published executable is preserved.
 Temporary release artifacts are removed on both paths; ordinary `cargo build`
 and `cargo test` commands continue to use Cargo's normal cache.
 
+## Release packaging
+
+`scripts/setup.sh` prepares crates.io metadata and checks it with
+`cargo publish --dry-run`, but publishes nothing. Before publishing, confirm
+the package name, the included files, and the irreversible yank policy. A
+future `Kewton/homebrew-tap` formula is proposed after releases stabilize; do
+not create an external tap repository from this repository.
+
 ## Local symlink
 
 A maintainer may point a local launcher at the clean release binary:

@@ -21,8 +21,8 @@ crate and the `commandagent` binary both live at the repository root. Read
 - Do not rewrite historical evidence under `workspace/management/runs/` or
   `docs/migration/`. A task may add a new run directory, but existing records
   remain immutable.
-- Keep the live `.anvil/` runtime namespace unchanged unless a dedicated state
-  migration is explicitly requested.
+- Keep the live `.commandagent/` runtime namespace unchanged unless a dedicated
+  state migration is explicitly requested.
 
 ## Codex harness
 
