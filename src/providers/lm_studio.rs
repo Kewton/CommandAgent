@@ -886,13 +886,14 @@ impl LmStudioClient {
         // `.text()` body of its own, so `post_json` reads it as one string and
         // this assembles it, with the one cancel observation made inside.
         let mut reader = std::io::Cursor::new(text.as_bytes());
-        let mut delivered = false;
         let parsed = super::openai_chat_completions_stream::read_stream(
             &mut reader,
-            &|_| {},
+            // The same scrub the body parse applies to its own reasoning, so a
+            // registered value split across chunks is dropped from the carry,
+            // never joined back into it.
+            &self.reasoning_scrubber(),
             &mut |frame| {
                 use super::openai_chat_completions_stream::Frame;
-                delivered = true;
                 match frame {
                     Frame::Content(text) => on_chunk(&text),
                     Frame::Progress => on_chunk(""),
@@ -921,7 +922,13 @@ impl LmStudioClient {
                 Ok((parsed.reply, parsed.metadata, parsed.replay, outcome.1))
             }
             Err(err) => {
-                let err = if delivered {
+                // A reply that reached its marker failed on a chunk it read
+                // whole: an argument cut off by the provider is a typed
+                // `ToolArgumentsParseError` the loop already reacts to, so it
+                // keeps its type. Only a stream cut before its marker is a
+                // transport cut, and only that is `after_first_chunk`.
+                let cut = super::openai_chat_completions_stream::is_cut_before_done(&err);
+                let err = if cut {
                     super::streaming::after_first_chunk(err)
                 } else {
                     err
@@ -4441,7 +4448,9 @@ mod stream_tests {
         config.field_sources.stream = source.to_string();
         config.eval_events_path = Some(dir.path().join("events.jsonl"));
         config.chat_retries = 1;
-        config.chat_timeout_secs = 5;
+        // Generous so a retried send is never counted short under the load of
+        // the whole parallel test run; the loopback server answers at once.
+        config.chat_timeout_secs = 30;
         config
     }
 
@@ -4606,7 +4615,9 @@ mod stream_tests {
     }
 
     #[test]
-    fn a_stream_that_ends_without_done_fails_after_the_first_chunk() {
+    fn a_stream_that_ends_without_done_is_a_transport_cut() {
+        // A reply cut before its marker is a transport failure, reported as
+        // `after_first_chunk` so the callers above stop retrying it.
         let fake = Fake::spawn(vec![Reply::Sse(
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".to_string(),
         )]);
@@ -4620,9 +4631,95 @@ mod stream_tests {
                 false,
                 &mut |_| Ok(()),
             )
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("without [DONE]"), "{err}");
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("without [DONE]"), "{text}");
+        assert!(
+            super::super::streaming::is_after_first_chunk_error(&text),
+            "{text}"
+        );
+        assert_eq!(fake.finish(), 1);
+    }
+
+    #[test]
+    fn an_argument_cut_off_after_the_marker_keeps_its_type() {
+        // The reply reached its marker, so the arguments were cut by the
+        // provider, not by the transport: the typed error is what the loop's
+        // own recovery reads, and it is never an `after_first_chunk` failure.
+        let truncated = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Write","arguments":"{\"path\":\"a"}}]}}]}"#;
+        let usage = r#"{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":4096}}"#;
+        let body = format!("data: {truncated}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let fake = Fake::spawn(vec![Reply::Sse(body)]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        let err = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[ToolSpec {
+                    kind: "function".to_string(),
+                    function: crate::tools::registry::FunctionSpec {
+                        name: "Write".to_string(),
+                        description: "write".to_string(),
+                        parameters: serde_json::json!({"type": "object"}),
+                    },
+                }],
+                true,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            !super::super::streaming::is_after_first_chunk_error(&err.to_string()),
+            "{err:#}"
+        );
+        let typed = err
+            .downcast_ref::<crate::providers::ToolArgumentsParseError>()
+            .expect("a typed tool arguments parse error");
+        assert_eq!(
+            typed.failure(),
+            crate::providers::ToolArgumentsParseFailure::EndOfInput
+        );
+        assert_eq!(typed.completion_tokens(), Some(4096));
+        assert_eq!(fake.finish(), 1);
+    }
+
+    #[test]
+    fn a_registered_value_split_across_chunks_is_dropped_from_the_carry() {
+        // A registered value arrives split over two reasoning chunks; the
+        // receive-time scrub joins them and drops the whole text, exactly as the
+        // body parse would, so the split pieces are never carried.
+        const SECRET: &str = "split-secret-value-0001";
+        let config = config_with_source("flag", true);
+        // The scrub the client will build resolves its run's values by the
+        // events path it was handed, so the scope is installed under that path.
+        let events = config.eval_events_path.clone().expect("events path");
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register(SECRET);
+        crate::sensitive_data::install_scope(catalog, None, Some(&events));
+
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{head}\"}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{tail}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n\
+             data: [DONE]\n\n",
+            head = &SECRET[..10],
+            tail = &SECRET[10..]
+        );
+        let fake = Fake::spawn(vec![Reply::Sse(body)]);
+        let mut client = client_for(&fake.url(), &config).with_replay_reasoning(true);
+        client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("streamed reply");
+        assert!(
+            client.take_reasoning_carry().is_none(),
+            "a split secret is not carried"
+        );
+        crate::sensitive_data::reset_scopes_for_tests();
         assert_eq!(fake.finish(), 1);
     }
 

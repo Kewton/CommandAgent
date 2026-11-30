@@ -68,14 +68,21 @@ pub fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
 
 /// The client a Chat Completions SSE send uses (Issue #1142): it follows no
 /// redirect, so a 307/308 is a terminal status and the request is never
-/// re-sent to another URL, and it pools nothing, as every provider call here.
-/// Every other client this module builds stays as it is.
+/// re-sent to another URL; it has no retry policy of its own, so reqwest never
+/// sends a second copy behind the application's back (a send before the first
+/// chunk is retried only by `lm_studio`, within `retries`); and it pools
+/// nothing, as every provider call here. Every other client this module builds
+/// stays as it is.
 pub fn http_client_stream(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
     let timeout = Duration::from_secs(timeout_secs);
     reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
+        // reqwest's default policy retransmits a request whose protocol NACK
+        // arrives, up to twice, without the provider call's own accounting. A
+        // stream send must go out exactly once per attempt, so it is disabled.
+        .retry(reqwest::retry::never())
         .pool_max_idle_per_host(0)
         .build()
 }
@@ -250,6 +257,16 @@ where
     on_data(&data)
 }
 
+/// [`read_sse`] that also reports whether the reply carried the `[DONE]`
+/// marker, and bounds what one reply may accumulate. The bound is checked
+/// before a data line is stored, on the text that event will be delivered as:
+/// the line itself, plus the `\n` that `read_sse` joins it with when it is not
+/// the event's first line (an empty `data:` line counts too). So a reply whose
+/// data values are each small but whose separators and blank lines add up past
+/// [`MAX_SSE_DATA_BYTES`] is still stopped. Only this function applies that
+/// bound; [`read_sse`] and its callers keep their own per-line bound. The event
+/// texts a caller receives are the ones `read_sse` delivers, and the marker
+/// event is not delivered.
 pub fn read_sse_with_done<R, F>(reader: R, on_data: F) -> anyhow::Result<SseOutcome>
 where
     R: Read,
@@ -273,14 +290,15 @@ where
                 StreamControl::Continue => Ok(StreamControl::Continue),
             }
         } else if let Some(data) = line.strip_prefix("data:") {
-            let data = sse_data_value(data);
-            total += data.len();
+            let value = sse_data_value(data);
+            let separator = usize::from(!data_lines.is_empty());
+            total += separator + value.len();
             if total > MAX_SSE_DATA_BYTES {
                 bail!(
                     "provider stream accumulated more than {MAX_SSE_DATA_BYTES} bytes of SSE data"
                 );
             }
-            data_lines.push(data.to_string());
+            data_lines.push(value.to_string());
             Ok(StreamControl::Continue)
         } else {
             Ok(StreamControl::Continue)
@@ -446,6 +464,23 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("accumulated"), "{err}");
+    }
+
+    #[test]
+    fn read_sse_with_done_counts_separators_and_empty_data_lines() {
+        // The data values alone are exactly the bound; the `\n` that `read_sse`
+        // joins the second line with is what carries it over.
+        let big = "x".repeat(MAX_SSE_DATA_BYTES - 1);
+        let over = format!("data: {big}\ndata: x\n\n");
+        let err = read_sse_with_done(Cursor::new(over), |_| Ok(StreamControl::Continue))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("accumulated"), "{err}");
+        // The same values with an empty data line instead of a one-byte one:
+        // its value is nothing, only the separator counts, so the total is
+        // exactly the bound and is accepted.
+        let within = format!("data: {big}\ndata: \n\n");
+        assert!(read_sse_with_done(Cursor::new(within), |_| Ok(StreamControl::Continue)).is_ok());
     }
 }
 
