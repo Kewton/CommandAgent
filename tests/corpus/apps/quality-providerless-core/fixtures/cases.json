@@ -187,7 +187,7 @@
       "expected": {
         "exit_code": 0,
         "stdout_contains": [
-          "commandagent 0.1.2"
+          "commandagent 0.1.3"
         ],
         "stderr_contains": [],
         "must_not_contain": [
