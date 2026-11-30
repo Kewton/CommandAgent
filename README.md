@@ -16,6 +16,20 @@ OpenAI as its model provider, and keeps implementation tied to verification.
 Start with a single prompt, generate a reusable YAML plan, or let an UltraPlan
 break a larger goal into phases and repair failures along the way.
 
+## Key concepts
+
+| Term | One-line meaning |
+| --- | --- |
+| **Gate 1** | The pre-execution confirmation card; it fixes the request, write boundary, models, and required checks, and nothing runs until you confirm it. |
+| **Profile** | Task guidance plus the minimum set of checks for that task family (`generic`, `nextjs`, `python-cli`, or `data`). |
+| **Pack** | Additional verification knowledge pinned by exact version and hash and frozen into the Gate 1 confirmation. |
+| **Trial** | One `commandagent` run that the management GUI delegates after an exact Gate 1 confirmation. |
+
+Gate 1 confirmation cards and the management GUI currently render their labels
+in Japanese. The card layout is always the same, so the
+[section-translation table](docs/guide/en/tutorial.md#type-the-request-and-read-the-gate-1-card)
+maps every Japanese label to its meaning.
+
 ## Demo
 
 Both recordings below are real screens captured from this repository's build
