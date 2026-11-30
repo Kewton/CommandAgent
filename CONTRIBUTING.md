@@ -4,6 +4,15 @@ Thank you for helping improve CommandAgent. Keep each change focused, preserve
 existing compatibility contracts, and add tests that demonstrate behavior
 changes.
 
+## Community guidelines
+
+By participating in this project you agree to follow the
+[Code of Conduct](CODE_OF_CONDUCT.md). Use the
+[issue templates](.github/ISSUE_TEMPLATE/) for bug reports and feature
+requests, and the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) when
+you open a pull request. Report security vulnerabilities as described in
+[`SECURITY.md`](SECURITY.md), not in a public issue.
+
 ## Development environment
 
 Install these tools before working on the repository:

@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a defect in CommandAgent
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem. Check the
+        [troubleshooting guide](https://github.com/Kewton/CommandAgent/blob/develop/docs/guide/en/troubleshooting.md)
+        and search the existing issues before you open a new one. Remove API
+        keys, tokens, and private paths from anything you paste below.
+  - type: checkboxes
+    id: before-submitting
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and did not find a duplicate.
+          required: true
+        - label: I removed API keys, tokens, and private paths from the output below.
+          required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands, goal, and inputs that trigger the problem.
+      placeholder: |
+        1. Run `commandagent ...`
+        2. Enter `...`
+        3. Observe `...`
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the error message or exit status you saw.
+    validations:
+      required: true
+  - type: input
+    id: os-arch
+    attributes:
+      label: Operating system and architecture
+      description: For example macOS 15.1 arm64 or Ubuntu 24.04 x86_64.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: commandagent --version
+      description: Paste the exact output of `commandagent --version`.
+    validations:
+      required: true
+  - type: input
+    id: provider-model
+    attributes:
+      label: Provider and model
+      description: The provider role and model ID(s) in use, for example Ollama qwen2.5-coder.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: commandagent --doctor output
+      description: Paste the full output of `commandagent --doctor`. Remove secrets first.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Logs, screenshots, or anything else that helps explain the problem.

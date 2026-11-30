@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/Kewton/CommandAgent/blob/develop/docs/README.md
+    about: Read the user guide, CLI reference, and contributor documentation.
+  - name: Report a security vulnerability
+    url: https://github.com/Kewton/CommandAgent/blob/develop/SECURITY.md
+    about: Do not open a public issue for a security problem. Follow SECURITY.md to report it privately.
