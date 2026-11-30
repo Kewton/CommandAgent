@@ -411,15 +411,15 @@ instead.
 
 ## Supported Versions
 
-Security fixes are provided for the latest `0.1.x` release line only, which is
-the current release. Older release lines do not receive security fixes.
+Security fixes ship only in the latest patch release of the `0.1.x` line. Older
+releases do not receive security fixes, so upgrade to the latest `0.1.x` patch to
+receive them.
 
 ## Reporting a Vulnerability
 
 Do not report a suspected vulnerability in a public GitHub issue, pull request,
 or discussion. Report it privately instead.
 
-<!-- maintainer-confirm: reporting channel -->
 Use GitHub Private Vulnerability Reporting (Security tab's Report a vulnerability) to send the report.
 
 Include the affected version, the steps to reproduce the issue, and the impact
