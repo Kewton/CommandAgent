@@ -64,6 +64,8 @@ mod phase_boundary;
 mod phase_entry;
 #[path = "../../ultra_plan_flow/phase_plan_resolution.rs"]
 mod phase_plan_resolution;
+#[path = "phase_session_policy.rs"]
+mod phase_session_policy;
 #[path = "../../pipeline.rs"]
 mod pipeline;
 mod recovery_authority;
@@ -276,6 +278,7 @@ pub fn generate_and_run_ultra_plan_with_ui(
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
     super::repair_session_policy::resolve_from_env()?;
+    phase_session_policy::resolve_from_env()?;
     crate::tools::profile_tools::refuse_for_client(config, &*execution)?;
     let plan = generate_ultra_plan_with_ui(planner, goal, config, ui)?;
     save_ultra_plan(&config.workspace_root, &plan)?;
@@ -299,6 +302,7 @@ pub fn run_ultra_plan_with_ui(
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
     super::repair_session_policy::resolve_from_env()?;
+    phase_session_policy::resolve_from_env()?;
     crate::structured_budget::command::guard(config)?;
     crate::tools::profile_tools::refuse_plan_for_client(&plan.profile, config, &*execution)?;
     let preset_plan = crate::planner::ultra_preset::is_profile_preset_plan(config, plan);
@@ -324,6 +328,9 @@ pub fn run_ultra_plan_with_ui(
     let mut phase_machine = phase_entry::start(config, plan, &mut ultra_context)?;
     let phases = plan.phases.clone();
     for (index, phase) in phases.iter().enumerate() {
+        if phase_session_policy::resets_at_phase_start(index)? {
+            ultra_session = SessionSnapshot::new();
+        }
         let runtime = resolve_profile_runtime(&plan.profile);
         let final_phase = index + 1 == plan.phases.len();
         let Some((step_plan, profile_snapshot)) = phase_entry::prepare(
