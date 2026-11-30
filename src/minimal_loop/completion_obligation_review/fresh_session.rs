@@ -297,62 +297,67 @@ fn run_checks(
 /// Sensitive paths are dropped before anything is read. Every piece is scrubbed
 /// before it is truncated, and the finished text is scrubbed once more.
 fn assemble_request(input: &FreshInput<'_>, scrub: Option<&RedactionContext>) -> String {
-    let mut text = String::new();
-    text.push_str(FRESH_MARKER);
-    text.push_str("\nこの review は実装の会話履歴を持たず、以下だけを見ます。\n");
-    text.push_str("\n元の依頼:\n");
-    text.push_str(&scrub_then_bytes(
+    let mut prefix = String::new();
+    prefix.push_str(FRESH_MARKER);
+    prefix.push_str("\nこの review は実装の会話履歴を持たず、以下だけを見ます。\n");
+    prefix.push_str("\n元の依頼:\n");
+    prefix.push_str(&scrub_then_bytes(
         input.original_request,
         MAX_EXCERPT_BYTES,
         scrub,
     ));
-    text.push_str("\n\n変更したファイル:\n");
-    let mut listed = 0usize;
-    for path in input.changed_paths.iter().take(MAX_CHANGED_FILES) {
-        if is_sensitive(input.root, path) {
-            continue;
-        }
-        text.push_str(&format!("- {path}\n"));
-        listed += 1;
-    }
-    if listed == 0 {
-        text.push_str("- (none)\n");
-    }
-    // Build the closing blocks first and reserve their length, so a full load of
-    // excerpts can never push the observed-command summary or the fixed
-    // instruction past the whole-request cap. The reserve is the pre-scrub
-    // length, an upper bound, so scrubbing afterward (which only shortens) leaves
-    // them intact. The final cut is still scrub-then-truncate at the same 16 KiB.
+
+    // Issue #1123: reserve the tail (the observed-command summary and the fixed
+    // instruction) by its POST-scrub byte length first, so a scrub that makes a
+    // value longer (for example an 8-byte value to a 10-byte marker) still
+    // leaves the tail intact instead of cutting it off. The changed-path list and
+    // the excerpts are then fitted into what remains, measured on the scrubbed
+    // text, and the whole request is still cut after its final scrub at the same
+    // 16 KiB cap.
     let summary = format!(
         "\n観測した成功したコマンドの要約: 成功した Bash は {} 件、最後に成功した編集以降は {} 件です。コマンドの本文は控えません。\n",
         input.successful_bash, input.successful_bash_since_edit
     );
     let instruction = "\nこの session で使えるのは Read だけです。Bash・build・test・workspace の script・書き込みは許されていないので、確かめられなかった点は「確かめていない」と明記してください。矛盾を観測した場合だけ、その根拠と再現手順を短く述べてください。助言だけを返してください。";
-    let reserved = summary.len() + instruction.len();
-    text.push_str("\n変更したファイルの抜粋:\n");
+    let suffix = scrub_text(&format!("{summary}{instruction}"), scrub);
+    let reserved = suffix.len();
+    // The scrubbed length of `candidate` must leave room for the whole tail.
+    let fits = |candidate: &str| {
+        scrub_text(candidate, scrub).len().saturating_add(reserved) <= MAX_REQUEST_BYTES
+    };
+
+    let mut head = prefix;
+    head.push_str("\n\n変更したファイル:\n");
+    let mut listed = 0usize;
     for path in input.changed_paths.iter().take(MAX_CHANGED_FILES) {
         if is_sensitive(input.root, path) {
             continue;
         }
-        if text.len().saturating_add(reserved) >= MAX_REQUEST_BYTES {
+        let entry = format!("- {path}\n");
+        if !fits(&format!("{head}{entry}")) {
             break;
+        }
+        head.push_str(&entry);
+        listed += 1;
+    }
+    if listed == 0 && fits(&format!("{head}- (none)\n")) {
+        head.push_str("- (none)\n");
+    }
+    head.push_str("\n変更したファイルの抜粋:\n");
+    for path in input.changed_paths.iter().take(MAX_CHANGED_FILES) {
+        if is_sensitive(input.root, path) {
+            continue;
         }
         if let Some(excerpt) = changed_excerpt(input.root, path, scrub) {
             let block = format!("--- {path}\n{excerpt}\n");
-            if text
-                .len()
-                .saturating_add(block.len())
-                .saturating_add(reserved)
-                > MAX_REQUEST_BYTES
-            {
+            if !fits(&format!("{head}{block}")) {
                 break;
             }
-            text.push_str(&block);
+            head.push_str(&block);
         }
     }
-    text.push_str(&summary);
-    text.push_str(instruction);
-    scrub_then_bytes(&text, MAX_REQUEST_BYTES, scrub)
+    head.push_str(&suffix);
+    scrub_then_bytes(&head, MAX_REQUEST_BYTES, scrub)
 }
 
 /// The bounded advisory. The model text and every check outcome are scrubbed
@@ -508,8 +513,9 @@ fn bound_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FRESH_MARKER, FreshInput, MAX_ADVISORY_CHARS, MAX_EXCERPT_BYTES, MAX_REQUEST_BYTES,
-        MAX_TOOL_CALLS, advisory_header, assemble_request, compose_advisory, restricted_registry,
+        FRESH_MARKER, FreshInput, MAX_ADVISORY_CHARS, MAX_CHANGED_FILES, MAX_EXCERPT_BYTES,
+        MAX_REQUEST_BYTES, MAX_TOOL_CALLS, advisory_header, assemble_request, compose_advisory,
+        restricted_registry,
     };
 
     fn tool_context() -> crate::tools::registry::ToolContext {
@@ -699,5 +705,99 @@ mod tests {
             text.trim_end().ends_with("助言だけを返してください。"),
             "{text}"
         );
+    }
+
+    /// Issue #1123 (i): 24 changed paths of ~800 bytes each — more than the whole
+    /// request holds — still leave the request within 16 KiB with both the Bash
+    /// summary and the fixed instruction present. The unbudgeted path list used
+    /// to push them past the cap.
+    #[test]
+    fn many_long_paths_keep_the_summary_and_the_instruction() {
+        let paths: Vec<String> = (0..MAX_CHANGED_FILES)
+            .map(|index| {
+                let base = format!("some/deep/dir{index:02}/file_{index:02}.rs");
+                format!("{base}{}", "p".repeat(800usize.saturating_sub(base.len())))
+            })
+            .collect();
+        let input = FreshInput {
+            original_request: "Review the changed files.",
+            changed_paths: &paths,
+            root: std::path::Path::new("/nonexistent"),
+            successful_bash: 4,
+            successful_bash_since_edit: 2,
+        };
+        let text = assemble_request(&input, None);
+        assert!(text.len() <= MAX_REQUEST_BYTES, "the cap is kept");
+        assert!(
+            text.contains("成功した Bash は 4 件"),
+            "the summary was cut"
+        );
+        assert!(
+            text.contains("最後に成功した編集以降は 2 件"),
+            "the summary was cut"
+        );
+        assert!(
+            text.contains("この session で使えるのは Read だけです。"),
+            "the fixed instruction was cut"
+        );
+        assert!(
+            text.trim_end().ends_with("助言だけを返してください。"),
+            "the request does not end with the fixed instruction"
+        );
+    }
+
+    /// Issue #1123 (ii): the changed-path list fits in 16 KiB only BEFORE the
+    /// scrub; scrubbing repeats of an 8-byte registered value into the 10-byte
+    /// `<redacted>` marker makes the list overflow. The tail must still survive,
+    /// and the value must not appear. Budgeting on the raw lengths cut the tail.
+    #[test]
+    fn a_lengthening_scrub_keeps_the_instruction_and_hides_the_value() {
+        const SECRET: &str = "abcd1234"; // 8 bytes -> "<redacted>" is 10 bytes.
+        let mut catalog = crate::sensitive_data::SecretCatalog::default();
+        catalog.register(SECRET);
+        let scrub = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+        assert_eq!(scrub.scrub_text(SECRET).len(), "<redacted>".len());
+
+        // Paths under /nonexistent read no excerpt, so only the path list and the
+        // tail count. Each component repeats the secret every 9 bytes so no two
+        // occurrences overlap; raw the list + tail fits, scrubbed it overflows.
+        let mut paths = Vec::new();
+        for index in 0..MAX_CHANGED_FILES {
+            let a = format!("a{index:02}_{}", secret_component(SECRET, 210));
+            let b = format!("b_{}", secret_component(SECRET, 210));
+            let c = format!("c_{}_{index:02}.txt", secret_component(SECRET, 200));
+            paths.push(format!("{a}/{b}/{c}"));
+        }
+        let input = FreshInput {
+            original_request: "Review the changed files.",
+            changed_paths: &paths,
+            root: std::path::Path::new("/nonexistent"),
+            successful_bash: 1,
+            successful_bash_since_edit: 0,
+        };
+        let text = assemble_request(&input, Some(&scrub));
+        assert!(text.len() <= MAX_REQUEST_BYTES, "the cap is kept");
+        assert!(!text.contains(SECRET), "the registered value leaked");
+        assert!(
+            text.contains("この session で使えるのは Read だけです。"),
+            "the fixed instruction was cut"
+        );
+        assert!(
+            text.contains("成功した Bash は 1 件"),
+            "the summary was cut"
+        );
+        assert!(
+            text.trim_end().ends_with("助言だけを返してください。"),
+            "the tail was cut"
+        );
+    }
+
+    /// A component of `length` bytes that repeats `secret` every 9 bytes, so no
+    /// two occurrences overlap and each grows by 2 bytes when scrubbed.
+    fn secret_component(secret: &str, length: usize) -> String {
+        let unit = format!("{secret}_");
+        let mut out = unit.repeat(length / unit.len() + 1);
+        out.truncate(length);
+        out
     }
 }
