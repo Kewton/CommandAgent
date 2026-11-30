@@ -153,6 +153,17 @@ line, and `preset.<name>.<key>`. Selecting a name that does not occur in any
 search path is also an error; CommandAgent does not silently use defaults for a
 missing named preset.
 
+### Missing built-in default model
+
+When neither `--model` nor a preset `model` is set, CommandAgent uses the
+built-in default model ID. If the Ollama server does not have that model,
+startup provider errors and `--doctor` report that the built-in default was
+used and tell you to run `ollama list`, pass an installed model with
+`commandagent --provider ollama --model "<id>"`, or set `model` in a
+`.commandagent/config.toml` preset. CommandAgent does not pull a model or pick
+one for you. An explicit `--model` or preset `model` keeps its existing
+`ollama pull <model>` guidance.
+
 ### The preset completeness trap
 
 Preset merging stops early once these 11 fields are present: `model`,
