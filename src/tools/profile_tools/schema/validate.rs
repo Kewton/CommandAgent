@@ -23,6 +23,9 @@ pub(crate) struct Violation {
     pub(crate) path: String,
     pub(crate) code: &'static str,
     pub(crate) detail: Option<SizeDetail>,
+    /// The path was longer than the bound, so only its prefix is kept and the
+    /// rest is no longer known (Issue #1129 review).
+    pub(crate) path_truncated: bool,
 }
 
 impl Violation {
@@ -31,6 +34,7 @@ impl Violation {
             path,
             code,
             detail: None,
+            path_truncated: false,
         }
     }
 
@@ -39,6 +43,7 @@ impl Violation {
             path,
             code,
             detail: Some(detail),
+            path_truncated: false,
         }
     }
 }
@@ -217,7 +222,12 @@ fn push(out: &mut Vec<Violation>, path: &str, code: &'static str) {
     // so a registered value that straddles the cut is never left as a fragment
     // (Issue #1129 review B1). The bound and the JSON encoding come after.
     let scrubbed = crate::sensitive_data::scrub_active(path);
-    out.push(Violation::new(truncate(&scrubbed).to_string(), code));
+    let mut violation = Violation::new(truncate(&scrubbed).to_string(), code);
+    // Say that the rest of the path is unknown: a later scope may register a value
+    // that this cut left as a fragment, so the send-time assembly must not trust
+    // the prefix (Issue #1129 review).
+    violation.path_truncated = scrubbed.len() > MAX_PATH_BYTES;
+    out.push(violation);
 }
 
 fn truncate(path: &str) -> &str {
@@ -238,10 +248,11 @@ pub(crate) fn diagnostic(stage: &str, violations: &[Violation]) -> RefusalDiagno
         violations
             .iter()
             .map(|violation| {
-                RefusalViolation::new(
+                RefusalViolation::with_path_state(
                     violation.code,
                     violation.path.clone(),
                     violation.detail.map(MeasuredSize::from_detail),
+                    violation.path_truncated,
                 )
             })
             .collect(),
@@ -293,7 +304,7 @@ pub(crate) fn restore_typed(
         if violation.get("code").and_then(Value::as_str) != Some(expected.code.as_str()) {
             return None;
         }
-        let path = bounded(&scrub_path(&expected.path));
+        let path = safe_path(expected, scrub_path);
         if violation.get("path").and_then(Value::as_str) != Some(path.as_str()) {
             return None;
         }
@@ -330,7 +341,7 @@ pub(crate) fn render_scrubbed(
         .violations
         .iter()
         .map(|violation| {
-            let path = bounded(&scrub_path(&violation.path));
+            let path = safe_path(violation, scrub_path);
             match violation.detail() {
                 Some(detail) => serde_json::json!({
                     "path": path,
@@ -345,9 +356,49 @@ pub(crate) fn render_scrubbed(
     serde_json::json!({"stage": diagnostic.stage, "violations": violations}).to_string()
 }
 
-fn bounded(path: &str) -> String {
-    truncate(path).to_string()
+/// The path to write at send time. A path cut at the bound is unverifiable, so it
+/// becomes a fixed marker; an intact path is scrubbed whole, and a scrub result
+/// that would still exceed the bound becomes the marker too (Issue #1129 review).
+pub(crate) fn safe_path(
+    violation: &RefusalViolation,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> String {
+    if violation.path_truncated {
+        return REDACTED_PATH.to_string();
+    }
+    let scrubbed = scrub_path(&violation.path);
+    if scrubbed.len() > MAX_PATH_BYTES {
+        REDACTED_PATH.to_string()
+    } else {
+        scrubbed
+    }
 }
+
+/// A copy of the typed refusal whose paths are safe to write at send time. It is
+/// used to rebuild a size-less refusal with today's scrub, in today's short or
+/// summary shape and under today's bound (Issue #1129 review).
+pub(crate) fn sanitized(
+    diagnostic: &RefusalDiagnostic,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> RefusalDiagnostic {
+    RefusalDiagnostic::new(
+        &diagnostic.stage,
+        diagnostic
+            .violations
+            .iter()
+            .map(|violation| {
+                RefusalViolation::with_path_state(
+                    &violation.code,
+                    safe_path(violation, scrub_path),
+                    violation.size,
+                    false,
+                )
+            })
+            .collect(),
+    )
+}
+
+const REDACTED_PATH: &str = "<redacted>";
 
 /// The refusal JSON that follows the first marker, with the text around it kept
 /// as it is. `content` is left unchanged when there is no marker or JSON.

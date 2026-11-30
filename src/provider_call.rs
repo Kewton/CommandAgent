@@ -999,19 +999,45 @@ fn restore_size_refusals(
             &scrub,
         ) {
             message.content = restored;
-        } else if redaction.is_some() && diagnostic.has_size() {
-            // Only a refusal with numbers to put back is rebuilt whole. A size-less
-            // refusal gets the same whole-path scrub before its bound at the
-            // receiving boundary, so its stored, bounded body is already safe and
-            // keeps today's summary (Issue #1129 review B1).
-            let data =
-                crate::tools::profile_tools::schema::validate::render_scrubbed(&diagnostic, &scrub);
-            message.content = crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_refusal(
-                message.name.as_deref().unwrap_or_default(),
-                &data,
-            );
+        } else if redaction.is_some() {
+            let name = message.name.as_deref().unwrap_or_default();
+            if diagnostic.has_size() {
+                // A refusal with numbers to put back is rebuilt whole.
+                let data = crate::tools::profile_tools::schema::validate::render_scrubbed(
+                    &diagnostic,
+                    &scrub,
+                );
+                message.content =
+                    crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_refusal(
+                        name, &data,
+                    );
+            } else {
+                // A size-less refusal keeps the short or summary shape and the
+                // history bound it had, with today's scrub and a fixed marker for
+                // any path that cannot be verified (Issue #1129 review).
+                message.content = rebuild_size_less_refusal(name, &diagnostic, &scrub);
+            }
         }
     }
+}
+
+/// Rebuild a size-less refusal with today's scrub and the same short or summary
+/// shape and history bound it was stored with (Issue #1129 review). It runs only
+/// when the stored body no longer matches the typed refusal or the current scope,
+/// such as a resumed session whose paths were saved before a value was registered.
+fn rebuild_size_less_refusal(
+    name: &str,
+    diagnostic: &crate::state::RefusalDiagnostic,
+    scrub: &dyn Fn(&str) -> String,
+) -> String {
+    let sanitized = crate::tools::profile_tools::schema::validate::sanitized(diagnostic, scrub);
+    let error = anyhow::Error::new(crate::tools::profile_tools::ToolRefusalError::new(
+        format!("extension_tool_rejected: `{name}`: {sanitized}"),
+        Some(sanitized),
+    ));
+    let feedback =
+        crate::minimal_loop::tool_feedback::recoverable_tool_feedback(name, &error, None);
+    crate::state::tool_history::history_content(Some(name), &feedback)
 }
 
 #[allow(clippy::too_many_arguments, reason = "borrowed call and trace inputs")]

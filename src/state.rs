@@ -100,14 +100,29 @@ pub struct RefusalViolation {
     pub(crate) code: String,
     pub(crate) path: String,
     pub(crate) size: Option<MeasuredSize>,
+    /// The path was cut at the path bound when this refusal was made, so the full
+    /// text it came from is no longer known (Issue #1129 review). The send-time
+    /// assembly treats it as unverifiable.
+    pub(crate) path_truncated: bool,
 }
 
 impl RefusalViolation {
+    #[cfg(test)]
     pub(crate) fn new(code: &str, path: String, size: Option<MeasuredSize>) -> Self {
+        Self::with_path_state(code, path, size, false)
+    }
+
+    pub(crate) fn with_path_state(
+        code: &str,
+        path: String,
+        size: Option<MeasuredSize>,
+        path_truncated: bool,
+    ) -> Self {
         Self {
             code: code.to_string(),
             path,
             size,
+            path_truncated,
         }
     }
 
@@ -182,22 +197,39 @@ impl std::fmt::Display for RefusalDiagnostic {
 
 impl std::error::Error for RefusalDiagnostic {}
 
+/// The saved form of a violation. The current form carries the path-truncation
+/// flag as a fourth element; the legacy form, written by the first revision of
+/// this field, has three. A legacy path cannot be checked for a cut, so it is
+/// treated as truncated (Issue #1129 review).
 #[derive(Serialize, Deserialize)]
-struct RefusalViolationWire(String, String, Option<MeasuredSize>);
+#[serde(untagged)]
+enum RefusalViolationWire {
+    WithPathState((String, String, Option<MeasuredSize>, bool)),
+    Legacy((String, String, Option<MeasuredSize>)),
+}
 
 impl From<RefusalViolationWire> for RefusalViolation {
     fn from(wire: RefusalViolationWire) -> Self {
-        Self {
-            code: wire.0,
-            path: wire.1,
-            size: wire.2,
+        match wire {
+            RefusalViolationWire::WithPathState((code, path, size, path_truncated)) => Self {
+                code,
+                path,
+                size,
+                path_truncated,
+            },
+            RefusalViolationWire::Legacy((code, path, size)) => Self {
+                code,
+                path,
+                size,
+                path_truncated: true,
+            },
         }
     }
 }
 
 impl From<RefusalViolation> for RefusalViolationWire {
     fn from(value: RefusalViolation) -> Self {
-        Self(value.code, value.path, value.size)
+        Self::WithPathState((value.code, value.path, value.size, value.path_truncated))
     }
 }
 
@@ -613,6 +645,22 @@ mod tests {
         assert!(validate_resume_id("../x").is_err());
         assert!(validate_resume_id("/tmp/x").is_err());
         assert!(validate_resume_id("abc-123").is_ok());
+    }
+
+    /// Issue #1129 review: a refusal saved before the path-state element existed
+    /// still loads. Its path cannot be checked for a cut, so it loads as truncated.
+    #[test]
+    fn a_legacy_typed_refusal_without_the_path_state_still_loads() {
+        let json = r#"{"role":"tool","content":"x","name":"T","tool_call_id":"c",
+            "tool_calls":[],
+            "measured_sizes":[{"count":513,"max":512,"unit":"elements","floor":true}],
+            "refusal":["received_native",[["too_many_elements","/",
+                {"count":513,"max":512,"unit":"elements","floor":true}]]]}"#;
+        let message: ConversationMessage = serde_json::from_str(json).unwrap();
+        let refusal = message.refusal.expect("the refusal loads");
+        assert_eq!(refusal.stage, "received_native");
+        assert!(refusal.violations[0].path_truncated);
+        assert_eq!(refusal.violations[0].detail().unwrap().measured, 513);
     }
 
     #[test]

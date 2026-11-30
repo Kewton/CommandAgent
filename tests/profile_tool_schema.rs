@@ -2642,6 +2642,100 @@ fn a_registered_quote_key_is_scrubbed_before_the_refusal_json_is_encoded() {
     set_current(None);
 }
 
+/// Issue #1129 review: a size-less refusal saved before a value was registered is
+/// rebuilt with the scope in force when the session resumes, so the value (quotes
+/// and backslashes included) never reaches the resumed request.
+#[test]
+fn a_resumed_size_less_refusal_scrubs_a_value_registered_after_it_was_saved() {
+    let _guard = lock();
+    set_current(None);
+    let secret = "quote\"back\\slash-SECRET1129".to_string();
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    store.save(&first).unwrap();
+
+    // A different scope registers the value only for the resumed run.
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(&first.id)
+        .unwrap();
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    set_current(None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = tool_message(&requests, 0);
+    assert!(!feedback.contains("SECRET1129"), "{feedback}");
+    assert!(!feedback.contains(&secret), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+}
+
+/// Issue #1129 review: a path cut at the bound before a value was registered is
+/// unverifiable, so a resumed size-less refusal does not send a fragment of that
+/// value as the path tail.
+#[test]
+fn a_resumed_size_less_refusal_does_not_send_a_cut_fragment_of_a_registered_value() {
+    let _guard = lock();
+    set_current(None);
+    let secret = format!("LEAKPRE1129{}", "z".repeat(200));
+    assert!(secret.len() + 1 > 128);
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    store.save(&first).unwrap();
+
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(&first.id)
+        .unwrap();
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    set_current(None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = tool_message(&requests, 0);
+    assert!(!feedback.contains("LEAKPRE1129"), "{feedback}");
+    assert!(!feedback.contains(&secret[..7]), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+}
+
 /// Issue #1098 review fix 4 (B3): a reply with 33 size refusals (each followed by a
 /// passing call) must keep every refusal's numbers. The old 32-entry cap dropped the
 /// first, so its phrase and size would vanish. Each refusal is a distinct byte count,
