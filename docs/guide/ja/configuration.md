@@ -179,6 +179,17 @@ plan_preset = "none"
 `preset.<name>.<key>` を示すエラーになります。探索パスのどこにもない名前を選んだ場合もエラーです。
 名前付き preset が見つからないときに暗黙で既定値を使うことはありません。
 
+### 組み込みの既定モデルが無いとき
+
+`--model` も preset の `model` も設定されていない場合、CommandAgent は組み込みの
+既定モデル ID を使います。Ollama サーバーにそのモデルが無いとき、起動時の provider
+エラーと `--doctor` は、組み込みの既定モデルが使われたことを報告し、`ollama list` で
+手元のモデルを確認すること、`commandagent --provider ollama --model "<id>"` で導入済みの
+モデルを指定すること、または `.commandagent/config.toml` の preset で `model` を設定する
+ことを案内します。CommandAgent はモデルを自動で pull せず、代わりのモデルも選びません。
+明示した `--model` または preset の `model` では、従来の `ollama pull <model>` の案内を
+維持します。
+
 ### Preset の完全性の罠
 
 preset のマージは、`model`、`provider`、`planner_model`、`planner_provider`、

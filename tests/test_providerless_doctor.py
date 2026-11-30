@@ -113,6 +113,50 @@ def mock_stop(wait_sec: int = 20) -> str:
     )
 
 
+# An Ollama /api/tags stand-in that answers once with an empty model list. It
+# lets a doctor case reach the "configured model is absent" path without a real
+# provider. The port is OS-assigned and announced on fd 3 after listen.
+HTTP_MOCK_SOURCE = """
+import os, signal, socket, sys
+
+def stop(*_):
+    raise SystemExit
+
+signal.signal(signal.SIGTERM, stop)
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(4)
+server.settimeout(float(sys.argv[1]))
+print(server.getsockname()[1], os.getpid(), flush=True)
+try:
+    conn, _ = server.accept()
+    conn.recv(4096)
+    body = b"{\\"models\\":[]}"
+    conn.sendall(
+        b"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n"
+        + b"Content-Length: "
+        + str(len(body)).encode()
+        + b"\\r\\nConnection: close\\r\\n\\r\\n"
+        + body
+    )
+    conn.close()
+    print("hit", flush=True)
+except (SystemExit, socket.timeout):
+    pass
+finally:
+    print("hits=1", flush=True)
+"""
+assert "'" not in HTTP_MOCK_SOURCE
+
+
+def http_mock_start(deadline_sec: int = 30, ready_sec: int = 20) -> str:
+    """Start the empty-tags mock on fd 3 and read its ready line into PORT and MPID."""
+    return (
+        f"exec 3< <(python3 -I -c '{HTTP_MOCK_SOURCE}' {deadline_sec})\n"
+        f"read -r -t {ready_sec} -u 3 PORT MPID || {{ echo MOCK_NOT_READY; exit 1; }}\n"
+    )
+
+
 # ----------------------------------------------------------------- fixtures
 
 
@@ -334,6 +378,47 @@ def test_mock_stops_by_itself_at_its_deadline(
     )
     result = harness.run_case(
         mock_case(command, stdout_contains=["hits=0"]), binary, guard, case_path
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_missing_built_in_default_model_doctor_reports_ollama_list_guidance(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    command = "\n".join(
+        [
+            http_mock_start(),
+            '"$BIN" --doctor --ollama-host "http://127.0.0.1:$PORT" '
+            '</dev/null >"$T/doctor.out" 2>&1',
+            "rc=$?",
+            "read -r -t 20 -u 3 HIT || echo MOCK_NO_HIT",
+            'kill -TERM "$MPID" 2>/dev/null || true',
+            "read -r -t 20 -u 3 _ || true",
+            'cat "$T/doctor.out"',
+            "exit $rc",
+        ]
+    )
+    result = harness.run_case(
+        mock_case(
+            command,
+            exit_code=1,
+            stdout_contains=[
+                "built-in default",
+                "ollama list",
+                "commandagent --provider ollama --model",
+                ".commandagent/config.toml",
+            ],
+            must_not_contain=[
+                "MOCK_NOT_READY",
+                "MOCK_NO_HIT",
+                "MOCK_NO_REPORT",
+                "ollama pull",
+            ],
+        ),
+        binary,
+        guard,
+        case_path,
     )
     assert result.passed, result.failures + [result.stdout, result.stderr]
     assert not result.leaked_processes

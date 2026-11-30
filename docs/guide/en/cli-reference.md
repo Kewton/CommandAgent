@@ -224,6 +224,15 @@ See [Configuration](configuration.md) for the exact per-field layers.
 | `chat_retries` | `1` retry after the first attempt |
 | `context_budget` | `65536` |
 
+### Missing built-in default model
+
+If neither `--model` nor a preset `model` supplies a model, the built-in default
+is used. When that model is absent from the Ollama host, a provider error or
+`--doctor` reports it and points to `ollama list`, `commandagent --provider
+ollama --model "<id>"`, and a preset `model` in `.commandagent/config.toml`
+instead of asking you to pull the tag you never chose. See
+[Configuration](configuration.md#missing-built-in-default-model).
+
 ### Conflicts and combinations
 
 - `--footer` and `--no-footer` are a Clap-level conflict and cannot be used
