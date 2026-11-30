@@ -157,6 +157,15 @@ context budget、timeout、profile、footer、stream などは `Config::from_cli
 | `chat_retries` | 最初の試行後に `1` 回再試行 |
 | `context_budget` | `65536` |
 
+### 組み込みの既定モデルが無いとき
+
+`--model` も preset の `model` も指定しない場合、組み込みの既定モデルが使われます。
+そのモデルが Ollama ホストに無いとき、provider エラーや `--doctor` はそれを報告し、
+自分で選んでいないタグの pull を求める代わりに、`ollama list`、
+`commandagent --provider ollama --model "<id>"`、`.commandagent/config.toml` の
+preset の `model` を案内します。詳細は
+[設定](configuration.md#組み込みの既定モデルが無いとき)を参照してください。
+
 ### 排他関係と組み合わせ
 
 - `--footer` と `--no-footer` は Clap レベルで排他であり、同時に使えません。

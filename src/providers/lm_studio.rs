@@ -71,6 +71,11 @@ pub struct LmStudioClient {
     /// The preset's `openrouter_provider`, fixed at construction for generic
     /// roles only (Issue #939); `None` sends and records nothing new.
     openrouter_routing: Option<ClientRouting>,
+    /// Issue #1143: this client sends as the generic `openai-compatible`
+    /// `ProviderRole::Classifier` on Chat Completions and the preset declared
+    /// `classifier_disable_thinking = true`. Off everywhere else, and an off
+    /// client's body and `provider_request` event stay as they were.
+    classifier_disable_thinking: bool,
     /// Whether this client records and replays the provider's reasoning blocks
     /// (Issue #1103). Snapshot of `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY`,
     /// and only ever true for the generic `openai-compatible` transport.
@@ -104,6 +109,10 @@ impl fmt::Debug for LmStudioClient {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("provider_role", &self.provider_role)
             .field("openrouter_routing", &self.openrouter_routing)
+            .field(
+                "classifier_disable_thinking",
+                &self.classifier_disable_thinking,
+            )
             .field("replay_reasoning", &self.replay_reasoning)
             .field("transport_streaming", &self.transport_streaming)
             .finish_non_exhaustive()
@@ -202,6 +211,13 @@ impl LmStudioClient {
         .and_then(|client| {
             let mut client = client.with_reasoning_effort(reasoning_effort, role);
             client.openrouter_routing = ClientRouting::for_role(compatible, role);
+            // Issue #1143: disabling thinking is opt-in and only for the generic
+            // `openai-compatible` Classifier on Chat Completions, so a thinking
+            // model's reply is not cut off before its JSON. An omitted
+            // `reasoning_effort` is what makes that safe: the two are
+            // contradictory, so that Classifier sends none.
+            client = client
+                .with_classifier_disable_thinking(compatible.classifier_disable_thinking, role);
             // Issue #1103: only the generic `openai-compatible` transport replays
             // reasoning, and only when the opt-in setting is on.
             client.replay_reasoning = super::reasoning_replay::enabled_from_process_env();
@@ -240,6 +256,25 @@ impl LmStudioClient {
     ) -> Self {
         self.reasoning_effort = reasoning_effort;
         self.provider_role = role;
+        self
+    }
+
+    /// Issue #1143: have a generic `openai-compatible` Classifier on Chat Completions send
+    /// the fixed `"chat_template_kwargs": {"enable_thinking": false}` and no
+    /// `reasoning_effort`. `from_openai_compatible_env` fixes it from the preset; a client left
+    /// alone, or any other role, transport, or API, sends nothing new.
+    pub fn with_classifier_disable_thinking(
+        mut self,
+        disable_thinking: bool,
+        role: ProviderRole,
+    ) -> Self {
+        self.classifier_disable_thinking = self.kind == CompatibleKind::Generic
+            && role == ProviderRole::Classifier
+            && self.api == OpenAiApi::ChatCompletions
+            && disable_thinking;
+        if self.classifier_disable_thinking {
+            self.reasoning_effort = None;
+        }
         self
     }
 
@@ -335,6 +370,7 @@ impl LmStudioClient {
             reasoning_effort: None,
             provider_role: ProviderRole::Executor,
             openrouter_routing: None,
+            classifier_disable_thinking: false,
             replay_reasoning: false,
             run_budget: None,
             reasoning_carry: None,
@@ -381,6 +417,9 @@ impl LmStudioClient {
             ),
         };
         let body = self.route(body)?;
+        // Issue #1143: only an enabled generic Classifier adds the fixed thinking
+        // control; every other client's body is the one built above.
+        let body = self.with_classifier_thinking_disabled(body)?;
         // Issue #1103: a call starts with no carry, so nothing from an earlier
         // call can be read for this one's reply.
         self.reasoning_carry = None;
@@ -397,16 +436,29 @@ impl LmStudioClient {
             .iter()
             .map(|message| message.reasoning_unsaved_blocks)
             .sum::<usize>();
+        // Only a client that replays says anything, so an off client's
+        // request event is as it was; a replaying one always carries both
+        // pairs (count and types) even at zero. Issue #1143 adds one boolean,
+        // and only when this Classifier actually disabled thinking.
+        let mut additions = self
+            .replay_reasoning
+            .then(|| send_drop.send_additions(unsaved));
+        // Issue #1143 records the item only on a turn that can leave. A wallet
+        // refuses `chat_template_kwargs` before any send (it is outside the wallet's
+        // admitted keys), so that turn sends nothing and must not claim it did.
+        if self.classifier_thinking_disabled_and_admitted() {
+            additions.get_or_insert_default().insert(
+                crate::config::compatible_classifier_thinking::CLASSIFIER_THINKING_DISABLED_EVENT_KEY
+                    .to_string(),
+                json!(true),
+            );
+        }
         self.emit_request_with_additions(
             model,
             "chat_completions",
             tools,
             native_tools_enabled,
-            // Only a client that replays says anything, so an off client's
-            // request event is as it was; a replaying one always carries both
-            // pairs (count and types) even at zero.
-            self.replay_reasoning
-                .then(|| send_drop.send_additions(unsaved)),
+            additions,
         );
         let (body, attempt) = self.post_json(
             "/v1/chat/completions",
@@ -563,6 +615,37 @@ impl LmStudioClient {
             Some(routing) => routing.apply(body),
             None => Ok(body),
         }
+    }
+
+    /// Issue #1143: whether this turn carries the thinking control and can actually
+    /// leave. A run wallet never admits `chat_template_kwargs` (outside its accepted
+    /// keys) and refuses the send before any POST, so such a turn records nothing.
+    fn classifier_thinking_disabled_and_admitted(&self) -> bool {
+        self.classifier_disable_thinking && self.run_budget.is_none()
+    }
+
+    /// Issue #1143: add the fixed `"chat_template_kwargs": {"enable_thinking": false}`
+    /// to an enabled generic Classifier's body, and to nothing else. An existing
+    /// `chat_template_kwargs` is a conflict, never merged, and the send is refused.
+    fn with_classifier_thinking_disabled(&self, mut body: Value) -> anyhow::Result<Value> {
+        if !self.classifier_disable_thinking {
+            return Ok(body);
+        }
+        let Some(object) = body.as_object_mut() else {
+            anyhow::bail!(
+                "classifier_disable_thinking can only be added to a JSON object request body"
+            );
+        };
+        if object.contains_key("chat_template_kwargs") {
+            anyhow::bail!(
+                "classifier_disable_thinking conflicts with a chat_template_kwargs key already in the request body; nothing was sent"
+            );
+        }
+        object.insert(
+            "chat_template_kwargs".to_string(),
+            json!({ "enable_thinking": false }),
+        );
+        Ok(body)
     }
 
     fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
@@ -1757,6 +1840,51 @@ mod run_budget_tests {
             config
         }
 
+        /// A config whose `[preset.thinking1143]` declares `classifier_disable_thinking`
+        /// as `setting`, with every role on the generic `openai-compatible` transport.
+        fn config_for_thinking(&self, url: &str, setting: &str) -> Config {
+            let directory = self.workspace.join(".commandagent");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("config.toml"),
+                format!(
+                    "[preset.thinking1143]\nprovider = \"openai-compatible\"\nclassifier_disable_thinking = {setting}\n"
+                ),
+            )
+            .unwrap();
+            let parsed = crate::provider_cli::parse_from([
+                "commandagent",
+                "--cwd",
+                self.workspace.to_str().unwrap(),
+                "--state-dir",
+                self.base.join("state").to_str().unwrap(),
+                "--model",
+                "m-1",
+                "--base-url",
+                url,
+                "--preset",
+                "thinking1143",
+                "--chat-timeout-secs",
+                "30",
+            ])
+            .unwrap();
+            let mut config =
+                Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                    .unwrap();
+            config.eval_events_path = None;
+            config.num_predict = 50;
+            config.chat_retries = 0;
+            config
+        }
+
+        /// A Classifier client under no wallet whose events go to `events`. Exercises the
+        /// `--model-probe` path: the factory builds a fresh Classifier from the config.
+        fn classifier_client(&self, config: &Config, events: Option<PathBuf>) -> LmStudioClient {
+            LmStudioClient::from_openai_compatible_env(config, ProviderRole::Classifier)
+                .unwrap()
+                .with_events_path_for_test(events)
+        }
+
         /// The client the factory makes, with the effort the policy wants: the factory takes it
         /// from this process's environment, which a test in this process leaves alone.
         fn client_of(&self, config: &Config) -> LmStudioClient {
@@ -2496,6 +2624,202 @@ mod run_budget_tests {
             }
         }
         assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_enabled_generic_classifier_adds_only_the_fixed_thinking_control() {
+        let world = World::new();
+        let events = world.workspace.join("classifier-thinking-events.jsonl");
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let config = world.config_for_thinking(&fake.url(), "true");
+        let mut client = world.classifier_client(&config, Some(events.clone()));
+        let outcome = world.say_hello(&mut client);
+        let received = fake.finish();
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(
+            body["max_tokens"],
+            json!(50),
+            "the request budget stays applied"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "no contradictory reasoning_effort: {body}"
+        );
+
+        let events = std::fs::read_to_string(&events).unwrap_or_default();
+        let request = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["event"] == "provider_request")
+            .expect("a provider_request event");
+        assert_eq!(request["classifier_thinking_disabled"], json!(true));
+    }
+
+    /// The issue's negative half: every other role, and the default off value, send the
+    /// body and `provider_request` event they sent before. Both are compared byte for byte.
+    #[test]
+    fn off_or_other_roles_keep_the_body_and_request_event_as_they_were() {
+        let reference = openai_chat_completions::build_lm_studio_request_with_effort(
+            "m-1",
+            &[ConversationMessage::user("hello-976")],
+            &[],
+            false,
+            50,
+            "low",
+        );
+        let reference = serde_json::to_vec(&reference).unwrap();
+
+        for (setting, role) in [
+            ("false", ProviderRole::Classifier),
+            ("true", ProviderRole::Executor),
+            ("true", ProviderRole::Planner),
+        ] {
+            let world = World::new();
+            let events = world.workspace.join("off-events.jsonl");
+            let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+            let config = world.config_for_thinking(&fake.url(), setting);
+            let mut client = LmStudioClient::from_openai_compatible_env(&config, role)
+                .unwrap()
+                .with_reasoning_effort(Some("low"), role)
+                .with_events_path_for_test(Some(events.clone()));
+            let outcome = world.say_hello(&mut client);
+            let received = fake.finish();
+            assert!(outcome.is_ok(), "{setting} {role:?}: {outcome:?}");
+            assert_eq!(received[0].body, reference, "{setting} {role:?}");
+            let events = std::fs::read_to_string(&events).unwrap_or_default();
+            let request = events
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["event"] == "provider_request")
+                .expect("a provider_request event");
+            assert_eq!(
+                request.get("classifier_thinking_disabled"),
+                None,
+                "{setting} {role:?} must record no classifier_thinking_disabled: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_classifier_thinking_control_is_not_put_on_lm_studio_or_responses() {
+        use crate::config::OpenAiApi;
+        for (api, label) in [
+            (OpenAiApi::ChatCompletions, "lm-studio"),
+            (OpenAiApi::Responses, "openai-compatible responses"),
+        ] {
+            let client = if api == OpenAiApi::ChatCompletions {
+                LmStudioClient::new("http://127.0.0.1:9".to_string(), None, 2, 128, 0, api, None)
+                    .unwrap()
+            } else {
+                LmStudioClient::new_openai_compatible(
+                    "http://127.0.0.1:9/v1".to_string(),
+                    None,
+                    None,
+                    2,
+                    128,
+                    0,
+                    api,
+                    None,
+                )
+                .unwrap()
+            };
+            let client = client.with_classifier_disable_thinking(true, ProviderRole::Classifier);
+            assert!(!client.classifier_disable_thinking, "{label}");
+        }
+    }
+
+    /// Desired behavior, not reachable from a preset: the bare struct literal lets us
+    /// force `true` under a wallet, where `chat_template_kwargs` is not a `WIRE_KEYS`
+    /// member, so the send is refused honestly instead of being sent with the flag dropped.
+    /// The refused turn sends nothing, so its `provider_request` must not claim the item.
+    #[test]
+    fn a_wallet_refuses_the_thinking_control_it_cannot_admit() {
+        let world = World::new();
+        let events = world.workspace.join("wallet-thinking-events.jsonl");
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let mut config = world.config_for_thinking(&fake.url(), "true");
+        config.field_sources.run_budget = Some(world.handle.clone());
+        let mut client = world
+            .classifier_client(&config, Some(events.clone()))
+            .with_classifier_disable_thinking(true, ProviderRole::Classifier);
+        let refused = world.say_hello(&mut client).unwrap_err();
+        assert_eq!(
+            budget_refusal(&refused),
+            Some(BudgetRefusal::BodyNotAdmitted)
+        );
+        assert_eq!(fake.finish().len(), 0, "nothing reached the endpoint");
+        let claiming = std::fs::read_to_string(&events)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| {
+                event["event"] == "provider_request"
+                    && event.get("classifier_thinking_disabled").is_some()
+            })
+            .count();
+        assert_eq!(
+            claiming, 0,
+            "a refused turn must not record classifier_thinking_disabled"
+        );
+    }
+
+    /// The `--model-probe` and REPL `ambiguity.rs` paths both go through
+    /// `ProviderCallOverrides::classifier`, which raises a fresh Classifier and caps
+    /// `num_predict` at 64. This runs that path end to end: the request carries the
+    /// fixed thinking control, `max_tokens: 64`, no `reasoning_effort`, and the
+    /// `provider_request` event says so.
+    #[test]
+    fn the_classifier_override_path_carries_the_thinking_control_at_the_64_cap() {
+        let world = World::new();
+        let events = world.workspace.join("override-events.jsonl");
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let mut config = world.config_for_thinking(&fake.url(), "true");
+        config.eval_events_path = Some(events.clone());
+        config.num_predict = 4_096;
+        let mut client = LmStudioClient::from_openai_compatible_env(&config, ProviderRole::Planner)
+            .unwrap()
+            .with_events_path_for_test(Some(events.clone()));
+        let outcome = crate::provider_call::chat_with_cancel_and_response_limit_and_overrides(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::PlannerStep,
+                model: "m-1",
+                messages: &[ConversationMessage::user("hello-1143")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            16 * 1024,
+            crate::provider_call::ProviderCallOverrides::classifier(&config),
+        );
+        let received = fake.finish();
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(body["max_tokens"], json!(64), "the classifier cap is 64");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "no reasoning_effort under the cap: {body}"
+        );
+        let events = std::fs::read_to_string(&events).unwrap_or_default();
+        let request = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["event"] == "provider_request")
+            .expect("a provider_request event");
+        assert_eq!(request["classifier_thinking_disabled"], json!(true));
     }
 
     /// The purpose on the record is the role of the client that sent, as the file has it.

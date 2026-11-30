@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::config::{Config, OllamaThink, Provider};
 use crate::eval_events;
+use crate::providers::guidance::default_model;
 use crate::providers::streaming::CancelToken;
 use crate::providers::usage_observation::CacheWriteObservation;
 use crate::providers::{AssistantReply, ChatClient, ProviderResponseMetadata, ResponseTiming};
@@ -538,6 +539,7 @@ where
         scrub_conversation(context, &mut messages);
         scrub_tool_specs(context, &mut tools);
     }
+    restore_size_refusals(&mut messages, redaction.as_ref());
     if let Err(error) = crate::tools::profile_tools::schema::invocation::check_send(
         &tools,
         overrides.map(|_| worker_client.as_ref()),
@@ -790,6 +792,7 @@ where
                     reasoning,
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
+                let result = apply_default_model_guidance(config, scope, &model, overrides, result);
                 let response = response.filter(|_| result.is_ok());
                 // Only a reply that survived both the limit and its own parse
                 // keeps the reasoning of this call; a failed or cut turn lends
@@ -993,6 +996,69 @@ fn scrub_tool_specs(context: &crate::sensitive_data::RedactionContext, tools: &m
     }
 }
 
+/// Rebuild a size refusal's model-facing phrase and `size` from the typed refusal
+/// the host put on the tool message, after the scrub (Issue #1098, Issue #1129).
+/// Only a message that carries that field is touched, so an ordinary output that
+/// copies a refusal's shape is scrubbed as before. When a registered value changed
+/// the marker or the structure, the refusal is built from the typed data alone.
+fn restore_size_refusals(
+    messages: &mut [ConversationMessage],
+    redaction: Option<&crate::sensitive_data::RedactionContext>,
+) {
+    for message in messages {
+        let Some(diagnostic) = message.refusal.clone() else {
+            continue;
+        };
+        let scrub = |path: &str| {
+            redaction.map_or_else(|| path.to_string(), |context| context.scrub_text(path))
+        };
+        if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
+            &message.content,
+            &diagnostic,
+            &scrub,
+        ) {
+            message.content = restored;
+        } else if redaction.is_some() {
+            let name = message.name.as_deref().unwrap_or_default();
+            if diagnostic.has_size() {
+                // A refusal with numbers to put back is rebuilt whole.
+                let data = crate::tools::profile_tools::schema::validate::render_scrubbed(
+                    &diagnostic,
+                    &scrub,
+                );
+                message.content =
+                    crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_refusal(
+                        name, &data,
+                    );
+            } else {
+                // A size-less refusal keeps the short or summary shape and the
+                // history bound it had, with today's scrub and a fixed marker for
+                // any path that cannot be verified (Issue #1129 review).
+                message.content = rebuild_size_less_refusal(name, &diagnostic, &scrub);
+            }
+        }
+    }
+}
+
+/// Rebuild a size-less refusal with today's scrub and the same short or summary
+/// shape and history bound it was stored with (Issue #1129 review). It runs only
+/// when the stored body no longer matches the typed refusal or the current scope,
+/// such as a resumed session whose paths were saved before a value was registered.
+fn rebuild_size_less_refusal(
+    name: &str,
+    diagnostic: &crate::state::RefusalDiagnostic,
+    scrub: &dyn Fn(&str) -> String,
+) -> String {
+    let sanitized = crate::tools::profile_tools::schema::validate::sanitized(diagnostic, scrub);
+    let error = anyhow::Error::new(crate::tools::profile_tools::ToolRefusalError::new(
+        format!("extension_tool_rejected: `{name}`: {sanitized}"),
+        Some(sanitized),
+    ));
+    let feedback =
+        crate::minimal_loop::tool_feedback::recoverable_tool_feedback(name, &error, None);
+    crate::state::tool_history::history_content(Some(name), &feedback)
+}
+
 #[allow(clippy::too_many_arguments, reason = "borrowed call and trace inputs")]
 fn record_provider_trace(
     config: &Config,
@@ -1004,12 +1070,27 @@ fn record_provider_trace(
     native_tools_enabled: bool,
     result: &anyhow::Result<AssistantReply>,
 ) {
+    if !crate::run_trace::enabled() {
+        return;
+    }
+    // The run trace's request shape is fixed (`commandagent.run-trace/v1`) and
+    // predates the typed refusal. Project each message back to the fields it had,
+    // so the trace keeps the same keys; the session file keeps the new one
+    // (Issue #1129 review B2).
+    let messages = messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            message.refusal = None;
+            message
+        })
+        .collect::<Vec<_>>();
     if let Err(error) = crate::run_trace::record_provider_exchange(
         config.eval_events_path.as_deref(),
         scope.as_str(),
         provider,
         model,
-        messages,
+        &messages,
         tools,
         native_tools_enabled,
         result,
@@ -1056,6 +1137,65 @@ fn enforce_response_limit(
         ));
     }
     Ok(reply)
+}
+
+/// Whether the call's model came from the built-in default, traced through the
+/// role whose model it actually sent. A call with overrides is the classifier
+/// role even when its scope is a planner step, so the classifier's own source
+/// decides and only an inherited classifier traces the planner (and the
+/// executor). Only the configuration source is read here; whether the error is
+/// an Ollama model-not-found is decided by the guidance leaf.
+fn model_uses_builtin_default(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+) -> bool {
+    if overrides.is_some() {
+        model == config.classifier_model
+            && default_model::classifier_uses_builtin_default(
+                &config.field_sources.classifier_model,
+                &config.classifier_model,
+                config.classifier_provider,
+                &config.field_sources.planner_model,
+                &config.planner_model,
+                config.planner_provider,
+                &config.field_sources.model,
+                &config.model,
+                config.provider,
+            )
+    } else if scope.is_planner() {
+        default_model::planner_uses_builtin_default(
+            &config.field_sources.planner_model,
+            &config.planner_model,
+            config.planner_provider,
+            &config.field_sources.model,
+            &config.model,
+            config.provider,
+        )
+    } else {
+        model == config.model
+            && default_model::uses_builtin_default(&config.field_sources.model, &config.model)
+    }
+}
+
+fn apply_default_model_guidance(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+    result: anyhow::Result<AssistantReply>,
+) -> anyhow::Result<AssistantReply> {
+    match result {
+        Ok(reply) => Ok(reply),
+        Err(error) => {
+            if model_uses_builtin_default(config, scope, model, overrides) {
+                Err(default_model::rewrite_ollama_model_not_found(error, model))
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 pub fn is_aborted_by_user(error: &str) -> bool {
@@ -1959,6 +2099,189 @@ mod tests {
         assert_eq!(provider_turn(&events_path)["think"], "omitted");
     }
 
+    fn ollama_not_found(model: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "Ollama request failed: HTTP 404 Not Found\nHint: Model `{model}` was not found. Run `ollama pull {model}`, then run `commandagent --doctor`."
+        )
+    }
+
+    #[test]
+    fn default_source_rewrites_the_missing_model_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+
+        let result = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            None,
+            Err(ollama_not_found(&config.model)),
+        );
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+    }
+
+    #[test]
+    fn explicit_same_id_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "flag".to_string();
+
+        let result = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            None,
+            Err(ollama_not_found(&config.model)),
+        );
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    #[test]
+    fn inherited_planner_follows_the_executor_source() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "default".to_string();
+        config.field_sources.model = "preset:same".to_string();
+
+        let explicit = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.planner_model,
+            None,
+            Err(ollama_not_found(&config.planner_model)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(explicit.contains("ollama pull"), "{explicit}");
+        assert!(!explicit.contains("built-in default"), "{explicit}");
+
+        config.field_sources.model = "default".to_string();
+        let inherited = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.planner_model,
+            None,
+            Err(ollama_not_found(&config.planner_model)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(inherited.contains("built-in default"), "{inherited}");
+        assert!(!inherited.contains("ollama pull"), "{inherited}");
+    }
+
+    fn classifier_overrides(config: &Config) -> Option<ProviderCallOverrides> {
+        Some(ProviderCallOverrides::classifier(config))
+    }
+
+    #[test]
+    fn classifier_explicit_same_id_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.classifier_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.classifier_model = "preset:same".to_string();
+        config.planner_model = "planner".to_string();
+        config.field_sources.planner_model = "default".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    #[test]
+    fn classifier_explicit_different_id_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.classifier_model = "classifier:latest".to_string();
+        config.field_sources.classifier_model = "preset:fast".to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "default".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    #[test]
+    fn inherited_classifier_with_missing_default_gets_the_guidance() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "default".to_string();
+        config.classifier_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.classifier_model = "default:planner".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+    }
+
+    #[test]
+    fn inherited_classifier_with_explicit_planner_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "flag".to_string();
+        config.classifier_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.classifier_model = "default:planner".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
     #[test]
     fn classifier_ollama_call_forces_think_false_and_caps_num_predict() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -2542,6 +2865,70 @@ mod tests {
         assert!(traces[0].contains("\"scope\": \"executor\""));
         assert!(traces[0].contains("/Users/<user>/project"));
         assert!(!traces[0].contains("sk-test-secret"));
+    }
+
+    /// Issue #1129 review B2: the run trace's request messages keep exactly the
+    /// keys the base shape had, even when the message carries a typed refusal. The
+    /// session file keeps the new field; only the trace projection drops it.
+    #[test]
+    fn provider_trace_request_messages_keep_the_base_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let events_path = tmp.path().join("run/events.jsonl");
+        std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+        let mut config = crate::tools::profile_tools::effects::config_for_test(tmp.path());
+        config.eval_events_path = Some(events_path);
+        let _trace = crate::run_trace::install(true);
+        let diagnostic = crate::state::RefusalDiagnostic::new(
+            "received_native",
+            vec![crate::state::RefusalViolation::new(
+                "too_many_elements",
+                "/".to_string(),
+                Some(crate::state::MeasuredSize::from_detail(
+                    crate::tools::profile_tools::schema::SizeDetail::floor(513, 512, "elements"),
+                )),
+            )],
+        );
+        let message = ConversationMessage::tool_refusal(
+            "SubmitConfig",
+            Some("call-1"),
+            "profile_tool_refused: schema_violation: {}",
+            diagnostic,
+        );
+        record_provider_trace(
+            &config,
+            ProviderCallScope::Executor,
+            "trace-model",
+            "trace-model",
+            &[message],
+            &[],
+            false,
+            &Ok(AssistantReply::text("done")),
+        );
+        let traces = std::fs::read_dir(tmp.path().join("run/trace"))
+            .unwrap()
+            .flatten()
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        let document: serde_json::Value = serde_json::from_str(&traces[0]).unwrap();
+        let keys = document["request"]["messages"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = [
+            "content",
+            "measured_sizes",
+            "name",
+            "role",
+            "tool_call_id",
+            "tool_calls",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys, expected, "{}", traces[0]);
     }
 
     #[test]

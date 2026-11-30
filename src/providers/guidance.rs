@@ -1,5 +1,7 @@
 use crate::config::Provider;
 
+pub(crate) mod default_model;
+
 pub(crate) fn connection_error(
     provider: Provider,
     endpoint: &str,

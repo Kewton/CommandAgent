@@ -29,7 +29,7 @@ use super::schema::invocation::SchemaGuard;
 use super::secret_output::SecretForms;
 use super::selection::DeclaredTool;
 use super::stage_attempts::with_attempts;
-use super::{ProfileToolRefusal, RefusalKind};
+use super::{ProfileToolRefusal, RefusalKind, ToolRefusalError};
 use crate::config::{Action, Config, OpenAiCompatibleConfig};
 use crate::eval_events;
 use crate::mode::ExecutionMode;
@@ -645,15 +645,20 @@ impl ProposalTool {
                 }
                 if error.kind == RefusalKind::SchemaViolation {
                     // A stage's call takes as many of these as its limits allow, and then the
-                    // run ends (Issue #998).
+                    // run ends (Issue #998). The model gets no size history here.
                     if let Some(stage) = self.stage.get()
                         && stage
                             .note_schema_refusal(&self.tool_id, context.eval_events_path.as_deref())
                     {
                         return Err(stage_ended(SCHEMA_REFUSAL_LIMIT).into());
                     }
-                    // A model can correct an argument, so this goes back to it as data.
-                    anyhow::bail!("extension_tool_rejected: `{}`: {error}", self.name());
+                    // A model can correct an argument, so this goes back to it as data,
+                    // with the typed diagnostic the validator made (Issue #1129).
+                    return Err(ToolRefusalError::new(
+                        format!("extension_tool_rejected: `{}`: {error}", self.name()),
+                        notes.model.take(),
+                    )
+                    .into());
                 }
                 Err(error.into())
             }
@@ -669,7 +674,7 @@ impl ProposalTool {
         notes: &mut RunNotes,
     ) -> Result<String, ProfileToolRefusal> {
         self.judge_now(context, STAGE_PROCESS)?;
-        self.check_arguments(arguments)?;
+        self.check_arguments(arguments, notes)?;
         self.verify_pins(STAGE_PROCESS)?;
         let secrets = self.secret_forms(context)?;
         if is_cancelled() {
@@ -1147,15 +1152,32 @@ impl ProposalTool {
         )
     }
 
-    fn check_arguments(&self, arguments: &Value) -> Result<(), ProfileToolRefusal> {
-        let as_refusal = |error: anyhow::Error| match error.downcast::<ProfileToolRefusal>() {
-            Ok(refused) => refused,
-            Err(other) => refusal(RefusalKind::SchemaViolation, other.to_string()),
+    fn check_arguments(
+        &self,
+        arguments: &Value,
+        notes: &mut RunNotes,
+    ) -> Result<(), ProfileToolRefusal> {
+        let as_refusal = |error: anyhow::Error, notes: &mut RunNotes| {
+            match error.downcast::<crate::state::RefusalDiagnostic>() {
+                // The host's own typed refusal: keep it for the tool message and
+                // give the caller the same words (Issue #1129).
+                Ok(diagnostic) => {
+                    let rendered = diagnostic.render();
+                    notes.model = Some(diagnostic);
+                    refusal(RefusalKind::SchemaViolation, rendered)
+                }
+                Err(error) => match error.downcast::<ProfileToolRefusal>() {
+                    Ok(refused) => refused,
+                    Err(other) => refusal(RefusalKind::SchemaViolation, other.to_string()),
+                },
+            }
         };
-        self.guard.check_received(arguments).map_err(as_refusal)?;
+        self.guard
+            .check_received(arguments)
+            .map_err(|error| as_refusal(error, notes))?;
         self.guard
             .check_before_execution(arguments)
-            .map_err(as_refusal)?;
+            .map_err(|error| as_refusal(error, notes))?;
         let bytes = serde_json::to_vec(arguments).map_or(usize::MAX, |bytes| bytes.len());
         if bytes > self.max_input_bytes {
             return Err(refusal(
@@ -1740,6 +1762,9 @@ struct RunNotes {
     secret_in_output: bool,
     /// G4's counts for the called target and the run, read right after `begin` under its lock.
     stage_attempts: Option<AttemptCounts>,
+    /// The typed schema diagnostic this call was refused with, for the tool message
+    /// the loop builds (Issue #1129). Taken once, here, so no other call sees it.
+    model: Option<crate::state::RefusalDiagnostic>,
 }
 
 /// The whole of one call on every platform. The launch is unconfined here, which only a

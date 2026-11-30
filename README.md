@@ -16,6 +16,20 @@ OpenAI as its model provider, and keeps implementation tied to verification.
 Start with a single prompt, generate a reusable YAML plan, or let an UltraPlan
 break a larger goal into phases and repair failures along the way.
 
+## Key concepts
+
+| Term | One-line meaning |
+| --- | --- |
+| **Gate 1** | The pre-execution confirmation card; it fixes the request, write boundary, models, and required checks, and nothing runs until you confirm it. |
+| **Profile** | Task guidance plus the minimum set of checks for that task family (`generic`, `nextjs`, `python-cli`, or `data`). |
+| **Pack** | Additional verification knowledge pinned by exact version and hash and frozen into the Gate 1 confirmation. |
+| **Trial** | One `commandagent` run that the management GUI delegates after an exact Gate 1 confirmation. |
+
+Gate 1 confirmation cards and the management GUI currently render their labels
+in Japanese. The card layout is always the same, so the
+[section-translation table](docs/guide/en/tutorial.md#type-the-request-and-read-the-gate-1-card)
+maps every Japanese label to its meaning.
+
 ## Demo
 
 Both recordings below are real screens captured from this repository's build
@@ -152,6 +166,28 @@ Other entry points:
 | Node.js and npm (optional) | Installing and running the interaction probe |
 | Python 3 (optional) | Evaluation tooling and Python-oriented checks |
 
+### Supported platforms
+
+The prebuilt binaries come from GitHub Releases; any other target needs a source
+build. `scripts/install.sh` and `.github/workflows/release.yml` own this matrix,
+and the sandbox status matches [SECURITY.md](SECURITY.md).
+
+| Platform | Source build | Prebuilt binary | OS sandbox backend |
+| --- | --- | --- | --- |
+| macOS (Apple Silicon) | Supported | `aarch64-apple-darwin` | Seatbelt (`sandbox-exec`) |
+| macOS (Intel) | Supported | `x86_64-apple-darwin` | Seatbelt (`sandbox-exec`) |
+| Linux (`x86_64`) | Supported | `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` | Landlock (kernel 5.13 or newer) |
+| Linux (`aarch64`) | Supported | Not published | Landlock (kernel 5.13 or newer) |
+| Windows | Not supported | Not published | Unavailable |
+
+`scripts/install.sh` downloads the prebuilt binary for macOS (Apple Silicon or
+Intel) and Linux `x86_64`, and stops with `unsupported operating system or
+architecture` otherwise. CI builds and publishes only the targets above; a Linux
+`aarch64` source build is available but is not part of the release matrix. The
+sandbox backend is probed at run start and reports `unavailable` below Landlock
+ABI1 (kernel 5.13), when a nested sandbox hides Seatbelt, or on Windows; see
+[SECURITY.md](SECURITY.md) for the per-backend limits.
+
 ### From source
 
 ```bash
@@ -163,7 +199,8 @@ commandagent --help
 
 ### Prebuilt release binary
 
-Install a verified macOS or Linux x86_64 binary without a Rust toolchain:
+Install a verified macOS (Apple Silicon or Intel) or Linux `x86_64` binary
+without a Rust toolchain:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh

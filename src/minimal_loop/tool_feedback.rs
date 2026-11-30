@@ -1,6 +1,6 @@
 use super::edit_anchor_recovery::EditAnchorRecovery;
 mod path_feedback;
-mod schema_feedback;
+pub(crate) mod schema_feedback;
 
 pub(crate) fn recoverable_tool_feedback(
     name: &str,

@@ -37,8 +37,8 @@ use commandagent::planner::step_plan::{PlanStep, StepPlan, render_step_plan};
 use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan, render_ultra_plan};
 use commandagent::providers::profile_tool_schema::ProfileToolSchemaWire;
 use commandagent::providers::{AssistantReply, ChatClient, client_from_config};
-use commandagent::sensitive_data::{SecretCatalog, install_scope};
-use commandagent::state::{ConversationMessage, SessionSnapshot};
+use commandagent::sensitive_data::{SecretCatalog, install_scope, set_current};
+use commandagent::state::{ConversationMessage, SessionSnapshot, SessionStore};
 use commandagent::tools::profile_tools::{
     ProfileToolReadExecutor, ProfileToolSchemaCompiler, ReadToolOutput, SchemaCompileInput,
     admit_selected, register_read_executor, register_schema_compiler,
@@ -223,6 +223,22 @@ fn tool_reply(calls: &[(&str, &str)]) -> String {
         .to_string()
 }
 
+/// A reply whose calls carry the given ids, in the reply's order.
+fn tool_reply_ids(calls: &[(&str, &str, &str)]) -> String {
+    let calls = calls
+        .iter()
+        .map(|(id, name, raw)| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": raw},
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": calls}}]})
+        .to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wire {
     Native,
@@ -297,20 +313,28 @@ impl ChatClient for InjectedClient {
 #[derive(Debug, Default)]
 struct RecordingReader {
     calls: Mutex<Vec<Value>>,
+    output: String,
 }
 
 impl ProfileToolReadExecutor for RecordingReader {
     fn read(&self, _workspace_root: &Path, arguments: &Value) -> anyhow::Result<ReadToolOutput> {
         self.calls.lock().unwrap().push(arguments.clone());
         Ok(ReadToolOutput {
-            text: "accepted by the fake".to_string(),
+            text: self.output.clone(),
             usage: None,
         })
     }
 }
 
 fn install_reader() -> Arc<RecordingReader> {
-    let reader = Arc::new(RecordingReader::default());
+    install_reader_with("accepted by the fake")
+}
+
+fn install_reader_with(output: &str) -> Arc<RecordingReader> {
+    let reader = Arc::new(RecordingReader {
+        output: output.to_string(),
+        ..RecordingReader::default()
+    });
     register_read_executor(RUNTIME, reader.clone());
     reader
 }
@@ -630,6 +654,35 @@ fn run_with_config(
     responder: Option<Responder>,
 ) -> (Arc<RecordingReader>, Vec<String>, Result<String, String>) {
     let reader = install_reader();
+    let (requests, result) = run_with_config_installed(config, replies, responder);
+    (reader, requests, result)
+}
+
+fn run_with_config_output(
+    config: &Config,
+    replies: Vec<String>,
+    responder: Option<Responder>,
+    output: &str,
+) -> (Arc<RecordingReader>, Vec<String>, Result<String, String>) {
+    let reader = install_reader_with(output);
+    let (requests, result) = run_with_config_installed(config, replies, responder);
+    (reader, requests, result)
+}
+
+fn run_with_config_installed(
+    config: &Config,
+    replies: Vec<String>,
+    responder: Option<Responder>,
+) -> (Vec<String>, Result<String, String>) {
+    run_with_config_session_installed(config, &mut SessionSnapshot::new(), replies, responder)
+}
+
+fn run_with_config_session_installed(
+    config: &Config,
+    session: &mut SessionSnapshot,
+    replies: Vec<String>,
+    responder: Option<Responder>,
+) -> (Vec<String>, Result<String, String>) {
     let http =
         FakeHttp::with_responder(replies, responder.unwrap_or_else(|| Arc::new(|_, _| None)));
     let mut config = config.clone();
@@ -637,7 +690,7 @@ fn run_with_config(
     let mut client = client_from_config(&config, false).unwrap();
     let result = run_session_with_outcome_with_ui(
         client.as_mut(),
-        &mut SessionSnapshot::new(),
+        session,
         "Submit the object.",
         &[],
         &config,
@@ -646,7 +699,67 @@ fn run_with_config(
     .map(|outcome| outcome.final_text)
     .map_err(|error| format!("{error:#}"));
     let (requests, _) = http.finish();
-    (reader, requests, result)
+    (requests, result)
+}
+
+fn last_message(requests: &[String], request: usize) -> String {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn tool_message(requests: &[String], request: usize) -> String {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// A tool message's content in a request, chosen by the call it answers.
+fn tool_content_by_call(requests: &[String], request: usize, call_id: &str) -> String {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+        .unwrap_or_else(|| panic!("no tool message for {call_id}"))["content"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Every tool message's content in a request, in order.
+fn tool_contents(requests: &[String], request: usize) -> Vec<String> {
+    let body: Value = serde_json::from_str(&requests[request]).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The old in-body nonce, when the message still carries one.
+fn embedded_size_refusal(content: &str) -> Option<u64> {
+    let after = content
+        .split_once("profile_tool_refused: schema_violation: ")?
+        .1;
+    let start = after.find('{')?;
+    let value: Value = serde_json::Deserializer::from_str(&after[start..])
+        .into_iter()
+        .next()?
+        .ok()?;
+    value.get("size_refusal")?.as_u64()
 }
 
 fn session(
@@ -1970,6 +2083,898 @@ fn a_size_refusal_on_the_validate_path_reports_the_limit_and_the_measured_value(
             row["id"]
         );
     }
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1098 review fix 1 (blocker 1): the typed size the host measured reaches
+/// the pre-send scrub as data, so registering both the phrase and the measured JSON
+/// field still leaves the count, the limit, the unit and the floor flag readable,
+/// and the refusal JSON valid. The same registered values are still scrubbed from a
+/// key the model supplied.
+#[test]
+fn a_registered_size_phrase_and_measured_field_keep_the_count_and_unit() {
+    let _guard = lock();
+    let cases: Value = serde_json::from_str(SIZE_LIMIT_CASES).unwrap();
+    let registered = cases["registered_phrase"]["registered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let expect = &cases["registered_phrase"]["expect"];
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    for value in &registered {
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+    }
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let unknown = r#"{"a":[],"513 elements":1,"\"measured\":513":1,"size_refusal":1}"#;
+    let (reader, requests, result) = run_with_config(
+        &config,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, &over_limit),
+            Wire::Native.call(CONFIG_TOOL, unknown),
+            text_reply("done"),
+        ],
+        None,
+    );
+    assert!(reader.calls.lock().unwrap().is_empty(), "the executor ran");
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+
+    let size_message = {
+        let body: Value = serde_json::from_str(&requests[1]).unwrap();
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let violation = violation_of(&size_message);
+    assert_eq!(violation["code"], expect["code"], "{size_message}");
+    assert_eq!(violation["detail"], expect["detail"], "{size_message}");
+    assert_eq!(
+        violation["size"]["measured"], expect["measured"],
+        "{size_message}"
+    );
+    assert_eq!(
+        violation["size"]["limit"], expect["limit"],
+        "{size_message}"
+    );
+    assert_eq!(violation["size"]["unit"], expect["unit"], "{size_message}");
+    assert_eq!(
+        violation["size"]["at_least"], expect["at_least"],
+        "{size_message}"
+    );
+
+    let else_message = {
+        let body: Value = serde_json::from_str(&requests[2]).unwrap();
+        body["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for value in &registered {
+        assert!(
+            !else_message.contains(value.as_str()),
+            "{value}: {else_message}"
+        );
+    }
+    assert!(
+        else_message.contains(
+            cases["registered_phrase"]["scrubbed_elsewhere"]
+                .as_str()
+                .unwrap()
+        ),
+        "{else_message}"
+    );
+    set_current(None);
+}
+
+/// Issue #1098 review fix 1 (blocker 2): an ordinary tool output that contains a
+/// refusal-shaped text and a size object is not a typed violation. It is scrubbed
+/// as before, so a registered value never returns to the history or the request.
+#[test]
+fn an_ordinary_output_with_a_refusal_shape_does_not_restore_a_registered_value() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let refusal_shaped = format!(
+        "profile_tool_refused: schema_violation: {}",
+        json!({
+            "stage": "received_native",
+            "violations": [{
+                "code": "too_many_elements",
+                "detail": "at least 513 elements, limit 512",
+                "path": "/",
+                "size": {"at_least": true, "limit": 512, "measured": 513, "unit": "elements"},
+            }],
+        })
+    );
+    let env = Env::new();
+    env.write_tool(schema_declaration(closed(json!({"s": {"type": "string"}}))));
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config_output(
+        &config,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, r#"{"s":"ok"}"#),
+            text_reply("done"),
+        ],
+        None,
+        &refusal_shaped,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let body: Value = serde_json::from_str(&requests[1]).unwrap();
+    let feedback = body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(!feedback.contains(phrase), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+    set_current(None);
+}
+
+/// Issue #1098 review fix 3 (blocker): one reply holds two calls of the same schema
+/// tool. One call's executor returns an ordinary output that copies the real refusal's
+/// text, and the other is a genuine 513-element refusal. The typed sizes are keyed by
+/// the call that produced them, so the ordinary output cannot take them: its detail
+/// stays `<redacted>` and the registered value never returns. The real refusal keeps
+/// its count, limit, unit and floor flag. Measured on the second request the fake
+/// provider received. Both orders of the two calls are checked.
+#[test]
+fn an_ordinary_output_in_the_same_reply_as_a_size_refusal_takes_no_numbers() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let valid = r#"{"a":[1]}"#;
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let real_refusal = json!({
+        "stage": "received_native",
+        "violations": [{
+            "path": "/",
+            "code": "too_many_elements",
+            "detail": "at least 513 elements, limit 512",
+            "size": {"measured": 513, "limit": 512, "unit": "elements", "at_least": true},
+        }],
+    });
+    let copied = format!("note: profile_tool_refused: schema_violation: {real_refusal}");
+
+    for ordinary_first in [true, false] {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", phrase)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let (ordinary, real) = if ordinary_first {
+            (valid, over_limit.as_str())
+        } else {
+            (over_limit.as_str(), valid)
+        };
+        let (ordinary_id, real_id) = if ordinary_first {
+            ("call-0", "call-1")
+        } else {
+            ("call-1", "call-0")
+        };
+        let reply = tool_reply(&[(CONFIG_TOOL, ordinary), (CONFIG_TOOL, real)]);
+        let (_, requests, result) =
+            run_with_config_output(&config, vec![reply, text_reply("done")], None, &copied);
+        assert_eq!(
+            result.as_deref(),
+            Ok("done"),
+            "ordinary_first={ordinary_first}"
+        );
+
+        let ordinary_message = tool_content_by_call(&requests, 1, ordinary_id);
+        assert!(
+            !ordinary_message.contains(phrase),
+            "ordinary_first={ordinary_first}: the registered value returned: {ordinary_message}"
+        );
+        assert!(
+            ordinary_message.contains("at least <redacted>, limit 512"),
+            "ordinary_first={ordinary_first}: the ordinary output's detail was not scrubbed: {ordinary_message}"
+        );
+
+        let real_message = tool_content_by_call(&requests, 1, real_id);
+        let violation = violation_of(&real_message);
+        assert_eq!(
+            violation["detail"], "at least 513 elements, limit 512",
+            "ordinary_first={ordinary_first}: {real_message}"
+        );
+        assert_eq!(violation["size"]["measured"], 513, "{real_message}");
+        assert_eq!(violation["size"]["limit"], 512, "{real_message}");
+        assert_eq!(violation["size"]["unit"], "elements", "{real_message}");
+        assert_eq!(violation["size"]["at_least"], true, "{real_message}");
+        set_current(None);
+    }
+}
+
+/// Issue #1098 review fix 4 (B1), restated by Issue #1129: Chat Completions lets a
+/// reply repeat a call id. With two calls sharing one id (non-empty, or both empty),
+/// one an ordinary output copying the real refusal's text and the other the genuine
+/// 513-element refusal, the ordinary output still never restores a registered value.
+/// The genuine refusal keeps its numbers, because the typed refusal is attached to
+/// the result the host made for that execution, not looked up by call id — which is
+/// also why a single refusal with an empty id keeps its phrase (Issue #1129).
+/// Measured on the second request the fake provider received, in both orders.
+#[test]
+fn calls_that_share_an_id_in_one_reply_take_no_numbers() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let valid = r#"{"a":[1]}"#;
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let real_refusal = json!({
+        "stage": "received_native",
+        "violations": [{
+            "path": "/",
+            "code": "too_many_elements",
+            "detail": "at least 513 elements, limit 512",
+            "size": {"measured": 513, "limit": 512, "unit": "elements", "at_least": true},
+        }],
+    });
+    let copied = format!("note: profile_tool_refused: schema_violation: {real_refusal}");
+
+    for (id, ordinary_first) in [("dup-id", true), ("dup-id", false), ("", true), ("", false)] {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", phrase)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let (ordinary, real) = if ordinary_first {
+            (valid, over_limit.as_str())
+        } else {
+            (over_limit.as_str(), valid)
+        };
+        let reply = tool_reply_ids(&[(id, CONFIG_TOOL, ordinary), (id, CONFIG_TOOL, real)]);
+        let (_, requests, result) =
+            run_with_config_output(&config, vec![reply, text_reply("done")], None, &copied);
+        assert_eq!(
+            result.as_deref(),
+            Ok("done"),
+            "id={id:?} ordinary_first={ordinary_first}"
+        );
+
+        // Messages answer the calls in the order the reply made them.
+        let messages = tool_contents(&requests, 1);
+        let (ordinary_message, real_message) = if ordinary_first {
+            (&messages[0], &messages[1])
+        } else {
+            (&messages[1], &messages[0])
+        };
+        assert!(
+            !ordinary_message.contains(phrase),
+            "id={id:?} ordinary_first={ordinary_first}: the ordinary output returned the registered value: {ordinary_message}"
+        );
+        let violation = violation_of(real_message);
+        assert_eq!(
+            violation["detail"], "at least 513 elements, limit 512",
+            "id={id:?} ordinary_first={ordinary_first}: the genuine refusal lost its phrase: {real_message}"
+        );
+        assert_eq!(violation["size"]["measured"], 513, "{real_message}");
+        assert_eq!(violation["size"]["limit"], 512, "{real_message}");
+        assert_eq!(violation["size"]["unit"], "elements", "{real_message}");
+        set_current(None);
+    }
+}
+
+/// Issue #1129: a registered value equal to the refusal's marker, to one of its
+/// structural keys, or to the phrase leaves the numbers intact. The refusal the fake
+/// provider receives is built from the typed diagnostic the host made, so the
+/// masking of the body cannot erase the count, the limit or the unit. Measured on
+/// the second request for each value.
+#[test]
+fn each_registered_marker_or_structure_value_keeps_the_size_refusal_numbers() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    // The two values #1098 already covered, and the marker and structure values
+    // this Issue adds.
+    let values = [
+        "513 elements",
+        "\"measured\":513",
+        "profile_tool_refused: schema_violation: ",
+        "violations",
+        "\"path\":\"/\"}]",
+        "[{\"code\"",
+        "\"stage\":",
+    ];
+    for value in values {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let (reader, requests, result) = run_with_config(
+            &config,
+            vec![
+                Wire::Native.call(CONFIG_TOOL, &over_limit),
+                text_reply("done"),
+            ],
+            None,
+        );
+        assert!(
+            reader.calls.lock().unwrap().is_empty(),
+            "{value:?}: the executor ran"
+        );
+        assert_eq!(result.as_deref(), Ok("done"), "{value:?}: {result:?}");
+
+        let message = tool_message(&requests, 1);
+        let violation = violation_of(&message);
+        assert_eq!(
+            violation["code"], "too_many_elements",
+            "{value:?}: {message}"
+        );
+        assert_eq!(
+            violation["detail"], "at least 513 elements, limit 512",
+            "{value:?}: {message}"
+        );
+        assert_eq!(violation["size"]["measured"], 513, "{value:?}: {message}");
+        assert_eq!(violation["size"]["limit"], 512, "{value:?}: {message}");
+        assert_eq!(
+            violation["size"]["unit"], "elements",
+            "{value:?}: {message}"
+        );
+        assert_eq!(violation["size"]["at_least"], true, "{value:?}: {message}");
+        set_current(None);
+    }
+}
+
+/// Issue #1129: the same registered values are still masked in an ordinary tool
+/// output. Only the host's own refusal is rebuilt; a model-supplied result that
+/// copies the words is scrubbed as before.
+#[test]
+fn each_registered_marker_or_structure_value_is_still_masked_in_an_ordinary_output() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let values = [
+        "513 elements",
+        "\"measured\":513",
+        "profile_tool_refused: schema_violation: ",
+        "violations",
+        "\"path\":\"/\"}]",
+        "[{\"code\"",
+        "\"stage\":",
+    ];
+    for value in values {
+        let env = Env::new();
+        env.write_tool(schema.clone());
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let output = format!("note {value} end");
+        let (_, requests, result) = run_with_config_output(
+            &config,
+            vec![
+                Wire::Native.call(CONFIG_TOOL, r#"{"a":[1]}"#),
+                text_reply("done"),
+            ],
+            None,
+            &output,
+        );
+        assert_eq!(result.as_deref(), Ok("done"), "{value:?}: {result:?}");
+        let message = tool_message(&requests, 1);
+        assert!(
+            !message.contains(value),
+            "{value:?}: the registered value returned: {message}"
+        );
+        assert!(message.contains("<redacted>"), "{value:?}: {message}");
+        set_current(None);
+    }
+}
+
+/// Issue #1129: one legitimate refusal whose call id is empty keeps its phrase and
+/// size. The typed refusal no longer has to be matched back to a unique call id.
+#[test]
+fn a_single_refusal_with_an_empty_call_id_keeps_its_numbers() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", "513 elements")
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let reply = tool_reply_ids(&[("", CONFIG_TOOL, over_limit.as_str())]);
+    let (_, requests, result) =
+        run_with_config_output(&config, vec![reply, text_reply("done")], None, "");
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let message = tool_message(&requests, 1);
+    let violation = violation_of(&message);
+    assert_eq!(
+        violation["detail"], "at least 513 elements, limit 512",
+        "{message}"
+    );
+    assert_eq!(violation["size"]["measured"], 513, "{message}");
+    assert_eq!(violation["size"]["limit"], 512, "{message}");
+    assert_eq!(violation["size"]["unit"], "elements", "{message}");
+    set_current(None);
+}
+
+/// Issue #1129: a later reply that reuses a tool name takes no diagnostic from the
+/// earlier reply. Its ordinary output is scrubbed as usual, while the earlier
+/// refusal keeps its own numbers.
+#[test]
+fn a_later_reply_of_the_same_tool_takes_no_previous_diagnostic() {
+    let _guard = lock();
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let phrase = "513 elements";
+    let copied = json!({
+        "stage": "received_native",
+        "violations": [{
+            "path": "/",
+            "code": "too_many_elements",
+            "detail": "at least 513 elements, limit 512",
+            "size": {"measured": 513, "limit": 512, "unit": "elements", "at_least": true},
+        }],
+    });
+    let output = format!("note: profile_tool_refused: schema_violation: {copied}");
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config_output(
+        &config,
+        vec![
+            tool_reply(&[(CONFIG_TOOL, &over_limit)]),
+            tool_reply(&[(CONFIG_TOOL, r#"{"a":[1]}"#)]),
+            text_reply("done"),
+        ],
+        None,
+        &output,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let messages = tool_contents(&requests, 2);
+    let violation = violation_of(&messages[0]);
+    assert_eq!(violation["size"]["measured"], 513, "{}", messages[0]);
+    assert!(
+        !messages[1].contains(phrase),
+        "the later reply took the previous diagnostic: {}",
+        messages[1]
+    );
+    assert!(messages[1].contains("<redacted>"), "{}", messages[1]);
+    set_current(None);
+}
+
+/// Issue #1129 review B1: a registered value that crosses the 128-byte path bound
+/// is scrubbed whole before the path is bounded, so no fragment of it reaches the
+/// fake provider in the refusal body.
+#[test]
+fn a_registered_value_crossing_the_path_bound_is_not_sent_in_the_refusal() {
+    let _guard = lock();
+    let secret = format!("STRADDLE1129{}", "x".repeat(180));
+    assert!(secret.len() > 128);
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config(
+        &config,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let message = tool_message(&requests, 1);
+    let path = violation_of(&message)["path"].as_str().unwrap().to_string();
+    assert!(
+        !path.contains(&secret[..64]),
+        "the path kept a fragment of the registered value: {path}"
+    );
+    assert!(!path.contains(&secret), "{path}");
+    assert!(!message.contains(&secret[..64]), "{message}");
+    set_current(None);
+}
+
+/// Issue #1129 review B1: a registered value that contains a quote and is used as
+/// an unknown key is scrubbed before the refusal JSON escapes it, so decoding the
+/// body does not bring the value back.
+#[test]
+fn a_registered_quote_key_is_scrubbed_before_the_refusal_json_is_encoded() {
+    let _guard = lock();
+    let secret = "quote\"secret-1129-alpha".to_string();
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (_, requests, result) = run_with_config(
+        &config,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let message = tool_message(&requests, 1);
+    let path = violation_of(&message)["path"].as_str().unwrap().to_string();
+    assert!(!path.contains("secret-1129"), "{path}");
+    assert!(!message.contains("secret-1129"), "{message}");
+    set_current(None);
+}
+
+/// Issue #1129 review: a size-less refusal saved before a value was registered is
+/// rebuilt with the scope in force when the session resumes, so the value (quotes
+/// and backslashes included) never reaches the resumed request.
+#[test]
+fn a_resumed_size_less_refusal_scrubs_a_value_registered_after_it_was_saved() {
+    let _guard = lock();
+    set_current(None);
+    let secret = "quote\"back\\slash-SECRET1129".to_string();
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    store.save(&first).unwrap();
+
+    // A different scope registers the value only for the resumed run.
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(&first.id)
+        .unwrap();
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    set_current(None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = tool_message(&requests, 0);
+    assert!(!feedback.contains("SECRET1129"), "{feedback}");
+    assert!(!feedback.contains(&secret), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+}
+
+/// Issue #1129 review: a path cut at the bound before a value was registered is
+/// unverifiable, so a resumed size-less refusal does not send a fragment of that
+/// value as the path tail.
+#[test]
+fn a_resumed_size_less_refusal_does_not_send_a_cut_fragment_of_a_registered_value() {
+    let _guard = lock();
+    set_current(None);
+    let secret = format!("LEAKPRE1129{}", "z".repeat(200));
+    assert!(secret.len() + 1 > 128);
+    let schema = schema_declaration(closed(json!({"a": {"type": "integer"}})));
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut object = serde_json::Map::new();
+    object.insert("a".to_string(), json!(1));
+    object.insert(secret.clone(), json!(1));
+    let raw = Value::Object(object).to_string();
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![Wire::Native.call(CONFIG_TOOL, &raw), text_reply("done")],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    store.save(&first).unwrap();
+
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(&first.id)
+        .unwrap();
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    set_current(None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = tool_message(&requests, 0);
+    assert!(!feedback.contains("LEAKPRE1129"), "{feedback}");
+    assert!(!feedback.contains(&secret[..7]), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+}
+
+/// Issue #1098 review fix 4 (B3): a reply with 33 size refusals (each followed by a
+/// passing call) must keep every refusal's numbers. The old 32-entry cap dropped the
+/// first, so its phrase and size would vanish. Each refusal is a distinct byte count,
+/// so each is its own recoverable error. Measured on the second request.
+#[test]
+fn thirty_three_size_refusals_in_one_reply_keep_the_first_numbers() {
+    let _guard = lock();
+    let registered = ["101 bytes", "\"measured\":101"];
+    let mut declaration = schema_declaration(closed(json!({"s": {"type": "string"}})));
+    declaration["limits"] = json!({"max_argument_bytes": 100});
+    let env = Env::new();
+    env.write_tool(declaration);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    for value in registered {
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+    }
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+
+    // 33 refusals of 101..133 bytes, each followed by a passing call, all with unique ids.
+    let mut calls: Vec<(String, &str, String)> = Vec::new();
+    for (index, bytes) in (101usize..=133).enumerate() {
+        let filler = "a".repeat(bytes - r#"{"s":""}"#.len());
+        let over = format!(r#"{{"s":"{filler}"}}"#);
+        assert_eq!(
+            over.len(),
+            bytes,
+            "the filler must reach exactly {bytes} bytes"
+        );
+        calls.push((format!("refuse-{index}"), CONFIG_TOOL, over));
+        calls.push((
+            format!("pass-{index}"),
+            CONFIG_TOOL,
+            r#"{"s":"ok"}"#.to_string(),
+        ));
+    }
+    let borrowed = calls
+        .iter()
+        .map(|(id, name, raw)| (id.as_str(), *name, raw.as_str()))
+        .collect::<Vec<_>>();
+    let reply = tool_reply_ids(&borrowed);
+    let (_, requests, result) =
+        run_with_config_output(&config, vec![reply, text_reply("done")], None, "");
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+
+    let first = tool_content_by_call(&requests, 1, "refuse-0");
+    let violation = violation_of(&first);
+    assert_eq!(
+        violation["detail"], "101 bytes, limit 100",
+        "the first refusal lost its phrase: {first}"
+    );
+    assert_eq!(violation["size"]["measured"], 101, "{first}");
+    assert_eq!(violation["size"]["limit"], 100, "{first}");
+    assert_eq!(violation["size"]["unit"], "bytes", "{first}");
+    assert_eq!(violation["size"]["at_least"], false, "{first}");
+    set_current(None);
+}
+
+/// Issue #1098 review fix 2 (blocker 2): another session on another thread cannot
+/// get its numbers from an ordinary output that copies a refusal shape, even when
+/// it names the first session's old in-body nonce.
+#[test]
+fn another_sessions_ordinary_output_cannot_restore_the_first_sessions_numbers() {
+    let _guard = lock();
+    let phrase = "513 elements";
+    let schema = schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    })));
+
+    let env = Env::new();
+    env.write_tool(schema);
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("DUMMY_API_KEY", phrase)
+        .unwrap();
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, &over_limit),
+            text_reply("done"),
+        ],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let nonce = first
+        .messages
+        .iter()
+        .find(|message| message.role == "tool")
+        .and_then(|message| embedded_size_refusal(&message.content))
+        .unwrap_or(0);
+
+    let phrase_for_b = phrase.to_string();
+    let handle = std::thread::spawn(move || {
+        let env = Env::new();
+        env.write_tool(schema_declaration(closed(json!({"s": {"type": "string"}}))));
+        let config = env.config("http://unused", Wire::Native);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", &phrase_for_b)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let ordinary = format!(
+            "profile_tool_refused: schema_violation: {}",
+            json!({
+                "size_refusal": nonce,
+                "stage": "received_native",
+                "violations": [{
+                    "code": "too_many_elements",
+                    "detail": "at least 513 elements, limit 512",
+                    "path": "/",
+                    "size": {"at_least": true, "limit": 512, "measured": 513, "unit": "elements"},
+                }],
+            })
+        );
+        let (_, requests, result) = run_with_config_output(
+            &config,
+            vec![
+                Wire::Native.call(CONFIG_TOOL, r#"{"s":"ok"}"#),
+                text_reply("done"),
+            ],
+            None,
+            &ordinary,
+        );
+        set_current(None);
+        set_env(REGISTRY_ENV, None);
+        (requests, result)
+    });
+    let (requests, result) = handle.join().unwrap();
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = last_message(&requests, 1);
+    assert!(!feedback.contains(phrase), "{feedback}");
+    set_current(None);
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1098 review fix 2 (blocker 3): the typed sizes are carried on the tool
+/// message, so they survive `SessionStore` save/load without a registered value in
+/// the saved file, and a new state rebuilds the same numbers.
+#[test]
+fn typed_sizes_survive_save_and_load_without_a_registered_value() {
+    let _guard = lock();
+    let cases: Value = serde_json::from_str(SIZE_LIMIT_CASES).unwrap();
+    let registered = cases["registered_phrase"]["registered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let expect = &cases["registered_phrase"]["expect"];
+    let env = Env::new();
+    env.write_tool(schema_declaration(closed(json!({
+        "a": {"type": "array", "items": {"type": "integer"}},
+    }))));
+    let config = env.config("http://unused", Wire::Native);
+    let mut catalog = SecretCatalog::new();
+    for value in &registered {
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+    }
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let over_limit = format!(r#"{{"a":[{}]}}"#, vec!["1"; 511].join(","));
+    let mut first = SessionSnapshot::new();
+    let (_, result) = run_with_config_session_installed(
+        &config,
+        &mut first,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, &over_limit),
+            text_reply("done"),
+        ],
+        None,
+    );
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(dir.path().to_path_buf());
+    let path = store.save(&first).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    for value in &registered {
+        assert!(!saved.contains(value.as_str()), "{value}: {saved}");
+    }
+    assert!(saved.contains("\"count\": 513"), "{saved}");
+    assert!(saved.contains("\"max\": 512"), "{saved}");
+    assert!(saved.contains("\"unit\": \"elements\""), "{saved}");
+    assert!(saved.contains("\"floor\": true"), "{saved}");
+
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(&first.id)
+        .unwrap();
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = tool_message(&requests, 0);
+    let violation = violation_of(&feedback);
+    assert_eq!(violation["detail"], expect["detail"], "{feedback}");
+    assert_eq!(
+        violation["size"]["measured"], expect["measured"],
+        "{feedback}"
+    );
+    assert_eq!(violation["size"]["limit"], expect["limit"], "{feedback}");
+    assert_eq!(violation["size"]["unit"], expect["unit"], "{feedback}");
+    assert_eq!(
+        violation["size"]["at_least"], expect["at_least"],
+        "{feedback}"
+    );
+    set_current(None);
+}
+
+/// Issue #1098 review fix 2: a session saved before the typed field existed still
+/// loads and a request from it runs.
+#[test]
+fn an_old_session_without_the_typed_field_still_loads() {
+    let _guard = lock();
+    let dir = tempfile::tempdir().unwrap();
+    let id = "018f-1098-old";
+    let session_dir = dir.path().join("sessions").join(id);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(
+        session_dir.join("session.json"),
+        format!(
+            r#"{{"schema_version":1,"id":"{id}","messages":[{{"role":"tool","content":"old refusal","name":"SubmitConfig","tool_call_id":"call-1","tool_calls":[]}}],"native_tools_disabled":false}}"#
+        ),
+    )
+    .unwrap();
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(id)
+        .unwrap();
+    assert_eq!(loaded.messages.len(), 1);
+
+    let env = Env::new();
+    env.write_tool(schema_declaration(closed(json!({"s": {"type": "string"}}))));
+    let config = env.config("http://unused", Wire::Native);
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    assert!(!requests.is_empty());
     set_env(REGISTRY_ENV, None);
 }
 

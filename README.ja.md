@@ -16,6 +16,19 @@ routing を含む）、Gemini、OpenAI を利用しながら、実装を検証�
 生成することも、UltraPlan で大きなゴールをフェーズに分割して途中の失敗を
 修復することもできます。
 
+## 主要な用語
+
+| 用語 | 1 行の意味 |
+| --- | --- |
+| **Gate 1** | 実行前の確認カード。依頼、書き込み範囲、モデル、必須チェックを固定し、確認するまで何も実行しません。 |
+| **Profile** | そのタスク種別のガイダンスと、最低限必要なチェックの集合（`generic`、`nextjs`、`python-cli`、`data`）。 |
+| **Pack** | 正確な版とハッシュで固定され、Gate 1 の確認内容に凍結される検証知識。 |
+| **Trial** | 管理 GUI が Gate 1 の正確な確認の後に委譲する `commandagent` の実行 1 本。 |
+
+Gate 1 の確認カードと管理 GUI のラベルは、現在は日本語で表示されます。カードの
+構成は毎回同じなので、[訳の表](docs/guide/ja/tutorial.md#依頼を入力して-gate-1-カードを読む)
+が日本語の各ラベルとその意味を対応付けます。
+
 ## デモ
 
 以下の 2 本は、このリポジトリのビルド（`commandagent 0.1.0`、コミット `15b7e362`、
@@ -148,6 +161,29 @@ CLI は次の順路で進めてください。各レイヤから次のレイヤ�
 | Node.js と npm（任意） | インタラクションプローブの導入と実行 |
 | Python 3（任意） | 評価ツールと Python 向けチェック |
 
+### サポート対象プラットフォーム
+
+配布済みバイナリは GitHub Releases から取得し、それ以外のターゲットはソースから
+ビルドします。この一覧の正本は `scripts/install.sh` と
+`.github/workflows/release.yml` で、サンドボックスの状態は
+[SECURITY.md](SECURITY.md)と一致しています。
+
+| プラットフォーム | ソースビルド | 配布済みバイナリ | OS サンドボックスのバックエンド |
+| --- | --- | --- | --- |
+| macOS（Apple Silicon） | 対応 | `aarch64-apple-darwin` | Seatbelt（`sandbox-exec`） |
+| macOS（Intel） | 対応 | `x86_64-apple-darwin` | Seatbelt（`sandbox-exec`） |
+| Linux（`x86_64`） | 対応 | `x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl` | Landlock（kernel 5.13 以降） |
+| Linux（`aarch64`） | 対応 | 未配布 | Landlock（kernel 5.13 以降） |
+| Windows | 非対応 | 未配布 | 利用不可 |
+
+`scripts/install.sh` が配布済みバイナリを取得できるのは macOS（Apple Silicon・
+Intel）と Linux の `x86_64` だけで、それ以外では `unsupported operating system
+or architecture` で停止します。CI がビルド・公開するのは上記のターゲットのみで、
+Linux `aarch64` はソースビルドはできてもリリース対象には含まれません。サンドボックス
+のバックエンドは実行開始時に判定し、Landlock の ABI1（kernel 5.13）未満、入れ子の
+サンドボックスで Seatbelt が使えない場合、Windows では `unavailable` と報告します。
+バックエンドごとの制約は[SECURITY.md](SECURITY.md)を参照してください。
+
 ### ソースからの導入
 
 ```bash
@@ -159,7 +195,8 @@ commandagent --help
 
 ### リリース済みバイナリ
 
-Rust ツールチェーンなしで macOS または Linux x86_64 に導入できます。
+Rust ツールチェーンなしで macOS（Apple Silicon・Intel）または Linux
+`x86_64` に導入できます。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh

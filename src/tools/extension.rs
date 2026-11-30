@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::path_guard::{normalize_workspace_path, resolve_existing};
 use super::profile_tools::schema::invocation::SchemaGuard;
-use super::profile_tools::{ProfileToolRefusal, RefusalKind};
+use super::profile_tools::{ProfileToolRefusal, RefusalKind, ToolRefusalError};
 use super::registry::{FunctionSpec, ToolContext, ToolSpec};
 use super::workspace_policy::ensure_tool_path_allowed;
 
@@ -183,7 +183,14 @@ impl ExtensionTool {
                 if ends_the_run(&error) {
                     return Err(error);
                 }
-                bail!("extension_tool_rejected: `{}`: {error}", self.name());
+                let diagnostic = error
+                    .downcast_ref::<crate::state::RefusalDiagnostic>()
+                    .cloned();
+                return Err(ToolRefusalError::new(
+                    format!("extension_tool_rejected: `{}`: {error}", self.name()),
+                    diagnostic,
+                )
+                .into());
             }
         };
         match self.executor.execute(&context.root, &prepared) {
