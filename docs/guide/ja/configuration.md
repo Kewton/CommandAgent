@@ -187,12 +187,30 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 `stream` の 11 フィールドが揃った時点で早期停止します。
 
 `prompt_layout`、`api`、`tool_protocol`、`pack`、`planner_think`、
-`classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、`extends` は受け付けるキーですが、
+`classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、
+`openrouter_provider`、`classifier_disable_thinking`、`extends` は受け付けるキーですが、
 この完全性判定には**含まれません**。優先度の高い preset が
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 22 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 23 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+
+### 分類器の思考を無効化する
+
+`classifier_disable_thinking` は preset ごとの opt-in で、**既定は OFF** です。
+`true` のとき、generic `openai-compatible` プロバイダの `ProviderRole::Classifier`
+Chat Completions 呼び出し（`--model-probe` の Task 12 経路と REPL の `ambiguity.rs` 経路の
+両方）に限り、トップレベルの `"chat_template_kwargs": {"enable_thinking": false}` を付け、
+`provider_request` に `classifier_thinking_disabled: true` を記録し、`reasoning_effort` を送らな
+いため、思考ありモデルが既存の 64 トークンの分類器上限内で答えられます。`Executor`／`Planner`、
+LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設定が OFF のときは
+リクエスト本文とイベントが従来とバイト完全一致します。
+
+`chat_template_kwargs` は vLLM／Qwen 系の拡張です。`openai-compatible` で接続する先の一部
+（商用の OpenAI API など）は未知のトップレベル field を HTTP 400 で拒否するため、既定は OFF
+です。この field を受け付けると分かっているサーバーに対してのみ有効にしてください。その場合
+ターンは通常の非リトライのプロバイダエラーとして失敗し、CommandAgent はこの field を外して
+再送しません。
 
 ## トップレベルキー
 

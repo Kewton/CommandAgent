@@ -410,9 +410,10 @@ impl LmStudioClient {
         let mut additions = self
             .replay_reasoning
             .then(|| send_drop.send_additions(unsaved));
-        // A wallet that cannot admit `chat_template_kwargs` refuses the send; the
-        // request event is still emitted as before, so it is not keyed to the POST's success.
-        if self.classifier_disable_thinking {
+        // Issue #1143 records the item only on a turn that can leave. A wallet
+        // refuses `chat_template_kwargs` before any send (it is outside the wallet's
+        // admitted keys), so that turn sends nothing and must not claim it did.
+        if self.classifier_thinking_disabled_and_admitted() {
             additions.get_or_insert_default().insert(
                 crate::config::compatible_classifier_thinking::CLASSIFIER_THINKING_DISABLED_EVENT_KEY
                     .to_string(),
@@ -581,6 +582,13 @@ impl LmStudioClient {
             Some(routing) => routing.apply(body),
             None => Ok(body),
         }
+    }
+
+    /// Issue #1143: whether this turn carries the thinking control and can actually
+    /// leave. A run wallet never admits `chat_template_kwargs` (outside its accepted
+    /// keys) and refuses the send before any POST, so such a turn records nothing.
+    fn classifier_thinking_disabled_and_admitted(&self) -> bool {
+        self.classifier_disable_thinking && self.run_budget.is_none()
     }
 
     /// Issue #1143: add the fixed `"chat_template_kwargs": {"enable_thinking": false}`
@@ -2522,14 +2530,16 @@ mod run_budget_tests {
     /// Desired behavior, not reachable from a preset: the bare struct literal lets us
     /// force `true` under a wallet, where `chat_template_kwargs` is not a `WIRE_KEYS`
     /// member, so the send is refused honestly instead of being sent with the flag dropped.
+    /// The refused turn sends nothing, so its `provider_request` must not claim the item.
     #[test]
     fn a_wallet_refuses_the_thinking_control_it_cannot_admit() {
         let world = World::new();
+        let events = world.workspace.join("wallet-thinking-events.jsonl");
         let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
         let mut config = world.config_for_thinking(&fake.url(), "true");
         config.field_sources.run_budget = Some(world.handle.clone());
         let mut client = world
-            .classifier_client(&config, None)
+            .classifier_client(&config, Some(events.clone()))
             .with_classifier_disable_thinking(true, ProviderRole::Classifier);
         let refused = world.say_hello(&mut client).unwrap_err();
         assert_eq!(
@@ -2537,6 +2547,19 @@ mod run_budget_tests {
             Some(BudgetRefusal::BodyNotAdmitted)
         );
         assert_eq!(fake.finish().len(), 0, "nothing reached the endpoint");
+        let claiming = std::fs::read_to_string(&events)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| {
+                event["event"] == "provider_request"
+                    && event.get("classifier_thinking_disabled").is_some()
+            })
+            .count();
+        assert_eq!(
+            claiming, 0,
+            "a refused turn must not record classifier_thinking_disabled"
+        );
     }
 
     /// The `--model-probe` and REPL `ambiguity.rs` paths both go through

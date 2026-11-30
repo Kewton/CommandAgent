@@ -162,16 +162,34 @@ Preset merging stops early once these 11 fields are present: `model`,
 `stream`.
 
 `prompt_layout`, `api`, `tool_protocol`, `pack`, `planner_think`,
-`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`, and
-`extends` are
+`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`,
+`openrouter_provider`, `classifier_disable_thinking`, and `extends` are
 accepted but are **not** part
 of that completeness test. If a
 higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 22 accepted keys are the same as
+lower layer to be visited. Do not assume the 23 accepted keys are the same as
 the 11-key early-stop condition.
+
+### Disabling thinking for the classifier
+
+`classifier_disable_thinking` is a per-preset opt-in that is **off by default**.
+When `true`, only the generic `openai-compatible` provider's `ProviderRole::Classifier`
+Chat Completions request (both the `--model-probe` Task 12 path and the REPL
+`ambiguity.rs` route) gains the top-level `"chat_template_kwargs": {"enable_thinking": false}`,
+records `classifier_thinking_disabled: true` on `provider_request`, and sends no
+`reasoning_effort`, so a thinking model answers within the existing 64-token
+classifier cap. `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, and the
+Responses API are unaffected, and with the setting off the request body and
+events are byte-identical to before.
+
+`chat_template_kwargs` is a vLLM/Qwen-style extension. Some endpoints reached
+through `openai-compatible` (the commercial OpenAI API, for example) reject
+unknown top-level fields with HTTP 400, so the default is off. Enable it only
+against a server known to accept the field; the turn then fails as an ordinary
+non-retryable provider error and CommandAgent does not resend without it.
 
 ## Top-level keys
 
