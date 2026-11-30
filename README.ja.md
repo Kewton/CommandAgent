@@ -148,6 +148,29 @@ CLI は次の順路で進めてください。各レイヤから次のレイヤ�
 | Node.js と npm（任意） | インタラクションプローブの導入と実行 |
 | Python 3（任意） | 評価ツールと Python 向けチェック |
 
+### サポート対象プラットフォーム
+
+配布済みバイナリは GitHub Releases から取得し、それ以外のターゲットはソースから
+ビルドします。この一覧の正本は `scripts/install.sh` と
+`.github/workflows/release.yml` で、サンドボックスの状態は
+[SECURITY.md](SECURITY.md)と一致しています。
+
+| プラットフォーム | ソースビルド | 配布済みバイナリ | OS サンドボックスのバックエンド |
+| --- | --- | --- | --- |
+| macOS（Apple Silicon） | 対応 | `aarch64-apple-darwin` | Seatbelt（`sandbox-exec`） |
+| macOS（Intel） | 対応 | `x86_64-apple-darwin` | Seatbelt（`sandbox-exec`） |
+| Linux（`x86_64`） | 対応 | `x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl` | Landlock（kernel 5.13 以降） |
+| Linux（`aarch64`） | 対応 | 未配布 | Landlock（kernel 5.13 以降） |
+| Windows | 非対応 | 未配布 | 利用不可 |
+
+`scripts/install.sh` が配布済みバイナリを取得できるのは macOS（Apple Silicon・
+Intel）と Linux の `x86_64` だけで、それ以外では `unsupported operating system
+or architecture` で停止します。CI がビルド・公開するのは上記のターゲットのみで、
+Linux `aarch64` はソースビルドはできてもリリース対象には含まれません。サンドボックス
+のバックエンドは実行開始時に判定し、Landlock の ABI1（kernel 5.13）未満、入れ子の
+サンドボックスで Seatbelt が使えない場合、Windows では `unavailable` と報告します。
+バックエンドごとの制約は[SECURITY.md](SECURITY.md)を参照してください。
+
 ### ソースからの導入
 
 ```bash
@@ -159,7 +182,8 @@ commandagent --help
 
 ### リリース済みバイナリ
 
-Rust ツールチェーンなしで macOS または Linux x86_64 に導入できます。
+Rust ツールチェーンなしで macOS（Apple Silicon・Intel）または Linux
+`x86_64` に導入できます。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh

@@ -152,6 +152,28 @@ Other entry points:
 | Node.js and npm (optional) | Installing and running the interaction probe |
 | Python 3 (optional) | Evaluation tooling and Python-oriented checks |
 
+### Supported platforms
+
+The prebuilt binaries come from GitHub Releases; any other target needs a source
+build. `scripts/install.sh` and `.github/workflows/release.yml` own this matrix,
+and the sandbox status matches [SECURITY.md](SECURITY.md).
+
+| Platform | Source build | Prebuilt binary | OS sandbox backend |
+| --- | --- | --- | --- |
+| macOS (Apple Silicon) | Supported | `aarch64-apple-darwin` | Seatbelt (`sandbox-exec`) |
+| macOS (Intel) | Supported | `x86_64-apple-darwin` | Seatbelt (`sandbox-exec`) |
+| Linux (`x86_64`) | Supported | `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` | Landlock (kernel 5.13 or newer) |
+| Linux (`aarch64`) | Supported | Not published | Landlock (kernel 5.13 or newer) |
+| Windows | Not supported | Not published | Unavailable |
+
+`scripts/install.sh` downloads the prebuilt binary for macOS (Apple Silicon or
+Intel) and Linux `x86_64`, and stops with `unsupported operating system or
+architecture` otherwise. CI builds and publishes only the targets above; a Linux
+`aarch64` source build is available but is not part of the release matrix. The
+sandbox backend is probed at run start and reports `unavailable` below Landlock
+ABI1 (kernel 5.13), when a nested sandbox hides Seatbelt, or on Windows; see
+[SECURITY.md](SECURITY.md) for the per-backend limits.
+
 ### From source
 
 ```bash
@@ -163,7 +185,8 @@ commandagent --help
 
 ### Prebuilt release binary
 
-Install a verified macOS or Linux x86_64 binary without a Rust toolchain:
+Install a verified macOS (Apple Silicon or Intel) or Linux `x86_64` binary
+without a Rust toolchain:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh

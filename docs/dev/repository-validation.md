@@ -15,6 +15,16 @@ cargo test
 cargo run -- --help
 ```
 
+## GUI version
+
+`gui/package.json` is not published on its own, so it is not versioned
+independently: its `version` tracks the crate version in the repository-root
+`Cargo.toml`, and `gui/package-lock.json` repeats the same value in its two
+`version` fields (`""` and the root package). Bump both when `Cargo.toml`
+changes its version, and keep the three values equal. The GUI is built and
+served from the same commit as the crate, so a second version scheme would only
+misreport which crate it belongs to.
+
 ## UAT provenance
 
 Before a UAT run, verify the binary provenance:
