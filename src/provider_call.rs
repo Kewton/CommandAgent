@@ -1165,7 +1165,19 @@ fn restore_size_refusals(
         let scrub = |path: &str| {
             redaction.map_or_else(|| path.to_string(), |context| context.scrub_text(path))
         };
-        if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
+        // Issue #1183 review: the fixed `wrong_type` sentence is text the host owns,
+        // so it is rebuilt after the scrub from the typed refusal rather than kept as
+        // the scrub left it. A registered value that is one of its words cannot mask
+        // it; the refusal JSON and its paths are rebuilt with the same scrub.
+        if let Some(rebuilt) =
+            crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_wrong_type(
+                &diagnostic,
+                message.name.as_deref().unwrap_or_default(),
+                &scrub,
+            )
+        {
+            message.content = rebuilt;
+        } else if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
             &message.content,
             &diagnostic,
             &scrub,
@@ -1205,11 +1217,16 @@ fn rebuild_size_less_refusal(
     let sanitized = crate::tools::profile_tools::schema::validate::sanitized(diagnostic, scrub);
     let error = anyhow::Error::new(crate::tools::profile_tools::ToolRefusalError::new(
         format!("extension_tool_rejected: `{name}`: {sanitized}"),
-        Some(sanitized),
+        Some(sanitized.clone()),
     ));
     let feedback =
         crate::minimal_loop::tool_feedback::recoverable_tool_feedback(name, &error, None);
-    crate::state::tool_history::history_content(Some(name), &feedback)
+    // Issue #1183 review: a `wrong_type` refusal's fixed sentence is host text, so it
+    // is held out of this second scrub and bounded the same way, instead of being
+    // masked again by a registered value that equals one of its words.
+    crate::minimal_loop::tool_feedback::schema_feedback::bound_keeping_host_sentence(
+        name, &sanitized, &feedback,
+    )
 }
 
 #[allow(clippy::too_many_arguments, reason = "borrowed call and trace inputs")]
