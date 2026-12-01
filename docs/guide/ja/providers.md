@@ -163,7 +163,7 @@ base URL は HTTP または HTTPS に限定し、credential、query、fragment �
 tool と既存の検証済み text/XML fallback を利用できます。互換 server または model が structured
 tool call を安定して実装しない場合は `--tool-protocol text` を使ってください。既定では provider
 turn は単一の非ストリーミング応答のままです。明示的な `stream = "on"`（`--stream on`、preset、
-ワークスペースの `config.toml`）を指定した場合だけ、`chat_completions` 輸送もサーバー送信
+設定ファイルの stream キー）を指定した場合だけ、`chat_completions` 輸送もサーバー送信
 イベントのストリームとして運び、長いターンがアイドルのプロキシで切断されないようにします。
 未指定または `"off"`、`responses` API、および `usage_tariff` の wallet または
 provider-billed の wallet（`run_budget`）が有効な実行は、いずれも単一の

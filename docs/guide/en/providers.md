@@ -182,13 +182,13 @@ function tools and the existing validated text/XML fallback are available;
 use `--tool-protocol text` when a compatible server or model does not reliably
 implement structured tool calls. By default a provider turn stays on the
 single non-streaming response. An explicit `stream = "on"` (`--stream on`, a
-preset, or the workspace `config.toml`) instead carries the `chat_completions`
-transport as a server-sent event stream, so a slow turn is not cut off by an
-idle proxy; an absent or `"off"` value, the `responses` API, and any run under a
-`usage_tariff` wallet or a provider-billed wallet (`run_budget`) stay on the
-single non-streaming response. Raw chunks are rendered only for an interactive
-stdin and stdout TTY. The existing Escape/Ctrl-C provider cancellation boundary
-remains active either way.
+preset, or the stream key in a config file) instead carries the
+`chat_completions` transport as a server-sent event stream, so a slow turn is
+not cut off by an idle proxy; an absent or `"off"` value, the `responses` API,
+and any run under a `usage_tariff` wallet or a provider-billed wallet
+(`run_budget`) stay on the single non-streaming response. Raw chunks are
+rendered only for an interactive stdin and stdout TTY. The existing
+Escape/Ctrl-C provider cancellation boundary remains active either way.
 
 LM Studio uses this same transport with its existing `lm-studio`,
 `--lm-studio-host`, and `LM_STUDIO_API_TOKEN` names. Those settings remain
