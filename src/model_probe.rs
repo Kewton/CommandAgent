@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::{Config, Provider};
+use crate::config::{Config, Provider, ProviderRole};
 use crate::minimal_loop::loop_run::{
     ActionNoToolPolicy, CompletionContractPathMerge, CompletionContractVerification,
     ContractEnforcement, PromptArtifactExtraction, RunSessionOptions, RunSessionScope,
@@ -16,7 +16,7 @@ use crate::minimal_loop::loop_run::{
 };
 use crate::provider_call::{
     ProviderCallOverrides, ProviderCallScope, ProviderChatRequest, chat_with_cancel,
-    chat_with_cancel_and_response_limit_and_overrides,
+    chat_with_cancel_and_response_limit_and_overrides_with_client_events_path,
 };
 use crate::providers::{AssistantReply, ChatClient};
 use crate::state::{ConversationMessage, SessionSnapshot, ToolCall};
@@ -340,9 +340,14 @@ pub fn run_with_output_dir(
             ProbeTaskKind::JsonSchema => {
                 run_json_schema_probe(planner, &probe_config, &task, &events_path, events_before)?
             }
-            ProbeTaskKind::ClassifierClosed => {
-                run_classifier_probe(planner, &probe_config, &task, &events_path, events_before)?
-            }
+            ProbeTaskKind::ClassifierClosed => run_classifier_probe(
+                planner,
+                &probe_config,
+                &task,
+                &events_path,
+                events_before,
+                config.eval_events_path.as_deref(),
+            )?,
         };
         tasks.push(evidence);
     }
@@ -379,7 +384,12 @@ pub fn run_with_output_dir(
         no_network_guarantee: no_network_commands(&tasks),
         tasks,
     };
-    let card = render_card(&report);
+    let card = render_card(
+        &report,
+        &role_display_label(config, ProviderRole::Executor, report.executor.provider),
+        &role_display_label(config, ProviderRole::Planner, report.planner.provider),
+        &role_display_label(config, ProviderRole::Classifier, report.classifier.provider),
+    );
     let basename = format!(
         "executor-{}--planner-{}--classifier-{}--{}.json",
         sanitize_filename(&config.model),
@@ -516,8 +526,9 @@ fn run_classifier_probe(
     task: &ProbeTask,
     events_path: &Path,
     events_before: usize,
+    client_events_path: Option<&Path>,
 ) -> anyhow::Result<ModelProbeTaskEvidence> {
-    let outcome = chat_with_cancel_and_response_limit_and_overrides(
+    let outcome = chat_with_cancel_and_response_limit_and_overrides_with_client_events_path(
         client,
         config,
         ProviderChatRequest {
@@ -535,6 +546,7 @@ fn run_classifier_probe(
         || false,
         CLASSIFIER_PROBE_MAX_RESPONSE_BYTES,
         ProviderCallOverrides::classifier(config),
+        Some(client_events_path),
     );
     let events = read_event_values(events_path);
     let new_events = events.into_iter().skip(events_before).collect::<Vec<_>>();
@@ -1210,7 +1222,19 @@ fn notable_events(events: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-fn render_card(report: &ModelProbeReport) -> String {
+fn role_display_label(config: &Config, role: ProviderRole, provider: Provider) -> String {
+    match config.provider_label(role) {
+        "openai-compatible" => "openai-compatible".to_string(),
+        _ => format!("{provider:?}"),
+    }
+}
+
+fn render_card(
+    report: &ModelProbeReport,
+    executor_label: &str,
+    planner_label: &str,
+    classifier_label: &str,
+) -> String {
     let metrics = &report.metrics;
     let mut lines = vec![
         "# Model Probe Card".to_string(),
@@ -1218,16 +1242,13 @@ fn render_card(report: &ModelProbeReport) -> String {
         format!("- Version: {}", report.version),
         format!("- Scope: {}", report.scope),
         format!(
-            "- Executor: {:?} `{}`",
-            report.executor.provider, report.executor.model
+            "- Executor: {executor_label} `{}`",
+            report.executor.model
         ),
+        format!("- Planner: {planner_label} `{}`", report.planner.model),
         format!(
-            "- Planner: {:?} `{}`",
-            report.planner.provider, report.planner.model
-        ),
-        format!(
-            "- Classifier: {:?} `{}`",
-            report.classifier.provider, report.classifier.model
+            "- Classifier: {classifier_label} `{}`",
+            report.classifier.model
         ),
         format!("- Tasks: {}", metrics.task_count),
         format!(
@@ -1679,6 +1700,57 @@ mod tests {
         ] {
             assert!(card.contains(expected), "card missing {expected}\n{card}");
         }
+    }
+
+    #[test]
+    fn card_labels_name_the_generic_transport_but_keep_built_in_display() {
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd_arg = cwd.path().to_string_lossy().into_owned();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd_arg,
+            "--provider",
+            "openai-compatible",
+            "--model",
+            "m",
+            "--base-url",
+            "http://127.0.0.1:9",
+        ])
+        .unwrap();
+        let generic =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
+        assert_eq!(
+            role_display_label(&generic, ProviderRole::Executor, generic.provider),
+            "openai-compatible"
+        );
+        assert_eq!(
+            role_display_label(&generic, ProviderRole::Planner, generic.planner_provider),
+            "openai-compatible"
+        );
+        assert_eq!(
+            role_display_label(
+                &generic,
+                ProviderRole::Classifier,
+                generic.classifier_provider
+            ),
+            "openai-compatible"
+        );
+
+        let built_in = Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd_arg,
+            "--provider",
+            "lm-studio",
+            "--model",
+            "m",
+        ]))
+        .unwrap();
+        assert_eq!(
+            role_display_label(&built_in, ProviderRole::Executor, built_in.provider),
+            "LmStudio"
+        );
     }
 
     #[derive(Clone)]
