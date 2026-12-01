@@ -89,6 +89,9 @@ const DECLARED: &[(&str, &str, usize)] = &[
     ("scripts/build-release.sh", "rm -rf", 3),
     ("scripts/install.sh", "rm -rf", 1),
     ("scripts/cmate-pm-watch.sh", "rm -rf", 3),
+    // `scripts/check-issue-worktree.sh` matches the literal `kill ` inside
+    // its `skill status` text; it sends no signal.
+    ("scripts/check-issue-worktree.sh", "kill ", 4),
     // Python signal and recursive delete.
     ("scripts/demo/record_cli_demo.py", "os.kill(", 1),
     ("scripts/eval_lib/heavy_lock.py", "os.kill(", 2),

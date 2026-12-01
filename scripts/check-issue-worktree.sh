@@ -9,9 +9,9 @@ Checks an Issue worktree before dispatch and prints one line per missing item:
   cargo-config  .cargo/config.toml has an absolute [build] target-dir whose last
                 element is the worktree directory name and which is outside the
                 worktree, and ~/.cargo/config.toml does not exist
-  worker-skill
-                .claude/skills/cmate-worker-development/SKILL.md exists, and
-                --commandmate also asks <launcher> for the worker skill
+  worker-skill  .claude/skills/cmate-worker-development/SKILL.md exists, and with
+                --commandmate also "<launcher> skill status <skill> --worktree
+                <id>" exits 0
   clean         git -C <worktree> status --porcelain is empty
 
 Exits 0 when all three pass and 1 when any is missing. It only reads: it never
@@ -135,11 +135,10 @@ check_worker_skill() {
   fi
   if [ -n "$launcher" ]; then
     local -a command
-    local subcommand=skill
     read -r -a command <<< "$launcher"
-    if ! "${command[@]}" "$subcommand" status cmate-worker-development \
+    if ! "${command[@]}" skill status cmate-worker-development \
       --worktree "$worktree_id" >/dev/null 2>&1; then
-      echo "launcher skill-status check failed: $launcher" >&2
+      echo "launcher skill status failed: $launcher" >&2
       return 1
     fi
   fi
