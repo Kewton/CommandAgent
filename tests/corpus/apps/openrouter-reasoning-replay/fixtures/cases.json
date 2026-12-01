@@ -7,7 +7,8 @@
     "reasoning_replay_dropped_types",
     "reasoning_replay_send_dropped_blocks",
     "reasoning_replay_send_dropped_types",
-    "reasoning_replay_unsaved_blocks"
+    "reasoning_replay_unsaved_blocks",
+    "reasoning_replay_compacted_blocks"
   ],
   "provider": "openai-compatible",
   "api": "chat_completions",
@@ -98,6 +99,22 @@
       "dropped_types": [
         "reasoning.text"
       ]
+    },
+    {
+      "id": "compaction-drops-stale-reasoning",
+      "kind": "synthetic",
+      "note": "Issue #1184: when the history exceeds context_budget, the reasoning carries older than the protected tail (the two most recent reasoning messages) are cleared whole before any tool-call run is removed, so the older content and its tool_calls/tool pairs stay. The provider_request reports how many stale blocks were dropped, as a count only.",
+      "context_budget": 1000,
+      "protected_tail": 2,
+      "blocks": [
+        "text-no-signature",
+        "text-no-signature"
+      ],
+      "compacted_blocks": 2,
+      "event": "provider_request",
+      "compacted_blocks_field": "reasoning_replay_compacted_blocks",
+      "reported_blocks": 2,
+      "kept_oldest_tool_pair": true
     }
   ],
   "default_off_bodies": {
