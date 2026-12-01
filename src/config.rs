@@ -16,9 +16,11 @@ pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
 mod env_deferral;
 pub mod openrouter_routing;
+mod preset_keys;
 mod resolution;
 mod toml_comment;
 mod validation;
+pub use preset_keys::SUPPORTED_PRESET_KEYS;
 use resolution::{
     ProviderResolution, load_named_preset, merge_preset, preset_missing_keys, resolve_named_preset,
     resolve_providers,
@@ -28,32 +30,6 @@ pub const LOCAL_PROVIDER_CHAT_TIMEOUT_SECS: u64 = 600;
 pub const REMOTE_PROVIDER_CHAT_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_CONTEXT_BUDGET: usize = 65_536;
 pub const DEFAULT_MODEL: &str = "qwen3.6:27b-coding-nvfp4";
-pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
-    "extends",
-    "pack",
-    "model",
-    "provider",
-    "base_url",
-    "api_key_env",
-    "api",
-    "tool_protocol",
-    "planner_model",
-    "planner_provider",
-    "planner_think",
-    "classifier_model",
-    "classifier_provider",
-    "context_budget",
-    "chat_timeout_secs",
-    "profile",
-    "narration",
-    "footer",
-    "stream",
-    "prompt_layout",
-    "plan_preset",
-    "openrouter_provider",
-    "classifier_disable_thinking",
-    "compatible_reasoning_replay",
-];
 pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "extension_root",
     "narration",
