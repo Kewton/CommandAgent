@@ -8,6 +8,45 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-01
+
+### Added
+
+- `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW=once_fresh` (experimental,
+  opt-in): the one advisory obligation review before a generic edit run's
+  first final answer runs in an isolated fresh session with the same model, so
+  it does not see the implementation conversation. The host builds its only
+  messages (request, changed files, a bounded scrubbed excerpt, observed
+  successful `Bash`); exactly one send with no retries or redirects; only
+  `Read` is offered. Unset, empty, `off` and `once` are unchanged (#1123).
+- Providers guide: an on-demand vLLM / CommandInfer `openai-compatible`
+  preset example with `${ENV}` references and `context_budget` guidance
+  (#1136).
+- Maintainer harness: `scripts/check-issue-worktree.sh` checks an Issue
+  worktree's preparation before dispatch, with two new verify gates
+  (#1069).
+
+### Changed
+
+- On a streamed turn, a deadline reached after the first chunk now emits
+  `provider_turn_timeout` once (`terminal: true`) and stops with the timeout
+  handoff ("after partial output") instead of a generic after-first-chunk
+  error. The turn is still not resent. Deadlines before the first chunk, the
+  planner path and successful turns are unchanged (#1156).
+- The providers guide describes when the `openai-compatible` transport
+  streams (explicit `stream = "on"` without a wallet) (#1166).
+- Each Issue worktree's `.cargo/config.toml` is ignored by Git (#1077).
+
+### Fixed
+
+- Streamed `reasoning_details` that a provider sends in pieces under one
+  `index` are reassembled into one block for reasoning replay when every
+  piece has the observed `reasoning.text` shape; other pieces are dropped and
+  now counted in `reasoning_replay_dropped_blocks` / `_types`. In v0.1.4 such
+  pieces were all dropped and uncounted, so `stream = "on"` with reasoning
+  replay passed no reasoning back. Non-streamed replay bytes are unchanged
+  (#1179).
+
 ## [0.1.4] - 2026-12-01
 
 ### Added
