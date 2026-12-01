@@ -162,6 +162,17 @@ Lessons and procedures that every session must follow belong here.
     `/Volumes/SSD_NX/tmp/heavy-lock/install-worktree-config <worktree>` before
     dispatch; each worktree gets its own target dir under
     `/Volumes/SSD_NX/tmp/cargo-target/`, deleted at cleanup.
+  - Before dispatch, run `scripts/check-issue-worktree.sh <worktree>` on the
+    worktree. Add `--commandmate <launcher> --worktree-id <id>` to also ask the
+    launcher for the worker skill. It applies to every Issue worktree,
+    including one created by hand without `--prepare-worktrees`. It prints one
+    line per missing item and exits non-zero:
+    - `cargo-config`: install it with `install-worktree-config <worktree>`, then
+      confirm `<worktree>/.cargo/config.toml` exists and
+      `~/.cargo/config.toml` does not (the pitfall below).
+    - `worker-skill`: install it with
+      `commandmate skill install cmate-worker-development --worktree <id> -y`.
+    - `clean`: commit or set aside the changes it lists, then rerun the check.
   - Pitfall (2026-11-18/19): the worktree path reached the setup script
     without being split from the other arguments, and the script wrote
     `~/.cargo/config.toml` instead of the worktree's file. After creating a
