@@ -425,29 +425,51 @@ fn add_resolved_configuration_checks(checks: &mut Vec<DoctorCheck>, config: &Con
     checks.push(openrouter_routing::routing_check(config));
 }
 
-/// `compatible_reasoning_replay`: whether reasoning replay is on and where the
-/// decision came from (`env`, `preset:<name>`, or `default`). Never shows
-/// reasoning text. Only emitted when an `openai-compatible` role exists, so a
-/// configuration that cannot replay keeps its prior doctor output byte for byte.
+/// `compatible_reasoning_replay`: whether reasoning replay actually applies and
+/// where the decision came from (`env`, `preset:<name>`, or `default`). Never
+/// shows reasoning text. An explicit "on" that the configuration cannot honour
+/// (no `openai-compatible` role, or the Responses API) is reported as not applied
+/// with its reason. A configuration that names nothing and cannot replay keeps
+/// its prior doctor output byte for byte.
 fn compatible_reasoning_replay_check(config: &Config) -> Option<DoctorCheck> {
-    config.openai_compatible.as_ref()?;
     let resolved = &config.field_sources.compatible_reasoning_replay;
+    if config.openai_compatible.is_none()
+        && resolved.source == crate::config::compatible_reasoning_replay::DEFAULT_SOURCE
+    {
+        return None;
+    }
+    let effective = crate::config::compatible_reasoning_replay::effective(config);
+    let (message, details) = match effective.reason {
+        Some(reason) => (
+            format!("not applied (source={}; reason={reason})", effective.source),
+            json!({
+                "enabled": false,
+                "source": effective.source,
+                "requested": true,
+                "reason": reason,
+            }),
+        ),
+        None => (
+            format!(
+                "{} (source={})",
+                if effective.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                effective.source
+            ),
+            json!({ "enabled": effective.enabled, "source": effective.source }),
+        ),
+    };
     Some(DoctorCheck::new(
         "config.compatible_reasoning_replay",
         "configuration",
         "Compatible reasoning replay",
         CheckStatus::Pass,
-        format!(
-            "{} (source={})",
-            if resolved.enabled {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            resolved.source
-        ),
+        message,
         None,
-        json!({ "enabled": resolved.enabled, "source": resolved.source }),
+        details,
     ))
 }
 

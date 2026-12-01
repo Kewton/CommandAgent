@@ -372,9 +372,8 @@ pub fn render_status_card(config: &Config) -> String {
             config.field_sources.stream
         ),
         format!(
-            "- Compatible reasoning replay: {} ({})",
-            stream_label(config.field_sources.compatible_reasoning_replay.enabled),
-            config.field_sources.compatible_reasoning_replay.source
+            "- Compatible reasoning replay: {}",
+            compatible_replay_label(config)
         ),
     ]);
     lines.join("\n")
@@ -1109,6 +1108,16 @@ fn stream_label(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
 
+/// The effective replay setting and its source. An explicit request the
+/// configuration cannot honour is shown as off with the reason.
+fn compatible_replay_label(config: &Config) -> String {
+    let effective = crate::config::compatible_reasoning_replay::effective(config);
+    match effective.reason {
+        Some(reason) => format!("off ({}; not applied: {reason})", effective.source),
+        None => format!("{} ({})", stream_label(effective.enabled), effective.source),
+    }
+}
+
 fn tool_start_label(event: &Value) -> String {
     let name = text(event, "name").unwrap_or_else(|| "tool".to_string());
     let Some(summary) = event.get("arguments") else {
@@ -1760,7 +1769,9 @@ mod tests {
         assert!(card.contains("- Footer: off (preset:local)"), "{card}");
         assert!(card.contains("- Streaming: off (default:repl)"), "{card}");
         assert!(
-            card.contains("- Compatible reasoning replay: on (preset:local)"),
+            card.contains(
+                "- Compatible reasoning replay: off (preset:local; not applied: no openai-compatible role)"
+            ),
             "{card}"
         );
         assert!(card.contains("- Inference: explicit"), "{card}");

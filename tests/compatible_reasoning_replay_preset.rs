@@ -18,8 +18,10 @@
 
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -180,7 +182,7 @@ fn sse_reply(turn: usize) -> String {
 /// Runs `commandagent` in a fresh workspace whose `[preset.thinking]` is
 /// `preset`, with `replay_env` applied only when given. The provider is the
 /// loopback `openai-compatible` server.
-fn run_with_server(preset: &str, replay_env: Option<&str>) -> Outcome {
+fn run_with_server(preset: &str, replay_env: Option<&OsStr>) -> Outcome {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
     write_preset(workspace.path(), preset);
@@ -228,7 +230,7 @@ fn run_with_server(preset: &str, replay_env: Option<&str>) -> Outcome {
 }
 
 /// Runs `commandagent` for a configuration that must fail before any request.
-fn run_expecting_config_error(preset: &str, replay_env: Option<&str>, args: &[&str]) -> Outcome {
+fn run_expecting_config_error(preset: &str, replay_env: Option<&OsStr>, args: &[&str]) -> Outcome {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");
     write_preset(workspace.path(), preset);
@@ -260,7 +262,7 @@ fn write_preset(root: &Path, preset: &str) {
 fn child(
     workspace: &Path,
     home: &Path,
-    replay_env: Option<&str>,
+    replay_env: Option<&OsStr>,
     extra: &[&str],
 ) -> std::process::Output {
     let cwd = workspace.to_string_lossy().to_string();
@@ -362,19 +364,108 @@ fn a_non_empty_environment_value_wins_over_the_preset() {
     // A false environment value beats a true preset.
     assert_not_replayed(&run_with_server(
         "compatible_reasoning_replay = true\n",
-        Some("0"),
+        Some(OsStr::new("0")),
     ));
     // A true environment value turns a false or absent preset on.
     assert_replayed(&run_with_server(
         "compatible_reasoning_replay = false\n",
-        Some("1"),
+        Some(OsStr::new("1")),
     ));
-    assert_replayed(&run_with_server("model = \"m-1\"\n", Some("on")));
-    // An empty environment value falls back to the preset.
+    assert_replayed(&run_with_server(
+        "model = \"m-1\"\n",
+        Some(OsStr::new("on")),
+    ));
+    // An exactly empty environment value falls back to the preset.
     assert_replayed(&run_with_server(
         "compatible_reasoning_replay = true\n",
-        Some(""),
+        Some(OsStr::new("")),
     ));
+}
+
+/// Issue #1171 review: a value that is set but not an on-word is an explicit
+/// choice and wins over the preset. Whitespace-only and non-UTF-8 bytes are off,
+/// so a true preset is suppressed instead of replayed.
+#[test]
+fn whitespace_and_non_utf8_environment_values_suppress_a_true_preset() {
+    for value in [OsStr::new("   "), OsStr::new("\t")] {
+        assert_not_replayed(&run_with_server(
+            "compatible_reasoning_replay = true\n",
+            Some(value),
+        ));
+    }
+    let invalid_utf8 = OsStr::from_bytes(&[0xFF]);
+    assert_not_replayed(&run_with_server(
+        "compatible_reasoning_replay = true\n",
+        Some(invalid_utf8),
+    ));
+}
+
+/// Runs `--doctor --json --offline` and returns the parsed report.
+fn run_doctor_json(preset: &str, replay_env: Option<&OsStr>, args: &[&str]) -> serde_json::Value {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    write_preset(workspace.path(), preset);
+    let mut full = vec!["--doctor", "--json", "--offline"];
+    full.extend_from_slice(args);
+    let output = child(workspace.path(), home.path(), replay_env, &full);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "doctor JSON: {error}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+fn replay_check(report: &serde_json::Value) -> &serde_json::Value {
+    report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["id"] == "config.compatible_reasoning_replay")
+        .expect("a replay check")
+}
+
+#[test]
+fn doctor_reports_an_env_request_without_a_compatible_role_as_not_applied() {
+    let report = run_doctor_json(
+        "model = \"m-1\"\n",
+        Some(OsStr::new("on")),
+        &["--provider", "ollama", "--model", "m-1", "--preset", PRESET],
+    );
+    let check = replay_check(&report);
+    assert_eq!(check["details"]["enabled"], false, "{check}");
+    assert_eq!(check["details"]["source"], "env", "{check}");
+    assert_eq!(check["details"]["requested"], true, "{check}");
+    assert_eq!(
+        check["details"]["reason"], "no openai-compatible role",
+        "{check}"
+    );
+    assert!(check["message"].as_str().unwrap().contains("not applied"));
+}
+
+#[test]
+fn doctor_reports_the_responses_api_as_not_applied() {
+    let report = run_doctor_json(
+        "model = \"m-1\"\n",
+        Some(OsStr::new("on")),
+        &[
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--api",
+            "responses",
+            "--model",
+            "m-1",
+            "--preset",
+            PRESET,
+        ],
+    );
+    let check = replay_check(&report);
+    assert_eq!(check["details"]["enabled"], false, "{check}");
+    assert_eq!(check["details"]["source"], "env", "{check}");
+    assert_eq!(check["details"]["reason"], "responses api", "{check}");
 }
 
 #[test]

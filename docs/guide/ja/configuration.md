@@ -237,12 +237,15 @@ CommandAgent はこの field を外して再送しません。
 `stream = "on"` の SSE の両方）。少なくとも 1 つの `openai-compatible` 役割を要求し、
 無い場合は構成エラーです。既定は `false` です。
 
-優先順位は固定です。空でない `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` の値（`0`、
-`false`、`off`、`no` のような偽の値を含む）が勝ちます。未設定または空なら preset の宣言、
-どちらも無ければ off です。off のときはリクエスト本文とイベントが従来とバイト完全一致し、
-`--doctor` と `/status` は有効かどうかと出どころ（`env`、`preset:<name>`、`default`）を
-思考の本文を出さずに報告します。不正な値（クォート文字列、数値、その他の形）は値を
-エコーせずに構成解決をエラー終了します。
+優先順位は固定です。`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` は、完全な空文字列以外の
+値が設定されていれば勝ちます。偽の値（`0`、`false`、`off`、`no`）も、空白だけや非 UTF-8 の
+バイトも同様で、いずれも off として解釈されます。未設定または完全な空文字列のときだけ
+preset の宣言が決め、どちらも無ければ off です。したがって環境変数の未知の値はエラーでは
+なく off です。**preset** の不正な値（クォート文字列、数値、その他の boolean でない TOML の
+形）は構成エラーで、値をエコーしません。off のときはリクエスト本文とイベントが従来と
+バイト完全一致し、`--doctor` と `/status` は実際に効くかどうか、出どころ（`env`、
+`preset:<name>`、`default`）、および明示した要求が効かない理由（`openai-compatible` の
+役割が無い、Responses API）を、思考の本文を出さずに報告します。
 
 ## トップレベルキー
 

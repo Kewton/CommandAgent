@@ -119,30 +119,77 @@ fn resolve_with(
             declared.source
         );
     }
-    if !any_openai_compatible {
-        return Ok(Resolved::default());
-    }
-    if let Some(enabled) = environment {
-        return Ok(Resolved {
+    // The requested value and its source are recorded even when no
+    // openai-compatible role exists, so diagnostics can say the request is
+    // explicitly set but cannot take effect. It never turns replay on for a
+    // configuration that cannot replay: the client only reads `enabled` for a
+    // compatible role, and `effective` reports it as not applied.
+    Ok(match (environment, declared) {
+        (Some(enabled), _) => Resolved {
             enabled,
             source: ENV_SOURCE.to_string(),
-        });
-    }
-    Ok(match declared {
-        Some(declared) => Resolved {
+        },
+        (None, Some(declared)) => Resolved {
             enabled: declared.value,
             source: declared.source.clone(),
         },
-        None => Resolved::default(),
+        (None, None) => Resolved::default(),
     })
+}
+
+/// Why an explicit "on" cannot take effect.
+pub const NO_COMPATIBLE_ROLE_REASON: &str = "no openai-compatible role";
+/// Why an explicit "on" cannot take effect on the Responses API.
+pub const RESPONSES_API_REASON: &str = "responses api";
+
+/// The setting as it actually applies, for `--doctor` and `/status`. An explicit
+/// "on" that the configuration cannot honour is `enabled: false` with a reason;
+/// a request that is not explicitly set stays as recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Effective {
+    pub enabled: bool,
+    pub source: String,
+    pub reason: Option<&'static str>,
+}
+
+/// [`Effective`] for `config`.
+pub fn effective(config: &super::Config) -> Effective {
+    effective_for(
+        &config.field_sources.compatible_reasoning_replay,
+        config.openai_compatible.is_some(),
+        config.openai_api,
+    )
+}
+
+/// [`effective`] without a whole [`Config`](super::Config), so the rule is
+/// testable on its own.
+pub fn effective_for(
+    resolved: &Resolved,
+    has_compatible_role: bool,
+    api: super::OpenAiApi,
+) -> Effective {
+    let reason = if !resolved.enabled {
+        None
+    } else if !has_compatible_role {
+        Some(NO_COMPATIBLE_ROLE_REASON)
+    } else if api == super::OpenAiApi::Responses {
+        Some(RESPONSES_API_REASON)
+    } else {
+        None
+    };
+    Effective {
+        enabled: resolved.enabled && reason.is_none(),
+        source: resolved.source.clone(),
+        reason,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{merge_inherited, parse_value, resolve_with};
-    use crate::config::{PresetConfig, sourced};
+    use super::{Resolved, effective_for, merge_inherited, parse_value, resolve_with};
+    use crate::config::{OpenAiApi, PresetConfig, sourced};
 
     const KEY: &str = "preset.thinking.compatible_reasoning_replay";
 
@@ -191,10 +238,15 @@ mod tests {
     }
 
     #[test]
-    fn no_role_is_not_applicable_and_true_there_is_refused() {
-        let off = resolve_with(&None, false, Some(true)).unwrap();
-        assert!(!off.enabled);
-        assert_eq!(off.source, "default");
+    fn an_explicit_request_without_a_role_is_recorded_but_not_applied() {
+        let requested = resolve_with(&None, false, Some(true)).unwrap();
+        assert!(requested.enabled);
+        assert_eq!(requested.source, "env");
+        let effective = effective_for(&requested, false, OpenAiApi::ChatCompletions);
+        assert!(!effective.enabled);
+        assert_eq!(effective.source, "env");
+        assert_eq!(effective.reason, Some(super::NO_COMPATIBLE_ROLE_REASON));
+
         let error = format!(
             "{:#}",
             resolve_with(&declared(true, "preset:ollama"), false, None).unwrap_err()
@@ -203,6 +255,28 @@ mod tests {
             error.contains("requires at least one openai-compatible role"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn responses_api_is_reported_as_not_applied() {
+        let on = Resolved {
+            enabled: true,
+            source: "preset:thinking".to_string(),
+        };
+        let effective = effective_for(&on, true, OpenAiApi::Responses);
+        assert!(!effective.enabled);
+        assert_eq!(effective.source, "preset:thinking");
+        assert_eq!(effective.reason, Some(super::RESPONSES_API_REASON));
+
+        let applied = effective_for(&on, true, OpenAiApi::ChatCompletions);
+        assert!(applied.enabled);
+        assert_eq!(applied.reason, None);
+
+        let off = Resolved::default();
+        let defaulted = effective_for(&off, true, OpenAiApi::ChatCompletions);
+        assert!(!defaulted.enabled);
+        assert_eq!(defaulted.source, "default");
+        assert_eq!(defaulted.reason, None);
     }
 
     #[test]

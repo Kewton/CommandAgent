@@ -219,14 +219,18 @@ every later request, in both non-streaming and `stream = "on"` SSE modes; it
 requires at least one `openai-compatible` role and is a configuration error
 otherwise. The default is `false`.
 
-Precedence is fixed: a non-empty `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` value
-wins, including a false value (`0`, `false`, `off`, `no`); when that variable is
-unset or empty the preset declaration decides; when neither exists the setting is
-off. With it off, the request body and events stay byte-identical to before, and
-`--doctor` and `/status` report whether it is on and its source (`env`,
-`preset:<name>`, or `default`) without ever printing reasoning text. An invalid
-value (a quoted string, a number, or any other shape) fails configuration
-resolution without echoing the value.
+Precedence is fixed: `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` wins whenever it
+is set to anything but the exact empty string, including a false value (`0`,
+`false`, `off`, `no`) and whitespace-only or non-UTF-8 bytes, which parse as off;
+when that variable is unset or exactly empty the preset declaration decides; when
+neither exists the setting is off. An unknown environment value is therefore off,
+not an error. An invalid **preset** value (a quoted string, a number, or any
+other non-boolean TOML shape) is a configuration error and never echoes the
+value. With the setting off, the request body and events stay byte-identical to
+before, and `--doctor` and `/status` report whether it actually applies, its
+source (`env`, `preset:<name>`, or `default`), and the reason it does not apply
+when an explicit request cannot take effect (no `openai-compatible` role, or the
+Responses API), without ever printing reasoning text.
 
 ## Top-level keys
 
