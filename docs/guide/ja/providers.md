@@ -161,8 +161,15 @@ api_key_env = "GATEWAY_API_KEY"
 base URL は HTTP または HTTPS に限定し、credential、query、fragment を含められません。診断には
 設定した環境変数名を記録しますが、その値は redact され event に書き込まれません。native function
 tool と既存の検証済み text/XML fallback を利用できます。互換 server または model が structured
-tool call を安定して実装しない場合は `--tool-protocol text` を使ってください。provider turn は
-非ストリーミングで、既存の Escape/Ctrl-C provider cancellation 境界は維持されます。
+tool call を安定して実装しない場合は `--tool-protocol text` を使ってください。既定では provider
+turn は単一の非ストリーミング応答のままです。明示的な `stream = "on"`（`--stream on`、preset、
+ワークスペースの `config.toml`）を指定した場合だけ、`chat_completions` 輸送もサーバー送信
+イベントのストリームとして運び、長いターンがアイドルのプロキシで切断されないようにします。
+未指定または `"off"`、`responses` API、および `usage_tariff` の wallet または
+provider-billed の wallet（`run_budget`）が有効な実行は、いずれも単一の
+非ストリーミング応答のままです。生のチャンクを描画するのは stdin と stdout がともに
+対話型 TTY のときだけです。Escape/Ctrl-C provider cancellation 境界はどちらの経路でも
+維持されます。
 
 LM Studio は同じ transport を既存の `lm-studio`、`--lm-studio-host`、
 `LM_STUDIO_API_TOKEN` 名で使います。これらは後方互換のまま維持され、汎用形式へ自動変換されません。
@@ -237,7 +244,11 @@ off のままです。off のときは何も記録・付与・送信せず、LM 
   空配列・`null`・その他の形は何も返さず文字列へ fallback しません。block は書き換えも content としての
   描画もしません。
 - 対象は **Chat Completions だけ**で、Responses の経路は変わりません。
-- 各 turn はこの transport の他の turn と同じく **non-streaming** です。
+- その turn の輸送は[設定](configuration.md)の規則に従います。既定では単一の
+  non-streaming 応答のままで、wallet なしの明示的な `stream = "on"` のときだけ
+  サーバー送信イベントとして運びます。replay は streamed の応答にも適用し、各 chunk の
+  `choices[0].delta` から読みます。同じ `index` の繰り返しで分割して届いた block は
+  断片の組とみなして丸ごと外し、replay しません。
 
 replay と **provider 請求の run budget（wallet）** はこの経路で同時に使えます。wallet の経路では
 request body を予約・送信の前に再シリアライズしなくなりました。replay する block を含む生のバイトが
