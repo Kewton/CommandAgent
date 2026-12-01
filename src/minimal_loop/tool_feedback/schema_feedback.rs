@@ -109,11 +109,65 @@ fn schema_violation(name: &str, error: &anyhow::Error) -> Option<String> {
 
 /// Whether the typed refusal names `wrong_type` at any violation, in the order it
 /// gave them. Read from the diagnostic alone, never from an error's words.
-fn names_wrong_type(diagnostic: &RefusalDiagnostic) -> bool {
+pub(crate) fn names_wrong_type(diagnostic: &RefusalDiagnostic) -> bool {
     diagnostic
         .violations
         .iter()
         .any(|violation| violation.code == "wrong_type")
+}
+
+/// Issue #1183 review: rebuild a `wrong_type` refusal at send time from the host's
+/// typed data, with [`WRONG_TYPE_SENTENCE`] kept whole across the scrub. It is the
+/// same idea as Issue #1129: the sentence is text the product owns, not the model's,
+/// so a registered value that equals one of its words cannot mask it, while every
+/// other part — the tool name, the refusal JSON and its paths — is scrubbed as it is
+/// today. `None` for a refusal without `wrong_type`, so today's path is untouched.
+pub(crate) fn rebuilt_wrong_type(
+    diagnostic: &RefusalDiagnostic,
+    name: &str,
+    scrub: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    if !names_wrong_type(diagnostic) {
+        return None;
+    }
+    // The same JSON the host rendered at build time, with its paths scrubbed and its
+    // typed sizes put back; the marker and the data after it are unchanged.
+    let data = crate::tools::profile_tools::schema::validate::render_scrubbed(diagnostic, scrub);
+    let error = anyhow::Error::new(ToolRefusalError::new(
+        format!("extension_tool_rejected: `{name}`: {MARKER}{data}"),
+        Some(diagnostic.clone()),
+    ));
+    // `schema_violation` picks the same shape and place the build time did: the
+    // sentence after the refusal's own text when it fits, else right after the
+    // summary, so a cut can never push out the stage, the counts or a shown violation.
+    let feedback = schema_violation(name, &error)?;
+    Some(bound_keeping_host_sentence(name, diagnostic, &feedback))
+}
+
+/// The history bound, with a `wrong_type` refusal's [`WRONG_TYPE_SENTENCE`] held
+/// out of the scrub. The sentence is text the product owns, so a registered value
+/// that equals one of its words must not mask it; every other character — the tool
+/// name, the refusal's own text, the paths — is scrubbed and bounded by the same
+/// history policy as before (Issue #1183 review).
+pub(crate) fn bound_keeping_host_sentence(
+    name: &str,
+    diagnostic: &RefusalDiagnostic,
+    feedback: &str,
+) -> String {
+    if !names_wrong_type(diagnostic) || !feedback.contains(WRONG_TYPE_SENTENCE) {
+        return crate::state::tool_history::history_content(Some(name), feedback);
+    }
+    let placeholder = sentence_placeholder();
+    let held = feedback.replace(WRONG_TYPE_SENTENCE, &placeholder);
+    let bounded = crate::state::tool_history::history_content(Some(name), &held);
+    bounded.replace(&placeholder, WRONG_TYPE_SENTENCE)
+}
+
+/// A private-use character repeated to the sentence's length: never whitespace, so
+/// the whole-token cut keeps or drops it as one token and can never split it, and
+/// never a word a registered value would be, so the scrub leaves it to be put back.
+fn sentence_placeholder() -> String {
+    std::iter::repeat_n('\u{E000}', WRONG_TYPE_SENTENCE.chars().count()).collect()
 }
 
 /// The short summary of a typed refusal: fixed codes and stages, the counts, and
@@ -261,7 +315,8 @@ fn shown_as_is(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, schema_violation, summary, summary_of,
+        AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, WRONG_TYPE_SENTENCE,
+        bound_keeping_host_sentence, rebuilt_wrong_type, schema_violation, summary, summary_of,
     };
     use crate::state::{MeasuredSize, RefusalDiagnostic, RefusalViolation};
     use crate::tools::profile_tools::schema::{MAX_DIAGNOSTICS, SizeDetail};
@@ -464,8 +519,6 @@ mod tests {
         }
     }
 
-    use super::WRONG_TYPE_SENTENCE;
-
     /// A schema refusal as the loop sees it: the message the host built and the
     /// typed diagnostic beside it.
     fn typed(diagnostic: RefusalDiagnostic) -> anyhow::Error {
@@ -597,6 +650,92 @@ mod tests {
         assert!(
             cut_at > sentence_at && cut_at < sentence_at + WRONG_TYPE_SENTENCE.len(),
             "the cut must land inside the sentence: {snippet}"
+        );
+    }
+
+    /// Issue #1183 review: only a `wrong_type` refusal is rebuilt at send time, so
+    /// today's path is untouched for every other refusal.
+    #[test]
+    fn only_a_wrong_type_refusal_is_rebuilt_at_send_time() {
+        let scrub = |text: &str| text.to_string();
+        assert!(rebuilt_wrong_type(&violations(&[("wrong_type", "/mode")]), "T", &scrub).is_some());
+        for codes in [
+            &[("enum_mismatch", "/mode")][..],
+            &[("unknown_key", "/a"), ("above_maximum", "/b")][..],
+        ] {
+            assert_eq!(rebuilt_wrong_type(&violations(codes), "T", &scrub), None);
+        }
+    }
+
+    /// Issue #1183 review: the held-out sentence is put back whole, and every other
+    /// character is still scrubbed and bounded by the same history policy.
+    #[test]
+    fn the_held_out_sentence_is_whole_and_the_rest_is_scrubbed_and_bounded() {
+        let registered = "declares";
+        let scrub = |text: &str| text.replace(registered, "<redacted>");
+        let diagnostic = violations(&[("wrong_type", "/mode")]);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
+        assert!(
+            !rebuilt
+                .replace(WRONG_TYPE_SENTENCE, "")
+                .contains(registered),
+            "{rebuilt}"
+        );
+        assert!(
+            rebuilt.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
+            "{rebuilt}"
+        );
+
+        // The sentence's words are the only ones held out: a registered value in a path
+        // is still redacted after the scrub, whatever the sentence says.
+        let held = violations(&[("wrong_type", "/declares")]);
+        let rebuilt = rebuilt_wrong_type(&held, "T", &scrub).expect("a rebuild");
+        assert!(rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
+        assert!(
+            rebuilt.contains(r#"{"code":"wrong_type","path":"/<redacted>"}"#),
+            "{rebuilt}"
+        );
+
+        // A refusal without the sentence is today's history exactly: no placeholder,
+        // no change, whatever the scrub would do to it.
+        let plain = violations(&[("enum_mismatch", "/mode")]);
+        let today =
+            format!("{LEAD}T{AFTER_NAME}extension_tool_rejected: `T`: {plain}. {LAST_SENTENCE}");
+        assert_eq!(
+            bound_keeping_host_sentence("T", &plain, &today),
+            crate::state::tool_history::history_content(Some("T"), &today)
+        );
+    }
+
+    /// Issue #1183 review: a cut that reaches the held-out sentence drops it whole,
+    /// and the summary stays because the placeholder has the sentence's length.
+    #[test]
+    fn a_cut_drops_the_held_out_sentence_whole_and_keeps_the_summary() {
+        let name = "SubmitFeedbackForTheSyntheticFixtureOfIssue1183";
+        let long = violations(&[
+            ("wrong_type", &format!("/{}", "k".repeat(120))),
+            ("wrong_type", &format!("/{}", "l".repeat(120))),
+            ("wrong_type", &format!("/{}", "m".repeat(120))),
+            ("wrong_type", &format!("/{}", "n".repeat(120))),
+            ("wrong_type", &format!("/{}", "o".repeat(120))),
+            ("wrong_type", &format!("/{}", "p".repeat(120))),
+            ("wrong_type", &format!("/{}", "q".repeat(120))),
+            ("wrong_type", &format!("/{}", "r".repeat(120))),
+        ]);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt = rebuilt_wrong_type(&long, name, &scrub).expect("a summary leads it");
+        assert!(rebuilt.chars().count() <= 500, "{rebuilt}");
+        assert!(
+            rebuilt.contains(
+                "schema_violation stage=received_native violations=8+ shown=3 omitted=5+:"
+            ),
+            "{rebuilt}"
+        );
+        assert!(!rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
+        assert!(
+            !rebuilt.contains('\u{E000}'),
+            "the placeholder leaked: {rebuilt}"
         );
     }
 }

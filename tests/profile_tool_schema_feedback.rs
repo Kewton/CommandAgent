@@ -367,15 +367,20 @@ impl Run {
 
 /// One refused call and then `done`. `secret` installs a dummy credential first.
 fn run(env: &Env, raw: &str, secret: bool) -> Run {
+    run_registered(env, raw, secret.then_some(DUMMY_SECRET))
+}
+
+/// One refused call and then `done`. `credential` is registered before the run.
+fn run_registered(env: &Env, raw: &str, credential: Option<&str>) -> Run {
     let reader = Arc::new(RecordingReader::default());
     register_read_executor(RUNTIME, reader.clone());
     let http = FakeHttp::start(vec![tool_reply(env.tool, raw), text_reply("done")]);
     let mut config = env.config();
     config.lm_studio_host = http.url.clone();
-    if secret {
+    if let Some(credential) = credential {
         let mut catalog = SecretCatalog::new();
         catalog
-            .register_credential("DUMMY_API_KEY", DUMMY_SECRET)
+            .register_credential("DUMMY_API_KEY", credential)
             .unwrap();
         install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
     }
@@ -696,6 +701,65 @@ fn a_refusal_one_character_over_the_limit_leads_with_the_summary() {
             ("unknown_key".to_string(), format!("/{first}")),
             ("unknown_key".to_string(), format!("/{second}")),
         ],
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1183 review: a registered value that is one of the fixed sentence's own
+/// words still leaves the sentence whole, while an input-derived path that holds
+/// the same value stays redacted in the same message. The sentence is host text, so
+/// it is rebuilt after the scrub from the typed refusal (Issue #1129's idea), never
+/// taken from what the scrub left.
+#[test]
+fn a_registered_word_of_the_sentence_does_not_hide_it_and_the_path_stays_redacted() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run_registered(&env, r#"{"mode":1,"declares":1}"#, Some("declares"));
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "declares");
+    // The sentence is host text: it reaches the model whole, word for word.
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    // The refusal's own data is readable, and the path that held the registered
+    // value is still redacted: only the sentence is held out of the scrub.
+    assert!(
+        feedback.contains(r#"{"code":"unknown_key","path":"/<redacted>"}"#),
+        "{feedback}"
+    );
+    assert!(
+        feedback.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
+        "{feedback}"
+    );
+    // `declares` never appears outside the fixed sentence.
+    let outside = feedback.replace(SENTENCE, "");
+    assert!(!outside.contains("declares"), "{feedback}");
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1183 review: holding the fixed sentence out of the scrub opens no path for
+/// a secret. A value that is not one of the sentence's words is still redacted
+/// wherever it came from, inside a `wrong_type` refusal's path as in any other.
+#[test]
+fn the_held_out_sentence_does_not_let_a_registered_value_through() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run(&env, &json!({"mode": 1, DUMMY_SECRET: 1}).to_string(), true);
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "wrong type, secret");
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    for fragment in [DUMMY_SECRET, &DUMMY_SECRET[..12]] {
+        assert!(!feedback.contains(fragment), "`{fragment}`: {feedback}");
+        assert!(
+            !run.requests[1].contains(fragment),
+            "`{fragment}` in the request"
+        );
+    }
+    assert!(
+        feedback.contains(r#"{"code":"unknown_key","path":"/<redacted>"}"#),
+        "{feedback}"
+    );
+    assert!(
+        feedback.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
         "{feedback}"
     );
     set_env(REGISTRY_ENV, None);
