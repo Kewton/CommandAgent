@@ -32,16 +32,18 @@ const RESPONSE_KEYS: [&str; 3] = [
 ];
 
 /// The additive `provider_request` fields of a send-time reasoning record.
-const REQUEST_KEYS: [&str; 3] = [
+const REQUEST_KEYS: [&str; 4] = [
+    "reasoning_replay_compacted_blocks",
     "reasoning_replay_send_dropped_blocks",
     "reasoning_replay_send_dropped_types",
     "reasoning_replay_unsaved_blocks",
 ];
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 7] = [
     "reasoning_replay_blocks",
     "reasoning_replay_dropped_blocks",
     "reasoning_replay_dropped_types",
+    "reasoning_replay_compacted_blocks",
     "reasoning_replay_send_dropped_blocks",
     "reasoning_replay_send_dropped_types",
     "reasoning_replay_unsaved_blocks",

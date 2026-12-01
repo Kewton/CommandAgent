@@ -58,6 +58,7 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
     (
         "provider_request",
         &[
+            "reasoning_replay_compacted_blocks",
             "reasoning_replay_send_dropped_blocks",
             "reasoning_replay_send_dropped_types",
             "reasoning_replay_unsaved_blocks",
@@ -2166,7 +2167,8 @@ mod reasoning_replay_schema_key_tests {
         "reasoning_replay_dropped_blocks",
         "reasoning_replay_dropped_types",
     ];
-    const REQUEST_KEYS: [&str; 3] = [
+    const REQUEST_KEYS: [&str; 4] = [
+        "reasoning_replay_compacted_blocks",
         "reasoning_replay_send_dropped_blocks",
         "reasoning_replay_send_dropped_types",
         "reasoning_replay_unsaved_blocks",

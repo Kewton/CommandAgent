@@ -15,7 +15,17 @@ pub struct CompactionOutcome {
     pub budget_chars: usize,
     /// `true` when nothing removable was left and the history is still over budget.
     pub over_budget: bool,
+    /// How many stale reasoning blocks this pass dropped whole before it removed
+    /// any tool-call history (Issue #1184). Zero for a pass that never compacted
+    /// reasoning, so the send reports nothing and the event stays as it was.
+    pub compacted_blocks: usize,
 }
+
+/// How many of the most recent reasoning-carrying assistant messages compaction
+/// never clears (Issue #1184). The protected window covers the tool loop still in
+/// progress, whose reasoning the model and some protocols still need, so a stale
+/// carry older than it is dropped first and only then is history removed.
+pub const REASONING_PROTECTED_TAIL: usize = 2;
 
 /// Compacts `messages` toward `context_budget`. When nothing removable is left and the history
 /// is still over budget, the overage is reported on stderr here, before the caller builds the
@@ -26,6 +36,18 @@ pub fn compact_if_needed(
 ) -> CompactionOutcome {
     let approx_chars = context_budget.saturating_mul(4);
     let mut total: usize = messages.iter().map(message_chars).sum();
+    // Issue #1184: the stale reasoning replayed on old turns is by far the largest
+    // part of this total, and it is pure context, not execution history. When the
+    // total is over budget, drop the reasoning carries older than the protected
+    // tail whole before a single tool-call run is removed, so the older content
+    // and its `tool_calls` / `tool` pairs survive compaction. This runs only when
+    // the budget is actually exceeded: a turn under budget is left byte for byte
+    // as it was, so the prefix cache keeps hitting.
+    let mut compacted_blocks = 0;
+    if total > approx_chars {
+        compacted_blocks = clear_stale_reasoning(messages);
+        total = messages.iter().map(message_chars).sum();
+    }
     while total > approx_chars {
         let protected = protected_indices(messages);
         let pinned = pinned_indices(messages);
@@ -85,7 +107,52 @@ pub fn compact_if_needed(
         remaining_chars: total,
         budget_chars: approx_chars,
         over_budget,
+        compacted_blocks,
     }
+}
+
+/// Issue #1184: drop the stale reasoning of every assistant message older than the
+/// protected tail, all at once, and return how many blocks that cleared. A carry
+/// is either kept exactly as received or emptied whole into a count: its text is
+/// never summarized, truncated, or rewritten. The whole pass is skipped when any
+/// carried block is not a plain `reasoning.text` block, because a `reasoning.encrypted`
+/// block, an unknown type, or a block with a `signature` or `data` member can bind
+/// a protocol a later turn still enforces. It is also skipped when one removal would
+/// not happen: clearing is done in one sweep, never one block at a time to a
+/// threshold, so the prefix cache is not missed on every turn.
+fn clear_stale_reasoning(messages: &mut [ConversationMessage]) -> usize {
+    // The most recent reasoning-carrying assistant messages, kept whole. Walk from
+    // the end and remember the protected ones' indices.
+    let protected: std::collections::BTreeSet<usize> = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, message)| !message.reasoning.is_empty())
+        .take(REASONING_PROTECTED_TAIL)
+        .map(|(index, _)| index)
+        .collect();
+    // A single block anywhere that is not a plain reasoning.text block disables
+    // the pass for the whole history, protected tail or not: the provider may
+    // require the consecutive sequence of those blocks to stay.
+    if messages
+        .iter()
+        .any(|message| message.reasoning.clearable_blocks().is_none())
+    {
+        return 0;
+    }
+    let mut cleared = 0;
+    for (index, message) in messages.iter_mut().enumerate() {
+        if protected.contains(&index) {
+            continue;
+        }
+        // A carry that already only counts blocks stays as it is, so a second
+        // pass does not double-count or invent a smaller window.
+        if message.reasoning.compacted_blocks() > 0 {
+            continue;
+        }
+        cleared += message.reasoning.clear_whole();
+    }
+    cleared
 }
 
 /// The event recorded when a history cannot be compacted under budget (Issue #1096). It is a
@@ -347,5 +414,185 @@ mod tests {
             .iter()
             .any(|message| message.tool_call_id.as_deref() == Some("call-r"));
         assert_eq!(call_present, output_present);
+    }
+
+    /// A `reasoning.text` carry of `chars` characters, as the provider's blocks.
+    fn text_reasoning(chars: usize) -> crate::providers::reasoning_replay::ReasoningCarry {
+        use crate::providers::reasoning_replay::{RawBlock, ReasoningCarry, ReasoningShape};
+        let block = format!(
+            r#"{{"type":"reasoning.text","text":"{}"}}"#,
+            "t".repeat(chars)
+        );
+        ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(&block).unwrap(),
+            ])),
+        }
+    }
+
+    /// A one-call assistant reply whose call is answered by the next tool message.
+    fn call_pair(
+        call_id: &str,
+        reasoning: crate::providers::reasoning_replay::ReasoningCarry,
+    ) -> [ConversationMessage; 2] {
+        [
+            crate::state::ConversationMessage::assistant_with_reasoning(
+                "",
+                vec![ToolCall {
+                    id: call_id.to_string(),
+                    name: "Read".to_string(),
+                    arguments: json!({"path": "notes.md"}),
+                }],
+                reasoning,
+            ),
+            crate::state::ConversationMessage::tool_result("Read", Some(call_id), "notes contents"),
+        ]
+    }
+
+    /// Issue #1184: over budget, the stale reasoning clears first, so the oldest
+    /// tool-call run survives where before this change it was removed.
+    #[test]
+    fn compaction_clears_stale_reasoning_before_removing_a_tool_call_run() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        // Four old runs, each carrying a big reasoning block. The two most recent
+        // reasoning messages are the protected tail, so exactly the two oldest
+        // clear, which alone brings the history back under budget: nothing is
+        // removed, so the tool-call runs the old code removed all stay.
+        for id in ["call-a", "call-b", "call-c", "call-d"] {
+            messages.extend(call_pair(id, text_reasoning(1_900)));
+        }
+        messages.push(ConversationMessage::user("latest user"));
+        let outcome = compact_if_needed(&mut messages, 1_000);
+        assert_eq!(
+            outcome.compacted_blocks, 2,
+            "two stale carries clear, the protected tail stays"
+        );
+        // Every call still has its output: no run was removed at all.
+        for id in ["call-a", "call-b", "call-c", "call-d"] {
+            let call_present = messages
+                .iter()
+                .any(|message| message.tool_calls.iter().any(|call| call.id == id));
+            let output_present = messages
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some(id));
+            assert!(call_present, "{id} call stays");
+            assert!(output_present, "{id} output stays");
+        }
+        // In order, the two oldest carries hold a count (0 blocks) and the newest
+        // two keep their block whole (1 block each).
+        let carried: Vec<usize> = messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| {
+                message.reasoning.shape.as_ref().map_or(
+                    0,
+                    crate::providers::reasoning_replay::ReasoningShape::blocks,
+                )
+            })
+            .collect();
+        assert_eq!(
+            carried,
+            vec![0, 0, 1, 1],
+            "the protected tail keeps its blocks"
+        );
+        // The cleared carries hold a count and replay nothing.
+        let cleared = messages
+            .iter()
+            .filter(|message| message.reasoning.compacted_blocks() > 0)
+            .count();
+        assert_eq!(cleared, 2);
+    }
+
+    /// Issue #1184: when clearing stale reasoning still leaves the history over
+    /// budget, the tool-call group removal runs as before, keeping `call_id` pairs.
+    #[test]
+    fn compaction_falls_back_to_group_removal_when_reasoning_alone_is_not_enough() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        for id in ["call-a", "call-b", "call-c", "call-d"] {
+            let pair = call_pair(id, text_reasoning(2_000));
+            // The output carries enough text that clearing reasoning cannot make
+            // the history fit; the group must go too.
+            let mut output = pair[1].clone();
+            output.content = "o".repeat(3_000);
+            messages.push(pair[0].clone());
+            messages.push(output);
+        }
+        messages.push(ConversationMessage::user("latest user"));
+        let outcome = compact_if_needed(&mut messages, 10);
+        assert!(
+            outcome.compacted_blocks >= 1,
+            "reasoning still clears first"
+        );
+        // Something had to be removed, and every removal is a whole call run.
+        assert!(messages.len() < 9, "the history shrank");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| !message.tool_calls.is_empty())
+                .count(),
+            messages
+                .iter()
+                .filter(|message| message.role == "tool")
+                .count(),
+            "every remaining call keeps its output"
+        );
+    }
+
+    /// Issue #1184: a block that is not a plain `reasoning.text` block (an
+    /// encrypted one, or one carrying a signature) stops the reasoning pass
+    /// entirely; only group removal may run.
+    #[test]
+    fn compaction_keeps_everything_when_a_block_carries_a_signature_or_is_encrypted() {
+        use crate::providers::reasoning_replay::{RawBlock, ReasoningCarry, ReasoningShape};
+        for blocked in [
+            r#"{"type":"reasoning.encrypted","data":"x"}"#,
+            r#"{"type":"reasoning.text","text":"t","signature":"s"}"#,
+            r#"{"type":"vendor.unknown","text":"t"}"#,
+        ] {
+            let not_plain = ReasoningCarry {
+                shape: Some(ReasoningShape::Details(vec![
+                    RawBlock::from_json_text(blocked).unwrap(),
+                ])),
+            };
+            let mut messages = vec![ConversationMessage::system("system")];
+            messages.extend(call_pair("call-a", not_plain));
+            for id in ["call-b", "call-c", "call-d"] {
+                messages.extend(call_pair(id, text_reasoning(2_000)));
+            }
+            messages.push(ConversationMessage::user("latest user"));
+            let outcome = compact_if_needed(&mut messages, 1_000_000);
+            // Under budget nothing happens at all: no clear, no removal.
+            assert_eq!(outcome.compacted_blocks, 0, "{blocked}");
+            assert_eq!(messages.len(), 10, "{blocked}");
+            // Over budget the mixed history still clears nothing: the foreign
+            // block disables the pass, and only the group removal may run.
+            let mut over = messages.clone();
+            let outcome = compact_if_needed(&mut over, 1_000);
+            assert_eq!(
+                outcome.compacted_blocks, 0,
+                "{blocked} stops the whole reasoning pass"
+            );
+        }
+    }
+
+    /// Issue #1184: a turn under budget is left byte for byte as it was; the pass
+    /// never runs, so the prefix cache keeps hitting.
+    #[test]
+    fn an_under_budget_turn_is_left_untouched() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        messages.extend(call_pair("call-a", text_reasoning(50)));
+        messages.extend(call_pair("call-b", text_reasoning(50)));
+        messages.push(ConversationMessage::user("latest user"));
+        let before: Vec<_> = messages
+            .iter()
+            .map(|message| message.reasoning.clone())
+            .collect();
+        let outcome = compact_if_needed(&mut messages, 1_000_000);
+        assert_eq!(outcome.compacted_blocks, 0);
+        let after: Vec<_> = messages
+            .iter()
+            .map(|message| message.reasoning.clone())
+            .collect();
+        assert_eq!(before, after, "an under-budget carry is not cleared");
     }
 }

@@ -34,6 +34,11 @@ pub(crate) const REPLAY_ENV: &str = "COMMANDAGENT_COMPATIBLE_REASONING_REPLAY";
 /// The array member the provider sends and expects back.
 pub(crate) const DETAILS_KEY: &str = "reasoning_details";
 
+/// The additive `provider_request` field that counts the reasoning blocks
+/// compaction dropped whole before it removed any tool-call history
+/// (Issue #1184). It is a per-event schema key of `provider_request`.
+pub(crate) const COMPACTED_BLOCKS_KEY: &str = "reasoning_replay_compacted_blocks";
+
 /// The string members, in the order a missing `reasoning_details` is searched.
 /// The one a reply used is remembered, so it is returned under the same name.
 pub(crate) const STRING_KEYS: [&str; 2] = ["reasoning", "reasoning_content"];
@@ -85,6 +90,12 @@ pub enum ReasoningShape {
     Details(Vec<RawBlock>),
     /// A bare string under this member name, returned under the same name.
     Text { field: String, text: String },
+    /// Reasoning compaction dropped whole before it removed any tool-call
+    /// history (Issue #1184). It replays nothing: the blocks it counts are gone
+    /// and their text is never rewritten, only counted, so the count is kept on
+    /// the message (outside `session.json`, since the carry is skipped) and
+    /// reported on `provider_request` while the blocks would still be sent.
+    Compacted(usize),
 }
 
 impl ReasoningShape {
@@ -93,6 +104,7 @@ impl ReasoningShape {
         match self {
             Self::Details(blocks) => blocks.len(),
             Self::Text { .. } => 1,
+            Self::Compacted(_) => 0,
         }
     }
 }
@@ -169,6 +181,19 @@ impl RawBlock {
         classify_dropped_type(kind.as_deref(), scrub)
     }
 
+    /// Whether this block is a plain `reasoning.text` block with no `signature`
+    /// or `data` member (Issue #1184). Only such a block may be dropped whole by
+    /// compaction, because it carries no protocol a later turn still enforces.
+    /// A block this cannot decode is not plain.
+    fn is_plain_text(&self) -> bool {
+        let Some(decoded) = self.decoded() else {
+            return false;
+        };
+        decoded.get("type").and_then(Value::as_str) == Some("reasoning.text")
+            && decoded.get("signature").is_none()
+            && decoded.get("data").is_none()
+    }
+
     /// Whether the existing free-value scrub would rewrite any key or string of
     /// this block. Only then is it dropped; the decoded value is a probe and is
     /// discarded, so the raw text sent back is always the text received.
@@ -208,7 +233,53 @@ impl ReasoningCarry {
             Some(ReasoningShape::Text { text, .. }) => {
                 serde_json::to_string(text).map_or(text.len(), |json| json.len())
             }
-            None => 0,
+            // A compaction marker replays nothing, so it costs the budget nothing.
+            Some(ReasoningShape::Compacted(_)) | None => 0,
+        }
+    }
+
+    /// The blocks a whole-carry clear may drop, or `None` when any block is not
+    /// a plain `reasoning.text` block (Issue #1184). A block that carries a
+    /// `signature` or `data` member, or a type other than `reasoning.text`, may
+    /// enforce a protocol the provider still needs, so the whole history is left
+    /// alone. A bare string shape has no such member and may be cleared too.
+    /// `None` (nothing carried) and an existing marker clear nothing and are safe.
+    pub fn clearable_blocks(&self) -> Option<usize> {
+        match &self.shape {
+            None | Some(ReasoningShape::Compacted(_)) => Some(0),
+            Some(ReasoningShape::Text { .. }) => Some(1),
+            Some(ReasoningShape::Details(blocks)) => {
+                if blocks.iter().all(RawBlock::is_plain_text) {
+                    Some(blocks.len())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Replace the whole carry with a marker counting the blocks dropped
+    /// (Issue #1184). The block text is never rewritten or truncated: either the
+    /// blocks are all still here, or the carry is emptied and only their count
+    /// remains. Returns how many blocks this cleared.
+    pub fn clear_whole(&mut self) -> usize {
+        let dropped = match &self.shape {
+            Some(ReasoningShape::Details(blocks)) => blocks.len(),
+            Some(ReasoningShape::Text { .. }) => 1,
+            None | Some(ReasoningShape::Compacted(_)) => 0,
+        };
+        if dropped > 0 {
+            self.shape = Some(ReasoningShape::Compacted(dropped));
+        }
+        dropped
+    }
+
+    /// The blocks this carry already dropped whole in an earlier compaction pass
+    /// (Issue #1184), or 0 for a carry that still holds its blocks.
+    pub fn compacted_blocks(&self) -> usize {
+        match &self.shape {
+            Some(ReasoningShape::Compacted(blocks)) => *blocks,
+            _ => 0,
         }
     }
 }
@@ -500,6 +571,9 @@ pub(crate) fn without_scrubbed_blocks(
 ) -> (ReasoningCarry, Vec<String>) {
     match &carry.shape {
         None => (ReasoningCarry::default(), Vec::new()),
+        // A compaction marker holds no block to scrub or replay; it rides along
+        // so the send can still report how many blocks it stands for.
+        Some(ReasoningShape::Compacted(_)) => (carry.clone(), Vec::new()),
         Some(ReasoningShape::Details(blocks)) => {
             let mut kept = Vec::with_capacity(blocks.len());
             let mut dropped = Vec::new();
@@ -574,11 +648,15 @@ pub(crate) fn splice_reasoning_when(
     for (index, message) in messages.iter().enumerate() {
         let plain = body.get("messages")?.get(index)?.clone();
         match message.reasoning.shape.as_ref() {
+            // A compaction marker replays no block, so it neither adds a member
+            // nor makes this body a spliced one (Issue #1184).
+            Some(ReasoningShape::Compacted(_)) | None => {
+                rendered.push(RawValue::from_string(serde_json::to_string(&plain).ok()?).ok()?)
+            }
             Some(shape) => {
                 any = true;
                 rendered.push(message_text_with(&plain, shape)?)
             }
-            None => rendered.push(RawValue::from_string(serde_json::to_string(&plain).ok()?).ok()?),
         }
     }
     if !any {
@@ -608,6 +686,9 @@ fn message_text_with(plain: &Value, shape: &ReasoningShape) -> Option<Box<RawVal
             serde_json::to_string(field).ok()?,
             serde_json::to_string(text).ok()?
         ),
+        // The caller routes a compaction marker to the plain message, so this
+        // arm is never reached: a marker writes no member of its own.
+        ReasoningShape::Compacted(_) => String::new(),
     };
     let mut spliced = serde_json::to_string(plain).ok()?;
     // `plain` is an object, so its last byte is `}`.
@@ -698,6 +779,22 @@ impl ReplayRecord {
             "reasoning_replay_send_dropped_types".to_string(),
             Value::from(self.dropped_types.clone()),
         );
+        map
+    }
+
+    /// The additive `provider_request` field for the blocks compaction dropped
+    /// whole before it removed any tool-call history (Issue #1184), or none when
+    /// nothing was dropped. Only a replaying send reports it, and only at a
+    /// count of one or more, so a send that never compacted reasoning is exactly
+    /// the event it was. The value is a count; no block text is carried.
+    pub(crate) fn compacted_blocks_addition(compacted_blocks: usize) -> Map<String, Value> {
+        let mut map = Map::new();
+        if compacted_blocks > 0 {
+            map.insert(
+                COMPACTED_BLOCKS_KEY.to_string(),
+                Value::from(compacted_blocks),
+            );
+        }
         map
     }
 }
@@ -1089,12 +1186,13 @@ mod tests {
 
     #[test]
     fn the_six_field_names_keep_their_names_and_their_values_still_scrub() {
-        // The six names are per-event schema keys only, never fixed identifiers:
+        // The names are per-event schema keys only, never fixed identifiers:
         // a configuration value equal to one of them is an ordinary value, not a
         // reserved word, so it must still be masked (Issue #1103 (5), #1096).
         // Each name is protected only in the event that owns it (Issue #1128):
-        // the three reply-time counts in `provider_response`, the three
-        // send-time counts in `provider_request`.
+        // the three reply-time counts in `provider_response`, and the send-time
+        // counts in `provider_request`, including the compaction count
+        // (Issue #1184).
         //
         // This test is self-contained on its own thread: it sets only the
         // thread-local current scope, writes to its own temporary JSONL, and
@@ -1109,6 +1207,7 @@ mod tests {
             ("provider_response", "reasoning_replay_blocks"),
             ("provider_response", "reasoning_replay_dropped_blocks"),
             ("provider_response", "reasoning_replay_dropped_types"),
+            ("provider_request", "reasoning_replay_compacted_blocks"),
             ("provider_request", "reasoning_replay_send_dropped_blocks"),
             ("provider_request", "reasoning_replay_send_dropped_types"),
             ("provider_request", "reasoning_replay_unsaved_blocks"),
@@ -1217,5 +1316,102 @@ mod tests {
         let loaded = ReplayRecord::default().send_additions(3);
         assert_eq!(loaded["reasoning_replay_unsaved_blocks"], 3);
         assert!(loaded.contains_key("reasoning_replay_send_dropped_blocks"));
+    }
+
+    #[test]
+    fn the_compacted_blocks_addition_appears_only_at_one_or_more() {
+        // Issue #1184: nothing cleared adds no field, so a send that never
+        // compacted reasoning keeps the request event of before this change.
+        assert!(ReplayRecord::compacted_blocks_addition(0).is_empty());
+        let one = ReplayRecord::compacted_blocks_addition(3);
+        assert_eq!(one[COMPACTED_BLOCKS_KEY], 3);
+        assert_eq!(one.len(), 1, "only the count is added");
+    }
+
+    #[test]
+    fn a_plain_text_carry_is_clearable_and_an_encrypted_or_signed_one_is_not() {
+        let plain = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(r#"{"type":"reasoning.text","text":"a"}"#).unwrap(),
+                RawBlock::from_json_text(r#"{"type":"reasoning.text","text":"b"}"#).unwrap(),
+            ])),
+        };
+        assert_eq!(plain.clearable_blocks(), Some(2));
+        let encrypted = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(r#"{"type":"reasoning.encrypted","data":"x"}"#).unwrap(),
+            ])),
+        };
+        assert_eq!(encrypted.clearable_blocks(), None);
+        let signed = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(r#"{"type":"reasoning.text","text":"a","signature":"s"}"#)
+                    .unwrap(),
+            ])),
+        };
+        assert_eq!(signed.clearable_blocks(), None);
+        let unknown = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(r#"{"type":"vendor.custom","text":"a"}"#).unwrap(),
+            ])),
+        };
+        assert_eq!(unknown.clearable_blocks(), None);
+        // A bare string has no such member and is clearable; nothing carried is
+        // trivially clearable.
+        let string = ReasoningCarry {
+            shape: Some(ReasoningShape::Text {
+                field: "reasoning".to_string(),
+                text: "t".to_string(),
+            }),
+        };
+        assert_eq!(string.clearable_blocks(), Some(1));
+        assert_eq!(ReasoningCarry::default().clearable_blocks(), Some(0));
+    }
+
+    #[test]
+    fn clearing_a_carry_whole_keeps_only_its_count_and_never_rewrites_text() {
+        let mut carry = ReasoningCarry {
+            shape: Some(ReasoningShape::Details(vec![
+                RawBlock::from_json_text(r#"{"type":"reasoning.text","text":"a"}"#).unwrap(),
+                RawBlock::from_json_text(r#"{"type":"reasoning.text","text":"b"}"#).unwrap(),
+            ])),
+        };
+        assert_eq!(carry.shape.as_ref().map(ReasoningShape::blocks), Some(2));
+        assert_eq!(
+            carry.bytes(),
+            r#"{"type":"reasoning.text","text":"a"}"#.len()
+                + r#"{"type":"reasoning.text","text":"b"}"#.len()
+        );
+        assert_eq!(carry.clear_whole(), 2);
+        // The carry now holds only the count, replays nothing, and costs nothing.
+        assert_eq!(carry.compacted_blocks(), 2);
+        assert_eq!(carry.shape.as_ref().map(ReasoningShape::blocks), Some(0));
+        assert_eq!(carry.bytes(), 0);
+        // Clearing again drops nothing and keeps the same count: idempotent.
+        assert_eq!(carry.clear_whole(), 0);
+        assert_eq!(carry.compacted_blocks(), 2);
+        // A string carry clears to a count of one.
+        let mut string = ReasoningCarry {
+            shape: Some(ReasoningShape::Text {
+                field: "reasoning".to_string(),
+                text: "t".to_string(),
+            }),
+        };
+        assert_eq!(string.clear_whole(), 1);
+        assert_eq!(string.compacted_blocks(), 1);
+    }
+
+    #[test]
+    fn a_compaction_marker_is_not_spliced_and_survives_the_scrub() {
+        // A marker holds no block, so it adds no member to the body.
+        let marker = ReasoningCarry {
+            shape: Some(ReasoningShape::Compacted(2)),
+        };
+        let body = json!({"model": "m", "messages": [{"role": "assistant", "content": "c"}]});
+        assert!(splice_reasoning_when(&body, &[message(marker.clone())], true).is_none());
+        // And the scrub keeps it, so the send can still report its count.
+        let (kept, dropped) = without_scrubbed_blocks(&marker, &scrub);
+        assert!(dropped.is_empty(), "a marker drops no block");
+        assert_eq!(kept.compacted_blocks(), 2);
     }
 }
