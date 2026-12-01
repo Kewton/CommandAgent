@@ -23,3 +23,5 @@ workspace/management/runs/**/run*.log
 /.agents/skills/cmate-*/
 /.commandmate/tasks/
 CLAUDE.local.md
+# worktree ごとに heavy-lock の設定が置くファイルで、成果物ではない
+/.cargo/config.toml
