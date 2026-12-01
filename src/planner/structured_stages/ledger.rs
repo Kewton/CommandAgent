@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
+use super::argument_archive::{self, CommittedArguments};
 use super::contract::{StageContract, TargetKey};
 use super::receipt::{CheckResult, sha256_hex};
 use super::resume::{
@@ -532,6 +533,24 @@ impl StageLedger {
         self.apply(|machine| machine.record_commit(ticket, observation))
     }
 
+    /// The commit's outcome, and, when it sealed, the bytes its digest covered kept beside the
+    /// record (Issue #1182). Both are written under this ledger's lock, so a sealed call never
+    /// lacks its arguments. A file that cannot be written ends the call.
+    fn record_commit_archiving(
+        &mut self,
+        ticket: &AttemptTicket,
+        observation: CommitObservation,
+        arguments: Option<&CommittedArguments<'_>>,
+    ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
+        let decision = self.record_commit(ticket, observation)?;
+        if let Ok(CommitDecision::Sealed { .. }) = &decision
+            && let Some(arguments) = arguments
+        {
+            argument_archive::write(&self.store.directory, arguments).map_err(unavailable)?;
+        }
+        Ok(decision)
+    }
+
     /// Whether the obligations are met, by the bytes there now (S1, S5). This is the only
     /// judgment: no other reader of this module can say a stage is complete. A ledger that
     /// cannot be vouched for answers no, and says so.
@@ -768,7 +787,18 @@ impl CommitPermit {
         observation: CommitObservation,
     ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
         self.answered = true;
-        self.record(observation)
+        self.record(observation, None)
+    }
+
+    /// The same as [`Self::answer`], and, when the commit sealed, the bytes its digest covered are
+    /// kept beside the record under the same lock (Issue #1182).
+    pub(crate) fn answer_with_arguments(
+        mut self,
+        observation: CommitObservation,
+        arguments: &CommittedArguments<'_>,
+    ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
+        self.answered = true;
+        self.record(observation, Some(arguments))
     }
 
     /// A poisoned lock means something panicked while holding the state, so this live ledger
@@ -777,9 +807,10 @@ impl CommitPermit {
     fn record(
         &self,
         observation: CommitObservation,
+        arguments: Option<&CommittedArguments<'_>>,
     ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
         match self.ledger.lock() {
-            Ok(mut ledger) => ledger.record_commit(&self.ticket, observation),
+            Ok(mut ledger) => ledger.record_commit_archiving(&self.ticket, observation, arguments),
             Err(poisoned) => {
                 poisoned
                     .into_inner()
@@ -796,7 +827,7 @@ impl Drop for CommitPermit {
     /// on it refuses everything.
     fn drop(&mut self) {
         if !self.answered {
-            let _ = self.record(CommitObservation::OutcomeUnknown);
+            let _ = self.record(CommitObservation::OutcomeUnknown, None);
         }
     }
 }

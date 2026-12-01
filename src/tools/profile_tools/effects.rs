@@ -33,6 +33,7 @@ use super::{ProfileToolRefusal, RefusalKind, ToolRefusalError};
 use crate::config::{Action, Config, OpenAiCompatibleConfig};
 use crate::eval_events;
 use crate::mode::ExecutionMode;
+use crate::planner::structured_stages::argument_archive::CommittedArguments;
 use crate::planner::structured_stages::contract::{AdmittedTarget, StageContract, TargetKey};
 use crate::planner::structured_stages::ledger::{
     self as stage_ledger, HeldLedger, LedgerRefusal, StageLedger, WorkspaceBytes,
@@ -792,7 +793,14 @@ impl ProposalTool {
             .target_for_tool(&self.tool_id)
             .ok_or_else(|| stage_ended("not_a_target"))?;
         let current_output = bytes.observe(&target.output_path);
-        let asked = arguments_without_revision(call.arguments);
+        let asked_value = arguments_without_revision(call.arguments);
+        let asked_bytes = asked_bytes(&asked_value);
+        let arguments_sha256 = sha256_hex(&asked_bytes);
+        let asked = AskedArguments {
+            value: &asked_value,
+            bytes: &asked_bytes,
+            sha256: &arguments_sha256,
+        };
         let request = call
             .stage
             .attempt_request(
@@ -806,7 +814,7 @@ impl ProposalTool {
                         .get(EXPECTED_REVISION_ARGUMENT)
                         .and_then(Value::as_str)
                         .unwrap_or_default(),
-                    arguments_sha256: arguments_sha256(&asked),
+                    arguments_sha256: arguments_sha256.clone(),
                     request_id: call.binding.request_id.clone(),
                     current_output: &current_output,
                     adopted: call.adopted,
@@ -947,11 +955,12 @@ impl ProposalTool {
         ledger: &HeldLedger,
         (contract, target): (&StageContract, &AdmittedTarget),
         ticket: &AttemptTicket,
-        asked: &Value,
+        asked: &AskedArguments<'_>,
         notes: &mut RunNotes,
     ) -> Result<String, ProfileToolRefusal> {
         let output = self.declaration.single_output();
-        let request = protocol::request_bytes(call.binding, asked, &call.adopted.inputs, output);
+        let request =
+            protocol::request_bytes(call.binding, asked.value, &call.adopted.inputs, output);
         notes.executed = true;
         let observation = self
             .launch(&request, call.is_cancelled)
@@ -1083,8 +1092,18 @@ impl ProposalTool {
             }
         };
         self.note_commit(call.context, &receipt);
+        // The bytes the digest was taken over are kept beside the record as the commit seals, so
+        // a compacted conversation is not the only copy. A registered secret value withholds them.
+        let committed_arguments = CommittedArguments {
+            sha256: asked.sha256,
+            bytes: asked.bytes,
+            withheld: call.secrets.found_in(asked.bytes),
+        };
         let decision = permit
-            .answer(CommitObservation::Stood(Box::new(receipt.clone())))
+            .answer_with_arguments(
+                CommitObservation::Stood(Box::new(receipt.clone())),
+                &committed_arguments,
+            )
             .map_err(ledger_refused)?
             .map_err(|refused| stage_ended(&format!("refused {refused:?}")))?;
         notes.stage_reply_ok = Some(decision.is_progress());
@@ -1384,8 +1403,24 @@ fn arguments_without_revision(arguments: &Value) -> Value {
     asked
 }
 
+/// One call's arguments without the revision, the bytes their digest is taken over, and that
+/// digest. The digest and the archive file must cover the same bytes, so all three are made once,
+/// by `asked_bytes`, and carried together.
+struct AskedArguments<'a> {
+    value: &'a Value,
+    bytes: &'a [u8],
+    sha256: &'a str,
+}
+
+/// The exact bytes `arguments_sha256` is taken over. The digest and the archive file must cover
+/// the same bytes, so both come from here.
+fn asked_bytes(asked: &Value) -> Vec<u8> {
+    serde_json::to_vec(asked).unwrap_or_default()
+}
+
+#[cfg(test)]
 fn arguments_sha256(asked: &Value) -> String {
-    sha256_hex(&serde_json::to_vec(asked).unwrap_or_default())
+    sha256_hex(&asked_bytes(asked))
 }
 
 /// The bytes decide, not the words of the refusal: the same bytes as before the intent mean
