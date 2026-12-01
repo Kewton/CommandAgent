@@ -334,7 +334,7 @@ OpenAI キーと任意の `LM_STUDIO_API_TOKEN` はプロセス環境だけか�
 | `COMMANDAGENT_UX_DEMO_FAST` / `ANVIL_UX_DEMO_FAST` | 開発・デモ用に `--ux-demo` の待機を短くします。値の真偽ではなく変数の存在を判定します。 |
 | `COMMANDAGENT_SYSTEM_GUIDANCE` | direct の `--prompt` の run で、provider へのすべての request の system prompt に共通の案内文を 1 つ足します。未設定・空文字なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` | OpenAI 互換の transport（`openai-compatible` と `lm-studio`）を使う role に推論の強さを宣言します。未設定・空文字なら何も送りません。下を参照してください。 |
-| `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | 実験用です。`once` で、generic の編集 run が最初の通常の最終回答の前に依頼の義務を一度だけ見直します。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
+| `COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW` | 実験用です。`once` で、generic の編集 run が最初の通常の最終回答の前に依頼の義務を一度だけ見直します。`once_fresh` ならその見直しを独立した新しい session で行います。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_ADAPTER_CONFIG_ROOT` | operator root。ワークスペースの外にある絶対パスのディレクトリで、`profile-tools/<id>.json` と `run-budgets/<id>.json` を置きます。[operator root・profile tools・run budget](profile-tools.md) を参照してください。 |
 | `COMMANDAGENT_RUN_BUDGET` | ID で run budget を選びます。宣言は `<operator root>/run-budgets/<id>.json` から読みます。未設定なら off です。[run budget](profile-tools.md#run-budget) を参照してください。 |
 | `COMMANDAGENT_REQUIREMENT_PLAN` | 実験用です。`once` で、新しい generic の run が最初の実装の前に短い要求計画ノートを書きます。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
@@ -364,8 +364,9 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
 
 - 値：未設定・空文字・空白だけ・`off` なら無効で、変数がないときとまったく同じ run になります。provider への
   request とその順序、event、停止理由、assurance は変わらず、新しい event も出ません。`once`（前後の空白を除き、
-  小文字）で有効になります。それ以外の値（`ONCE` や UTF-8 でない byte 列を含む）は、最初の request の前に、
-  変数名は示し値は示さない固定のエラーで run が失敗します。
+  小文字）で session 内の見直しが、`once_fresh` で下に述べる独立した session の見直しが有効になります。それ以外の
+  値（`ONCE` や UTF-8 でない byte 列を含む）は、最初の request の前に、変数名は示し値は示さない固定のエラーで
+  run が失敗します。
 - 対象：effective profile が `generic` で、completion contract がなく、Write か Edit が成功した、plan の step ではない
   minimal loop の run です。既存のチェック（必要な path、action prompt の確認、相対 import）をすべて通った
   最初の通常の assistant final だけを、残りの loop iteration が 3 以上のときに対象にします。plan の step
@@ -377,6 +378,17 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
   もう一度通り、その新しい回答で run が終わります。延期した回答は返しません。model が見直しについて何を言っても
   （「網羅した」など）、解除の条件にも阻止の条件にもなりません。二回目の依頼、iteration の追加、既存 counter の
   reset はしません。
+- `once_fresh`（Issue #1123）：同じ最初の通常の final を延期しますが、見直しは独立した新しい
+  `SessionSnapshot::new()` で走ります。host がその session の持つ唯一のメッセージを組み立てるため（元の依頼、
+  変えたファイルの一覧と範囲・byte 上限つきの scrub 済みの変更箇所の抜粋、観測した成功した `Bash` の短い要約）、
+  見直しは実装の会話履歴を見ません。fresh の session は、表示と受理の両方を絞った registry（`Read` だけ）で同じ
+  model に 1 回だけ要求します（`--chat-retries` が大きくても再送せず、redirect も追わない実送信 1 回）。review の
+  event には provider の自由文（response id・model id・fingerprint・service tier・finish reason）も provider 由来の
+  event も出さず、構造化した duration と任意の provider trace は残します。初版は `Bash` を実行しません。`Bash`、`Write`/`Edit`、build・test・workspace の
+  script は拒み「確かめていない」として報告するので、見直しが shell に届いて workspace を変えることはなく、親の
+  `--allow` policy は再許可せずそのまま効かせます。助言は上限つきで scrub 済みのまま、`once` と同じ pending
+  feedback の枠でメインの session に返します。拒否・時間切れは「確かめていない」、wallet の失敗は既存の gate に
+  返します。新しい sandbox の仕組みは足しません。
 - host の観測：依頼の後に成功した Write/Edit と、代替されていない Bash の結果を、tool の status ではなく既存の
   実行進捗の分類で数え、最後に成功した編集より古い Bash の成功は失効させます。非 zero の終了、tool error、
   policy の拒否は成功に数えず、新しい blocker にもしません。成功したコマンドは実行されたことしか示しません。

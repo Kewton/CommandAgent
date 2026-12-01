@@ -519,7 +519,13 @@ impl RequirementPlan {
         let mode = parse_mode(read_env(ENV_NAME).as_deref())?;
         if mode == PlanMode::Once
             && super::completion_obligation_review::parse_mode(read_env(REVIEW_ENV_NAME).as_deref())
-                .is_ok_and(|review| review == super::completion_obligation_review::ReviewMode::Once)
+                .is_ok_and(|review| {
+                    matches!(
+                        review,
+                        super::completion_obligation_review::ReviewMode::Once
+                            | super::completion_obligation_review::ReviewMode::OnceFresh
+                    )
+                })
         {
             anyhow::bail!("{ENV_NAME} and {REVIEW_ENV_NAME} cannot both be enabled");
         }
@@ -1488,11 +1494,24 @@ mod tests {
             error,
             format!("{ENV_NAME} and {REVIEW_ENV_NAME} cannot both be enabled")
         );
+        // Issue #1123: the isolated `once_fresh` review is refused exactly like
+        // `once`, before the first request, and names only the two variables.
+        let error = with_env(
+            &[(ENV_NAME, "once"), (REVIEW_ENV_NAME, "once_fresh")],
+            || start(&config).unwrap_err().to_string(),
+        );
+        assert_eq!(
+            error,
+            format!("{ENV_NAME} and {REVIEW_ENV_NAME} cannot both be enabled")
+        );
         for values in [
             vec![(ENV_NAME, "off"), (REVIEW_ENV_NAME, "once")],
             vec![(REVIEW_ENV_NAME, "once")],
             vec![(ENV_NAME, "once"), (REVIEW_ENV_NAME, "off")],
             vec![(ENV_NAME, "once")],
+            vec![(ENV_NAME, "off"), (REVIEW_ENV_NAME, "once_fresh")],
+            vec![(REVIEW_ENV_NAME, "once_fresh")],
+            vec![(ENV_NAME, "once"), (REVIEW_ENV_NAME, "off")],
         ] {
             with_env(&values, || assert!(start(&config).is_ok(), "{values:?}"));
         }

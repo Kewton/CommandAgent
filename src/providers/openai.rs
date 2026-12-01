@@ -28,6 +28,12 @@ pub struct OpenAiClient {
     base_url: String,
     max_predict: usize,
     retries: usize,
+    /// The run's timeout, kept so a single-shot review can rebuild its client.
+    timeout_secs: u64,
+    /// Issue #1123: set on a review's single-shot clone, so this client emits no
+    /// eval event of its own during the review. The provider trace and the
+    /// `provider_turn_duration` are not the client's and stay.
+    evals_suppressed: bool,
     api: OpenAiApi,
     reasoning_effort: Option<String>,
     eval_events_path: Option<PathBuf>,
@@ -65,6 +71,8 @@ impl OpenAiClient {
             base_url: OPENAI_BASE_URL.to_string(),
             max_predict: config.num_predict,
             retries: config.chat_retries,
+            timeout_secs: config.chat_timeout_secs,
+            evals_suppressed: false,
             api: config.openai_api,
             reasoning_effort: explicit_reasoning_effort(),
             eval_events_path: config.eval_events_path.clone(),
@@ -140,6 +148,8 @@ impl OpenAiClient {
             base_url: base_url.into(),
             max_predict: 128,
             retries: 0,
+            timeout_secs: 2,
+            evals_suppressed: false,
             api,
             reasoning_effort: None,
             eval_events_path,
@@ -220,8 +230,11 @@ impl OpenAiClient {
     }
 
     fn emit_request(&self, model: &str, api: &str, tools: &[ToolSpec], native_tools_enabled: bool) {
+        if self.evals_suppressed {
+            return;
+        }
         eval_events::emit(
-            self.eval_events_path.as_deref(),
+            self.eval_path(),
             json!({
                 "event": "provider_request",
                 "provider": "openai",
@@ -260,7 +273,10 @@ impl OpenAiClient {
             &mut event,
             metadata.cache_write.as_ref(),
         );
-        eval_events::emit(self.eval_events_path.as_deref(), event);
+        if self.evals_suppressed {
+            return;
+        }
+        eval_events::emit(self.eval_path(), event);
     }
 
     fn post_json(
@@ -322,7 +338,7 @@ impl OpenAiClient {
                     let status = response.status();
                     let response_body = call.run(response.text())?.unwrap_or_default();
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": "openai",
@@ -345,7 +361,7 @@ impl OpenAiClient {
                 Ok(response) => {
                     let status = response.status();
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_retry",
                             "provider": "openai",
@@ -360,7 +376,7 @@ impl OpenAiClient {
                 }
                 Err(error) if attempt == self.retries => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": "openai",
@@ -380,7 +396,7 @@ impl OpenAiClient {
                 }
                 Err(error) => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_retry",
                             "provider": "openai",
@@ -399,7 +415,7 @@ impl OpenAiClient {
 
     fn parse_error<T>(&self, model: &str, api: &str, error: anyhow::Error) -> anyhow::Result<T> {
         eval_events::emit(
-            self.eval_events_path.as_deref(),
+            self.eval_path(),
             json!({
                 "event": "provider_parse_error",
                 "provider": "openai",
@@ -414,6 +430,17 @@ impl OpenAiClient {
 
     fn redacted_snippet(&self, value: &str) -> String {
         eval_events::body_snippet(&value.replace(&self.api_key, "<redacted>"))
+    }
+
+    /// Issue #1123: the sink for this client's own eval events. A single-shot
+    /// review clone returns `None`, so nothing of the review reaches eval
+    /// events, while the original path still backs the scrub context elsewhere.
+    fn eval_path(&self) -> Option<&std::path::Path> {
+        if self.evals_suppressed {
+            None
+        } else {
+            self.eval_events_path.as_deref()
+        }
     }
 
     fn dispatch(
@@ -447,6 +474,18 @@ impl ChatClient for OpenAiClient {
 
     fn boxed_clone(&self) -> Box<dyn ChatClient> {
         Box::new(self.clone())
+    }
+
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        // One send, no redirect: swap in the review's dedicated HTTP client and
+        // zero the retry budget. The wallet handle, auth, role, model, cancel,
+        // and output ceiling stay the run's. A fresh empty responses state keeps
+        // the review from reading or advancing the parent's turn.
+        self.http = super::streaming::single_shot_http_client(self.timeout_secs)?;
+        self.retries = 0;
+        self.evals_suppressed = true;
+        self.responses_state = Arc::new(Mutex::new(openai_responses::ConversationState::default()));
+        Ok(())
     }
 
     fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
@@ -744,5 +783,42 @@ mod cancel_tests {
                 false,
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod single_shot_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn state_ptr(client: &OpenAiClient) -> *const Mutex<openai_responses::ConversationState> {
+        Arc::as_ptr(&client.responses_state)
+    }
+
+    /// Issue #1123 (3): `single_shot` replaces the client's responses state with
+    /// a brand-new Arc, so a review can never read or advance the parent's turn,
+    /// while another clone of the same parent keeps sharing the parent's state.
+    #[test]
+    fn single_shot_gives_a_fresh_responses_state_and_leaves_the_parents() {
+        let parent =
+            OpenAiClient::for_test_responses("sk-test-not-real", "http://127.0.0.1:9", None);
+        let parent_ptr = state_ptr(&parent);
+
+        let mut review = parent.clone();
+        review.single_shot().unwrap();
+        assert_ne!(
+            state_ptr(&review),
+            parent_ptr,
+            "the review got a fresh state"
+        );
+
+        // A clone that is not made single-shot still shares the parent's state.
+        let sibling = parent.clone();
+        assert_eq!(
+            state_ptr(&sibling),
+            parent_ptr,
+            "the parent's state is shared"
+        );
+        assert_eq!(state_ptr(&parent), parent_ptr, "the parent is unchanged");
     }
 }

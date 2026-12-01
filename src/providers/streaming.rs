@@ -66,6 +66,23 @@ pub fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
+/// Issue #1123: the completion obligation review's HTTP client. It keeps the
+/// run's connect and total timeouts and pools no idle connection, and also
+/// follows no redirect and retries no send, so a review's one request leaves as
+/// one request no matter what a server answers. A `usage_tariff` wallet send
+/// still travels through this client, so its reservation and settlement are
+/// unchanged.
+pub fn single_shot_http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
+    let timeout = Duration::from_secs(timeout_secs);
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+}
+
 /// The client a Chat Completions SSE send uses (Issue #1142): it follows no
 /// redirect, so a 307/308 is a terminal status and the request is never
 /// re-sent to another URL; it has no retry policy of its own, so reqwest never
@@ -589,5 +606,16 @@ pub(crate) mod cancel_test_support {
             closed_after < CLOSE_BUDGET,
             "server saw EOF {closed_after:?} after the cancel"
         );
+    }
+
+    /// Issue #1123: the review's single-shot client builds, and it is the one
+    /// helper every provider's `single_shot` swaps in.
+    #[test]
+    fn single_shot_client_builds() {
+        let client = super::single_shot_http_client(5).expect("single-shot client");
+        // Building twice yields independent clients; there is nothing else to
+        // observe, but a build failure here would break every provider's review.
+        drop(client);
+        super::single_shot_http_client(30).expect("single-shot client at 30s");
     }
 }

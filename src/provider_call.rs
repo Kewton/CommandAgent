@@ -341,7 +341,54 @@ pub fn chat_with_cancel<F>(
 where
     F: Fn() -> bool,
 {
-    chat_with_cancel_inner(client, config, request, is_cancelled, None, false, None)
+    chat_with_cancel_inner(
+        client,
+        config,
+        request,
+        is_cancelled,
+        None,
+        false,
+        None,
+        false,
+    )
+}
+
+/// Issue #1123: one call for the completion obligation review, bounded to a
+/// single send. The client is cloned, and only the clone is told
+/// [`ChatClient::single_shot`], so the run's own client keeps its configured
+/// retries. If the clone cannot guarantee one send, the call fails honestly
+/// instead of silently retrying. Wallet, role, model, auth, trace, and cancel
+/// are the run's, unchanged.
+pub fn chat_with_cancel_single_shot<F>(
+    client: &mut dyn ChatClient,
+    config: &Config,
+    request: ProviderChatRequest<'_>,
+    is_cancelled: F,
+) -> ProviderCallOutcome
+where
+    F: Fn() -> bool,
+{
+    let mut clone = client.boxed_clone();
+    if let Err(error) = clone.single_shot() {
+        return ProviderCallOutcome {
+            result: Err(error),
+            elapsed: Duration::ZERO,
+            timed_out: false,
+            aborted_by_user: false,
+            response: None,
+            reasoning: None,
+        };
+    }
+    chat_with_cancel_inner(
+        clone.as_mut(),
+        config,
+        request,
+        is_cancelled,
+        None,
+        false,
+        None,
+        true,
+    )
 }
 
 pub fn chat_with_cancel_and_response_limit<F>(
@@ -362,6 +409,7 @@ where
         Some(max_response_bytes),
         false,
         None,
+        false,
     )
 }
 
@@ -385,6 +433,7 @@ where
         false,
         None,
         Some(overrides),
+        false,
     )
 }
 
@@ -406,9 +455,11 @@ where
         None,
         config.streaming_enabled(),
         Some(on_chunk),
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments, reason = "borrowed call and trace inputs")]
 fn chat_with_cancel_inner<F>(
     client: &mut dyn ChatClient,
     config: &Config,
@@ -417,6 +468,7 @@ fn chat_with_cancel_inner<F>(
     max_response_bytes: Option<usize>,
     stream_allowed: bool,
     on_chunk: Option<&mut ProviderChunkCallback<'_>>,
+    review: bool,
 ) -> ProviderCallOutcome
 where
     F: Fn() -> bool,
@@ -430,6 +482,7 @@ where
         stream_allowed,
         on_chunk,
         None,
+        review,
     )
 }
 
@@ -443,6 +496,7 @@ fn chat_with_cancel_inner_with_overrides<F>(
     stream_allowed: bool,
     mut on_chunk: Option<&mut ProviderChunkCallback<'_>>,
     overrides: Option<ProviderCallOverrides>,
+    review: bool,
 ) -> ProviderCallOutcome
 where
     F: Fn() -> bool,
@@ -509,15 +563,22 @@ where
     let timeout = Duration::from_secs(config.chat_timeout_secs);
     let estimated_prompt_tokens =
         estimate_prompt_tokens_sent(messages, tools, native_tools_enabled);
-    let estimated_stable_prefix_chars = estimate_stable_prefix_chars(
-        scope,
-        &provider,
-        model,
-        messages,
-        tools,
-        native_tools_enabled,
-        config.prompt_layout.as_str(),
-    );
+    // Issue #1123: a review neither reads nor updates the process-wide prefix
+    // cache (its prefix is 0), so the run's own turns before and after it see
+    // the same estimate they would without the review.
+    let estimated_stable_prefix_chars = if review {
+        0
+    } else {
+        estimate_stable_prefix_chars(
+            scope,
+            &provider,
+            model,
+            messages,
+            tools,
+            native_tools_enabled,
+            config.prompt_layout.as_str(),
+        )
+    };
     crate::tui::status_bus::publish_provider_started(display_scope, config.chat_timeout_secs);
     crate::tui::presentation::emit_provider_turn_started(
         display_scope,
@@ -543,6 +604,7 @@ where
                 timed_out: false,
                 aborted_by_user: true,
             },
+            review,
         );
         record_provider_trace(
             config,
@@ -579,12 +641,23 @@ where
             reasoning: None,
         };
     }
-    let schema_tools = crate::tools::profile_tools::schema::invocation::for_provider_worker();
+    // Issue #1123: a review neither takes the parent's G2 schema-receive state
+    // nor resets or advances it — `for_provider_worker` clears the parent's
+    // shared session and hands out a new reply number, which the review must not
+    // do. The review's worker runs with no schema state at all.
+    let schema_tools = if review {
+        None
+    } else {
+        crate::tools::profile_tools::schema::invocation::for_provider_worker()
+    };
     let worker_model = model.clone();
     let worker_redaction = redaction.clone();
     // A send of the session's own client is of its final repair, if it is one (Issue #976); the
-    // worker keeps this call's marker even after the call gives up on it.
-    let worker_final_repair = overrides.is_none().then(current_final_repair).flatten();
+    // worker keeps this call's marker even after the call gives up on it. A review carries no
+    // repair marker of the run.
+    let worker_final_repair = (!review && overrides.is_none())
+        .then(current_final_repair)
+        .flatten();
     let (tx, rx) = mpsc::sync_channel(1);
     // Fires on every exit of this call (cancel, deadline, completion) so the
     // worker's HTTP request is dropped and its connection closes.
@@ -674,6 +747,7 @@ where
                         timed_out: false,
                         aborted_by_user: true,
                     },
+                    review,
                 );
                 record_provider_trace(
                     config,
@@ -720,6 +794,7 @@ where
                         aborted_by_user: false,
                         ok: false,
                     },
+                    review,
                 );
                 if scope.is_planner() {
                     emit_provider_turn_timeout(config, scope, &provider, &model, elapsed);
@@ -796,6 +871,7 @@ where
                             None,
                             None,
                         ),
+                        review,
                     );
                     record_provider_trace(
                         config,
@@ -874,6 +950,7 @@ where
                         response_metadata,
                         cache_write,
                     ),
+                    review,
                 );
                 client.provider_turn_carried_result();
                 record_provider_trace(
@@ -928,6 +1005,7 @@ where
                         aborted_by_user: false,
                         ok: false,
                     },
+                    review,
                 );
                 let message = payload
                     .downcast_ref::<&str>()
@@ -981,6 +1059,7 @@ where
                         aborted_by_user: false,
                         ok: false,
                     },
+                    review,
                 );
                 let result = Err(anyhow!("provider call worker disconnected"));
                 record_provider_trace(
@@ -1402,6 +1481,7 @@ fn estimate_prompt_tokens_sent(
 fn provider_aborted_by_user(
     config: &Config,
     base: ProviderTurnTelemetryBase<'_>,
+    review: bool,
 ) -> ProviderCallOutcome {
     let elapsed = base.elapsed;
     crate::tui::status_bus::publish_provider_finished(elapsed);
@@ -1435,6 +1515,7 @@ fn provider_aborted_by_user(
             aborted_by_user: true,
             ok: false,
         },
+        review,
     );
     emit_provider_turn_aborted_by_user(config, base.scope, base.provider, base.model, elapsed);
     ProviderCallOutcome {
@@ -1574,7 +1655,11 @@ fn duration_seconds_from_ollama(value: u64) -> f64 {
     value as f64 / 1_000_000_000.0
 }
 
-fn emit_provider_turn_duration(config: &Config, telemetry: ProviderTurnTelemetry<'_>) {
+fn emit_provider_turn_duration(
+    config: &Config,
+    telemetry: ProviderTurnTelemetry<'_>,
+    review: bool,
+) {
     let mut value = json!({
         "event": "provider_turn_duration",
         "caller_scope": telemetry.scope.as_str(),
@@ -1611,11 +1696,20 @@ fn emit_provider_turn_duration(config: &Config, telemetry: ProviderTurnTelemetry
         value["classification"] = json!("aborted_by_user");
     }
     if let Some(metadata) = &telemetry.response_metadata {
-        value["provider_response_id"] = json!(metadata.response_id);
-        value["provider_model_id"] = json!(metadata.model_id);
-        value["system_fingerprint"] = json!(metadata.system_fingerprint);
+        // Issue #1123: a review's turn drops the provider's free-text metadata —
+        // response id, model id, system fingerprint, service tier, and the two
+        // provider-reported finish reasons — so no model text reaches events.
+        // The numeric token, billing, and cache fields and the host-decided
+        // `finish_reason` above stay.
+        if !review {
+            value["provider_response_id"] = json!(metadata.response_id);
+            value["provider_model_id"] = json!(metadata.model_id);
+            value["system_fingerprint"] = json!(metadata.system_fingerprint);
+            value["provider_service_tier"] = json!(metadata.service_tier);
+        }
+        // The created epoch is an integer, not free text, so a review keeps it
+        // beside the numeric token, billing, and cache fields.
         value["provider_created_epoch"] = json!(metadata.created_epoch);
-        value["provider_service_tier"] = json!(metadata.service_tier);
         if metadata.cached_input_tokens.is_some() {
             value["provider_cached_input_tokens"] = json!(metadata.cached_input_tokens);
         }
@@ -1627,12 +1721,14 @@ fn emit_provider_turn_duration(config: &Config, telemetry: ProviderTurnTelemetry
         }
         // Issue #1104: the finish reason the provider itself reported, additive and only when
         // reported, beside the synthesized `finish_reason` above which never changes. A provider
-        // that reports none leaves both names absent, as before.
-        if metadata.finish_reason.is_some() {
-            value["provider_finish_reason"] = json!(metadata.finish_reason);
-        }
-        if metadata.native_finish_reason.is_some() {
-            value["provider_native_finish_reason"] = json!(metadata.native_finish_reason);
+        // that reports none leaves both names absent, as before. A review drops both.
+        if !review {
+            if metadata.finish_reason.is_some() {
+                value["provider_finish_reason"] = json!(metadata.finish_reason);
+            }
+            if metadata.native_finish_reason.is_some() {
+                value["provider_native_finish_reason"] = json!(metadata.native_finish_reason);
+            }
         }
         // Issue #947: the provider-reported billed amount, additive and only
         // when reported, as a JSON string of the decimal text the provider
@@ -1658,7 +1754,12 @@ fn emit_provider_turn_duration(config: &Config, telemetry: ProviderTurnTelemetry
         telemetry.cache_write.as_ref(),
     );
     eval_events::emit(config.eval_events_path.as_deref(), value);
-    maybe_emit_context_truncation_warning(config, &telemetry);
+    // Issue #1123: a review neither reads nor updates the process-wide undercut
+    // counter, so it never joins the run's consecutive-warning streak and the
+    // run's own turns before and after it are counted exactly as without it.
+    if !review {
+        maybe_emit_context_truncation_warning(config, &telemetry);
+    }
 }
 
 fn maybe_emit_context_truncation_warning(config: &Config, telemetry: &ProviderTurnTelemetry<'_>) {
@@ -2504,6 +2605,73 @@ mod tests {
         assert_eq!(turn["provider_service_tier"], "default");
     }
 
+    /// Issue #1123: a review's turn keeps the integer `provider_created_epoch` and
+    /// the numeric token counts, and drops the free-text metadata.
+    #[test]
+    fn review_turn_keeps_the_created_epoch_but_drops_the_free_text_metadata() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let events_path = tmp.path().join("events.jsonl");
+        let mut config = test_config(tmp.path(), events_path.clone(), 2);
+        config.provider = Provider::Openai;
+        config.model = "gpt-review".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 8192];
+            let _ = stream.read(&mut request).expect("request");
+            let body = r#"{"id":"chatcmpl-SECRET","model":"model-SECRET","created":1785456000,"system_fingerprint":"fp_SECRET","service_tier":"tier_SECRET","choices":[{"message":{"content":"hello"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("response");
+        });
+        let mut client = crate::providers::openai::OpenAiClient::for_test(
+            "sk-test-only-not-real-123456789",
+            format!("http://{address}"),
+            Some(events_path.clone()),
+        );
+        let outcome = chat_with_cancel_single_shot(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: &config.model,
+                messages: &[ConversationMessage::user("hello")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+        );
+        server.join().expect("server");
+        assert_eq!(outcome.result.unwrap().content, "hello");
+        let events = std::fs::read_to_string(events_path).expect("events");
+        let turn = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| event["event"] == "provider_turn_duration")
+            .expect("provider turn event");
+        // The integer epoch stays, as do the numeric token counts.
+        assert_eq!(turn["provider_created_epoch"], 1_785_456_000_i64);
+        assert_eq!(turn["prompt_eval_count"], 3);
+        assert_eq!(turn["eval_count"], 1);
+        // The free-text metadata is gone.
+        for key in [
+            "provider_response_id",
+            "provider_model_id",
+            "system_fingerprint",
+            "provider_service_tier",
+            "provider_finish_reason",
+            "provider_native_finish_reason",
+        ] {
+            assert!(turn.get(key).is_none(), "{key} present: {turn}");
+        }
+        assert!(!events.contains("SECRET"), "free text leaked: {events}");
+    }
+
     #[test]
     fn openai_responses_reasoning_usage_reaches_provider_turn_event() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -2662,6 +2830,7 @@ mod tests {
                 chunks.push(chunk.to_string());
                 Ok(())
             }),
+            false,
         );
         assert_eq!(outcome.result.unwrap().content, "hello");
         assert_eq!(chunks, ["hel", "lo"]);
@@ -2741,6 +2910,7 @@ mod tests {
                 chunks.push(chunk.to_string());
                 Ok(())
             }),
+            false,
         );
 
         assert!(outcome.result.is_ok());
@@ -2846,6 +3016,7 @@ mod tests {
                 callback_cancelled.store(true, Ordering::SeqCst);
                 Ok(())
             }),
+            false,
         );
         assert!(outcome.aborted_by_user);
         assert_eq!(chunks, ["hel"]);
@@ -3027,6 +3198,7 @@ mod tests {
                 chunks.push(chunk.to_string());
                 Ok(())
             }),
+            false,
         );
         assert_eq!(outcome.result.unwrap().content, "ok");
         assert!(chunks.is_empty());

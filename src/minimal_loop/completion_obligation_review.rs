@@ -12,6 +12,18 @@
 //! no extra provider call, and no event. Any other value is a configuration
 //! error that names the variable but never the value.
 //!
+//! `once_fresh` (Issue #1123) defers the same first normal final, but the
+//! review runs in an isolated fresh `SessionSnapshot::new()` that holds only
+//! host-assembled messages (the original request, a bounded changed-file
+//! excerpt, and a short summary of observed successful commands). The fresh
+//! leaf [`fresh_session`] sends the same model exactly one request through a
+//! restricted registry that displays and accepts only Read and read-only
+//! inspection Bash; Write/Edit, build, test, and workspace-script calls are
+//! refused and reported as unverified. Its bounded, scrubbed advisory returns
+//! to the main session through the existing pending-feedback slot, exactly as
+//! `once` returns its request. The fresh request never sees the implementation
+//! conversation, and no second model call is made on the fresh side.
+//!
 //! The host records, after the request, how many Write/Edit calls succeeded
 //! and how many non-substituted Bash results the existing
 //! [`ExecutionProgress`](super::execution_progress::ExecutionProgress)
@@ -31,6 +43,8 @@ use crate::config::Config;
 use crate::eval_events;
 use crate::planner::profile_descriptor::GENERIC_PROFILE_ID;
 
+pub(crate) mod fresh_session;
+
 /// The opt-in environment variable. It has no `ANVIL_*` legacy name.
 pub(crate) const ENV_NAME: &str = "COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW";
 /// Version of [`REVIEW_PROMPT`]; recorded in every event.
@@ -42,10 +56,20 @@ pub(crate) const MIN_REMAINING_ITERATIONS: usize = 3;
 /// The fixed review request (prompt version 1, Issue #940).
 pub(crate) const REVIEW_PROMPT: &str = "完了前に一度だけ確認してください。元の依頼に明記された義務を最大5項目で簡潔に整理し、これまでの実行で何を確認できたか対応づけてください。未確認のうち重要な境界・異常系・出力形式を1〜2件選び、実装を正解の根拠にせず依頼の仕様から期待結果を先に導いてください。既存の許可されたツールでその入力を実行し、観測結果と比較してください。矛盾を観測した場合だけ必要な修正を行い、修正後に再実行してください。既存試験や保護設定を弱めないでください。実行できない点や仕様が曖昧な点は確認済みとせず、残る不確実性を短く報告してください。";
 
+/// What a deferred normal final asks for. `Prompt` keeps `once`: the fixed
+/// request joins the main session. `Fresh` runs `once_fresh` in the isolated
+/// fresh session instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextFinalReview {
+    Prompt(&'static str),
+    Fresh,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReviewMode {
     Off,
     Once,
+    OnceFresh,
 }
 
 /// Parses the raw environment value. The error never contains the value.
@@ -56,7 +80,10 @@ pub(crate) fn parse_mode(raw: Option<&OsStr>) -> anyhow::Result<ReviewMode> {
     match raw.to_str().map(str::trim) {
         Some("" | "off") => Ok(ReviewMode::Off),
         Some("once") => Ok(ReviewMode::Once),
-        _ => anyhow::bail!("invalid {ENV_NAME}: expected unset, empty, `off`, or `once`"),
+        Some("once_fresh") => Ok(ReviewMode::OnceFresh),
+        _ => anyhow::bail!(
+            "invalid {ENV_NAME}: expected unset, empty, `off`, `once`, or `once_fresh`"
+        ),
     }
 }
 
@@ -137,6 +164,11 @@ struct Observations {
     successful_bash_after_prompt: usize,
     unsuccessful_bash_after_prompt: usize,
     successful_bash_since_latest_edit: usize,
+    /// Issue #1123: successful edits, and the successful Bash that came after
+    /// the latest successful edit. The loop records both at its existing
+    /// observation points, so a failed edit moves neither.
+    successful_edits_after_prompt: usize,
+    successful_bash_since_latest_successful_edit: usize,
 }
 
 /// Per-run review state. Dropping it while the review is pending records the
@@ -144,11 +176,19 @@ struct Observations {
 #[derive(Debug)]
 pub(crate) struct CompletionObligationReview {
     phase: Phase,
+    mode: ReviewMode,
     events_path: Option<PathBuf>,
     scope: RunScope,
     edit_observed: bool,
     triggered_iteration: usize,
     observations: Observations,
+    /// Issue #1123: the successful Bash counted while `once_fresh` is armed, and
+    /// how many of those came after the latest successful edit. They are kept
+    /// apart from the prompted `Observations` (which the trigger resets), so the
+    /// fresh review's input still sees the run's work up to the first deferred
+    /// final. A failed edit moves neither.
+    armed_successful_bash: usize,
+    armed_successful_bash_since_edit: usize,
 }
 
 impl CompletionObligationReview {
@@ -175,13 +215,16 @@ impl CompletionObligationReview {
         Self {
             phase: match mode {
                 ReviewMode::Off => Phase::Disabled,
-                ReviewMode::Once => Phase::Armed,
+                ReviewMode::Once | ReviewMode::OnceFresh => Phase::Armed,
             },
+            mode,
             events_path: events_path.map(Path::to_path_buf),
             scope,
             edit_observed: false,
             triggered_iteration: 0,
             observations: Observations::default(),
+            armed_successful_bash: 0,
+            armed_successful_bash_since_edit: 0,
         }
     }
 
@@ -192,15 +235,31 @@ impl CompletionObligationReview {
             return;
         }
         self.edit_observed = true;
+        // Issue #1123: the armed window's since-edit count starts over; the total
+        // and the prompted observations are untouched here.
+        self.armed_successful_bash_since_edit = 0;
         if self.phase == Phase::Prompted {
             self.observations.edits_after_prompt += 1;
             self.observations.successful_bash_since_latest_edit = 0;
+            self.observations.successful_edits_after_prompt += 1;
+            self.observations
+                .successful_bash_since_latest_successful_edit = 0;
         }
     }
 
     /// A non-substituted Bash call produced a result; `successful` is the
     /// existing execution-progress classification, not the tool status.
     pub(crate) fn note_bash_result(&mut self, successful: bool) {
+        if self.phase == Phase::Disabled {
+            return;
+        }
+        if successful && self.mode == ReviewMode::OnceFresh {
+            // Issue #1123: count the run's successful Bash while armed, apart from
+            // the prompted observations the trigger resets. A failed Bash does
+            // not move either.
+            self.armed_successful_bash += 1;
+            self.armed_successful_bash_since_edit += 1;
+        }
         if self.phase != Phase::Prompted {
             return;
         }
@@ -208,19 +267,23 @@ impl CompletionObligationReview {
         if successful {
             self.observations.successful_bash_after_prompt += 1;
             self.observations.successful_bash_since_latest_edit += 1;
+            self.observations
+                .successful_bash_since_latest_successful_edit += 1;
         } else {
             self.observations.unsuccessful_bash_after_prompt += 1;
         }
     }
 
     /// Called at a normal assistant final that already passed every existing
-    /// completion check. Returns the review request when the final is
-    /// deferred; `None` lets the run return the final unchanged.
+    /// completion check. Returns what the deferred final asks for; `None` lets
+    /// the run return the final unchanged. `once` returns the fixed request
+    /// that joins the main session, `once_fresh` returns [`NextFinalReview::Fresh`]
+    /// so the loop runs the isolated review instead.
     pub(crate) fn before_normal_final(
         &mut self,
         iteration: usize,
         remaining_iterations: usize,
-    ) -> Option<&'static str> {
+    ) -> Option<NextFinalReview> {
         match self.phase {
             Phase::Disabled | Phase::Finished => None,
             Phase::Prompted => {
@@ -257,7 +320,10 @@ impl CompletionObligationReview {
                         "remaining_iterations": remaining_iterations,
                         "min_remaining_iterations": MIN_REMAINING_ITERATIONS,
                     }));
-                    Some(REVIEW_PROMPT)
+                    Some(match self.mode {
+                        ReviewMode::OnceFresh => NextFinalReview::Fresh,
+                        _ => NextFinalReview::Prompt(REVIEW_PROMPT),
+                    })
                 }
             },
         }
@@ -277,6 +343,72 @@ impl CompletionObligationReview {
         } else {
             None
         }
+    }
+
+    /// The single chokepoint the loop calls at a normal final: returns the text
+    /// to place in the existing pending-feedback slot, or `None` to let the run
+    /// return the final unchanged. `once` returns the fixed request; `once_fresh`
+    /// runs the isolated review here and returns its bounded advisory. A wallet
+    /// refusal or provider failure propagates, so the run keeps its own gate.
+    #[allow(clippy::too_many_arguments, reason = "the loop's run context")]
+    pub(crate) fn after_normal_final(
+        &mut self,
+        iteration: usize,
+        remaining_iterations: usize,
+        client: &mut dyn crate::providers::ChatClient,
+        config: &Config,
+        ui: &dyn crate::tui::InteractionUi,
+        original_request: &str,
+        changed_paths: &[String],
+    ) -> anyhow::Result<Option<String>> {
+        let Some(review) = self.before_normal_final(iteration, remaining_iterations) else {
+            return Ok(None);
+        };
+        let feedback = match review {
+            NextFinalReview::Prompt(text) => text.to_string(),
+            NextFinalReview::Fresh => {
+                self.run_fresh(client, config, ui, original_request, changed_paths)?
+            }
+        };
+        Ok(Some(feedback))
+    }
+
+    /// The observed-successful-command summary the fresh review is given: the
+    /// count of successful Bash, and how many came after the latest successful
+    /// edit. Both come from the loop's own observation points, so a failed edit
+    /// never shifts either count. Counts only — no command body.
+    fn successful_command_summary(&self) -> (usize, usize) {
+        // Issue #1123: the armed-window counts survive the trigger's reset of the
+        // prompted observations, so the fresh review sees the run's work up to
+        // the first deferred final.
+        (
+            self.armed_successful_bash,
+            self.armed_successful_bash_since_edit,
+        )
+    }
+
+    /// Runs the isolated fresh review once for the deferred final and returns
+    /// its bounded advisory for the main session's pending-feedback slot. A
+    /// failure leaves the final unresolved: the next normal final passes the
+    /// existing checks again, exactly as `once` does. The review never marks
+    /// itself finished, so the run still ends through the existing paths.
+    pub(crate) fn run_fresh(
+        &mut self,
+        client: &mut dyn crate::providers::ChatClient,
+        config: &Config,
+        ui: &dyn crate::tui::InteractionUi,
+        original_request: &str,
+        changed_paths: &[String],
+    ) -> anyhow::Result<String> {
+        let (successful_bash, successful_bash_since_edit) = self.successful_command_summary();
+        let input = fresh_session::FreshInput {
+            original_request,
+            changed_paths,
+            root: &config.workspace_root,
+            successful_bash,
+            successful_bash_since_edit,
+        };
+        fresh_session::run(client, config, ui, &input).map(|review| review.advisory)
     }
 
     fn close(&mut self, reason: CloseReason, at: Option<(usize, usize)>) {
@@ -320,8 +452,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        CompletionObligationReview, ENV_NAME, MIN_REMAINING_ITERATIONS, REVIEW_PROMPT, ReviewMode,
-        RunScope, TEST_ENV, parse_mode,
+        CompletionObligationReview, ENV_NAME, MIN_REMAINING_ITERATIONS, NextFinalReview,
+        REVIEW_PROMPT, ReviewMode, RunScope, TEST_ENV, parse_mode,
     };
     use crate::config::Config;
     use crate::minimal_loop::loop_run::{
@@ -357,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_accepts_only_unset_empty_off_and_once() {
+    fn mode_accepts_only_unset_empty_off_once_and_once_fresh() {
         for (raw, expected) in [
             (None, ReviewMode::Off),
             (Some(""), ReviewMode::Off),
@@ -366,6 +498,8 @@ mod tests {
             (Some(" off\n"), ReviewMode::Off),
             (Some("once"), ReviewMode::Once),
             (Some(" once "), ReviewMode::Once),
+            (Some("once_fresh"), ReviewMode::OnceFresh),
+            (Some(" once_fresh "), ReviewMode::OnceFresh),
         ] {
             assert_eq!(
                 parse_mode(raw.map(OsStr::new)).unwrap(),
@@ -380,13 +514,17 @@ mod tests {
             "true",
             "1",
             "twice",
+            "ONCE_FRESH",
+            "once fresh",
             "sk-test-940-NOT-A-KEY",
         ] {
             let error = parse_mode(Some(OsStr::new(value))).unwrap_err().to_string();
             // One fixed text for every value: nothing of the value is echoed.
             assert_eq!(
                 error,
-                format!("invalid {ENV_NAME}: expected unset, empty, `off`, or `once`")
+                format!(
+                    "invalid {ENV_NAME}: expected unset, empty, `off`, `once`, or `once_fresh`"
+                )
             );
         }
         let secret = "sk-test-940-NOT-A-KEY";
@@ -416,10 +554,35 @@ mod tests {
     }
 
     #[test]
+    fn once_fresh_defers_once_as_fresh_and_never_prompts_the_main_session() {
+        let (dir, mut review) = new_review(ReviewMode::OnceFresh, ELIGIBLE);
+        review.note_successful_edit();
+        // The first eligible final asks for the isolated review, not a prompt.
+        assert_eq!(
+            review.before_normal_final(2, 7),
+            Some(NextFinalReview::Fresh)
+        );
+        // As with `once`, the next normal final closes it and the deferred
+        // answer is never returned: no second fresh review is requested.
+        assert_eq!(review.before_normal_final(3, 6), None);
+        assert_eq!(review.before_normal_final(4, 5), None);
+        drop(review);
+        let events = read_events(&dir.path().join("e.jsonl"));
+        let phases = events
+            .iter()
+            .map(|event| event["phase"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(phases, ["triggered", "closed"], "{phases:?}");
+    }
+
+    #[test]
     fn once_prompts_a_single_time_and_closes_at_the_next_final() {
         let (dir, mut review) = new_review(ReviewMode::Once, ELIGIBLE);
         review.note_successful_edit();
-        assert_eq!(review.before_normal_final(2, 7), Some(REVIEW_PROMPT));
+        assert_eq!(
+            review.before_normal_final(2, 7),
+            Some(NextFinalReview::Prompt(REVIEW_PROMPT))
+        );
         assert_eq!(review.before_normal_final(3, 6), None);
         review.note_successful_edit();
         assert_eq!(review.before_normal_final(4, 5), None);
@@ -505,6 +668,34 @@ mod tests {
                 None => assert_eq!(events[0]["phase"], "triggered"),
             }
         }
+    }
+
+    #[test]
+    fn successful_command_summary_counts_the_armed_window_separately_from_the_prompt() {
+        let (_dir, mut review) = new_review(ReviewMode::OnceFresh, ELIGIBLE);
+        review.note_successful_edit();
+        // A successful Bash before the trigger is deferred: it belongs to the
+        // armed window and the fresh review must see it even after the trigger
+        // resets the prompted observations.
+        review.note_bash_result(true);
+        review.note_bash_result(false);
+        assert_eq!(review.successful_command_summary(), (1, 1));
+        assert!(review.before_normal_final(2, 7).is_some());
+        // Still one, from the armed window, though the prompted count restarted.
+        assert_eq!(review.successful_command_summary(), (1, 1));
+        // A success after the trigger adds, a failure does not.
+        review.note_bash_result(true);
+        review.note_bash_result(false);
+        assert_eq!(review.successful_command_summary(), (2, 2));
+        // A failed edit is never `note_successful_edit`, so it moves neither the
+        // total nor the since-edit window.
+        review.note_bash_result(true);
+        assert_eq!(review.successful_command_summary(), (3, 3));
+        // A successful edit resets only the since-edit window, not the total.
+        review.note_successful_edit();
+        assert_eq!(review.successful_command_summary(), (3, 0));
+        review.note_bash_result(true);
+        assert_eq!(review.successful_command_summary(), (4, 1));
     }
 
     #[test]
