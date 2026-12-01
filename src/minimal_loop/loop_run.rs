@@ -780,10 +780,13 @@ fn run_session_planned(
         );
         let provider_turn_timed_out =
             chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
+        // Issue #1156: a streamed turn whose deadline came after the first chunk
+        // is terminal (never resent), but still a timeout to report once.
+        let streamed_timeout = chat_outcome.deadline_after_first_chunk;
         let chat_result = chat_outcome.result;
-        if provider_turn_timed_out {
+        if provider_turn_timed_out || streamed_timeout {
             provider_turn_timeouts += 1;
-            let terminal = provider_turn_timeouts > 1;
+            let terminal = streamed_timeout || provider_turn_timeouts > 1;
             emit_provider_turn_timeout(config, &options, provider_turn_timeouts, terminal);
             if terminal {
                 return stop_for_provider_turn_timeout(
@@ -796,6 +799,7 @@ fn run_session_planned(
                     last_blocking_reason,
                     provider_turn_timeouts,
                     provider_turn_elapsed,
+                    streamed_timeout,
                 );
             }
             pending_feedback = Some(super::feedback::provider_turn_timeout(
@@ -3421,10 +3425,16 @@ fn stop_for_provider_turn_timeout(
     last_blocking_reason: Option<String>,
     timeout_count: usize,
     elapsed: Duration,
+    streamed_terminal: bool,
 ) -> anyhow::Result<RunSessionOutcome> {
     let failure_kind = "provider_turn_timeout";
-    let recovery_paths =
-        save_provider_turn_timeout_handoff(config, user_prompt, options, changed_paths);
+    let recovery_paths = save_provider_turn_timeout_handoff(
+        config,
+        user_prompt,
+        options,
+        changed_paths,
+        streamed_terminal,
+    );
     let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
     eval_events::emit(
         config.eval_events_path.as_deref(),
@@ -3455,7 +3465,12 @@ fn stop_for_provider_turn_timeout(
     );
     bail!(render_minimal_recovery_stop_reason(
         format!(
-            "{failure_kind}: provider turn exceeded the configured wall-clock cap after one retry (timeout_secs={}, elapsed_ms={elapsed_ms})",
+            "{failure_kind}: provider turn exceeded the configured wall-clock cap {} (timeout_secs={}, elapsed_ms={elapsed_ms})",
+            if streamed_terminal {
+                "after partial output"
+            } else {
+                "after one retry"
+            },
             config.chat_timeout_secs
         ),
         recovery_paths.as_ref(),
@@ -3467,6 +3482,7 @@ fn save_provider_turn_timeout_handoff(
     user_prompt: &str,
     options: &RunSessionOptions,
     changed_paths: &[String],
+    streamed_terminal: bool,
 ) -> Option<MinimalRecoveryPaths> {
     let failure_kind = "provider_turn_timeout";
     let profile = if config.profile.trim().is_empty() {
@@ -3482,6 +3498,20 @@ fn save_provider_turn_timeout_handoff(
         .step_kind
         .map(|kind| kind.as_str().to_string())
         .or_else(|| Some("model-call".to_string()));
+    // Issue #1156: a streamed turn that ended after its first chunk is one
+    // turn, not the twice-exceeded cap of the retry path, so its handoff says
+    // what happened instead of claiming two attempts.
+    let failure_evidence = if streamed_terminal {
+        format!(
+            "provider_turn_timeout: provider exceeded configured wall-clock cap of {}s after partial output",
+            config.chat_timeout_secs
+        )
+    } else {
+        format!(
+            "provider_turn_timeout: provider exceeded configured wall-clock cap of {}s twice",
+            config.chat_timeout_secs
+        )
+    };
     let handoff = crate::planner::repair::RecoveryHandoff {
         profile: profile.to_string(),
         original_goal: user_prompt.to_string(),
@@ -3489,10 +3519,7 @@ fn save_provider_turn_timeout_handoff(
         failed_step,
         failure_kind: failure_kind.to_string(),
         failure_evidence: vec![
-            format!(
-                "provider_turn_timeout: provider exceeded configured wall-clock cap of {}s twice",
-                config.chat_timeout_secs
-            ),
+            failure_evidence,
             "The run terminated honestly instead of requiring human interruption.".to_string(),
         ],
         missing_paths: Vec::new(),

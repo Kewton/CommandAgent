@@ -608,6 +608,99 @@ pub(crate) mod cancel_test_support {
         );
     }
 
+    /// Issue #1156: a fake stream server that answers exactly one request with
+    /// `first_chunk` (under `content_type`), flushes it, then holds the body
+    /// open until the client closes the connection (which the call's deadline
+    /// does when it drops the worker). It is the "stream delivering a chunk and
+    /// then stalling past the deadline" case the deadline branch handles,
+    /// without a cancel (so a provider's cancel-wins rule does not mask it). The
+    /// counter counts the requests it answered, so a resend would be visible.
+    pub(crate) struct OneChunkThenHold {
+        pub(crate) base_url: String,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl OneChunkThenHold {
+        pub(crate) fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    pub(crate) fn serve_one_chunk_then_hold(
+        first_chunk: &'static str,
+        content_type: &'static str,
+    ) -> OneChunkThenHold {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let base_url = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut data = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let Ok(read) = stream.read(&mut buffer) else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                data.extend_from_slice(&buffer[..read]);
+                let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{first_chunk}\r\n",
+                first_chunk.len()
+            );
+            let _ = stream.flush();
+            // Hold the body open; the call's deadline drops the worker and closes
+            // the connection, which the read below observes as EOF. A read
+            // timeout is the idle 50ms slice, not a close, so it is ignored.
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("read timeout");
+            let deadline = Instant::now() + SERVER_DEADLINE;
+            let mut sink = [0_u8; 64];
+            loop {
+                match stream.read(&mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+        });
+        OneChunkThenHold { base_url, requests }
+    }
+
     /// Issue #1123: the review's single-shot client builds, and it is the one
     /// helper every provider's `single_shot` swaps in.
     #[test]
