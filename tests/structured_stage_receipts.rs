@@ -2414,6 +2414,174 @@ mod with_the_strict_isolation {
         assert!(!env.root.join("structured-stages").exists());
     }
 
+    /// The one ledger directory a run left.
+    fn ledger_directory(env: &Env) -> std::path::PathBuf {
+        std::fs::read_dir(env.evidence.join("state/structured-stages"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    }
+
+    /// `(name, bytes)` of every argument file under the ledger's `arguments/`, sorted.
+    fn argument_files(directory: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = std::fs::read_dir(directory.join("arguments")).map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "json")
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect()
+    }
+
+    /// The sealed receipt's `arguments_sha256` for a stage, read from the ledger file.
+    fn sealed_arguments_sha256(directory: &std::path::Path, stage: &str) -> Option<String> {
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("ledger.json")).unwrap()).unwrap();
+        saved["body"]["targets"]
+            .as_array()?
+            .iter()
+            .find(|record| record["key"]["stage"] == stage)
+            .and_then(|record| record["current_receipt"]["arguments_sha256"].as_str())
+            .map(str::to_string)
+    }
+
+    /// Issue #1182: compaction drops the first stage's call from the conversation, but the sealed
+    /// `arguments_sha256` still matches the bytes kept beside the record.
+    #[test]
+    fn a_compacted_session_still_matches_the_kept_arguments() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        // The first call fails its check, so only the second seals and is kept.
+        let responder: Responder = Arc::new(|index, _| match index {
+            1 => tool_reply(UPPER_TOOL, "bad", "initial"),
+            2 => tool_reply(UPPER_TOOL, "good", "initial"),
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let mut config = config(&env, WALK_PROFILE, &http.url);
+        // Small enough that every pass removes the oldest call-and-output run.
+        config.context_budget = 16;
+        let mut client = client_from_config(&config, false).unwrap();
+        let mut snapshot = SessionSnapshot::new();
+        let _ = run_session_with_outcome_with_ui(
+            client.as_mut(),
+            &mut snapshot,
+            "Submit the upper stage.",
+            &[],
+            &config,
+            &NOOP_UI,
+        );
+        http.finish();
+        reset_for_test();
+
+        // What a later `session.json` holds no longer has the first stage's tool call.
+        let session = serde_json::to_value(&snapshot).unwrap();
+        let upper_calls = session["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+            .filter(|call| call["name"] == UPPER_TOOL)
+            .count();
+        assert_eq!(upper_calls, 0, "the session still holds the upper call");
+
+        // The failed check wrote nothing; only the sealed call's bytes are kept.
+        let directory = ledger_directory(&env);
+        let sealed = sealed_arguments_sha256(&directory, "upper").expect("upper is sealed");
+        let files = argument_files(&directory);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let (name, bytes) = &files[0];
+        assert_eq!(name, &sealed, "the file is named by the sealed digest");
+        assert_eq!(bytes.as_slice(), b"{\"mode\":\"good\"}");
+        assert_eq!(
+            super::sha256(bytes),
+            sealed,
+            "sha256(file) == arguments_sha256"
+        );
+        // The failed call's own arguments are not there.
+        assert_ne!(super::sha256(b"{\"mode\":\"bad\"}"), sealed);
+    }
+
+    /// Issue #1182: if the argument file cannot be written, the seal is not recorded. The reviewer's
+    /// reproduction: after the first turn, make the ledger's `arguments` a plain file, so the second
+    /// turn's seal fails its write. The failed call ends the run, and `ledger.json` holds no seal
+    /// for it — a sealed record never reaches the disk without its file.
+    #[test]
+    fn a_failed_argument_write_leaves_no_sealed_record() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let evidence = env.evidence.clone();
+        let corrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = corrupted.clone();
+        let responder: Responder = Arc::new(move |index, body| {
+            if index == 1 {
+                return tool_reply(UPPER_TOOL, "good", "initial");
+            }
+            if index == 2 {
+                // The ledger directory exists by now (the first turn sealed upper). Take its
+                // `arguments` directory away without deleting anything, and put a plain file
+                // there, so the next argument write cannot make its directory.
+                let leaf = evidence.join("state/structured-stages");
+                let directory = std::fs::read_dir(&leaf)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                std::fs::rename(
+                    directory.join("arguments"),
+                    directory.join("arguments-moved"),
+                )
+                .unwrap();
+                std::fs::write(directory.join("arguments"), b"not a directory").unwrap();
+                flag.store(true, Ordering::SeqCst);
+                let answer = last_tool_answer(body);
+                let revision = answer["stage"]["downstream"][0]["revision"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no revision below: {answer}"))
+                    .to_string();
+                return tool_reply(LOWER_TOOL, "good", &revision);
+            }
+            text_reply(CLAIM)
+        });
+        let (_, result) = run(&env, WALK_PROFILE, responder);
+        reset_for_test();
+        assert!(corrupted.load(Ordering::SeqCst), "the corruption happened");
+        let error = result.expect_err("the argument write fails and ends the run");
+        assert!(error.contains("unavailable"), "{error}");
+
+        let directory = ledger_directory(&env);
+        assert!(
+            sealed_arguments_sha256(&directory, "upper").is_some(),
+            "upper sealed in an earlier turn, with its file"
+        );
+        assert_eq!(
+            sealed_arguments_sha256(&directory, "lower"),
+            None,
+            "the call whose file could not be written is not sealed"
+        );
+    }
+
     fn assert_not_a_success(result: &Result<(), String>, label: &str) {
         let error = result
             .as_ref()

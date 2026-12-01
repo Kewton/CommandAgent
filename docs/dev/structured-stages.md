@@ -52,6 +52,38 @@ Every change reaches the disk before it takes effect, so an attempt is counted b
 process starts and an intent exists before its rename. A count is never rebuilt, and never
 starts at zero on a resume.
 
+### The committed arguments (Issue #1182)
+
+A seal records `arguments_sha256`, but the conversation the call came from is compacted under
+`context_budget`, so the tool call those bytes came from can leave `session.json`. To keep the
+audit independent of the conversation, a call whose commit sealed also writes the bytes the digest
+covers beside `ledger.json`:
+
+- **Placement.** `arguments/<arguments_sha256>.json`, in the same directory as `ledger.json`,
+  created with the same owner-only permissions (`0700` for the directory, `0600` for the file),
+  the same `O_NOFOLLOW`, and the same temporary-then-rename write.
+- **Content.** The exact bytes `arguments_sha256` was taken over: the call's arguments without
+  `expected_revision`, serialized compactly by `serde_json::to_vec`, with no pretty printing and
+  no added newline. So `sha256(file) == arguments_sha256`, and a later audit can reproduce the
+  match from the file alone.
+- **Only a sealed commit.** A call that never committed, a schema refusal, a failed check
+  (`resubmit`), an attempt that ended in a secret value, and a commit that stood unverified write
+  nothing here. Final acceptance's gate is not needed: a later process reads the file directly.
+- **Secrets.** When the arguments carry a registered secret value, the bytes are not written and
+  no scrubbed copy is written, because a scrub would no longer match the digest. The file then
+  holds only the digest and a mark, `{"arguments_sha256": "...", "withheld": true}`, and no secret
+  value appears in any file under `arguments/`.
+- **Written once.** The name is the digest, so the same call is the same file. A file that is
+  already there is left as it is and never rewritten.
+- **Never removed.** Nothing here deletes an argument file. Because it is content-addressed it
+  grows by the number of committed calls at most, past a fresh session and past any compaction.
+- **Written before the seal, under the same lock.** A commit that stood writes this file before
+  its state is recorded, so a sealed record never reaches the disk without its file. A file that
+  cannot be written ends the call before the seal is written; the record keeps the state it had,
+  and nothing is left looking sealed. A commit that then does not seal leaves a file nothing
+  refers to; a later call with the same digest uses that file as it is (write-once), so the file
+  may exist for a call that never sealed, but no seal exists without its file.
+
 ### The D7 table
 
 `begin` answers each call, in this order. Only `Proceed` starts a process or spends an attempt.

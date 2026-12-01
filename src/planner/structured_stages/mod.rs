@@ -689,6 +689,7 @@ impl StageRun {
     }
 }
 
+pub(crate) mod argument_archive;
 pub(crate) mod contract;
 pub(crate) mod invalidation;
 pub(crate) mod ledger;
