@@ -66,6 +66,23 @@ pub fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
+/// Issue #1123: the completion obligation review's HTTP client. It keeps the
+/// run's connect and total timeouts and pools no idle connection, and also
+/// follows no redirect and retries no send, so a review's one request leaves as
+/// one request no matter what a server answers. A `usage_tariff` wallet send
+/// still travels through this client, so its reservation and settlement are
+/// unchanged.
+pub fn single_shot_http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
+    let timeout = Duration::from_secs(timeout_secs);
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+}
+
 /// The client a Chat Completions SSE send uses (Issue #1142): it follows no
 /// redirect, so a 307/308 is a terminal status and the request is never
 /// re-sent to another URL; it has no retry policy of its own, so reqwest never
@@ -589,5 +606,109 @@ pub(crate) mod cancel_test_support {
             closed_after < CLOSE_BUDGET,
             "server saw EOF {closed_after:?} after the cancel"
         );
+    }
+
+    /// Issue #1156: a fake stream server that answers exactly one request with
+    /// `first_chunk` (under `content_type`), flushes it, then holds the body
+    /// open until the client closes the connection (which the call's deadline
+    /// does when it drops the worker). It is the "stream delivering a chunk and
+    /// then stalling past the deadline" case the deadline branch handles,
+    /// without a cancel (so a provider's cancel-wins rule does not mask it). The
+    /// counter counts the requests it answered, so a resend would be visible.
+    pub(crate) struct OneChunkThenHold {
+        pub(crate) base_url: String,
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl OneChunkThenHold {
+        pub(crate) fn requests(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    pub(crate) fn serve_one_chunk_then_hold(
+        first_chunk: &'static str,
+        content_type: &'static str,
+    ) -> OneChunkThenHold {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let base_url = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut data = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let Ok(read) = stream.read(&mut buffer) else {
+                    return;
+                };
+                if read == 0 {
+                    return;
+                }
+                data.extend_from_slice(&buffer[..read]);
+                let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{first_chunk}\r\n",
+                first_chunk.len()
+            );
+            let _ = stream.flush();
+            // Hold the body open; the call's deadline drops the worker and closes
+            // the connection, which the read below observes as EOF. A read
+            // timeout is the idle 50ms slice, not a close, so it is ignored.
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("read timeout");
+            let deadline = Instant::now() + SERVER_DEADLINE;
+            let mut sink = [0_u8; 64];
+            loop {
+                match stream.read(&mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+        });
+        OneChunkThenHold { base_url, requests }
+    }
+
+    /// Issue #1123: the review's single-shot client builds, and it is the one
+    /// helper every provider's `single_shot` swaps in.
+    #[test]
+    fn single_shot_client_builds() {
+        let client = super::single_shot_http_client(5).expect("single-shot client");
+        // Building twice yields independent clients; there is nothing else to
+        // observe, but a build failure here would break every provider's review.
+        drop(client);
+        super::single_shot_http_client(30).expect("single-shot client at 30s");
     }
 }

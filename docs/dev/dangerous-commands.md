@@ -136,6 +136,7 @@ The inventory also reads tracked `scripts/**/*.sh`, `scripts/**/*.py`, and
 | `scripts/build-release.sh` | `rm -rf` | 3 | build/publish dir cleanup |
 | `scripts/install.sh` | `rm -rf` | 1 | temp dir cleanup |
 | `scripts/cmate-pm-watch.sh` | `rm -rf` | 3 | stop-pattern string and its own grep |
+| `scripts/check-issue-worktree.sh` | `kill ` | 4 | literal `skill status` text; no signal is sent |
 | `scripts/demo/record_cli_demo.py` | `os.kill(` | 1 | terminate a recorded child |
 | `scripts/eval_lib/heavy_lock.py` | `os.kill(` | 2 | liveness probe (`signal 0`) |
 | `scripts/eval_lib/heavy_lock.py` | `shutil.rmtree(` | 2 | lock dir cleanup |

@@ -25,6 +25,12 @@ pub struct GeminiClient {
     base_url: String,
     max_predict: usize,
     retries: usize,
+    /// The run's timeout, kept so a single-shot review can rebuild its client.
+    timeout_secs: u64,
+    /// Issue #1123: set on a review's single-shot clone, so this client emits no
+    /// eval event of its own during the review. The provider trace and the
+    /// `provider_turn_duration` are not the client's and stay.
+    evals_suppressed: bool,
     eval_events_path: Option<PathBuf>,
     previous_interaction_id: Arc<Mutex<Option<String>>>,
 }
@@ -54,6 +60,8 @@ impl GeminiClient {
             base_url: GEMINI_BASE_URL.to_string(),
             max_predict: config.num_predict,
             retries: config.chat_retries,
+            timeout_secs: config.chat_timeout_secs,
+            evals_suppressed: false,
             eval_events_path: config.eval_events_path.clone(),
             previous_interaction_id: Arc::new(Mutex::new(None)),
         })
@@ -68,8 +76,21 @@ impl GeminiClient {
             base_url,
             max_predict: 64,
             retries: 0,
+            timeout_secs: 30,
+            evals_suppressed: false,
             eval_events_path: None,
             previous_interaction_id: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Issue #1123: the sink for this client's own eval events. A single-shot
+    /// review clone returns `None`, so nothing of the review reaches eval
+    /// events, while the original path still backs the scrub context elsewhere.
+    fn eval_path(&self) -> Option<&std::path::Path> {
+        if self.evals_suppressed {
+            None
+        } else {
+            self.eval_events_path.as_deref()
         }
     }
 }
@@ -81,6 +102,17 @@ impl ChatClient for GeminiClient {
 
     fn boxed_clone(&self) -> Box<dyn ChatClient> {
         Box::new(self.clone())
+    }
+
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        // One send, no redirect: the review's dedicated HTTP client. A fresh
+        // interaction id keeps the review from continuing, or advancing, the
+        // parent's interaction; the parent's own Arc is never cleared.
+        self.http = super::streaming::single_shot_http_client(self.timeout_secs)?;
+        self.retries = 0;
+        self.evals_suppressed = true;
+        self.previous_interaction_id = Arc::new(Mutex::new(None));
+        Ok(())
     }
 
     fn supports_native_tools(&self, _model: &str) -> bool {
@@ -114,7 +146,7 @@ impl ChatClient for GeminiClient {
             self.base_url
         );
         eval_events::emit(
-            self.eval_events_path.as_deref(),
+            self.eval_path(),
             json!({
                 "event": "provider_request",
                 "provider": "gemini",
@@ -148,7 +180,7 @@ impl ChatClient for GeminiClient {
                         }
                         Ok(reply) => {
                             eval_events::emit(
-                                self.eval_events_path.as_deref(),
+                                self.eval_path(),
                                 json!({
                                     "event": "provider_response",
                                     "provider": "gemini",
@@ -167,7 +199,7 @@ impl ChatClient for GeminiClient {
                             ) =>
                         {
                             eval_events::emit(
-                                self.eval_events_path.as_deref(),
+                                self.eval_path(),
                                 json!({
                                     "event": "provider_parse_error",
                                     "provider": "gemini",
@@ -182,12 +214,7 @@ impl ChatClient for GeminiClient {
                                 err
                             });
                         }
-                        Err(err) => emit_stream_retry(
-                            self.eval_events_path.as_deref(),
-                            model,
-                            attempt,
-                            &err,
-                        ),
+                        Err(err) => emit_stream_retry(self.eval_path(), model, attempt, &err),
                     }
                 }
                 Ok(response)
@@ -197,7 +224,7 @@ impl ChatClient for GeminiClient {
                     let status = response.status();
                     let response_body = call.run(response.text())?.unwrap_or_default();
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": "gemini",
@@ -219,7 +246,7 @@ impl ChatClient for GeminiClient {
                 Ok(response) => {
                     let status = response.status();
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_retry",
                             "provider": "gemini",
@@ -233,7 +260,7 @@ impl ChatClient for GeminiClient {
                 }
                 Err(err) if attempt == self.retries => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": "gemini",
@@ -250,9 +277,7 @@ impl ChatClient for GeminiClient {
                         err,
                     ));
                 }
-                Err(err) => {
-                    emit_stream_retry(self.eval_events_path.as_deref(), model, attempt, &err)
-                }
+                Err(err) => emit_stream_retry(self.eval_path(), model, attempt, &err),
             }
         }
         unreachable!("retry loop always returns or bails")
@@ -284,7 +309,7 @@ impl ChatClient for GeminiClient {
             previous_interaction_id.as_deref(),
         );
         eval_events::emit(
-            self.eval_events_path.as_deref(),
+            self.eval_path(),
             json!({
                 "event": "provider_request",
                 "provider": "gemini",
@@ -317,7 +342,7 @@ impl ChatClient for GeminiClient {
                                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id);
                             }
                             eval_events::emit(
-                                self.eval_events_path.as_deref(),
+                                self.eval_path(),
                                 json!({
                                     "event": "provider_response",
                                     "provider": "gemini",
@@ -330,7 +355,7 @@ impl ChatClient for GeminiClient {
                         }
                         Err(err) => {
                             eval_events::emit(
-                                self.eval_events_path.as_deref(),
+                                self.eval_path(),
                                 json!({
                                     "event": "provider_parse_error",
                                     "provider": "gemini",
@@ -350,7 +375,7 @@ impl ChatClient for GeminiClient {
                     let status = response.status();
                     let body = call.run(response.text())?.unwrap_or_default();
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": "gemini",
@@ -372,7 +397,7 @@ impl ChatClient for GeminiClient {
                 Ok(response) => {
                     let status = response.status();
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_retry",
                             "provider": "gemini",
@@ -386,7 +411,7 @@ impl ChatClient for GeminiClient {
                 }
                 Err(err) if attempt == self.retries => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_error",
                             "provider": "gemini",
@@ -405,7 +430,7 @@ impl ChatClient for GeminiClient {
                 }
                 Err(err) => {
                     eval_events::emit(
-                        self.eval_events_path.as_deref(),
+                        self.eval_path(),
                         json!({
                             "event": "provider_retry",
                             "provider": "gemini",
@@ -645,6 +670,69 @@ mod streaming_tests {
         assert_eq!(chunks.concat(), "partial");
         assert!(err.contains("finish reason"), "{err}");
     }
+
+    /// Issue #1156: a Gemini stream that delivers one SSE chunk and then stalls
+    /// past the call's deadline ends as the streamed terminal timeout: one
+    /// POST, the `after_first_chunk` marker, `deadline_after_first_chunk` set,
+    /// and no retryable timeout. The stream is selected through a planner scope,
+    /// the only scope a unit test can stream without a real TTY; the deadline
+    /// branch is the same one an Executor or Repair uses.
+    #[test]
+    fn a_streamed_deadline_after_the_first_chunk_marks_the_terminal_timeout() {
+        use crate::providers::streaming::cancel_test_support::serve_one_chunk_then_hold;
+
+        let server = serve_one_chunk_then_hold(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+            "text/event-stream",
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = deadline_test_config(tmp.path());
+        let mut client = GeminiClient::for_test(server.base_url.clone());
+
+        let outcome = crate::provider_call::chat_with_cancel_and_stream(
+            &mut client,
+            &config,
+            crate::provider_call::ProviderChatRequest {
+                scope: crate::provider_call::ProviderCallScope::PlannerStep,
+                model: "gemini-test",
+                messages: &[ConversationMessage::user("hello")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |_chunk| Ok(()),
+        );
+
+        let error = outcome.result.as_ref().unwrap_err().to_string();
+        assert!(
+            crate::providers::streaming::is_after_first_chunk_error(&error),
+            "{error}"
+        );
+        assert!(error.contains("after partial output"), "{error}");
+        assert!(outcome.deadline_after_first_chunk);
+        assert!(
+            !outcome.timed_out,
+            "a streamed cut is not a retryable timeout"
+        );
+        assert_eq!(server.requests(), 1, "the streamed turn must not be resent");
+    }
+
+    /// A config whose only role here is to give a provider call its 1s deadline.
+    fn deadline_test_config(root: &std::path::Path) -> crate::config::Config {
+        let cwd = root.to_string_lossy().to_string();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--chat-timeout-secs",
+            "1",
+            "--provider",
+            "gemini",
+        ])
+        .expect("provider arguments");
+        crate::config::Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+            .expect("config")
+    }
 }
 
 #[cfg(test)]
@@ -844,5 +932,36 @@ mod cancel_tests {
     #[test]
     fn complete_buffer_without_cancel_records_one_provider_response() {
         run_complete_buffer_case("uncancelled_control");
+    }
+}
+
+#[cfg(test)]
+mod single_shot_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn interaction_ptr(client: &GeminiClient) -> *const Mutex<Option<String>> {
+        Arc::as_ptr(&client.previous_interaction_id)
+    }
+
+    /// Issue #1123 (3): `single_shot` gives the review a brand-new interaction id,
+    /// so it can neither continue nor advance the parent's interaction, while
+    /// another plain clone still shares the parent's.
+    #[test]
+    fn single_shot_gets_a_fresh_interaction_id_and_leaves_the_parents() {
+        let mut parent = GeminiClient::for_test("http://127.0.0.1:9".to_string());
+        *parent.previous_interaction_id.lock().unwrap() = Some("parent-interaction".to_string());
+        let parent_ptr = interaction_ptr(&parent);
+        let _ = &mut parent;
+
+        let mut review = parent.clone();
+        review.single_shot().unwrap();
+        assert_ne!(interaction_ptr(&review), parent_ptr);
+        assert_eq!(*review.previous_interaction_id.lock().unwrap(), None);
+        // The parent's interaction id is untouched.
+        assert_eq!(
+            parent.previous_interaction_id.lock().unwrap().as_deref(),
+            Some("parent-interaction")
+        );
     }
 }

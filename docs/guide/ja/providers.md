@@ -161,8 +161,15 @@ api_key_env = "GATEWAY_API_KEY"
 base URL は HTTP または HTTPS に限定し、credential、query、fragment を含められません。診断には
 設定した環境変数名を記録しますが、その値は redact され event に書き込まれません。native function
 tool と既存の検証済み text/XML fallback を利用できます。互換 server または model が structured
-tool call を安定して実装しない場合は `--tool-protocol text` を使ってください。provider turn は
-非ストリーミングで、既存の Escape/Ctrl-C provider cancellation 境界は維持されます。
+tool call を安定して実装しない場合は `--tool-protocol text` を使ってください。既定では provider
+turn は単一の非ストリーミング応答のままです。明示的な `stream = "on"`（`--stream on`、preset、
+設定ファイルの stream キー）を指定した場合だけ、`chat_completions` 輸送もサーバー送信
+イベントのストリームとして運び、長いターンがアイドルのプロキシで切断されないようにします。
+未指定または `"off"`、`responses` API、および `usage_tariff` の wallet または
+provider-billed の wallet（`run_budget`）が有効な実行は、いずれも単一の
+非ストリーミング応答のままです。生のチャンクを描画するのは stdin と stdout がともに
+対話型 TTY のときだけです。Escape/Ctrl-C provider cancellation 境界はどちらの経路でも
+維持されます。
 
 LM Studio は同じ transport を既存の `lm-studio`、`--lm-studio-host`、
 `LM_STUDIO_API_TOKEN` 名で使います。これらは後方互換のまま維持され、汎用形式へ自動変換されません。
@@ -237,7 +244,15 @@ off のままです。off のときは何も記録・付与・送信せず、LM 
   空配列・`null`・その他の形は何も返さず文字列へ fallback しません。block は書き換えも content としての
   描画もしません。
 - 対象は **Chat Completions だけ**で、Responses の経路は変わりません。
-- 各 turn はこの transport の他の turn と同じく **non-streaming** です。
+- その turn の輸送は[設定](configuration.md)の規則に従います。既定では単一の
+  non-streaming 応答のままで、wallet なしの明示的な `stream = "on"` のときだけ
+  サーバー送信イベントとして運びます。replay は streamed の応答にも適用し、各 chunk の
+  `choices[0].delta` から読みます。同じ `index` で分割して届いた断片は、すべてが
+  `type`・`text`・`format`・`index` 以外の項目を持たない `reasoning.text` の増分で、
+  `text` が文字列、`type` と `format` が食い違わないときに限り、`text` を届いた順に連結して
+  1 つの block（`type`、`text`、`format`、`index`）にまとめ、1 回だけ replay します。
+  それ以外の繰り返し `index` は丸ごと外し、外した断片は
+  `reasoning_replay_dropped_blocks` と `reasoning_replay_dropped_types` に数えます。
 
 replay と **provider 請求の run budget（wallet）** はこの経路で同時に使えます。wallet の経路では
 request body を予約・送信の前に再シリアライズしなくなりました。replay する block を含む生のバイトが
@@ -279,6 +294,52 @@ preset、送信する役割を `server_support_verified: false` とともに表�
 upstream 自身の申告で独立した証明ではなく、公開 schema では任意項目です。要求した routing や
 transport 名から補完することはなく、provider 名だけで fp4 などの variant が使われたことは証明
 できません。routing を指定しなければ、request と event は従来のままです。
+
+### オンデマンド vLLM / CommandInfer
+
+vLLM サーバーや [CommandInfer](https://github.com/Kewton/CommandInfer) のような
+オンデマンド起動の backend は OpenAI 互換 endpoint を公開するため、起動するサーバーに
+追従する preset を 1 つ用意できます。endpoint、model、budget は `${ENV}` 参照にし、
+key は値ではなく変数名だけを書きます。
+
+```toml
+[preset.vllm_on_demand]
+provider = "openai-compatible"
+base_url = "${VLLM_BASE_URL}"
+model = "${VLLM_SERVED_MODEL}"
+context_budget = "${VLLM_CONTEXT_BUDGET}"
+api_key_env = "VLLM_API_KEY"
+chat_timeout_secs = 300
+tool_protocol = "native"
+```
+
+```bash
+export VLLM_BASE_URL="<vllm-base-url>"
+export VLLM_SERVED_MODEL="<served-model-name>"
+export VLLM_CONTEXT_BUDGET="<context-budget>"
+commandagent --preset vllm_on_demand --doctor
+```
+
+server が認証を要求する場合は `VLLM_API_KEY` をプロセス環境に設定し、認証なしの
+server では `api_key_env` を省略してください。変数名だけを書いて値がないと `--doctor` は
+key check の失敗を報告します。preset が保持するのは変数名だけで、key の値は保存しません。
+
+- `model` は Hugging Face の repo ID そのものではなく、vLLM の `--served-model-name` に
+  合わせます。サーバーが公開していない repo ID は `/v1/models` に現れず、`--doctor` は
+  absent として報告します。
+- `context_budget` はサーバーの `--max-model-len` より小さくし、output token の余白を
+  残します。CommandAgent の既定値は `65536` で、単一 GPU の `max_model_len` を超えることが
+  あります。上の preset では明示的に設定します。
+- `chat_timeout_secs` の remote の既定値は `180` です。重い生成 turn では `300`〜`600` などへ
+  上げてください。`openai-compatible` は remote provider に解決されるため、loopback の
+  base URL でもこの既定値が適用されます。
+- thinking model を vLLM の `--reasoning-parser` で動かすときは、
+  `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` で opt in すると、tool loop をまたいで
+  reasoning を replay します（Chat Completions のみ、既定は off）。server や model が
+  structured tool call を安定して実装しない場合は `--tool-protocol text` を fallback として
+  使ってください。
+- 変更を伴う task の前に `commandagent --doctor` を実行してください。`/v1/models` を呼び、
+  endpoint に到達できるか、設定した `model` が見えるかを報告します。
 
 ## Ollama のホストとモデル
 

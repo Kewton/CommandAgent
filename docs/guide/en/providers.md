@@ -180,8 +180,15 @@ a fragment. The configured environment-variable name is recorded for
 diagnostics, but its value is redacted and never written to events. Native
 function tools and the existing validated text/XML fallback are available;
 use `--tool-protocol text` when a compatible server or model does not reliably
-implement structured tool calls. Provider turns are non-streaming, and the
-existing Escape/Ctrl-C provider cancellation boundary remains active.
+implement structured tool calls. By default a provider turn stays on the
+single non-streaming response. An explicit `stream = "on"` (`--stream on`, a
+preset, or the stream key in a config file) instead carries the
+`chat_completions` transport as a server-sent event stream, so a slow turn is
+not cut off by an idle proxy; an absent or `"off"` value, the `responses` API,
+and any run under a `usage_tariff` wallet or a provider-billed wallet
+(`run_budget`) stay on the single non-streaming response. Raw chunks are
+rendered only for an interactive stdin and stdout TTY. The existing
+Escape/Ctrl-C provider cancellation boundary remains active either way.
 
 LM Studio uses this same transport with its existing `lm-studio`,
 `--lm-studio-host`, and `LM_STUDIO_API_TOKEN` names. Those settings remain
@@ -272,7 +279,18 @@ Scope:
   array, `null`, or any other shape sends nothing back and does not fall back to
   a string member. Blocks are never edited and never rendered as content.
 - It applies to **Chat Completions only**. The Responses path is unaffected.
-- Each turn is **non-streaming**, like every other turn of this transport.
+- The turn's transport follows the rule in
+  [Configuration](configuration.md): it stays on the single non-streaming
+  response by default and is carried as server-sent events only under an
+  explicit `stream = "on"` with no wallet. Replay applies to a streamed reply
+  too, read from each chunk's `choices[0].delta`; pieces sent under a repeated
+  `index` are joined when every piece is a `reasoning.text` increment whose
+  members are only `type`, `text`, `format`, and `index`, whose `text` is a
+  string, and whose `type` and `format` do not differ: their `text` is
+  concatenated in arrival order into one block (`type`, `text`, `format`,
+  `index`) and replayed once. Any other repeated `index` is dropped whole, and
+  each dropped piece is counted in `reasoning_replay_dropped_blocks` and
+  `reasoning_replay_dropped_types`.
 
 Replay and a **provider-billed run budget (wallet)** can both be on for this
 route. Under a wallet the body is no longer re-serialized before it is reserved
@@ -329,6 +347,55 @@ published schema; CommandAgent never fills it in from the requested routing or
 from the transport name, and a provider name alone does not prove which
 variant (such as fp4) served the request. Without routing, requests and events
 are exactly as before.
+
+### On-demand vLLM / CommandInfer
+
+vLLM servers and on-demand orchestration backends such as
+[CommandInfer](https://github.com/Kewton/CommandInfer) expose an
+OpenAI-compatible endpoint, so one preset can follow the server that the
+backend launches. Keep the endpoint, model, and budget in `${ENV}` references
+and name the key variable instead of storing its value:
+
+```toml
+[preset.vllm_on_demand]
+provider = "openai-compatible"
+base_url = "${VLLM_BASE_URL}"
+model = "${VLLM_SERVED_MODEL}"
+context_budget = "${VLLM_CONTEXT_BUDGET}"
+api_key_env = "VLLM_API_KEY"
+chat_timeout_secs = 300
+tool_protocol = "native"
+```
+
+```bash
+export VLLM_BASE_URL="<vllm-base-url>"
+export VLLM_SERVED_MODEL="<served-model-name>"
+export VLLM_CONTEXT_BUDGET="<context-budget>"
+commandagent --preset vllm_on_demand --doctor
+```
+
+Set `VLLM_API_KEY` in the process environment when the server requires
+authentication, and omit `api_key_env` for an unauthenticated server: a named
+but unset variable makes `--doctor` report a failed key check. The preset
+stores the variable name, not the key.
+
+- Match `model` to vLLM's `--served-model-name`, not the raw Hugging Face repo
+  ID. A repo ID the server did not publish is absent from `/v1/models`, and
+  `--doctor` reports it as absent.
+- Set `context_budget` below the server's `--max-model-len` and leave headroom
+  for output tokens. CommandAgent's default is `65536`, which can exceed a
+  single-GPU `max_model_len`; the preset above sets it explicitly.
+- The remote default for `chat_timeout_secs` is `180`. Raise it, for example to
+  `300`–`600`, for heavy generation turns. `openai-compatible` resolves as a
+  remote provider, so this default applies even to a loopback base URL.
+- When a thinking model runs behind a vLLM `--reasoning-parser`, opt in with
+  `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` to replay its reasoning across
+  the tool loop (Chat Completions only, off by default). Use
+  `--tool-protocol text` as a fallback when the server or model does not
+  reliably produce structured tool calls.
+- Run `commandagent --doctor` before mutating tasks. It calls `/v1/models` and
+  reports whether the endpoint is reachable and the configured `model` is
+  visible.
 
 ## Ollama host and models
 

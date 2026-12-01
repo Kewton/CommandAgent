@@ -204,6 +204,15 @@ Approval is always written, never implied: the PM's dispatch brief says
    (`commandmate skill status cmate-worker-development --worktree <id>`; install
    with `commandmate skill install cmate-worker-development --worktree <id> -y`
    when missing, without `--git`). Stop and report if either cannot be met.
+   Also run `scripts/check-issue-worktree.sh <worktree> --commandmate <launcher>
+   --worktree-id <id>` for every Issue worktree before dispatch, including a
+   worktree created by hand without `--prepare-worktrees`. Besides the skill it
+   checks the worktree's `.cargo/config.toml` and that the worktree is clean,
+   and it prints `cargo-config`, `worker-skill` or `clean` for each missing
+   item: fix `cargo-config` with `install-worktree-config <worktree>` (section
+   3 of team-operations), `worker-skill` with the install command above, and
+   `clean` by committing the listed changes; then rerun it. Stop and report if
+   it still exits non-zero.
 
    Dispatch sends without `--instance`, so the worker CLI is the worktree's
    default (`cliToolId` in `commandmate ls --json`). New worktrees default to
