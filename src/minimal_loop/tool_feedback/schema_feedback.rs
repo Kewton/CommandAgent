@@ -7,9 +7,9 @@
 //! today's feedback byte for byte. The snippet, its limit and its scrub are not
 //! touched here.
 
-use serde_json::Value;
-
-use crate::tools::profile_tools::schema::{MAX_DIAGNOSTICS, SizeDetail};
+use crate::state::RefusalDiagnostic;
+use crate::tools::profile_tools::ToolRefusalError;
+use crate::tools::profile_tools::schema::MAX_DIAGNOSTICS;
 
 const MARKER: &str = "profile_tool_refused: schema_violation: ";
 const MAX_SHOWN: usize = 3;
@@ -43,6 +43,15 @@ const CODES: &[&str] = &[
     "wrong_type",
 ];
 
+/// The model-facing refusal rebuilt from typed data alone, for a stored body whose
+/// marker or structure a registered value changed (Issue #1129). It is the same
+/// shape the generic recoverable feedback uses, around data the host owns.
+pub(crate) fn rebuilt_refusal(name: &str, data: &str) -> String {
+    format!(
+        "{LEAD}{name}{AFTER_NAME}extension_tool_rejected: `{name}`: {MARKER}{data}. {LAST_SENTENCE}"
+    )
+}
+
 /// The missing-`Read` feedback, else the schema summary, else `None`.
 pub(super) fn missing_read_or_schema(name: &str, error: &anyhow::Error) -> Option<String> {
     super::path_feedback::missing_read(name, error).or_else(|| schema_violation(name, error))
@@ -51,9 +60,16 @@ pub(super) fn missing_read_or_schema(name: &str, error: &anyhow::Error) -> Optio
 /// `None`, so today's feedback stands byte for byte, unless the history snippet
 /// would cut today's text. Cut or not is read from the snippet itself: a whole
 /// text ends with the fixed last sentence, which no scrub replaces.
+///
+/// The summary is built only from the host's typed diagnostic, never by reading
+/// an error's words back as a refusal (Issue #1129).
 fn schema_violation(name: &str, error: &anyhow::Error) -> Option<String> {
+    let diagnostic = error
+        .downcast_ref::<ToolRefusalError>()?
+        .diagnostic
+        .as_ref()?;
+    let summary = summary_of(diagnostic)?;
     let text = error.to_string();
-    let summary = summary(&text)?;
     let today = format!("{LEAD}{name}{AFTER_NAME}{text}. {LAST_SENTENCE}");
     if crate::eval_events::body_snippet_whole_tokens(&today).ends_with(LAST_SENTENCE) {
         return None;
@@ -63,13 +79,58 @@ fn schema_violation(name: &str, error: &anyhow::Error) -> Option<String> {
     ))
 }
 
+/// The short summary of a typed refusal: fixed codes and stages, the counts, and
+/// at most [`MAX_SHOWN`] bounded pointers, each with the phrase its own typed
+/// numbers make (Issue #1129).
+fn summary_of(diagnostic: &RefusalDiagnostic) -> Option<String> {
+    if diagnostic.violations.is_empty() {
+        return None;
+    }
+    let shown = diagnostic
+        .violations
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|violation| {
+            let shown = format!(
+                "{}@{}",
+                fixed(&violation.code, CODES),
+                pointer(&violation.path)
+            );
+            match violation.detail() {
+                Some(detail) => format!("{shown} ({})", detail.phrase()),
+                None => shown,
+            }
+        })
+        .collect::<Vec<_>>();
+    // The validator stops at its most, so a full list may hide more.
+    let more = if diagnostic.violations.len() >= MAX_DIAGNOSTICS {
+        "+"
+    } else {
+        ""
+    };
+    Some(format!(
+        "schema_violation stage={} violations={}{more} shown={} omitted={}{more}: {}",
+        fixed(&diagnostic.stage, STAGES),
+        diagnostic.violations.len(),
+        shown.len(),
+        diagnostic.violations.len() - shown.len(),
+        shown.join(" ")
+    ))
+}
+
 /// Today's fallback in `tool_feedback.rs`, in its parts.
 const LEAD: &str = "Tool call `";
 const AFTER_NAME: &str = "` was rejected with a recoverable validation error: ";
 const LAST_SENTENCE: &str = "Retry with the same tool or another available tool using a valid JSON object that matches the tool schema.";
 
-/// `None` unless the text after the marker is exactly the refusal's data.
+/// `None` unless the text after the marker is exactly the refusal's data. Test-only:
+/// the production path never reads an error's words back as a typed refusal.
+#[cfg(test)]
 fn summary(text: &str) -> Option<String> {
+    use serde_json::Value;
+
+    use crate::tools::profile_tools::schema::SizeDetail;
+
     let (_, data) = text.split_once(MARKER)?;
     let data: Value = serde_json::from_str(data).ok()?;
     let stage = data.get("stage")?.as_str()?;
@@ -162,11 +223,52 @@ fn shown_as_is(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, summary};
-    use crate::tools::profile_tools::schema::MAX_DIAGNOSTICS;
+    use super::{
+        AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, schema_violation, summary, summary_of,
+    };
+    use crate::state::{MeasuredSize, RefusalDiagnostic, RefusalViolation};
+    use crate::tools::profile_tools::schema::{MAX_DIAGNOSTICS, SizeDetail};
 
     fn refusal(data: &str) -> String {
         format!("extension_tool_rejected: `T`: profile_tool_refused: schema_violation: {data}")
+    }
+
+    /// Issue #1129: the production summary is built from the typed diagnostic, in
+    /// the same order, and never from an error's words.
+    #[test]
+    fn the_typed_summary_keeps_the_order_the_codes_and_the_typed_phrase() {
+        let diagnostic = RefusalDiagnostic::new(
+            "received_native",
+            vec![
+                RefusalViolation::new("unknown_key", "/a".to_string(), None),
+                RefusalViolation::new(
+                    "too_many_elements",
+                    "/".to_string(),
+                    Some(MeasuredSize::from_detail(SizeDetail::floor(
+                        513, 512, "elements",
+                    ))),
+                ),
+            ],
+        );
+        assert_eq!(
+            summary_of(&diagnostic).as_deref(),
+            Some(
+                "schema_violation stage=received_native violations=2 shown=2 omitted=0: unknown_key@/a too_many_elements@/ (at least 513 elements, limit 512)"
+            )
+        );
+    }
+
+    /// Issue #1129: a plain error whose text copies a refusal is not read back as a
+    /// typed refusal, so no summary is invented for it.
+    #[test]
+    fn plain_error_text_is_not_read_back_as_a_typed_refusal() {
+        let copied = anyhow::anyhow!(
+            "{}",
+            refusal(
+                r#"{"stage":"received_native","violations":[{"path":"/a","code":"unknown_key"}]}"#
+            )
+        );
+        assert_eq!(schema_violation("T", &copied), None);
     }
 
     #[test]

@@ -1,5 +1,11 @@
 # CommandAgent repository instructions
 
+> **Audience.** The Team, Issue-driven parallel development, CommandMate, and
+> memory sections below describe the maintainers' internal multi-agent workflow.
+> External contributors do not need them: follow
+> [`CONTRIBUTING.md`](CONTRIBUTING.md) instead, and see the
+> [repository layout](docs/README.md) for what to read and what to ignore.
+
 All paths in these instructions are relative to the repository root. The Rust
 crate and the `commandagent` binary both live at the repository root. Read
 `docs/dev/dev-guardrails.md` before changing production code.
@@ -21,8 +27,8 @@ crate and the `commandagent` binary both live at the repository root. Read
 - Do not rewrite historical evidence under `workspace/management/runs/` or
   `docs/migration/`. A task may add a new run directory, but existing records
   remain immutable.
-- Keep the live `.anvil/` runtime namespace unchanged unless a dedicated state
-  migration is explicitly requested.
+- Keep the live `.commandagent/` runtime namespace unchanged unless a dedicated
+  state migration is explicitly requested.
 
 ## Codex harness
 

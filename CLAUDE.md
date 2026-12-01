@@ -2,6 +2,12 @@
 
 # Claude Code in this repository
 
+> **Audience.** The Team, Issue-driven parallel development, CommandMate, and
+> memory sections below describe the maintainers' internal multi-agent workflow.
+> External contributors do not need them: follow
+> [`CONTRIBUTING.md`](CONTRIBUTING.md) instead, and see the
+> [repository layout](docs/README.md) for what to read and what to ignore.
+
 The repository rules above (`AGENTS.md`) apply to every Claude Code session.
 Issue-driven parallel development follows
 [`docs/dev/parallel-dev-harness.md`](docs/dev/parallel-dev-harness.md).
@@ -17,16 +23,16 @@ Run `commandmate whoami` at the start of every session and find your row
 
 | Role | CommandMate role | Worktree / instance | CLI | Talks to |
 | --- | --- | --- | --- | --- |
-| 窓口 (PM) | `pm` | `commandagent-develop` / `claude-2` | Claude Code | the user, both development leaders, the reviewer, the judge |
+| 窓口 (PM) | `pm` | `commandagent-develop` / `claude-2` | Claude Code | the user, the development leaders, the reviewer, the judge |
 | 管理 (development leader, CommandAgent) | `dev-lead` | `commandagent-develop` / `claude-3` | Claude Code | the PM, the workers, the reviewer |
-| 管理 (development leader, musubi-ca-pack) | `dev-lead` | `musubi-ca-pack` / `claude-3` | Claude Code | the PM, the workers, the reviewer |
 | Worker | `worker` | each Issue worktree / `command-code` | Command Code | the development leader |
 | Reviewer | `reviewer` | `commandagent-develop` / `codex` | Codex | whoever asked (PM or leader) |
 | Judge | `judge` | `commandagent-develop` / `claude-4` | Claude Code | the PM |
 
-The team covers two repositories (user decision, 2026-11-21): CommandAgent
-(base branch `develop`) and `Kewton/musubi-ca-pack` (base branch `main`,
-registered as `musubi-ca-pack`). One PM, reviewer and judge serve both; each
+The same PM, reviewer and judge also serve another repository. Its name, base
+branch and development-leader destination are not listed here: they are written
+in the untracked local document `CLAUDE.local.md` (user decision, 2026-11-21,
+revised 2026-11-30 to keep a non-public repository out of public docs). Each
 repository has its own development leader, and its own rules live in that
 repository's `AGENTS.md`. Any other instance (`claude`, `antigravity`,
 `command-code` in a base worktree) is not part of the team. Follow `AGENTS.md` and the
@@ -76,8 +82,9 @@ less, with a due date) and maps to one release.
 
 - CommandAgent milestones are named by version and raise the minor number:
   `v0.1.0` (the first stable release, graduating from the RC tags), then
-  `v0.2.0`, `v0.3.0`, …. musubi-ca-pack milestones name the pack release
-  (`Musubi light v1`) and pin a CommandAgent release.
+  `v0.2.0`, `v0.3.0`, …. The other repository's milestones name its pack
+  release and pin a CommandAgent release; the concrete names are in
+  `CLAUDE.local.md`.
 - Flow: Issues merge into the base branch → every Issue of the milestone is
   closed → the judge checks the integrated base branch (GO / NO-GO per Issue)
   → on all GO the PM prepares `CHANGELOG.md` and the version bump → a pull
@@ -87,7 +94,8 @@ less, with a due date) and maps to one release.
 - The user holds the merge into `main`, tagging and publishing a release, and
   may delegate them to the PM case by case. Without that delegation the PM
   stops at "ready to release" with the judge's verdict and the prepared diff.
-- Work for musubi-ca-pack carries the `musubi-pack` label in CommandAgent.
+- Work for the other repository carries its own label in CommandAgent; the
+  label name is in `CLAUDE.local.md`.
 
 ### 窓口 (PM, `claude-2`)
 
@@ -102,9 +110,10 @@ less, with a due date) and maps to one release.
   `.tf` files are merged by the user.
 - Ask the reviewer (`codex`) for investigation and reviews, and the judge
   (`claude-4`) to check an integrated milestone (GO / NO-GO per Issue).
-- Send musubi-ca-pack work to its leader (`musubi-ca-pack` / `claude-3`), and
-  CommandAgent work to `commandagent-develop` / `claude-3`. Keep one ledger per
-  run and name the repository in every entry.
+- Send the other repository's work to its development leader and CommandAgent
+  work to `commandagent-develop` / `claude-3`; the other leader's destination
+  is in `CLAUDE.local.md`. Keep one ledger per run and name the repository in
+  every entry.
 - When a team session's prompt stays open (the stop pattern fired), answer it
   under the exit-10 rule above; send anything else (merge, destructive git,
   CommandMate start/stop, Issue edits, real provider sends) to the user.

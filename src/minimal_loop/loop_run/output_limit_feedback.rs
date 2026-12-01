@@ -379,6 +379,12 @@ where
         self.inner.supports_streaming_for_model(model)
     }
 
+    /// Issue #1142: the opt-in the wrapped client carries is passed through, so
+    /// a non-interactive Executor or Repair streams even under this watch.
+    fn transport_streaming(&self) -> bool {
+        self.inner.transport_streaming()
+    }
+
     fn chat_stream(
         &mut self,
         model: &str,
@@ -414,6 +420,49 @@ where
             tools,
             native_tools_enabled,
         )
+    }
+}
+
+#[cfg(test)]
+mod transport_streaming_tests {
+    //! Issue #1142: the wrapper passes the wrapped client's opt-in through, so a
+    //! non-interactive Executor or Repair still streams under it.
+
+    use super::OutputLimitFeedback;
+    use crate::providers::{AssistantReply, ChatClient};
+    use crate::state::ConversationMessage;
+    use crate::tools::registry::ToolSpec;
+
+    #[derive(Clone)]
+    struct OptedIn;
+
+    impl ChatClient for OptedIn {
+        fn label(&self) -> &str {
+            "opted-in"
+        }
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+        fn transport_streaming(&self) -> bool {
+            true
+        }
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            Ok(AssistantReply::text(""))
+        }
+    }
+
+    #[test]
+    fn the_watch_reports_the_wrapped_opt_in() {
+        let mut feedback = OutputLimitFeedback::new(None);
+        let watch = feedback.watch(Box::new(OptedIn));
+        assert!(watch.transport_streaming());
+        assert!(watch.boxed_clone().transport_streaming());
     }
 }
 

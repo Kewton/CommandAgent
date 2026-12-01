@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::tools::profile_tools::schema::SizeDetail;
+
 pub(crate) mod tool_history;
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -28,6 +30,234 @@ impl ToolCall {
     }
 }
 
+/// The unit a host-measured size refusal reports (Issue #1098).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SizeUnit {
+    Elements,
+    Levels,
+    Bytes,
+}
+
+impl SizeUnit {
+    pub(crate) fn of(unit: &str) -> Self {
+        match unit {
+            "levels" => Self::Levels,
+            "bytes" => Self::Bytes,
+            _ => Self::Elements,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Elements => "elements",
+            Self::Levels => "levels",
+            Self::Bytes => "bytes",
+        }
+    }
+}
+
+/// The count, limit, unit and floor flag the validator measured, carried on the
+/// tool message as typed data apart from the content the scrub sees (Issue #1098).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredSize {
+    #[serde(rename = "count")]
+    pub(crate) measured: usize,
+    #[serde(rename = "max")]
+    pub(crate) limit: usize,
+    #[serde(rename = "unit")]
+    pub(crate) unit: SizeUnit,
+    #[serde(rename = "floor")]
+    pub(crate) at_least: bool,
+}
+
+impl MeasuredSize {
+    pub(crate) fn from_detail(detail: SizeDetail) -> Self {
+        Self {
+            measured: detail.measured,
+            limit: detail.limit,
+            unit: SizeUnit::of(detail.unit),
+            at_least: detail.at_least,
+        }
+    }
+
+    pub(crate) fn to_detail(self) -> SizeDetail {
+        SizeDetail {
+            measured: self.measured,
+            limit: self.limit,
+            unit: self.unit.as_str(),
+            at_least: self.at_least,
+        }
+    }
+}
+
+/// One violation of a schema refusal, carried from the validator that made it to
+/// the tool message and the send-time assembly (Issue #1129). `size` is the typed
+/// count, limit, unit and floor flag; `path` is bounded data the model supplied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RefusalViolationWire", into = "RefusalViolationWire")]
+pub struct RefusalViolation {
+    pub(crate) code: String,
+    pub(crate) path: String,
+    pub(crate) size: Option<MeasuredSize>,
+    /// The path was cut at the path bound when this refusal was made, so the full
+    /// text it came from is no longer known (Issue #1129 review). The send-time
+    /// assembly treats it as unverifiable.
+    pub(crate) path_truncated: bool,
+}
+
+impl RefusalViolation {
+    #[cfg(test)]
+    pub(crate) fn new(code: &str, path: String, size: Option<MeasuredSize>) -> Self {
+        Self::with_path_state(code, path, size, false)
+    }
+
+    pub(crate) fn with_path_state(
+        code: &str,
+        path: String,
+        size: Option<MeasuredSize>,
+        path_truncated: bool,
+    ) -> Self {
+        Self {
+            code: code.to_string(),
+            path,
+            size,
+            path_truncated,
+        }
+    }
+
+    pub(crate) fn detail(&self) -> Option<SizeDetail> {
+        self.size.map(MeasuredSize::to_detail)
+    }
+}
+
+/// The typed refusal a schema tool handed back: its stage and, in order, each
+/// violation's code, bounded path and typed size (Issue #1129). It is the only
+/// thing the send-time assembly reads, so a registered value in the masked body
+/// cannot erase the numbers. It is saved as a tuple of values so the saved file
+/// carries none of the structural keys a registered value could equal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RefusalDiagnosticWire", into = "RefusalDiagnosticWire")]
+pub struct RefusalDiagnostic {
+    pub(crate) stage: String,
+    pub(crate) violations: Vec<RefusalViolation>,
+}
+
+impl RefusalDiagnostic {
+    pub(crate) fn new(stage: &str, violations: Vec<RefusalViolation>) -> Self {
+        Self {
+            stage: stage.to_string(),
+            violations,
+        }
+    }
+
+    pub(crate) fn sizes(&self) -> Vec<Option<SizeDetail>> {
+        self.violations
+            .iter()
+            .map(RefusalViolation::detail)
+            .collect()
+    }
+
+    /// Whether any violation carries a typed size to put back after the scrub.
+    pub(crate) fn has_size(&self) -> bool {
+        self.violations
+            .iter()
+            .any(|violation| violation.size.is_some())
+    }
+
+    /// The refusal JSON, in the order and shape `validate::render` writes, so a
+    /// rebuild from this data is byte-identical when nothing was scrubbed.
+    pub(crate) fn render(&self) -> String {
+        let violations = self
+            .violations
+            .iter()
+            .map(|violation| match violation.detail() {
+                Some(detail) => serde_json::json!({
+                    "path": violation.path,
+                    "code": violation.code,
+                    "detail": detail.phrase(),
+                    "size": detail.data(),
+                }),
+                None => serde_json::json!({"path": violation.path, "code": violation.code}),
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({"stage": self.stage, "violations": violations}).to_string()
+    }
+}
+
+impl std::fmt::Display for RefusalDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "profile_tool_refused: schema_violation: {}",
+            self.render()
+        )
+    }
+}
+
+impl std::error::Error for RefusalDiagnostic {}
+
+/// The saved form of a violation. The current form carries the path-truncation
+/// flag as a fourth element; the legacy form, written by the first revision of
+/// this field, has three. A legacy path cannot be checked for a cut, so it is
+/// treated as truncated (Issue #1129 review).
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum RefusalViolationWire {
+    WithPathState((String, String, Option<MeasuredSize>, bool)),
+    Legacy((String, String, Option<MeasuredSize>)),
+}
+
+impl From<RefusalViolationWire> for RefusalViolation {
+    fn from(wire: RefusalViolationWire) -> Self {
+        match wire {
+            RefusalViolationWire::WithPathState((code, path, size, path_truncated)) => Self {
+                code,
+                path,
+                size,
+                path_truncated,
+            },
+            RefusalViolationWire::Legacy((code, path, size)) => Self {
+                code,
+                path,
+                size,
+                path_truncated: true,
+            },
+        }
+    }
+}
+
+impl From<RefusalViolation> for RefusalViolationWire {
+    fn from(value: RefusalViolation) -> Self {
+        Self::WithPathState((value.code, value.path, value.size, value.path_truncated))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct RefusalDiagnosticWire(String, Vec<RefusalViolationWire>);
+
+impl From<RefusalDiagnosticWire> for RefusalDiagnostic {
+    fn from(wire: RefusalDiagnosticWire) -> Self {
+        Self {
+            stage: wire.0,
+            violations: wire.1.into_iter().map(RefusalViolation::from).collect(),
+        }
+    }
+}
+
+impl From<RefusalDiagnostic> for RefusalDiagnosticWire {
+    fn from(value: RefusalDiagnostic) -> Self {
+        Self(
+            value.stage,
+            value
+                .violations
+                .into_iter()
+                .map(RefusalViolationWire::from)
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConversationMessage {
     pub role: String,
@@ -38,6 +268,18 @@ pub struct ConversationMessage {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCall>,
+    /// The validator's typed sizes, aligned with the refusal's violations. An
+    /// ordinary output or a model message never has one (Issue #1098). A legacy
+    /// session can carry only this; it is not trusted to re-inject numbers
+    /// without the refusal below (Issue #1129).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measured_sizes: Vec<Option<MeasuredSize>>,
+    /// The typed refusal this tool message answered, built only from the host's
+    /// own refusal result (Issue #1129). It is the send-time assembly's only
+    /// source, so a registered marker or structural value cannot erase its
+    /// numbers. An ordinary output never has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<RefusalDiagnostic>,
     /// The provider's own reasoning blocks for this assistant message, kept
     /// opaque and replayed unchanged on every later request (Issue #1103).
     /// Empty unless replay is enabled and this client carried one. It is
@@ -88,6 +330,8 @@ impl ConversationMessage {
             name: None,
             tool_call_id: None,
             tool_calls,
+            measured_sizes: Vec::new(),
+            refusal: None,
             reasoning,
             reasoning_unsaved_blocks: 0,
         }
@@ -110,6 +354,46 @@ impl ConversationMessage {
             name: Some(name),
             tool_call_id: tool_call_id.map(Into::into),
             tool_calls: Vec::new(),
+            measured_sizes: Vec::new(),
+            refusal: None,
+            reasoning: Default::default(),
+            reasoning_unsaved_blocks: 0,
+        }
+    }
+
+    /// The tool message of a refusal the host itself made (Issue #1129). Only this
+    /// constructor takes the typed refusal, and only from the refusal result; an
+    /// ordinary tool output never does. The numbers are stripped from the stored
+    /// text before its scrub and rebuilt from the typed data at send time.
+    pub fn tool_refusal(
+        name: impl Into<String>,
+        tool_call_id: Option<impl Into<String>>,
+        content: impl Into<String>,
+        refusal: RefusalDiagnostic,
+    ) -> Self {
+        let name = name.into();
+        let sizes = refusal.sizes();
+        let stripped =
+            crate::tools::profile_tools::schema::validate::strip_sizes(&content.into(), &sizes);
+        let content = tool_history::history_content(Some(&name), &stripped);
+        // A refusal with no typed size keeps the field empty, so the message and
+        // its trace keep the shape they had before the typed refusal existed.
+        let measured_sizes = if sizes.iter().any(Option::is_some) {
+            sizes
+                .into_iter()
+                .map(|size| size.map(MeasuredSize::from_detail))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            role: "tool".to_string(),
+            content,
+            name: Some(name),
+            tool_call_id: tool_call_id.map(Into::into),
+            tool_calls: Vec::new(),
+            measured_sizes,
+            refusal: Some(refusal),
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }
@@ -122,6 +406,8 @@ impl ConversationMessage {
             name: None,
             tool_call_id: None,
             tool_calls: Vec::new(),
+            measured_sizes: Vec::new(),
+            refusal: None,
             reasoning: Default::default(),
             reasoning_unsaved_blocks: 0,
         }
@@ -258,6 +544,13 @@ fn scrubbed_session(session: &SessionSnapshot) -> SessionSnapshot {
         if let Some(tool_call_id) = message.tool_call_id.as_mut() {
             *tool_call_id = context.scrub_text(tool_call_id);
         }
+        // A refusal's path is the model's own text. The numbers beside it are schema
+        // limits and counts, so only the free text is scrubbed (Issue #1129).
+        if let Some(refusal) = message.refusal.as_mut() {
+            for violation in &mut refusal.violations {
+                violation.path = context.scrub_text(&violation.path);
+            }
+        }
         for call in &mut message.tool_calls {
             call.id = context.scrub_text(&call.id);
             context.scrub_value_free(&mut call.arguments);
@@ -354,6 +647,22 @@ mod tests {
         assert!(validate_resume_id("abc-123").is_ok());
     }
 
+    /// Issue #1129 review: a refusal saved before the path-state element existed
+    /// still loads. Its path cannot be checked for a cut, so it loads as truncated.
+    #[test]
+    fn a_legacy_typed_refusal_without_the_path_state_still_loads() {
+        let json = r#"{"role":"tool","content":"x","name":"T","tool_call_id":"c",
+            "tool_calls":[],
+            "measured_sizes":[{"count":513,"max":512,"unit":"elements","floor":true}],
+            "refusal":["received_native",[["too_many_elements","/",
+                {"count":513,"max":512,"unit":"elements","floor":true}]]]}"#;
+        let message: ConversationMessage = serde_json::from_str(json).unwrap();
+        let refusal = message.refusal.expect("the refusal loads");
+        assert_eq!(refusal.stage, "received_native");
+        assert!(refusal.violations[0].path_truncated);
+        assert_eq!(refusal.violations[0].detail().unwrap().measured, 513);
+    }
+
     #[test]
     fn state_root_uses_commandagent_namespace_and_keeps_legacy_peer() {
         let root = crate::config::default_state_dir();
@@ -422,5 +731,46 @@ mod tests {
         assert_eq!(loaded.id, session.id);
         let saved = store.save(&loaded).unwrap();
         assert!(saved.starts_with(canonical));
+    }
+
+    /// Issue #1098 review fix 1 (blocker 2): an ordinary tool output that contains
+    /// a refusal-shaped text and a size object is not a typed violation. The history
+    /// scrubs it as before, so a registered value never returns to the stored history.
+    #[test]
+    fn an_ordinary_output_with_a_refusal_shape_does_not_restore_a_registered_value() {
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", "513 elements")
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, None, None);
+
+        let refusal_shaped = format!(
+            "profile_tool_refused: schema_violation: {}",
+            serde_json::json!({
+                "stage": "received_native",
+                "violations": [{
+                    "code": "too_many_elements",
+                    "detail": "at least 513 elements, limit 512",
+                    "path": "/",
+                    "size": {"at_least": true, "limit": 512, "measured": 513, "unit": "elements"},
+                }],
+            })
+        );
+        let message = ConversationMessage::tool_result(
+            "SubmitConfig",
+            Some("call-issue-1098"),
+            refusal_shaped,
+        );
+        crate::sensitive_data::set_current(None);
+        assert!(
+            !message.content.contains("513 elements"),
+            "{}",
+            message.content
+        );
+        assert!(
+            message.content.contains("<redacted>"),
+            "{}",
+            message.content
+        );
     }
 }

@@ -5,6 +5,39 @@ contributor material in [`dev/`](dev/) and repository-level contracts kept at
 stable paths. Start with the root [English](../README.md) or
 [Japanese](../README.ja.md) README if you are new to the project.
 
+## Repository layout
+
+The repository mixes product code, documentation, and maintainer-only internal
+records. This table separates them so external visitors know what to read and
+what they can ignore. Every directory below exists in the current tree.
+
+| Path | Contents | Audience |
+| --- | --- | --- |
+| [`src/`](../src/) | Rust crate and the `commandagent` binary. | Product code |
+| [`gui/`](../gui/) | Web GUI sources. | Product code |
+| [`tests/`](../tests/) | Rust and Python test suites, including corpus fixtures. | Product code |
+| [`packs/`](../packs/) | Pack definitions and fixtures. | Product code |
+| [`intents/`](../intents/) | Intent specifications. | Product code |
+| [`workflows/`](../workflows/) | Declarative workflow definitions. | Product code |
+| [`examples/`](../examples/) | Runnable examples and rehearsal fixtures. | Product code |
+| [`guide/`](guide/README.md) | Bilingual user guide (EN/JA). | User docs |
+| [`user/`](user/) | End-user task documents. | User docs |
+| [`dev/`](dev/) | Contributor contracts, guardrails, and harness documents. | Contributor docs |
+| [`dev-reports/`](../dev-reports/) | Per-Issue development reports, kept as an internal read-only archive. | Internal records |
+| [`workspace/`](../workspace/) | Maintainer runtime state and management records (`management/`, `tmp/`). | Internal records |
+
+External contributors need the product code, `tests/`, `docs/guide/`,
+`docs/user/`, and `docs/dev/`. They can ignore `dev-reports/` and `workspace/`:
+both are internal maintainer records that remain in the tree as a read-only
+archive. Read them as historical evidence, not as current instructions, and do
+not treat them as a deliverable.
+
+Maintainer policy (decision of 2026-11-30): `dev-reports/` and `workspace/`
+stay in-tree as internal records that end users and most contributors need not
+read. Whether to move them out of the tree is deferred; it will be decided in a
+separate Issue only if the need arises. Historical evidence under
+`workspace/management/runs/` and `docs/migration/` is immutable.
+
 The end-user route is [getting started](user/getting-started-cli.md) →
 [detailed tutorial](guide/en/tutorial.md) →
 [CLI reference](guide/en/cli-reference.md). The bilingual
@@ -31,18 +64,26 @@ paths.
 | [`guide/model-probe.md`](guide/model-probe.md) | Bounded provider/model behavior measurement workflow. | EN | End users |
 | [`guide/en/tutorial.md`](guide/en/tutorial.md) | Real-screen walkthrough: doctor, first REPL request through Gate 1–4, one GUI Trial. | EN | New users |
 | [`guide/en/cli-reference.md`](guide/en/cli-reference.md) | CLI flags, defaults, and conflicts. | EN | End users |
+| [`guide/en/plan-yaml.md`](guide/en/plan-yaml.md) | Plan YAML editing, offline validation, next commands, and recovery diffs. | EN | End users |
 | [`guide/en/configuration.md`](guide/en/configuration.md) | Configuration files, presets, and precedence. | EN | End users |
 | [`guide/en/extensions.md`](guide/en/extensions.md) | Four GUI extension layers, boundaries, registration, and references. | EN | Extenders |
-| [`guide/en/providers.md`](guide/en/providers.md) | Ollama, LM Studio, OpenAI, and Gemini setup. | EN | End users |
+| [`guide/en/providers.md`](guide/en/providers.md) | Ollama, LM Studio, generic OpenAI-compatible (including OpenRouter routing), OpenAI, and Gemini setup. | EN | End users |
+| [`guide/en/profile-tools.md`](guide/en/profile-tools.md) | Operator root, profile tools, run budgets, and billed-cost summary fields. | EN | End users |
+| [`guide/en/operator-root-tutorial.md`](guide/en/operator-root-tutorial.md) | Two-stage extension walkthrough over the operator-root sample. | EN | End users |
 | [`guide/en/slash-commands.md`](guide/en/slash-commands.md) | Interactive slash-command reference. | EN | End users |
 | [`guide/en/troubleshooting.md`](guide/en/troubleshooting.md) | Startup, provider, and TUI troubleshooting. | EN | End users |
+| [`guide/en/model-probe.md`](guide/en/model-probe.md) | Bounded role-specific provider/model measurement workflow. | EN | End users |
 | [`guide/ja/tutorial.md`](guide/ja/tutorial.md) | 実際の画面で追うウォークスルー: doctor、最初の REPL 依頼から Gate 1〜4、GUI Trial 1 本。 | JA | New users |
 | [`guide/ja/cli-reference.md`](guide/ja/cli-reference.md) | CLI フラグ、既定値、排他関係。 | JA | End users |
+| [`guide/ja/plan-yaml.md`](guide/ja/plan-yaml.md) | Plan YAML の編集、offline 検証、次コマンド、recovery 差分。 | JA | End users |
 | [`guide/ja/configuration.md`](guide/ja/configuration.md) | 設定ファイル、preset、優先順位。 | JA | End users |
 | [`guide/ja/extensions.md`](guide/ja/extensions.md) | GUI 拡張の 4 レイヤー、境界、登録導線、参照資料。 | JA | Extenders |
-| [`guide/ja/providers.md`](guide/ja/providers.md) | Ollama、LM Studio、OpenAI、Gemini の設定。 | JA | End users |
+| [`guide/ja/providers.md`](guide/ja/providers.md) | Ollama、LM Studio、汎用 OpenAI 互換（OpenRouter の routing を含む）、OpenAI、Gemini の設定。 | JA | End users |
+| [`guide/ja/profile-tools.md`](guide/ja/profile-tools.md) | operator root、profile tools、run budget、summary の請求額の欄。 | JA | End users |
+| [`guide/ja/operator-root-tutorial.md`](guide/ja/operator-root-tutorial.md) | operator root の見本をたどる 2 段の拡張のウォークスルー。 | JA | End users |
 | [`guide/ja/slash-commands.md`](guide/ja/slash-commands.md) | 対話型スラッシュコマンドのリファレンス。 | JA | End users |
 | [`guide/ja/troubleshooting.md`](guide/ja/troubleshooting.md) | 起動、プロバイダ、TUI のトラブルシューティング。 | JA | End users |
+| [`guide/ja/model-probe.md`](guide/ja/model-probe.md) | 役割別のプロバイダ／モデルを限定的に測定する手順。 | JA | End users |
 | [`user/getting-started-cli.md`](user/getting-started-cli.md) | Install-to-first-loop CLI path, pack A/B, and bilingual glossary. | Mixed | New users |
 | [`user/getting-started-gui.md`](user/getting-started-gui.md) | First GUI landing, readiness, and the four fixed Trial pages. | Mixed | New users |
 | [`user/gui.md`](user/gui.md) | Stable compatibility index for the former monolithic GUI guide. | EN | End users |
@@ -94,4 +135,6 @@ paths.
 | --- | --- | --- | --- |
 | [`assets/ux-demo.md`](assets/ux-demo.md) | Instructions for reproducing the README terminal demo. | EN | Contributors |
 | [`assets/ux-demo.tape`](assets/ux-demo.tape) | VHS source for the terminal demo. | EN | Contributors |
-| [`assets/ux-demo.svg`](assets/ux-demo.svg) | Rendered terminal-demo artwork used by the READMEs. | EN | End users |
+| [`assets/ux-demo.svg`](assets/ux-demo.svg) | Hand-authored terminal-demo artwork kept for reference; the READMEs embed the recorded GIFs under `assets/demo/` instead. | EN | End users |
+| [`assets/demo/cli-demo.gif`](assets/demo/cli-demo.gif) | Recorded CLI demo embedded by the root English and Japanese READMEs. | EN | End users |
+| [`assets/demo/gui-demo.gif`](assets/demo/gui-demo.gif) | Recorded GUI demo embedded by the root English and Japanese READMEs. | EN | End users |

@@ -13,6 +13,7 @@ use crate::config::{Config, OllamaThink, OpenAiApi, Provider, ProviderCliOptions
 use crate::minimal_loop::interaction_probe::{
     INTERACTION_PROBE_SETUP_REMEDIATION, ProbeAvailability,
 };
+use crate::providers::guidance::default_model;
 
 mod compatible_effort;
 mod openrouter_routing;
@@ -658,15 +659,30 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
         return;
     }
     let ollama_roles = [
-        ("executor", config.provider, config.model.as_str()),
+        (
+            "executor",
+            config.provider,
+            config.model.as_str(),
+            default_model::uses_builtin_default(&config.field_sources.model, &config.model),
+        ),
         (
             "planner",
             config.planner_provider,
             config.planner_model.as_str(),
+            default_model::planner_uses_builtin_default(
+                &config.field_sources.planner_model,
+                &config.planner_model,
+                config.planner_provider,
+                &config.field_sources.model,
+                &config.model,
+                config.provider,
+            ),
         ),
     ]
     .into_iter()
-    .filter_map(|(role, provider, model)| (provider == Provider::Ollama).then_some((role, model)))
+    .filter_map(|(role, provider, model, builtin_default)| {
+        (provider == Provider::Ollama).then_some((role, model, builtin_default))
+    })
     .collect::<Vec<_>>();
     if !ollama_roles.is_empty() {
         checks.extend(ollama_checks(&config.ollama_host, &ollama_roles));
@@ -1052,7 +1068,7 @@ fn openai_reachability_check_with(
     }
 }
 
-fn ollama_checks(host: &str, roles: &[(&str, &str)]) -> Vec<DoctorCheck> {
+fn ollama_checks(host: &str, roles: &[(&str, &str, bool)]) -> Vec<DoctorCheck> {
     let client = crate::providers::ollama::OllamaClient::new(
         host.to_string(),
         OLLAMA_TIMEOUT.as_secs(),
@@ -1071,7 +1087,7 @@ fn ollama_checks(host: &str, roles: &[(&str, &str)]) -> Vec<DoctorCheck> {
                 None,
                 json!({ "host": host, "reachable": true, "tag_count": models.len() }),
             )];
-            for (role, model) in roles {
+            for (role, model, builtin_default) in roles {
                 let present = models.iter().any(|candidate| candidate == model);
                 checks.push(DoctorCheck::new(
                     format!("provider.ollama.{role}_model"),
@@ -1088,11 +1104,19 @@ fn ollama_checks(host: &str, roles: &[(&str, &str)]) -> Vec<DoctorCheck> {
                         format!("{model} is absent from /api/tags")
                     },
                     (!present).then(|| {
-                        format!(
-                            "pull '{model}' on the configured Ollama host or choose an installed model"
-                        )
+                        if *builtin_default {
+                            default_model::missing_default_model_guidance(model)
+                        } else {
+                            format!(
+                                "pull '{model}' on the configured Ollama host or choose an installed model"
+                            )
+                        }
                     }),
-                    json!({ "role": role, "model": model, "present": present }),
+                    json!({
+                        "role": role,
+                        "model": model,
+                        "present": present,
+                    }),
                 ));
             }
             checks
@@ -1895,8 +1919,8 @@ mod tests {
         let checks = ollama_checks(
             &host,
             &[
-                ("executor", "executor:latest"),
-                ("planner", "missing:latest"),
+                ("executor", "executor:latest", false),
+                ("planner", "missing:latest", false),
             ],
         );
         server.join().unwrap();
@@ -1904,6 +1928,52 @@ mod tests {
         assert_eq!(checks[0].status, CheckStatus::Pass);
         assert_eq!(checks[1].status, CheckStatus::Pass);
         assert_eq!(checks[2].status, CheckStatus::Fail);
+        assert!(
+            checks[2]
+                .remediation
+                .as_deref()
+                .unwrap()
+                .contains("pull 'missing:latest'")
+        );
+    }
+
+    #[test]
+    fn built_in_default_model_failure_lists_models_instead_of_pulling() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let read = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..read]).contains("GET /api/tags"));
+            let body = r#"{"models":[]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+
+        let host = format!("http://{address}");
+        let checks = ollama_checks(&host, &[("executor", crate::config::DEFAULT_MODEL, true)]);
+        server.join().unwrap();
+
+        let check = &checks[1];
+        assert_eq!(check.status, CheckStatus::Fail);
+        let remediation = check.remediation.as_deref().unwrap();
+        assert!(remediation.contains("built-in default"), "{remediation}");
+        assert!(remediation.contains("ollama list"), "{remediation}");
+        assert!(
+            remediation.contains("commandagent --provider ollama --model"),
+            "{remediation}"
+        );
+        assert!(
+            remediation.contains(".commandagent/config.toml"),
+            "{remediation}"
+        );
+        assert!(!remediation.contains("pull"), "{remediation}");
     }
 
     #[test]

@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::config::{Config, OllamaThink, Provider};
 use crate::eval_events;
+use crate::providers::guidance::default_model;
 use crate::providers::streaming::CancelToken;
 use crate::providers::usage_observation::CacheWriteObservation;
 use crate::providers::{AssistantReply, ChatClient, ProviderResponseMetadata, ResponseTiming};
@@ -154,6 +155,19 @@ fn take_cache_write_on_worker() -> Option<CacheWriteObservation> {
     CACHE_WRITE.with(std::cell::Cell::take).flatten()
 }
 
+/// Open this thread's cache-write record, as a call's worker does, for a test
+/// that checks what a parse noted.
+#[cfg(test)]
+pub(crate) fn open_cache_write_on_worker_for_test() {
+    open_cache_write_on_worker();
+}
+
+/// Take this thread's cache-write record, as the call's worker does, for a test.
+#[cfg(test)]
+pub(crate) fn take_cache_write_on_worker_for_test() -> Option<CacheWriteObservation> {
+    take_cache_write_on_worker()
+}
+
 /// What `run` noted as a call's worker would, for a test of a reader outside a call.
 #[cfg(test)]
 pub(crate) fn noting_cache_write<R>(run: impl FnOnce() -> R) -> (R, Option<CacheWriteObservation>) {
@@ -193,6 +207,19 @@ pub struct ProviderChatRequest<'a> {
     pub messages: &'a [ConversationMessage],
     pub tools: &'a [ToolSpec],
     pub native_tools_enabled: bool,
+}
+
+impl ProviderCallOutcome {
+    /// Issue #1142: whether this turn is a timeout the caller may feed back and
+    /// retry. A call whose stream had already delivered content and then hit
+    /// the deadline is a terminal cut (its result carries the
+    /// `after_first_chunk` marker), never a retryable timeout.
+    pub fn turn_timed_out(&self, chat_timeout_secs: u64, elapsed: Duration) -> bool {
+        (self.timed_out || elapsed >= Duration::from_secs(chat_timeout_secs))
+            && !self.result.as_ref().err().is_some_and(|error| {
+                crate::providers::streaming::is_after_first_chunk_error(&error.to_string())
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,10 +485,27 @@ where
         .supports_ollama_think()
         .then_some(configured_think)
         .flatten();
-    let stream = on_chunk.is_some()
+    // Whether the selection rule without the Issue #1142 transport extension
+    // would have chosen a stream. It is what the visible chunks were rendered
+    // under, so they stay exactly there: the transport extension can carry a
+    // stream where nothing renders, never render where nothing did.
+    let selected = on_chunk.is_some()
         && worker_client.supports_streaming_for_model(model)
         && (scope.is_planner() || (stream_allowed && config.stream));
-    let render_stream_chunks = stream && scope.renders_stream_chunks();
+    let stream = selected
+        // Issue #1142: a client whose explicit `stream = "on"` opt-in enabled
+        // its transport also streams where the visible-display rule would not
+        // select it — a non-interactive Executor or Repair, or a non-TTY
+        // planner. Its chunks are still only rendered where they always were.
+        || (on_chunk.is_some()
+            && worker_client.supports_streaming_for_model(model)
+            && worker_client.transport_streaming());
+    // Issue #1142: the visible chunks keep the rule that always governed them —
+    // the selection rule without the transport-only extension, and never a
+    // planner. The caller's `stream_allowed` already carries the interactive
+    // TTY test, so a stream carried only by a client's explicit `stream = "on"`
+    // opt-in never renders where the old rule would not have.
+    let render_stream_chunks = selected && scope.renders_stream_chunks();
     let timeout = Duration::from_secs(config.chat_timeout_secs);
     let estimated_prompt_tokens =
         estimate_prompt_tokens_sent(messages, tools, native_tools_enabled);
@@ -521,6 +565,7 @@ where
         scrub_conversation(context, &mut messages);
         scrub_tool_specs(context, &mut tools);
     }
+    restore_size_refusals(&mut messages, redaction.as_ref());
     if let Err(error) = crate::tools::profile_tools::schema::invocation::check_send(
         &tools,
         overrides.map(|_| worker_client.as_ref()),
@@ -593,6 +638,10 @@ where
     let mut display_scrubber = redaction.as_ref().map(|context| context.stream_scrubber());
     let mut clock = InstantWaitClock { started };
     let mut boundary = ChannelWaitBoundary { receiver: &rx };
+    // Issue #1142: whether a stream chunk reached this call. A deadline after
+    // one is a terminal cut with content already delivered, not a quiet
+    // timeout the caller may retry.
+    let mut streamed = false;
     loop {
         let step = wait_clock::wait_step(
             &mut clock,
@@ -675,11 +724,24 @@ where
                 if scope.is_planner() {
                     emit_provider_turn_timeout(config, scope, &provider, &model, elapsed);
                 }
-                let result = Err(anyhow!(
-                    "{}: provider call exceeded configured deadline of {}s",
-                    scope.timeout_kind(),
-                    config.chat_timeout_secs
-                ));
+                // Issue #1142: a deadline after a stream chunk is a terminal
+                // cut with content already delivered. It is marked the way
+                // every other after-first-chunk failure is, and is not a
+                // timeout to retry, so the planner loop and the executor's
+                // feedback branch both stop.
+                let result = Err(if streamed {
+                    crate::providers::streaming::after_first_chunk(anyhow!(
+                        "{}: provider call exceeded configured deadline of {}s after partial output",
+                        scope.timeout_kind(),
+                        config.chat_timeout_secs
+                    ))
+                } else {
+                    anyhow!(
+                        "{}: provider call exceeded configured deadline of {}s",
+                        scope.timeout_kind(),
+                        config.chat_timeout_secs
+                    )
+                });
                 record_provider_trace(
                     config,
                     scope,
@@ -693,13 +755,14 @@ where
                 return ProviderCallOutcome {
                     result,
                     elapsed,
-                    timed_out: true,
+                    timed_out: !streamed,
                     aborted_by_user: false,
                     response: None,
                     reasoning: None,
                 };
             }
             wait_clock::WaitStep::Message(ProviderWorkerMessage::Chunk(chunk)) => {
+                streamed = true;
                 let scrubbed = match display_scrubber.as_mut() {
                     Some(scrubber) => scrubber.push(&chunk),
                     None => chunk,
@@ -773,6 +836,7 @@ where
                     reasoning,
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
+                let result = apply_default_model_guidance(config, scope, &model, overrides, result);
                 let response = response.filter(|_| result.is_ok());
                 // Only a reply that survived both the limit and its own parse
                 // keeps the reasoning of this call; a failed or cut turn lends
@@ -976,6 +1040,69 @@ fn scrub_tool_specs(context: &crate::sensitive_data::RedactionContext, tools: &m
     }
 }
 
+/// Rebuild a size refusal's model-facing phrase and `size` from the typed refusal
+/// the host put on the tool message, after the scrub (Issue #1098, Issue #1129).
+/// Only a message that carries that field is touched, so an ordinary output that
+/// copies a refusal's shape is scrubbed as before. When a registered value changed
+/// the marker or the structure, the refusal is built from the typed data alone.
+fn restore_size_refusals(
+    messages: &mut [ConversationMessage],
+    redaction: Option<&crate::sensitive_data::RedactionContext>,
+) {
+    for message in messages {
+        let Some(diagnostic) = message.refusal.clone() else {
+            continue;
+        };
+        let scrub = |path: &str| {
+            redaction.map_or_else(|| path.to_string(), |context| context.scrub_text(path))
+        };
+        if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
+            &message.content,
+            &diagnostic,
+            &scrub,
+        ) {
+            message.content = restored;
+        } else if redaction.is_some() {
+            let name = message.name.as_deref().unwrap_or_default();
+            if diagnostic.has_size() {
+                // A refusal with numbers to put back is rebuilt whole.
+                let data = crate::tools::profile_tools::schema::validate::render_scrubbed(
+                    &diagnostic,
+                    &scrub,
+                );
+                message.content =
+                    crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_refusal(
+                        name, &data,
+                    );
+            } else {
+                // A size-less refusal keeps the short or summary shape and the
+                // history bound it had, with today's scrub and a fixed marker for
+                // any path that cannot be verified (Issue #1129 review).
+                message.content = rebuild_size_less_refusal(name, &diagnostic, &scrub);
+            }
+        }
+    }
+}
+
+/// Rebuild a size-less refusal with today's scrub and the same short or summary
+/// shape and history bound it was stored with (Issue #1129 review). It runs only
+/// when the stored body no longer matches the typed refusal or the current scope,
+/// such as a resumed session whose paths were saved before a value was registered.
+fn rebuild_size_less_refusal(
+    name: &str,
+    diagnostic: &crate::state::RefusalDiagnostic,
+    scrub: &dyn Fn(&str) -> String,
+) -> String {
+    let sanitized = crate::tools::profile_tools::schema::validate::sanitized(diagnostic, scrub);
+    let error = anyhow::Error::new(crate::tools::profile_tools::ToolRefusalError::new(
+        format!("extension_tool_rejected: `{name}`: {sanitized}"),
+        Some(sanitized),
+    ));
+    let feedback =
+        crate::minimal_loop::tool_feedback::recoverable_tool_feedback(name, &error, None);
+    crate::state::tool_history::history_content(Some(name), &feedback)
+}
+
 #[allow(clippy::too_many_arguments, reason = "borrowed call and trace inputs")]
 fn record_provider_trace(
     config: &Config,
@@ -987,12 +1114,27 @@ fn record_provider_trace(
     native_tools_enabled: bool,
     result: &anyhow::Result<AssistantReply>,
 ) {
+    if !crate::run_trace::enabled() {
+        return;
+    }
+    // The run trace's request shape is fixed (`commandagent.run-trace/v1`) and
+    // predates the typed refusal. Project each message back to the fields it had,
+    // so the trace keeps the same keys; the session file keeps the new one
+    // (Issue #1129 review B2).
+    let messages = messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            message.refusal = None;
+            message
+        })
+        .collect::<Vec<_>>();
     if let Err(error) = crate::run_trace::record_provider_exchange(
         config.eval_events_path.as_deref(),
         scope.as_str(),
         provider,
         model,
-        messages,
+        &messages,
         tools,
         native_tools_enabled,
         result,
@@ -1039,6 +1181,65 @@ fn enforce_response_limit(
         ));
     }
     Ok(reply)
+}
+
+/// Whether the call's model came from the built-in default, traced through the
+/// role whose model it actually sent. A call with overrides is the classifier
+/// role even when its scope is a planner step, so the classifier's own source
+/// decides and only an inherited classifier traces the planner (and the
+/// executor). Only the configuration source is read here; whether the error is
+/// an Ollama model-not-found is decided by the guidance leaf.
+fn model_uses_builtin_default(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+) -> bool {
+    if overrides.is_some() {
+        model == config.classifier_model
+            && default_model::classifier_uses_builtin_default(
+                &config.field_sources.classifier_model,
+                &config.classifier_model,
+                config.classifier_provider,
+                &config.field_sources.planner_model,
+                &config.planner_model,
+                config.planner_provider,
+                &config.field_sources.model,
+                &config.model,
+                config.provider,
+            )
+    } else if scope.is_planner() {
+        default_model::planner_uses_builtin_default(
+            &config.field_sources.planner_model,
+            &config.planner_model,
+            config.planner_provider,
+            &config.field_sources.model,
+            &config.model,
+            config.provider,
+        )
+    } else {
+        model == config.model
+            && default_model::uses_builtin_default(&config.field_sources.model, &config.model)
+    }
+}
+
+fn apply_default_model_guidance(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+    result: anyhow::Result<AssistantReply>,
+) -> anyhow::Result<AssistantReply> {
+    match result {
+        Ok(reply) => Ok(reply),
+        Err(error) => {
+            if model_uses_builtin_default(config, scope, model, overrides) {
+                Err(default_model::rewrite_ollama_model_not_found(error, model))
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 pub fn is_aborted_by_user(error: &str) -> bool {
@@ -1718,6 +1919,118 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_deadline_after_a_streamed_chunk_is_not_a_retryable_timeout() {
+        // Before any chunk, a deadline is the retryable timeout it always was.
+        let quiet = ProviderCallOutcome {
+            result: Err(anyhow!("deadline")),
+            elapsed: Duration::from_secs(60),
+            timed_out: true,
+            aborted_by_user: false,
+            response: None,
+            reasoning: None,
+        };
+        assert!(quiet.turn_timed_out(60, quiet.elapsed));
+        // After a chunk, the deadline error is `after_first_chunk`, so it is
+        // terminal: not a timeout the loop feeds back and retries.
+        let cut = ProviderCallOutcome {
+            result: Err(crate::providers::streaming::after_first_chunk(anyhow!(
+                "deadline"
+            ))),
+            elapsed: Duration::from_secs(60),
+            timed_out: false,
+            aborted_by_user: false,
+            response: None,
+            reasoning: None,
+        };
+        assert!(!cut.turn_timed_out(60, cut.elapsed));
+    }
+
+    /// A client whose explicit opt-in enabled its transport (Issue #1142): it
+    /// streams even where the visible-display rule would not select it.
+    #[derive(Clone)]
+    struct TransportStreamingClient {
+        chat_calls: Arc<AtomicUsize>,
+        stream_calls: Arc<AtomicUsize>,
+    }
+
+    impl ChatClient for TransportStreamingClient {
+        fn label(&self) -> &str {
+            "transport-streaming-mock"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn transport_streaming(&self) -> bool {
+            true
+        }
+
+        fn chat_stream(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+            on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+        ) -> anyhow::Result<AssistantReply> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            on_chunk("hi")?;
+            Ok(AssistantReply::text("hi"))
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AssistantReply::text("hi"))
+        }
+    }
+
+    #[test]
+    fn a_transport_streaming_client_streams_a_non_interactive_executor_without_rendering() {
+        // No TTY, `config.stream` off (a direct action's default): the old rule
+        // keeps this Executor on the batch transport. A client that enabled its
+        // own transport still streams, and its raw chunks never render.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 30);
+        assert!(!config.streaming_enabled());
+        let mut client = TransportStreamingClient {
+            chat_calls: Arc::new(AtomicUsize::new(0)),
+            stream_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut chunks = Vec::new();
+        let outcome = chat_with_cancel_and_stream(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: "m",
+                messages: &[ConversationMessage::user("execute")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |chunk| {
+                chunks.push(chunk.to_string());
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.result.unwrap().content, "hi");
+        assert!(chunks.is_empty(), "raw chunks never render without a TTY");
+        assert_eq!(client.stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.chat_calls.load(Ordering::SeqCst), 0);
+    }
+
     pub(super) fn test_config(
         root: &std::path::Path,
         events_path: PathBuf,
@@ -1855,6 +2168,189 @@ mod tests {
         let request = server.join().expect("server");
         assert!(request.get("think").is_none(), "{request}");
         assert_eq!(provider_turn(&events_path)["think"], "omitted");
+    }
+
+    fn ollama_not_found(model: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "Ollama request failed: HTTP 404 Not Found\nHint: Model `{model}` was not found. Run `ollama pull {model}`, then run `commandagent --doctor`."
+        )
+    }
+
+    #[test]
+    fn default_source_rewrites_the_missing_model_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+
+        let result = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            None,
+            Err(ollama_not_found(&config.model)),
+        );
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+    }
+
+    #[test]
+    fn explicit_same_id_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "flag".to_string();
+
+        let result = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            None,
+            Err(ollama_not_found(&config.model)),
+        );
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    #[test]
+    fn inherited_planner_follows_the_executor_source() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "default".to_string();
+        config.field_sources.model = "preset:same".to_string();
+
+        let explicit = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.planner_model,
+            None,
+            Err(ollama_not_found(&config.planner_model)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(explicit.contains("ollama pull"), "{explicit}");
+        assert!(!explicit.contains("built-in default"), "{explicit}");
+
+        config.field_sources.model = "default".to_string();
+        let inherited = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.planner_model,
+            None,
+            Err(ollama_not_found(&config.planner_model)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(inherited.contains("built-in default"), "{inherited}");
+        assert!(!inherited.contains("ollama pull"), "{inherited}");
+    }
+
+    fn classifier_overrides(config: &Config) -> Option<ProviderCallOverrides> {
+        Some(ProviderCallOverrides::classifier(config))
+    }
+
+    #[test]
+    fn classifier_explicit_same_id_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.classifier_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.classifier_model = "preset:same".to_string();
+        config.planner_model = "planner".to_string();
+        config.field_sources.planner_model = "default".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    #[test]
+    fn classifier_explicit_different_id_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.classifier_model = "classifier:latest".to_string();
+        config.field_sources.classifier_model = "preset:fast".to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "default".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    #[test]
+    fn inherited_classifier_with_missing_default_gets_the_guidance() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "default".to_string();
+        config.classifier_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.classifier_model = "default:planner".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+    }
+
+    #[test]
+    fn inherited_classifier_with_explicit_planner_keeps_the_pull_hint() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.planner_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.planner_model = "flag".to_string();
+        config.classifier_model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.classifier_model = "default:planner".to_string();
+
+        let message = apply_default_model_guidance(
+            &config,
+            ProviderCallScope::PlannerStep,
+            &config.classifier_model,
+            classifier_overrides(&config),
+            Err(ollama_not_found(&config.classifier_model)),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(message.contains("ollama pull"), "{message}");
+        assert!(!message.contains("built-in default"), "{message}");
     }
 
     #[test]
@@ -2440,6 +2936,70 @@ mod tests {
         assert!(traces[0].contains("\"scope\": \"executor\""));
         assert!(traces[0].contains("/Users/<user>/project"));
         assert!(!traces[0].contains("sk-test-secret"));
+    }
+
+    /// Issue #1129 review B2: the run trace's request messages keep exactly the
+    /// keys the base shape had, even when the message carries a typed refusal. The
+    /// session file keeps the new field; only the trace projection drops it.
+    #[test]
+    fn provider_trace_request_messages_keep_the_base_keys() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let events_path = tmp.path().join("run/events.jsonl");
+        std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+        let mut config = crate::tools::profile_tools::effects::config_for_test(tmp.path());
+        config.eval_events_path = Some(events_path);
+        let _trace = crate::run_trace::install(true);
+        let diagnostic = crate::state::RefusalDiagnostic::new(
+            "received_native",
+            vec![crate::state::RefusalViolation::new(
+                "too_many_elements",
+                "/".to_string(),
+                Some(crate::state::MeasuredSize::from_detail(
+                    crate::tools::profile_tools::schema::SizeDetail::floor(513, 512, "elements"),
+                )),
+            )],
+        );
+        let message = ConversationMessage::tool_refusal(
+            "SubmitConfig",
+            Some("call-1"),
+            "profile_tool_refused: schema_violation: {}",
+            diagnostic,
+        );
+        record_provider_trace(
+            &config,
+            ProviderCallScope::Executor,
+            "trace-model",
+            "trace-model",
+            &[message],
+            &[],
+            false,
+            &Ok(AssistantReply::text("done")),
+        );
+        let traces = std::fs::read_dir(tmp.path().join("run/trace"))
+            .unwrap()
+            .flatten()
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(traces.len(), 1, "{traces:?}");
+        let document: serde_json::Value = serde_json::from_str(&traces[0]).unwrap();
+        let keys = document["request"]["messages"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = [
+            "content",
+            "measured_sizes",
+            "name",
+            "role",
+            "tool_call_id",
+            "tool_calls",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(keys, expected, "{}", traces[0]);
     }
 
     #[test]

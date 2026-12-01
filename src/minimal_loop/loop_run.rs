@@ -778,8 +778,8 @@ fn run_session_planned(
                 duration_ms: provider_turn_elapsed.as_millis(),
             },
         );
-        let provider_turn_timed_out = chat_outcome.timed_out
-            || provider_turn_elapsed >= Duration::from_secs(config.chat_timeout_secs);
+        let provider_turn_timed_out =
+            chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
         let chat_result = chat_outcome.result;
         if provider_turn_timed_out {
             provider_turn_timeouts += 1;
@@ -1383,6 +1383,7 @@ fn run_session_planned(
                 if repeats > RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT {
                     bail!("inspect mutation tool request repeated: {reason}");
                 }
+                crate::tools::profile_tools::schema::invocation::discard_receipt(&call.name);
                 session.messages.push(ConversationMessage::tool_result(
                     call.name,
                     Some(call.id),
@@ -1415,6 +1416,7 @@ fn run_session_planned(
                     .selection_reason()
                     .map(|reason| reason.as_str().to_string())
                     .unwrap_or_default();
+                crate::tools::profile_tools::schema::invocation::discard_receipt(&call.name);
                 session.messages.push(ConversationMessage::tool_result(
                     call.name,
                     Some(call.id),
@@ -1630,6 +1632,7 @@ fn run_session_planned(
                     )
                 }
             };
+            let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
             let result = match result {
                 Ok(result) => {
                     recoverable_tool_error_state.reset();
@@ -1702,6 +1705,9 @@ fn run_session_planned(
                     result
                 }
                 Err(err) if recoverable_tool_error(&err) => {
+                    typed_refusal = err
+                        .downcast_ref::<crate::tools::profile_tools::ToolRefusalError>()
+                        .and_then(|refusal| refusal.diagnostic.clone());
                     batch_had_recoverable_tool_error = true;
                     post_write_completion_tracker.note_recoverable_tool_error(&call.name);
                     budget_observation.note_tool_error(&call.name);
@@ -1881,11 +1887,13 @@ fn run_session_planned(
                     pressure_state.read_only_streak(),
                 );
             }
-            session.messages.push(ConversationMessage::tool_result(
-                call.name,
-                Some(call.id),
-                result,
-            ));
+            let message = match typed_refusal {
+                Some(refusal) => {
+                    ConversationMessage::tool_refusal(call.name, Some(call.id), result, refusal)
+                }
+                None => ConversationMessage::tool_result(call.name, Some(call.id), result),
+            };
+            session.messages.push(message);
             if let Some(feedback) = write_required_off_target_warning {
                 pending_feedback = Some(feedback);
             }

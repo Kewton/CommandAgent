@@ -10,6 +10,10 @@ use tokio::sync::Notify;
 
 const READ_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// The largest accumulated `data:` text of one SSE reply. Only
+/// [`read_sse_with_done`] applies it; [`read_sse`] and its callers keep their
+/// own per-line bound and no accumulation bound.
+const MAX_SSE_DATA_BYTES: usize = 8 * 1024 * 1024;
 const AFTER_FIRST_CHUNK_PREFIX: &str = "provider stream failed after partial output:";
 
 const ABORTED_BY_USER_ERROR: &str = "aborted_by_user: interrupted by user";
@@ -58,6 +62,27 @@ pub fn http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
+        .pool_max_idle_per_host(0)
+        .build()
+}
+
+/// The client a Chat Completions SSE send uses (Issue #1142): it follows no
+/// redirect, so a 307/308 is a terminal status and the request is never
+/// re-sent to another URL; it has no retry policy of its own, so reqwest never
+/// sends a second copy behind the application's back (a send before the first
+/// chunk is retried only by `lm_studio`, within `retries`); and it pools
+/// nothing, as every provider call here. Every other client this module builds
+/// stays as it is.
+pub fn http_client_stream(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
+    let timeout = Duration::from_secs(timeout_secs);
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        // reqwest's default policy retransmits a request whose protocol NACK
+        // arrives, up to twice, without the provider call's own accounting. A
+        // stream send must go out exactly once per attempt, so it is disabled.
+        .retry(reqwest::retry::never())
         .pool_max_idle_per_host(0)
         .build()
 }
@@ -145,6 +170,20 @@ pub enum StreamControl {
     Stop,
 }
 
+/// What one SSE reply carried, for [`read_sse_with_done`]. `done` is true only
+/// when the reply delivered the `[DONE]` marker; a reply that ended without it
+/// is a truncated stream, which the caller fails honestly instead of treating
+/// as a completed empty reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseOutcome {
+    pub done: bool,
+}
+
+/// The text of one `data:` line, without the field name and at most one space.
+fn sse_data_value(data: &str) -> &str {
+    data.strip_prefix(' ').unwrap_or(data)
+}
+
 pub fn after_first_chunk(err: anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!("{AFTER_FIRST_CHUNK_PREFIX} {err:#}")
 }
@@ -213,6 +252,81 @@ where
     let data = data_lines.join("\n");
     data_lines.clear();
     if data.trim() == "[DONE]" {
+        return Ok(StreamControl::Stop);
+    }
+    on_data(&data)
+}
+
+/// [`read_sse`] that also reports whether the reply carried the `[DONE]`
+/// marker, and bounds what one reply may accumulate. The bound is checked
+/// before a data line is stored, on the text that event will be delivered as:
+/// the line itself, plus the `\n` that `read_sse` joins it with when it is not
+/// the event's first line (an empty `data:` line counts too). So a reply whose
+/// data values are each small but whose separators and blank lines add up past
+/// [`MAX_SSE_DATA_BYTES`] is still stopped. Only this function applies that
+/// bound; [`read_sse`] and its callers keep their own per-line bound. The event
+/// texts a caller receives are the ones `read_sse` delivers, and the marker
+/// event is not delivered.
+pub fn read_sse_with_done<R, F>(reader: R, on_data: F) -> anyhow::Result<SseOutcome>
+where
+    R: Read,
+    F: FnMut(&str) -> anyhow::Result<StreamControl>,
+{
+    let mut on_data = on_data;
+    let mut data_lines = Vec::new();
+    let mut total = 0usize;
+    let mut stop_requested = false;
+    let mut done = false;
+    read_utf8_lines(reader, |line| {
+        if stop_requested {
+            return Ok(StreamControl::Stop);
+        }
+        if line.is_empty() {
+            match collect_sse_event(&mut data_lines, &mut on_data, &mut done)? {
+                StreamControl::Stop => {
+                    stop_requested = true;
+                    Ok(StreamControl::Stop)
+                }
+                StreamControl::Continue => Ok(StreamControl::Continue),
+            }
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let value = sse_data_value(data);
+            let separator = usize::from(!data_lines.is_empty());
+            total += separator + value.len();
+            if total > MAX_SSE_DATA_BYTES {
+                bail!(
+                    "provider stream accumulated more than {MAX_SSE_DATA_BYTES} bytes of SSE data"
+                );
+            }
+            data_lines.push(value.to_string());
+            Ok(StreamControl::Continue)
+        } else {
+            Ok(StreamControl::Continue)
+        }
+    })?;
+    if !stop_requested && !data_lines.is_empty() {
+        let _ = collect_sse_event(&mut data_lines, &mut on_data, &mut done)?;
+    }
+    Ok(SseOutcome { done })
+}
+
+/// One complete SSE event for [`read_sse_with_done`]: the data lines joined as
+/// [`read_sse`] joins them, the marker event recorded and not delivered.
+fn collect_sse_event<F>(
+    data_lines: &mut Vec<String>,
+    on_data: &mut F,
+    done: &mut bool,
+) -> anyhow::Result<StreamControl>
+where
+    F: FnMut(&str) -> anyhow::Result<StreamControl>,
+{
+    if data_lines.is_empty() {
+        return Ok(StreamControl::Continue);
+    }
+    let data = data_lines.join("\n");
+    data_lines.clear();
+    if data.trim() == "[DONE]" {
+        *done = true;
         return Ok(StreamControl::Stop);
     }
     on_data(&data)
@@ -316,6 +430,57 @@ mod tests {
         assert!(retry_allowed(0, 1, false));
         assert!(!retry_allowed(0, 1, true));
         assert!(!retry_allowed(1, 1, false));
+    }
+
+    #[test]
+    fn read_sse_with_done_reports_the_marker_and_keeps_event_bytes() {
+        let source =
+            "event: x\ndata: {\"a\":1}\n\ndata: {\"b\":2}\n\ndata: [DONE]\n\ndata: ignored\n\n";
+        let mut events = Vec::new();
+        let outcome = read_sse_with_done(Cursor::new(source), |data| {
+            events.push(data.to_string());
+            Ok(StreamControl::Continue)
+        })
+        .unwrap();
+        assert!(outcome.done);
+        assert_eq!(events, vec![r#"{"a":1}"#, r#"{"b":2}"#]);
+
+        let mut events = Vec::new();
+        let outcome = read_sse_with_done(Cursor::new("data: {\"a\":1}\n\n"), |data| {
+            events.push(data.to_string());
+            Ok(StreamControl::Continue)
+        })
+        .unwrap();
+        assert!(!outcome.done);
+        assert_eq!(events, vec![r#"{"a":1}"#]);
+    }
+
+    #[test]
+    fn read_sse_with_done_bounds_the_accumulated_data_not_only_one_line() {
+        // Each line is well under MAX_STREAM_LINE_BYTES; only their total passes the bound.
+        let line = format!("data: {}\n", "x".repeat(1_024));
+        let source = line.repeat(MAX_SSE_DATA_BYTES / 1_024 + 1);
+        let err = read_sse_with_done(Cursor::new(source), |_| Ok(StreamControl::Continue))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("accumulated"), "{err}");
+    }
+
+    #[test]
+    fn read_sse_with_done_counts_separators_and_empty_data_lines() {
+        // The data values alone are exactly the bound; the `\n` that `read_sse`
+        // joins the second line with is what carries it over.
+        let big = "x".repeat(MAX_SSE_DATA_BYTES - 1);
+        let over = format!("data: {big}\ndata: x\n\n");
+        let err = read_sse_with_done(Cursor::new(over), |_| Ok(StreamControl::Continue))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("accumulated"), "{err}");
+        // The same values with an empty data line instead of a one-byte one:
+        // its value is nothing, only the separator counts, so the total is
+        // exactly the bound and is accepted.
+        let within = format!("data: {big}\ndata: \n\n");
+        assert!(read_sse_with_done(Cursor::new(within), |_| Ok(StreamControl::Continue)).is_ok());
     }
 }
 

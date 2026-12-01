@@ -6,6 +6,7 @@ pub mod lm_studio;
 pub mod ollama;
 pub mod openai;
 mod openai_chat_completions;
+pub(crate) mod openai_chat_completions_stream;
 pub mod openai_compatible;
 mod openai_responses;
 pub(crate) mod openrouter_routing;
@@ -267,6 +268,15 @@ pub trait ChatClient: Send {
     }
     fn supports_streaming_for_model(&self, _model: &str) -> bool {
         self.supports_streaming()
+    }
+    /// Issue #1142: whether this client carries its transport as a stream even
+    /// where the visible-display rule would not select it — a non-interactive
+    /// Executor or Repair, or a non-TTY planner. Only a client whose explicit
+    /// `stream = "on"` opt-in enables SSE says true; every other client, and
+    /// every default, is false, so the old selection is what it was. A true
+    /// client's raw chunks are still never rendered where they were not.
+    fn transport_streaming(&self) -> bool {
+        false
     }
     fn chat_stream(
         &mut self,

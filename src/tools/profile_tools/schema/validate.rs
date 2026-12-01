@@ -4,11 +4,16 @@
 
 use serde_json::Value;
 
+use crate::state::{MeasuredSize, RefusalDiagnostic, RefusalViolation};
+
 use super::MAX_DIAGNOSTICS;
 use super::admission::{CompiledSchema, Node, ScalarKind};
 use super::{SizeDetail, UNIT_BYTES, UNIT_ELEMENTS, UNIT_LEVELS};
 
 const MAX_PATH_BYTES: usize = 128;
+
+/// The marker the tool feedback writes before a schema refusal's data.
+pub(crate) const REFUSAL_MARKER: &str = "profile_tool_refused: schema_violation: ";
 
 /// One reason an argument was refused. A path can hold a key the model sent, so
 /// it is bounded data and is never read as an instruction. A size refusal also
@@ -18,6 +23,9 @@ pub(crate) struct Violation {
     pub(crate) path: String,
     pub(crate) code: &'static str,
     pub(crate) detail: Option<SizeDetail>,
+    /// The path was longer than the bound, so only its prefix is kept and the
+    /// rest is no longer known (Issue #1129 review).
+    pub(crate) path_truncated: bool,
 }
 
 impl Violation {
@@ -26,6 +34,7 @@ impl Violation {
             path,
             code,
             detail: None,
+            path_truncated: false,
         }
     }
 
@@ -34,6 +43,7 @@ impl Violation {
             path,
             code,
             detail: Some(detail),
+            path_truncated: false,
         }
     }
 }
@@ -208,7 +218,16 @@ fn push(out: &mut Vec<Violation>, path: &str, code: &'static str) {
         return;
     }
     let path = if path.is_empty() { "/" } else { path };
-    out.push(Violation::new(truncate(path).to_string(), code));
+    // The path holds keys the model sent. Scrub the whole value before the bound,
+    // so a registered value that straddles the cut is never left as a fragment
+    // (Issue #1129 review B1). The bound and the JSON encoding come after.
+    let scrubbed = crate::sensitive_data::scrub_active(path);
+    let mut violation = Violation::new(truncate(&scrubbed).to_string(), code);
+    // Say that the rest of the path is unknown: a later scope may register a value
+    // that this cut left as a fragment, so the send-time assembly must not trust
+    // the prefix (Issue #1129 review).
+    violation.path_truncated = scrubbed.len() > MAX_PATH_BYTES;
+    out.push(violation);
 }
 
 fn truncate(path: &str) -> &str {
@@ -219,22 +238,194 @@ fn truncate(path: &str) -> &str {
     &path[..end]
 }
 
-/// The data a refusal carries: a stage and at most [`MAX_DIAGNOSTICS`] bounded
-/// violations. A size refusal adds the limit and the measured value; every other
-/// code's JSON is unchanged (Issue #1087).
-pub(crate) fn render(stage: &str, violations: &[Violation]) -> String {
-    let violations = violations
+/// The typed refusal a set of violations makes, with the stage it was found at
+/// (Issue #1129). This is what the tool message carries and the send-time
+/// assembly reads, so the model-facing refusal no longer depends on the masked
+/// body.
+pub(crate) fn diagnostic(stage: &str, violations: &[Violation]) -> RefusalDiagnostic {
+    RefusalDiagnostic::new(
+        stage,
+        violations
+            .iter()
+            .map(|violation| {
+                RefusalViolation::with_path_state(
+                    violation.code,
+                    violation.path.clone(),
+                    violation.detail.map(MeasuredSize::from_detail),
+                    violation.path_truncated,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Removes the phrase and the size data from a typed refusal, leaving the
+/// scrubbable path and code. The pre-send scrub then sees no numbers.
+pub(crate) fn strip_sizes(content: &str, sizes: &[Option<SizeDetail>]) -> String {
+    rewrite_refusal(content, |value| {
+        let Some(violations) = value.get_mut("violations").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for (index, violation) in violations.iter_mut().enumerate() {
+            if sizes.get(index).copied().flatten().is_none() {
+                continue;
+            }
+            if let Some(violation) = violation.as_object_mut() {
+                violation.remove("detail");
+                violation.remove("size");
+            }
+        }
+    })
+}
+
+/// Puts the phrase and the size data back from the typed refusal, when the
+/// scrubbed body still holds the same stage, codes, paths and order. `None` when a
+/// registered value changed the marker or the structure, so the caller can build
+/// the refusal from the typed data alone instead (Issue #1129).
+pub(crate) fn restore_typed(
+    content: &str,
+    diagnostic: &RefusalDiagnostic,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> Option<String> {
+    let marker = content.find(REFUSAL_MARKER)?;
+    let after_marker = marker + REFUSAL_MARKER.len();
+    let relative = content[after_marker..].find('{')?;
+    let start = after_marker + relative;
+    let (mut value, end) = first_json_value(&content[start..])?;
+    if value.get("stage").and_then(Value::as_str) != Some(diagnostic.stage.as_str()) {
+        return None;
+    }
+    let current = value.get("violations")?.as_array()?;
+    if current.len() != diagnostic.violations.len() {
+        return None;
+    }
+    for (index, expected) in diagnostic.violations.iter().enumerate() {
+        let violation = current.get(index)?;
+        if violation.get("code").and_then(Value::as_str) != Some(expected.code.as_str()) {
+            return None;
+        }
+        let path = safe_path(expected, scrub_path);
+        if violation.get("path").and_then(Value::as_str) != Some(path.as_str()) {
+            return None;
+        }
+    }
+    let violations = value.get_mut("violations")?.as_array_mut()?;
+    for (index, expected) in diagnostic.violations.iter().enumerate() {
+        let violation = violations.get_mut(index).and_then(Value::as_object_mut)?;
+        match expected.detail() {
+            Some(detail) => {
+                violation.insert("detail".to_string(), Value::String(detail.phrase()));
+                violation.insert("size".to_string(), detail.data());
+            }
+            None => {
+                violation.remove("detail");
+                violation.remove("size");
+            }
+        }
+    }
+    let mut out = String::with_capacity(content.len());
+    out.push_str(&content[..start]);
+    out.push_str(&value.to_string());
+    out.push_str(&content[start + end..]);
+    Some(out)
+}
+
+/// The refusal JSON built only from the typed refusal, for a body whose marker or
+/// structure a registered value changed (Issue #1129). A path is the model's own
+/// text: the whole value is scrubbed first, then bounded, then encoded.
+pub(crate) fn render_scrubbed(
+    diagnostic: &RefusalDiagnostic,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> String {
+    let violations = diagnostic
+        .violations
         .iter()
-        .map(|violation| match violation.detail {
-            Some(detail) => serde_json::json!({
-                "path": violation.path,
-                "code": violation.code,
-                "detail": detail.phrase(),
-            }),
-            None => serde_json::json!({"path": violation.path, "code": violation.code}),
+        .map(|violation| {
+            let path = safe_path(violation, scrub_path);
+            match violation.detail() {
+                Some(detail) => serde_json::json!({
+                    "path": path,
+                    "code": violation.code,
+                    "detail": detail.phrase(),
+                    "size": detail.data(),
+                }),
+                None => serde_json::json!({"path": path, "code": violation.code}),
+            }
         })
         .collect::<Vec<_>>();
-    serde_json::json!({"stage": stage, "violations": violations}).to_string()
+    serde_json::json!({"stage": diagnostic.stage, "violations": violations}).to_string()
+}
+
+/// The path to write at send time. A path cut at the bound is unverifiable, so it
+/// becomes a fixed marker; an intact path is scrubbed whole, and a scrub result
+/// that would still exceed the bound becomes the marker too (Issue #1129 review).
+pub(crate) fn safe_path(
+    violation: &RefusalViolation,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> String {
+    if violation.path_truncated {
+        return REDACTED_PATH.to_string();
+    }
+    let scrubbed = scrub_path(&violation.path);
+    if scrubbed.len() > MAX_PATH_BYTES {
+        REDACTED_PATH.to_string()
+    } else {
+        scrubbed
+    }
+}
+
+/// A copy of the typed refusal whose paths are safe to write at send time. It is
+/// used to rebuild a size-less refusal with today's scrub, in today's short or
+/// summary shape and under today's bound (Issue #1129 review).
+pub(crate) fn sanitized(
+    diagnostic: &RefusalDiagnostic,
+    scrub_path: &dyn Fn(&str) -> String,
+) -> RefusalDiagnostic {
+    RefusalDiagnostic::new(
+        &diagnostic.stage,
+        diagnostic
+            .violations
+            .iter()
+            .map(|violation| {
+                RefusalViolation::with_path_state(
+                    &violation.code,
+                    safe_path(violation, scrub_path),
+                    violation.size,
+                    false,
+                )
+            })
+            .collect(),
+    )
+}
+
+const REDACTED_PATH: &str = "<redacted>";
+
+/// The refusal JSON that follows the first marker, with the text around it kept
+/// as it is. `content` is left unchanged when there is no marker or JSON.
+fn rewrite_refusal(content: &str, change: impl FnOnce(&mut Value)) -> String {
+    let Some(marker) = content.find(REFUSAL_MARKER) else {
+        return content.to_string();
+    };
+    let after_marker = marker + REFUSAL_MARKER.len();
+    let Some(relative) = content[after_marker..].find('{') else {
+        return content.to_string();
+    };
+    let start = after_marker + relative;
+    let Some((mut value, end)) = first_json_value(&content[start..]) else {
+        return content.to_string();
+    };
+    change(&mut value);
+    let mut out = String::with_capacity(content.len());
+    out.push_str(&content[..start]);
+    out.push_str(&value.to_string());
+    out.push_str(&content[start + end..]);
+    out
+}
+
+fn first_json_value(text: &str) -> Option<(Value, usize)> {
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let value = stream.next()?.ok()?;
+    Some((value, stream.byte_offset()))
 }
 
 #[cfg(test)]
@@ -243,7 +434,7 @@ mod tests {
 
     use super::super::admission::{CompiledSchema, compile};
     use super::super::{Limits, MAX_DIAGNOSTICS};
-    use super::{render, validate};
+    use super::{diagnostic, validate};
 
     fn schema(root: Value) -> CompiledSchema {
         compile(&root, Limits::OPENING).unwrap()
@@ -383,7 +574,7 @@ mod tests {
         let refused = validate(&schema, &Value::Object(members)).unwrap_err();
         assert_eq!(refused.len(), MAX_DIAGNOSTICS);
         assert!(refused.iter().all(|violation| violation.path.len() <= 128));
-        assert!(render("received", &refused).len() <= 2048);
+        assert!(diagnostic("received", &refused).render().len() <= 2048);
     }
 
     #[test]
@@ -417,8 +608,9 @@ mod tests {
         );
     }
 
-    /// Issue #1087: a size refusal carries the limit and the measured value in the
-    /// model-facing JSON, and every other code's JSON stays exactly as it was.
+    /// Issue #1087, Issue #1098: a size refusal carries the limit and the measured
+    /// value both as the phrase and as data, so the history can rebuild the phrase
+    /// after its scrub. Every other code's JSON stays exactly as it was.
     #[test]
     fn a_size_refusal_reports_the_limit_and_the_measured_value() {
         let limits = Limits {
@@ -435,41 +627,46 @@ mod tests {
             limits,
         )
         .unwrap();
-        for (value, code, detail) in [
+        for (value, code, detail, size) in [
             (
                 json!({"a": [[]]}),
                 "arguments_too_deep",
                 "3 levels, limit 2",
+                json!({"measured": 3, "limit": 2, "unit": "levels", "at_least": false}),
             ),
             (
                 json!({"a": 1, "b": 2, "c": 3}),
                 "too_many_elements",
                 "4 elements, limit 3",
+                json!({"measured": 4, "limit": 3, "unit": "elements", "at_least": false}),
             ),
             (
                 json!({"s": "0123456789"}),
                 "arguments_too_large",
                 "18 bytes, limit 16",
+                json!({"measured": 18, "limit": 16, "unit": "bytes", "at_least": false}),
             ),
         ] {
-            let rendered: Value = serde_json::from_str(&render(
-                "before_execution",
-                &validate(&schema, &value).unwrap_err(),
-            ))
+            let rendered: Value = serde_json::from_str(
+                &diagnostic("before_execution", &validate(&schema, &value).unwrap_err()).render(),
+            )
             .unwrap();
             assert_eq!(
                 rendered["violations"][0],
-                json!({"path": "/", "code": code, "detail": detail}),
+                json!({"path": "/", "code": code, "detail": detail, "size": size}),
                 "{value}"
             );
         }
 
         // An ordinary refusal keeps its two fields, with no `detail`.
         let settings = settings();
-        let rendered: Value = serde_json::from_str(&render(
-            "before_execution",
-            &validate(&settings, &with("mode", json!("slow"))).unwrap_err(),
-        ))
+        let rendered: Value = serde_json::from_str(
+            &diagnostic(
+                "before_execution",
+                &validate(&settings, &with("mode", json!("slow"))).unwrap_err(),
+            )
+            .render(),
+        )
         .unwrap();
         assert_eq!(
             rendered["violations"][0],
