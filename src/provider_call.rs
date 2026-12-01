@@ -2532,44 +2532,64 @@ mod tests {
     }
 
     /// Issue #1173: a preset may raise the executor output limit for a thinking
-    /// model. The Classifier role keeps its own 64-token cap whatever that
-    /// limit is.
+    /// model. From a synthetic preset that resolves `num_predict` to `16384`,
+    /// the Classifier role still sends the literal 64-token cap, not the
+    /// resolved preset value.
     #[test]
     fn classifier_cap_survives_a_preset_raised_num_predict() {
-        for num_predict in [16_384, 12_288, 8_192, 64] {
-            let tmp = tempfile::tempdir().expect("tempdir");
-            let events_path = tmp.path().join("events.jsonl");
-            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
-            let address = listener.local_addr().expect("address");
-            let server = serve_ollama_chat_once(listener);
-            let mut config = test_config(tmp.path(), events_path.clone(), 2);
-            config.ollama_host = format!("http://{address}");
-            config.num_predict = num_predict;
-            config.classifier_model = "classifier".to_string();
-            let mut planner = crate::providers::client_from_config(&config, true).expect("planner");
+        let preset = tempfile::tempdir().expect("preset root");
+        std::fs::create_dir_all(preset.path().join(".commandagent")).expect("preset dir");
+        std::fs::write(
+            preset.path().join(".commandagent/config.toml"),
+            "[preset.thinking]\nnum_predict = 16384\n",
+        )
+        .expect("preset file");
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &preset.path().to_string_lossy(),
+            "--preset",
+            "thinking",
+        ])
+        .expect("parse");
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                .expect("config from preset");
+        assert_eq!(
+            config.num_predict, 16_384,
+            "the preset must raise the limit"
+        );
+        assert_eq!(config.field_sources.num_predict, "preset:thinking");
 
-            let outcome = chat_with_cancel_and_response_limit_and_overrides(
-                planner.as_mut(),
-                &config,
-                ProviderChatRequest {
-                    scope: ProviderCallScope::PlannerStep,
-                    model: &config.classifier_model,
-                    messages: &[ConversationMessage::user("classify")],
-                    tools: &[],
-                    native_tools_enabled: false,
-                },
-                || false,
-                512,
-                ProviderCallOverrides::classifier(&config),
-            );
+        let _tmp = tempfile::tempdir().expect("tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = serve_ollama_chat_once(listener);
+        config.ollama_host = format!("http://{address}");
+        config.classifier_model = "classifier".to_string();
+        let mut planner = crate::providers::client_from_config(&config, true).expect("planner");
 
-            assert!(outcome.result.is_ok(), "{num_predict}");
-            let request = server.join().expect("server");
-            assert_eq!(
-                request["options"]["num_predict"], CLASSIFIER_NUM_PREDICT_CAP,
-                "{num_predict}: the classifier cap must not follow the preset"
-            );
-        }
+        let outcome = chat_with_cancel_and_response_limit_and_overrides(
+            planner.as_mut(),
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::PlannerStep,
+                model: &config.classifier_model,
+                messages: &[ConversationMessage::user("classify")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            512,
+            ProviderCallOverrides::classifier(&config),
+        );
+
+        assert!(outcome.result.is_ok());
+        let request = server.join().expect("server");
+        assert_eq!(
+            request["options"]["num_predict"], 64,
+            "the classifier cap is a literal 64, not the preset value"
+        );
     }
 
     #[test]

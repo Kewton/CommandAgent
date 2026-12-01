@@ -12,11 +12,9 @@
 
 use std::path::Path;
 
-use anyhow::{Context, bail};
-
 use crate::cli::Cli;
 
-use super::{PresetConfig, Sourced, expand_env_references, parse_string_value, sourced};
+use super::{PresetConfig, Sourced, sourced};
 
 /// The built-in value when neither the CLI flag nor a preset declares one.
 pub(super) const DEFAULT_NUM_PREDICT: usize = 8_192;
@@ -47,29 +45,40 @@ pub(super) fn parse_into(
 }
 
 /// Decodes a positive integer, expanding `${ENV}` references in a quoted value.
-/// The rejected value is never echoed: the error names only the file, line, key.
+///
+/// The rejected value is never echoed. Every failure — an invalid or unterminated
+/// `${ENV}` reference, a non-Unicode environment value, a credential registration
+/// refusal, or a non-integer — is replaced by one fixed reason that carries no
+/// value and no source text, so neither the startup error nor `--doctor` can show
+/// what the preset declared.
 fn parse_value(path: &Path, line_no: usize, key: &str, value: &str) -> anyhow::Result<usize> {
-    let value = if value.starts_with('"') {
-        parse_string_value(path, line_no, key, value)?
+    let expanded = if value.starts_with('"') {
+        parse_string_value_quiet(path, line_no, key, value)
     } else {
-        expand_env_references(value)
-            .with_context(|| format!("{}:{} {key}", path.display(), line_no))?
+        super::expand_env_references(value).ok()
     };
-    let parsed = value.parse::<usize>().with_context(|| {
-        format!(
-            "{}:{} {key} expects a positive integer",
-            path.display(),
-            line_no
-        )
-    })?;
-    if parsed == 0 {
-        bail!(
-            "{}:{} {key} expects a positive integer",
-            path.display(),
-            line_no
-        );
+    let Some(text) = expanded else {
+        return Err(invalid(path, line_no, key));
+    };
+    match text.parse::<usize>() {
+        Ok(parsed) if parsed > 0 => Ok(parsed),
+        _ => Err(invalid(path, line_no, key)),
     }
-    Ok(parsed)
+}
+
+/// `parse_string_value` with every failure replaced by the fixed reason: its
+/// `${ENV}` errors (an invalid reference, an unset variable) quote the reference
+/// or value, so none of them is kept here.
+fn parse_string_value_quiet(path: &Path, line_no: usize, key: &str, value: &str) -> Option<String> {
+    super::parse_string_value(path, line_no, key, value).ok()
+}
+
+fn invalid(path: &Path, line_no: usize, key: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}:{} {key} is not a positive integer or a valid environment reference (the value is not shown)",
+        path.display(),
+        line_no
+    )
 }
 
 #[cfg(test)]
@@ -168,7 +177,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            non_numeric.contains("expects a positive integer"),
+            non_numeric.contains("preset.home.num_predict"),
             "{non_numeric}"
         );
 
@@ -196,6 +205,44 @@ mod tests {
                 !err.contains(needle),
                 "{rendered} must not be echoed: {err}"
             );
+        }
+    }
+
+    /// Blocker 1 (in-process half): a value shaped like an invalid `${ENV}`
+    /// reference fails without echoing the reference, in the process error a
+    /// normal startup prints and in the `--doctor` resolution message and
+    /// details. The non-Unicode case needs its own process environment, so it
+    /// is covered by `tests/num_predict_redaction.rs`.
+    #[test]
+    fn an_invalid_reference_is_not_echoed_by_startup_or_doctor() {
+        let synthetic = "${synthetic-value-1173}";
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        write_preset(
+            dir.path(),
+            &format!("[preset.synthetic]\nnum_predict = \"{synthetic}\"\n"),
+        );
+        let arguments = ["commandagent", "--cwd", &cwd, "--preset", "synthetic"];
+        let startup = format!(
+            "{:#}",
+            Config::from_cli(Cli::parse_from(arguments)).unwrap_err()
+        );
+        let parsed = crate::provider_cli::parse_from(arguments).unwrap();
+        let report = crate::doctor::diagnose_cli(&parsed.cli).unwrap();
+        let resolution = report
+            .checks
+            .iter()
+            .find(|check| check.id == "config.resolution")
+            .expect("resolution check");
+        for text in [&startup, &resolution.message] {
+            assert!(text.contains(".num_predict"), "{text}");
+        }
+        for text in [
+            &startup,
+            &resolution.message,
+            &resolution.details.to_string(),
+        ] {
+            assert!(!text.contains(synthetic), "leaked: {text}");
         }
     }
 }

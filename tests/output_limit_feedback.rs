@@ -857,3 +857,91 @@ fn the_fixture_rows_are_synthetic_and_each_has_a_test() {
         assert!(row["base"].is_object(), "{id} has no recorded base");
     }
 }
+
+/// Issue #1173, blocker 1: a preset `num_predict` whose value cannot be resolved
+/// fails without echoing the declared value — not in the process error a normal
+/// startup prints, and not in `--doctor --json`. The binary runs in a stripped
+/// child environment so the non-Unicode value is this case's own.
+mod num_predict_redaction {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    const PRESET: &str = "synthetic";
+    const SYNTHETIC: &str = "${synthetic-value-1173}";
+    const NON_UTF8_NAME: &str = "COMMANDAGENT_ISSUE1173_NON_UTF8";
+    /// Bytes that decode to a non-Unicode value and never appear in either error.
+    const NON_UTF8_BYTES: &[u8] = b"raw\xff";
+
+    fn command(root: &Path, non_utf8: bool) -> Command {
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(root.join("work/.commandagent")).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .current_dir(root.join("work"));
+        if non_utf8 {
+            command.env(NON_UTF8_NAME, std::ffi::OsStr::from_bytes(NON_UTF8_BYTES));
+        }
+        command
+    }
+
+    fn text(bytes: &[u8], root: &Path) -> String {
+        String::from_utf8_lossy(bytes).replace(&root.display().to_string(), "<ROOT>")
+    }
+
+    fn check(body: &str, non_utf8: bool, leaked: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("work/.commandagent")).unwrap();
+        std::fs::write(root.join("work/.commandagent/config.toml"), body).unwrap();
+
+        // A normal startup: exit 2, and the diagnostic on stderr.
+        let startup = command(root, non_utf8)
+            .arg("--preset")
+            .arg(PRESET)
+            .output()
+            .unwrap();
+        assert_eq!(startup.status.code(), Some(2), "{body}");
+        let stderr = text(&startup.stderr, root);
+        assert!(stderr.contains(".num_predict"), "{body}: {stderr}");
+
+        // `--doctor --json`: exit 1, its `config.resolution` check in stdout.
+        let doctor = command(root, non_utf8)
+            .args(["--doctor", "--json", "--preset", PRESET])
+            .output()
+            .unwrap();
+        assert_eq!(doctor.status.code(), Some(1), "{body}");
+        let stdout = text(&doctor.stdout, root);
+        assert!(stdout.contains("\"config.resolution\""), "{body}: {stdout}");
+
+        for (surface, output) in [("startup", &stderr), ("doctor", &stdout)] {
+            assert!(
+                !output.contains(leaked),
+                "{body}: {surface} leaked {leaked:?}: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_reference_is_not_echoed_by_startup_or_doctor() {
+        check(
+            &format!("[preset.{PRESET}]\nnum_predict = \"{SYNTHETIC}\"\n"),
+            false,
+            SYNTHETIC,
+        );
+    }
+
+    #[test]
+    fn a_non_unicode_environment_value_is_not_echoed_by_startup_or_doctor() {
+        check(
+            &format!("[preset.{PRESET}]\nnum_predict = \"${{{NON_UTF8_NAME}}}\"\n"),
+            true,
+            "raw",
+        );
+    }
+}
