@@ -19,6 +19,7 @@ pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
     "classifier_provider",
     "context_budget",
     "chat_timeout_secs",
+    "num_predict",
     "profile",
     "narration",
     "footer",

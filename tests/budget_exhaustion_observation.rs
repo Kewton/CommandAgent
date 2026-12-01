@@ -410,10 +410,10 @@ fn check_budget_row(row: &Value) -> Map<String, Value> {
     expected.clone()
 }
 
-/// Issue #958: the fixed recovery sentence (prompt version 1) the minimal loop
+/// Issue #958/#1173: the fixed recovery sentence (prompt version 2) the minimal loop
 /// appends to the request after a tool-less reply at the output limit, here
 /// with this file's `NUM_PREDICT`. Kept as the exact text, never a pattern.
-const OUTPUT_LIMIT_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived. Keep your reasoning short, start your next response with one tool call, and write a large file in smaller parts.";
+const OUTPUT_LIMIT_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.";
 /// The one row whose second request follows a tool-less reply at the limit.
 const OUTPUT_LIMIT_SENTENCE_ROW: &str = "other-site-max-length";
 

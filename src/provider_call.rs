@@ -2531,6 +2531,47 @@ mod tests {
         assert_eq!(provider_turn(&events_path)["think"], "false");
     }
 
+    /// Issue #1173: a preset may raise the executor output limit for a thinking
+    /// model. The Classifier role keeps its own 64-token cap whatever that
+    /// limit is.
+    #[test]
+    fn classifier_cap_survives_a_preset_raised_num_predict() {
+        for num_predict in [16_384, 12_288, 8_192, 64] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let events_path = tmp.path().join("events.jsonl");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("address");
+            let server = serve_ollama_chat_once(listener);
+            let mut config = test_config(tmp.path(), events_path.clone(), 2);
+            config.ollama_host = format!("http://{address}");
+            config.num_predict = num_predict;
+            config.classifier_model = "classifier".to_string();
+            let mut planner = crate::providers::client_from_config(&config, true).expect("planner");
+
+            let outcome = chat_with_cancel_and_response_limit_and_overrides(
+                planner.as_mut(),
+                &config,
+                ProviderChatRequest {
+                    scope: ProviderCallScope::PlannerStep,
+                    model: &config.classifier_model,
+                    messages: &[ConversationMessage::user("classify")],
+                    tools: &[],
+                    native_tools_enabled: false,
+                },
+                || false,
+                512,
+                ProviderCallOverrides::classifier(&config),
+            );
+
+            assert!(outcome.result.is_ok(), "{num_predict}");
+            let request = server.join().expect("server");
+            assert_eq!(
+                request["options"]["num_predict"], CLASSIFIER_NUM_PREDICT_CAP,
+                "{num_predict}: the classifier cap must not follow the preset"
+            );
+        }
+    }
+
     #[test]
     fn openai_error_redacts_key_across_chokepoint_outputs() {
         let tmp = tempfile::tempdir().expect("tempdir");

@@ -22,7 +22,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `narration` | `--quiet` > preset > トップレベルキー > `normal` |
 | `footer` | `--no-footer` または `--footer` > preset > トップレベルキー > `on` |
 | `stream` | `--stream` > preset > トップレベルキー > REPL ではオン、直接アクションではオフ |
-| `model`、`provider`、`context_budget`、`chat_timeout_secs` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
+| `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
 | `api` | `--api` > preset > `chat_completions`（OpenAI と LM Studio） |
 | `tool_protocol` | CLI > preset > プロバイダ能力の既定値 |
@@ -32,11 +32,13 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `profile` | CLI > preset > ゴール／ワークスペース推論 > `generic` |
 | `pack` | CLI `--pack` > 選択 preset。明示値が矛盾すると失敗 |
 | `extension_root` | CLI `--extension-root` > トップレベルキー > repository のみ探索 |
-| `ollama_host`、`think`、`lm_studio_host`、`num_predict`、`max_iterations`、`chat_retries`、`style`、`state_dir`、その他の CLI 専用フィールド | CLI 値または CLI 宣言／組み込み既定値。設定ファイルでは受け付けない |
+| `ollama_host`、`think`、`lm_studio_host`、`max_iterations`、`chat_retries`、`style`、`state_dir`、その他の CLI 専用フィールド | CLI 値または CLI 宣言／組み込み既定値。設定ファイルでは受け付けない |
 
 timeout の既定値は、executor、planner、classifier のいずれかが Ollama または LM Studio なら `600` 秒、
 全役割がリモートなら `180` 秒です。
-`context_budget` の既定値は `65536` です。`plan_preset` は通常 `none` ですが、明示した `data` と
+`context_budget` の既定値は `65536` です。`num_predict` の既定値は `8192` で、思考と
+ツール呼び出しの引数が 1 つの出力予算を共有する思考ありモデル向けに preset で引き上げられます。
+`plan_preset` は通常 `none` ですが、明示した `data` と
 `fix` または `investigate` の組み合わせでは、planner model の既定値を適用する前に `profile` を
 計算値として選ぶことがあります。
 
@@ -63,7 +65,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 
 ## Preset
 
-`--preset <name>` で preset を選択します。preset セクションでは、現在の 24 キーすべてを
+`--preset <name>` で preset を選択します。preset セクションでは、現在の 25 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -83,6 +85,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | planner provider |
 | `context_budget` | 非負のプラットフォームサイズ整数 | `65536` |
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
+| `num_predict` | 正の整数（`${ENV}` 展開可）。0・負数・整数でない値は構成エラー | `8192` |
 | `profile` | profile 文字列 | 推論後に `"generic"` |
 | `narration` | `"normal"` または `"quiet"` | `"normal"` |
 | `footer` | `"on"` または `"off"` | `"on"` |
@@ -201,12 +204,12 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 `prompt_layout`、`api`、`tool_protocol`、`pack`、`planner_think`、
 `classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、
 `openrouter_provider`、`classifier_disable_thinking`、`compatible_reasoning_replay`、
-`extends` は受け付けるキーですが、
+`num_predict`、`extends` は受け付けるキーですが、
 この完全性判定には**含まれません**。優先度の高い preset が
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 24 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 25 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
 
 ### 分類器の思考を無効化する
 

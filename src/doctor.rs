@@ -406,6 +406,16 @@ fn add_resolved_configuration_checks(checks: &mut Vec<DoctorCheck>, config: &Con
         config.provider,
         config.planner_provider,
     ));
+    // Show the resolved output limit and its source only when a flag or preset
+    // declares one. The built-in `8192` keeps the pre-#1013 `--doctor` output
+    // byte-identical, the same rule `compatible_reasoning_replay_check` follows
+    // for its default source.
+    if config.field_sources.num_predict != "default" {
+        checks.push(num_predict_check(
+            config.num_predict,
+            &config.field_sources.num_predict,
+        ));
+    }
     add_setting_check(
         checks,
         "config.profile",
@@ -526,6 +536,23 @@ fn context_budget_check(
             "source_detail": source_detail,
             "ollama_num_ctx": ollama_num_ctx,
             "ollama_roles": ollama_roles,
+        }),
+    )
+}
+
+fn num_predict_check(num_predict: usize, source_detail: &str) -> DoctorCheck {
+    let source = source_class(source_detail);
+    DoctorCheck::new(
+        "config.num_predict",
+        "configuration",
+        "Output token limit",
+        CheckStatus::Pass,
+        format!("{num_predict} tokens (source={source}; detail={source_detail})"),
+        None,
+        json!({
+            "value": num_predict,
+            "source": source.to_ascii_lowercase(),
+            "source_detail": source_detail,
         }),
     )
 }
@@ -1973,6 +2000,18 @@ mod tests {
         );
         assert!(check.message.contains("Ollama num_ctx=32768"));
         assert!(check.message.contains("source=CLI"));
+    }
+
+    #[test]
+    fn num_predict_check_reports_value_and_source() {
+        let check = num_predict_check(16_384, "preset:thinking");
+
+        assert_eq!(check.id, "config.num_predict");
+        assert_eq!(check.details["value"], 16_384);
+        assert_eq!(check.details["source"], "preset");
+        assert_eq!(check.details["source_detail"], "preset:thinking");
+        assert!(check.message.contains("16384 tokens"));
+        assert!(check.message.contains("source=preset"));
     }
 
     #[test]

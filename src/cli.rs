@@ -595,11 +595,10 @@ pub struct Cli {
     pub lm_studio_host: String,
     #[arg(
         long,
-        default_value_t = 8_192,
         help_heading = "Models and Providers",
         help = "Set the maximum provider output-token request."
     )]
-    pub num_predict: usize,
+    pub num_predict: Option<usize>,
     #[arg(
         long,
         default_value_t = 12,
@@ -1181,7 +1180,7 @@ mod tests {
     #[test]
     fn num_predict_defaults_to_source_minimal_budget() {
         let cli = Cli::parse_from(["commandagent"]);
-        assert_eq!(cli.num_predict, 8_192);
+        assert_eq!(cli.num_predict, None);
     }
 
     #[test]
