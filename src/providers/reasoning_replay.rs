@@ -45,9 +45,22 @@ pub(crate) const KNOWN_TYPES: [&str; 2] = ["reasoning.text", "reasoning.encrypte
 /// The classification recorded for a block type this module does not know.
 pub(crate) const UNKNOWN_TYPE: &str = "unknown";
 
-/// Whether replay is enabled for this process by the opt-in setting.
-pub(crate) fn enabled_from_process_env() -> bool {
-    parse(std::env::var_os(REPLAY_ENV).as_deref())
+/// The opt-in the process environment declares, or `None` when the variable is
+/// unset or exactly the empty string. Any other value is an explicit choice,
+/// including whitespace-only and non-UTF-8 bytes, so it wins over a preset
+/// declaration (Issue #1171). The value rule is [`parse`]: unknown, whitespace,
+/// and non-UTF-8 values are off.
+pub(crate) fn env_override() -> Option<bool> {
+    env_override_from(std::env::var_os(REPLAY_ENV).as_deref())
+}
+
+/// [`env_override`] on a raw value, without reading the environment.
+pub(crate) fn env_override_from(raw: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let raw = raw?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(parse(Some(raw)))
 }
 
 /// The value rule of [`REPLAY_ENV`], without reading the environment.
@@ -731,6 +744,34 @@ mod tests {
             assert!(off(raw), "{raw:?} turns replay on");
         }
         assert!(!parse(None));
+    }
+
+    #[test]
+    fn env_override_is_absent_only_when_unset_or_exactly_empty() {
+        use std::ffi::OsStr;
+
+        assert_eq!(env_override_from(None), None);
+        assert_eq!(env_override_from(Some(OsStr::new(""))), None);
+        for raw in ["   ", "\t", "0", "false", "off", "no", "maybe"] {
+            assert_eq!(
+                env_override_from(Some(OsStr::new(raw))),
+                Some(false),
+                "{raw:?} wins and is off"
+            );
+        }
+        for raw in ["1", "true", "ON", " yes "] {
+            assert_eq!(
+                env_override_from(Some(OsStr::new(raw))),
+                Some(true),
+                "{raw:?} wins and is on"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(&[0xFF]);
+            assert_eq!(env_override_from(Some(raw)), Some(false));
+        }
     }
 
     #[test]

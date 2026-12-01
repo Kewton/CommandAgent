@@ -242,9 +242,9 @@ impl LmStudioClient {
             // contradictory, so that Classifier sends none.
             client = client
                 .with_classifier_disable_thinking(compatible.classifier_disable_thinking, role);
-            // Issue #1103: only the generic `openai-compatible` transport replays
-            // reasoning, and only when the opt-in setting is on.
-            client.replay_reasoning = super::reasoning_replay::enabled_from_process_env();
+            // Issue #1103/#1171: only the generic `openai-compatible` transport
+            // replays reasoning, and only when the resolved opt-in is on.
+            client.replay_reasoning = config.field_sources.compatible_reasoning_replay.enabled;
             client.transport_streaming = compatible.applies_to(role)
                 && config.openai_api == OpenAiApi::ChatCompletions
                 && config.field_sources.run_budget.is_none()

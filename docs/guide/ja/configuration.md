@@ -63,7 +63,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 
 ## Preset
 
-`--preset <name>` で preset を選択します。preset セクションでは、現在の 23 キーすべてを
+`--preset <name>` で preset を選択します。preset セクションでは、現在の 24 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -91,6 +91,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `plan_preset` | `"none"` または `"profile"` | トップレベル／計算された planner 値 |
 | `openrouter_provider` | `only`・`order`（provider slug の配列）と `allow_fallbacks`（boolean）だけを持つ 1 行の inline table。`openai-compatible` の役割が `provider` object として送る。例：`api = "chat_completions"` と `{ only = ["open-inference/fp4"], allow_fallbacks = false }`。`{}` は継承した table を解除（[プロバイダ](providers.md) を参照） | routing なし |
 | `classifier_disable_thinking` | `true` または `false`。`true` のとき、generic `openai-compatible` の Classifier 役割が Chat Completions の本文に `"chat_template_kwargs": {"enable_thinking": false}` を付け、`reasoning_effort` を送らない。思考ありモデルが 64 トークンの classifier 上限内で答えられる。少なくとも 1 つの `openai-compatible` 役割を要求し、`Executor`／`Planner`、LM Studio、OpenAI、Ollama、Gemini、Responses API には送らない | `false` |
+| `compatible_reasoning_replay` | `true` または `false`。`true` のとき、generic `openai-compatible` の役割が provider 自身の reasoning ブロックを後のリクエストで再送する（非ストリーミングと `stream = "on"` の SSE の両方）。少なくとも 1 つの `openai-compatible` 役割を要求する。空でない `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` はこの値より優先される | `false` |
 
 `extends` は単一継承です。子が定義したフィールドを優先し、不足フィールドを親から継承します。
 親も 1 個の親を継承できますが、親が見つからない場合や `a -> b -> a` のような循環はエラーです。
@@ -199,12 +200,13 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 
 `prompt_layout`、`api`、`tool_protocol`、`pack`、`planner_think`、
 `classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、
-`openrouter_provider`、`classifier_disable_thinking`、`extends` は受け付けるキーですが、
+`openrouter_provider`、`classifier_disable_thinking`、`compatible_reasoning_replay`、
+`extends` は受け付けるキーですが、
 この完全性判定には**含まれません**。優先度の高い preset が
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 23 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 24 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
 
 ### 分類器の思考を無効化する
 
@@ -224,6 +226,26 @@ LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設
 サーバーでは通常どおり HTTP 200 で成功し、接続先の endpoint がこの field を HTTP 400 で拒否
 した場合に限り、その Classifier の POST 1 件が通常の非リトライのプロバイダエラーとして失敗し、
 CommandAgent はこの field を外して再送しません。
+
+### compatible の reasoning を再送する
+
+`compatible_reasoning_replay` は、`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` 環境変数
+（Issue #1103）と同じ切り替えを preset ごとに宣言する opt-in です。これにより、思考あり
+モデル向けの推奨設定を `[preset.*]` の中だけで完結できます。`true` のとき、generic
+`openai-compatible`（`api = "chat_completions"`）の役割が provider 自身の reasoning
+ブロックを記録し、後のリクエストで変更せずに再送します（非ストリーミングと
+`stream = "on"` の SSE の両方）。少なくとも 1 つの `openai-compatible` 役割を要求し、
+無い場合は構成エラーです。既定は `false` です。
+
+優先順位は固定です。`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` は、完全な空文字列以外の
+値が設定されていれば勝ちます。偽の値（`0`、`false`、`off`、`no`）も、空白だけや非 UTF-8 の
+バイトも同様で、いずれも off として解釈されます。未設定または完全な空文字列のときだけ
+preset の宣言が決め、どちらも無ければ off です。したがって環境変数の未知の値はエラーでは
+なく off です。**preset** の不正な値（クォート文字列、数値、その他の boolean でない TOML の
+形）は構成エラーで、値をエコーしません。off のときはリクエスト本文とイベントが従来と
+バイト完全一致し、`--doctor` と `/status` は実際に効くかどうか、出どころ（`env`、
+`preset:<name>`、`default`）、および明示した要求が効かない理由（`openai-compatible` の
+役割が無い、Responses API）を、思考の本文を出さずに報告します。
 
 ## トップレベルキー
 

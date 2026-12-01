@@ -371,6 +371,10 @@ pub fn render_status_card(config: &Config) -> String {
             stream_label(config.stream),
             config.field_sources.stream
         ),
+        format!(
+            "- Compatible reasoning replay: {}",
+            compatible_replay_label(config)
+        ),
     ]);
     lines.join("\n")
 }
@@ -1104,6 +1108,16 @@ fn stream_label(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
 }
 
+/// The effective replay setting and its source. An explicit request the
+/// configuration cannot honour is shown as off with the reason.
+fn compatible_replay_label(config: &Config) -> String {
+    let effective = crate::config::compatible_reasoning_replay::effective(config);
+    match effective.reason {
+        Some(reason) => format!("off ({}; not applied: {reason})", effective.source),
+        None => format!("{} ({})", stream_label(effective.enabled), effective.source),
+    }
+}
+
 fn tool_start_label(event: &Value) -> String {
     let name = text(event, "name").unwrap_or_else(|| "tool".to_string());
     let Some(summary) = event.get("arguments") else {
@@ -1638,6 +1652,10 @@ mod tests {
             narration: "preset:local".to_string(),
             footer: "preset:local".to_string(),
             stream: "default:repl".to_string(),
+            compatible_reasoning_replay: crate::config::compatible_reasoning_replay::Resolved {
+                enabled: true,
+                source: "preset:local".to_string(),
+            },
             run_budget: None,
         };
         let config = Config {
@@ -1750,6 +1768,12 @@ mod tests {
         assert!(card.contains("- Profile: nextjs (preset:local)"), "{card}");
         assert!(card.contains("- Footer: off (preset:local)"), "{card}");
         assert!(card.contains("- Streaming: off (default:repl)"), "{card}");
+        assert!(
+            card.contains(
+                "- Compatible reasoning replay: off (preset:local; not applied: no openai-compatible role)"
+            ),
+            "{card}"
+        );
         assert!(card.contains("- Inference: explicit"), "{card}");
         assert!(card.contains("- Port: 4000 (goal)"), "{card}");
         assert!(
