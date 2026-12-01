@@ -280,6 +280,52 @@ upstream 自身の申告で独立した証明ではなく、公開 schema では
 transport 名から補完することはなく、provider 名だけで fp4 などの variant が使われたことは証明
 できません。routing を指定しなければ、request と event は従来のままです。
 
+### オンデマンド vLLM / CommandInfer
+
+vLLM サーバーや [CommandInfer](https://github.com/Kewton/CommandInfer) のような
+オンデマンド起動の backend は OpenAI 互換 endpoint を公開するため、起動するサーバーに
+追従する preset を 1 つ用意できます。endpoint、model、budget は `${ENV}` 参照にし、
+key は値ではなく変数名だけを書きます。
+
+```toml
+[preset.vllm_on_demand]
+provider = "openai-compatible"
+base_url = "${VLLM_BASE_URL}"
+model = "${VLLM_SERVED_MODEL}"
+context_budget = "${VLLM_CONTEXT_BUDGET}"
+api_key_env = "VLLM_API_KEY"
+chat_timeout_secs = 300
+tool_protocol = "native"
+```
+
+```bash
+export VLLM_BASE_URL="<vllm-base-url>"
+export VLLM_SERVED_MODEL="<served-model-name>"
+export VLLM_CONTEXT_BUDGET="<context-budget>"
+commandagent --preset vllm_on_demand --doctor
+```
+
+server が認証を要求する場合は `VLLM_API_KEY` をプロセス環境に設定し、認証なしの
+server では `api_key_env` を省略してください。変数名だけを書いて値がないと `--doctor` は
+key check の失敗を報告します。preset が保持するのは変数名だけで、key の値は保存しません。
+
+- `model` は Hugging Face の repo ID そのものではなく、vLLM の `--served-model-name` に
+  合わせます。サーバーが公開していない repo ID は `/v1/models` に現れず、`--doctor` は
+  absent として報告します。
+- `context_budget` はサーバーの `--max-model-len` より小さくし、output token の余白を
+  残します。CommandAgent の既定値は `65536` で、単一 GPU の `max_model_len` を超えることが
+  あります。上の preset では明示的に設定します。
+- `chat_timeout_secs` の remote の既定値は `180` です。重い生成 turn では `300`〜`600` などへ
+  上げてください。`openai-compatible` は remote provider に解決されるため、loopback の
+  base URL でもこの既定値が適用されます。
+- thinking model を vLLM の `--reasoning-parser` で動かすときは、
+  `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` で opt in すると、tool loop をまたいで
+  reasoning を replay します（Chat Completions のみ、既定は off）。server や model が
+  structured tool call を安定して実装しない場合は `--tool-protocol text` を fallback として
+  使ってください。
+- 変更を伴う task の前に `commandagent --doctor` を実行してください。`/v1/models` を呼び、
+  endpoint に到達できるか、設定した `model` が見えるかを報告します。
+
 ## Ollama のホストとモデル
 
 Ollama には実行中の HTTP サーバーとローカルで利用可能なモデルが必要です。既定アドレスへの
