@@ -1,0 +1,171 @@
+"""Black-box cases for scripts/check-issue-worktree.sh (Issue #1069).
+
+Each case builds a throwaway Git repository, points HOME at another throwaway
+directory (so the user-level ``.cargo/config.toml`` rule is exercised without
+the host's), and runs the script as a child. The ``--commandmate`` launcher is a
+fake shell script; the real CommandMate is never invoked.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "check-issue-worktree.sh"
+
+
+def run_git(worktree: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(worktree), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def make_worktree(
+    base: Path,
+    *,
+    cargo_config: bool = True,
+    worker_skill: bool = True,
+    name: str = "CommandAgent-issue-1069-case",
+) -> Path:
+    worktree = base / name
+    worktree.mkdir()
+    (worktree / ".gitignore").write_text("/.cargo/config.toml\n", encoding="utf-8")
+    if worker_skill:
+        skill = worktree / ".claude/skills/cmate-worker-development/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("# cmate-worker-development\n", encoding="utf-8")
+    if cargo_config:
+        target = base / "cargo-target" / name
+        config = worktree / ".cargo/config.toml"
+        config.parent.mkdir()
+        config.write_text(f'[build]\ntarget-dir = "{target}"\n', encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(worktree)], check=True)
+    run_git(worktree, "config", "user.email", "worker@example.invalid")
+    run_git(worktree, "config", "user.name", "Worker")
+    run_git(worktree, "add", "-A")
+    run_git(worktree, "commit", "-q", "-m", "fixture")
+    return worktree
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> dict[str, str]:
+    home = tmp_path / "home"
+    home.mkdir()
+    environment = dict(os.environ)
+    environment["HOME"] = str(home)
+    environment.pop("CARGO_HOME", None)
+    return environment
+
+
+def fake_launcher(path: Path, log: Path, exit_code: int) -> Path:
+    path.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$*" >> "{log}"\n'
+        f"exit {exit_code}\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def run_script(
+    worktree: Path, env: dict[str, str], *extra: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(SCRIPT), str(worktree), *extra],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def assert_only(result: subprocess.CompletedProcess[str], missing: str) -> None:
+    assert result.returncode != 0, result.stderr
+    assert result.stdout.split() == [missing]
+
+
+def test_all_present_exits_zero(tmp_path: Path, env: dict[str, str]) -> None:
+    worktree = make_worktree(tmp_path)
+
+    result = run_script(worktree, env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_missing_cargo_config_is_named(tmp_path: Path, env: dict[str, str]) -> None:
+    worktree = make_worktree(tmp_path, cargo_config=False)
+
+    assert_only(run_script(worktree, env), "cargo-config")
+
+
+def test_missing_worker_skill_is_named(tmp_path: Path, env: dict[str, str]) -> None:
+    worktree = make_worktree(tmp_path, worker_skill=False)
+
+    assert_only(run_script(worktree, env), "worker-skill")
+
+
+def test_dirty_worktree_is_named(tmp_path: Path, env: dict[str, str]) -> None:
+    worktree = make_worktree(tmp_path)
+    (worktree / "uncommitted.txt").write_text("dirty\n", encoding="utf-8")
+
+    assert_only(run_script(worktree, env), "clean")
+
+
+def test_user_level_cargo_config_is_named(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    home_config = Path(env["HOME"]) / ".cargo" / "config.toml"
+    home_config.parent.mkdir()
+    home_config.write_text('[build]\ntarget-dir = "/tmp/elsewhere"\n', encoding="utf-8")
+
+    assert_only(run_script(worktree, env), "cargo-config")
+
+
+def test_fake_launcher_receives_skill_status(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    log = tmp_path / "launcher.log"
+    launcher = fake_launcher(tmp_path / "fake-commandmate", log, 0)
+
+    result = run_script(
+        worktree,
+        env,
+        "--commandmate",
+        str(launcher),
+        "--worktree-id",
+        "worktree-id-1",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "skill status cmate-worker-development --worktree worktree-id-1"
+    ]
+
+
+def test_launcher_failure_names_worker_skill(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    log = tmp_path / "launcher.log"
+    launcher = fake_launcher(tmp_path / "fake-commandmate", log, 1)
+
+    result = run_script(
+        worktree,
+        env,
+        "--commandmate",
+        str(launcher),
+        "--worktree-id",
+        "worktree-id-1",
+    )
+
+    assert_only(result, "worker-skill")
