@@ -371,6 +371,11 @@ pub fn render_status_card(config: &Config) -> String {
             stream_label(config.stream),
             config.field_sources.stream
         ),
+        format!(
+            "- Compatible reasoning replay: {} ({})",
+            stream_label(config.field_sources.compatible_reasoning_replay.enabled),
+            config.field_sources.compatible_reasoning_replay.source
+        ),
     ]);
     lines.join("\n")
 }
@@ -1638,6 +1643,10 @@ mod tests {
             narration: "preset:local".to_string(),
             footer: "preset:local".to_string(),
             stream: "default:repl".to_string(),
+            compatible_reasoning_replay: crate::config::compatible_reasoning_replay::Resolved {
+                enabled: true,
+                source: "preset:local".to_string(),
+            },
             run_budget: None,
         };
         let config = Config {
@@ -1750,6 +1759,10 @@ mod tests {
         assert!(card.contains("- Profile: nextjs (preset:local)"), "{card}");
         assert!(card.contains("- Footer: off (preset:local)"), "{card}");
         assert!(card.contains("- Streaming: off (default:repl)"), "{card}");
+        assert!(
+            card.contains("- Compatible reasoning replay: on (preset:local)"),
+            "{card}"
+        );
         assert!(card.contains("- Inference: explicit"), "{card}");
         assert!(card.contains("- Port: 4000 (goal)"), "{card}");
         assert!(

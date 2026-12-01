@@ -45,9 +45,17 @@ pub(crate) const KNOWN_TYPES: [&str; 2] = ["reasoning.text", "reasoning.encrypte
 /// The classification recorded for a block type this module does not know.
 pub(crate) const UNKNOWN_TYPE: &str = "unknown";
 
-/// Whether replay is enabled for this process by the opt-in setting.
-pub(crate) fn enabled_from_process_env() -> bool {
-    parse(std::env::var_os(REPLAY_ENV).as_deref())
+/// The opt-in the process environment declares, or `None` when the variable is
+/// unset or empty. A non-empty value is an explicit choice even when it parses
+/// as off, so it wins over a preset declaration (Issue #1171).
+pub(crate) fn env_override() -> Option<bool> {
+    env_override_from(std::env::var_os(REPLAY_ENV).as_deref())
+}
+
+/// [`env_override`] on a raw value, without reading the environment.
+pub(crate) fn env_override_from(raw: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let text = raw?.to_str()?;
+    (!text.trim().is_empty()).then(|| parse(raw))
 }
 
 /// The value rule of [`REPLAY_ENV`], without reading the environment.

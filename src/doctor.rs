@@ -419,7 +419,36 @@ fn add_resolved_configuration_checks(checks: &mut Vec<DoctorCheck>, config: &Con
         config.ollama_think,
     ));
     checks.push(compatible_effort::compatible_reasoning_effort_check(config));
+    if let Some(check) = compatible_reasoning_replay_check(config) {
+        checks.push(check);
+    }
     checks.push(openrouter_routing::routing_check(config));
+}
+
+/// `compatible_reasoning_replay`: whether reasoning replay is on and where the
+/// decision came from (`env`, `preset:<name>`, or `default`). Never shows
+/// reasoning text. Only emitted when an `openai-compatible` role exists, so a
+/// configuration that cannot replay keeps its prior doctor output byte for byte.
+fn compatible_reasoning_replay_check(config: &Config) -> Option<DoctorCheck> {
+    config.openai_compatible.as_ref()?;
+    let resolved = &config.field_sources.compatible_reasoning_replay;
+    Some(DoctorCheck::new(
+        "config.compatible_reasoning_replay",
+        "configuration",
+        "Compatible reasoning replay",
+        CheckStatus::Pass,
+        format!(
+            "{} (source={})",
+            if resolved.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            resolved.source
+        ),
+        None,
+        json!({ "enabled": resolved.enabled, "source": resolved.source }),
+    ))
 }
 
 fn offline_mode_check(enabled: bool) -> DoctorCheck {
@@ -1723,6 +1752,41 @@ mod tests {
             check.message
         );
         assert!(report.render_human().contains("✗ Configuration"));
+    }
+
+    #[test]
+    fn compatible_reasoning_replay_check_reports_enabled_and_source() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
+        std::fs::write(
+            dir.path().join(".commandagent/config.toml"),
+            "[preset.thinking]\nprovider = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:9/v1\"\ncompatible_reasoning_replay = true\n",
+        )
+        .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let state_dir = dir.path().join("state").to_string_lossy().into_owned();
+        let cli = <Cli as clap::Parser>::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--state-dir",
+            &state_dir,
+            "--preset",
+            "thinking",
+            "--model",
+            "m-1",
+        ]);
+        let config = Config::from_cli(cli).unwrap();
+        let check = compatible_reasoning_replay_check(&config).expect("a replay check");
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(check.details["enabled"], true);
+        assert_eq!(check.details["source"], "preset:thinking");
+        assert!(check.message.contains("enabled"), "{}", check.message);
+        assert!(
+            check.message.contains("preset:thinking"),
+            "{}",
+            check.message
+        );
     }
 
     #[test]

@@ -303,6 +303,7 @@ pub(super) fn merge_inherited_preset(target: &mut PresetConfig, source: &PresetC
         &mut target.classifier_disable_thinking,
         &source.classifier_disable_thinking,
     );
+    super::compatible_reasoning_replay::merge_inherited(target, source);
 }
 
 pub(super) fn merge_preset_field<T: Clone>(
@@ -463,6 +464,9 @@ pub(super) fn parse_preset_key(
             super::openrouter_routing::parse_into(preset, path, line_no, &full_key, value, source)?
         }
         "classifier_disable_thinking" => super::compatible_classifier_thinking::parse_into(
+            preset, path, line_no, &full_key, value, source,
+        )?,
+        "compatible_reasoning_replay" => super::compatible_reasoning_replay::parse_into(
             preset, path, line_no, &full_key, value, source,
         )?,
         _ => unreachable!("SUPPORTED_PRESET_KEYS contains unhandled key '{key}'"),

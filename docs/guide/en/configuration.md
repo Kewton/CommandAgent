@@ -65,7 +65,7 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 23 current
+Select a preset with `--preset <name>`. A preset section accepts all 24 current
 keys below. String/enumeration values must be double-quoted; numeric values are
 unquoted integers.
 
@@ -94,6 +94,7 @@ unquoted integers.
 | `plan_preset` | `"none"` or `"profile"` | top-level/computed planner value |
 | `openrouter_provider` | one-line inline table with only `only`, `order` (provider slug arrays), and `allow_fallbacks` (boolean), sent as the `provider` object by `openai-compatible` roles; for example with `api = "chat_completions"`, `{ only = ["open-inference/fp4"], allow_fallbacks = false }`; `{}` clears an inherited table (see [Providers](providers.md)) | no routing |
 | `classifier_disable_thinking` | `true` or `false`; when `true`, the generic `openai-compatible` Classifier role adds `"chat_template_kwargs": {"enable_thinking": false}` to its Chat Completions body and sends no `reasoning_effort`, so a thinking model can answer within the 64-token classifier cap; requires at least one `openai-compatible` role and is never sent to `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, or the Responses API | `false` |
+| `compatible_reasoning_replay` | `true` or `false`; when `true`, generic `openai-compatible` roles replay the provider's own reasoning blocks on every later request (non-streaming and `stream = "on"` SSE); requires at least one `openai-compatible` role; a non-empty `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` wins over it | `false` |
 
 `extends` performs single inheritance. The child wins for every field it
 defines, while missing fields come from the parent. Parents may themselves
@@ -174,14 +175,15 @@ Preset merging stops early once these 11 fields are present: `model`,
 
 `prompt_layout`, `api`, `tool_protocol`, `pack`, `planner_think`,
 `classifier_model`, `classifier_provider`, `base_url`, `api_key_env`,
-`openrouter_provider`, `classifier_disable_thinking`, and `extends` are
+`openrouter_provider`, `classifier_disable_thinking`, `compatible_reasoning_replay`,
+and `extends` are
 accepted but are **not** part
 of that completeness test. If a
 higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 23 accepted keys are the same as
+lower layer to be visited. Do not assume the 24 accepted keys are the same as
 the 11-key early-stop condition.
 
 ### Disabling thinking for the classifier
@@ -205,6 +207,26 @@ HTTP 400, so the default is off. Against a server that accepts the field the
 request succeeds normally (HTTP 200); only when the connected endpoint rejects
 it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
 non-retryable provider error, and CommandAgent does not resend without the field.
+
+### Replaying compatible reasoning
+
+`compatible_reasoning_replay` is a per-preset opt-in for the same switch the
+`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` process environment variable provides
+(Issue #1103), so a thinking model's recommended settings can live entirely in
+`[preset.*]`. When `true`, generic `openai-compatible` (`api = "chat_completions"`)
+roles record the provider's own reasoning blocks and send them back unchanged on
+every later request, in both non-streaming and `stream = "on"` SSE modes; it
+requires at least one `openai-compatible` role and is a configuration error
+otherwise. The default is `false`.
+
+Precedence is fixed: a non-empty `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` value
+wins, including a false value (`0`, `false`, `off`, `no`); when that variable is
+unset or empty the preset declaration decides; when neither exists the setting is
+off. With it off, the request body and events stay byte-identical to before, and
+`--doctor` and `/status` report whether it is on and its source (`env`,
+`preset:<name>`, or `default`) without ever printing reasoning text. An invalid
+value (a quoted string, a number, or any other shape) fails configuration
+resolution without echoing the value.
 
 ## Top-level keys
 
