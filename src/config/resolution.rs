@@ -7,6 +7,7 @@
 
 use anyhow::bail;
 
+use super::num_predict::parse_into as parse_num_predict_into;
 use super::{
     DEFAULT_MODEL, OllamaThink, OpenAiApi, OpenAiCompatibleConfig, PresetConfig, Provider,
     ProviderCliOptions, ProviderSelection, SUPPORTED_PRESET_KEYS, Sourced, ToolProtocol,
@@ -292,6 +293,7 @@ pub(super) fn merge_inherited_preset(target: &mut PresetConfig, source: &PresetC
     merge_preset_field(&mut target.classifier_provider, &source.classifier_provider);
     merge_preset_field(&mut target.context_budget, &source.context_budget);
     merge_preset_field(&mut target.chat_timeout_secs, &source.chat_timeout_secs);
+    merge_preset_field(&mut target.num_predict, &source.num_predict);
     merge_preset_field(&mut target.prompt_layout, &source.prompt_layout);
     merge_preset_field(&mut target.plan_preset, &source.plan_preset);
     merge_preset_field(&mut target.profile, &source.profile);
@@ -424,6 +426,7 @@ pub(super) fn parse_preset_key(
                 source,
             ))
         }
+        "num_predict" => parse_num_predict_into(preset, path, line_no, &full_key, value, source)?,
         "profile" => {
             preset.profile = Some(sourced(
                 parse_string_value(path, line_no, &full_key, value)?,

@@ -1281,7 +1281,6 @@ const CLAP_DEFAULTS: &[(&str, &str)] = &[
     ("--sandbox", "auto"),
     ("--ollama-host", "http://localhost:11434"),
     ("--lm-studio-host", "http://localhost:1234"),
-    ("--num-predict", "8192"),
     ("--max-iterations", "12"),
     ("--recovery-plan-auto-runs", "0"),
     ("--chat-retries", "1"),
@@ -1396,8 +1395,8 @@ fn clap_default_values_match_pinned_table_and_bilingual_references() {
         .collect::<BTreeMap<_, _>>();
     assert_eq!(
         pinned.len(),
-        8,
-        "the Clap default table is pinned at 8 rows"
+        7,
+        "the Clap default table is pinned at 7 rows"
     );
     assert_eq!(
         clap_defaults, pinned,

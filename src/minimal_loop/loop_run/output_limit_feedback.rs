@@ -67,7 +67,7 @@ use crate::providers::{
 use crate::state::ConversationMessage;
 use crate::tools::registry::ToolSpec;
 
-const PROMPT_VERSION: u64 = 1;
+const PROMPT_VERSION: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -99,14 +99,17 @@ struct Observation {
     reasoning_tokens: Option<u64>,
 }
 
-/// The fixed sentence (prompt version 1) for one observation.
+/// The fixed sentence (prompt version 2) for one observation. Version 2 asks
+/// for a short reasoning turn and a split write: one small part (the first
+/// skeleton or one module) in a single tool call now, the rest over several
+/// turns, instead of the whole file at once.
 fn guidance(observation: &Observation) -> String {
     let what = match observation.kind {
         Kind::NoToolCall => "before any tool call arrived",
         Kind::ToolArgumentsTruncated => "and its tool call arguments were cut off",
     };
     format!(
-        "Your previous response reached the output limit ({} tokens) {what}. Keep your reasoning short, start your next response with one tool call, and write a large file in smaller parts.",
+        "Your previous response reached the output limit ({} tokens) {what}. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.",
         observation.num_predict
     )
 }

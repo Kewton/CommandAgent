@@ -376,6 +376,13 @@ pub fn render_status_card(config: &Config) -> String {
             compatible_replay_label(config)
         ),
     ]);
+    // The resolved output limit and its source. Appending keeps every earlier
+    // line, including the pinned `Context budget`/`Profile` neighbors, where it
+    // was.
+    lines.push(format!(
+        "- Output token limit: {} ({})",
+        config.num_predict, config.field_sources.num_predict
+    ));
     lines.join("\n")
 }
 
@@ -1646,6 +1653,7 @@ mod tests {
             classifier_provider: "default:planner".to_string(),
             context_budget: "flag".to_string(),
             chat_timeout_secs: "preset:local".to_string(),
+            num_predict: "flag".to_string(),
             prompt_layout: "default".to_string(),
             plan_preset: "default".to_string(),
             profile: "preset:local".to_string(),
@@ -1765,6 +1773,7 @@ mod tests {
         );
         assert!(card.contains("- Timeout: 77s (preset:local)"), "{card}");
         assert!(card.contains("- Context budget: 999 (flag)"), "{card}");
+        assert!(card.contains("- Output token limit: 100 (flag)"), "{card}");
         assert!(card.contains("- Profile: nextjs (preset:local)"), "{card}");
         assert!(card.contains("- Footer: off (preset:local)"), "{card}");
         assert!(card.contains("- Streaming: off (default:repl)"), "{card}");

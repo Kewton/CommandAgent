@@ -15,10 +15,13 @@ use crate::planner::profile::{ProfileInference, infer_profile, resolve_profile_r
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
 mod env_deferral;
+mod num_predict;
 pub mod openrouter_routing;
+mod preset_keys;
 mod resolution;
 mod toml_comment;
 mod validation;
+pub use preset_keys::SUPPORTED_PRESET_KEYS;
 use resolution::{
     ProviderResolution, load_named_preset, merge_preset, preset_missing_keys, resolve_named_preset,
     resolve_providers,
@@ -28,32 +31,6 @@ pub const LOCAL_PROVIDER_CHAT_TIMEOUT_SECS: u64 = 600;
 pub const REMOTE_PROVIDER_CHAT_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_CONTEXT_BUDGET: usize = 65_536;
 pub const DEFAULT_MODEL: &str = "qwen3.6:27b-coding-nvfp4";
-pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
-    "extends",
-    "pack",
-    "model",
-    "provider",
-    "base_url",
-    "api_key_env",
-    "api",
-    "tool_protocol",
-    "planner_model",
-    "planner_provider",
-    "planner_think",
-    "classifier_model",
-    "classifier_provider",
-    "context_budget",
-    "chat_timeout_secs",
-    "profile",
-    "narration",
-    "footer",
-    "stream",
-    "prompt_layout",
-    "plan_preset",
-    "openrouter_provider",
-    "classifier_disable_thinking",
-    "compatible_reasoning_replay",
-];
 pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "extension_root",
     "narration",
@@ -474,6 +451,7 @@ pub struct ConfigFieldSources {
     pub classifier_provider: String,
     pub context_budget: String,
     pub chat_timeout_secs: String,
+    pub num_predict: String,
     pub prompt_layout: String,
     pub plan_preset: String,
     pub profile: String,
@@ -496,6 +474,7 @@ impl Default for ConfigFieldSources {
             classifier_provider: "default".to_string(),
             context_budget: "default".to_string(),
             chat_timeout_secs: "default".to_string(),
+            num_predict: "default".to_string(),
             prompt_layout: "default".to_string(),
             plan_preset: "default".to_string(),
             profile: "default".to_string(),
@@ -538,6 +517,7 @@ struct PresetConfig {
     classifier_provider: Option<Sourced<ProviderSelection>>,
     context_budget: Option<Sourced<usize>>,
     chat_timeout_secs: Option<Sourced<u64>>,
+    num_predict: Option<Sourced<usize>>,
     prompt_layout: Option<Sourced<PromptLayout>>,
     plan_preset: Option<Sourced<PlanPreset>>,
     profile: Option<Sourced<String>>,
@@ -741,6 +721,7 @@ impl Config {
                 classifier_provider.value,
             ),
         };
+        let num_predict = num_predict::resolve(&cli, &preset);
         let prompt_layout = cli
             .prompt_layout
             .map(|value| sourced(PromptLayout::from(value), "flag"))
@@ -848,6 +829,7 @@ impl Config {
             classifier_provider: classifier_provider.source.clone(),
             context_budget: context_budget.source.clone(),
             chat_timeout_secs: chat_timeout_source.clone(),
+            num_predict: num_predict.source.clone(),
             prompt_layout: prompt_layout.source.clone(),
             plan_preset: plan_preset.source.clone(),
             profile: profile.source.clone(),
@@ -888,7 +870,7 @@ impl Config {
             ollama_host: cli.ollama_host,
             ollama_think,
             lm_studio_host: normalize_lm_studio_host(&cli.lm_studio_host)?,
-            num_predict: cli.num_predict,
+            num_predict: num_predict.value,
             max_iterations: cli.max_iterations,
             recovery_plan_auto_runs: cli.recovery_plan_auto_runs,
             chat_timeout_secs,
