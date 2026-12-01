@@ -5054,15 +5054,18 @@ mod billed_cost_telemetry_tests {
 #[cfg(test)]
 mod stream_tests {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use super::*;
     use crate::config::Config;
+    use crate::minimal_loop::completion_obligation_review::fresh_session::{self, FreshInput};
     use crate::state::ConversationMessage;
     use crate::tools::registry::ToolRegistry;
+    use crate::tui::NOOP_UI;
 
     /// One scripted response the fake server writes for its next request.
     enum Reply {
@@ -5850,5 +5853,286 @@ mod stream_tests {
         assert!(!text.contains("provider_retry"), "{text}");
         assert!(!text.contains("provider_response"), "{text}");
         assert!(!text.contains("provider_parse_error"), "{text}");
+    }
+
+    // ---------------------------------------------------------------------
+    // Issue #1123 (3): coexistence with Issue #1142's `--stream`.
+    //
+    // A run whose client carries the SSE transport starts a `once_fresh`
+    // review. The review must stay one non-streaming POST whose body carries no
+    // `"stream"` key, follow no redirect, and write no eval event of its own.
+    // ---------------------------------------------------------------------
+
+    use crate::provider_call::{self, ProviderCallScope, ProviderChatRequest};
+    use crate::providers::client_from_config;
+
+    /// One scripted answer per accepted connection, counting the requests and
+    /// keeping each request's lowercased bytes for the body assertions.
+    struct ReviewStreamFake {
+        address: SocketAddr,
+        posts: Arc<AtomicUsize>,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ReviewStreamFake {
+        /// `redirect_to` answers a 307 to that URL; `None` answers a batch reply.
+        fn spawn(redirect_to: Option<String>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("address");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let posts = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_posts = Arc::clone(&posts);
+            let thread_requests = Arc::clone(&requests);
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .expect("read timeout");
+                    // Read the whole request (head and body) so the client sees a
+                    // complete response and closes cleanly.
+                    let mut data = Vec::new();
+                    let mut buffer = [0_u8; 8192];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => {
+                                data.extend_from_slice(&buffer[..read]);
+                                if let Some(end) =
+                                    data.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    let head =
+                                        String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                                    let length = head
+                                        .lines()
+                                        .find_map(|line| {
+                                            line.strip_prefix("content-length:").and_then(|value| {
+                                                value.trim().parse::<usize>().ok()
+                                            })
+                                        })
+                                        .unwrap_or(0);
+                                    if data.len() >= end + 4 + length {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    thread_requests
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&data).to_ascii_lowercase());
+                    thread_posts.fetch_add(1, Ordering::SeqCst);
+                    let text = match &redirect_to {
+                        Some(location) => format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        None if String::from_utf8_lossy(&data).contains("\"stream\":true") => {
+                            // A real stream send is answered with SSE so the
+                            // control call can assemble it; this proves the fake
+                            // sees the `stream` key when one is actually sent.
+                            let body = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        None => {
+                            let body = r#"{"id":"chatcmpl-review","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    };
+                    let _ = stream.write_all(text.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                address,
+                posts,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn finish(mut self) -> (usize, Vec<String>) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let posts = self.posts.load(Ordering::SeqCst);
+            let requests = self.requests.lock().unwrap().clone();
+            (posts, requests)
+        }
+    }
+
+    /// A `stream = "on"` (flag origin) config pointed at `base_url`, so
+    /// `client_from_config` builds a client carrying the SSE transport.
+    fn review_stream_config(base_url: &str, root: &Path) -> Config {
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &root.to_string_lossy(),
+            "--state-dir",
+            &root.join("state").to_string_lossy(),
+            "--model",
+            "m",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            base_url,
+            "--chat-timeout-secs",
+            "30",
+        ])
+        .expect("arguments");
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                .expect("config");
+        config.eval_events_path = Some(root.join("events.jsonl"));
+        config.stream = true;
+        config.field_sources.stream = "flag".to_string();
+        config.chat_retries = 1;
+        config
+    }
+
+    fn review_input<'a>(root: &'a Path, paths: &'a [String]) -> FreshInput<'a> {
+        FreshInput {
+            original_request: "Add a function and report the change.",
+            changed_paths: paths,
+            root,
+            successful_bash: 1,
+            successful_bash_since_edit: 0,
+        }
+    }
+
+    /// Issue #1123 (3): a stream-enabled run's `once_fresh` review is one
+    /// non-streaming POST (no `"stream"` key) that writes no eval event.
+    #[test]
+    fn a_stream_enabled_run_still_sends_one_non_streaming_review_post() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let fake = ReviewStreamFake::spawn(None);
+        let config = review_stream_config(&format!("http://{}/v1", fake.address), root.path());
+        let mut client = client_from_config(&config, false).expect("client");
+        assert!(
+            client.transport_streaming(),
+            "the run's client carries the SSE transport"
+        );
+
+        let paths = ["src/lib.rs".to_string()];
+        let input = review_input(root.path(), &paths);
+        let review = fresh_session::run(client.as_mut(), &config, &NOOP_UI, &input)
+            .expect("the review returns an advisory");
+        assert_eq!(review.provider_calls, 1);
+
+        let (posts, requests) = fake.finish();
+        assert_eq!(posts, 1, "the review must send exactly one POST");
+        let request = &requests[0];
+        assert!(
+            !request.contains("\"stream\""),
+            "the review sent a stream key: {request}"
+        );
+        // The review clone suppressed its own eval emits: nothing of the call
+        // reached events.jsonl. The sink is live (`provider_turn_duration` is
+        // written by `provider_call`, not the client), so the absence of the
+        // client-origin events is the suppression, not a missing file.
+        let events = std::fs::read_to_string(root.path().join("events.jsonl")).unwrap_or_default();
+        assert!(
+            events.contains("provider_turn_duration"),
+            "the eval sink is not live, so the absence below proves nothing: {events}"
+        );
+        assert!(
+            !events.contains("provider_request"),
+            "the review wrote a provider_request event: {events}"
+        );
+        assert!(
+            !events.contains("provider_response"),
+            "the review wrote a provider_response event: {events}"
+        );
+
+        // Control: the SAME stream-enabled client, driven by an ordinary
+        // executor call (which the transport extension streams even headless),
+        // DOES send `"stream": true`. This proves the fake observes the key when
+        // it is genuinely present, so the review's absence of it is meaningful.
+        control_stream_call_sends_the_stream_key(root.path());
+    }
+
+    /// Drives `chat_with_cancel_and_stream` with the review's stream-enabled
+    /// client and asserts the request carries `"stream": true`, so the fake is
+    /// shown to distinguish a stream send from the review's batch send.
+    fn control_stream_call_sends_the_stream_key(root: &Path) {
+        let fake = ReviewStreamFake::spawn(None);
+        let config = review_stream_config(&format!("http://{}/v1", fake.address), root);
+        let mut client = client_from_config(&config, false).expect("client");
+        assert!(client.transport_streaming());
+        let messages = [ConversationMessage::user("hi")];
+        let outcome = provider_call::chat_with_cancel_and_stream(
+            client.as_mut(),
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: "m",
+                messages: &messages,
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |_| Ok(()),
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result.err());
+        let (posts, requests) = fake.finish();
+        assert_eq!(posts, 1, "the control call sends one POST");
+        assert!(
+            requests[0].contains("\"stream\":true"),
+            "the control call's client did not stream: {}",
+            requests[0]
+        );
+    }
+
+    /// Issue #1123 (3): a stream-enabled run's review follows no redirect, so
+    /// the 307 target is never contacted.
+    #[test]
+    fn a_stream_enabled_review_does_not_follow_a_redirect() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let target = TcpListener::bind("127.0.0.1:0").expect("target");
+        target.set_nonblocking(true).expect("nonblocking target");
+        let location = format!(
+            "http://{}/v1/chat/completions",
+            target.local_addr().unwrap()
+        );
+        let fake = ReviewStreamFake::spawn(Some(location));
+        let config = review_stream_config(&format!("http://{}/v1", fake.address), root.path());
+        let mut client = client_from_config(&config, false).expect("client");
+        assert!(client.transport_streaming());
+
+        let paths = ["src/lib.rs".to_string()];
+        let input = review_input(root.path(), &paths);
+        // A 307 is terminal for the one-shot client: the review returns an
+        // unverified advisory rather than retrying or following it.
+        let review = fresh_session::run(client.as_mut(), &config, &NOOP_UI, &input)
+            .expect("the review returns an advisory");
+        assert!(review.unverified, "{review:?}");
+
+        let (posts, _) = fake.finish();
+        assert_eq!(posts, 1, "the review posted once to the original");
+        // The redirect target saw no connection at all.
+        assert!(target.accept().is_err(), "the review followed the redirect");
     }
 }

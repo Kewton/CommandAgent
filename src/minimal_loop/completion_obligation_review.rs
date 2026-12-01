@@ -43,7 +43,7 @@ use crate::config::Config;
 use crate::eval_events;
 use crate::planner::profile_descriptor::GENERIC_PROFILE_ID;
 
-mod fresh_session;
+pub(crate) mod fresh_session;
 
 /// The opt-in environment variable. It has no `ANVIL_*` legacy name.
 pub(crate) const ENV_NAME: &str = "COMMANDAGENT_COMPLETION_OBLIGATION_REVIEW";

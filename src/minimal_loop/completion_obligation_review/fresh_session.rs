@@ -343,17 +343,26 @@ fn assemble_request(input: &FreshInput<'_>, scrub: Option<&RedactionContext>) ->
     if listed == 0 && fits(&format!("{head}- (none)\n")) {
         head.push_str("- (none)\n");
     }
-    head.push_str("\n変更したファイルの抜粋:\n");
-    for path in input.changed_paths.iter().take(MAX_CHANGED_FILES) {
-        if is_sensitive(input.root, path) {
-            continue;
-        }
-        if let Some(excerpt) = changed_excerpt(input.root, path, scrub) {
-            let block = format!("--- {path}\n{excerpt}\n");
-            if !fits(&format!("{head}{block}")) {
-                break;
+    // Issue #1123 (2): the excerpt heading is part of the budget, checked before
+    // the path list is allowed to spend it. `fits` already reserves the tail, so
+    // the heading only goes in when it fits beside the tail; if it does not, the
+    // heading is absent and no excerpt is added. Listing the excerpts first and
+    // appending the heading afterwards left the heading outside the budget and
+    // cut the tail.
+    let heading = "\n変更したファイルの抜粋:\n";
+    if fits(&format!("{head}{heading}")) {
+        head.push_str(heading);
+        for path in input.changed_paths.iter().take(MAX_CHANGED_FILES) {
+            if is_sensitive(input.root, path) {
+                continue;
             }
-            head.push_str(&block);
+            if let Some(excerpt) = changed_excerpt(input.root, path, scrub) {
+                let block = format!("--- {path}\n{excerpt}\n");
+                if !fits(&format!("{head}{block}")) {
+                    break;
+                }
+                head.push_str(&block);
+            }
         }
     }
     head.push_str(&suffix);
@@ -799,5 +808,171 @@ mod tests {
         let mut out = unit.repeat(length / unit.len() + 1);
         out.truncate(length);
         out
+    }
+
+    /// The fixed instruction's closing sentence; the request must end with it.
+    const INSTRUCTION_END: &str = "助言だけを返してください。";
+    /// The excerpt heading (36 bytes), budgeted since Issue #1123 (2).
+    const EXCERPT_HEADING: &str = "\n変更したファイルの抜粋:\n";
+
+    /// The bytes of the request before the changed-path list, for a fixed
+    /// `original_request`: the marker, the intro, the request label, and the
+    /// request itself (none of which any test here varies).
+    fn request_prefix_bytes(original_request: &str) -> usize {
+        let input = FreshInput {
+            original_request,
+            changed_paths: &[],
+            root: std::path::Path::new("/nonexistent"),
+            successful_bash: 0,
+            successful_bash_since_edit: 0,
+        };
+        // An empty path list still writes the path heading, the `- (none)` entry,
+        // the excerpt heading, and the tail; subtract those to isolate the prefix.
+        let text = assemble_request(&input, None);
+        text.len()
+            - "\n\n変更したファイル:\n- (none)\n".len()
+            - EXCERPT_HEADING.len()
+            - tail_bytes(0, 0)
+    }
+
+    /// The POST-scrub byte length of the observed-command summary plus the fixed
+    /// instruction, for the given counts and no scrub.
+    fn tail_bytes(successful_bash: usize, since_edit: usize) -> usize {
+        let summary = format!(
+            "\n観測した成功したコマンドの要約: 成功した Bash は {successful_bash} 件、最後に成功した編集以降は {since_edit} 件です。コマンドの本文は控えません。\n"
+        );
+        let instruction = "\nこの session で使えるのは Read だけです。Bash・build・test・workspace の script・書き込みは許されていないので、確かめられなかった点は「確かめていない」と明記してください。矛盾を観測した場合だけ、その根拠と再現手順を短く述べてください。助言だけを返してください。";
+        summary.len() + instruction.len()
+    }
+
+    /// 22 existing relative paths, each exactly `path_len` bytes, created under
+    /// `root`. Each path is split into components no longer than 255 bytes (the
+    /// NAME_MAX every supported filesystem holds), so the files really exist and
+    /// could be read, even though this budget leaves no room for an excerpt.
+    fn create_real_paths(root: &std::path::Path, path_len: usize) -> Vec<String> {
+        const DIRS: usize = 4;
+        const DIR_LEN: usize = 139;
+        let name_len = path_len - DIRS * (DIR_LEN + 1);
+        assert!(name_len > 3 && name_len <= 255, "name length {name_len}");
+        let dirs: Vec<String> = (0..DIRS)
+            .map(|index| format!("d{index}{}", "a".repeat(DIR_LEN - 2)))
+            .collect();
+        let mut dir = root.to_path_buf();
+        for part in &dirs {
+            dir.push(part);
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        (0..22)
+            .map(|index| {
+                let name = format!("f{index:02}{}", "z".repeat(name_len - 3));
+                std::fs::write(dir.join(&name), "x\n").unwrap();
+                let mut parts = dirs.clone();
+                parts.push(name);
+                parts.join("/")
+            })
+            .collect()
+    }
+
+    /// The per-entry byte budget for 22 entries that fill the request, with the
+    /// given slack left unspent. `MAX - prefix - path heading - tail - slack`,
+    /// split over 22 entries.
+    fn entry_len(prefix: usize, path_heading: usize, slack: usize) -> usize {
+        (MAX_REQUEST_BYTES - prefix - path_heading - tail_bytes(4, 2) - slack) / 22
+    }
+
+    /// Issue #1123 (i): 22 real, existing relative paths whose entries exhaust
+    /// the list budget, so the request is within 16 KiB and both the Bash
+    /// summary and the fixed instruction's tail remain — with and without a
+    /// scrub in effect. The entries leave only 9 bytes of slack, less than the
+    /// 36-byte excerpt heading.
+    ///
+    /// On the pre-fix tree (e34e8a32) the heading was appended after the list and
+    /// outside the budget, pushing the request 27 bytes past 16 KiB; the final
+    /// UTF-8 cut then removed the end of the instruction. On this tree the
+    /// heading does not fit and is dropped, so the tail survives intact.
+    #[test]
+    fn a_full_path_list_keeps_the_summary_and_the_instruction() {
+        const PREFIX: usize = 185;
+        const PATH_HEADING: usize = 28;
+        const SLACK: usize = 9;
+        let original_request = "Review the changed files.";
+        assert_eq!(
+            request_prefix_bytes(original_request),
+            PREFIX,
+            "the prefix the arithmetic assumes moved"
+        );
+        let repo = scratch_dir("issue-1123-full-path-list");
+        // Each entry is `- ` + the path + `\n`; the path fills the per-entry
+        // budget minus those 3 decoration bytes.
+        let paths = create_real_paths(&repo, entry_len(PREFIX, PATH_HEADING, SLACK) - 3);
+        let input = FreshInput {
+            original_request,
+            changed_paths: &paths,
+            root: &repo,
+            successful_bash: 4,
+            successful_bash_since_edit: 2,
+        };
+        // A registered value the request never contains: a scrub context is
+        // active, yet it cannot lengthen this input, so the same holds.
+        let mut catalog = crate::sensitive_data::SecretCatalog::default();
+        catalog.register("not-present-anywhere");
+        let scrub = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+        for (case, text) in [
+            ("no scrub", assemble_request(&input, None)),
+            ("scrub on", assemble_request(&input, Some(&scrub))),
+        ] {
+            assert!(text.len() <= MAX_REQUEST_BYTES, "{case}: the cap is kept");
+            assert!(
+                text.contains("成功した Bash は 4 件"),
+                "{case}: the summary was cut: {}",
+                &text[text.len().saturating_sub(200)..]
+            );
+            assert!(
+                text.contains("最後に成功した編集以降は 2 件"),
+                "{case}: the summary was cut"
+            );
+            assert!(
+                text.contains("この session で使えるのは Read だけです。"),
+                "{case}: the fixed instruction was cut"
+            );
+            assert!(
+                text.trim_end().ends_with(INSTRUCTION_END),
+                "{case}: the tail was cut: {}",
+                &text[text.len().saturating_sub(200)..]
+            );
+        }
+    }
+
+    /// Issue #1123 (ii): at the boundary the path list leaves less room than the
+    /// 36-byte excerpt heading needs (9 bytes), so the heading is not added at
+    /// all, no excerpt is attempted, and the fixed tail still ends the request.
+    #[test]
+    fn a_list_that_leaves_no_room_for_the_heading_drops_it_and_keeps_the_tail() {
+        const PREFIX: usize = 185;
+        const PATH_HEADING: usize = 28;
+        const SLACK: usize = 9;
+        let repo = scratch_dir("issue-1123-heading-drop");
+        let paths = create_real_paths(&repo, entry_len(PREFIX, PATH_HEADING, SLACK) - 3);
+        let input = FreshInput {
+            original_request: "Review the changed files.",
+            changed_paths: &paths,
+            root: &repo,
+            successful_bash: 4,
+            successful_bash_since_edit: 2,
+        };
+        let text = assemble_request(&input, None);
+        assert!(text.len() <= MAX_REQUEST_BYTES, "the cap is kept");
+        assert!(
+            !text.contains(EXCERPT_HEADING),
+            "the heading was added although the budget cannot hold it"
+        );
+        assert!(
+            text.contains("成功した Bash は 4 件"),
+            "the summary was cut"
+        );
+        assert!(
+            text.trim_end().ends_with(INSTRUCTION_END),
+            "the tail was cut"
+        );
     }
 }
