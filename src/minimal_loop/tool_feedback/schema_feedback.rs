@@ -6,6 +6,14 @@
 //! refusal's own text follows unchanged. A refusal the snippet keeps whole gets
 //! today's feedback byte for byte. The snippet, its limit and its scrub are not
 //! touched here.
+//!
+//! Issue #1183: a refusal whose violations name `wrong_type` adds one fixed
+//! sentence between its own text and the fixed last sentence, so the model is
+//! told to send values in the JSON type the schema declares and to keep an object
+//! or array nested rather than wrapped in a string. A refusal without `wrong_type`
+//! keeps today's bytes. The sentence is the token the snippet's whole-token cut
+//! drops when it must, so the summary, the stage and the counts always survive.
+//! The stored refusal, its diagnostic and the data after the marker are unchanged.
 
 use crate::state::RefusalDiagnostic;
 use crate::tools::profile_tools::ToolRefusalError;
@@ -18,6 +26,13 @@ const CUT: &str = "...";
 const REPLACEMENT: char = '?';
 const OTHER: &str = "other";
 const STAGES: &[&str] = &["received_native", "received_call", "before_execution"];
+/// Issue #1183: the one fixed sentence a `wrong_type` refusal adds, so the model
+/// is told to send each value in the JSON type the schema declares and to keep an
+/// object or array nested rather than wrapping it in a string. It names no path,
+/// no expected type and no measured type, so nothing about a particular refusal is
+/// leaked and no text is invented per refusal.
+const WRONG_TYPE_SENTENCE: &str =
+    "Send values in the JSON type the schema declares; never wrap objects or arrays in a string.";
 /// The codes the G2 validator and its raw decoder give. Any other text is
 /// shown as `other`, so a summary never repeats words it did not choose.
 const CODES: &[&str] = &[
@@ -61,6 +76,13 @@ pub(super) fn missing_read_or_schema(name: &str, error: &anyhow::Error) -> Optio
 /// would cut today's text. Cut or not is read from the snippet itself: a whole
 /// text ends with the fixed last sentence, which no scrub replaces.
 ///
+/// Issue #1183: a refusal naming `wrong_type` adds [`WRONG_TYPE_SENTENCE`] and
+/// never returns `None`. When the text still fits with the sentence, the model
+/// gets the refusal's own text and the sentence whole. Otherwise the sentence goes
+/// right after the summary, so a cut can drop the sentence and the refusal's text
+/// but never the stage, the counts or a shown violation; the marker and the data
+/// after it keep the same bytes as before.
+///
 /// The summary is built only from the host's typed diagnostic, never by reading
 /// an error's words back as a refusal (Issue #1129).
 fn schema_violation(name: &str, error: &anyhow::Error) -> Option<String> {
@@ -71,12 +93,27 @@ fn schema_violation(name: &str, error: &anyhow::Error) -> Option<String> {
     let summary = summary_of(diagnostic)?;
     let text = error.to_string();
     let today = format!("{LEAD}{name}{AFTER_NAME}{text}. {LAST_SENTENCE}");
-    if crate::eval_events::body_snippet_whole_tokens(&today).ends_with(LAST_SENTENCE) {
-        return None;
+    let fits_today = crate::eval_events::body_snippet_whole_tokens(&today).ends_with(LAST_SENTENCE);
+    if !names_wrong_type(diagnostic) {
+        return (!fits_today)
+            .then(|| format!("{LEAD}{name}{AFTER_NAME}{summary} {text}. {LAST_SENTENCE}"));
+    }
+    let whole = format!("{LEAD}{name}{AFTER_NAME}{text}. {WRONG_TYPE_SENTENCE} {LAST_SENTENCE}");
+    if crate::eval_events::body_snippet_whole_tokens(&whole).ends_with(LAST_SENTENCE) {
+        return Some(whole);
     }
     Some(format!(
-        "{LEAD}{name}{AFTER_NAME}{summary} {text}. {LAST_SENTENCE}"
+        "{LEAD}{name}{AFTER_NAME}{summary} {WRONG_TYPE_SENTENCE} {text}. {LAST_SENTENCE}"
     ))
+}
+
+/// Whether the typed refusal names `wrong_type` at any violation, in the order it
+/// gave them. Read from the diagnostic alone, never from an error's words.
+fn names_wrong_type(diagnostic: &RefusalDiagnostic) -> bool {
+    diagnostic
+        .violations
+        .iter()
+        .any(|violation| violation.code == "wrong_type")
 }
 
 /// The short summary of a typed refusal: fixed codes and stages, the counts, and
@@ -425,5 +462,141 @@ mod tests {
         ] {
             assert_eq!(summary(&text), None, "{text}");
         }
+    }
+
+    use super::WRONG_TYPE_SENTENCE;
+
+    /// A schema refusal as the loop sees it: the message the host built and the
+    /// typed diagnostic beside it.
+    fn typed(diagnostic: RefusalDiagnostic) -> anyhow::Error {
+        anyhow::Error::new(crate::tools::profile_tools::ToolRefusalError::new(
+            format!("extension_tool_rejected: `T`: {diagnostic}"),
+            Some(diagnostic),
+        ))
+    }
+
+    fn violations(codes: &[(&str, &str)]) -> RefusalDiagnostic {
+        RefusalDiagnostic::new(
+            "received_native",
+            codes
+                .iter()
+                .map(|(code, path)| RefusalViolation::new(code, (*path).to_string(), None))
+                .collect(),
+        )
+    }
+
+    /// Issue #1183: a `wrong_type` refusal the snippet keeps whole gains the fixed
+    /// sentence between its own text and the fixed last sentence, so the refusal's
+    /// marker and data reach the model unchanged.
+    #[test]
+    fn a_wrong_type_refusal_that_fits_gains_the_sentence_after_its_own_text() {
+        for codes in [
+            &[("wrong_type", "/mode")][..],
+            &[
+                ("wrong_type", "/mode"),
+                ("enum_mismatch", "/limits/retries"),
+            ][..],
+            &[
+                ("above_maximum", "/limits/retries"),
+                ("wrong_type", "/targets/0"),
+            ][..],
+        ] {
+            let diagnostic = violations(codes);
+            let feedback = schema_violation("T", &typed(diagnostic)).expect("a sentence is added");
+            assert!(feedback.contains(WRONG_TYPE_SENTENCE), "{feedback}");
+            assert!(
+                feedback.contains("profile_tool_refused: schema_violation: "),
+                "{feedback}"
+            );
+            assert!(
+                feedback.ends_with(&format!("{WRONG_TYPE_SENTENCE} {LAST_SENTENCE}")),
+                "{feedback}"
+            );
+            let snippet = crate::eval_events::body_snippet_whole_tokens(&feedback);
+            assert_eq!(snippet, feedback, "{feedback}");
+        }
+        // Only a refusal naming `wrong_type` adds it; the same shape without it stays today's.
+        let diagnostic = violations(&[("enum_mismatch", "/mode")]);
+        assert_eq!(schema_violation("T", &typed(diagnostic)), None);
+    }
+
+    /// Issue #1183: a refusal without `wrong_type` keeps today's bytes. A whole one
+    /// stays `None`, so the generic feedback stands byte for byte, and a cut one
+    /// still leads with the summary and never names the sentence.
+    #[test]
+    fn a_refusal_without_wrong_type_is_today_s_feedback_byte_for_byte() {
+        let short = violations(&[("enum_mismatch", "/mode")]);
+        assert_eq!(schema_violation("T", &typed(short)), None);
+        let long = violations(&[
+            ("unknown_key", "/alpha"),
+            ("unknown_key", "/bravo"),
+            ("unknown_key", "/charlie"),
+            ("unknown_key", "/delta"),
+            ("unknown_key", "/echo"),
+            ("unknown_key", "/foxtrot"),
+            ("unknown_key", "/golf"),
+            ("unknown_key", "/hotel"),
+        ]);
+        let feedback = schema_violation("T", &typed(long.clone())).expect("today leads with it");
+        assert!(!feedback.contains(WRONG_TYPE_SENTENCE), "{feedback}");
+        assert_eq!(
+            feedback,
+            format!(
+                "{LEAD}T{AFTER_NAME}{} {}. {LAST_SENTENCE}",
+                summary_of(&long).unwrap(),
+                typed(long.clone())
+            )
+        );
+    }
+
+    /// Issue #1183: when the snippet must cut, it cuts inside the fixed sentence.
+    /// The summary goes first, so the stage, the counts and the shown violations
+    /// survive the cut, and the sentence never displaces them.
+    #[test]
+    fn a_cut_wrong_type_refusal_keeps_the_summary_when_it_drops_the_sentence() {
+        // The name and the validator's most long pointers leave the sentence as the
+        // only part of a 500-character snippet still to cut.
+        let name = "SubmitFeedbackForTheSyntheticFixtureOfIssue1183";
+        let long = violations(&[
+            ("wrong_type", &format!("/{}", "k".repeat(120))),
+            ("wrong_type", &format!("/{}", "l".repeat(120))),
+            ("wrong_type", &format!("/{}", "m".repeat(120))),
+            ("wrong_type", &format!("/{}", "n".repeat(120))),
+            ("wrong_type", &format!("/{}", "o".repeat(120))),
+            ("wrong_type", &format!("/{}", "p".repeat(120))),
+            ("wrong_type", &format!("/{}", "q".repeat(120))),
+            ("wrong_type", &format!("/{}", "r".repeat(120))),
+        ]);
+        let feedback = schema_violation(name, &typed(long)).expect("a summary leads it");
+        let snippet = crate::eval_events::body_snippet_whole_tokens(&feedback);
+        assert!(snippet.chars().count() <= 500, "{snippet}");
+        assert!(
+            snippet.contains(
+                "schema_violation stage=received_native violations=8+ shown=3 omitted=5+:"
+            ),
+            "{snippet}"
+        );
+        // The three shown violations sit before the sentence, and all three are kept.
+        let sentence_at = feedback
+            .find(WRONG_TYPE_SENTENCE)
+            .expect("the sentence is there");
+        for token in ["/kkk", "/lll", "/mmm"] {
+            let token_at = feedback.find(token).expect(token);
+            assert!(
+                token_at < sentence_at,
+                "a shown violation must precede the sentence: {feedback}"
+            );
+            assert!(
+                snippet.contains(token),
+                "the cut dropped a shown violation: {snippet}"
+            );
+        }
+        // The cut lands inside the sentence, which is why it is the part left out.
+        let cut_at = snippet.chars().count();
+        assert!(!snippet.contains(WRONG_TYPE_SENTENCE), "{snippet}");
+        assert!(
+            cut_at > sentence_at && cut_at < sentence_at + WRONG_TYPE_SENTENCE.len(),
+            "the cut must land inside the sentence: {snippet}"
+        );
     }
 }

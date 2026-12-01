@@ -39,6 +39,10 @@ const PROCESS_TOOL_ID: &str = "feedback-propose";
 const PROCESS_TOOL: &str = "ProposeFeedback";
 const DUMMY_SECRET: &str = "fake-dummy-credential-997-not-a-real-key";
 const SNIPPET_LIMIT: usize = 500;
+/// Issue #1183: the one fixed sentence a `wrong_type` refusal adds, in the bytes
+/// the provider receives.
+const SENTENCE: &str =
+    "Send values in the JSON type the schema declares; never wrap objects or arrays in a string.";
 /// What the model was left with before #997, for a refusal too long for the snippet.
 const LOST: &str = "profile_tool_refused: schema_violation:";
 
@@ -395,14 +399,18 @@ fn run(env: &Env, raw: &str, secret: bool) -> Run {
     }
 }
 
-/// The summary's own part, before the refusal's text that follows it.
+/// The summary's own part, before the fixed sentence or the refusal's text that
+/// follows it (Issue #1183).
 fn summary_part(feedback: &str) -> &str {
     let start = feedback
         .find("schema_violation stage=")
         .unwrap_or_else(|| panic!("no summary: {feedback}"));
-    let end = feedback
+    let end = feedback[start..]
+        .find(SENTENCE)
+        .map_or(feedback.len(), |offset| start + offset);
+    let end = feedback[start..end]
         .find("extension_tool_rejected:")
-        .unwrap_or(feedback.len());
+        .map_or(end, |offset| start + offset);
     &feedback[start..end]
 }
 
@@ -534,11 +542,13 @@ fn a_short_refusal_is_today_s_feedback_byte_for_byte() {
 
 /// The refusal that failed `tests/profile_tool_schema.rs:683` when a summary went first:
 /// four violations fit today, and a summary in front would push the JSON out.
+/// Issue #1183: none of the four is a `wrong_type`, since only that one adds the
+/// fixed sentence and so no longer fits.
 #[test]
 fn a_four_violation_refusal_that_fits_today_is_today_s_feedback_byte_for_byte() {
     let _guard = lock();
     let env = Env::new();
-    let raw = r#"{"mode":"slow","limits":{"retries":9},"targets":[1],"name":"toolong"}"#;
+    let raw = r#"{"mode":"slow","limits":{"retries":9},"targets":["ok"],"name":"toolong","zzz":1}"#;
     let run = run(&env, raw, false);
     let feedback = assert_bounded_refusal(&run, "four");
     let expected = today(
@@ -547,7 +557,7 @@ fn a_four_violation_refusal_that_fits_today_is_today_s_feedback_byte_for_byte() 
             ("above_maximum", "/limits/retries"),
             ("enum_mismatch", "/mode"),
             ("string_too_long", "/name"),
-            ("wrong_type", "/targets/0"),
+            ("unknown_key", "/zzz"),
         ],
     );
     let length = expected.chars().count();
@@ -570,6 +580,100 @@ fn a_refusal_of_exactly_the_snippet_limit_is_today_s_feedback_byte_for_byte() {
     let feedback = assert_bounded_refusal(&run, "limit");
     assert_eq!(feedback.chars().count(), SNIPPET_LIMIT);
     assert_eq!(feedback, expected);
+    set_env(REGISTRY_ENV, None);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1183: `wrong_type` adds one fixed sentence; no other refusal changes.
+// ---------------------------------------------------------------------------
+
+const LAST_SENTENCE_TEXT: &str = "Retry with the same tool or another available tool using a valid JSON object that matches the tool schema.";
+
+/// Today's bytes, with the sentence between the refusal's own text and the fixed
+/// last sentence.
+fn today_with_sentence(tool: &str, violations: &[(&str, &str)]) -> String {
+    let violations = violations
+        .iter()
+        .map(|(code, path)| json!({"code": code, "path": path}))
+        .collect::<Vec<_>>();
+    let data = json!({"stage": "received_native", "violations": violations});
+    format!(
+        "Tool call `{tool}` was rejected with a recoverable validation error: extension_tool_rejected: `{tool}`: profile_tool_refused: schema_violation: {data}. {SENTENCE} {LAST_SENTENCE_TEXT}"
+    )
+}
+
+/// A `wrong_type` refusal that still fits with the sentence reaches the model with
+/// the refusal's own data, the marker and the sentence, whole.
+#[test]
+fn a_wrong_type_refusal_that_fits_with_the_sentence_keeps_its_data_and_gains_it() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run(&env, r#"{"mode":1}"#, false);
+    let feedback = assert_bounded_refusal(&run, "wrong type");
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    assert!(
+        feedback.contains("wrong_type")
+            && feedback.contains("profile_tool_refused: schema_violation: "),
+        "{feedback}"
+    );
+    assert_eq!(
+        feedback,
+        today_with_sentence(TOOL, &[("wrong_type", "/mode")])
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// A refusal without `wrong_type` never names the sentence, so today's bytes stand.
+#[test]
+fn a_refusal_without_wrong_type_never_names_the_sentence() {
+    let _guard = lock();
+    for raw in [
+        r#"{"mode":"slow"}"#,
+        r#"{"mode":"slow","limits":{"retries":9},"name":"toolong"}"#,
+    ] {
+        let env = Env::new();
+        let run = run(&env, raw, false);
+        let feedback = assert_bounded_refusal(&run, raw);
+        assert!(!feedback.contains(SENTENCE), "{raw}: {feedback}");
+        set_env(REGISTRY_ENV, None);
+    }
+}
+
+/// A `wrong_type` refusal that fits today but not with the sentence leads with the
+/// summary, as every cut refusal does. The sentence follows the summary, so it and
+/// the refusal's own text are what a cut reaches first, never a shown violation.
+#[test]
+fn a_wrong_type_refusal_too_long_with_the_sentence_keeps_every_shown_violation() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run(
+        &env,
+        r#"{"mode":"slow","limits":{"retries":9},"targets":[1],"name":"toolong"}"#,
+        false,
+    );
+    let feedback = assert_bounded_refusal(&run, "wrong type, four");
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    assert!(
+        feedback.contains("schema_violation stage=received_native violations=4 shown=3 omitted=1:"),
+        "{feedback}"
+    );
+    assert_eq!(
+        shown(&feedback),
+        [
+            ("above_maximum", "/limits/retries"),
+            ("enum_mismatch", "/mode"),
+            ("string_too_long", "/name"),
+        ]
+        .map(|(code, pointer)| (code.to_string(), pointer.to_string())),
+        "{feedback}"
+    );
+    let sentence_at = feedback.find(SENTENCE).expect("the sentence");
+    for pointer in ["/limits/retries", "/mode", "/name"] {
+        assert!(
+            feedback.find(pointer).expect(pointer) < sentence_at,
+            "{feedback}"
+        );
+    }
     set_env(REGISTRY_ENV, None);
 }
 
