@@ -93,7 +93,7 @@ internal integration surface and is intentionally not a public user flag.
 | `--recovery-plan-auto-runs` | `<0..20>` integer | `0` | Automatically execute at most this many validated Recovery Plans after a failed UltraPlan execution, including direct actions, matching REPL commands, and resume (0 disables; total plan executions are at most 1 + this value). | [Plan YAML](plan-yaml.md) |
 | `--chat-timeout-secs` | `<CHAT_TIMEOUT_SECS>` integer | `600` if either role uses Ollama or LM Studio; otherwise `180` | Set connect and whole-request timeouts for provider calls. | [Resolved defaults](#important-resolved-defaults) |
 | `--chat-retries` | `<CHAT_RETRIES>` integer | `1` | Set retries after the initial provider attempt. | [Provider failures](troubleshooting.md#model-id-does-not-exist) |
-| `--stream` | `<on\|off>` | on for the TUI, off for direct actions | Control visible executor and repair streaming; planner machine output stays hidden. Streaming still requires an interactive stdin and stdout TTY. | [Top-level keys](configuration.md#top-level-keys) |
+| `--stream` | `<on\|off>` | on for the TUI, off for direct actions | Carry provider output as a stream and, where an interactive stdin and stdout TTY makes visible chunks possible, render executor and repair chunks (planner machine output stays hidden). An explicit `on` also streams the `openai-compatible` transport where nothing is rendered. | [Top-level keys](configuration.md#top-level-keys) |
 | `--state-dir` | `<STATE_DIR>` path | `$XDG_STATE_HOME/commandagent`, otherwise `~/.local/state/commandagent` | Override saved session and REPL history storage; the default loader retains the legacy `anvilminimal` fallback. | [Paths](configuration.md#configuration-search-paths) |
 | `--cwd` | `<CWD>` path | current directory | Set and canonicalize the active workspace before config discovery and execution. | [Paths](configuration.md#configuration-search-paths) |
 | `--fresh-session` | none | off | Ignore `--resume` and create a session for a direct `--prompt` run. | [Session options](#conflicts-and-combinations) |
@@ -223,6 +223,15 @@ See [Configuration](configuration.md) for the exact per-field layers.
 | `chat_timeout_secs` | `600` seconds when either provider role is Ollama or LM Studio; `180` seconds when both are remote |
 | `chat_retries` | `1` retry after the first attempt |
 | `context_budget` | `65536` |
+
+### Missing built-in default model
+
+If neither `--model` nor a preset `model` supplies a model, the built-in default
+is used. When that model is absent from the Ollama host, a provider error or
+`--doctor` reports it and points to `ollama list`, `commandagent --provider
+ollama --model "<id>"`, and a preset `model` in `.commandagent/config.toml`
+instead of asking you to pull the tag you never chose. See
+[Configuration](configuration.md#missing-built-in-default-model).
 
 ### Conflicts and combinations
 

@@ -4165,4 +4165,51 @@ export default function Page() {
             }
         });
     }
+
+    #[test]
+    fn shared_phase_session_keeps_one_session_across_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.eval_events_path = Some(events.clone());
+        let mut planner = FakeClient::new(vec![
+            AssistantReply::text(single_write_step_plan_json(
+                "Write the phase one artifact",
+                "one.txt",
+            )),
+            AssistantReply::text(single_write_step_plan_json(
+                "Write the phase two artifact",
+                "two.txt",
+            )),
+        ]);
+        let mut execution = FakeClient::new(vec![
+            write_reply("one.txt", "one\n"),
+            write_reply("two.txt", "two\n"),
+        ]);
+
+        let result = run_ultra_plan(
+            &mut planner,
+            &mut execution,
+            &two_phase_ultra_plan("Write two artifacts across two phases", "generic"),
+            &cfg,
+        )
+        .unwrap();
+
+        assert_eq!(result, "ultra-plan-run complete: 2 phases");
+        let attached = events_with_name(&events, "ultra_phase_context_attached");
+        assert_eq!(attached.len(), 2, "{attached:#?}");
+        assert_eq!(attached[1]["phase_id"].as_str(), Some("finish"));
+        assert_eq!(attached[1]["shared_execution_session"], Value::Bool(true));
+        assert!(
+            attached[1]["session_message_count"].as_u64().unwrap() > 0,
+            "the default policy keeps phase one's messages at the phase two attach: {}",
+            attached[1]
+        );
+        assert!(
+            execution.messages()[1]
+                .iter()
+                .any(|message| message.role == "tool"),
+            "phase two replays phase one's tool transcript in the shared session"
+        );
+    }
 }

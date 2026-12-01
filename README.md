@@ -10,10 +10,25 @@
 **A local-first coding agent that turns a goal into verified code through a
 minimal loop or structured plans.**
 
-CommandAgent works inside a trusted local workspace, uses Ollama, LM Studio,
-Gemini, or OpenAI as its model provider, and keeps implementation tied to verification.
+CommandAgent works inside a trusted local workspace, uses Ollama, LM Studio, a
+generic OpenAI-compatible server (including OpenRouter routing), Gemini, or
+OpenAI as its model provider, and keeps implementation tied to verification.
 Start with a single prompt, generate a reusable YAML plan, or let an UltraPlan
 break a larger goal into phases and repair failures along the way.
+
+## Key concepts
+
+| Term | One-line meaning |
+| --- | --- |
+| **Gate 1** | The pre-execution confirmation card; it fixes the request, write boundary, models, and required checks, and nothing runs until you confirm it. |
+| **Profile** | Task guidance plus the minimum set of checks for that task family (`generic`, `nextjs`, `python-cli`, or `data`). |
+| **Pack** | Additional verification knowledge pinned by exact version and hash and frozen into the Gate 1 confirmation. |
+| **Trial** | One `commandagent` run that the management GUI delegates after an exact Gate 1 confirmation. |
+
+Gate 1 confirmation cards and the management GUI currently render their labels
+in Japanese. The card layout is always the same, so the
+[section-translation table](docs/guide/en/tutorial.md#type-the-request-and-read-the-gate-1-card)
+maps every Japanese label to its meaning.
 
 ## Demo
 
@@ -61,8 +76,9 @@ walkthrough; it contacts no provider and is not a provider-backed run.
   `--ultra-plan-run`, and `--run-ultra-plan`.
 - **Task profiles** — use `generic`, `nextjs`, `python-cli`, or `data` guidance
   and verification contracts.
-- **Multiple providers** — run locally with Ollama or LM Studio, or connect to
-  Gemini and OpenAI.
+- **Multiple providers** — run locally with Ollama or LM Studio, connect to
+  Gemini or OpenAI, or use a generic `openai-compatible` server (including
+  OpenRouter routing).
 - **Verification and repair** — check claimed results, collect evidence, and
   feed failures into bounded repair loops.
 - **Interactive TUI** — get a fixed status footer, activity spinner, streaming
@@ -145,9 +161,32 @@ Other entry points:
 | Rust 1.88 or newer | Building and installing CommandAgent |
 | Ollama (optional) | Local model execution |
 | LM Studio (optional) | Local OpenAI-compatible model execution |
+| Generic OpenAI-compatible server (optional) | Local or gateway OpenAI-compatible execution, including OpenRouter routing |
 | `GEMINI_API_KEY` or `OPENAI_API_KEY` (optional) | Gemini or OpenAI execution |
 | Node.js and npm (optional) | Installing and running the interaction probe |
 | Python 3 (optional) | Evaluation tooling and Python-oriented checks |
+
+### Supported platforms
+
+The prebuilt binaries come from GitHub Releases; any other target needs a source
+build. `scripts/install.sh` and `.github/workflows/release.yml` own this matrix,
+and the sandbox status matches [SECURITY.md](SECURITY.md).
+
+| Platform | Source build | Prebuilt binary | OS sandbox backend |
+| --- | --- | --- | --- |
+| macOS (Apple Silicon) | Supported | `aarch64-apple-darwin` | Seatbelt (`sandbox-exec`) |
+| macOS (Intel) | Supported | `x86_64-apple-darwin` | Seatbelt (`sandbox-exec`) |
+| Linux (`x86_64`) | Supported | `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` | Landlock (kernel 5.13 or newer) |
+| Linux (`aarch64`) | Supported | Not published | Landlock (kernel 5.13 or newer) |
+| Windows | Not supported | Not published | Unavailable |
+
+`scripts/install.sh` downloads the prebuilt binary for macOS (Apple Silicon or
+Intel) and Linux `x86_64`, and stops with `unsupported operating system or
+architecture` otherwise. CI builds and publishes only the targets above; a Linux
+`aarch64` source build is available but is not part of the release matrix. The
+sandbox backend is probed at run start and reports `unavailable` below Landlock
+ABI1 (kernel 5.13), when a nested sandbox hides Seatbelt, or on Windows; see
+[SECURITY.md](SECURITY.md) for the per-backend limits.
 
 ### From source
 
@@ -160,7 +199,8 @@ commandagent --help
 
 ### Prebuilt release binary
 
-Install a verified macOS or Linux x86_64 binary without a Rust toolchain:
+Install a verified macOS (Apple Silicon or Intel) or Linux `x86_64` binary
+without a Rust toolchain:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh
@@ -171,11 +211,7 @@ The installer verifies SHA-256 and installs to `~/.local/bin`; use `--version`
 or `--prefix` to customize it. Without `--version` it installs the latest
 stable release, or the newest pre-release while no stable release exists. Piping a remote script has supply-chain risks.
 Unlike this binary download, `scripts/setup.sh` builds from source and prepares
-the development environment. crates.io metadata is prepared and checked with
-`cargo publish --dry-run`, but nothing is published; confirm the package name,
-included files, and irreversible yank policy before publishing. A future
-`Kewton/homebrew-tap` formula is proposed after releases stabilize; no external
-tap repository is created here.
+the development environment.
 
 For guided prerequisite checks, installation, and optional provider/probe
 setup, run `./scripts/setup.sh`. Use `--yes` for non-interactive safe defaults

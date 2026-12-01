@@ -15,6 +15,16 @@ cargo test
 cargo run -- --help
 ```
 
+## GUI version
+
+`gui/package.json` is not published on its own, so it is not versioned
+independently: its `version` tracks the crate version in the repository-root
+`Cargo.toml`, and `gui/package-lock.json` repeats the same value in its two
+`version` fields (`""` and the root package). Bump both when `Cargo.toml`
+changes its version, and keep the three values equal. The GUI is built and
+served from the same commit as the crate, so a second version scheme would only
+misreport which crate it belongs to.
+
 ## UAT provenance
 
 Before a UAT run, verify the binary provenance:
@@ -78,6 +88,19 @@ On success, that executable is the only entry left under `target/release`. On a
 build or provenance failure, the previously published executable is preserved.
 Temporary release artifacts are removed on both paths; ordinary `cargo build`
 and `cargo test` commands continue to use Cargo's normal cache.
+
+## Release packaging
+
+`scripts/setup.sh` installs the binary from source with
+`cargo install --path . --locked`, or falls back to `cargo build --release`; it
+does not prepare or inspect crates.io metadata, and it publishes nothing.
+Publishing is a separate maintainer step: run `cargo publish --dry-run` in a
+clean checkout and review its output before running `cargo publish`. Before
+publishing, confirm the package name and the included files. A published
+crates.io version cannot be deleted, and the same version number cannot be
+published again, although `cargo yank --undo` can reverse a yank. A future
+`Kewton/homebrew-tap` formula is proposed after releases stabilize; do not
+create an external tap repository from this repository.
 
 ## Local symlink
 

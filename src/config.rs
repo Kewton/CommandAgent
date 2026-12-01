@@ -12,6 +12,7 @@ pub use crate::planner::adjudication::contract::IntentId;
 use crate::planner::intent::detect_intent;
 use crate::planner::profile::{ProfileInference, infer_profile, resolve_profile_runtime};
 
+pub(crate) mod compatible_classifier_thinking;
 mod env_deferral;
 pub mod openrouter_routing;
 mod resolution;
@@ -49,6 +50,7 @@ pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
     "prompt_layout",
     "plan_preset",
     "openrouter_provider",
+    "classifier_disable_thinking",
 ];
 pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "extension_root",
@@ -93,16 +95,7 @@ pub struct OpenAiCompatibleConfig {
     planner: bool,
     classifier: bool,
     openrouter_provider: Option<openrouter_routing::ResolvedOpenRouterRouting>,
-}
-
-impl OpenAiCompatibleConfig {
-    pub fn applies_to(&self, role: ProviderRole) -> bool {
-        match role {
-            ProviderRole::Executor => self.executor,
-            ProviderRole::Planner => self.planner,
-            ProviderRole::Classifier => self.classifier,
-        }
-    }
+    pub classifier_disable_thinking: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,6 +541,7 @@ struct PresetConfig {
     footer: Option<Sourced<FooterMode>>,
     stream: Option<Sourced<bool>>,
     openrouter_provider: Option<Sourced<openrouter_routing::OpenRouterProviderRouting>>,
+    classifier_disable_thinking: Option<Sourced<bool>>,
 }
 
 #[derive(Debug, Clone, Default)]

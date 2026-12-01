@@ -64,6 +64,12 @@ fixtures/size-limit-cases.json = [
   "\"detail\": \"at least 513 elements, limit 512\"",
   "\"detail\": \"at least 512 elements, limit 512\"",
   "\"detail\": \"65537 bytes, limit 65536\"",
+  "\"size_fields\": [\"measured\", \"limit\", \"unit\", \"at_least\"]",
+  "\"size_refusal\"",
+  "\"saved_field\": \"measured_sizes\"",
+  "\"saved_keys\": [\"count\", \"max\", \"unit\", \"floor\"]",
+  "\"measured\": 513",
+  "\"unit\": \"elements\"",
   "\"route\": \"raw\"",
   "\"route\": \"validate\"",
   "\"ending\": \"comma_close\"",
@@ -86,7 +92,11 @@ fixtures/size-limit-cases.json = [
   "\"form\": \"object_comma_close\"",
   "\"nest\": 31",
   "\"nest\": 30",
-  "\"nest\": 31000"
+  "\"nest\": 31000",
+  "\"issue\": \"#1129\"",
+  "\"marker_and_structure\"",
+  "\"profile_tool_refused: schema_violation: \"",
+  "\"violations\""
 ]
 fixtures/off-golden.json = [
   "\"id\": \"chat-native-recovery-and-last-value\"",

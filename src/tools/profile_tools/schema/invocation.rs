@@ -23,6 +23,7 @@ use super::validate::{self, Violation};
 use crate::config::{Config, ToolProtocol};
 use crate::providers::ChatClient;
 use crate::providers::profile_tool_schema::{self, ProfileToolSchemaWire};
+use crate::state::RefusalDiagnostic;
 use crate::state::ToolCall;
 use crate::state::tool_history::stage::{StageNamesGuard, enter_stage_names};
 use crate::tools::args_recovery::{ToolArgsRecovery, recover_tool_arguments};
@@ -33,11 +34,12 @@ const STAGE_RECEIVED: &str = "received_call";
 const STAGE_EXECUTION: &str = "before_execution";
 const ENVELOPE_DEPTH: usize = 128;
 
-/// One tool call as received: the value exactly as decoded, or the refusal.
+/// One tool call as received: the value exactly as decoded, or the typed refusal
+/// the validator made for it.
 #[derive(Debug)]
 struct Receipt {
     name: String,
-    outcome: Result<Value, String>,
+    outcome: Result<Value, RefusalDiagnostic>,
 }
 
 #[derive(Debug, Default)]
@@ -49,7 +51,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn push(&self, name: &str, outcome: Result<Value, String>) {
+    fn push(&self, name: &str, outcome: Result<Value, RefusalDiagnostic>) {
         self.receipts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -59,10 +61,19 @@ impl Shared {
             });
     }
 
-    fn take(&self, name: &str) -> Option<Result<Value, String>> {
+    fn take(&self, name: &str) -> Option<Result<Value, RefusalDiagnostic>> {
         let mut receipts = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
         let position = receipts.iter().position(|receipt| receipt.name == name)?;
         Some(receipts.remove(position).outcome)
+    }
+
+    /// Drops the receipt of a call the loop skipped before it ran, so a later call
+    /// of the same name cannot take this call's record for its own (Issue #1129).
+    fn discard(&self, name: &str) {
+        let mut receipts = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = receipts.iter().position(|receipt| receipt.name == name) {
+            receipts.remove(position);
+        }
     }
 
     fn clear(&self) {
@@ -147,13 +158,10 @@ impl SchemaGuard {
             return Ok(());
         }
         self.verify_binding(STAGE_RECEIVED)?;
-        let refused = |data: String| {
-            anyhow::Error::new(ProfileToolRefusal::new(RefusalKind::SchemaViolation, data))
-        };
         match self.shared.take(&self.name) {
             Some(Ok(value)) if value == *arguments => Ok(()),
-            Some(Err(diagnostics)) => Err(refused(diagnostics)),
-            Some(Ok(_)) | None => Err(refused(validate::render(
+            Some(Err(diagnostic)) => Err(anyhow::Error::new(diagnostic)),
+            Some(Ok(_)) | None => Err(anyhow::Error::new(validate::diagnostic(
                 STAGE_RECEIVED,
                 &[violation("arguments_without_receipt")],
             ))),
@@ -161,14 +169,13 @@ impl SchemaGuard {
     }
 
     /// The pins and the validator, on the value about to run. A provider that
-    /// ignored the schema and a direct caller of the registry both stop here.
+    /// ignored the schema and a direct caller of the registry both stop here. The
+    /// same typed diagnostic the receiving boundary makes is what the caller gets
+    /// (Issue #1129).
     pub(crate) fn check_before_execution(&self, arguments: &Value) -> anyhow::Result<()> {
         self.verify_binding(STAGE_EXECUTION)?;
         validate::validate(self.adoption.schema(), arguments).map_err(|violations| {
-            anyhow::Error::new(ProfileToolRefusal::new(
-                RefusalKind::SchemaViolation,
-                validate::render(STAGE_EXECUTION, &violations),
-            ))
+            anyhow::Error::new(validate::diagnostic(STAGE_EXECUTION, &violations))
         })
     }
 
@@ -184,7 +191,7 @@ impl SchemaGuard {
                     .map_err(|(error, detail)| vec![violation_with_detail(error.code(), detail)])
             })
             .and_then(|value| validate::validate(self.adoption.schema(), &value).map(|()| value))
-            .map_err(|violations| validate::render(STAGE_NATIVE, &violations));
+            .map_err(|violations| validate::diagnostic(STAGE_NATIVE, &violations));
         let arguments = outcome
             .as_ref()
             .map_or_else(|_| Value::Object(Map::new()), Value::clone);
@@ -304,6 +311,16 @@ fn current() -> Option<Arc<ReceiveState>> {
 
 fn with_current<T>(read: impl FnOnce(&ReceiveState) -> Option<T>) -> Option<T> {
     CURRENT.with(|current| current.borrow().as_deref().and_then(read))
+}
+
+/// Drops the receipt of a call the loop skipped before it ran, so the next call of
+/// the same name is not judged against a record that was never its own
+/// (Issue #1129).
+pub(crate) fn discard_receipt(name: &str) {
+    with_current(|state| {
+        state.shared.discard(name);
+        Some(())
+    });
 }
 
 /// Holds a session's state on its thread, and puts the previous one back. With a stage set,
@@ -483,10 +500,11 @@ pub(crate) fn receive_native_judged(
         Some(Some(raw)) => Ok(raw),
         _ => Err("malformed_json"),
     };
+    let id = id();
     let (arguments, accepted) = guard.receive(raw);
     Some((
         ToolCall {
-            id: id(),
+            id,
             name: name.to_string(),
             arguments,
         },

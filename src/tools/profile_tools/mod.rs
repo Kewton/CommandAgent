@@ -231,6 +231,36 @@ impl fmt::Display for ProfileToolRefusal {
 
 impl std::error::Error for ProfileToolRefusal {}
 
+/// A recoverable tool refusal as the loop sees it, carrying the typed schema
+/// diagnostic the host made beside the message every classifier reads (Issue
+/// #1129). Only a schema violation has a diagnostic; a plain recoverable error
+/// keeps today's message with none.
+#[derive(Debug)]
+pub(crate) struct ToolRefusalError {
+    message: String,
+    pub(crate) diagnostic: Option<crate::state::RefusalDiagnostic>,
+}
+
+impl ToolRefusalError {
+    pub(crate) fn new(
+        message: impl Into<String>,
+        diagnostic: Option<crate::state::RefusalDiagnostic>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            diagnostic,
+        }
+    }
+}
+
+impl fmt::Display for ToolRefusalError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ToolRefusalError {}
+
 /// The pre-provider check for an entry that holds the client its sessions will use.
 /// It keeps nothing but a schema tool's adoption: every session admits its own set.
 /// Off returns without reading anything.

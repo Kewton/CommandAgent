@@ -65,7 +65,7 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 22 current
+Select a preset with `--preset <name>`. A preset section accepts all 23 current
 keys below. String/enumeration values must be double-quoted; numeric values are
 unquoted integers.
 
@@ -93,6 +93,7 @@ unquoted integers.
 | `prompt_layout` | `"stable"` or `"legacy"` | top-level value, then `"legacy"` |
 | `plan_preset` | `"none"` or `"profile"` | top-level/computed planner value |
 | `openrouter_provider` | one-line inline table with only `only`, `order` (provider slug arrays), and `allow_fallbacks` (boolean), sent as the `provider` object by `openai-compatible` roles; for example with `api = "chat_completions"`, `{ only = ["open-inference/fp4"], allow_fallbacks = false }`; `{}` clears an inherited table (see [Providers](providers.md)) | no routing |
+| `classifier_disable_thinking` | `true` or `false`; when `true`, the generic `openai-compatible` Classifier role adds `"chat_template_kwargs": {"enable_thinking": false}` to its Chat Completions body and sends no `reasoning_effort`, so a thinking model can answer within the 64-token classifier cap; requires at least one `openai-compatible` role and is never sent to `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, or the Responses API | `false` |
 
 `extends` performs single inheritance. The child wins for every field it
 defines, while missing fields come from the parent. Parents may themselves
@@ -153,6 +154,17 @@ line, and `preset.<name>.<key>`. Selecting a name that does not occur in any
 search path is also an error; CommandAgent does not silently use defaults for a
 missing named preset.
 
+### Missing built-in default model
+
+When neither `--model` nor a preset `model` is set, CommandAgent uses the
+built-in default model ID. If the Ollama server does not have that model,
+startup provider errors and `--doctor` report that the built-in default was
+used and tell you to run `ollama list`, pass an installed model with
+`commandagent --provider ollama --model "<id>"`, or set `model` in a
+`.commandagent/config.toml` preset. CommandAgent does not pull a model or pick
+one for you. An explicit `--model` or preset `model` keeps its existing
+`ollama pull <model>` guidance.
+
 ### The preset completeness trap
 
 Preset merging stops early once these 11 fields are present: `model`,
@@ -161,16 +173,38 @@ Preset merging stops early once these 11 fields are present: `model`,
 `stream`.
 
 `prompt_layout`, `api`, `tool_protocol`, `pack`, `planner_think`,
-`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`, and
-`extends` are
+`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`,
+`openrouter_provider`, `classifier_disable_thinking`, and `extends` are
 accepted but are **not** part
 of that completeness test. If a
 higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 22 accepted keys are the same as
+lower layer to be visited. Do not assume the 23 accepted keys are the same as
 the 11-key early-stop condition.
+
+### Disabling thinking for the classifier
+
+`classifier_disable_thinking` is a per-preset opt-in that is **off by default**.
+When `true`, only the generic `openai-compatible` provider's `ProviderRole::Classifier`
+Chat Completions request (both the `--model-probe` Task 12 path and the REPL
+`ambiguity.rs` route) gains the top-level `"chat_template_kwargs": {"enable_thinking": false}`,
+records `classifier_thinking_disabled: true` on `provider_request`, and sends no
+`reasoning_effort`, so a thinking model answers within the existing 64-token
+classifier cap. `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, and the
+Responses API are unaffected, and with the setting off the request body and
+events are byte-identical to before. A turn whose send the run wallet refuses does
+not carry `classifier_thinking_disabled`, though it still emits
+`provider_request`.
+
+`chat_template_kwargs` is a vLLM/Qwen-style extension, and it is a top-level field
+the target server may not know. Some endpoints reached through `openai-compatible`
+(the commercial OpenAI API, for example) reject unknown top-level fields with
+HTTP 400, so the default is off. Against a server that accepts the field the
+request succeeds normally (HTTP 200); only when the connected endpoint rejects
+it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
+non-retryable provider error, and CommandAgent does not resend without the field.
 
 ## Top-level keys
 
@@ -186,6 +220,15 @@ Only eight keys are valid at the top level of a `config.toml` file:
 | `plan_preset` | `"none"` or `"profile"` | `--plan-preset` |
 | `request_pattern` | `"off"` or `"jev"`; jev classifies a direct `--prompt` request to add request guidance | `--request-pattern` |
 | `request_pattern_threshold` | number from `0` to `1` (default `0.8`); a lower jev confidence adds no guidance | none |
+
+An explicit `stream = "on"` (from `--stream on`, a preset, or this key) also
+carries the `openai-compatible` provider's `chat_completions` transport as a
+server-sent event stream, so a slow turn is not cut off by an idle proxy. The
+raw chunks are still rendered only for an interactive stdin and stdout TTY. An
+absent or `"off"` value, LM Studio, the `responses` API, and any run under a
+`usage_tariff` wallet or a provider-billed wallet (`run_budget`) all stay on the
+single non-streaming response. See
+[CLI reference](cli-reference.md) for the `--stream` flag.
 
 ```toml
 extension_root = "extensions"

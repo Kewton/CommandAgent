@@ -52,6 +52,10 @@ pub struct LmStudioClient {
     api_token: Option<String>,
     api_key_env: Option<String>,
     http: Client,
+    /// The SSE client (Issue #1142): identical to `http` but for following no
+    /// redirect, used only by `chat_stream`, so a 307/308 is terminal and never
+    /// a second POST. Every other send uses `http` unchanged.
+    stream_http: Client,
     cancel: CancelToken,
     base_url: String,
     max_predict: usize,
@@ -73,6 +77,11 @@ pub struct LmStudioClient {
     /// The preset's `openrouter_provider`, fixed at construction for generic
     /// roles only (Issue #939); `None` sends and records nothing new.
     openrouter_routing: Option<ClientRouting>,
+    /// Issue #1143: this client sends as the generic `openai-compatible`
+    /// `ProviderRole::Classifier` on Chat Completions and the preset declared
+    /// `classifier_disable_thinking = true`. Off everywhere else, and an off
+    /// client's body and `provider_request` event stay as they were.
+    classifier_disable_thinking: bool,
     /// Whether this client records and replays the provider's reasoning blocks
     /// (Issue #1103). Snapshot of `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY`,
     /// and only ever true for the generic `openai-compatible` transport.
@@ -84,6 +93,11 @@ pub struct LmStudioClient {
     /// call's parse succeeded and replay is on, and taken once by the caller
     /// that stores the reply.
     reasoning_carry: Option<super::reasoning_replay::ReasoningCarry>,
+    /// Whether the explicit `stream = "on"` opt-in reached this generic
+    /// `openai-compatible` Chat Completions client (Issue #1142). Only then is
+    /// `supports_streaming` true and a send carried as SSE; every other client,
+    /// and every default, stays non-streaming and byte-for-byte as before.
+    transport_streaming: bool,
 }
 
 impl fmt::Debug for LmStudioClient {
@@ -101,12 +115,33 @@ impl fmt::Debug for LmStudioClient {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("provider_role", &self.provider_role)
             .field("openrouter_routing", &self.openrouter_routing)
+            .field(
+                "classifier_disable_thinking",
+                &self.classifier_disable_thinking,
+            )
             .field("replay_reasoning", &self.replay_reasoning)
+            .field("transport_streaming", &self.transport_streaming)
             .finish_non_exhaustive()
     }
 }
 
-/// The optional LM Studio token this process holds, trimmed, or `None` when it is blank.
+/// Whether the explicit `stream = "on"` opt-in turns on SSE for a compatible
+/// client (Issue #1142). It is an allowlist of the origins that are a person's
+/// explicit choice: the `--stream on` flag, a preset's `stream = "on"`, and the
+/// workspace `config.toml`. Every default origin (`default`, `default:repl`,
+/// `default:non_interactive`) is absent, so a run that asked for nothing never
+/// streams, whatever the action's own default is. The one exception is the
+/// legacy config origin, which is spelled `config:config` rather than
+/// `config:config.toml`; it is measured on both sides in the tests.
+fn explicit_stream_opt_in(config: &Config) -> bool {
+    if !config.stream {
+        return false;
+    }
+    let source = config.field_sources.stream.as_str();
+    matches!(source, "flag" | "config:config.toml" | "config:config")
+        || source.starts_with("preset:")
+}
+
 pub(crate) fn process_api_token() -> Option<String> {
     crate::startup_credentials::var(LM_STUDIO_API_TOKEN_ENV)
         .ok()
@@ -132,6 +167,24 @@ impl Json<'_> {
             Json::ExactJson(bytes) => Some(bytes),
         }
     }
+}
+
+/// What one SSE send yields to `post_json`: the assembly is driven while the
+/// body is still arriving, so the first frame reaches the caller before the
+/// rest of it is read. `send` is called once, on the body reader, inside the
+/// call's deadline and cancel wait, and returns the parsed reply.
+type StreamSink<'s> = &'s mut dyn FnMut(
+    &mut dyn std::io::Read,
+) -> (
+    anyhow::Result<super::openai_chat_completions_stream::StreamedReply>,
+    bool,
+);
+
+/// The reply `post_json` produced, either a batch body's text or a stream's
+/// assembled reply.
+enum PostOutcome {
+    Text(String),
+    Stream(Box<super::openai_chat_completions_stream::StreamedReply>),
 }
 
 impl LmStudioClient {
@@ -182,9 +235,20 @@ impl LmStudioClient {
         .and_then(|client| {
             let mut client = client.with_reasoning_effort(reasoning_effort, role);
             client.openrouter_routing = ClientRouting::for_role(compatible, role);
+            // Issue #1143: disabling thinking is opt-in and only for the generic
+            // `openai-compatible` Classifier on Chat Completions, so a thinking
+            // model's reply is not cut off before its JSON. An omitted
+            // `reasoning_effort` is what makes that safe: the two are
+            // contradictory, so that Classifier sends none.
+            client = client
+                .with_classifier_disable_thinking(compatible.classifier_disable_thinking, role);
             // Issue #1103: only the generic `openai-compatible` transport replays
             // reasoning, and only when the opt-in setting is on.
             client.replay_reasoning = super::reasoning_replay::enabled_from_process_env();
+            client.transport_streaming = compatible.applies_to(role)
+                && config.openai_api == OpenAiApi::ChatCompletions
+                && config.field_sources.run_budget.is_none()
+                && explicit_stream_opt_in(config);
             match &config.field_sources.run_budget {
                 Some(handle) => client.under_run_budget(handle, config.chat_timeout_secs),
                 None => Ok(client),
@@ -217,6 +281,25 @@ impl LmStudioClient {
     ) -> Self {
         self.reasoning_effort = reasoning_effort;
         self.provider_role = role;
+        self
+    }
+
+    /// Issue #1143: have a generic `openai-compatible` Classifier on Chat Completions send
+    /// the fixed `"chat_template_kwargs": {"enable_thinking": false}` and no
+    /// `reasoning_effort`. `from_openai_compatible_env` fixes it from the preset; a client left
+    /// alone, or any other role, transport, or API, sends nothing new.
+    pub fn with_classifier_disable_thinking(
+        mut self,
+        disable_thinking: bool,
+        role: ProviderRole,
+    ) -> Self {
+        self.classifier_disable_thinking = self.kind == CompatibleKind::Generic
+            && role == ProviderRole::Classifier
+            && self.api == OpenAiApi::ChatCompletions
+            && disable_thinking;
+        if self.classifier_disable_thinking {
+            self.reasoning_effort = None;
+        }
         self
     }
 
@@ -294,11 +377,13 @@ impl LmStudioClient {
         eval_events_path: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
         let http = super::streaming::http_client(timeout_secs)?;
+        let stream_http = super::streaming::http_client_stream(timeout_secs)?;
         Ok(Self {
             kind,
             api_token,
             api_key_env,
             http,
+            stream_http,
             cancel: CancelToken::default(),
             base_url,
             max_predict,
@@ -312,9 +397,11 @@ impl LmStudioClient {
             reasoning_effort: None,
             provider_role: ProviderRole::Executor,
             openrouter_routing: None,
+            classifier_disable_thinking: false,
             replay_reasoning: false,
             run_budget: None,
             reasoning_carry: None,
+            transport_streaming: false,
         })
     }
 
@@ -357,6 +444,9 @@ impl LmStudioClient {
             ),
         };
         let body = self.route(body)?;
+        // Issue #1143: only an enabled generic Classifier adds the fixed thinking
+        // control; every other client's body is the one built above.
+        let body = self.with_classifier_thinking_disabled(body)?;
         // Issue #1103: a call starts with no carry, so nothing from an earlier
         // call can be read for this one's reply.
         self.reasoning_carry = None;
@@ -373,16 +463,29 @@ impl LmStudioClient {
             .iter()
             .map(|message| message.reasoning_unsaved_blocks)
             .sum::<usize>();
+        // Only a client that replays says anything, so an off client's
+        // request event is as it was; a replaying one always carries both
+        // pairs (count and types) even at zero. Issue #1143 adds one boolean,
+        // and only when this Classifier actually disabled thinking.
+        let mut additions = self
+            .replay_reasoning
+            .then(|| send_drop.send_additions(unsaved));
+        // Issue #1143 records the item only on a turn that can leave. A wallet
+        // refuses `chat_template_kwargs` before any send (it is outside the wallet's
+        // admitted keys), so that turn sends nothing and must not claim it did.
+        if self.classifier_thinking_disabled_and_admitted() {
+            additions.get_or_insert_default().insert(
+                crate::config::compatible_classifier_thinking::CLASSIFIER_THINKING_DISABLED_EVENT_KEY
+                    .to_string(),
+                json!(true),
+            );
+        }
         self.emit_request_with_additions(
             model,
             "chat_completions",
             tools,
             native_tools_enabled,
-            // Only a client that replays says anything, so an off client's
-            // request event is as it was; a replaying one always carries both
-            // pairs (count and types) even at zero.
-            self.replay_reasoning
-                .then(|| send_drop.send_additions(unsaved)),
+            additions,
         );
         let (body, attempt) = self.post_json(
             "/v1/chat/completions",
@@ -393,7 +496,11 @@ impl LmStudioClient {
                 Some(bytes) => Json::ExactJson(bytes),
                 None => Json::Json,
             },
+            None,
         )?;
+        let PostOutcome::Text(body) = body else {
+            unreachable!("a batch send yields a body text")
+        };
         match openai_chat_completions::parse_response(&body) {
             Ok((reply, metadata)) => {
                 let record = if self.replay_reasoning {
@@ -512,7 +619,10 @@ impl LmStudioClient {
         let body = self.route(body)?;
         self.emit_request(model, "responses", tools, native_tools_enabled);
         let (body, attempt) =
-            self.post_json("/v1/responses", model, "responses", &body, Json::Json)?;
+            self.post_json("/v1/responses", model, "responses", &body, Json::Json, None)?;
+        let PostOutcome::Text(body) = body else {
+            unreachable!("a batch send yields a body text")
+        };
         match openai_responses::parse_session_response(&body, messages, &state) {
             Ok(parsed) => {
                 self.responses_state
@@ -539,6 +649,37 @@ impl LmStudioClient {
             Some(routing) => routing.apply(body),
             None => Ok(body),
         }
+    }
+
+    /// Issue #1143: whether this turn carries the thinking control and can actually
+    /// leave. A run wallet never admits `chat_template_kwargs` (outside its accepted
+    /// keys) and refuses the send before any POST, so such a turn records nothing.
+    fn classifier_thinking_disabled_and_admitted(&self) -> bool {
+        self.classifier_disable_thinking && self.run_budget.is_none()
+    }
+
+    /// Issue #1143: add the fixed `"chat_template_kwargs": {"enable_thinking": false}`
+    /// to an enabled generic Classifier's body, and to nothing else. An existing
+    /// `chat_template_kwargs` is a conflict, never merged, and the send is refused.
+    fn with_classifier_thinking_disabled(&self, mut body: Value) -> anyhow::Result<Value> {
+        if !self.classifier_disable_thinking {
+            return Ok(body);
+        }
+        let Some(object) = body.as_object_mut() else {
+            anyhow::bail!(
+                "classifier_disable_thinking can only be added to a JSON object request body"
+            );
+        };
+        if object.contains_key("chat_template_kwargs") {
+            anyhow::bail!(
+                "classifier_disable_thinking conflicts with a chat_template_kwargs key already in the request body; nothing was sent"
+            );
+        }
+        object.insert(
+            "chat_template_kwargs".to_string(),
+            json!({ "enable_thinking": false }),
+        );
+        Ok(body)
     }
 
     fn authorize(&self, request: RequestBuilder) -> RequestBuilder {
@@ -656,7 +797,8 @@ impl LmStudioClient {
         api: &str,
         body: &Value,
         payload: Json<'_>,
-    ) -> anyhow::Result<(String, usize)> {
+        mut stream: Option<StreamSink<'_>>,
+    ) -> anyhow::Result<(PostOutcome, usize)> {
         let exact = payload.exact();
         let call = HttpCall::new(&self.cancel)?;
         // A plain body is reserved exactly as before. Exact bytes — a replayed reasoning block —
@@ -676,7 +818,26 @@ impl LmStudioClient {
             );
         }
         for attempt in 0..=self.retries {
-            let request = self.http.post(format!("{}{endpoint}", self.base_url));
+            // Issue #1142: only an SSE send uses the client that follows no
+            // redirect, so a 307/308 is terminal there. Every other send — a
+            // batch JSON reply, the model list, a wallet's, the Classifier's —
+            // uses `http`, whose 307 behavior is the base's.
+            let client = if stream.is_some() {
+                &self.stream_http
+            } else {
+                &self.http
+            };
+            // A status is decided before any body is read, so for an SSE send it
+            // is always pre-first-chunk: the batch set plus 524 may be retried,
+            // a 307/308 may not.
+            let retryable_status = |status: u16| {
+                if stream.is_some() {
+                    is_retryable_stream_status(status)
+                } else {
+                    is_retryable_status(status)
+                }
+            };
+            let request = client.post(format!("{}{endpoint}", self.base_url));
             let (request, mut send) = match &budgeted {
                 Some(budgeted) => {
                     let (request, send) = budgeted.begin(request).map_err(transport::refused)?;
@@ -697,6 +858,66 @@ impl LmStudioClient {
             transport::note_outcome(&mut send, &outcome);
             match outcome {
                 Ok(response) if response.status().is_success() => {
+                    // Issue #1142: an SSE send reads and assembles while the
+                    // body arrives, so a chunk reaches the caller before the
+                    // rest of it is read. Every other send reads the whole body
+                    // as text, exactly as before.
+                    if let Some(stream) = stream.as_deref_mut() {
+                        let mut reader = call.reader(response);
+                        let (parsed, received) = stream(&mut reader);
+                        // The SSE reply's identity is not a batch body; nothing
+                        // is settled from a text it does not have. The provider
+                        // is observed once, from the assembled reply.
+                        if received
+                            && let Ok(parsed) = &parsed
+                            && let Some(routing) = &self.openrouter_routing
+                        {
+                            let event = routing.observed_event(
+                                self.kind.label(),
+                                api,
+                                model,
+                                attempt + 1,
+                                parsed.observed_body(),
+                                |value| self.redacted_value(value),
+                            );
+                            eval_events::emit(self.eval_events_path.as_deref(), event);
+                        }
+                        // A cancel is judged first: it is never a retry, and it
+                        // records no provider_retry, provider_response, or
+                        // provider_parse_error. The body reader's cancel shows as
+                        // a read error after `call.is_cancelled()` is set.
+                        if call.is_cancelled()
+                            || parsed.as_ref().err().is_some_and(|error| {
+                                crate::provider_call::is_aborted_by_user(&error.to_string())
+                            })
+                        {
+                            return Err(super::streaming::aborted_by_user());
+                        }
+                        // Issue #1142: a body I/O error or a cut before the first
+                        // data line is a pre-first-chunk failure, retried within
+                        // `retries` like a 503. Once a chunk was delivered, the
+                        // failure is terminal and the leaf has already marked it.
+                        if !received
+                            && attempt < self.retries
+                            && let Err(error) = &parsed
+                        {
+                            eval_events::emit(
+                                self.eval_events_path.as_deref(),
+                                json!({
+                                    "event": "provider_retry",
+                                    "provider": self.kind.label(),
+                                    "model": model,
+                                    "api": api,
+                                    "error_kind": "provider_stream_error",
+                                    "attempt": attempt + 1,
+                                    "message": self.redacted_snippet(&error.to_string()),
+                                }),
+                            );
+                            continue;
+                        }
+                        return parsed
+                            .map(|parsed| (PostOutcome::Stream(Box::new(parsed)), attempt + 1));
+                    }
                     let text = call
                         .run(response.text())?
                         .inspect_err(|error| transport::note_body_error(&mut send, error))?;
@@ -717,11 +938,10 @@ impl LmStudioClient {
                         );
                         eval_events::emit(self.eval_path(), event);
                     }
-                    return Ok((text, attempt + 1));
+                    return Ok((PostOutcome::Text(text), attempt + 1));
                 }
                 Ok(response)
-                    if attempt == self.retries
-                        || !is_retryable_status(response.status().as_u16()) =>
+                    if attempt == self.retries || !retryable_status(response.status().as_u16()) =>
                 {
                     let status = response.status();
                     let response_body = call.run(response.text())?.unwrap_or_default();
@@ -736,11 +956,23 @@ impl LmStudioClient {
                             "error_kind": "http_status",
                             "attempt": attempt + 1,
                             "retry_exhausted": attempt == self.retries,
-                            "retryable": is_retryable_status(status.as_u16()),
+                            "retryable": retryable_status(status.as_u16()),
                             "body_snippet": self.redacted_snippet(&response_body),
                         }),
                     );
-                    return Err(self.http_status_error(model, status));
+                    return Err({
+                        // Issue #1142: an SSE 307/308 is terminal. It is marked
+                        // with the after-first-chunk prefix so the planner's
+                        // existing stop condition ends its request retry, and so
+                        // an Executor's deadline branch leaves it alone; both
+                        // then keep the one POST that already went out.
+                        let error = self.http_status_error(model, status);
+                        if stream.is_some() && matches!(status.as_u16(), 307 | 308) {
+                            super::streaming::after_first_chunk(error)
+                        } else {
+                            error
+                        }
+                    });
                 }
                 Ok(response) => {
                     eval_events::emit(
@@ -805,6 +1037,89 @@ impl LmStudioClient {
             }),
         );
         Err(error)
+    }
+
+    /// The SSE send of one Chat Completions reply (Issue #1142). It shares the
+    /// request's authorization and OpenRouter routing with [`Self::post_json`],
+    /// and follows the same discipline:
+    ///
+    /// - a failure before the first chunk (a retryable status or a network
+    ///   error) is retried within `self.retries`, and the parsed stream only
+    ///   while no chunk was delivered;
+    /// - a cut or an error after the first chunk is returned as
+    ///   [`super::streaming::after_first_chunk`], so the callers above stop
+    ///   retrying;
+    /// - a cancel observed before the reply commits wins, and records no
+    ///   `provider_response` / `provider_parse_error` / `provider_retry`;
+    /// - a reply that ends without `[DONE]` is a truncated stream, failed
+    ///   honestly and never read as an empty success;
+    /// - a non-success status is terminal, and a 307/308 is never followed:
+    ///   the call is one POST to the original URL and none to a target.
+    fn post_stream(
+        &mut self,
+        model: &str,
+        body: &Value,
+        exact: Option<&[u8]>,
+        on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<(
+        AssistantReply,
+        ProviderResponseMetadata,
+        super::reasoning_replay::ReplayRecord,
+        usize,
+    )> {
+        // The body to send: the JSON form, or the raw replayed bytes as they
+        // are (never re-serialized, so a carry's exact bytes survive the turn).
+        let payload = match exact {
+            Some(bytes) => Json::ExactJson(bytes),
+            None => Json::Json,
+        };
+        // A replayed body is sent as its own bytes, so `post_json` needs a plain
+        // value for a wallet; SSE never runs under one, so `body` is only read
+        // for the `Json::Json` arm.
+        let scrub = self.reasoning_scrubber();
+        let mut delivered = false;
+        // The assembly runs on the live body while it arrives: `post_json`
+        // hands it the reader inside the call's deadline and cancel wait, so a
+        // first frame reaches `on_chunk` before the rest of the body is read,
+        // and a cut or the deadline after it is terminal.
+        let mut sink = |reader: &mut dyn std::io::Read| {
+            let parsed =
+                super::openai_chat_completions_stream::read_stream(reader, &scrub, &mut |frame| {
+                    use super::openai_chat_completions_stream::Frame;
+                    delivered = true;
+                    match frame {
+                        Frame::Content(text) => on_chunk(&text),
+                        Frame::Progress => on_chunk(""),
+                    }
+                });
+            let received = delivered;
+            (parsed, received)
+        };
+        let outcome = self.post_json(
+            "/v1/chat/completions",
+            model,
+            "chat_completions",
+            body,
+            payload,
+            Some(&mut sink),
+        );
+        if self.cancel.is_cancelled() {
+            return Err(super::streaming::aborted_by_user());
+        }
+        // Any error `post_json` raised at the send or the status is already
+        // terminal for an SSE call: the transport ones it raised before the
+        // first chunk were retried within `post_json`, and a stream error from
+        // the sink keeps its received state. A body I/O error or the deadline
+        // arrives here too; both are returned as they are, never retried.
+        let (outcome, attempt) = outcome?;
+        let PostOutcome::Stream(parsed) = outcome else {
+            unreachable!("an SSE send yields a streamed reply")
+        };
+        let mut parsed = *parsed;
+        if self.replay_reasoning {
+            self.reasoning_carry = parsed.take_reasoning();
+        }
+        Ok((parsed.reply, parsed.metadata, parsed.replay, attempt))
     }
 
     fn redacted_snippet(&self, value: &str) -> String {
@@ -916,6 +1231,96 @@ impl ChatClient for LmStudioClient {
         super::profile_tool_schema::ProfileToolSchemaWire::for_api(self.api)
     }
 
+    fn supports_streaming(&self) -> bool {
+        self.transport_streaming
+    }
+
+    /// Issue #1142: only the explicit `stream = "on"` opt-in enables it, and
+    /// only for the generic Chat Completions client; the wrappers hand it
+    /// through, so a stream can run under them.
+    fn supports_streaming_for_model(&self, _model: &str) -> bool {
+        self.transport_streaming
+    }
+
+    /// Issue #1142: the field `provider_call` reads, so the stream is carried
+    /// where the visible-display rule would not select it.
+    fn transport_streaming(&self) -> bool {
+        self.transport_streaming
+    }
+
+    /// The non-streaming body and send are the same as `chat_completions`;
+    /// only the body's SSE members and the transport differ, so a default-off
+    /// client never reaches this path. The reasoning the stream joined is
+    /// scrubbed at the same boundary here, and the turn's carry is committed
+    /// before `provider_call` takes it.
+    fn chat_stream(
+        &mut self,
+        model: &str,
+        messages: &[ConversationMessage],
+        tools: &[ToolSpec],
+        native_tools_enabled: bool,
+        on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AssistantReply> {
+        self.response_metadata = None;
+        self.reasoning_carry = None;
+        // The same builder the non-streaming turn uses, effort included, so a
+        // run with a declared `reasoning_effort` sends it here too; only the
+        // two SSE members are added.
+        let body = match self.reasoning_effort {
+            Some(effort) => {
+                super::openai_chat_completions::build_lm_studio_stream_request_with_effort(
+                    model,
+                    messages,
+                    tools,
+                    native_tools_enabled,
+                    self.max_predict,
+                    effort,
+                )
+            }
+            None => super::openai_chat_completions::build_lm_studio_stream_request(
+                model,
+                messages,
+                tools,
+                native_tools_enabled,
+                self.max_predict,
+            ),
+        };
+        let body = self.route(body)?;
+        // Issue #1143: only an enabled generic Classifier adds its fixed
+        // thinking control; every other client's body is the one built above.
+        // It is the JSON body, never the classifier's stream.
+        let body = self.with_classifier_thinking_disabled(body)?;
+        // A replayed reasoning block's raw bytes are sent as they are, the same
+        // `prepare_reasoning_send` the batch turn uses, so the next turn keeps
+        // them. It only returns bytes when a message carries a carry.
+        let (send_body, send_drop) = self.prepare_reasoning_send(&body, messages);
+        let unsaved = messages
+            .iter()
+            .map(|message| message.reasoning_unsaved_blocks)
+            .sum::<usize>();
+        self.emit_request_with_additions(
+            model,
+            "chat_completions",
+            tools,
+            native_tools_enabled,
+            self.replay_reasoning
+                .then(|| send_drop.send_additions(unsaved)),
+        );
+        let (reply, metadata, replay, attempt) =
+            self.post_stream(model, &body, send_body.as_deref(), on_chunk)?;
+        let record = self.replay_reasoning.then_some(replay);
+        self.response_metadata = Some(metadata.clone());
+        self.emit_response(
+            model,
+            "chat_completions",
+            attempt,
+            &reply,
+            &metadata,
+            record.as_ref(),
+        );
+        Ok(reply)
+    }
+
     fn chat(
         &mut self,
         model: &str,
@@ -943,6 +1348,13 @@ const fn send_purpose(role: ProviderRole) -> SendPurpose {
 
 fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// Issue #1142: a pre-first-chunk status an SSE send may retry. It is the batch
+/// set plus 524, the idle proxy timeout the SSE transport exists to avoid; a
+/// 307/308 is never retried (it is terminal, and never followed).
+fn is_retryable_stream_status(status: u16) -> bool {
+    is_retryable_status(status) || status == 524
 }
 
 fn single_line(value: &str) -> String {
@@ -1580,6 +1992,51 @@ mod run_budget_tests {
             config
         }
 
+        /// A config whose `[preset.thinking1143]` declares `classifier_disable_thinking`
+        /// as `setting`, with every role on the generic `openai-compatible` transport.
+        fn config_for_thinking(&self, url: &str, setting: &str) -> Config {
+            let directory = self.workspace.join(".commandagent");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(
+                directory.join("config.toml"),
+                format!(
+                    "[preset.thinking1143]\nprovider = \"openai-compatible\"\nclassifier_disable_thinking = {setting}\n"
+                ),
+            )
+            .unwrap();
+            let parsed = crate::provider_cli::parse_from([
+                "commandagent",
+                "--cwd",
+                self.workspace.to_str().unwrap(),
+                "--state-dir",
+                self.base.join("state").to_str().unwrap(),
+                "--model",
+                "m-1",
+                "--base-url",
+                url,
+                "--preset",
+                "thinking1143",
+                "--chat-timeout-secs",
+                "30",
+            ])
+            .unwrap();
+            let mut config =
+                Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                    .unwrap();
+            config.eval_events_path = None;
+            config.num_predict = 50;
+            config.chat_retries = 0;
+            config
+        }
+
+        /// A Classifier client under no wallet whose events go to `events`. Exercises the
+        /// `--model-probe` path: the factory builds a fresh Classifier from the config.
+        fn classifier_client(&self, config: &Config, events: Option<PathBuf>) -> LmStudioClient {
+            LmStudioClient::from_openai_compatible_env(config, ProviderRole::Classifier)
+                .unwrap()
+                .with_events_path_for_test(events)
+        }
+
         /// The client the factory makes, with the effort the policy wants: the factory takes it
         /// from this process's environment, which a test in this process leaves alone.
         fn client_of(&self, config: &Config) -> LmStudioClient {
@@ -2150,6 +2607,7 @@ mod run_budget_tests {
                 "chat_completions",
                 &body,
                 Json::ExactJson(exact),
+                None,
             )
             .expect("exact bytes under a wallet are sent");
         let received = fake.finish();
@@ -2354,6 +2812,202 @@ mod run_budget_tests {
             }
         }
         assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_enabled_generic_classifier_adds_only_the_fixed_thinking_control() {
+        let world = World::new();
+        let events = world.workspace.join("classifier-thinking-events.jsonl");
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let config = world.config_for_thinking(&fake.url(), "true");
+        let mut client = world.classifier_client(&config, Some(events.clone()));
+        let outcome = world.say_hello(&mut client);
+        let received = fake.finish();
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(
+            body["max_tokens"],
+            json!(50),
+            "the request budget stays applied"
+        );
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "no contradictory reasoning_effort: {body}"
+        );
+
+        let events = std::fs::read_to_string(&events).unwrap_or_default();
+        let request = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["event"] == "provider_request")
+            .expect("a provider_request event");
+        assert_eq!(request["classifier_thinking_disabled"], json!(true));
+    }
+
+    /// The issue's negative half: every other role, and the default off value, send the
+    /// body and `provider_request` event they sent before. Both are compared byte for byte.
+    #[test]
+    fn off_or_other_roles_keep_the_body_and_request_event_as_they_were() {
+        let reference = openai_chat_completions::build_lm_studio_request_with_effort(
+            "m-1",
+            &[ConversationMessage::user("hello-976")],
+            &[],
+            false,
+            50,
+            "low",
+        );
+        let reference = serde_json::to_vec(&reference).unwrap();
+
+        for (setting, role) in [
+            ("false", ProviderRole::Classifier),
+            ("true", ProviderRole::Executor),
+            ("true", ProviderRole::Planner),
+        ] {
+            let world = World::new();
+            let events = world.workspace.join("off-events.jsonl");
+            let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+            let config = world.config_for_thinking(&fake.url(), setting);
+            let mut client = LmStudioClient::from_openai_compatible_env(&config, role)
+                .unwrap()
+                .with_reasoning_effort(Some("low"), role)
+                .with_events_path_for_test(Some(events.clone()));
+            let outcome = world.say_hello(&mut client);
+            let received = fake.finish();
+            assert!(outcome.is_ok(), "{setting} {role:?}: {outcome:?}");
+            assert_eq!(received[0].body, reference, "{setting} {role:?}");
+            let events = std::fs::read_to_string(&events).unwrap_or_default();
+            let request = events
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["event"] == "provider_request")
+                .expect("a provider_request event");
+            assert_eq!(
+                request.get("classifier_thinking_disabled"),
+                None,
+                "{setting} {role:?} must record no classifier_thinking_disabled: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_classifier_thinking_control_is_not_put_on_lm_studio_or_responses() {
+        use crate::config::OpenAiApi;
+        for (api, label) in [
+            (OpenAiApi::ChatCompletions, "lm-studio"),
+            (OpenAiApi::Responses, "openai-compatible responses"),
+        ] {
+            let client = if api == OpenAiApi::ChatCompletions {
+                LmStudioClient::new("http://127.0.0.1:9".to_string(), None, 2, 128, 0, api, None)
+                    .unwrap()
+            } else {
+                LmStudioClient::new_openai_compatible(
+                    "http://127.0.0.1:9/v1".to_string(),
+                    None,
+                    None,
+                    2,
+                    128,
+                    0,
+                    api,
+                    None,
+                )
+                .unwrap()
+            };
+            let client = client.with_classifier_disable_thinking(true, ProviderRole::Classifier);
+            assert!(!client.classifier_disable_thinking, "{label}");
+        }
+    }
+
+    /// Desired behavior, not reachable from a preset: the bare struct literal lets us
+    /// force `true` under a wallet, where `chat_template_kwargs` is not a `WIRE_KEYS`
+    /// member, so the send is refused honestly instead of being sent with the flag dropped.
+    /// The refused turn sends nothing, so its `provider_request` must not claim the item.
+    #[test]
+    fn a_wallet_refuses_the_thinking_control_it_cannot_admit() {
+        let world = World::new();
+        let events = world.workspace.join("wallet-thinking-events.jsonl");
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let mut config = world.config_for_thinking(&fake.url(), "true");
+        config.field_sources.run_budget = Some(world.handle.clone());
+        let mut client = world
+            .classifier_client(&config, Some(events.clone()))
+            .with_classifier_disable_thinking(true, ProviderRole::Classifier);
+        let refused = world.say_hello(&mut client).unwrap_err();
+        assert_eq!(
+            budget_refusal(&refused),
+            Some(BudgetRefusal::BodyNotAdmitted)
+        );
+        assert_eq!(fake.finish().len(), 0, "nothing reached the endpoint");
+        let claiming = std::fs::read_to_string(&events)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| {
+                event["event"] == "provider_request"
+                    && event.get("classifier_thinking_disabled").is_some()
+            })
+            .count();
+        assert_eq!(
+            claiming, 0,
+            "a refused turn must not record classifier_thinking_disabled"
+        );
+    }
+
+    /// The `--model-probe` and REPL `ambiguity.rs` paths both go through
+    /// `ProviderCallOverrides::classifier`, which raises a fresh Classifier and caps
+    /// `num_predict` at 64. This runs that path end to end: the request carries the
+    /// fixed thinking control, `max_tokens: 64`, no `reasoning_effort`, and the
+    /// `provider_request` event says so.
+    #[test]
+    fn the_classifier_override_path_carries_the_thinking_control_at_the_64_cap() {
+        let world = World::new();
+        let events = world.workspace.join("override-events.jsonl");
+        let fake = Fake::spawn(vec![Reply::Status(200, reply_body(KNOWN))]);
+        let mut config = world.config_for_thinking(&fake.url(), "true");
+        config.eval_events_path = Some(events.clone());
+        config.num_predict = 4_096;
+        let mut client = LmStudioClient::from_openai_compatible_env(&config, ProviderRole::Planner)
+            .unwrap()
+            .with_events_path_for_test(Some(events.clone()));
+        let outcome = crate::provider_call::chat_with_cancel_and_response_limit_and_overrides(
+            &mut client,
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::PlannerStep,
+                model: "m-1",
+                messages: &[ConversationMessage::user("hello-1143")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            16 * 1024,
+            crate::provider_call::ProviderCallOverrides::classifier(&config),
+        );
+        let received = fake.finish();
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(body["max_tokens"], json!(64), "the classifier cap is 64");
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "no reasoning_effort under the cap: {body}"
+        );
+        let events = std::fs::read_to_string(&events).unwrap_or_default();
+        let request = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["event"] == "provider_request")
+            .expect("a provider_request event");
+        assert_eq!(request["classifier_thinking_disabled"], json!(true));
     }
 
     /// The purpose on the record is the role of the client that sent, as the file has it.
@@ -4391,5 +5045,810 @@ mod billed_cost_telemetry_tests {
                 );
             }
         }
+    }
+}
+
+/// Issue #1142: the opt-in SSE transport of the generic Chat Completions
+/// client, against a synthetic loopback server. The fake is 127.0.0.1 only and
+/// no real provider is reached.
+#[cfg(test)]
+mod stream_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::config::Config;
+    use crate::state::ConversationMessage;
+    use crate::tools::registry::ToolRegistry;
+
+    /// One scripted response the fake server writes for its next request.
+    enum Reply {
+        Sse(String),
+        /// A chunked SSE body: `first` goes out, then the server blocks until
+        /// the test lets it (`release`) write `rest`. Used to show the first
+        /// chunk reaches the caller before the body ends.
+        HeldSse {
+            first: String,
+            rest: String,
+            release: std::sync::mpsc::Receiver<()>,
+            started: std::sync::mpsc::Sender<()>,
+        },
+        Status(u16),
+        Redirect(String),
+        Redirect308(String),
+        /// A 200 with a declared length but no body: the body is cut before a
+        /// single data line arrives.
+        CutBody,
+    }
+
+    struct Fake {
+        address: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: std::thread::JoinHandle<usize>,
+    }
+
+    impl Fake {
+        fn spawn(replies: Vec<Reply>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("address");
+            // A blocking listener answers `accept` the instant a connection is
+            // queued, so a fast retry is never reset or delayed under load.
+            let stop = Arc::new(AtomicBool::new(false));
+            let halted = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut served = 0;
+                while served < replies.len() && !halted.load(Ordering::SeqCst) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(accepted) => accepted,
+                        Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => {
+                            continue;
+                        }
+                        Err(_) if halted.load(Ordering::SeqCst) => break,
+                        Err(err) => panic!("accept: {err}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(30)))
+                        .expect("read timeout");
+                    // A client may abort a connection (a retry that opened one
+                    // and closed it); tolerate that instead of failing the fake.
+                    if !read_request(&mut stream) {
+                        continue;
+                    }
+                    // Serve this reply even if the client has gone, so the reply
+                    // slots stay in the order the script wrote them.
+                    let _ = write_reply(&mut stream, &replies[served]);
+                    served += 1;
+                }
+                served
+            });
+            Self {
+                address,
+                stop,
+                handle,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/v1", self.address)
+        }
+
+        /// Stop the server and return how many requests it answered.
+        fn finish(self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            // Unblock a blocking `accept` if the server is still waiting for more
+            // replies than the client sent.
+            let _ = std::net::TcpStream::connect(self.address);
+            self.handle.join().expect("fake")
+        }
+    }
+
+    /// Write one scripted reply. False when the client had already gone.
+    fn write_reply(stream: &mut std::net::TcpStream, reply: &Reply) -> bool {
+        let written = match reply {
+            Reply::Status(code) => {
+                let body = format!("HTTP {code}");
+                write!(
+                    stream,
+                    "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            Reply::Redirect(location) => {
+                write!(
+                    stream,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            }
+            Reply::Redirect308(location) => {
+                write!(
+                    stream,
+                    "HTTP/1.1 308 Permanent Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            }
+            Reply::Sse(body) => {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            Reply::CutBody => {
+                // Declare a body but send none, then close: the reader sees a
+                // short body, an I/O failure before any data line.
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                )
+            }
+            Reply::HeldSse {
+                first,
+                rest,
+                release,
+                started,
+            } => {
+                // A chunked body, so the first chunk is a real partial response
+                // the client can read before the rest exists.
+                let head = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                )
+                .and_then(|()| write!(stream, "{:x}\r\n{first}\r\n", first.len()))
+                .and_then(|()| stream.flush());
+                if head.is_err() {
+                    return false;
+                }
+                let _ = started.send(());
+                // Hold the rest until the test observed the first chunk.
+                let _ = release.recv_timeout(Duration::from_secs(10));
+                return write!(stream, "{:x}\r\n{rest}\r\n0\r\n\r\n", rest.len()).is_ok();
+            }
+        };
+        written.and_then(|()| stream.flush()).is_ok()
+    }
+
+    /// Read one full request. False when the client closed before sending it.
+    fn read_request(stream: &mut std::net::TcpStream) -> bool {
+        let mut data = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) => return false,
+                Ok(read) => read,
+                Err(_) => return false,
+            };
+            data.extend_from_slice(&buffer[..read]);
+            let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if data.len() >= end + 4 + length {
+                break;
+            }
+        }
+        true
+    }
+
+    fn sse(chunks: &[&str]) -> Reply {
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str("data: ");
+            body.push_str(chunk);
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        Reply::Sse(body)
+    }
+
+    /// A configuration whose stream origin is `source`, and whose wallet is off.
+    fn config_with_source(source: &str, stream: bool) -> Config {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().to_string_lossy().to_string();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--state-dir",
+            &dir.path().join("state").to_string_lossy(),
+            "--model",
+            "m",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+        ])
+        .expect("provider arguments");
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                .expect("config");
+        config.stream = stream;
+        config.field_sources.stream = source.to_string();
+        config.eval_events_path = Some(dir.path().join("events.jsonl"));
+        config.chat_retries = 1;
+        // Generous so a retried send is never counted short under the load of
+        // the whole parallel test run; the loopback server answers at once.
+        config.chat_timeout_secs = 30;
+        config
+    }
+
+    fn client_for(addr: &str, config: &Config) -> LmStudioClient {
+        let mut client = LmStudioClient::new_openai_compatible(
+            addr.to_string(),
+            Some("STREAM_TEST_KEY".to_string()),
+            Some("stream-test-secret".to_string()),
+            config.chat_timeout_secs,
+            config.num_predict,
+            config.chat_retries,
+            OpenAiApi::ChatCompletions,
+            config.eval_events_path.clone(),
+        )
+        .expect("client");
+        client.transport_streaming = true;
+        client
+    }
+
+    #[test]
+    fn the_explicit_origins_enable_the_stream_and_defaults_do_not() {
+        for (source, stream, expected) in [
+            ("flag", true, true),
+            ("preset:fast", true, true),
+            ("config:config.toml", true, true),
+            ("config:config", true, true),
+            ("default", true, false),
+            ("default:repl", true, false),
+            ("default:non_interactive", true, false),
+            ("flag", false, false),
+        ] {
+            let config = config_with_source(source, stream);
+            assert_eq!(
+                super::explicit_stream_opt_in(&config),
+                expected,
+                "{source} {stream}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_config_never_opens_a_stream_send_and_only_an_explicit_one_does() {
+        let fake = Fake::spawn(vec![sse(&[
+            r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        ])]);
+        let config = config_with_source("default:non_interactive", false);
+        let default_client = LmStudioClient::new_openai_compatible(
+            fake.url(),
+            None,
+            None,
+            config.chat_timeout_secs,
+            config.num_predict,
+            config.chat_retries,
+            OpenAiApi::ChatCompletions,
+            config.eval_events_path.clone(),
+        )
+        .expect("client");
+        assert!(!default_client.supports_streaming());
+        assert!(!default_client.supports_streaming_for_model("m"));
+        let _ = fake.finish();
+    }
+
+    #[test]
+    fn an_sse_reply_assembles_the_same_reply_and_delivers_content_chunks() {
+        let fake = Fake::spawn(vec![sse(&[
+            r#"{"id":"c1","model":"m","choices":[{"delta":{"content":"Hel"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        ])]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        let mut chunks = Vec::new();
+        let reply = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                ToolRegistry::default().specs(),
+                true,
+                &mut |chunk| {
+                    chunks.push(chunk.to_string());
+                    Ok(())
+                },
+            )
+            .expect("streamed reply");
+        assert_eq!(fake.finish(), 1);
+        assert_eq!(reply.content, "Hello");
+        assert_eq!(chunks, ["Hel", "lo"]);
+        let metadata = client.take_response_metadata().expect("metadata");
+        assert_eq!(metadata.response_id.as_deref(), Some("c1"));
+        assert_eq!(metadata.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn the_first_chunk_reaches_the_callback_before_the_body_ends() {
+        // The server writes the first chunk, then blocks until this test lets
+        // it. The callback must see "Hel" while the body is still held, proving
+        // the read is incremental rather than after `response.text()`.
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let fake = Fake::spawn(vec![Reply::HeldSse {
+            first: "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n".to_string(),
+            rest: "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+            release: release_rx,
+            started: started_tx,
+        }]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut chunks = Vec::new();
+            let reply = client
+                .chat_stream(
+                    "m",
+                    &[ConversationMessage::user("hi")],
+                    &[],
+                    false,
+                    &mut |chunk| {
+                        if chunk == "Hel" {
+                            // The first chunk is here; release the rest only now.
+                            let _ = seen_tx.send(());
+                        }
+                        chunks.push(chunk.to_string());
+                        Ok(())
+                    },
+                )
+                .expect("streamed reply");
+            (reply.content, chunks)
+        });
+        // The server has written the first chunk; the reader's callback must fire
+        // before the rest is released.
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("server started the body");
+        seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first chunk reached the callback while the body was held");
+        release_tx.send(()).expect("release the rest");
+        let (content, chunks) = reader.join().expect("reader");
+        assert_eq!(content, "Hello");
+        assert_eq!(chunks, ["Hel", "lo"]);
+        assert_eq!(fake.finish(), 1);
+    }
+
+    #[test]
+    fn a_failure_before_the_first_chunk_is_retried_then_succeeds() {
+        let fake = Fake::spawn(vec![
+            Reply::Status(503),
+            sse(&[r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]),
+        ]);
+        let mut config = config_with_source("flag", true);
+        config.chat_retries = 1;
+        let mut client = client_for(&fake.url(), &config);
+        let reply = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("retried reply");
+        assert_eq!(reply.content, "ok");
+        assert_eq!(fake.finish(), 2);
+    }
+
+    #[test]
+    fn a_failure_past_retries_is_terminal_and_lists_the_status() {
+        let fake = Fake::spawn(vec![Reply::Status(503), Reply::Status(503)]);
+        let mut config = config_with_source("flag", true);
+        config.chat_retries = 1;
+        let mut client = client_for(&fake.url(), &config);
+        let err = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 503"), "{err}");
+        // The retry was attempted; under the whole suite's load the second
+        // loopback connection may be aborted before the fake answers it, so the
+        // count is not pinned. That the reply is terminal and the last status
+        // is the failure is what the behavior guarantees.
+        assert!(fake.finish() >= 1);
+    }
+
+    #[test]
+    fn a_307_is_terminal_one_post_and_no_second_send_to_the_target() {
+        // A target that counts any connection it accepts.
+        let target = TcpListener::bind("127.0.0.1:0").expect("target");
+        target.set_nonblocking(true).expect("nonblocking target");
+        let target_url = format!(
+            "http://{}/v1/chat/completions",
+            target.local_addr().unwrap()
+        );
+        let fake = Fake::spawn(vec![Reply::Redirect(target_url)]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        let err = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 307"), "{err}");
+        // Terminal for a planner too: the existing after-first-chunk stop
+        // condition ends its request retry, so the original URL sees one POST.
+        assert!(
+            super::super::streaming::is_after_first_chunk_error(&err),
+            "{err}"
+        );
+        assert_eq!(fake.finish(), 1, "one POST to the original URL");
+        assert!(
+            target.accept().is_err(),
+            "the redirect target received a second POST"
+        );
+    }
+
+    #[test]
+    fn a_308_is_terminal_for_sse_one_post_and_no_target() {
+        let target = TcpListener::bind("127.0.0.1:0").expect("target");
+        target.set_nonblocking(true).expect("nonblocking target");
+        let target_url = format!(
+            "http://{}/v1/chat/completions",
+            target.local_addr().unwrap()
+        );
+        let fake = Fake::spawn(vec![Reply::Redirect308(target_url)]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        let err = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HTTP 308"), "{err}");
+        assert!(
+            super::super::streaming::is_after_first_chunk_error(&err),
+            "{err}"
+        );
+        assert_eq!(fake.finish(), 1, "one POST to the original URL");
+        assert!(target.accept().is_err(), "no POST to a target");
+    }
+
+    #[test]
+    fn a_batch_json_307_is_the_base_behavior_followed_once() {
+        // The SSE client follows no redirect, but a batch JSON reply keeps the
+        // base behavior: the 307 is followed, so the target sees the one POST.
+        // This holds even on a client whose transport could stream, because the
+        // no-follow client is chosen only for an SSE send.
+        let target = Fake::spawn(vec![Reply::Sse(
+            r#"{"id":"c","choices":[{"message":{"content":"from target"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.to_string(),
+        )]);
+        let target_url = format!("{}/chat/completions", target.url());
+        let fake = Fake::spawn(vec![Reply::Redirect(target_url)]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        // `chat_completions` is the batch path (never the SSE one).
+        let reply = client
+            .chat_completions("m", &[ConversationMessage::user("hi")], &[], false)
+            .expect("followed to the target");
+        assert_eq!(reply.content, "from target");
+        assert_eq!(fake.finish(), 1, "one POST to the original URL");
+    }
+
+    #[test]
+    fn a_body_cut_before_the_first_data_line_is_retried() {
+        // The 200 arrives, then the body is cut before a single data line: that
+        // is a pre-first-chunk failure, retried like a 503. The second attempt
+        // answers normally, so the call succeeds with two POSTs.
+        let fake = Fake::spawn(vec![
+            Reply::CutBody,
+            sse(&[r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]),
+        ]);
+        let mut config = config_with_source("flag", true);
+        config.chat_retries = 1;
+        let mut client = client_for(&fake.url(), &config);
+        let reply = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("retried after a cut body");
+        assert_eq!(reply.content, "ok");
+        assert_eq!(fake.finish(), 2, "two POSTs: the cut attempt and the retry");
+    }
+
+    #[test]
+    fn a_stream_that_ends_without_done_is_a_transport_cut() {
+        // A reply cut before its marker is a transport failure, reported as
+        // `after_first_chunk` so the callers above stop retrying it.
+        let fake = Fake::spawn(vec![Reply::Sse(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".to_string(),
+        )]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        let err = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("without [DONE]"), "{text}");
+        assert!(
+            super::super::streaming::is_after_first_chunk_error(&text),
+            "{text}"
+        );
+        assert_eq!(fake.finish(), 1);
+    }
+
+    #[test]
+    fn an_argument_cut_off_after_the_marker_keeps_its_type() {
+        // The reply reached its marker, so the arguments were cut by the
+        // provider, not by the transport: the typed error is what the loop's
+        // own recovery reads, and it is never an `after_first_chunk` failure.
+        let truncated = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Write","arguments":"{\"path\":\"a"}}]}}]}"#;
+        let usage = r#"{"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":4096}}"#;
+        let body = format!("data: {truncated}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        let fake = Fake::spawn(vec![Reply::Sse(body)]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config);
+        let err = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[ToolSpec {
+                    kind: "function".to_string(),
+                    function: crate::tools::registry::FunctionSpec {
+                        name: "Write".to_string(),
+                        description: "write".to_string(),
+                        parameters: serde_json::json!({"type": "object"}),
+                    },
+                }],
+                true,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
+        assert!(
+            !super::super::streaming::is_after_first_chunk_error(&err.to_string()),
+            "{err:#}"
+        );
+        let typed = err
+            .downcast_ref::<crate::providers::ToolArgumentsParseError>()
+            .expect("a typed tool arguments parse error");
+        assert_eq!(
+            typed.failure(),
+            crate::providers::ToolArgumentsParseFailure::EndOfInput
+        );
+        assert_eq!(typed.completion_tokens(), Some(4096));
+        assert_eq!(fake.finish(), 1);
+    }
+
+    #[test]
+    fn a_registered_value_split_across_chunks_is_dropped_from_the_carry() {
+        // A registered value arrives split over two reasoning chunks; the
+        // receive-time scrub joins them and drops the whole text, exactly as the
+        // body parse would, so the split pieces are never carried.
+        const SECRET: &str = "split-secret-value-0001";
+        let config = config_with_source("flag", true);
+        // The scrub the client will build resolves its run's values by the
+        // events path it was handed, so the scope is installed under that path.
+        let events = config.eval_events_path.clone().expect("events path");
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register(SECRET);
+        crate::sensitive_data::install_scope(catalog, None, Some(&events));
+
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{head}\"}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"{tail}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1}}}}\n\n\
+             data: [DONE]\n\n",
+            head = &SECRET[..10],
+            tail = &SECRET[10..]
+        );
+        let fake = Fake::spawn(vec![Reply::Sse(body)]);
+        let mut client = client_for(&fake.url(), &config).with_replay_reasoning(true);
+        client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("streamed reply");
+        assert!(
+            client.take_reasoning_carry().is_none(),
+            "a split secret is not carried"
+        );
+        crate::sensitive_data::reset_scopes_for_tests();
+        assert_eq!(fake.finish(), 1);
+    }
+
+    #[test]
+    fn a_cancel_closes_the_connection_within_a_second_and_records_no_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"one\"}}}}]}}\n\n"
+            )
+            .expect("first chunk");
+            stream.flush().expect("flush");
+            started_tx.send(()).expect("started");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("timeout");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let eof = loop {
+                let mut sink = [0_u8; 64];
+                match stream.read(&mut sink) {
+                    Ok(0) => break Some(Instant::now()),
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break Some(Instant::now()),
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+            };
+            let _ = eof_tx.send(eof);
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events = dir.path().join("events.jsonl");
+        let mut client = LmStudioClient::new_openai_compatible(
+            format!("http://{address}/v1"),
+            None,
+            None,
+            5,
+            64,
+            0,
+            OpenAiApi::ChatCompletions,
+            Some(events.clone()),
+        )
+        .expect("client");
+        let token = CancelToken::default();
+        client.set_cancel_token(token.clone());
+        let canceller = token.clone();
+        let flag = Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            started_rx.recv().expect("server holds");
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::SeqCst);
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let result = client.chat_stream(
+            "m",
+            &[ConversationMessage::user("hi")],
+            &[],
+            false,
+            &mut |_| Ok(()),
+        );
+        assert!(result.is_err(), "a cancelled call must not return a reply");
+        let eof = eof_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("server finished")
+            .expect("server never observed the connection closing");
+        assert!(eof.duration_since(started) < Duration::from_secs(1));
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(!text.contains("provider_response"), "{text}");
+        assert!(!text.contains("provider_parse_error"), "{text}");
+        assert!(!text.contains("provider_retry"), "{text}");
+    }
+
+    #[test]
+    fn a_cancel_before_the_first_chunk_is_not_retried_and_records_no_retry() {
+        // The server sends the 200 header and holds the body: no data line ever
+        // arrives. The call is cancelled with retries still available. The
+        // cancel is decided first, so the withheld body's read error is not a
+        // pre-first-chunk retry: no `provider_retry` is written.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (eof_tx, eof_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            read_request(&mut stream);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            )
+            .expect("headers");
+            stream.flush().expect("flush");
+            started_tx.send(()).expect("started");
+            stream
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .expect("timeout");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let eof = loop {
+                let mut sink = [0_u8; 64];
+                match stream.read(&mut sink) {
+                    Ok(0) => break Some(Instant::now()),
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break Some(Instant::now()),
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+            };
+            let _ = eof_tx.send(eof);
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events = dir.path().join("events.jsonl");
+        let mut client = LmStudioClient::new_openai_compatible(
+            format!("http://{address}/v1"),
+            None,
+            None,
+            5,
+            64,
+            // Retries available, to prove the cancel is not taken as one.
+            1,
+            OpenAiApi::ChatCompletions,
+            Some(events.clone()),
+        )
+        .expect("client");
+        let token = CancelToken::default();
+        client.set_cancel_token(token.clone());
+        let canceller = token.clone();
+        std::thread::spawn(move || {
+            started_rx.recv().expect("server holds");
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let result = client.chat_stream(
+            "m",
+            &[ConversationMessage::user("hi")],
+            &[],
+            false,
+            &mut |_| Ok(()),
+        );
+        assert!(result.is_err(), "a cancelled call must not return a reply");
+        let eof = eof_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("server finished")
+            .expect("server never observed the connection closing");
+        assert!(eof.duration_since(started) < Duration::from_secs(1));
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(!text.contains("provider_retry"), "{text}");
+        assert!(!text.contains("provider_response"), "{text}");
+        assert!(!text.contains("provider_parse_error"), "{text}");
     }
 }

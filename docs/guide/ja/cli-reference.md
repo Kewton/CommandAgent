@@ -92,7 +92,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--recovery-plan-auto-runs` | `<0..20>` 整数 | `0` | 直接 action、対応する REPL command、resume の UltraPlan 実行失敗後、検証済み Recovery Plan を最大この回数だけ実行します。初回実行は含まず、Plan 総実行数は最大 `1 + N`、`0` は手動 Recovery を維持します。 | [Plan YAML](plan-yaml.md) |
 | `--chat-timeout-secs` | `<CHAT_TIMEOUT_SECS>` 整数 | いずれかの役割が Ollama または LM Studio なら `600`、それ以外は `180` | プロバイダ呼び出しの接続およびリクエスト全体のタイムアウトを設定します。 | [重要な解決後の既定値](#重要な解決後の既定値) |
 | `--chat-retries` | `<CHAT_RETRIES>` 整数 | `1` | 最初のプロバイダ試行後の再試行回数を設定します。 | [プロバイダ失敗](troubleshooting.md#model-id-が存在しない) |
-| `--stream` | `<on\|off>` | TUI ではオン、直接アクションではオフ | executor と repair の表示ストリーミングを制御します。planner の機械形式出力は表示しません。ストリーミングには stdin と stdout の両方が対話型 TTY であることも必要です。 | [トップレベルキー](configuration.md#トップレベルキー) |
+| `--stream` | `<on\|off>` | TUI ではオン、直接アクションではオフ | プロバイダ出力をストリームで運び、stdin と stdout の両方が対話型 TTY で可視チャンクを描画できる場面では executor と repair のチャンクを描画します（planner の機械形式出力は表示しません）。明示的な `on` は、何も描画しない場面でも `openai-compatible` の輸送をストリームにします。 | [トップレベルキー](configuration.md#トップレベルキー) |
 | `--state-dir` | `<STATE_DIR>` パス | `$XDG_STATE_HOME/commandagent`、なければ `~/.local/state/commandagent` | 保存セッションと REPL 履歴の格納先を上書きします。既定 loader は旧 `anvilminimal` fallback を維持します。 | [パス](configuration.md#設定ファイルの探索パス) |
 | `--cwd` | `<CWD>` パス | 現在のディレクトリ | 設定探索と実行の前に、アクティブなワークスペースを設定して正規化します。 | [パス](configuration.md#設定ファイルの探索パス) |
 | `--fresh-session` | なし | オフ | 直接 `--prompt` 実行で `--resume` を無視し、新しいセッションを作ります。 | [セッションオプション](#排他関係と組み合わせ) |
@@ -156,6 +156,15 @@ context budget、timeout、profile、footer、stream などは `Config::from_cli
 | `chat_timeout_secs` | いずれかのプロバイダ役割が Ollama または LM Studio なら `600` 秒、両方がリモートなら `180` 秒 |
 | `chat_retries` | 最初の試行後に `1` 回再試行 |
 | `context_budget` | `65536` |
+
+### 組み込みの既定モデルが無いとき
+
+`--model` も preset の `model` も指定しない場合、組み込みの既定モデルが使われます。
+そのモデルが Ollama ホストに無いとき、provider エラーや `--doctor` はそれを報告し、
+自分で選んでいないタグの pull を求める代わりに、`ollama list`、
+`commandagent --provider ollama --model "<id>"`、`.commandagent/config.toml` の
+preset の `model` を案内します。詳細は
+[設定](configuration.md#組み込みの既定モデルが無いとき)を参照してください。
 
 ### 排他関係と組み合わせ
 

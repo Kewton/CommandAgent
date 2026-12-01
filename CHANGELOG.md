@@ -8,6 +8,98 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-01
+
+### Added
+
+- With an explicit `stream = "on"` (`--stream on`, a preset, or the config
+  key), the `openai-compatible` provider's `chat_completions` transport streams
+  the response as server-sent events, so a slow turn is not cut off by an idle
+  proxy (HTTP 524). The stream client follows no redirects, does not retry
+  internally and keeps no connection pool; only a failure before the first
+  chunk is retried. An absent or `"off"` value, LM Studio, the `responses` API
+  and runs under a `usage_tariff` or provider-billed wallet keep the single
+  non-streaming response, unchanged (#1142).
+- Per-preset `classifier_disable_thinking` (default `false`). When `true`, the
+  generic `openai-compatible` Classifier request adds
+  `"chat_template_kwargs": {"enable_thinking": false}` and sends no
+  `reasoning_effort`, so a thinking model answers within the 64-token
+  classifier cap. Other roles and providers are unaffected; with the setting
+  off, request bodies and events are unchanged (#1143).
+- First-run guidance when neither `--model` nor a preset `model` is set and
+  Ollama does not have the built-in default model: startup errors and
+  `--doctor` say the built-in default was used and point to `ollama list`,
+  `--model` and the preset `model` key. CommandAgent never pulls or picks a
+  model. An explicitly chosen model keeps the existing hint (#1118).
+- Open-source project files: a vulnerability reporting policy and supported
+  versions in `SECURITY.md` (#1112), a code of conduct, issue and pull request
+  templates, and Dependabot for `cargo` and `github-actions` (#1115).
+- README: a supported platforms table (source build, prebuilt binary, OS
+  sandbox backend) (#1116) and a key concepts table, with a pointer to the
+  translation table for the Japanese Gate 1 card and GUI labels (#1119).
+
+### Changed
+
+- The GUI package version now follows the crate version (#1116).
+- On a streamed turn (the default for interactive Executor and Repair turns on
+  Ollama and Gemini, and the planner stream), a failure after the first chunk
+  now ends the turn instead of resending it, so output is never sent twice.
+  This includes a turn deadline reached mid-stream, which previously emitted
+  `provider_turn_timeout` and retried the turn; it now ends with an
+  "after partial output" error and no `provider_turn_timeout` event. A failure
+  before the first chunk is retried as before (#1142).
+- READMEs, troubleshooting guides and the documentation index are in sync and
+  name `.commandagent/` as the runtime directory (#1114). Public docs no
+  longer contain personal local paths or private repository names (#1113), and
+  the repository layout separates product code, user docs and internal
+  maintainer records (#1117).
+
+### Fixed
+
+- A size refusal (an oversized read or output) is carried as typed data across
+  the pre-send scrub, so a registered secret or marker value equal to the
+  refusal phrase or part of its structure can no longer erase the count and
+  unit. A resumed refusal is rebuilt with the current scrub (#1098, #1129).
+
+## [0.1.3] - 2026-11-30
+
+### Added
+
+- Opt-in repair session policy for the first step repair and the first final
+  acceptance repair: `COMMANDAGENT_REPAIR_SESSION_POLICY` (`default`,
+  `compact_first`, `compact_over_messages:<N>`). With the variable unset, empty
+  or `default`, behavior is unchanged. `repair_session_mode` records the
+  session actually used. Experimental, for A/B measurement (#1121).
+- Opt-in phase session policy for UltraPlan phase boundaries:
+  `COMMANDAGENT_PHASE_SESSION_POLICY` (`shared`, `fresh_per_phase`). With the
+  variable unset, empty or `shared`, all phases share one session as before.
+  With `fresh_per_phase`, phase 2 and later start from a fresh session and keep
+  the structured handoff. Experimental, for A/B measurement (#1122).
+
+Invalid values of either variable fail before the first model call, with a
+fixed message that does not echo the input.
+
+### Changed
+
+- Compatible reasoning replay (`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1`)
+  now works together with a v1 provider-billed wallet instead of being refused
+  before the request. The wallet reserves and counts exactly the posted bytes.
+  Replay stays off by default; with replay off or without a wallet the request
+  body is unchanged (#1124).
+
+### Fixed
+
+- In the eval-events JSONL, the numbers of `compaction_over_budget`
+  (`remaining_chars`, `budget_chars`, `context_budget`) stay readable when a
+  registered config value equals one of those key names. The value is still
+  masked everywhere else (#1106).
+- The six `reasoning_replay_*` field names are protected only on the events
+  that write them (`provider_request`, `provider_response`). A credential equal
+  to one of these names is no longer returned as a plain dynamic key by the GUI
+  evidence projection (#1128).
+- The requirement-plan tests no longer depend on the length of `TMPDIR` or
+  `CARGO_TARGET_DIR` (#1109).
+
 ## [0.1.2] - 2026-11-29
 
 ### Added

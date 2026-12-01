@@ -4,12 +4,35 @@ Thank you for helping improve CommandAgent. Keep each change focused, preserve
 existing compatibility contracts, and add tests that demonstrate behavior
 changes.
 
+## Community guidelines
+
+By participating in this project you agree to follow the
+[Code of Conduct](CODE_OF_CONDUCT.md). Use the
+[issue templates](.github/ISSUE_TEMPLATE/) for bug reports and feature
+requests, and the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) when
+you open a pull request. Report security vulnerabilities as described in
+[`SECURITY.md`](SECURITY.md), not in a public issue.
+
+## What to read, and what to ignore
+
+Product code lives under `src/`, `gui/`, `tests/`, `packs/`, `intents/`,
+`workflows/`, and `examples/`. User and contributor documents live under
+`docs/guide/`, `docs/user/`, and `docs/dev/`. [`docs/README.md`](docs/README.md)
+has the full repository layout table.
+
+`dev-reports/` and `workspace/` are internal maintainer records that stay in the
+tree as a read-only archive; you do not need to read them to contribute. The
+team, CommandMate, and memory sections of `AGENTS.md` and `CLAUDE.md` describe
+the maintainers' internal multi-agent workflow and do not apply to external
+contributors. Historical evidence under `workspace/management/runs/` and
+`docs/migration/` is immutable.
+
 ## Development environment
 
 Install these tools before working on the repository:
 
 - Rust 1.88 or later, as declared in `Cargo.toml`
-- Python 3.10 for the evaluation golden tests, matching
+- Python 3.12 for the evaluation golden tests, matching
   `.github/workflows/ci.yml`
 - A Unix-like pseudo-terminal environment for the opt-in PTY tests
 
@@ -37,7 +60,7 @@ the environment gate and libtest's ignored-test flag:
 ANVIL_PTY_TESTS=1 cargo test --test tui_pty -- --include-ignored
 ```
 
-Python 3.10 runs the evaluation golden tests used in CI:
+Python 3.12 runs the evaluation golden tests used in CI:
 
 ```bash
 python3 -m unittest tests/eval/test_acceptance_contract.py
@@ -65,8 +88,10 @@ invariant, or vocabulary must include the corresponding ledger entry and
 compatibility review in the same pull request.
 
 Do not rewrite historical evidence under `workspace/management/runs/` or
-`docs/migration/`. Do not change the live `.anvil/` runtime namespace without
-an explicitly authorized state migration.
+`docs/migration/`. New runs, plans, repairs, and evidence use the
+`.commandagent/` runtime namespace; `.anvil/` remains a readable legacy path
+during migration. Do not change these runtime namespaces without an explicitly
+authorized state migration.
 
 ## CI regression suites
 

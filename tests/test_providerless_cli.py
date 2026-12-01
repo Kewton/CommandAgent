@@ -145,6 +145,86 @@ def assert_gone(pid: int) -> None:
     pytest.fail(f"process {pid} is still running")
 
 
+# A loopback Ollama stand-in that answers every POST /api/chat with HTTP 404,
+# so a direct run reaches the model-not-found guidance without a real provider.
+# The port is OS-assigned and announced on fd 3 after listen; the process exits
+# on SIGTERM or at its deadline.
+CHAT_404_MOCK_SOURCE = """
+import os, signal, socket, sys
+
+def stop(*_):
+    raise SystemExit
+
+signal.signal(signal.SIGTERM, stop)
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(8)
+server.settimeout(float(sys.argv[1]))
+print(server.getsockname()[1], os.getpid(), flush=True)
+hits = 0
+try:
+    while True:
+        conn, _ = server.accept()
+        conn.recv(65536)
+        body = b"{\\"error\\":\\"model not found\\"}"
+        conn.sendall(
+            b"HTTP/1.1 404 Not Found\\r\\nContent-Type: application/json\\r\\n"
+            + b"Content-Length: "
+            + str(len(body)).encode()
+            + b"\\r\\nConnection: close\\r\\n\\r\\n"
+            + body
+        )
+        conn.close()
+        hits += 1
+        print("hit", flush=True)
+except (SystemExit, socket.timeout):
+    pass
+finally:
+    print("hits=%d" % hits, flush=True)
+"""
+assert "'" not in CHAT_404_MOCK_SOURCE
+
+
+def chat_mock_start(deadline_sec: int = 30, ready_sec: int = 20) -> str:
+    """Start the 404 chat mock on fd 3 and read its ready line into PORT and MPID."""
+    return (
+        f"exec 3< <(python3 -I -c '{CHAT_404_MOCK_SOURCE}' {deadline_sec})\n"
+        f"read -r -t {ready_sec} -u 3 PORT MPID || {{ echo MOCK_NOT_READY; exit 1; }}\n"
+    )
+
+
+def chat_mock_command(extra: str = "", setup: str = "") -> str:
+    return "\n".join(
+        part
+        for part in [
+            setup,
+            chat_mock_start(),
+            f'"$BIN" --prompt hi --ollama-host "http://127.0.0.1:$PORT" {extra} '
+            '</dev/null >"$T/run.out" 2>"$T/run.err"',
+            "rc=$?",
+            "read -r -t 20 -u 3 HIT || echo MOCK_NO_HIT",
+            'kill -TERM "$MPID" 2>/dev/null || true',
+            "read -r -t 20 -u 3 _ || true",
+            'cat "$T/run.out" "$T/run.err"',
+            "exit $rc",
+        ]
+        if part
+    )
+
+
+def chat_case(command: str, **expected):
+    exp = {
+        "exit_code": "nonzero",
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "must_not_contain": ["MOCK_NOT_READY", "MOCK_NO_HIT"],
+        "files_exist": [],
+        "files_absent": [],
+    }
+    exp.update(expected)
+    return make_case(command=command, **exp)
+
+
 def write_document(path: Path, cases: list[dict]) -> Path:
     doc = {
         "schema": harness.SCHEMA,
@@ -516,6 +596,66 @@ def test_cases_get_distinct_directories(
     first = harness.run_case(case, binary, guard, case_path).stdout
     second = harness.run_case(case, binary, guard, case_path).stdout
     assert first != second
+
+
+def test_unspecified_model_404_reports_built_in_default_guidance(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    result = harness.run_case(
+        chat_case(
+            chat_mock_command(),
+            stdout_contains=[
+                "built-in default",
+                "ollama list",
+                "commandagent --provider ollama --model",
+                ".commandagent/config.toml",
+            ],
+            must_not_contain=["MOCK_NOT_READY", "MOCK_NO_HIT", "ollama pull"],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+
+
+def test_explicit_default_id_404_keeps_the_pull_guidance(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    result = harness.run_case(
+        chat_case(
+            chat_mock_command(extra='--model "qwen3.6:27b-coding-nvfp4"'),
+            stdout_contains=["ollama pull", "qwen3.6:27b-coding-nvfp4"],
+            must_not_contain=["MOCK_NOT_READY", "MOCK_NO_HIT", "built-in default"],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+
+
+def test_preset_default_id_404_keeps_the_pull_guidance(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    setup = "\n".join(
+        [
+            "mkdir -p .commandagent",
+            "printf '[preset.same]\\nmodel = \"qwen3.6:27b-coding-nvfp4\"\\n' "
+            "> .commandagent/config.toml",
+        ]
+    )
+    result = harness.run_case(
+        chat_case(
+            chat_mock_command(extra="--preset same", setup=setup),
+            stdout_contains=["ollama pull", "qwen3.6:27b-coding-nvfp4"],
+            must_not_contain=["MOCK_NOT_READY", "MOCK_NO_HIT", "built-in default"],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
 
 
 def test_owned_processes_are_reaped_after_the_case(

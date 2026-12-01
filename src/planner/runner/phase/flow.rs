@@ -64,6 +64,8 @@ mod phase_boundary;
 mod phase_entry;
 #[path = "../../ultra_plan_flow/phase_plan_resolution.rs"]
 mod phase_plan_resolution;
+#[path = "phase_session_policy.rs"]
+mod phase_session_policy;
 #[path = "../../pipeline.rs"]
 mod pipeline;
 mod recovery_authority;
@@ -275,6 +277,8 @@ pub fn generate_and_run_ultra_plan_with_ui(
     config: &Config,
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
+    super::repair_session_policy::resolve_from_env()?;
+    phase_session_policy::resolve_from_env()?;
     crate::tools::profile_tools::refuse_for_client(config, &*execution)?;
     let plan = generate_ultra_plan_with_ui(planner, goal, config, ui)?;
     save_ultra_plan(&config.workspace_root, &plan)?;
@@ -297,6 +301,8 @@ pub fn run_ultra_plan_with_ui(
     config: &Config,
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
+    super::repair_session_policy::resolve_from_env()?;
+    phase_session_policy::resolve_from_env()?;
     crate::structured_budget::command::guard(config)?;
     crate::tools::profile_tools::refuse_plan_for_client(&plan.profile, config, &*execution)?;
     let preset_plan = crate::planner::ultra_preset::is_profile_preset_plan(config, plan);
@@ -322,6 +328,9 @@ pub fn run_ultra_plan_with_ui(
     let mut phase_machine = phase_entry::start(config, plan, &mut ultra_context)?;
     let phases = plan.phases.clone();
     for (index, phase) in phases.iter().enumerate() {
+        if phase_session_policy::resets_at_phase_start(index)? {
+            ultra_session = SessionSnapshot::new();
+        }
         let runtime = resolve_profile_runtime(&plan.profile);
         let final_phase = index + 1 == plan.phases.len();
         let Some((step_plan, profile_snapshot)) = phase_entry::prepare(
@@ -931,11 +940,16 @@ pub fn run_ultra_plan_with_ui(
             }
             let compile_reanchored_retry =
                 compile_no_source_change_count > 0 && !acceptance_report.compile_errors.is_empty();
-            let (repair_session_mode, evidence_reanchored_retry, evidence_compact_retry) =
+            let (existing_mode, evidence_reanchored_retry, evidence_compact_retry) =
                 evidence_repair_retry_mode(
                     evidence_zero_edit_eligible,
                     evidence_no_source_change_count,
                 );
+            let repair_session_mode = super::repair_session_policy::final_mode(
+                existing_mode,
+                attempt,
+                ultra_session.messages.len(),
+            );
             let compile_narrow_no_snapshot_retry = compile_no_snapshot_narrow_retry_used
                 && compile_no_source_change_count >= FINAL_ACCEPTANCE_REPAIR_MAX_ATTEMPTS
                 && !acceptance_report.compile_errors.is_empty();
@@ -1024,7 +1038,7 @@ pub fn run_ultra_plan_with_ui(
             );
             escalation_carryover
                 .bind_repair_targets(&acceptance_report.artifact_repair_paths.failed_targets);
-            let repair_outcome = match if evidence_compact_retry {
+            let repair_outcome = match if repair_session_mode == "compact" {
                 let mut compact_session = SessionSnapshot::new();
                 run_final_acceptance_repair_with_carryover(
                     execution,
