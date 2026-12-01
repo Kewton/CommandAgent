@@ -583,10 +583,11 @@ impl Assembler {
 /// member that supplied text. The second value is the counted type of each
 /// piece dropped as a fragment.
 ///
-/// A block whose `index` occurred more than once (within or across deltas) was
-/// sent in pieces: it is a fragment pair, not a completed block, and every copy
-/// is dropped and counted once per piece. Valid JSON alone is not enough to be
-/// complete.
+/// An `index` that occurred more than once was sent in pieces. When every one
+/// of its pieces is a `reasoning.text` increment, they are joined into the one
+/// block the provider would have sent non-streamed; otherwise the index's
+/// pieces are all dropped, each counted once, and nothing of that index is
+/// carried. A block whose `index` occurred once is carried as received.
 fn reasoning_carry(
     details_seen: bool,
     details: &[(Option<u64>, RawBlock)],
@@ -601,12 +602,31 @@ fn reasoning_carry(
                 *counts.entry(*index).or_default() += 1;
             }
         }
+        let mut pieces = std::collections::BTreeMap::<u64, Vec<&RawBlock>>::new();
+        for (index, block) in details {
+            if let Some(index) = index
+                && counts[index] > 1
+            {
+                pieces.entry(*index).or_default().push(block);
+            }
+        }
         let mut kept = Vec::new();
+        let mut emitted = std::collections::BTreeSet::<u64>::new();
         let mut dropped = Vec::new();
         for (index, block) in details {
-            match index {
-                Some(index) if counts[index] > 1 => dropped.push(block.counted_type(scrub)),
-                _ => kept.push(block.clone()),
+            let Some(index) = index.filter(|index| counts[index] > 1) else {
+                kept.push(block.clone());
+                continue;
+            };
+            // One assembled block takes the place of its index's first piece,
+            // so the carried blocks keep the order they started in.
+            if !emitted.insert(index) {
+                continue;
+            }
+            let group = &pieces[&index];
+            match assembled_text_block(index, group) {
+                Some(assembled) => kept.push(assembled),
+                None => dropped.extend(group.iter().map(|piece| piece.counted_type(scrub))),
             }
         }
         let carry = (!kept.is_empty()).then_some(ReasoningCarry {
@@ -626,6 +646,52 @@ fn reasoning_carry(
         }),
         Vec::new(),
     )
+}
+
+/// The one block the pieces of a repeated `index` make, when every piece is a
+/// `reasoning.text` increment: the pieces' text joined in arrival order, in the
+/// non-streamed key order `type`, `text`, `format`, `index`.
+///
+/// `None` when any piece carries another member (`id`, `signature`, `summary`,
+/// `data`, …), another type, a `text` that is not a string, or a `format` that
+/// is not a string or differs from another piece's. Nothing is guessed from a
+/// shape the provider did not document.
+fn assembled_text_block(index: u64, pieces: &[&RawBlock]) -> Option<RawBlock> {
+    let mut text = String::new();
+    let mut format: Option<String> = None;
+    for piece in pieces {
+        let Ok(Value::Object(members)) = serde_json::from_str::<Value>(piece.text()) else {
+            return None;
+        };
+        if members
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "text" | "format" | "index"))
+        {
+            return None;
+        }
+        if members.get("type").and_then(Value::as_str) != Some("reasoning.text") {
+            return None;
+        }
+        text.push_str(members.get("text")?.as_str()?);
+        match members.get("format") {
+            None => {}
+            Some(Value::String(seen)) => match &format {
+                None => format = Some(seen.clone()),
+                Some(existing) if existing == seen => {}
+                Some(_) => return None,
+            },
+            Some(_) => return None,
+        }
+    }
+    let text = serde_json::to_string(&text).ok()?;
+    let raw = match &format {
+        Some(format) => format!(
+            r#"{{"type":"reasoning.text","text":{text},"format":{},"index":{index}}}"#,
+            serde_json::to_string(format).ok()?
+        ),
+        None => format!(r#"{{"type":"reasoning.text","text":{text},"index":{index}}}"#),
+    };
+    RawBlock::from_json_text(&raw)
 }
 
 #[cfg(test)]
@@ -864,28 +930,30 @@ mod tests {
     }
 
     #[test]
-    fn two_reasoning_details_fragments_with_one_index_are_dropped() {
-        // A block split over two deltas, each element under `index: 0`, is a
-        // fragment pair, not two complete blocks; valid JSON alone is not
-        // enough. Neither copy is carried, and the reply still completes.
+    fn two_pieces_under_one_index_are_assembled_into_one_block() {
+        // A block split over two deltas, each element under `index: 0`, is the
+        // same `reasoning.text` increment twice: the text is joined in arrival
+        // order and replayed once, and the reply still completes.
         let payloads = [
-            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"par"}]}}]}"#,
-            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"tial"}],"content":"done"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"par","format":"unknown","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"tial","format":"unknown","index":0}],"content":"done"},"finish_reason":"stop"}]}"#,
         ];
         let (parsed, _) = assemble(&payloads).unwrap();
         assert_eq!(parsed.reply.content, "done");
-        assert!(
-            parsed.reasoning.is_none(),
-            "two fragments under one index are not a completed block"
+        assert_eq!(
+            parsed.block_texts(),
+            [r#"{"type":"reasoning.text","text":"partial","format":"unknown","index":0}"#]
         );
-        assert_eq!(parsed.replay.replayed_blocks, 0);
-        assert_eq!(parsed.replay.dropped_blocks, 2);
-        assert_eq!(parsed.replay.dropped_types, vec!["reasoning.text"; 2]);
+        assert_eq!(parsed.replay.replayed_blocks, 1);
+        assert_eq!(parsed.replay.dropped_blocks, 0);
+        assert!(parsed.replay.dropped_types.is_empty());
     }
 
     #[test]
     fn two_reasoning_details_fragments_within_one_delta_are_dropped() {
-        // The same `index` twice inside one delta is the same fragment pair.
+        // The same `index` twice inside one delta, with no `type`, is not the
+        // documented increment shape: the index is not assembled, and both
+        // pieces are dropped and counted.
         let payloads = [
             r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"text":"a"},{"index":0,"text":"b"}],"content":"x"},"finish_reason":"stop"}]}"#,
         ];
@@ -896,51 +964,198 @@ mod tests {
     }
 
     #[test]
-    fn three_pieces_under_one_index_are_dropped_and_counted_once_each() {
-        // One block streamed in three pieces under one `index`: no carry, and
-        // every dropped piece is one dropped block with its counted type in the
-        // existing record fields (Issue #1179, counting only).
+    fn three_pieces_under_one_index_are_assembled_into_one_block() {
+        // One block streamed in three pieces under one `index`: the pieces make
+        // one block, carried once, and nothing is counted as dropped.
         let payloads = [
-            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"a"}]}}]}"#,
-            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"b"}]}}]}"#,
-            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"c"}],"content":"done"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"a","format":"unknown","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"b","format":"unknown","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"c","format":"unknown","index":0}],"content":"done"},"finish_reason":"stop"}]}"#,
         ];
         let (parsed, _) = assemble(&payloads).unwrap();
         assert_eq!(parsed.reply.content, "done");
-        assert!(parsed.reasoning.is_none(), "{:?}", parsed.reasoning);
-        assert_eq!(parsed.replay.replayed_blocks, 0);
-        assert_eq!(parsed.replay.dropped_blocks, 3);
-        assert_eq!(parsed.replay.dropped_types, vec!["reasoning.text"; 3]);
-        // The existing `provider_response` fields carry the count even though
-        // nothing was carried.
-        let additions = parsed.replay.response_additions();
-        assert_eq!(additions["reasoning_replay_blocks"], 0);
-        assert_eq!(additions["reasoning_replay_dropped_blocks"], 3);
         assert_eq!(
-            additions["reasoning_replay_dropped_types"],
-            json!(["reasoning.text", "reasoning.text", "reasoning.text"])
+            parsed.block_texts(),
+            [r#"{"type":"reasoning.text","text":"abc","format":"unknown","index":0}"#]
         );
+        assert_eq!(parsed.replay.replayed_blocks, 1);
+        assert_eq!(parsed.replay.dropped_blocks, 0);
+        let additions = parsed.replay.response_additions();
+        assert_eq!(additions["reasoning_replay_blocks"], 1);
+        assert_eq!(additions["reasoning_replay_dropped_blocks"], 0);
     }
 
     #[test]
-    fn two_interleaved_indexes_keep_the_single_block_and_count_the_fragments() {
+    fn two_interleaved_indexes_keep_the_single_block_and_assemble_the_other() {
         // `index` 0 arrives in two pieces around one complete `index` 1 block:
-        // only the block whose index occurred once is carried, and the two
-        // pieces of index 0 are counted.
+        // the pieces join into one block, and the single block stays as it
+        // arrived, in the order each started in.
         let payloads = [
-            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"par"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"par","format":"unknown","index":0}]}}]}"#,
             r#"{"choices":[{"delta":{"reasoning_details":[{"index":1,"type":"reasoning.encrypted","data":"opaque"}],"content":"half"}}]}"#,
-            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"tial"}],"content":"done"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"tial","format":"unknown","index":0}],"content":"done"},"finish_reason":"stop"}]}"#,
         ];
         let (parsed, _) = assemble(&payloads).unwrap();
         assert_eq!(parsed.reply.content, "halfdone");
         assert_eq!(
             parsed.block_texts(),
-            [r#"{"index":1,"type":"reasoning.encrypted","data":"opaque"}"#]
+            [
+                r#"{"type":"reasoning.text","text":"partial","format":"unknown","index":0}"#,
+                r#"{"index":1,"type":"reasoning.encrypted","data":"opaque"}"#,
+            ]
+        );
+        assert_eq!(parsed.replay.replayed_blocks, 2);
+        assert_eq!(parsed.replay.dropped_blocks, 0);
+    }
+
+    #[test]
+    fn the_assembled_block_matches_the_non_stream_block_bytes() {
+        // The streamed pieces and the non-streamed message carry the same
+        // reasoning; the assembled block is byte for byte the block the body
+        // parse would have read, key order included.
+        let non_stream = r#"{"type":"reasoning.text","text":" determine if 3 is prime","format":"unknown","index":0}"#;
+        let body =
+            format!(r#"{{"choices":[{{"message":{{"reasoning_details":[{non_stream}]}}}}]}}"#);
+        let non_stream_carry = replay::carry_from_body(&body);
+        let Some(ReasoningShape::Details(blocks)) = non_stream_carry.shape else {
+            panic!("a non-stream block");
+        };
+        assert_eq!(blocks[0].text(), non_stream);
+
+        let pieces = [" determine", " if 3", " is prime"];
+        let mut source = String::new();
+        for piece in pieces {
+            let text = serde_json::to_string(piece).unwrap();
+            source.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"reasoning_details\":[{{\"type\":\"reasoning.text\",\"text\":{text},\"format\":\"unknown\",\"index\":0}}]}}}}]}}\n\n"
+            ));
+        }
+        source.push_str(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        );
+        let parsed = read_stream(Cursor::new(source), &|_| {}, &mut |_| Ok(())).unwrap();
+        assert_eq!(parsed.block_texts(), [non_stream]);
+        assert_eq!(parsed.replay.replayed_blocks, 1);
+    }
+
+    #[test]
+    fn interleaved_indexes_assemble_in_index_order() {
+        // `index` 0 and `index` 1 alternate; each joins its own pieces, and the
+        // two blocks go out in index order (0, then 1).
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"al","format":"unknown","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"be","format":"unknown","index":1}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"pha","format":"unknown","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"ta","format":"unknown","index":1}],"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(
+            parsed.block_texts(),
+            [
+                r#"{"type":"reasoning.text","text":"alpha","format":"unknown","index":0}"#,
+                r#"{"type":"reasoning.text","text":"beta","format":"unknown","index":1}"#,
+            ]
+        );
+        assert_eq!(parsed.replay.replayed_blocks, 2);
+        assert_eq!(parsed.replay.dropped_blocks, 0);
+    }
+
+    #[test]
+    fn a_piece_with_another_member_drops_its_index_and_the_other_index_is_kept() {
+        // One `signature` piece makes index 0 unsafe to join; index 1 is a
+        // clean increment pair and is carried. Only index 0's pieces are counted.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"a","format":"unknown","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"b","format":"unknown","index":0,"signature":"sig"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"c","format":"unknown","index":1}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"d","format":"unknown","index":1}],"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(
+            parsed.block_texts(),
+            [r#"{"type":"reasoning.text","text":"cd","format":"unknown","index":1}"#]
         );
         assert_eq!(parsed.replay.replayed_blocks, 1);
         assert_eq!(parsed.replay.dropped_blocks, 2);
         assert_eq!(parsed.replay.dropped_types, vec!["reasoning.text"; 2]);
+    }
+
+    #[test]
+    fn a_format_conflict_or_another_type_drops_the_index() {
+        // A differing `format`, a `reasoning.summary` piece, and a non-string
+        // `text` each make the index unsafe to join; every piece is dropped and
+        // counted, and no block is carried.
+        let cases = [
+            (
+                r#"{"type":"reasoning.text","text":"a","format":"unknown","index":0}"#,
+                r#"{"type":"reasoning.text","text":"b","format":"json","index":0}"#,
+                vec!["reasoning.text", "reasoning.text"],
+            ),
+            (
+                r#"{"type":"reasoning.text","text":"a","format":"unknown","index":0}"#,
+                r#"{"type":"reasoning.summary","text":"b","format":"unknown","index":0}"#,
+                vec!["reasoning.text", "unknown"],
+            ),
+            (
+                r#"{"type":"reasoning.text","text":"a","format":"unknown","index":0}"#,
+                r#"{"type":"reasoning.text","text":7,"format":"unknown","index":0}"#,
+                vec!["reasoning.text", "reasoning.text"],
+            ),
+        ];
+        for (first, second, counted) in cases {
+            let first = format!(r#"{{"choices":[{{"delta":{{"reasoning_details":[{first}]}}}}]}}"#);
+            let second = format!(
+                r#"{{"choices":[{{"delta":{{"reasoning_details":[{second}],"content":"done"}},"finish_reason":"stop"}}]}}"#
+            );
+            let (parsed, _) = assemble(&[first.as_str(), second.as_str()]).unwrap();
+            assert!(parsed.reasoning.is_none(), "{first} + {second}");
+            assert_eq!(parsed.replay.dropped_blocks, 2, "{first} + {second}");
+            assert_eq!(parsed.replay.dropped_types, counted, "{first} + {second}");
+        }
+    }
+
+    #[test]
+    fn pieces_without_a_format_are_joined_without_one() {
+        // `format` is not required by the increment shape: when no piece has
+        // it, the joined block has the same members minus `format` (nothing is
+        // invented), in key order.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"a","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"b","index":0}],"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(
+            parsed.block_texts(),
+            [r#"{"type":"reasoning.text","text":"ab","index":0}"#]
+        );
+    }
+
+    #[test]
+    fn a_scrubbed_assembled_block_is_dropped_once_and_counted_once() {
+        // The joined block goes through the existing scrub boundary: a value
+        // the scrub would rewrite drops the whole block once, not per piece.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"fake-reasoning-secret-1103","format":"unknown","index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":" tail","format":"unknown","index":0}],"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let scrub = |value: &mut Value| {
+            if value.to_string().contains("fake-reasoning-secret-1103") {
+                *value = json!("<redacted>");
+            }
+        };
+        let mut source = String::new();
+        for payload in &payloads {
+            source.push_str("data: ");
+            source.push_str(payload);
+            source.push_str("\n\n");
+        }
+        source.push_str("data: [DONE]\n\n");
+        let parsed = read_stream(Cursor::new(source), &scrub, &mut |_| Ok(())).unwrap();
+        assert!(parsed.reasoning.is_none(), "{:?}", parsed.reasoning);
+        assert_eq!(parsed.replay.replayed_blocks, 0);
+        assert_eq!(parsed.replay.dropped_blocks, 1);
+        assert_eq!(parsed.replay.dropped_types, vec!["reasoning.text"]);
     }
 
     #[test]

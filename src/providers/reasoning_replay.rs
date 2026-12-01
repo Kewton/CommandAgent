@@ -121,8 +121,8 @@ impl RawBlock {
             .map(|_| Self(text.to_string()))
     }
 
-    /// The exact text, for a byte comparison in a test.
-    #[cfg(test)]
+    /// The exact text, for a byte comparison or to read a streamed piece's
+    /// members.
     pub(crate) fn text(&self) -> &str {
         &self.0
     }

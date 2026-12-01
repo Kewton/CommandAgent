@@ -247,8 +247,11 @@ off のままです。off のときは何も記録・付与・送信せず、LM 
 - その turn の輸送は[設定](configuration.md)の規則に従います。既定では単一の
   non-streaming 応答のままで、wallet なしの明示的な `stream = "on"` のときだけ
   サーバー送信イベントとして運びます。replay は streamed の応答にも適用し、各 chunk の
-  `choices[0].delta` から読みます。同じ `index` の繰り返しで分割して届いた block は
-  断片の組とみなして丸ごと外し、replay しません。外した断片は
+  `choices[0].delta` から読みます。同じ `index` で分割して届いた断片は、すべてが
+  `type`・`text`・`format`・`index` 以外の項目を持たない `reasoning.text` の増分で、
+  `text` が文字列、`type` と `format` が食い違わないときに限り、`text` を届いた順に連結して
+  1 つの block（`type`、`text`、`format`、`index`）にまとめ、1 回だけ replay します。
+  それ以外の繰り返し `index` は丸ごと外し、外した断片は
   `reasoning_replay_dropped_blocks` と `reasoning_replay_dropped_types` に数えます。
 
 replay と **provider 請求の run budget（wallet）** はこの経路で同時に使えます。wallet の経路では

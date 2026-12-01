@@ -283,10 +283,14 @@ Scope:
   [Configuration](configuration.md): it stays on the single non-streaming
   response by default and is carried as server-sent events only under an
   explicit `stream = "on"` with no wallet. Replay applies to a streamed reply
-  too, read from each chunk's `choices[0].delta`; a block sent in pieces under
-  a repeated `index` is a fragment pair and is dropped whole instead of
-  replayed, and each dropped piece is counted in
-  `reasoning_replay_dropped_blocks` and `reasoning_replay_dropped_types`.
+  too, read from each chunk's `choices[0].delta`; pieces sent under a repeated
+  `index` are joined when every piece is a `reasoning.text` increment whose
+  members are only `type`, `text`, `format`, and `index`, whose `text` is a
+  string, and whose `type` and `format` do not differ: their `text` is
+  concatenated in arrival order into one block (`type`, `text`, `format`,
+  `index`) and replayed once. Any other repeated `index` is dropped whole, and
+  each dropped piece is counted in `reasoning_replay_dropped_blocks` and
+  `reasoning_replay_dropped_types`.
 
 Replay and a **provider-billed run budget (wallet)** can both be on for this
 route. Under a wallet the body is no longer re-serialized before it is reserved

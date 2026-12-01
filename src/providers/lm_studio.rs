@@ -5750,6 +5750,356 @@ mod stream_tests {
         assert_eq!(fake.finish(), 1);
     }
 
+    /// A loopback fake that answers each request from `replies` and keeps every
+    /// request body, so a test can read what the next turn sent. 127.0.0.1 only.
+    struct RecordingFake {
+        address: SocketAddr,
+        bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+        stop: Arc<AtomicBool>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    impl RecordingFake {
+        fn spawn(replies: Vec<Reply>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+            let address = listener.local_addr().expect("address");
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&bodies);
+            let stop = Arc::new(AtomicBool::new(false));
+            let halted = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                let mut served = 0;
+                while served < replies.len() && !halted.load(Ordering::SeqCst) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(accepted) => accepted,
+                        Err(_) if halted.load(Ordering::SeqCst) => break,
+                        Err(err) => panic!("accept: {err}"),
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(30)))
+                        .expect("read timeout");
+                    let Some(body) = read_request_body(&mut stream) else {
+                        continue;
+                    };
+                    recorded.lock().expect("bodies").push(body);
+                    let _ = write_reply(&mut stream, &replies[served]);
+                    served += 1;
+                }
+            });
+            Self {
+                address,
+                bodies,
+                stop,
+                handle,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/v1", self.address)
+        }
+
+        /// Stop the server and return the request bodies it read, in order.
+        fn finish(self) -> Vec<Vec<u8>> {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.address);
+            self.handle.join().expect("fake");
+            self.bodies.lock().expect("bodies").clone()
+        }
+    }
+
+    /// One full request body, or `None` when the client closed before sending
+    /// it.
+    fn read_request_body(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut data = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(read) => read,
+                Err(_) => return None,
+            };
+            data.extend_from_slice(&buffer[..read]);
+            let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if data.len() >= end + 4 + length {
+                return Some(data);
+            }
+        }
+    }
+
+    /// One SSE chunk carrying one `reasoning.text` increment of `index`, in the
+    /// shape the provider was observed to stream.
+    fn text_piece(index: u64, text: &str) -> String {
+        let text = serde_json::to_string(text).expect("text");
+        format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"reasoning_details\":[{{\"type\":\"reasoning.text\",\"text\":{text},\"format\":\"unknown\",\"index\":{index}}}]}}}}]}}\n\n"
+        )
+    }
+
+    /// The SSE reply made of these `data:` chunks, then a content chunk, usage,
+    /// and the `[DONE]` marker.
+    fn sse_body(chunks: &[String]) -> Reply {
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str(chunk);
+        }
+        body.push_str(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\
+             \"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n\
+             data: [DONE]\n\n",
+        );
+        Reply::Sse(body)
+    }
+
+    /// The one assembled block of a carry, as its exact JSON text.
+    fn carried_block(carry: &crate::providers::reasoning_replay::ReasoningCarry) -> String {
+        match carry.shape.as_ref() {
+            Some(crate::providers::reasoning_replay::ReasoningShape::Details(blocks)) => {
+                blocks[0].text().to_string()
+            }
+            other => panic!("details expected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_fragmented_block_is_replayed_once_on_the_next_stream_turn() {
+        // One reasoning block arrives in three increments under `index: 0`. The
+        // carry is the block the non-streamed reply would have sent, and the
+        // next turn's request holds it once, byte for byte.
+        let non_stream = r#"{"type":"reasoning.text","text":" determine if 3 is prime","format":"unknown","index":0}"#;
+        let pieces = [" determine", " if 3", " is prime"];
+        let chunks = pieces.map(|piece| text_piece(0, piece));
+        let fake = RecordingFake::spawn(vec![
+            sse_body(&chunks),
+            sse(&[r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events = dir.path().join("events.jsonl");
+        let mut config = config_with_source("flag", true);
+        config.eval_events_path = Some(events.clone());
+        let mut client = client_for(&fake.url(), &config).with_replay_reasoning(true);
+        client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("first turn");
+        let carry = client.take_reasoning_carry().expect("one assembled block");
+        assert_eq!(carried_block(&carry), non_stream);
+        let mut assistant = ConversationMessage::assistant("done", Vec::new());
+        assistant.reasoning = carry;
+        client
+            .chat_stream(
+                "m",
+                &[
+                    ConversationMessage::user("hi"),
+                    assistant,
+                    ConversationMessage::user("go on"),
+                ],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("second turn");
+        let bodies = fake.finish();
+        assert_eq!(bodies.len(), 2);
+        let second = String::from_utf8_lossy(&bodies[1]).to_string();
+        assert!(
+            second.contains(&format!("\"reasoning_details\":[{non_stream}]")),
+            "{second}"
+        );
+        assert_eq!(second.matches(non_stream).count(), 1, "{second}");
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(text.contains("\"reasoning_replay_blocks\":1"), "{text}");
+        assert!(
+            text.contains("\"reasoning_replay_dropped_blocks\":0"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn two_interleaved_indexes_are_replayed_in_index_order() {
+        // `index` 0 and `index` 1 alternate; each joins its own increments, and
+        // the next request carries the two blocks in index order.
+        let chunks = [
+            text_piece(0, "al"),
+            text_piece(1, "be"),
+            text_piece(0, "pha"),
+            text_piece(1, "ta"),
+        ];
+        let fake = RecordingFake::spawn(vec![
+            sse_body(&chunks),
+            sse(&[r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]),
+        ]);
+        let config = config_with_source("flag", true);
+        let mut client = client_for(&fake.url(), &config).with_replay_reasoning(true);
+        client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("first turn");
+        let carry = client.take_reasoning_carry().expect("two assembled blocks");
+        let blocks = match carry.shape.as_ref() {
+            Some(crate::providers::reasoning_replay::ReasoningShape::Details(blocks)) => blocks
+                .iter()
+                .map(|block| block.text().to_string())
+                .collect::<Vec<_>>(),
+            other => panic!("details expected, got {other:?}"),
+        };
+        assert_eq!(
+            blocks,
+            [
+                r#"{"type":"reasoning.text","text":"alpha","format":"unknown","index":0}"#,
+                r#"{"type":"reasoning.text","text":"beta","format":"unknown","index":1}"#,
+            ]
+        );
+        let mut assistant = ConversationMessage::assistant("done", Vec::new());
+        assistant.reasoning = carry;
+        client
+            .chat_stream(
+                "m",
+                &[
+                    ConversationMessage::user("hi"),
+                    assistant,
+                    ConversationMessage::user("go on"),
+                ],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("second turn");
+        let bodies = fake.finish();
+        let second = String::from_utf8_lossy(&bodies[1]).to_string();
+        assert!(
+            second.contains(&format!(
+                "\"reasoning_details\":[{},{}]",
+                blocks[0], blocks[1]
+            )),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn a_conflicting_index_is_counted_and_the_other_is_replayed() {
+        // Index 0's second piece carries a `signature`, so index 0 cannot be
+        // joined and both pieces are dropped and counted; index 1 is a clean
+        // pair and is carried.
+        let signature_piece = "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[\
+            {\"type\":\"reasoning.text\",\"text\":\"b\",\"format\":\"unknown\",\"index\":0,\"signature\":\"sig\"}]}}]}\n\n";
+        let chunks = [
+            text_piece(0, "a"),
+            signature_piece.to_string(),
+            text_piece(1, "c"),
+            text_piece(1, "d"),
+        ];
+        let fake = RecordingFake::spawn(vec![
+            sse_body(&chunks),
+            sse(&[r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#]),
+        ]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events = dir.path().join("events.jsonl");
+        let mut config = config_with_source("flag", true);
+        config.eval_events_path = Some(events.clone());
+        let mut client = client_for(&fake.url(), &config).with_replay_reasoning(true);
+        client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("first turn");
+        let carry = client.take_reasoning_carry().expect("the clean index");
+        assert_eq!(
+            carried_block(&carry),
+            r#"{"type":"reasoning.text","text":"cd","format":"unknown","index":1}"#
+        );
+        let mut assistant = ConversationMessage::assistant("done", Vec::new());
+        assistant.reasoning = carry;
+        client
+            .chat_stream(
+                "m",
+                &[
+                    ConversationMessage::user("hi"),
+                    assistant,
+                    ConversationMessage::user("go on"),
+                ],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .expect("second turn");
+        let bodies = fake.finish();
+        let second = String::from_utf8_lossy(&bodies[1]).to_string();
+        assert!(!second.contains("\"index\":0"), "{second}");
+        assert!(
+            second.contains(r#""reasoning_details":[{"type":"reasoning.text","text":"cd","format":"unknown","index":1}]"#),
+            "{second}"
+        );
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(text.contains("\"reasoning_replay_blocks\":1"), "{text}");
+        assert!(
+            text.contains("\"reasoning_replay_dropped_blocks\":2"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "\"reasoning_replay_dropped_types\":[\"reasoning.text\",\"reasoning.text\"]"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_cut_stream_replays_nothing_and_counts_nothing() {
+        // Issue #1142's guarantee: a stream cut before `[DONE]` is a failure, so
+        // its increments are neither carried nor counted and no response is
+        // recorded.
+        let body = [text_piece(0, "par"), text_piece(0, "tial")].concat();
+        let fake = RecordingFake::spawn(vec![Reply::Sse(body)]);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let events = dir.path().join("events.jsonl");
+        let mut config = config_with_source("flag", true);
+        config.eval_events_path = Some(events.clone());
+        let mut client = client_for(&fake.url(), &config).with_replay_reasoning(true);
+        let error = client
+            .chat_stream(
+                "m",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+                &mut |_| Ok(()),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("without [DONE]"), "{error}");
+        assert!(client.take_reasoning_carry().is_none());
+        let bodies = fake.finish();
+        assert_eq!(bodies.len(), 1);
+        let text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(!text.contains("provider_response"), "{text}");
+        assert!(!text.contains("\"reasoning_replay_blocks\""), "{text}");
+        assert!(
+            !text.contains("\"reasoning_replay_dropped_blocks\""),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_cancel_closes_the_connection_within_a_second_and_records_no_response() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
