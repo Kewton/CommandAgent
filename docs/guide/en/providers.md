@@ -285,7 +285,8 @@ Scope:
   explicit `stream = "on"` with no wallet. Replay applies to a streamed reply
   too, read from each chunk's `choices[0].delta`; a block sent in pieces under
   a repeated `index` is a fragment pair and is dropped whole instead of
-  replayed.
+  replayed, and each dropped piece is counted in
+  `reasoning_replay_dropped_blocks` and `reasoning_replay_dropped_types`.
 
 Replay and a **provider-billed run budget (wallet)** can both be on for this
 route. Under a wallet the body is no longer re-serialized before it is reserved

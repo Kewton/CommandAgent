@@ -146,7 +146,7 @@ impl RawBlock {
     /// does not know, and a known name that a registered value would rewrite, are
     /// both `unknown`, so a free-form type and a secret that happens to equal a
     /// known name never appear in evidence.
-    fn counted_type(&self, scrub: &dyn Fn(&mut Value)) -> String {
+    pub(crate) fn counted_type(&self, scrub: &dyn Fn(&mut Value)) -> String {
         let kind = self
             .decoded()
             .as_ref()

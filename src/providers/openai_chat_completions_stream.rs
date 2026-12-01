@@ -211,7 +211,7 @@ struct Assembler {
     details_seen: bool,
     /// Every `reasoning_details` block received, with its `index` when it had
     /// one. At `finish`, an index seen more than once is a fragment pair and is
-    /// dropped whole.
+    /// dropped whole, and each dropped piece is counted.
     details: Vec<(Option<u64>, RawBlock)>,
     /// The highest-priority string member seen so far, and its text. The first
     /// of `reasoning` then `reasoning_content` that arrives wins for good.
@@ -536,11 +536,12 @@ impl Assembler {
             native_finish_reason: self.native_finish_reason,
             cache_write: crate::providers::usage_observation::observe_chat_cache_write(usage_raw),
         };
-        let carry = reasoning_carry(
+        let (carry, fragment_types) = reasoning_carry(
             self.details_seen,
             &self.details,
             self.string_field,
             &self.string_text,
+            scrub,
         );
         let (reasoning, record) = match carry {
             Some(carry) => {
@@ -548,6 +549,15 @@ impl Assembler {
                 ((!kept.is_empty()).then_some(kept), record)
             }
             None => (None, ReplayRecord::default()),
+        };
+        let record = ReplayRecord {
+            replayed_blocks: record.replayed_blocks,
+            dropped_blocks: record.dropped_blocks + fragment_types.len(),
+            dropped_types: record
+                .dropped_types
+                .into_iter()
+                .chain(fragment_types)
+                .collect(),
         };
         Ok(StreamedReply {
             reply,
@@ -570,17 +580,20 @@ impl Assembler {
 /// The joined reasoning, as `reasoning_replay` reads a message: the complete
 /// `reasoning_details` blocks when any `reasoning_details` was present (an
 /// empty one is no reasoning and does not fall back), otherwise the one string
-/// member that supplied text.
+/// member that supplied text. The second value is the counted type of each
+/// piece dropped as a fragment.
 ///
 /// A block whose `index` occurred more than once (within or across deltas) was
 /// sent in pieces: it is a fragment pair, not a completed block, and every copy
-/// is dropped. Valid JSON alone is not enough to be complete.
+/// is dropped and counted once per piece. Valid JSON alone is not enough to be
+/// complete.
 fn reasoning_carry(
     details_seen: bool,
     details: &[(Option<u64>, RawBlock)],
     field: Option<&'static str>,
     text: &str,
-) -> Option<ReasoningCarry> {
+    scrub: &dyn Fn(&mut Value),
+) -> (Option<ReasoningCarry>, Vec<String>) {
     if details_seen {
         let mut counts = std::collections::BTreeMap::<u64, usize>::new();
         for (index, _) in details {
@@ -588,24 +601,31 @@ fn reasoning_carry(
                 *counts.entry(*index).or_default() += 1;
             }
         }
-        let kept = details
-            .iter()
-            .filter(|(index, _)| index.is_none_or(|index| counts[&index] == 1))
-            .map(|(_, block)| block.clone())
-            .collect::<Vec<_>>();
-        return (!kept.is_empty()).then_some(ReasoningCarry {
+        let mut kept = Vec::new();
+        let mut dropped = Vec::new();
+        for (index, block) in details {
+            match index {
+                Some(index) if counts[index] > 1 => dropped.push(block.counted_type(scrub)),
+                _ => kept.push(block.clone()),
+            }
+        }
+        let carry = (!kept.is_empty()).then_some(ReasoningCarry {
             shape: Some(ReasoningShape::Details(kept)),
         });
+        return (carry, dropped);
     }
     let (Some(field), false) = (field, text.is_empty()) else {
-        return None;
+        return (None, Vec::new());
     };
-    Some(ReasoningCarry {
-        shape: Some(ReasoningShape::Text {
-            field: field.to_string(),
-            text: text.to_string(),
+    (
+        Some(ReasoningCarry {
+            shape: Some(ReasoningShape::Text {
+                field: field.to_string(),
+                text: text.to_string(),
+            }),
         }),
-    })
+        Vec::new(),
+    )
 }
 
 #[cfg(test)]
@@ -615,7 +635,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Frame, read_stream};
-    use crate::providers::reasoning_replay::ReasoningShape;
+    use crate::providers::reasoning_replay::{self as replay, ReasoningShape, ReplayRecord};
 
     /// Assemble one SSE reply from these `data:` payloads, collected in order,
     /// with the `[DONE]` marker last.
@@ -858,6 +878,9 @@ mod tests {
             parsed.reasoning.is_none(),
             "two fragments under one index are not a completed block"
         );
+        assert_eq!(parsed.replay.replayed_blocks, 0);
+        assert_eq!(parsed.replay.dropped_blocks, 2);
+        assert_eq!(parsed.replay.dropped_types, vec!["reasoning.text"; 2]);
     }
 
     #[test]
@@ -868,6 +891,133 @@ mod tests {
         ];
         let (parsed, _) = assemble(&payloads).unwrap();
         assert!(parsed.reasoning.is_none(), "{:?}", parsed.reasoning);
+        assert_eq!(parsed.replay.dropped_blocks, 2);
+        assert_eq!(parsed.replay.dropped_types, vec!["unknown"; 2]);
+    }
+
+    #[test]
+    fn three_pieces_under_one_index_are_dropped_and_counted_once_each() {
+        // One block streamed in three pieces under one `index`: no carry, and
+        // every dropped piece is one dropped block with its counted type in the
+        // existing record fields (Issue #1179, counting only).
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"a"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"b"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"c"}],"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(parsed.reply.content, "done");
+        assert!(parsed.reasoning.is_none(), "{:?}", parsed.reasoning);
+        assert_eq!(parsed.replay.replayed_blocks, 0);
+        assert_eq!(parsed.replay.dropped_blocks, 3);
+        assert_eq!(parsed.replay.dropped_types, vec!["reasoning.text"; 3]);
+        // The existing `provider_response` fields carry the count even though
+        // nothing was carried.
+        let additions = parsed.replay.response_additions();
+        assert_eq!(additions["reasoning_replay_blocks"], 0);
+        assert_eq!(additions["reasoning_replay_dropped_blocks"], 3);
+        assert_eq!(
+            additions["reasoning_replay_dropped_types"],
+            json!(["reasoning.text", "reasoning.text", "reasoning.text"])
+        );
+    }
+
+    #[test]
+    fn two_interleaved_indexes_keep_the_single_block_and_count_the_fragments() {
+        // `index` 0 arrives in two pieces around one complete `index` 1 block:
+        // only the block whose index occurred once is carried, and the two
+        // pieces of index 0 are counted.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"par"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":1,"type":"reasoning.encrypted","data":"opaque"}],"content":"half"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"tial"}],"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(parsed.reply.content, "halfdone");
+        assert_eq!(
+            parsed.block_texts(),
+            [r#"{"index":1,"type":"reasoning.encrypted","data":"opaque"}"#]
+        );
+        assert_eq!(parsed.replay.replayed_blocks, 1);
+        assert_eq!(parsed.replay.dropped_blocks, 2);
+        assert_eq!(parsed.replay.dropped_types, vec!["reasoning.text"; 2]);
+    }
+
+    #[test]
+    fn a_fragment_type_is_counted_by_the_existing_classification() {
+        // A fragment keeps the existing classification: a free-form type is
+        // `unknown`, never the block's own type string.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"vendor.Stream","text":"a"},{"index":0,"text":"b"}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(parsed.replay.dropped_blocks, 2);
+        assert_eq!(parsed.replay.dropped_types, vec!["unknown"; 2]);
+        assert!(!format!("{:?}", parsed.replay).contains("vendor.Stream"));
+    }
+
+    #[test]
+    fn a_stream_without_fragments_keeps_its_record_and_bytes_as_before() {
+        // No index repeats: every block is carried, the record is the default
+        // one, and each block is still the exact text received.
+        let payloads = [
+            r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"one"},{"index":7,"type":"reasoning.encrypted","data":"two"}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+        ];
+        let (parsed, _) = assemble(&payloads).unwrap();
+        assert_eq!(
+            parsed.block_texts(),
+            [
+                r#"{"type":"reasoning.text","text":"one"}"#,
+                r#"{"index":7,"type":"reasoning.encrypted","data":"two"}"#,
+            ]
+        );
+        assert_eq!(parsed.replay.replayed_blocks, 2);
+        assert_eq!(parsed.replay.dropped_blocks, 0);
+        assert!(parsed.replay.dropped_types.is_empty());
+        assert_eq!(
+            parsed.replay.response_additions()["reasoning_replay_dropped_blocks"],
+            0
+        );
+    }
+
+    #[test]
+    fn a_cut_stream_neither_carries_nor_counts_its_fragments() {
+        // Issue #1142's guarantee: a stream cut before `[DONE]` is a failure
+        // with no reply, so its fragments are neither carried nor counted.
+        let err = truncated(&[
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"par"}]}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"tial"}],"content":"done"}}]}"#,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with(super::RECEIVED_THEN_FAILED), "{err}");
+        assert!(err.contains("without [DONE]"), "{err}");
+    }
+
+    #[test]
+    fn a_non_stream_body_replays_the_same_bytes_and_record() {
+        // The non-streamed path is untouched: the same block text is spliced
+        // back byte for byte and its record names one replayed block.
+        let carry = replay::carry_from_body(
+            r#"{"choices":[{"message":{"role":"assistant","content":"c","reasoning_details":[ {"type":"reasoning.text","text":"t"} ]}}]}"#,
+        );
+        let (kept, record) = ReplayRecord::of_scrubbed(&carry, &|_| {});
+        assert_eq!(record.replayed_blocks, 1);
+        assert_eq!(record.dropped_blocks, 0);
+        assert!(record.dropped_types.is_empty());
+        let body: Value = serde_json::from_str(
+            r#"{"model":"m","messages":[{"role":"assistant","content":"c"}]}"#,
+        )
+        .unwrap();
+        let mut message = crate::state::ConversationMessage::assistant("c", Vec::new());
+        message.reasoning = kept;
+        let bytes = replay::splice_reasoning_when(&body, &[message], true).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            r#"{"model":"m","messages":[{"content":"c","role":"assistant","reasoning_details":[{"type":"reasoning.text","text":"t"}]}]}"#
+        );
     }
 
     #[test]

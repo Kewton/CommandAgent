@@ -248,7 +248,8 @@ off のままです。off のときは何も記録・付与・送信せず、LM 
   non-streaming 応答のままで、wallet なしの明示的な `stream = "on"` のときだけ
   サーバー送信イベントとして運びます。replay は streamed の応答にも適用し、各 chunk の
   `choices[0].delta` から読みます。同じ `index` の繰り返しで分割して届いた block は
-  断片の組とみなして丸ごと外し、replay しません。
+  断片の組とみなして丸ごと外し、replay しません。外した断片は
+  `reasoning_replay_dropped_blocks` と `reasoning_replay_dropped_types` に数えます。
 
 replay と **provider 請求の run budget（wallet）** はこの経路で同時に使えます。wallet の経路では
 request body を予約・送信の前に再シリアライズしなくなりました。replay する block を含む生のバイトが
