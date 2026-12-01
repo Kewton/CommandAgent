@@ -7,7 +7,8 @@
     "reasoning_replay_dropped_types",
     "reasoning_replay_send_dropped_blocks",
     "reasoning_replay_send_dropped_types",
-    "reasoning_replay_unsaved_blocks"
+    "reasoning_replay_unsaved_blocks",
+    "reasoning_replay_compacted_blocks"
   ],
   "provider": "openai-compatible",
   "api": "chat_completions",
@@ -98,6 +99,19 @@
       "dropped_types": [
         "reasoning.text"
       ]
+    },
+    {
+      "id": "compaction-drops-stale-reasoning",
+      "kind": "synthetic",
+      "note": "Issue #1184: the same input as the batch end-to-end test. Four assistant turns, each carrying one reasoning.text block of 1900 characters, over a 1000-token context budget (4000 characters). The protected tail is the two most recent reasoning messages, so the two older carries are cleared whole in one sweep and the oldest tool_calls/tool pair stays. The provider_request reports how many stale blocks were dropped, as a count only.",
+      "reasoning_assistants": 4,
+      "block_chars": 1900,
+      "context_budget": 1000,
+      "protected_tail": 2,
+      "cleared_blocks": 2,
+      "event": "provider_request",
+      "compacted_blocks_field": "reasoning_replay_compacted_blocks",
+      "reported_blocks": 2
     }
   ],
   "default_off_bodies": {
