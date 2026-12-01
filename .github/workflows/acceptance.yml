@@ -15,7 +15,7 @@ jobs:
           node-version: '24.1.0'
       - name: Record Node test runtime
         run: node --version
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: actions-rust-lang/setup-rust-toolchain@v1
