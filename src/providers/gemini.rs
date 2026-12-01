@@ -645,6 +645,69 @@ mod streaming_tests {
         assert_eq!(chunks.concat(), "partial");
         assert!(err.contains("finish reason"), "{err}");
     }
+
+    /// Issue #1156: a Gemini stream that delivers one SSE chunk and then stalls
+    /// past the call's deadline ends as the streamed terminal timeout: one
+    /// POST, the `after_first_chunk` marker, `deadline_after_first_chunk` set,
+    /// and no retryable timeout. The stream is selected through a planner scope,
+    /// the only scope a unit test can stream without a real TTY; the deadline
+    /// branch is the same one an Executor or Repair uses.
+    #[test]
+    fn a_streamed_deadline_after_the_first_chunk_marks_the_terminal_timeout() {
+        use crate::providers::streaming::cancel_test_support::serve_one_chunk_then_hold;
+
+        let server = serve_one_chunk_then_hold(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n",
+            "text/event-stream",
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = deadline_test_config(tmp.path());
+        let mut client = GeminiClient::for_test(server.base_url.clone());
+
+        let outcome = crate::provider_call::chat_with_cancel_and_stream(
+            &mut client,
+            &config,
+            crate::provider_call::ProviderChatRequest {
+                scope: crate::provider_call::ProviderCallScope::PlannerStep,
+                model: "gemini-test",
+                messages: &[ConversationMessage::user("hello")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |_chunk| Ok(()),
+        );
+
+        let error = outcome.result.as_ref().unwrap_err().to_string();
+        assert!(
+            crate::providers::streaming::is_after_first_chunk_error(&error),
+            "{error}"
+        );
+        assert!(error.contains("after partial output"), "{error}");
+        assert!(outcome.deadline_after_first_chunk);
+        assert!(
+            !outcome.timed_out,
+            "a streamed cut is not a retryable timeout"
+        );
+        assert_eq!(server.requests(), 1, "the streamed turn must not be resent");
+    }
+
+    /// A config whose only role here is to give a provider call its 1s deadline.
+    fn deadline_test_config(root: &std::path::Path) -> crate::config::Config {
+        let cwd = root.to_string_lossy().to_string();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--chat-timeout-secs",
+            "1",
+            "--provider",
+            "gemini",
+        ])
+        .expect("provider arguments");
+        crate::config::Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+            .expect("config")
+    }
 }
 
 #[cfg(test)]

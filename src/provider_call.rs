@@ -191,6 +191,12 @@ pub struct ProviderCallOutcome {
     pub elapsed: Duration,
     pub timed_out: bool,
     pub aborted_by_user: bool,
+    /// Issue #1156: whether the configured deadline was reached after the
+    /// stream had already delivered a chunk. Such a turn is a terminal cut (its
+    /// result carries the `after_first_chunk` marker, so `turn_timed_out` is
+    /// false) that is never resent, but it is still a timeout the loop reports
+    /// once as terminal. False for every other outcome.
+    pub(crate) deadline_after_first_chunk: bool,
     /// The send this very call's reply came from, when a wallet settled it (Issue #976). Only a
     /// reply that is this call's result has one: a call that gave up, failed, or was cut has none.
     pub(crate) response: Option<ResponseIdentity>,
@@ -466,6 +472,7 @@ where
                 elapsed: Duration::ZERO,
                 timed_out: false,
                 aborted_by_user: false,
+                deadline_after_first_chunk: false,
                 response: None,
                 reasoning: None,
             };
@@ -575,6 +582,7 @@ where
             elapsed: Duration::ZERO,
             timed_out: false,
             aborted_by_user: false,
+            deadline_after_first_chunk: false,
             response: None,
             reasoning: None,
         };
@@ -757,6 +765,11 @@ where
                     elapsed,
                     timed_out: !streamed,
                     aborted_by_user: false,
+                    // Issue #1156: a deadline after the first chunk is still a
+                    // timeout the loop reports once as terminal; the outcome
+                    // marks that case so it can do so without resending. It is
+                    // not a retryable timeout (`timed_out` stays false).
+                    deadline_after_first_chunk: streamed,
                     response: None,
                     reasoning: None,
                 };
@@ -812,6 +825,7 @@ where
                         elapsed,
                         timed_out: false,
                         aborted_by_user: false,
+                        deadline_after_first_chunk: false,
                         response: None,
                         reasoning: None,
                     };
@@ -853,6 +867,15 @@ where
                         elapsed.as_secs(),
                     );
                 }
+                // Issue #1156: a stream that delivered a chunk and then stalled
+                // reaches its transport's own timeout (equal to the call's
+                // deadline) inside the worker, so the failure arrives here as a
+                // completed `after_first_chunk` error rather than through the
+                // wait-loop deadline above. When the chunk was delivered and the
+                // call had already reached its configured deadline, it is the
+                // same streamed terminal timeout, marked by type (a duration
+                // comparison), not by matching the error text.
+                let deadline_after_first_chunk = streamed && result.is_err() && elapsed >= timeout;
                 emit_provider_turn_duration(
                     config,
                     provider_turn_telemetry_from_result(
@@ -891,6 +914,7 @@ where
                     elapsed,
                     timed_out: false,
                     aborted_by_user: false,
+                    deadline_after_first_chunk,
                     response,
                     reasoning,
                 };
@@ -998,6 +1022,7 @@ where
                     elapsed,
                     timed_out: false,
                     aborted_by_user: false,
+                    deadline_after_first_chunk: false,
                     response: None,
                     reasoning: None,
                 };
@@ -1442,6 +1467,7 @@ fn provider_aborted_by_user(
         elapsed,
         timed_out: false,
         aborted_by_user: true,
+        deadline_after_first_chunk: false,
         response: None,
         reasoning: None,
     }
@@ -1921,18 +1947,22 @@ mod tests {
 
     #[test]
     fn a_deadline_after_a_streamed_chunk_is_not_a_retryable_timeout() {
-        // Before any chunk, a deadline is the retryable timeout it always was.
+        // Before any chunk, a deadline is the retryable timeout it always was,
+        // and it is not the streamed terminal case.
         let quiet = ProviderCallOutcome {
             result: Err(anyhow!("deadline")),
             elapsed: Duration::from_secs(60),
             timed_out: true,
             aborted_by_user: false,
+            deadline_after_first_chunk: false,
             response: None,
             reasoning: None,
         };
         assert!(quiet.turn_timed_out(60, quiet.elapsed));
+        assert!(!quiet.deadline_after_first_chunk);
         // After a chunk, the deadline error is `after_first_chunk`, so it is
-        // terminal: not a timeout the loop feeds back and retries.
+        // terminal: not a timeout the loop feeds back and retries, but the
+        // outcome still marks it as the streamed terminal timeout (Issue #1156).
         let cut = ProviderCallOutcome {
             result: Err(crate::providers::streaming::after_first_chunk(anyhow!(
                 "deadline"
@@ -1940,10 +1970,12 @@ mod tests {
             elapsed: Duration::from_secs(60),
             timed_out: false,
             aborted_by_user: false,
+            deadline_after_first_chunk: true,
             response: None,
             reasoning: None,
         };
         assert!(!cut.turn_timed_out(60, cut.elapsed));
+        assert!(cut.deadline_after_first_chunk);
     }
 
     /// A client whose explicit opt-in enabled its transport (Issue #1142): it

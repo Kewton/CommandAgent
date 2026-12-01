@@ -626,3 +626,155 @@ fn planner_cancellation_closes_stream_callback_with_visible_streaming_disabled()
         "{events}"
     );
 }
+
+/// Issue #1156: a streamed turn that delivers a chunk and then blocks past the
+/// deadline keeps its single send and reports the timeout once, as terminal,
+/// without a retry feedback. The run stops with the honest
+/// `provider_turn_timeout` reason and an "after partial output" handoff, while
+/// the event schema stays the same.
+#[test]
+fn a_streamed_turn_that_times_out_after_the_first_chunk_reports_once_and_does_not_resend() {
+    let tmp = test_tempdir();
+    let events_path = tmp.path().join("events.jsonl");
+    let mut client = HeldStreamingClient::new();
+    let sends = client.sends.clone();
+    let config = test_config(tmp.path(), events_path.clone(), 1);
+    let mut session = crate::state::SessionSnapshot::new();
+
+    let err = crate::minimal_loop::loop_run::run_session_with_outcome_with_ui(
+        &mut client,
+        &mut session,
+        "Do a bounded, streamed step.",
+        &[],
+        &config,
+        &crate::tui::NOOP_UI,
+    )
+    .unwrap_err()
+    .to_string();
+
+    // The streamed turn was sent once, never resent.
+    assert_eq!(sends.load(Ordering::SeqCst), 1, "must not resend");
+    assert!(err.contains("provider_turn_timeout"), "{err}");
+    assert!(err.contains("after partial output"), "{err}");
+    assert!(!err.contains("after one retry"), "{err}");
+
+    let events = read_events(&events_path);
+    let timeouts = events
+        .iter()
+        .filter(|event| event["event"] == "provider_turn_timeout")
+        .collect::<Vec<_>>();
+    assert_eq!(timeouts.len(), 1, "{events:?}");
+    assert_eq!(timeouts[0]["terminal"], serde_json::json!(true));
+    assert_eq!(timeouts[0]["attempt"], serde_json::json!(1));
+    assert_eq!(
+        timeouts[0]["next_action"],
+        serde_json::json!("terminal_handoff")
+    );
+    // No retry feedback was sent: exactly one provider turn happened.
+    let durations = events
+        .iter()
+        .filter(|event| event["event"] == "provider_turn_duration")
+        .collect::<Vec<_>>();
+    assert_eq!(durations.len(), 1, "{events:?}");
+    let stop = events
+        .iter()
+        .find(|event| event["event"] == "loop_stop")
+        .expect("loop_stop");
+    assert_eq!(stop["reason"], serde_json::json!("provider_turn_timeout"));
+    let recovery = events
+        .iter()
+        .find(|event| event["event"] == "recovery_prompt_saved")
+        .expect("recovery_prompt_saved");
+    let prompt = std::fs::read_to_string(
+        tmp.path()
+            .join(recovery["recovery_prompt_path"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert!(prompt.contains("after partial output"), "{prompt}");
+    assert!(!prompt.contains("twice"), "{prompt}");
+}
+
+fn read_events(path: &std::path::Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// A streaming client that delivers one chunk, then blocks in `chat_stream`
+/// until the caller's deadline cancels the token. Every send is counted, so a
+/// resent turn would be visible. The hold is bounded so a failing assertion can
+/// never wedge the test.
+#[derive(Clone)]
+struct HeldStreamingClient {
+    sends: Arc<std::sync::atomic::AtomicUsize>,
+    /// Held (never sent to) so the worker blocks past the caller's deadline; it
+    /// lives as long as the client so the channel is never disconnected early.
+    #[allow(dead_code, reason = "kept alive to hold the worker")]
+    cancel: Arc<Mutex<mpsc::Sender<()>>>,
+    cancelled: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl HeldStreamingClient {
+    fn new() -> Self {
+        let (cancel_tx, cancelled_rx) = mpsc::channel::<()>();
+        Self {
+            sends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cancel: Arc::new(Mutex::new(cancel_tx)),
+            cancelled: Arc::new(Mutex::new(cancelled_rx)),
+        }
+    }
+}
+
+impl ChatClient for HeldStreamingClient {
+    fn label(&self) -> &str {
+        "held-streaming-mock"
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
+    fn transport_streaming(&self) -> bool {
+        true
+    }
+
+    fn chat_stream(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+        on_chunk: &mut dyn FnMut(&str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<AssistantReply> {
+        self.sends.fetch_add(1, Ordering::SeqCst);
+        on_chunk("partial")?;
+        // Hold past the caller's deadline. The receiver never gets a value, so
+        // only the timeout bounded by SIGNAL_WAIT_LIMIT releases this worker.
+        let _ = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv_timeout(SIGNAL_WAIT_LIMIT);
+        Err(anyhow::anyhow!("held stream finished late"))
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        Ok(AssistantReply::text("batch"))
+    }
+}

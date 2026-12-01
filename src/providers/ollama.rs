@@ -801,4 +801,70 @@ mod tests {
             "Ollama request failed: HTTP 404 Not Found\nHint: Model `missing:latest` was not found. Run `ollama pull missing:latest`, then run `commandagent --doctor`."
         );
     }
+
+    /// Issue #1156: an Ollama stream that delivers one NDJSON chunk and then
+    /// stalls past the call's deadline ends as the streamed terminal timeout:
+    /// one POST, the `after_first_chunk` marker, `deadline_after_first_chunk`
+    /// set, and no retryable timeout (the loop reports it once, never resent).
+    /// The stream is selected here through a planner scope, the only scope a
+    /// unit test can stream without a real TTY; the deadline branch is the same
+    /// one an Executor or Repair uses.
+    #[test]
+    fn a_streamed_deadline_after_the_first_chunk_marks_the_terminal_timeout() {
+        use crate::providers::streaming::cancel_test_support::serve_one_chunk_then_hold;
+
+        let server = serve_one_chunk_then_hold(
+            "{\"message\":{\"content\":\"partial\"},\"done\":false}\n",
+            "application/x-ndjson",
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = deadline_test_config(tmp.path());
+        // The client's own HTTP timeout stays generous, so the call's 1s
+        // deadline (from the config) is what cuts the turn, not reqwest's timeout.
+        let mut client = OllamaClient::new(server.base_url.clone(), 30, 64, 0).unwrap();
+
+        let outcome = crate::provider_call::chat_with_cancel_and_stream(
+            &mut client,
+            &config,
+            crate::provider_call::ProviderChatRequest {
+                scope: crate::provider_call::ProviderCallScope::PlannerStep,
+                model: "m",
+                messages: &[ConversationMessage::user("hello")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |_chunk| Ok(()),
+        );
+
+        let error = outcome.result.as_ref().unwrap_err().to_string();
+        assert!(
+            crate::providers::streaming::is_after_first_chunk_error(&error),
+            "{error}"
+        );
+        assert!(error.contains("after partial output"), "{error}");
+        assert!(outcome.deadline_after_first_chunk);
+        assert!(
+            !outcome.timed_out,
+            "a streamed cut is not a retryable timeout"
+        );
+        assert_eq!(server.requests(), 1, "the streamed turn must not be resent");
+    }
+
+    /// A config whose only role here is to give a provider call its 1s deadline.
+    fn deadline_test_config(root: &std::path::Path) -> crate::config::Config {
+        let cwd = root.to_string_lossy().to_string();
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--chat-timeout-secs",
+            "1",
+            "--provider",
+            "ollama",
+        ])
+        .expect("provider arguments");
+        crate::config::Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+            .expect("config")
+    }
 }

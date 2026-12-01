@@ -5090,6 +5090,69 @@ mod stream_tests {
         assert_eq!(fake.finish(), 1);
     }
 
+    /// Issue #1156: an openai-compatible SSE send that delivers one chunk and
+    /// then stalls past the call's deadline ends as the streamed terminal
+    /// timeout: one POST, the `after_first_chunk` marker,
+    /// `deadline_after_first_chunk` set, and no retryable timeout. The client's
+    /// explicit opt-in (`transport_streaming`) selects the stream even for an
+    /// Executor, so no TTY is needed.
+    #[test]
+    fn a_streamed_deadline_after_the_first_chunk_marks_the_terminal_timeout() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let fake = Fake::spawn(vec![Reply::HeldSse {
+            first: "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".to_string(),
+            rest: "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+            release: release_rx,
+            started: started_tx,
+        }]);
+        let mut config = config_with_source("flag", true);
+        // The client's own HTTP timeout stays generous (the config default), so
+        // the call's 1s deadline is what cuts the turn, not reqwest's timeout.
+        let mut client = client_for(&fake.url(), &config);
+        config.chat_timeout_secs = 1;
+        let mut chunks = Vec::new();
+
+        let outcome = crate::provider_call::chat_with_cancel_and_stream(
+            &mut client,
+            &config,
+            crate::provider_call::ProviderChatRequest {
+                scope: crate::provider_call::ProviderCallScope::Executor,
+                model: "m",
+                messages: &[ConversationMessage::user("hi")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            &mut |chunk| {
+                chunks.push(chunk.to_string());
+                Ok(())
+            },
+        );
+        // Release the held body only after the deadline already cut the turn.
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("server wrote the first chunk");
+        drop(release_tx);
+
+        let error = outcome.result.as_ref().unwrap_err().to_string();
+        // A non-interactive Executor renders no visible chunks, but the
+        // transport still delivered the first one before the deadline; that is
+        // exactly what `deadline_after_first_chunk` records.
+        assert!(chunks.is_empty(), "{chunks:?}");
+        assert!(
+            super::super::streaming::is_after_first_chunk_error(&error),
+            "{error}"
+        );
+        assert!(error.contains("after partial output"), "{error}");
+        assert!(outcome.deadline_after_first_chunk);
+        assert!(
+            !outcome.timed_out,
+            "a streamed cut is not a retryable timeout"
+        );
+        assert_eq!(fake.finish(), 1, "the streamed turn must not be resent");
+    }
+
     #[test]
     fn a_failure_before_the_first_chunk_is_retried_then_succeeds() {
         let fake = Fake::spawn(vec![
