@@ -6,8 +6,8 @@
 //! codes, error text, progress output, and the recorded run events are compared
 //! after replacing machine-specific values (provider port, workspace path).
 
-use std::io::Read;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -86,6 +86,145 @@ fn run_action(workspace: &Path, args: &[&str]) -> Outcome {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         provider_connections: count.load(Ordering::SeqCst),
+    }
+}
+
+/// Reads one HTTP request off `stream` and returns its body bytes, or `None`
+/// when the peer closed before the request was whole.
+fn read_http_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if data.len() >= end + 4 + length {
+                return Some(data[end + 4..end + 4 + length].to_vec());
+            }
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => return None,
+            Ok(read) => data.extend_from_slice(&buffer[..read]),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// A fake OpenAI-compatible chat endpoint. It answers every `chat/completions`
+/// request with a fixed body, and the valid closed-candidate JSON when the
+/// request's `model` is the classifier's, so the probe's scoring path is
+/// exercised without a real provider.
+struct FakeChatServer {
+    address: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl FakeChatServer {
+    fn spawn(classifier_model: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let classifier_model = classifier_model.to_string();
+        let thread = thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let Some(body) = read_http_body(&mut stream) else {
+                    continue;
+                };
+                let model = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value["model"].as_str().map(str::to_owned));
+                let content = if model.as_deref() == Some(classifier_model.as_str()) {
+                    r#"{"profile":"python-cli","intent":"create","family":"filter"}"#
+                } else {
+                    "done"
+                };
+                let response_body = format!(
+                    r#"{{"id":"fake","model":"{}","choices":[{{"message":{{"content":{}}}}}],"usage":{{"prompt_tokens":10,"completion_tokens":5}}}}"#,
+                    model.unwrap_or_default(),
+                    serde_json::to_string(content).unwrap(),
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len(),
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("{}/v1", self.address)
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Runs the binary with the generic `openai-compatible` transport pointed at
+/// `base_url` and `COMMANDAGENT_EVAL_EVENTS` pointed at `events`.
+fn run_openai_compatible_action(
+    workspace: &Path,
+    base_url: &str,
+    events: &Path,
+    args: &[&str],
+) -> Outcome {
+    let home = workspace.join("home");
+    let state = workspace.join("state");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
+        .args([
+            "--base-url",
+            base_url,
+            "--chat-retries",
+            "0",
+            "--chat-timeout-secs",
+            "2",
+            "--no-footer",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+        ])
+        .args(args)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .env("COMMANDAGENT_EVAL_EVENTS", events)
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .unwrap();
+    Outcome {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        provider_connections: 0,
     }
 }
 
@@ -416,6 +555,104 @@ fn model_probe_drives_both_provider_roles_and_prints_the_card() {
             "time_profile",
             "run_stop status=completed failure_kind= stop_reason=completed",
         ]
+    );
+}
+
+/// Issue #1175: with `provider = "openai-compatible"` the card names the generic
+/// transport, and the Classifier's provider request/response land in the same
+/// `COMMANDAGENT_EVAL_EVENTS` file as the Executor's and Planner's, while the
+/// Classifier's turn events stay in the scratch file the probe reads them from.
+#[test]
+fn model_probe_labels_openai_compatible_and_records_classifier_events_in_caller_file() {
+    const CLASSIFIER_MODEL: &str = "probe-class";
+    const PRESET: &str = "\
+[preset.probe1175]
+provider = \"openai-compatible\"
+planner_provider = \"openai-compatible\"
+classifier_provider = \"openai-compatible\"
+model = \"probe-exec\"
+planner_model = \"probe-plan\"
+classifier_model = \"probe-class\"
+classifier_disable_thinking = true
+";
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join(".commandagent");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(config_dir.join("config.toml"), PRESET).unwrap();
+    let events = dir.path().join("caller-events.jsonl");
+    let server = FakeChatServer::spawn(CLASSIFIER_MODEL);
+    let outcome = run_openai_compatible_action(
+        dir.path(),
+        &server.url(),
+        &events,
+        &["--preset", "probe1175", "--model-probe"],
+    );
+    server.stop();
+
+    assert_eq!(outcome.code, Some(0), "stderr: {}", outcome.stderr);
+    for line in [
+        "- Executor: openai-compatible `probe-exec`",
+        "- Planner: openai-compatible `probe-plan`",
+        "- Classifier: openai-compatible `probe-class`",
+    ] {
+        assert!(
+            outcome.stdout.lines().any(|candidate| candidate == line),
+            "missing card line {line:?}\n{}",
+            outcome.stdout
+        );
+    }
+
+    // The Classifier is still scored from the scratch turn events.
+    let classifier_row = outcome
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("| classifier |"))
+        .unwrap_or_else(|| panic!("no classifier row\n{}", outcome.stdout));
+    let columns: Vec<&str> = classifier_row.split('|').map(str::trim).collect();
+    assert_eq!(columns[2], "`complete`", "{classifier_row}");
+    assert_eq!(columns[3], "1/1", "{classifier_row}");
+    assert_eq!(
+        columns[4], "1",
+        "classifier provider turns: {classifier_row}"
+    );
+
+    let text = std::fs::read_to_string(&events).unwrap();
+    let parsed = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect::<Vec<_>>();
+    let named = |event: &str, model: &str| {
+        parsed
+            .iter()
+            .filter(|value| value["event"] == event && value["model"] == model)
+            .count()
+    };
+    assert!(
+        named("provider_request", "probe-exec") > 0,
+        "executor request"
+    );
+    assert!(
+        named("provider_request", "probe-plan") > 0,
+        "planner request"
+    );
+    assert_eq!(named("provider_request", CLASSIFIER_MODEL), 1);
+    assert_eq!(named("provider_response", CLASSIFIER_MODEL), 1);
+    let classifier_request = parsed
+        .iter()
+        .find(|value| value["event"] == "provider_request" && value["model"] == CLASSIFIER_MODEL)
+        .unwrap();
+    assert_eq!(
+        classifier_request["classifier_thinking_disabled"],
+        serde_json::json!(true)
+    );
+    // Turn events belong to the scratch file the probe diffs, not the caller's.
+    assert_eq!(
+        parsed
+            .iter()
+            .filter(|value| value["event"] == "provider_turn_duration")
+            .count(),
+        0,
+        "provider_turn_duration must stay in the probe's scratch file"
     );
 }
 

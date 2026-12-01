@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -431,6 +432,35 @@ pub fn chat_with_cancel_and_response_limit_and_overrides<F>(
 where
     F: Fn() -> bool,
 {
+    chat_with_cancel_and_response_limit_and_overrides_with_client_events_path(
+        client,
+        config,
+        request,
+        is_cancelled,
+        max_response_bytes,
+        overrides,
+        None,
+    )
+}
+
+/// [`chat_with_cancel_and_response_limit_and_overrides`], with the events path the
+/// rebuilt classifier client writes its own `provider_request`/`provider_response`
+/// to. `None` keeps the client on `config`'s path, as every existing caller does.
+/// The call's `provider_turn_duration` still goes to `config`'s path, so a caller
+/// that reads its own scratch file keeps seeing this turn while the audit target
+/// receives the provider's request and response events.
+pub fn chat_with_cancel_and_response_limit_and_overrides_with_client_events_path<F>(
+    client: &mut dyn ChatClient,
+    config: &Config,
+    request: ProviderChatRequest<'_>,
+    is_cancelled: F,
+    max_response_bytes: usize,
+    overrides: ProviderCallOverrides,
+    client_events_path: Option<Option<&Path>>,
+) -> ProviderCallOutcome
+where
+    F: Fn() -> bool,
+{
     chat_with_cancel_inner_with_overrides(
         client,
         config,
@@ -441,6 +471,7 @@ where
         None,
         Some(overrides),
         false,
+        client_events_path,
     )
 }
 
@@ -490,6 +521,7 @@ where
         on_chunk,
         None,
         review,
+        None,
     )
 }
 
@@ -504,6 +536,7 @@ fn chat_with_cancel_inner_with_overrides<F>(
     mut on_chunk: Option<&mut ProviderChunkCallback<'_>>,
     overrides: Option<ProviderCallOverrides>,
     review: bool,
+    client_events_path: Option<Option<&Path>>,
 ) -> ProviderCallOutcome
 where
     F: Fn() -> bool,
@@ -519,20 +552,21 @@ where
     let display_scope = overrides
         .and_then(|overrides| overrides.display_scope)
         .unwrap_or_else(|| scope.as_str());
-    let mut worker_client = match worker_client_with_overrides(client, config, model, overrides) {
-        Ok(client) => client,
-        Err(error) => {
-            return ProviderCallOutcome {
-                result: Err(error),
-                elapsed: Duration::ZERO,
-                timed_out: false,
-                aborted_by_user: false,
-                deadline_after_first_chunk: false,
-                response: None,
-                reasoning: None,
-            };
-        }
-    };
+    let mut worker_client =
+        match worker_client_with_overrides(client, config, model, overrides, client_events_path) {
+            Ok(client) => client,
+            Err(error) => {
+                return ProviderCallOutcome {
+                    result: Err(error),
+                    elapsed: Duration::ZERO,
+                    timed_out: false,
+                    aborted_by_user: false,
+                    deadline_after_first_chunk: false,
+                    response: None,
+                    reasoning: None,
+                };
+            }
+        };
     let provider = worker_client.label().to_string();
     let configured_think = overrides
         .map(|overrides| overrides.think)
@@ -1274,6 +1308,7 @@ fn worker_client_with_overrides(
     config: &Config,
     model: &str,
     overrides: Option<ProviderCallOverrides>,
+    client_events_path: Option<Option<&Path>>,
 ) -> anyhow::Result<Box<dyn ChatClient>> {
     let Some(overrides) = overrides else {
         return Ok(client.boxed_clone());
@@ -1287,6 +1322,13 @@ fn worker_client_with_overrides(
     call_config.classifier_model = model.to_string();
     call_config.ollama_think = overrides.think;
     call_config.num_predict = overrides.num_predict;
+    // A caller that swapped in its own scratch events path for this call (the
+    // model probe) still wants the rebuilt classifier client to write its
+    // request/response events to the same audit target as the client it
+    // replaces, not to the scratch file.
+    if let Some(events_path) = client_events_path {
+        call_config.eval_events_path = events_path.map(Path::to_path_buf);
+    }
     crate::providers::client_from_config_for_role(
         &call_config,
         crate::config::ProviderRole::Classifier,
