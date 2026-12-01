@@ -330,6 +330,55 @@ from the transport name, and a provider name alone does not prove which
 variant (such as fp4) served the request. Without routing, requests and events
 are exactly as before.
 
+### On-demand vLLM / CommandInfer
+
+vLLM servers and on-demand orchestration backends such as
+[CommandInfer](https://github.com/Kewton/CommandInfer) expose an
+OpenAI-compatible endpoint, so one preset can follow the server that the
+backend launches. Keep the endpoint, model, and budget in `${ENV}` references
+and name the key variable instead of storing its value:
+
+```toml
+[preset.vllm_on_demand]
+provider = "openai-compatible"
+base_url = "${VLLM_BASE_URL}"
+model = "${VLLM_SERVED_MODEL}"
+context_budget = "${VLLM_CONTEXT_BUDGET}"
+api_key_env = "VLLM_API_KEY"
+chat_timeout_secs = 300
+tool_protocol = "native"
+```
+
+```bash
+export VLLM_BASE_URL="<vllm-base-url>"
+export VLLM_SERVED_MODEL="<served-model-name>"
+export VLLM_CONTEXT_BUDGET="<context-budget>"
+commandagent --preset vllm_on_demand --doctor
+```
+
+Set `VLLM_API_KEY` in the process environment when the server requires
+authentication, and omit `api_key_env` for an unauthenticated server: a named
+but unset variable makes `--doctor` report a failed key check. The preset
+stores the variable name, not the key.
+
+- Match `model` to vLLM's `--served-model-name`, not the raw Hugging Face repo
+  ID. A repo ID the server did not publish is absent from `/v1/models`, and
+  `--doctor` reports it as absent.
+- Set `context_budget` below the server's `--max-model-len` and leave headroom
+  for output tokens. CommandAgent's default is `65536`, which can exceed a
+  single-GPU `max_model_len`; the preset above sets it explicitly.
+- The remote default for `chat_timeout_secs` is `180`. Raise it, for example to
+  `300`–`600`, for heavy generation turns. `openai-compatible` resolves as a
+  remote provider, so this default applies even to a loopback base URL.
+- When a thinking model runs behind a vLLM `--reasoning-parser`, opt in with
+  `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY=1` to replay its reasoning across
+  the tool loop (Chat Completions only, off by default). Use
+  `--tool-protocol text` as a fallback when the server or model does not
+  reliably produce structured tool calls.
+- Run `commandagent --doctor` before mutating tasks. It calls `/v1/models` and
+  reports whether the endpoint is reachable and the configured `model` is
+  visible.
+
 ## Ollama host and models
 
 Ollama requires a running HTTP server and a locally available model. Local API

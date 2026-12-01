@@ -263,6 +263,15 @@ pub trait ChatClient: Send {
     /// `provider_turn_duration` of the call made by this client's latest clone
     /// carried that call's result. Clients that do not care ignore it.
     fn provider_turn_carried_result(&mut self) {}
+    /// Issue #1123: bound the next call to a single send, for the completion
+    /// obligation review. A client that can guarantee it zeroes its own retry
+    /// budget and returns `Ok(())`; one that cannot (or is not the kind of
+    /// client that touches the network) returns an error, and `provider_call`
+    /// refuses the call rather than silently ignoring the request. This never
+    /// touches a wallet, a role, a model, auth, tracing, or cancellation.
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        anyhow::bail!("this chat client cannot guarantee a single send")
+    }
     fn supports_streaming(&self) -> bool {
         false
     }
