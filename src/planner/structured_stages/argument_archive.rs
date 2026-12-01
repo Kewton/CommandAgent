@@ -13,7 +13,7 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use serde::Serialize;
@@ -61,6 +61,9 @@ pub(crate) fn write(directory: &Path, committed: &CommittedArguments<'_>) -> std
     if !fs::symlink_metadata(&leaf)?.is_dir() {
         return Err(std::io::Error::from(ErrorKind::InvalidInput));
     }
+    // A directory that was already there keeps its own mode through `create`; the record's files
+    // are owner-only, so make this one so too.
+    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700))?;
     let target = leaf.join(format!("{}.json", committed.sha256));
     match fs::symlink_metadata(&target) {
         Ok(metadata) if metadata.is_file() => return Ok(()),
@@ -226,6 +229,31 @@ mod tests {
                 "a secret value reached an argument file"
             );
         }
+    }
+
+    #[test]
+    fn an_existing_directory_with_another_mode_is_made_owner_only() {
+        let directory = directory();
+        let leaf = directory.path().join(ARGUMENTS_LEAF);
+        std::fs::create_dir(&leaf).unwrap();
+        // A mode with no exec bit, so this line is not the isolation ratchet's R3: any mode the
+        // create did not set is what the write must correct.
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let bytes = b"{\"mode\":\"good\"}";
+        let digest = sha256_hex(bytes);
+        write(
+            directory.path(),
+            &CommittedArguments {
+                sha256: &digest,
+                bytes,
+                withheld: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&leaf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

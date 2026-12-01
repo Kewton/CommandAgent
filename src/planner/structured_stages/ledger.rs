@@ -524,29 +524,41 @@ impl StageLedger {
         self.apply(|machine| machine.cas_check(ticket))
     }
 
-    /// Reached through a [`CommitPermit`], so no intent goes unanswered.
-    fn record_commit(
-        &mut self,
-        ticket: &AttemptTicket,
-        observation: CommitObservation,
-    ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
-        self.apply(|machine| machine.record_commit(ticket, observation))
-    }
-
-    /// The commit's outcome, and, when it sealed, the bytes its digest covered kept beside the
-    /// record (Issue #1182). Both are written under this ledger's lock, so a sealed call never
-    /// lacks its arguments. A file that cannot be written ends the call.
+    /// The commit's outcome, and, only when it seals, the bytes its digest covered kept beside the
+    /// record (Issue #1182). Reached through a [`CommitPermit`], so no intent goes unanswered.
+    /// The seal is decided on a copy first, and the file is written before the record is changed,
+    /// both under this ledger's lock: a sealed record never reaches the disk without its file. A
+    /// file that cannot be written ends the call without recording the seal, and the ledger keeps
+    /// no state it cannot vouch for.
     fn record_commit_archiving(
         &mut self,
         ticket: &AttemptTicket,
         observation: CommitObservation,
         arguments: Option<&CommittedArguments<'_>>,
     ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
-        let decision = self.record_commit(ticket, observation)?;
-        if let Ok(CommitDecision::Sealed { .. }) = &decision
+        if let Some(refusal) = &self.failed {
+            return Err(refusal.clone());
+        }
+        if let Err(refusal) = self.store.verify_unchanged() {
+            self.failed = Some(refusal.clone());
+            return Err(refusal);
+        }
+        let mut next = self.machine.clone();
+        let decision = next.record_commit(ticket, observation);
+        if matches!(&decision, Ok(CommitDecision::Sealed { .. }))
             && let Some(arguments) = arguments
+            && let Err(error) = argument_archive::write(&self.store.directory, arguments)
         {
-            argument_archive::write(&self.store.directory, arguments).map_err(unavailable)?;
+            let refusal = unavailable(error);
+            self.failed = Some(refusal.clone());
+            return Err(refusal);
+        }
+        if next.snapshot() != self.machine.snapshot() {
+            if let Err(refusal) = self.store.write(next.snapshot()) {
+                self.failed = Some(refusal.clone());
+                return Err(refusal);
+            }
+            self.machine = next;
         }
         Ok(decision)
     }
@@ -1127,7 +1139,7 @@ mod tests {
             &sha_of(content),
         );
         let decision = ledger
-            .record_commit(&ticket, CommitObservation::Stood(Box::new(commit)))
+            .record_commit_archiving(&ticket, CommitObservation::Stood(Box::new(commit)), None)
             .unwrap()
             .unwrap();
         assert!(decision.is_progress(), "{decision:?}");

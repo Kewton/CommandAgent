@@ -77,8 +77,12 @@ covers beside `ledger.json`:
   already there is left as it is and never rewritten.
 - **Never removed.** Nothing here deletes an argument file. Because it is content-addressed it
   grows by the number of committed calls at most, past a fresh session and past any compaction.
-- **A write that fails.** It does not pass silently. The call ends with the ledger's refusal, as
-  any other failure to keep the record does.
+- **Written before the seal, under the same lock.** A commit that stood writes this file before
+  its state is recorded, so a sealed record never reaches the disk without its file. A file that
+  cannot be written ends the call before the seal is written; the record keeps the state it had,
+  and nothing is left looking sealed. A commit that then does not seal leaves a file nothing
+  refers to; a later call with the same digest uses that file as it is (write-once), so the file
+  may exist for a call that never sealed, but no seal exists without its file.
 
 ### The D7 table
 

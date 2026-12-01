@@ -2520,6 +2520,68 @@ mod with_the_strict_isolation {
         assert_ne!(super::sha256(b"{\"mode\":\"bad\"}"), sealed);
     }
 
+    /// Issue #1182: if the argument file cannot be written, the seal is not recorded. The reviewer's
+    /// reproduction: after the first turn, make the ledger's `arguments` a plain file, so the second
+    /// turn's seal fails its write. The failed call ends the run, and `ledger.json` holds no seal
+    /// for it — a sealed record never reaches the disk without its file.
+    #[test]
+    fn a_failed_argument_write_leaves_no_sealed_record() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let evidence = env.evidence.clone();
+        let corrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = corrupted.clone();
+        let responder: Responder = Arc::new(move |index, body| {
+            if index == 1 {
+                return tool_reply(UPPER_TOOL, "good", "initial");
+            }
+            if index == 2 {
+                // The ledger directory exists by now (the first turn sealed upper). Take its
+                // `arguments` directory away without deleting anything, and put a plain file
+                // there, so the next argument write cannot make its directory.
+                let leaf = evidence.join("state/structured-stages");
+                let directory = std::fs::read_dir(&leaf)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                std::fs::rename(
+                    directory.join("arguments"),
+                    directory.join("arguments-moved"),
+                )
+                .unwrap();
+                std::fs::write(directory.join("arguments"), b"not a directory").unwrap();
+                flag.store(true, Ordering::SeqCst);
+                let answer = last_tool_answer(body);
+                let revision = answer["stage"]["downstream"][0]["revision"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no revision below: {answer}"))
+                    .to_string();
+                return tool_reply(LOWER_TOOL, "good", &revision);
+            }
+            text_reply(CLAIM)
+        });
+        let (_, result) = run(&env, WALK_PROFILE, responder);
+        reset_for_test();
+        assert!(corrupted.load(Ordering::SeqCst), "the corruption happened");
+        let error = result.expect_err("the argument write fails and ends the run");
+        assert!(error.contains("unavailable"), "{error}");
+
+        let directory = ledger_directory(&env);
+        assert!(
+            sealed_arguments_sha256(&directory, "upper").is_some(),
+            "upper sealed in an earlier turn, with its file"
+        );
+        assert_eq!(
+            sealed_arguments_sha256(&directory, "lower"),
+            None,
+            "the call whose file could not be written is not sealed"
+        );
+    }
+
     fn assert_not_a_success(result: &Result<(), String>, label: &str) {
         let error = result
             .as_ref()
