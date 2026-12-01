@@ -944,14 +944,18 @@ where
                         elapsed.as_secs(),
                     );
                 }
-                // Issue #1156: a stream that delivered a chunk and then stalled
-                // reaches its transport's own timeout (equal to the call's
-                // deadline) inside the worker, so the failure arrives here as a
-                // completed `after_first_chunk` error rather than through the
-                // wait-loop deadline above. When the chunk was delivered and the
-                // call had already reached its configured deadline, it is the
-                // same streamed terminal timeout, marked by type (a duration
-                // comparison), not by matching the error text.
+                // Issue #1156: keep the deadline's report from being lost on a
+                // race. The caller's deadline check and the worker's own
+                // transport timeout use the same configured seconds, so a
+                // streamed turn that delivered a chunk and then failed can have
+                // that failure delivered just as the caller's deadline passes:
+                // the message branch wins over the deadline branch and the
+                // terminal-timeout report would be missed. When a streamed turn
+                // fails and the call has already reached its configured
+                // deadline, mark it as the same streamed terminal timeout. It is
+                // decided by type (a duration comparison), not by matching the
+                // error text, and a streamed failure that ends before the
+                // deadline stays an ordinary after-first-chunk error.
                 let deadline_after_first_chunk = streamed && result.is_err() && elapsed >= timeout;
                 emit_provider_turn_duration(
                     config,
