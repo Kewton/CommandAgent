@@ -20,7 +20,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use commandagent::config::{Config, OpenAiApi};
-use commandagent::minimal_loop::compact::{CompactionOutcome, compact_if_needed};
+use commandagent::minimal_loop::compact::{
+    CompactionOutcome, compact_and_record, compact_if_needed_for,
+};
 use commandagent::provider_call::{self, ProviderCallScope};
 use commandagent::provider_cli;
 use commandagent::providers::{AssistantReply, ChatClient, lm_studio::LmStudioClient};
@@ -351,7 +353,7 @@ fn a_the_batch_send_reports_compacted_blocks_and_keeps_the_tool_call_runs() {
     server.finish();
 
     // Over a tiny budget the stale carries clear first, so the runs stay.
-    let outcome: CompactionOutcome = compact_if_needed(&mut history, 1_000);
+    let outcome: CompactionOutcome = compact_if_needed_for(&mut history, 1_000, true);
     assert!(outcome.compacted_blocks >= 1, "{outcome:?}");
     for id in ["call-0", "call-1"] {
         assert!(calls_present(&history, id), "{id}: the old run survives");
@@ -391,10 +393,10 @@ fn b_a_foreign_block_keeps_the_history_whole_and_reports_nothing() {
     let mut history = grow_history(true, address, &dir, 4);
     server.finish();
 
-    let outcome = compact_if_needed(&mut history, 1_000_000);
+    let outcome = compact_if_needed_for(&mut history, 1_000_000, true);
     assert_eq!(outcome.compacted_blocks, 0);
     let before_len = history.len();
-    let outcome = compact_if_needed(&mut history, 1_000);
+    let outcome = compact_if_needed_for(&mut history, 1_000, true);
     assert_eq!(
         outcome.compacted_blocks, 0,
         "an encrypted block stops the whole reasoning pass"
@@ -428,7 +430,7 @@ fn c_under_budget_and_replay_off_change_no_byte() {
 
     // A turn under budget: the pass never runs, so the carries are untouched.
     let before = history.clone();
-    let outcome = compact_if_needed(&mut history, 1_000_000);
+    let outcome = compact_if_needed_for(&mut history, 1_000_000, true);
     assert_eq!(outcome.compacted_blocks, 0);
     assert_eq!(history, before, "an under-budget history is untouched");
 
@@ -453,7 +455,7 @@ fn c_under_budget_and_replay_off_change_no_byte() {
     let address = server.address();
     let mut compacted = grow_history(true, address, &dir_off, 4);
     server.finish();
-    let outcome = compact_if_needed(&mut compacted, 1_000);
+    let outcome = compact_if_needed_for(&mut compacted, 1_000, true);
     assert!(
         outcome.compacted_blocks >= 1,
         "the history really compacted"
@@ -475,31 +477,154 @@ fn c_under_budget_and_replay_off_change_no_byte() {
     );
 }
 
-/// (d) non-SSE: after the stale reasoning clears, the next compaction pass does
-/// not clear again and removes no further tool-call run.
+/// (d) non-SSE: after the bulk clear, the *next turn* — a real reply with
+/// reasoning and its tool result added to the history — still fits the budget,
+/// so the next compaction clears nothing and removes no tool-call run. The
+/// 1700-char blocks leave roughly 3650 of the 4000-character budget after the
+/// bulk clear, so the next reply and tool result fit; that headroom is the
+/// premise, stated here so the numbers are not mistaken for an accident.
 #[test]
 fn d_after_clearing_reasoning_the_next_turn_does_not_compact_again() {
     let dir = scratch_dir("d_batch");
-    let server = Server::spawn(stale_replies(1_900, 4));
+    let server = Server::spawn(stale_replies(1_700, 4));
     let address = server.address();
     let mut history = grow_history(true, address, &dir, 4);
     server.finish();
 
-    let outcome = compact_if_needed(&mut history, 1_000);
-    assert!(outcome.compacted_blocks >= 1);
+    // First turn: over budget, the two carries older than the protected tail
+    // clear in one sweep, leaving headroom under the budget.
+    let outcome = compact_if_needed_for(&mut history, 1_000, true);
+    assert_eq!(outcome.compacted_blocks, 2, "{outcome:?}");
+    assert!(!outcome.over_budget, "the bulk clear alone fits the budget");
+
+    // The next turn for real: take one reply (with reasoning) from the loopback
+    // provider and append it and its tool result to the history.
+    let server = Server::spawn(vec![tool_reply("call-next", vec![big_text_block(64)])]);
+    let config = config_for(server.address(), &dir);
+    let mut client = client(&config, server.address(), true);
+    let (reply, stored) = turn(&mut client, &config, &history);
+    server.finish();
+    let next_call = reply.tool_calls.first().expect("a tool call").id.clone();
+    history.push(stored);
+    history.push(ConversationMessage::tool_result(
+        "Read",
+        Some(next_call),
+        "notes contents",
+    ));
+
+    // The next compaction sees the added turn still inside the budget: it clears
+    // nothing and removes no run.
     let runs_before = history
         .iter()
         .filter(|message| !message.tool_calls.is_empty())
         .count();
-    let again = compact_if_needed(&mut history, 1_000);
-    assert_eq!(again.compacted_blocks, 0, "nothing left to clear");
+    let again = compact_if_needed_for(&mut history, 1_000, true);
+    assert_eq!(
+        again.compacted_blocks, 0,
+        "the next turn fits: nothing clears"
+    );
+    assert!(!again.over_budget, "the next turn is under budget");
     assert_eq!(
         history
             .iter()
             .filter(|message| !message.tool_calls.is_empty())
             .count(),
         runs_before,
-        "a second pass removes no further run"
+        "the next pass removes no further run"
+    );
+}
+
+/// (d') non-SSE: when the next turn pushes the history back over budget, the
+/// stale carries outside the protected window clear again — that is the
+/// specified behavior, not a bug.
+#[test]
+fn a_second_over_budget_turn_clears_the_stale_carry_again() {
+    let dir = scratch_dir("d_again");
+    let server = Server::spawn(stale_replies(1_900, 4));
+    let address = server.address();
+    let mut history = grow_history(true, address, &dir, 4);
+    server.finish();
+
+    let outcome = compact_if_needed_for(&mut history, 1_000, true);
+    assert!(outcome.compacted_blocks >= 1, "{outcome:?}");
+
+    // A big next turn pushes the history back over budget.
+    let server = Server::spawn(vec![tool_reply("call-next", vec![big_text_block(2_000)])]);
+    let config = config_for(server.address(), &dir);
+    let mut client = client(&config, server.address(), true);
+    let (reply, stored) = turn(&mut client, &config, &history);
+    server.finish();
+    let next_call = reply.tool_calls.first().expect("a tool call").id.clone();
+    history.push(stored);
+    history.push(ConversationMessage::tool_result(
+        "Read",
+        Some(next_call),
+        "notes contents",
+    ));
+
+    // Over budget again: the carry now outside the protected window clears.
+    let again = compact_if_needed_for(&mut history, 1_000, true);
+    assert!(
+        again.compacted_blocks >= 1,
+        "a re-over-budget turn clears the stale carry again: {again:?}"
+    );
+}
+
+/// (e) non-SSE: a history built while replay is ON, compacted and sent while
+/// replay is OFF, is compacted exactly as before this change and sends no
+/// reasoning: the oldest runs are removed by group removal, not kept by a
+/// reasoning clear. This is the replay-off body the acceptance requires to be
+/// unchanged.
+#[test]
+fn e_replay_off_compaction_sends_the_base_body() {
+    let dir = scratch_dir("e_replay_off");
+    // Build a carrying history with replay on, as a replaying run would.
+    let server = Server::spawn(stale_replies(1_900, 4));
+    let address = server.address();
+    let mut history = grow_history(true, address, &dir, 4);
+    server.finish();
+
+    // Compact the carrying history through the run path, which reads the
+    // resolved replay setting from Config. This config resolves replay off, so
+    // no reasoning is cleared: the over-budget history is reduced by whole group
+    // removal as before.
+    let server = Server::spawn(stale_replies(1, 0));
+    let mut config = config_for(server.address(), &dir);
+    // The run path compacts toward config.context_budget; set the tight budget
+    // the other tests pass explicitly, so the history really is over budget.
+    config.context_budget = 1_000;
+    assert!(
+        !config.field_sources.compatible_reasoning_replay.enabled,
+        "the test config resolves replay off"
+    );
+    let outcome = compact_and_record(&mut history, &config);
+    assert_eq!(
+        outcome.compacted_blocks, 0,
+        "replay off clears no reasoning"
+    );
+
+    // Send through a replay-off client and read the body.
+    let mut client = client(&config, server.address(), false);
+    turn(&mut client, &config, &history);
+    let requests = server.finish();
+    let body = String::from_utf8(requests[0].body.clone()).unwrap();
+    // The oldest runs are gone, exactly as group removal did before #1184, so
+    // this is the same set of messages the base body held.
+    assert!(
+        !body.contains("call-0"),
+        "the oldest run is removed as base: {body}"
+    );
+    assert!(
+        body.contains("call-2"),
+        "the newest runs stay as base: {body}"
+    );
+    assert!(!body.contains("reasoning_details"), "{body}");
+    let events = request_events(&config);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.get("reasoning_replay_compacted_blocks").is_none()),
+        "replay off reports no compaction field: {events:?}"
     );
 }
 
@@ -512,7 +637,7 @@ fn a_sse_the_stream_send_reports_compacted_blocks_and_keeps_the_tool_call_runs()
     let mut history = grow_history(true, address, &dir, 4);
     server.finish();
 
-    let outcome = compact_if_needed(&mut history, 1_000);
+    let outcome = compact_if_needed_for(&mut history, 1_000, true);
     assert!(outcome.compacted_blocks >= 1);
     for id in ["call-0", "call-1"] {
         assert!(calls_present(&history, id), "{id}");
@@ -550,7 +675,7 @@ fn b_sse_a_foreign_block_reports_nothing_on_the_stream() {
     let address = server.address();
     let mut history = grow_history(true, address, &dir, 4);
     server.finish();
-    compact_if_needed(&mut history, 1_000);
+    compact_if_needed_for(&mut history, 1_000, true);
 
     let server = Server::spawn_sse(vec![tool_reply("call-stream", vec![big_text_block(1)])]);
     let config = config_for(server.address(), &dir);
@@ -576,7 +701,7 @@ fn c_sse_under_budget_reports_no_field() {
     let mut history = grow_history(true, address, &dir, 4);
     server.finish();
     assert_eq!(
-        compact_if_needed(&mut history, 1_000_000).compacted_blocks,
+        compact_if_needed_for(&mut history, 1_000_000, true).compacted_blocks,
         0
     );
 

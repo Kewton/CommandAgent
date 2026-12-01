@@ -30,9 +30,28 @@ pub const REASONING_PROTECTED_TAIL: usize = 2;
 /// Compacts `messages` toward `context_budget`. When nothing removable is left and the history
 /// is still over budget, the overage is reported on stderr here, before the caller builds the
 /// request, so it is never sent silently.
+///
+/// This entry point has no `Config`, so it never drops stale reasoning: it is
+/// exactly the behavior before Issue #1184. The run path reaches the reasoning
+/// pass through [`compact_and_record`] and [`compact_if_needed_for`], where the
+/// resolved replay setting is known.
 pub fn compact_if_needed(
     messages: &mut Vec<ConversationMessage>,
     context_budget: usize,
+) -> CompactionOutcome {
+    compact_if_needed_for(messages, context_budget, false)
+}
+
+/// [`compact_if_needed`] with the resolved reasoning-replay setting (Issue #1184).
+/// The stale-reasoning pass runs only when `replay_reasoning` is on: a history
+/// that carries reasoning was built by a replaying client, and when the current
+/// send does not replay, dropping those carries would change what a replay-off
+/// client sends. With it off, compaction is the group removal it was, so the
+/// request body and events are byte for byte the pre-#1184 behavior.
+pub fn compact_if_needed_for(
+    messages: &mut Vec<ConversationMessage>,
+    context_budget: usize,
+    replay_reasoning: bool,
 ) -> CompactionOutcome {
     let approx_chars = context_budget.saturating_mul(4);
     let mut total: usize = messages.iter().map(message_chars).sum();
@@ -41,10 +60,11 @@ pub fn compact_if_needed(
     // total is over budget, drop the reasoning carries older than the protected
     // tail whole before a single tool-call run is removed, so the older content
     // and its `tool_calls` / `tool` pairs survive compaction. This runs only when
-    // the budget is actually exceeded: a turn under budget is left byte for byte
-    // as it was, so the prefix cache keeps hitting.
+    // this send replays reasoning and the budget is actually exceeded: an
+    // under-budget turn, and a replay-off turn, are left byte for byte as they
+    // were, so the prefix cache keeps hitting and a replay-off body never changes.
     let mut compacted_blocks = 0;
-    if total > approx_chars {
+    if replay_reasoning && total > approx_chars {
         compacted_blocks = clear_stale_reasoning(messages);
         total = messages.iter().map(message_chars).sum();
     }
@@ -168,7 +188,13 @@ pub fn compact_and_record(
     messages: &mut Vec<ConversationMessage>,
     config: &Config,
 ) -> CompactionOutcome {
-    let outcome = compact_if_needed(messages, config.context_budget);
+    // Issue #1184: the reasoning pass is gated on the resolved replay setting, so
+    // a replay-off send of a carrying history is compacted exactly as before.
+    let outcome = compact_if_needed_for(
+        messages,
+        config.context_budget,
+        config.field_sources.compatible_reasoning_replay.enabled,
+    );
     if outcome.over_budget {
         crate::eval_events::emit(
             config.eval_events_path.as_deref(),
@@ -462,7 +488,7 @@ mod tests {
             messages.extend(call_pair(id, text_reasoning(1_900)));
         }
         messages.push(ConversationMessage::user("latest user"));
-        let outcome = compact_if_needed(&mut messages, 1_000);
+        let outcome = compact_if_needed_for(&mut messages, 1_000, true);
         assert_eq!(
             outcome.compacted_blocks, 2,
             "two stale carries clear, the protected tail stays"
@@ -518,7 +544,7 @@ mod tests {
             messages.push(output);
         }
         messages.push(ConversationMessage::user("latest user"));
-        let outcome = compact_if_needed(&mut messages, 10);
+        let outcome = compact_if_needed_for(&mut messages, 10, true);
         assert!(
             outcome.compacted_blocks >= 1,
             "reasoning still clears first"
@@ -560,19 +586,49 @@ mod tests {
                 messages.extend(call_pair(id, text_reasoning(2_000)));
             }
             messages.push(ConversationMessage::user("latest user"));
-            let outcome = compact_if_needed(&mut messages, 1_000_000);
+            let outcome = compact_if_needed_for(&mut messages, 1_000_000, true);
             // Under budget nothing happens at all: no clear, no removal.
             assert_eq!(outcome.compacted_blocks, 0, "{blocked}");
             assert_eq!(messages.len(), 10, "{blocked}");
             // Over budget the mixed history still clears nothing: the foreign
             // block disables the pass, and only the group removal may run.
             let mut over = messages.clone();
-            let outcome = compact_if_needed(&mut over, 1_000);
+            let outcome = compact_if_needed_for(&mut over, 1_000, true);
             assert_eq!(
                 outcome.compacted_blocks, 0,
                 "{blocked} stops the whole reasoning pass"
             );
         }
+    }
+
+    /// Issue #1184: the reasoning pass is gated on the resolved replay setting.
+    /// With replay off, an over-budget carrying history clears nothing, so a
+    /// replay-off send is compacted exactly as before this change.
+    #[test]
+    fn the_reasoning_pass_runs_only_when_replay_is_on() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        for id in ["call-a", "call-b", "call-c", "call-d"] {
+            messages.extend(call_pair(id, text_reasoning(1_900)));
+        }
+        messages.push(ConversationMessage::user("latest user"));
+        let mut off = messages.clone();
+        let outcome = compact_if_needed_for(&mut off, 1_000, false);
+        assert_eq!(
+            outcome.compacted_blocks, 0,
+            "replay off clears no reasoning"
+        );
+        // The offline pass may still remove groups (base behavior), but it never
+        // turned a carry into a count.
+        assert!(
+            off.iter()
+                .all(|message| message.reasoning.compacted_blocks() == 0),
+            "no carry is marked compacted when replay is off"
+        );
+        let outcome = compact_if_needed_for(&mut messages, 1_000, true);
+        assert_eq!(
+            outcome.compacted_blocks, 2,
+            "replay on clears the stale two"
+        );
     }
 
     /// Issue #1184: a turn under budget is left byte for byte as it was; the pass
@@ -587,7 +643,7 @@ mod tests {
             .iter()
             .map(|message| message.reasoning.clone())
             .collect();
-        let outcome = compact_if_needed(&mut messages, 1_000_000);
+        let outcome = compact_if_needed_for(&mut messages, 1_000_000, true);
         assert_eq!(outcome.compacted_blocks, 0);
         let after: Vec<_> = messages
             .iter()
