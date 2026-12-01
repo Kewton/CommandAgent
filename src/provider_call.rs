@@ -2535,19 +2535,74 @@ mod tests {
     /// model. From a synthetic preset that resolves `num_predict` to `16384`,
     /// the Classifier role still sends the literal 64-token cap, not the
     /// resolved preset value.
+    ///
+    /// It runs in a child process with a cleared environment, an empty synthetic
+    /// `HOME`, and a decoy `COMMANDAGENT_EVAL_EVENTS`, so neither a same-named
+    /// preset in the executor's `HOME` nor that variable can supply the
+    /// provider, the connection target, or the event file. The non-zero
+    /// `CLASSIFIER_TEST_ENV` marks the child run.
     #[test]
     fn classifier_cap_survives_a_preset_raised_num_predict() {
-        let preset = tempfile::tempdir().expect("preset root");
-        std::fs::create_dir_all(preset.path().join(".commandagent")).expect("preset dir");
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = sandbox.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let decoy_events = sandbox.path().join("decoy-events.jsonl");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "provider_call::tests::classifier_cap_child",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            // A decoy event target: the child must write to its own file instead.
+            .env("COMMANDAGENT_EVAL_EVENTS", &decoy_events)
+            .env("CLASSIFIER_TEST_ENV", "1")
+            .output()
+            .expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The empty synthetic HOME holds no preset, so the executor's own
+        // configuration never reached the child; nothing was appended to the
+        // decoy event file either.
+        assert!(
+            !home.join(".commandagent/config.toml").exists(),
+            "the synthetic HOME must stay empty"
+        );
+        assert!(
+            !decoy_events.exists(),
+            "the child wrote to the decoy COMMANDAGENT_EVAL_EVENTS file"
+        );
+    }
+
+    /// The isolated half of [`classifier_cap_survives_a_preset_raised_num_predict`];
+    /// a no-op in the parent run.
+    #[test]
+    fn classifier_cap_child() {
+        if std::env::var_os("CLASSIFIER_TEST_ENV").is_none() {
+            return;
+        }
+        // The workspace preset declares only `num_predict`, so the provider must
+        // come from the default, never from a same-named preset in `HOME`. The
+        // event file is this run's own, replacing any inherited
+        // `COMMANDAGENT_EVAL_EVENTS` target.
+        let work = tempfile::tempdir().expect("work");
+        std::fs::create_dir_all(work.path().join(".commandagent")).expect("preset dir");
         std::fs::write(
-            preset.path().join(".commandagent/config.toml"),
+            work.path().join(".commandagent/config.toml"),
             "[preset.thinking]\nnum_predict = 16384\n",
         )
         .expect("preset file");
+        let events_path = work.path().join("events.jsonl");
+
         let parsed = crate::provider_cli::parse_from([
             "commandagent",
             "--cwd",
-            &preset.path().to_string_lossy(),
+            &work.path().to_string_lossy(),
             "--preset",
             "thinking",
         ])
@@ -2560,8 +2615,19 @@ mod tests {
             "the preset must raise the limit"
         );
         assert_eq!(config.field_sources.num_predict, "preset:thinking");
+        // An empty HOME and a workspace preset that names no provider leave every
+        // other field at its built-in default. These fail if a same-named preset
+        // in the executor's HOME were consulted (for example a `provider`,
+        // `base_url`, or `context_budget` declared there).
+        assert_eq!(config.provider, Provider::Ollama);
+        assert_eq!(config.field_sources.provider, "default");
+        assert_eq!(config.context_budget, crate::config::DEFAULT_CONTEXT_BUDGET);
+        assert!(
+            config.openai_compatible.is_none(),
+            "no compatible provider/base_url may come from HOME"
+        );
+        config.eval_events_path = Some(events_path.clone());
 
-        let _tmp = tempfile::tempdir().expect("tempdir");
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let address = listener.local_addr().expect("address");
         let server = serve_ollama_chat_once(listener);
@@ -2589,6 +2655,11 @@ mod tests {
         assert_eq!(
             request["options"]["num_predict"], 64,
             "the classifier cap is a literal 64, not the preset value"
+        );
+        // The turn's event landed in this run's own file.
+        assert_eq!(
+            provider_turn(&events_path)["event"],
+            "provider_turn_duration"
         );
     }
 

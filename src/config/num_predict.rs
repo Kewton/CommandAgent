@@ -212,7 +212,8 @@ mod tests {
     /// reference fails without echoing the reference, in the process error a
     /// normal startup prints and in the `--doctor` resolution message and
     /// details. The non-Unicode case needs its own process environment, so it
-    /// is covered by `tests/num_predict_redaction.rs`.
+    /// is covered by `tests/output_limit_feedback.rs`'s `num_predict_redaction`
+    /// module.
     #[test]
     fn an_invalid_reference_is_not_echoed_by_startup_or_doctor() {
         let synthetic = "${synthetic-value-1173}";
