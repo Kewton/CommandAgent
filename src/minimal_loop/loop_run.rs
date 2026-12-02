@@ -458,6 +458,7 @@ fn run_session_planned(
     plan: &mut RequirementPlan,
 ) -> anyhow::Result<RunSessionOutcome> {
     let (client, session, user_prompt, required_paths, config, ui) = run;
+    crate::planner::structured_stages::session_policy::resolve_from_env()?;
     // Install the run's exact-value secret scope. The CLI installs the same
     // scope during config resolution; direct minimal-loop callers get it here.
     // A source refusal is propagated so the run refuses honestly.
@@ -530,6 +531,8 @@ fn run_session_planned(
         explicit_required_paths || (contract_runtime_enabled && completion_contract.is_some());
     let mut artifact_non_edit_streak = 0usize;
     let mut artifact_recovery_state = ArtifactRecoveryState::default();
+    let mut stage_boundary_tracker =
+        implementation_completion::structured_stage_completion::stage_boundary_tracker();
     let mut verify_repair_state = VerifyRepairState::default();
     let mut write_required_state = WriteRequiredState::default();
     let mut recoverable_tool_error_state = RecoverableToolErrorState::default();
@@ -1346,6 +1349,7 @@ fn run_session_planned(
         let mut batch_had_recoverable_tool_error = false;
         let mut batch_had_hidden_path_feedback = false;
         let mut batch_had_execution_progress = false;
+        let mut batch_had_unread_stage_answer = false;
         let mut write_required_rejection: Option<(String, bool, usize, Vec<String>, String)> = None;
         let missing_before_batch = missing_paths(&config.workspace_root, &required_paths);
         let repair_batch_probe = repair_turn_observation::RepairBatchProbe::before_batch(
@@ -1659,7 +1663,11 @@ fn run_session_planned(
                             "status": "ok",
                         }),
                     );
-                    if implementation_completion.absorb_stage_notes(registry.take_stage_notes()) {
+                    let stage_notes = registry.take_stage_notes();
+                    if stage_notes.iter().any(|note| !note.progress) {
+                        batch_had_unread_stage_answer = true;
+                    }
+                    if implementation_completion.absorb_stage_notes(stage_notes) {
                         batch_all_read_only_tools = false;
                         batch_had_execution_progress = true;
                     }
@@ -1907,6 +1915,23 @@ fn run_session_planned(
             if let Some(feedback) = write_required_off_target_warning {
                 pending_feedback = Some(feedback);
             }
+        }
+        // Issue #1169: a `fresh_per_stage` run resets at a stage boundary after the batch, so a
+        // multi-call turn or an upstream invalidation cannot fire it. A batch that left a stage
+        // answer unread or a recoverable tool error resets nothing; a reset keeps this batch's answers.
+        if !batch_had_recoverable_tool_error
+            && !batch_had_unread_stage_answer
+            && implementation_completion::structured_stage_completion::reset_session_at_stage_boundary(
+                session,
+                user_prompt,
+                &mut stage_boundary_tracker,
+                config,
+            )
+        {
+            // The earlier stage's feedback belongs to its own history, which is gone now.
+            pending_feedback = None;
+            empty_feedbacks = 0;
+            empty_fresh_retry_pending = false;
         }
         if let Some((feedback, exhausted, no_write_attempts, selected_targets, selection_reason)) =
             write_required_rejection

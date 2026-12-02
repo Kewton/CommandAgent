@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -431,6 +432,35 @@ pub fn chat_with_cancel_and_response_limit_and_overrides<F>(
 where
     F: Fn() -> bool,
 {
+    chat_with_cancel_and_response_limit_and_overrides_with_client_events_path(
+        client,
+        config,
+        request,
+        is_cancelled,
+        max_response_bytes,
+        overrides,
+        None,
+    )
+}
+
+/// [`chat_with_cancel_and_response_limit_and_overrides`], with the events path the
+/// rebuilt classifier client writes its own `provider_request`/`provider_response`
+/// to. `None` keeps the client on `config`'s path, as every existing caller does.
+/// The call's `provider_turn_duration` still goes to `config`'s path, so a caller
+/// that reads its own scratch file keeps seeing this turn while the audit target
+/// receives the provider's request and response events.
+pub fn chat_with_cancel_and_response_limit_and_overrides_with_client_events_path<F>(
+    client: &mut dyn ChatClient,
+    config: &Config,
+    request: ProviderChatRequest<'_>,
+    is_cancelled: F,
+    max_response_bytes: usize,
+    overrides: ProviderCallOverrides,
+    client_events_path: Option<Option<&Path>>,
+) -> ProviderCallOutcome
+where
+    F: Fn() -> bool,
+{
     chat_with_cancel_inner_with_overrides(
         client,
         config,
@@ -441,6 +471,7 @@ where
         None,
         Some(overrides),
         false,
+        client_events_path,
     )
 }
 
@@ -490,6 +521,7 @@ where
         on_chunk,
         None,
         review,
+        None,
     )
 }
 
@@ -504,6 +536,7 @@ fn chat_with_cancel_inner_with_overrides<F>(
     mut on_chunk: Option<&mut ProviderChunkCallback<'_>>,
     overrides: Option<ProviderCallOverrides>,
     review: bool,
+    client_events_path: Option<Option<&Path>>,
 ) -> ProviderCallOutcome
 where
     F: Fn() -> bool,
@@ -519,20 +552,21 @@ where
     let display_scope = overrides
         .and_then(|overrides| overrides.display_scope)
         .unwrap_or_else(|| scope.as_str());
-    let mut worker_client = match worker_client_with_overrides(client, config, model, overrides) {
-        Ok(client) => client,
-        Err(error) => {
-            return ProviderCallOutcome {
-                result: Err(error),
-                elapsed: Duration::ZERO,
-                timed_out: false,
-                aborted_by_user: false,
-                deadline_after_first_chunk: false,
-                response: None,
-                reasoning: None,
-            };
-        }
-    };
+    let mut worker_client =
+        match worker_client_with_overrides(client, config, model, overrides, client_events_path) {
+            Ok(client) => client,
+            Err(error) => {
+                return ProviderCallOutcome {
+                    result: Err(error),
+                    elapsed: Duration::ZERO,
+                    timed_out: false,
+                    aborted_by_user: false,
+                    deadline_after_first_chunk: false,
+                    response: None,
+                    reasoning: None,
+                };
+            }
+        };
     let provider = worker_client.label().to_string();
     let configured_think = overrides
         .map(|overrides| overrides.think)
@@ -1165,7 +1199,19 @@ fn restore_size_refusals(
         let scrub = |path: &str| {
             redaction.map_or_else(|| path.to_string(), |context| context.scrub_text(path))
         };
-        if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
+        // Issue #1183 review: the fixed `wrong_type` sentence is text the host owns,
+        // so it is rebuilt after the scrub from the typed refusal rather than kept as
+        // the scrub left it. A registered value that is one of its words cannot mask
+        // it; the refusal JSON and its paths are rebuilt with the same scrub.
+        if let Some(rebuilt) =
+            crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_wrong_type(
+                &diagnostic,
+                message.name.as_deref().unwrap_or_default(),
+                &scrub,
+            )
+        {
+            message.content = rebuilt;
+        } else if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
             &message.content,
             &diagnostic,
             &scrub,
@@ -1205,11 +1251,16 @@ fn rebuild_size_less_refusal(
     let sanitized = crate::tools::profile_tools::schema::validate::sanitized(diagnostic, scrub);
     let error = anyhow::Error::new(crate::tools::profile_tools::ToolRefusalError::new(
         format!("extension_tool_rejected: `{name}`: {sanitized}"),
-        Some(sanitized),
+        Some(sanitized.clone()),
     ));
     let feedback =
         crate::minimal_loop::tool_feedback::recoverable_tool_feedback(name, &error, None);
-    crate::state::tool_history::history_content(Some(name), &feedback)
+    // Issue #1183 review: a `wrong_type` refusal's fixed sentence is host text, so it
+    // is held out of this second scrub and bounded the same way, instead of being
+    // masked again by a registered value that equals one of its words.
+    crate::minimal_loop::tool_feedback::schema_feedback::bound_keeping_host_sentence(
+        name, &sanitized, &feedback,
+    )
 }
 
 #[allow(clippy::too_many_arguments, reason = "borrowed call and trace inputs")]
@@ -1257,6 +1308,7 @@ fn worker_client_with_overrides(
     config: &Config,
     model: &str,
     overrides: Option<ProviderCallOverrides>,
+    client_events_path: Option<Option<&Path>>,
 ) -> anyhow::Result<Box<dyn ChatClient>> {
     let Some(overrides) = overrides else {
         return Ok(client.boxed_clone());
@@ -1270,6 +1322,13 @@ fn worker_client_with_overrides(
     call_config.classifier_model = model.to_string();
     call_config.ollama_think = overrides.think;
     call_config.num_predict = overrides.num_predict;
+    // A caller that swapped in its own scratch events path for this call (the
+    // model probe) still wants the rebuilt classifier client to write its
+    // request/response events to the same audit target as the client it
+    // replaces, not to the scratch file.
+    if let Some(events_path) = client_events_path {
+        call_config.eval_events_path = events_path.map(Path::to_path_buf);
+    }
     crate::providers::client_from_config_for_role(
         &call_config,
         crate::config::ProviderRole::Classifier,
@@ -2529,6 +2588,138 @@ mod tests {
             CLASSIFIER_NUM_PREDICT_CAP
         );
         assert_eq!(provider_turn(&events_path)["think"], "false");
+    }
+
+    /// Issue #1173: a preset may raise the executor output limit for a thinking
+    /// model. From a synthetic preset that resolves `num_predict` to `16384`,
+    /// the Classifier role still sends the literal 64-token cap, not the
+    /// resolved preset value.
+    ///
+    /// It runs in a child process with a cleared environment, an empty synthetic
+    /// `HOME`, and a decoy `COMMANDAGENT_EVAL_EVENTS`, so neither a same-named
+    /// preset in the executor's `HOME` nor that variable can supply the
+    /// provider, the connection target, or the event file. The non-zero
+    /// `CLASSIFIER_TEST_ENV` marks the child run.
+    #[test]
+    fn classifier_cap_survives_a_preset_raised_num_predict() {
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = sandbox.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let decoy_events = sandbox.path().join("decoy-events.jsonl");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "provider_call::tests::classifier_cap_child",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            // A decoy event target: the child must write to its own file instead.
+            .env("COMMANDAGENT_EVAL_EVENTS", &decoy_events)
+            .env("CLASSIFIER_TEST_ENV", "1")
+            .output()
+            .expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The empty synthetic HOME holds no preset, so the executor's own
+        // configuration never reached the child; nothing was appended to the
+        // decoy event file either.
+        assert!(
+            !home.join(".commandagent/config.toml").exists(),
+            "the synthetic HOME must stay empty"
+        );
+        assert!(
+            !decoy_events.exists(),
+            "the child wrote to the decoy COMMANDAGENT_EVAL_EVENTS file"
+        );
+    }
+
+    /// The isolated half of [`classifier_cap_survives_a_preset_raised_num_predict`];
+    /// a no-op in the parent run.
+    #[test]
+    fn classifier_cap_child() {
+        if std::env::var_os("CLASSIFIER_TEST_ENV").is_none() {
+            return;
+        }
+        // The workspace preset declares only `num_predict`, so the provider must
+        // come from the default, never from a same-named preset in `HOME`. The
+        // event file is this run's own, replacing any inherited
+        // `COMMANDAGENT_EVAL_EVENTS` target.
+        let work = tempfile::tempdir().expect("work");
+        std::fs::create_dir_all(work.path().join(".commandagent")).expect("preset dir");
+        std::fs::write(
+            work.path().join(".commandagent/config.toml"),
+            "[preset.thinking]\nnum_predict = 16384\n",
+        )
+        .expect("preset file");
+        let events_path = work.path().join("events.jsonl");
+
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &work.path().to_string_lossy(),
+            "--preset",
+            "thinking",
+        ])
+        .expect("parse");
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+                .expect("config from preset");
+        assert_eq!(
+            config.num_predict, 16_384,
+            "the preset must raise the limit"
+        );
+        assert_eq!(config.field_sources.num_predict, "preset:thinking");
+        // An empty HOME and a workspace preset that names no provider leave every
+        // other field at its built-in default. These fail if a same-named preset
+        // in the executor's HOME were consulted (for example a `provider`,
+        // `base_url`, or `context_budget` declared there).
+        assert_eq!(config.provider, Provider::Ollama);
+        assert_eq!(config.field_sources.provider, "default");
+        assert_eq!(config.context_budget, crate::config::DEFAULT_CONTEXT_BUDGET);
+        assert!(
+            config.openai_compatible.is_none(),
+            "no compatible provider/base_url may come from HOME"
+        );
+        config.eval_events_path = Some(events_path.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = serve_ollama_chat_once(listener);
+        config.ollama_host = format!("http://{address}");
+        config.classifier_model = "classifier".to_string();
+        let mut planner = crate::providers::client_from_config(&config, true).expect("planner");
+
+        let outcome = chat_with_cancel_and_response_limit_and_overrides(
+            planner.as_mut(),
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::PlannerStep,
+                model: &config.classifier_model,
+                messages: &[ConversationMessage::user("classify")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+            512,
+            ProviderCallOverrides::classifier(&config),
+        );
+
+        assert!(outcome.result.is_ok());
+        let request = server.join().expect("server");
+        assert_eq!(
+            request["options"]["num_predict"], 64,
+            "the classifier cap is a literal 64, not the preset value"
+        );
+        // The turn's event landed in this run's own file.
+        assert_eq!(
+            provider_turn(&events_path)["event"],
+            "provider_turn_duration"
+        );
     }
 
     #[test]

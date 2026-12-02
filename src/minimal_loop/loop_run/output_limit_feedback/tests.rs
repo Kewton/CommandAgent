@@ -30,8 +30,8 @@ use crate::tools::registry::ToolSpec;
 use crate::tui::NOOP_UI;
 
 const LIMIT: usize = 100;
-const NO_TOOL_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived. Keep your reasoning short, start your next response with one tool call, and write a large file in smaller parts.";
-const TRUNCATED_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) and its tool call arguments were cut off. Keep your reasoning short, start your next response with one tool call, and write a large file in smaller parts.";
+const NO_TOOL_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) before any tool call arrived. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.";
+const TRUNCATED_SENTENCE: &str = "Your previous response reached the output limit (100 tokens) and its tool call arguments were cut off. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.";
 const EOF_MESSAGE: &str = "OpenAI chat tool_call arguments are not valid JSON: EOF while parsing a string at line 1 column 30";
 
 fn reply(completion: Option<u64>, tool_calls: Vec<ToolCall>) -> AssistantReply {
@@ -287,7 +287,7 @@ fn the_sentence_matches_the_copies_in_the_integration_tests() {
     for clause in [
         "\"before any tool call arrived\"",
         "\"and its tool call arguments were cut off\"",
-        "\"Your previous response reached the output limit ({num_predict} tokens) {what}. Keep your reasoning short, start your next response with one tool call, and write a large file in smaller parts.\"",
+        "\"Your previous response reached the output limit ({num_predict} tokens) {what}. Keep your reasoning short. Write only the first skeleton or one small part now, in a single tool call, instead of the whole file, and add the rest over several turns.\"",
     ] {
         assert!(public.contains(clause), "{clause}");
     }
@@ -457,7 +457,7 @@ fn the_event_is_written_only_for_a_request_that_reached_the_client() {
             "attempt": 1,
             "num_predict": 100,
             "completion_tokens": 100,
-            "prompt_version": 1,
+            "prompt_version": 2,
             "provider_reasoning_tokens": 40,
             "schema_version": "1",
         })

@@ -82,7 +82,7 @@ sentence and reached the client:
 | `attempt` | requests of that kind sent so far in the run |
 | `num_predict` | the configured output limit |
 | `completion_tokens` | the reported completion count of the turn that hit the limit |
-| `prompt_version` | `1` |
+| `prompt_version` | `2` |
 | `provider_reasoning_tokens` | only when that same turn reported a kept value |
 
 It holds no prompt, model text, tool arguments, or path.

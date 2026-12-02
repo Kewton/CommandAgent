@@ -242,9 +242,9 @@ impl LmStudioClient {
             // contradictory, so that Classifier sends none.
             client = client
                 .with_classifier_disable_thinking(compatible.classifier_disable_thinking, role);
-            // Issue #1103: only the generic `openai-compatible` transport replays
-            // reasoning, and only when the opt-in setting is on.
-            client.replay_reasoning = super::reasoning_replay::enabled_from_process_env();
+            // Issue #1103/#1171: only the generic `openai-compatible` transport
+            // replays reasoning, and only when the resolved opt-in is on.
+            client.replay_reasoning = config.field_sources.compatible_reasoning_replay.enabled;
             client.transport_streaming = compatible.applies_to(role)
                 && config.openai_api == OpenAiApi::ChatCompletions
                 && config.field_sources.run_budget.is_none()
@@ -463,6 +463,14 @@ impl LmStudioClient {
             .iter()
             .map(|message| message.reasoning_unsaved_blocks)
             .sum::<usize>();
+        // Issue #1184: the blocks compaction already dropped whole from the
+        // messages this send carries. Reported as a count on the request event,
+        // only for a replaying client and only at one or more, so a send that
+        // never compacted reasoning keeps its event as it was.
+        let compacted = messages
+            .iter()
+            .map(|message| message.reasoning.compacted_blocks())
+            .sum::<usize>();
         // Only a client that replays says anything, so an off client's
         // request event is as it was; a replaying one always carries both
         // pairs (count and types) even at zero. Issue #1143 adds one boolean,
@@ -470,6 +478,11 @@ impl LmStudioClient {
         let mut additions = self
             .replay_reasoning
             .then(|| send_drop.send_additions(unsaved));
+        if let Some(additions) = additions.as_mut() {
+            additions.extend(
+                super::reasoning_replay::ReplayRecord::compacted_blocks_addition(compacted),
+            );
+        }
         // Issue #1143 records the item only on a turn that can leave. A wallet
         // refuses `chat_template_kwargs` before any send (it is outside the wallet's
         // admitted keys), so that turn sends nothing and must not claim it did.
@@ -1298,13 +1311,27 @@ impl ChatClient for LmStudioClient {
             .iter()
             .map(|message| message.reasoning_unsaved_blocks)
             .sum::<usize>();
+        // Issue #1184: the blocks compaction already dropped whole from the
+        // messages this stream sends, reported as a count only, and only for a
+        // replaying client at one or more (the batch turn does the same).
+        let compacted = messages
+            .iter()
+            .map(|message| message.reasoning.compacted_blocks())
+            .sum::<usize>();
+        let mut additions = self
+            .replay_reasoning
+            .then(|| send_drop.send_additions(unsaved));
+        if let Some(additions) = additions.as_mut() {
+            additions.extend(
+                super::reasoning_replay::ReplayRecord::compacted_blocks_addition(compacted),
+            );
+        }
         self.emit_request_with_additions(
             model,
             "chat_completions",
             tools,
             native_tools_enabled,
-            self.replay_reasoning
-                .then(|| send_drop.send_additions(unsaved)),
+            additions,
         );
         let (reply, metadata, replay, attempt) =
             self.post_stream(model, &body, send_body.as_deref(), on_chunk)?;

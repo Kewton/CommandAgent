@@ -52,6 +52,38 @@ Every change reaches the disk before it takes effect, so an attempt is counted b
 process starts and an intent exists before its rename. A count is never rebuilt, and never
 starts at zero on a resume.
 
+### The committed arguments (Issue #1182)
+
+A seal records `arguments_sha256`, but the conversation the call came from is compacted under
+`context_budget`, so the tool call those bytes came from can leave `session.json`. To keep the
+audit independent of the conversation, a call whose commit sealed also writes the bytes the digest
+covers beside `ledger.json`:
+
+- **Placement.** `arguments/<arguments_sha256>.json`, in the same directory as `ledger.json`,
+  created with the same owner-only permissions (`0700` for the directory, `0600` for the file),
+  the same `O_NOFOLLOW`, and the same temporary-then-rename write.
+- **Content.** The exact bytes `arguments_sha256` was taken over: the call's arguments without
+  `expected_revision`, serialized compactly by `serde_json::to_vec`, with no pretty printing and
+  no added newline. So `sha256(file) == arguments_sha256`, and a later audit can reproduce the
+  match from the file alone.
+- **Only a sealed commit.** A call that never committed, a schema refusal, a failed check
+  (`resubmit`), an attempt that ended in a secret value, and a commit that stood unverified write
+  nothing here. Final acceptance's gate is not needed: a later process reads the file directly.
+- **Secrets.** When the arguments carry a registered secret value, the bytes are not written and
+  no scrubbed copy is written, because a scrub would no longer match the digest. The file then
+  holds only the digest and a mark, `{"arguments_sha256": "...", "withheld": true}`, and no secret
+  value appears in any file under `arguments/`.
+- **Written once.** The name is the digest, so the same call is the same file. A file that is
+  already there is left as it is and never rewritten.
+- **Never removed.** Nothing here deletes an argument file. Because it is content-addressed it
+  grows by the number of committed calls at most, past a fresh session and past any compaction.
+- **Written before the seal, under the same lock.** A commit that stood writes this file before
+  its state is recorded, so a sealed record never reaches the disk without its file. A file that
+  cannot be written ends the call before the seal is written; the record keeps the state it had,
+  and nothing is left looking sealed. A commit that then does not seal leaves a file nothing
+  refers to; a later call with the same digest uses that file as it is (write-once), so the file
+  may exist for a call that never sealed, but no seal exists without its file.
+
 ### The D7 table
 
 `begin` answers each call, in this order. Only `Proceed` starts a process or spends an attempt.
@@ -188,6 +220,54 @@ It wins over `--resume` and `/resume`. It is the only operation of a run that re
 secret value left; moving or deleting the file by hand removes it too. Without it, a new process
 that does not resume starts the counts and the deadline over, except on such a record, which it
 refuses. A damaged record is refused either way (below).
+
+## Stage-boundary session reset (Issue #1169)
+
+`COMMANDAGENT_STAGE_SESSION_POLICY` is an experimental opt-in that resets the model's conversation
+at a structured stage boundary. It changes no verification, no acceptance, and no ledger byte.
+
+| value | behavior |
+| --- | --- |
+| unset, empty, `shared` | one session for every stage, as before; outbound requests, events, and `session.json` are byte-identical |
+| `fresh_per_stage` | when a stage becomes fully `sealed` while an unmet stage remains, the next provider turn starts from a fresh session seeded with the original prompt and a minimal host handoff |
+| any other value, invalid UTF-8 | refused at the run entry points, before the first provider call, with one fixed message that never echoes the value |
+
+- **When it fires.** The boundary is judged from the host ledger on a copy (`observed_verdict`)
+  after a tool batch finishes; `StageRun::judge` writes, so it is not used. A ledger that this
+  process never opened is not opened here. The trigger is an edge over a base: the ledger as the
+  session first saw it. That base is taken when the session starts if this process already holds
+  the ledger (a later session or plan step over the same ledger); otherwise it is the first copy
+  after a batch, where a sealed stage none of whose targets this session called counts as
+  inherited. Inherited seals are never a boundary, and the first look never resets on them. After
+  that, the session resets once when a stage is fully sealed with targets or generations the base
+  did not have, while a target is still unmet, and the base moves to that state. A `resubmit`, a
+  `stale`, a `not_ready`, another target of the same stage, a `Read` turn, or the same seal seen
+  again crosses no new boundary; an `invalidation` crosses one only when the stage is sealed again
+  on its next generation. A batch that leaves a stage answer unread or a recoverable tool error
+  does not reset; the model reads it first, and the boundary is taken on the next batch that has
+  neither. (A new process resuming a ledger opens it only on its first stage call; a first batch
+  that calls an already sealed stage again then counts that stage as this session's.)
+- **What it seeds.** One `user` message: the original request and, from the ledger alone, the
+  fully sealed stages' targets with their adopted output paths, then the targets still unmet in the
+  ready stages (every dependency sealed) with the function the model calls, the tool ID, output
+  path, `expected_revision`, and attempts left, and the run's attempts left. The boundary batch's
+  stage receipts are folded into that summary; its other answers, which the model has not read yet
+  (a `Read` in the same batch, say), are appended as text so none is dropped unread. No call or
+  tool record is replayed, and no earlier attempt, failed check, model statement, `arguments/`
+  body, or secret is carried. The earlier stage's pending feedback and empty-response counter are
+  dropped.
+- **Where it is refused.** An invalid value is refused before any provider or classifier send:
+  at `--prompt` dispatch (before the request-pattern step), at the REPL's entry (before its
+  startup probe and Gate 1 classifier), and at the plan, ultra-plan, and session entries.
+- **What it keeps.** `StageLedger` attempt counts, generations, invalidations, `SchemaRefusals`,
+  `calls_without_process`, `StageHold`'s holds, the G5 wallet, and the iteration count are not
+  reset, and `StageFunnel`'s final gating is unchanged. The step wall clock is not restarted: every
+  stage of one `--prompt` session shares the one `step_started` budget.
+- **The event.** `structured_stage_session_reset`, with the pre-reset `session_message_count`, the
+  `remaining_target_count` still unmet, and the newly sealed `stage_ids`. It carries no prompt,
+  model text, tool output, or secret.
+
+A run that declares no structured stage does nothing here and emits no event.
 
 ## Known limits
 

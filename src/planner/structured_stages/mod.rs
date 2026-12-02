@@ -28,6 +28,7 @@ use resume::AdmittedPins;
 use state::{AttemptRequest, BytesSource, ObservedBytes};
 
 use crate::config::Config;
+use crate::structured_budget::summary::lock_within;
 use crate::tools::profile_tools::admission::declared_stage_identity;
 use crate::tools::profile_tools::commit::CommitReceipt;
 use crate::tools::profile_tools::schema::binding::AdoptedInputs;
@@ -281,6 +282,76 @@ pub(crate) fn remember_admission_without_stages(config: &Config) {
             BoundAdmission::NoStages,
         );
     }
+}
+
+/// A read-only copy of the bound session's stages after a tool batch, for the opt-in
+/// stage-boundary session reset (Issue #1169). Judged on a copy (`observed_verdict`): it writes
+/// nothing, and `StageRun::judge` (which writes what moved) is not used. A ledger this process has
+/// not opened is never opened here: `None` when no session is bound or no ledger is held.
+pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::StageBoundaryCopy> {
+    let deadline = std::time::Instant::now() + crate::structured_budget::summary::END_OF_RUN_WAIT;
+    let contract = lock_within(&run.session, deadline)?
+        .as_ref()?
+        .contract
+        .clone();
+    let held = run
+        .ledgers
+        .held_within(&run.workspace, &run.profile, deadline)
+        .ok()??;
+    let (verdict, machine) = {
+        let ledger = lock_within(&held, deadline)?;
+        ledger.observed_verdict(&ledger::WorkspaceBytes::new(&run.workspace))
+    };
+    let status = verdict
+        .obligations()
+        .iter()
+        .map(|status| (&status.key, status))
+        .collect::<BTreeMap<_, _>>();
+    let touched = run
+        .touched
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut run_attempts_left = None;
+    let stages = contract
+        .stages()
+        .iter()
+        .map(|stage| session_policy::StageCopy {
+            id: stage.id.clone(),
+            depends_on: stage.depends_on.clone(),
+            targets: stage
+                .targets
+                .iter()
+                .map(|target| {
+                    let observed = status.get(&target.key);
+                    let counts = machine.attempt_counts(&target.key);
+                    if let Some(counts) = counts {
+                        run_attempts_left = Some(counts.run.limit.saturating_sub(counts.run.used));
+                    }
+                    session_policy::TargetCopy {
+                        target: target.key.target.clone(),
+                        tool: target.tool_id.clone(),
+                        output_path: target.output_path.clone(),
+                        sealed: observed.is_some_and(|status| status.phase == state::Phase::Sealed),
+                        generation: observed.map_or(0, |status| status.generation),
+                        revision: machine.revision_of(&target.key).unwrap_or_default(),
+                        attempts_left: counts.map_or(0, |counts| {
+                            counts.target.limit.saturating_sub(counts.target.used)
+                        }),
+                        touched: touched.contains(&target.key),
+                        function: run
+                            .members
+                            .get(&target.tool_id)
+                            .map(|member| member.guard.name().to_string()),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    Some(session_policy::StageBoundaryCopy {
+        stages,
+        run_attempts_left: run_attempts_left.unwrap_or(0),
+    })
 }
 
 /// Final acceptance's question: every obligation of the set, by the bytes there now. It can only
@@ -689,12 +760,14 @@ impl StageRun {
     }
 }
 
+pub(crate) mod argument_archive;
 pub(crate) mod contract;
 pub(crate) mod invalidation;
 pub(crate) mod ledger;
 pub(crate) mod receipt;
 pub(crate) mod resume;
 pub(crate) mod schema_refusals;
+pub(crate) mod session_policy;
 pub(crate) mod state;
 pub(crate) mod summary;
 

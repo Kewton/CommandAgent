@@ -58,6 +58,7 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
     (
         "provider_request",
         &[
+            "reasoning_replay_compacted_blocks",
             "reasoning_replay_send_dropped_blocks",
             "reasoning_replay_send_dropped_types",
             "reasoning_replay_unsaved_blocks",
@@ -69,6 +70,14 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
             "reasoning_replay_blocks",
             "reasoning_replay_dropped_blocks",
             "reasoning_replay_dropped_types",
+        ],
+    ),
+    (
+        "structured_stage_session_reset",
+        &[
+            "remaining_target_count",
+            "session_message_count",
+            "stage_ids",
         ],
     ),
 ];
@@ -647,6 +656,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "structured_stage_checks",
     "structured_stage_incomplete",
     "structured_stage_refused",
+    "structured_stage_session_reset",
     "structured_stage_unmet",
     "structured_stages",
     "structured_stages_summary",
@@ -2166,7 +2176,8 @@ mod reasoning_replay_schema_key_tests {
         "reasoning_replay_dropped_blocks",
         "reasoning_replay_dropped_types",
     ];
-    const REQUEST_KEYS: [&str; 3] = [
+    const REQUEST_KEYS: [&str; 4] = [
+        "reasoning_replay_compacted_blocks",
         "reasoning_replay_send_dropped_blocks",
         "reasoning_replay_send_dropped_types",
         "reasoning_replay_unsaved_blocks",
@@ -2216,5 +2227,98 @@ mod reasoning_replay_schema_key_tests {
                 .expect("a schema key is not a reserved identifier");
             assert!(credential.contains(key), "{key}");
         }
+    }
+}
+
+/// Issue #1169: the stage-boundary session reset event is a fixed identifier, and its pre-reset
+/// message count, remaining target count, and `stage_ids` list are its schema keys, so the scrub
+/// never renames them. The stage IDs go under `stage_ids` because `stage` is a fixed-value key.
+#[cfg(test)]
+mod stage_session_reset_field_tests {
+    use serde_json::json;
+
+    use super::{
+        FIXED_IDENTIFIERS, collides_with_fixed_identifier, is_event_schema_key, is_fixed_identifier,
+    };
+    use crate::sensitive_data::SecretCatalog;
+
+    const EVENT: &str = "structured_stage_session_reset";
+    const KEYS: [&str; 3] = [
+        "remaining_target_count",
+        "session_message_count",
+        "stage_ids",
+    ];
+
+    #[test]
+    fn the_event_name_is_reserved_once_in_name_order() {
+        assert!(is_fixed_identifier(EVENT));
+        assert_eq!(
+            FIXED_IDENTIFIERS
+                .iter()
+                .filter(|fixed| **fixed == EVENT)
+                .count(),
+            1
+        );
+        let at = FIXED_IDENTIFIERS
+            .iter()
+            .position(|fixed| *fixed == EVENT)
+            .unwrap();
+        assert!(
+            FIXED_IDENTIFIERS[at - 1] < EVENT,
+            "{}",
+            FIXED_IDENTIFIERS[at - 1]
+        );
+        assert!(
+            EVENT < FIXED_IDENTIFIERS[at + 1],
+            "{}",
+            FIXED_IDENTIFIERS[at + 1]
+        );
+    }
+
+    #[test]
+    fn the_keys_are_per_event_schema_for_only_this_event() {
+        for key in KEYS {
+            assert!(is_event_schema_key(EVENT, key), "{key}");
+            assert!(!is_event_schema_key("provider_response", key), "{key}");
+        }
+        assert!(
+            !is_event_schema_key(EVENT, "stage"),
+            "stage is a fixed-value key"
+        );
+    }
+
+    #[test]
+    fn a_credential_equal_to_the_name_or_a_fragment_of_it_is_refused() {
+        for value in [EVENT, "session_reset", "stage_session_res"] {
+            assert!(collides_with_fixed_identifier(value), "{value}");
+            assert!(
+                SecretCatalog::new()
+                    .register_credential("COMPAT_API_KEY", value)
+                    .is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_normal_credential_leaves_the_event_and_its_numbers_unchanged() {
+        let credential = "fake-credential-1169-not-a-real-key";
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("COMPAT_API_KEY", credential)
+            .unwrap();
+        let mut value = json!({
+            "event": EVENT,
+            "session_message_count": 7,
+            "remaining_target_count": 1,
+            "stage_ids": ["upper"],
+            "note": format!("echo {credential}"),
+        });
+        catalog.scrub_event_lenient(&mut value);
+        assert!(!value.to_string().contains(credential), "{value}");
+        assert_eq!(value["event"], EVENT);
+        assert_eq!(value["session_message_count"], 7);
+        assert_eq!(value["remaining_target_count"], 1);
+        assert_eq!(value["stage_ids"][0], "upper");
     }
 }

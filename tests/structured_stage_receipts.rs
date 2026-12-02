@@ -31,6 +31,12 @@ const UPPER_TOOL: &str = "ProposeUpper";
 const LOWER_TOOL: &str = "ProposeLower";
 const UPPER_OUTPUT: &str = "out/upper.json";
 const LOWER_OUTPUT: &str = "out/lower.json";
+const THREE_PROFILE: &str = "stage-three";
+const THIRD_TOOL_ID: &str = "stage-third-tool";
+#[cfg(target_os = "macos")]
+const THIRD_TOOL: &str = "ProposeThird";
+#[cfg(target_os = "macos")]
+const THIRD_OUTPUT: &str = "out/third.json";
 const FIXED_INPUT: &str = "fixed/seed.json";
 const CANDIDATE: &[u8] = b"{\"stage\":\"candidate\"}\n";
 
@@ -120,6 +126,18 @@ fn extension_root() -> &'static Path {
             (WALK_PROFILE, manifest(WALK_PROFILE, &both, &walk)),
             (NO_FLOOR_PROFILE, manifest(NO_FLOOR_PROFILE, &both, &walk)),
             (
+                THREE_PROFILE,
+                manifest(
+                    THREE_PROFILE,
+                    &[UPPER_TOOL_ID, LOWER_TOOL_ID, THIRD_TOOL_ID],
+                    &[
+                        ("upper", UPPER_TOOL_ID),
+                        ("lower", LOWER_TOOL_ID),
+                        ("third", THIRD_TOOL_ID),
+                    ],
+                ),
+            ),
+            (
                 UNKNOWN_TOOL_PROFILE,
                 manifest(
                     UNKNOWN_TOOL_PROFILE,
@@ -177,6 +195,33 @@ fn stage_schema(inputs: &[&str]) -> Value {
     })
 }
 
+/// `stage_schema`, and a free `note` a call's arguments can carry (Issue #1182: a registered secret
+/// value in the bytes the digest covers, with the call still accepted).
+#[cfg(target_os = "macos")]
+fn stage_schema_with_note(inputs: &[&str]) -> Value {
+    json!({
+        "protocol": "profile-tool.schema/v1",
+        "root": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "expected_revision"],
+            "properties": {
+                "mode": {"type": "string", "enum": ["good", "bad"]},
+                "expected_revision": {"type": "string"},
+                "note": {"type": "string"},
+            },
+        },
+        "inputs": inputs,
+    })
+}
+
+/// A process that reads its request and prints `secret`, so a call's output carries a registered
+/// value and the run ends with `ended_by_secret_value`.
+#[cfg(target_os = "macos")]
+fn secret_output_script(secret: &str) -> String {
+    format!("IFS= read -r request\nprintf '%s' '{secret}'\n")
+}
+
 struct Env {
     _workspace: tempfile::TempDir,
     _evidence: tempfile::TempDir,
@@ -232,11 +277,21 @@ impl Env {
     }
 
     fn write_tool(&self, tool: (&str, &str, &str), schema: &Value, stage: Option<Value>) {
+        self.write_tool_with_script(tool, schema, stage, &tool_script());
+    }
+
+    fn write_tool_with_script(
+        &self,
+        tool: (&str, &str, &str),
+        schema: &Value,
+        stage: Option<Value>,
+        body: &str,
+    ) {
         let (tool_id, name, output) = tool;
         let directory = self.tools.join(tool_id);
         std::fs::create_dir_all(&directory).unwrap();
         let script = directory.join("tool.sh");
-        std::fs::write(&script, tool_script()).unwrap();
+        std::fs::write(&script, body).unwrap();
         let shell = std::fs::canonicalize(if cfg!(target_os = "macos") {
             "/bin/bash"
         } else {
@@ -293,6 +348,50 @@ impl Env {
         self.write_tool(
             (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
             &stage_schema(&[UPPER_OUTPUT, FIXED_INPUT]),
+            floor,
+        );
+    }
+
+    /// The walk, with a schema that also takes a free `note`, so a call's arguments can carry a
+    /// registered secret value (Issue #1182).
+    #[cfg(target_os = "macos")]
+    fn write_walk_tools_with_note(&self, floor: Option<Value>) {
+        self.write_tool(
+            (UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT),
+            &stage_schema_with_note(&[FIXED_INPUT]),
+            floor.clone(),
+        );
+        self.write_tool(
+            (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
+            &stage_schema_with_note(&[UPPER_OUTPUT, FIXED_INPUT]),
+            floor,
+        );
+    }
+
+    /// The walk with a `note`, and the lower tool's process printing `secret` to its output
+    /// (Issue #1182). The note keeps the lower call's arguments apart from the upper call's.
+    #[cfg(target_os = "macos")]
+    fn write_walk_tools_with_secret_output(&self, secret: &str, floor: Option<Value>) {
+        self.write_tool(
+            (UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT),
+            &stage_schema_with_note(&[FIXED_INPUT]),
+            floor.clone(),
+        );
+        self.write_tool_with_script(
+            (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
+            &stage_schema_with_note(&[UPPER_OUTPUT, FIXED_INPUT]),
+            floor,
+            &secret_output_script(secret),
+        );
+    }
+
+    /// The walk, and a third stage that reads the lower stage's output (Issue #1169).
+    #[cfg(target_os = "macos")]
+    fn write_three_tools(&self, floor: Option<Value>) {
+        self.write_walk_tools(floor.clone());
+        self.write_tool(
+            (THIRD_TOOL_ID, THIRD_TOOL, THIRD_OUTPUT),
+            &stage_schema(&[LOWER_OUTPUT, FIXED_INPUT]),
             floor,
         );
     }
@@ -396,7 +495,12 @@ mod off_control {
     /// Next to the secret: the words this feature made fixed, as text a run can carry.
     const RESERVED_WORDS_PROMPT: &str = "Check fake-dummy-credential-975-not-a-real-key next to stage_incomplete structured_stage_incomplete structured_stage_refused structured_stage_unmet.";
 
-    fn set_env(name: &str, value: Option<&str>) {
+    pub(super) fn set_env(name: &str, value: Option<&str>) {
+        set_env_os(name, value.map(std::ffi::OsStr::new));
+    }
+
+    /// As `set_env`, for a value that need not be UTF-8.
+    pub(super) fn set_env_os(name: &str, value: Option<&std::ffi::OsStr>) {
         // SAFETY: every env mutation in this binary holds `LOCK`.
         unsafe {
             match value {
@@ -2133,6 +2237,7 @@ mod with_the_strict_isolation {
     use commandagent::planner::step_plan::{PlanStep, StepPlan};
     use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan};
     use commandagent::providers::client_from_config;
+    use commandagent::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
     use commandagent::state::SessionSnapshot;
     use commandagent::tools::os_sandbox::{
         SandboxAvailability, SandboxMode, SandboxPolicy, install_for_test, reset_for_test,
@@ -2248,6 +2353,33 @@ mod with_the_strict_isolation {
         }}]})
         .to_string()
     }
+
+    /// A call whose arguments are whatever the test needs, not just a mode and a revision.
+    fn raw_tool_reply(name: &str, arguments: &Value) -> String {
+        json!({"choices": [{"message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-0",
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()},
+            }],
+        }}]})
+        .to_string()
+    }
+
+    /// The bytes `arguments_sha256` covers for these arguments: the revision is removed first, as
+    /// the host does (`arguments_without_revision`).
+    fn asked_bytes(arguments: &Value) -> Vec<u8> {
+        let mut asked = arguments.clone();
+        if let Some(fields) = asked.as_object_mut() {
+            fields.remove("expected_revision");
+        }
+        serde_json::to_vec(&asked).unwrap()
+    }
+
+    /// A registered secret value that is not a real credential (Issue #1182).
+    const SECRET_VALUE: &str = "fake-dummy-credential-1182-not-a-real-key";
 
     fn read_reply(path: &str) -> String {
         json!({"choices": [{"message": {
@@ -2412,6 +2544,419 @@ mod with_the_strict_isolation {
             "the record is outside the workspace"
         );
         assert!(!env.root.join("structured-stages").exists());
+    }
+
+    /// The one ledger directory a run left.
+    fn ledger_directory(env: &Env) -> std::path::PathBuf {
+        std::fs::read_dir(env.evidence.join("state/structured-stages"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    }
+
+    /// `(name, bytes)` of every argument file under the ledger's `arguments/`, sorted.
+    fn argument_files(directory: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = std::fs::read_dir(directory.join("arguments")).map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|extension| extension == "json")
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read(path).unwrap())
+            })
+            .collect()
+    }
+
+    /// The sealed receipt's `arguments_sha256` for a stage, read from the ledger file.
+    fn sealed_arguments_sha256(directory: &std::path::Path, stage: &str) -> Option<String> {
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("ledger.json")).unwrap()).unwrap();
+        saved["body"]["targets"]
+            .as_array()?
+            .iter()
+            .find(|record| record["key"]["stage"] == stage)
+            .and_then(|record| record["current_receipt"]["arguments_sha256"].as_str())
+            .map(str::to_string)
+    }
+
+    /// Issue #1182: compaction drops the first stage's call from the conversation, but the sealed
+    /// `arguments_sha256` still matches the bytes kept beside the record.
+    #[test]
+    fn a_compacted_session_still_matches_the_kept_arguments() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        // The first call fails its check, so only the second seals and is kept.
+        let responder: Responder = Arc::new(|index, _| match index {
+            1 => tool_reply(UPPER_TOOL, "bad", "initial"),
+            2 => tool_reply(UPPER_TOOL, "good", "initial"),
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let mut config = config(&env, WALK_PROFILE, &http.url);
+        // Small enough that every pass removes the oldest call-and-output run.
+        config.context_budget = 16;
+        let mut client = client_from_config(&config, false).unwrap();
+        let mut snapshot = SessionSnapshot::new();
+        let _ = run_session_with_outcome_with_ui(
+            client.as_mut(),
+            &mut snapshot,
+            "Submit the upper stage.",
+            &[],
+            &config,
+            &NOOP_UI,
+        );
+        http.finish();
+        reset_for_test();
+
+        // What a later `session.json` holds no longer has the first stage's tool call.
+        let session = serde_json::to_value(&snapshot).unwrap();
+        let upper_calls = session["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+            .filter(|call| call["name"] == UPPER_TOOL)
+            .count();
+        assert_eq!(upper_calls, 0, "the session still holds the upper call");
+
+        // The failed check wrote nothing; only the sealed call's bytes are kept.
+        let directory = ledger_directory(&env);
+        let sealed = sealed_arguments_sha256(&directory, "upper").expect("upper is sealed");
+        let files = argument_files(&directory);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let (name, bytes) = &files[0];
+        assert_eq!(name, &sealed, "the file is named by the sealed digest");
+        assert_eq!(bytes.as_slice(), b"{\"mode\":\"good\"}");
+        assert_eq!(
+            super::sha256(bytes),
+            sealed,
+            "sha256(file) == arguments_sha256"
+        );
+        // The failed call's own arguments are not there.
+        assert_ne!(super::sha256(b"{\"mode\":\"bad\"}"), sealed);
+    }
+
+    /// Issue #1182: if the argument file cannot be written, the seal is not recorded. The reviewer's
+    /// reproduction: after the first turn, make the ledger's `arguments` a plain file, so the second
+    /// turn's seal fails its write. The failed call ends the run, and `ledger.json` holds no seal
+    /// for it — a sealed record never reaches the disk without its file.
+    #[test]
+    fn a_failed_argument_write_leaves_no_sealed_record() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let evidence = env.evidence.clone();
+        let corrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = corrupted.clone();
+        let responder: Responder = Arc::new(move |index, body| {
+            if index == 1 {
+                return tool_reply(UPPER_TOOL, "good", "initial");
+            }
+            if index == 2 {
+                // The ledger directory exists by now (the first turn sealed upper). Take its
+                // `arguments` directory away without deleting anything, and put a plain file
+                // there, so the next argument write cannot make its directory.
+                let leaf = evidence.join("state/structured-stages");
+                let directory = std::fs::read_dir(&leaf)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                std::fs::rename(
+                    directory.join("arguments"),
+                    directory.join("arguments-moved"),
+                )
+                .unwrap();
+                std::fs::write(directory.join("arguments"), b"not a directory").unwrap();
+                flag.store(true, Ordering::SeqCst);
+                let answer = last_tool_answer(body);
+                let revision = answer["stage"]["downstream"][0]["revision"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("no revision below: {answer}"))
+                    .to_string();
+                return tool_reply(LOWER_TOOL, "good", &revision);
+            }
+            text_reply(CLAIM)
+        });
+        let (_, result) = run(&env, WALK_PROFILE, responder);
+        reset_for_test();
+        assert!(corrupted.load(Ordering::SeqCst), "the corruption happened");
+        let error = result.expect_err("the argument write fails and ends the run");
+        assert!(error.contains("unavailable"), "{error}");
+
+        let directory = ledger_directory(&env);
+        assert!(
+            sealed_arguments_sha256(&directory, "upper").is_some(),
+            "upper sealed in an earlier turn, with its file"
+        );
+        assert_eq!(
+            sealed_arguments_sha256(&directory, "lower"),
+            None,
+            "the call whose file could not be written is not sealed"
+        );
+    }
+
+    /// What the host answered to the last call, as the text the model reads (a schema refusal is
+    /// not always an object).
+    fn last_tool_answer_text(body: &Value) -> String {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or_else(|| panic!("no tool answer: {body}"))
+            .to_string()
+    }
+
+    /// The sealed digest of `stage`, and that its kept file is exactly the bytes it covers. Every
+    /// file under `arguments/` is returned too, so a test can say what else is there.
+    fn kept_for(directory: &std::path::Path, stage: &str, asked: &Value) -> Vec<(String, Vec<u8>)> {
+        let sealed = sealed_arguments_sha256(directory, stage)
+            .unwrap_or_else(|| panic!("{stage} is sealed"));
+        let bytes = asked_bytes(asked);
+        assert_eq!(
+            super::sha256(&bytes),
+            sealed,
+            "{stage}: the digest covers these bytes"
+        );
+        let files = argument_files(directory);
+        let kept = files
+            .iter()
+            .find(|(name, _)| name == &sealed)
+            .unwrap_or_else(|| panic!("{stage}: no file for its seal: {files:?}"));
+        assert_eq!(kept.1, bytes, "{stage}: the file holds the exact bytes");
+        files
+    }
+
+    /// No file under `arguments/` is named by `asked`'s digest or holds its bytes.
+    fn assert_not_kept(directory: &std::path::Path, asked: &Value, label: &str) {
+        let bytes = asked_bytes(asked);
+        let digest = super::sha256(&bytes);
+        for (name, content) in argument_files(directory) {
+            assert_ne!(name, digest, "{label}: a file is named by its digest");
+            assert_ne!(content, bytes, "{label}: a file holds its bytes");
+        }
+    }
+
+    /// The upper stage's answer names the lower stage's revision; `asked` is sent on it.
+    fn on_lower_revision(body: &Value, asked: &Value) -> String {
+        let answer = last_tool_answer(body);
+        let revision = answer["stage"]["downstream"][0]["revision"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no revision below: {answer}"))
+            .to_string();
+        let mut asked = asked.clone();
+        asked["expected_revision"] = json!(revision);
+        raw_tool_reply(LOWER_TOOL, &asked)
+    }
+
+    /// A run with `SECRET_VALUE` registered for this workspace, ended the same way `run` ends.
+    fn run_with_secret(
+        env: &Env,
+        prompt: &str,
+        responder: Responder,
+    ) -> (Vec<Value>, Result<(), String>) {
+        let http = FakeHttp::start(responder);
+        let config = config(env, WALK_PROFILE, &http.url);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECRET_VALUE)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let mut client = client_from_config(&config, false).unwrap();
+        let result = run_session_with_outcome_with_ui(
+            client.as_mut(),
+            &mut SessionSnapshot::new(),
+            prompt,
+            &[],
+            &config,
+            &NOOP_UI,
+        )
+        .map(|_| ())
+        .map_err(|error| format!("{error:#}"));
+        let requests = http.finish();
+        reset_scopes_for_tests();
+        (requests, result)
+    }
+
+    /// Issue #1182 (1): a call the schema refuses is answered as data and runs nothing, and none
+    /// of its bytes reach `arguments/`. The corrected call after it seals, and only it is kept.
+    #[test]
+    fn a_schema_refused_call_writes_no_argument_file() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_note(Some(floor()));
+        install_sandbox(&env);
+        let refused =
+            json!({"mode": "other", "note": "refused-1182", "expected_revision": "initial"});
+        let sealed = json!({"mode": "good", "note": "sealed-1182", "expected_revision": "initial"});
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let seen = answers.clone();
+        let (refused_reply, sealed_reply) = (refused.clone(), sealed.clone());
+        let responder: Responder = Arc::new(move |index, body| {
+            if index > 1 {
+                seen.lock().unwrap().push(last_tool_answer_text(body));
+            }
+            match index {
+                1 => raw_tool_reply(UPPER_TOOL, &refused_reply),
+                2 => raw_tool_reply(UPPER_TOOL, &sealed_reply),
+                _ => text_reply("done"),
+            }
+        });
+        let (requests, _) = run(&env, WALK_PROFILE, responder);
+        reset_for_test();
+        assert!(requests.len() >= 3, "{}", requests.len());
+
+        let answers = answers.lock().unwrap();
+        assert!(
+            answers[0].contains("schema_violation"),
+            "the first call is refused by the schema: {}",
+            answers[0]
+        );
+        assert!(answers[1].contains("sealed"), "{}", answers[1]);
+        let directory = ledger_directory(&env);
+        let files = kept_for(&directory, "upper", &sealed);
+        assert_eq!(files.len(), 1, "only the sealed call is kept: {files:?}");
+        assert_not_kept(&directory, &refused, "the schema-refused call");
+    }
+
+    /// Issue #1182 (2): calls that do not commit are not kept. One asks below a stage that has
+    /// not sealed and is answered without a process; one fails its check, and the run ends on it
+    /// with no commit after it. Only the upper stage's sealed call is under `arguments/`.
+    #[test]
+    fn an_uncommitted_call_writes_no_argument_file() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_note(Some(floor()));
+        install_sandbox(&env);
+        let sealed = json!({"mode": "good", "note": "sealed-1182", "expected_revision": "initial"});
+        let early = json!({"mode": "good", "note": "early-1182", "expected_revision": "initial"});
+        let failed = json!({"mode": "bad", "note": "failed-1182", "expected_revision": "initial"});
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let seen = answers.clone();
+        let (sealed_reply, early_reply, failed_reply) =
+            (sealed.clone(), early.clone(), failed.clone());
+        let responder: Responder = Arc::new(move |index, body| {
+            if index > 1 {
+                seen.lock().unwrap().push(last_tool_answer(body));
+            }
+            match index {
+                1 => raw_tool_reply(LOWER_TOOL, &early_reply),
+                2 => raw_tool_reply(UPPER_TOOL, &sealed_reply),
+                3 => on_lower_revision(body, &failed_reply),
+                _ => text_reply("done"),
+            }
+        });
+        let (requests, _) = run(&env, WALK_PROFILE, responder);
+        reset_for_test();
+        assert!(requests.len() >= 4, "{}", requests.len());
+
+        let answers = answers.lock().unwrap();
+        assert_ne!(answers[0]["stage"]["status"], "sealed", "{}", answers[0]);
+        assert_ne!(answers[0]["status"], "sealed", "{}", answers[0]);
+        assert_eq!(answers[1]["stage"]["status"], "sealed", "{}", answers[1]);
+        assert_eq!(answers[2]["status"], "resubmit", "{}", answers[2]);
+        let directory = ledger_directory(&env);
+        assert_eq!(sealed_arguments_sha256(&directory, "lower"), None);
+        let files = kept_for(&directory, "upper", &sealed);
+        assert_eq!(files.len(), 1, "only the sealed call is kept: {files:?}");
+        assert_not_kept(&directory, &early, "the call below an unsealed stage");
+        // The revision is not in the bytes the digest covers, so any spelling of it names them.
+        assert_not_kept(&directory, &failed, "the call the run ended on");
+    }
+
+    /// Issue #1182 (3): a registered secret value in a process's output ends the run with
+    /// `ended_by_secret_value`, and the call it ended on is not kept. The upper stage sealed
+    /// before it and is the only file, and no file holds the secret.
+    #[test]
+    fn a_call_that_ends_on_a_secret_value_writes_no_argument_file() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_secret_output(SECRET_VALUE, Some(floor()));
+        install_sandbox(&env);
+        let sealed = json!({"mode": "good", "note": "sealed-1182", "expected_revision": "initial"});
+        let ended = json!({"mode": "good", "note": "ended-1182", "expected_revision": "initial"});
+        let (sealed_reply, ended_reply) = (sealed.clone(), ended.clone());
+        let responder: Responder = Arc::new(move |index, body| match index {
+            1 => raw_tool_reply(UPPER_TOOL, &sealed_reply),
+            2 => on_lower_revision(body, &ended_reply),
+            _ => text_reply("done"),
+        });
+        let (_, result) = run_with_secret(&env, "Submit both stages.", responder);
+        reset_for_test();
+        let error = result.expect_err("a secret value in an output ends the run");
+        assert!(error.contains("secret_value"), "{error}");
+
+        let directory = ledger_directory(&env);
+        assert_eq!(sealed_arguments_sha256(&directory, "lower"), None);
+        let files = kept_for(&directory, "upper", &sealed);
+        assert_eq!(files.len(), 1, "only the sealed call is kept: {files:?}");
+        assert_not_kept(&directory, &ended, "the call that ended on a secret");
+        for (_, content) in &files {
+            assert!(
+                !String::from_utf8_lossy(content).contains(SECRET_VALUE),
+                "a secret value reached an argument file"
+            );
+        }
+    }
+
+    /// Issue #1182: a call whose arguments carry a registered secret value still seals through a
+    /// real run, and its file holds only the digest and the `withheld` mark, never the bytes.
+    #[test]
+    fn a_sealed_call_with_a_secret_argument_keeps_only_the_withheld_mark() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_note(Some(floor()));
+        install_sandbox(&env);
+        let asked = json!({"mode": "good", "note": SECRET_VALUE, "expected_revision": "initial"});
+        let reply = asked.clone();
+        let responder: Responder = Arc::new(move |index, _| match index {
+            1 => raw_tool_reply(UPPER_TOOL, &reply),
+            _ => text_reply("done"),
+        });
+        let _ = run_with_secret(&env, "Submit the upper stage.", responder);
+        reset_for_test();
+
+        let directory = ledger_directory(&env);
+        let sealed = sealed_arguments_sha256(&directory, "upper").expect("upper is sealed");
+        let bytes = asked_bytes(&asked);
+        assert_eq!(
+            super::sha256(&bytes),
+            sealed,
+            "the digest covers the asked bytes"
+        );
+        let files = argument_files(&directory);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let (name, content) = &files[0];
+        assert_eq!(name, &sealed, "the mark is named by the sealed digest");
+        let record: Value = serde_json::from_slice(content).unwrap();
+        assert_eq!(record["arguments_sha256"], sealed.as_str());
+        assert_eq!(record["withheld"], true);
+        assert_ne!(content, &bytes, "only the mark is kept, not the bytes");
+        assert!(
+            !String::from_utf8_lossy(content).contains(SECRET_VALUE),
+            "a secret value reached an argument file"
+        );
     }
 
     fn assert_not_a_success(result: &Result<(), String>, label: &str) {
@@ -2762,6 +3307,421 @@ mod with_the_strict_isolation {
         );
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Issue #1169: the opt-in `fresh_per_stage` session reset at a structured stage boundary.
+    // ---------------------------------------------------------------------------------------
+
+    const STAGE_SESSION_POLICY_ENV: &str = "COMMANDAGENT_STAGE_SESSION_POLICY";
+
+    /// Sets the policy for the length of `body`. The caller holds the process-wide `LOCK` that
+    /// every env mutation in this binary holds.
+    fn with_stage_policy<R>(value: Option<&str>, body: impl FnOnce() -> R) -> R {
+        with_stage_policy_os(value.map(std::ffi::OsStr::new), body)
+    }
+
+    /// As `with_stage_policy`, for a value that need not be UTF-8.
+    fn with_stage_policy_os<R>(value: Option<&std::ffi::OsStr>, body: impl FnOnce() -> R) -> R {
+        super::off_control::set_env_os(STAGE_SESSION_POLICY_ENV, value);
+        let out = body();
+        super::off_control::set_env(STAGE_SESSION_POLICY_ENV, None);
+        out
+    }
+
+    fn reset_events(env: &Env) -> Vec<Value> {
+        std::fs::read_to_string(env.evidence.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "structured_stage_session_reset")
+            .collect()
+    }
+
+    fn message_roles(request: &Value) -> Vec<String> {
+        request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|message| message["role"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn request_text(request: &Value) -> String {
+        request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|message| message["content"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    }
+
+    /// Two tool calls in one reply, in the given order: `(name, mode, revision)` pairs.
+    fn double_tool_reply(calls: &[(&str, &str, &str)]) -> String {
+        let calls = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, mode, revision))| {
+                json!({
+                    "id": format!("call-{index}"),
+                    "type": "function",
+                    "function": {
+                        "name": *name,
+                        "arguments": json!({"mode": *mode, "expected_revision": *revision}).to_string(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": calls}}]})
+            .to_string()
+    }
+
+    /// The call a model makes from the handoff alone: the function and the revision the handoff
+    /// names for `stage`. Nothing here comes from the test's own tool names.
+    fn call_from_handoff(body: &Value, stage: &str) -> String {
+        let text = request_text(body);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("- {stage}/main: function ")))
+            .unwrap_or_else(|| panic!("no handoff line for {stage}: {text}"));
+        let field = |name: &str| {
+            line.split(&format!("{name} "))
+                .nth(1)
+                .and_then(|rest| rest.split(',').next())
+                .map(str::trim)
+                .unwrap_or_else(|| panic!("no {name} in {line}"))
+                .to_string()
+        };
+        tool_reply(&field("function"), "good", &field("expected_revision"))
+    }
+
+    fn tool_roles(request: &Value) -> usize {
+        message_roles(request)
+            .iter()
+            .filter(|role| *role == "tool")
+            .count()
+    }
+
+    /// A: the upper stage seals after a `resubmit`. The next request carries the original prompt
+    /// and the handoff only — not the seal's call and answer, nor the failed check before it. The
+    /// model calls the lower stage by the function and revision the handoff names, and the run
+    /// completes.
+    #[test]
+    fn fresh_per_stage_resets_before_the_next_stage_and_drops_the_failed_check_log() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => tool_reply(UPPER_TOOL, "bad", "initial"),
+            2 => tool_reply(UPPER_TOOL, "good", "initial"),
+            3 => call_from_handoff(body, "lower"),
+            _ => text_reply("done"),
+        });
+        let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, WALK_PROFILE, responder)
+        });
+        reset_for_test();
+        result.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            std::fs::read(env.root.join(LOWER_OUTPUT)).unwrap(),
+            CANDIDATE
+        );
+
+        let events = reset_events(&env);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["stage_ids"], json!(["upper"]), "{}", events[0]);
+        assert_eq!(events[0]["remaining_target_count"], 1, "{}", events[0]);
+        assert!(
+            events[0]["session_message_count"].as_u64().unwrap() > 0,
+            "{}",
+            events[0]
+        );
+        assert!(
+            !events[0].to_string().contains("the shape is off"),
+            "the event never carries tool output: {}",
+            events[0]
+        );
+
+        // The lower stage's first request is after the upper seal, at request index 2.
+        let lower_first = &requests[2];
+        let roles = message_roles(lower_first);
+        assert_eq!(
+            roles.iter().filter(|role| *role == "user").count(),
+            1,
+            "{roles:?}"
+        );
+        assert_eq!(roles, vec!["system", "user"], "the prompt and handoff only");
+        let text = request_text(lower_first);
+        assert!(
+            text.contains("Submit both stages"),
+            "the prompt is kept: {text}"
+        );
+        assert!(
+            text.contains(&format!("upper/main: {UPPER_OUTPUT}")),
+            "the handoff names the sealed output: {text}"
+        );
+        assert!(
+            !text.contains("the shape is off") && !text.contains("check_failed"),
+            "the failed check log is not replayed: {text}"
+        );
+        assert_eq!(requests.len(), 4, "one request per turn, as before");
+
+        // The ledger went on through the reset: the run spent three attempts (a failed check, the
+        // upper seal, the lower seal), not a count started over at the boundary.
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(ledger_directory(&env).join("ledger.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["body"]["attempts_used"], 3, "{saved}");
+    }
+
+    /// B (review finding 3): one reply calls the lower stage `not_ready` and seals the upper
+    /// stage. That batch leaves an answer unread, so it does not reset. The next batch only
+    /// `Read`s the upper output: the boundary is taken then, once, and the `Read` answer still
+    /// reaches the next request with the handoff. The model goes on from the handoff alone.
+    #[test]
+    fn fresh_per_stage_does_not_reset_a_batch_that_left_an_answer_unread() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => double_tool_reply(&[
+                (LOWER_TOOL, "good", "initial"),
+                (UPPER_TOOL, "good", "initial"),
+            ]),
+            2 => read_reply(UPPER_OUTPUT),
+            3 => call_from_handoff(body, "lower"),
+            _ => text_reply("done"),
+        });
+        let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, WALK_PROFILE, responder)
+        });
+        reset_for_test();
+        result.unwrap_or_else(|error| panic!("{error}"));
+        // The batch with the unread `not_ready` answer did not reset: that answer is read.
+        assert_eq!(
+            tool_roles(&requests[1]),
+            2,
+            "{:?}",
+            message_roles(&requests[1])
+        );
+        assert!(
+            request_text(&requests[1]).contains("not_ready"),
+            "the not_ready answer is the one read: {}",
+            request_text(&requests[1])
+        );
+        // The `Read` batch took the boundary, and its answer is in the next request.
+        let after_read = &requests[2];
+        // Folded into the handoff as text, not replayed as a tool record.
+        assert_eq!(
+            message_roles(after_read),
+            vec!["system", "user"],
+            "{:?}",
+            message_roles(after_read)
+        );
+        let handoff = request_text(after_read);
+        assert!(
+            handoff.contains("--- Read\n") && handoff.contains("candidate"),
+            "the Read answer reaches the model: {handoff}"
+        );
+        assert!(
+            !handoff.contains("not_ready"),
+            "the earlier batch, already read, is not carried: {handoff}"
+        );
+        assert!(request_text(after_read).contains("Ready stages"));
+        let events = reset_events(&env);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["stage_ids"], json!(["upper"]), "{}", events[0]);
+        assert_eq!(
+            std::fs::read(env.root.join(LOWER_OUTPUT)).unwrap(),
+            CANDIDATE
+        );
+    }
+
+    /// E (review finding 2): a later session over a ledger whose upper stage an earlier session
+    /// sealed. A `Read` alone is no boundary and its answer stays; sealing the middle stage in
+    /// this session is one, while the last stage remains. The model reaches the last stage by the
+    /// function and revision the handoff names.
+    #[test]
+    fn fresh_per_stage_takes_an_inherited_seal_as_its_base() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_three_tools(Some(floor()));
+        install_sandbox(&env);
+        // The earlier session, with the policy off: it seals the upper stage and stops.
+        let first: Responder = Arc::new(|index, _| match index {
+            1 => tool_reply(UPPER_TOOL, "good", "initial"),
+            _ => text_reply("stopping"),
+        });
+        let (_requests, _result) = run(&env, super::THREE_PROFILE, first);
+        assert!(reset_events(&env).is_empty());
+
+        let later: Responder = Arc::new(|index, body| match index {
+            1 => read_reply(UPPER_OUTPUT),
+            2 => tool_reply(LOWER_TOOL, "good", "initial"),
+            3 => {
+                let answer = last_tool_answer(body);
+                if answer["status"] == "stale" {
+                    tool_reply(LOWER_TOOL, "good", answer["revision"].as_str().unwrap())
+                } else {
+                    call_from_handoff(body, "third")
+                }
+            }
+            4 if !has_handoff_answered(body) => call_from_handoff(body, "third"),
+            _ => text_reply("done"),
+        });
+        let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, super::THREE_PROFILE, later)
+        });
+        reset_for_test();
+        result.unwrap_or_else(|error| panic!("{error}"));
+        // The `Read` reset nothing: its answer and the prompt are both there, with no handoff.
+        let after_read = &requests[1];
+        assert_eq!(tool_roles(after_read), 1, "{:?}", message_roles(after_read));
+        assert!(
+            !request_text(after_read).contains("Ready stages"),
+            "{}",
+            request_text(after_read)
+        );
+        let events = reset_events(&env);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["stage_ids"], json!(["lower"]), "{}", events[0]);
+        assert_eq!(
+            std::fs::read(env.root.join(super::THIRD_OUTPUT)).unwrap(),
+            CANDIDATE
+        );
+    }
+
+    /// Whether the last answer is the third stage's seal: the run has nothing left to call.
+    fn has_handoff_answered(body: &Value) -> bool {
+        has_tool_answer(body) && last_tool_answer(body)["path"] == super::THIRD_OUTPUT
+    }
+
+    /// C: two `resubmit`s of the same target are not a boundary. No reset fires, and the ledger
+    /// keeps both attempts.
+    #[test]
+    fn fresh_per_stage_does_not_reset_within_one_stage_and_keeps_attempt_counts() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let responder: Responder = Arc::new(|index, _| match index {
+            1 | 2 => tool_reply(UPPER_TOOL, "bad", "initial"),
+            _ => text_reply("stopping"),
+        });
+        let (_requests, _result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, WALK_PROFILE, responder)
+        });
+        reset_for_test();
+        assert!(
+            reset_events(&env).is_empty(),
+            "a same-stage resubmit is no boundary: {:?}",
+            reset_events(&env)
+        );
+        let directory = ledger_directory(&env);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("ledger.json")).unwrap()).unwrap();
+        let used = saved["body"]["attempts_used"].as_u64().unwrap_or(0);
+        assert!(used >= 2, "both attempts are kept: {saved}");
+    }
+
+    /// D: an invalid value fails before the first provider call in every entry point, with the
+    /// same fixed message, and never echoes the value.
+    #[test]
+    fn an_invalid_stage_session_policy_fails_before_any_provider_call() {
+        let _guard = lock();
+        let mut values: Vec<std::ffi::OsString> = ["bogus", "fresh_per_stage ", "fresh"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            values.push(std::ffi::OsStr::from_bytes(b"fresh\xff_per_stage").to_os_string());
+        }
+        for value in values.iter().map(std::ffi::OsString::as_os_str) {
+            let env = Env::new();
+            env.write_walk_tools(Some(floor()));
+            install_sandbox(&env);
+            // `--prompt`
+            let responder: Responder = Arc::new(|_, _| text_reply("never asked"));
+            let http = FakeHttp::start(responder);
+            let prompt_config = config(&env, WALK_PROFILE, &http.url);
+            let mut client = client_from_config(&prompt_config, false).unwrap();
+            let prompt = with_stage_policy_os(Some(value), || {
+                run_session_with_outcome_with_ui(
+                    client.as_mut(),
+                    &mut SessionSnapshot::new(),
+                    "Submit both stages.",
+                    &[],
+                    &prompt_config,
+                    &NOOP_UI,
+                )
+            });
+            let prompt_requests = http.finish();
+            reset_for_test();
+            let error = prompt
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert_eq!(
+                error,
+                "invalid COMMANDAGENT_STAGE_SESSION_POLICY: expected unset, empty, `shared`, or `fresh_per_stage`",
+                "{value:?}"
+            );
+            assert!(prompt_requests.is_empty(), "no provider call: {value:?}");
+
+            // `--plan-run`
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let plan_config = config(&env, WALK_PROFILE, &http.url);
+            let mut client = client_from_config(&plan_config, false).unwrap();
+            let plan = StepPlan {
+                goal: "Submit both stages.".to_string(),
+                steps: vec![setup_step("Submit the upper stage")],
+            };
+            let plan_run = with_stage_policy_os(Some(value), || {
+                run_step_plan(client.as_mut(), &plan, &plan_config)
+            });
+            let plan_requests = http.finish();
+            reset_for_test();
+            let error = plan_run
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                error.contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "plan-run: {value:?}: {error}"
+            );
+            assert!(plan_requests.is_empty(), "no provider call: {value:?}");
+
+            // `--ultra-plan-run`
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let ultra_config = config(&env, WALK_PROFILE, &http.url);
+            let mut planner = client_from_config(&ultra_config, true).unwrap();
+            let mut execution = client_from_config(&ultra_config, false).unwrap();
+            let plan = two_phase_plan(
+                "create",
+                "submit the upper stage.",
+                "submit the lower stage.",
+            );
+            let ultra_run = with_stage_policy_os(Some(value), || {
+                run_ultra_plan(planner.as_mut(), execution.as_mut(), &plan, &ultra_config)
+            });
+            let ultra_requests = http.finish();
+            reset_for_test();
+            let error = ultra_run
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                error.contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "ultra-plan-run: {value:?}: {error}"
+            );
+            assert!(ultra_requests.is_empty(), "no provider call: {value:?}");
+        }
+    }
+
     /// An implement step counts what starts no process as reading (S8), and a seal as a move. The
     /// loop's own stagnation notice is what tells the two apart.
     fn stagnation_notices(replies: Vec<&'static str>) -> (usize, String) {
@@ -3063,6 +4023,122 @@ mod with_the_strict_isolation {
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
+    }
+
+    /// The binary with `COMMANDAGENT_STAGE_SESSION_POLICY` set to `value`, events at `events`, no
+    /// classifier key, and stdin closed.
+    fn policy_binary(
+        env: &Env,
+        url: &str,
+        arguments: &[&str],
+        events: &std::path::Path,
+        value: &std::ffi::OsStr,
+    ) -> std::process::Output {
+        let home = tempfile::tempdir().unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_commandagent"))
+            .arg("--extension-root")
+            .arg(super::extension_root())
+            .args(["--model", "m", "--chat-retries", "0"])
+            .args(["--provider", "lm-studio", "--lm-studio-host", url, "--yes"])
+            .args(["--max-iterations", "8"])
+            .arg("--state-dir")
+            .arg(env.evidence.join("state"))
+            .args(["--profile", WALK_PROFILE])
+            .args(arguments)
+            .current_dir(&env.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env(super::REGISTRY_ENV, &env.registry)
+            .env("COMMANDAGENT_EVAL_EVENTS", events)
+            .env(STAGE_SESSION_POLICY_ENV, value)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// The interactive session (no action: the REPL) refuses an invalid policy at its entry, before
+    /// its TTY check, its startup model-list probe, and its Gate 1 classifier. Without a terminal
+    /// the probe and the classifier cannot run here; what shows the order is that the refusal is
+    /// the policy's, not the TTY's, and that nothing reaches the 127.0.0.1 provider.
+    #[test]
+    fn the_binary_repl_refuses_an_invalid_stage_policy_at_its_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = lock();
+        for value in [
+            std::ffi::OsStr::new("bogus"),
+            std::ffi::OsStr::from_bytes(b"fresh\xff_per_stage"),
+        ] {
+            let env = Env::new();
+            env.write_walk_tools(Some(floor()));
+            let events = env.evidence.join("repl-events.jsonl");
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let output = policy_binary(&env, &http.url, &[], &events, value);
+            let requests = http.finish();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let said = format!("{value:?}: {}\n--- stderr\n{stderr}", output.status);
+            assert!(!output.status.success(), "{said}");
+            assert!(
+                stderr.contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "{said}"
+            );
+            assert!(!stderr.contains("stdin is not a TTY"), "{said}");
+            assert!(requests.is_empty(), "no provider send: {said}");
+        }
+    }
+
+    /// Review of #1169, finding 1: `--prompt --request-pattern jev` with an invalid
+    /// `COMMANDAGENT_STAGE_SESSION_POLICY` is refused before the request-pattern step, so it
+    /// neither resolves a pattern (`request_pattern_resolved`, the step that would POST to the
+    /// classifier) nor sends to the provider. `JEV_API_KEY` stays unset, so no run of this test can
+    /// reach the real classifier; the resolution event is what shows the step ran.
+    #[test]
+    fn the_binary_on_prompt_refuses_an_invalid_stage_policy_before_the_request_pattern() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = lock();
+        for value in [
+            std::ffi::OsStr::new("bogus"),
+            std::ffi::OsStr::from_bytes(b"fresh\xff_per_stage"),
+        ] {
+            let env = Env::new();
+            env.write_walk_tools(Some(floor()));
+            let events = env.evidence.join("prompt-events.jsonl");
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let output = policy_binary(
+                &env,
+                &http.url,
+                &[
+                    "--request-pattern",
+                    "jev",
+                    "--prompt",
+                    "Submit both stages.",
+                ],
+                &events,
+                value,
+            );
+            let requests = http.finish();
+            let said = format!(
+                "{value:?}: {}\n--- stderr\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!output.status.success(), "{said}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "{said}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains("bogus"),
+                "the value is never echoed: {said}"
+            );
+            assert!(requests.is_empty(), "no provider send: {said}");
+            let recorded = std::fs::read_to_string(&events).unwrap_or_default();
+            assert!(
+                !recorded.contains("request_pattern_resolved"),
+                "the request-pattern step never ran: {recorded}"
+            );
+        }
     }
 
     /// An entry's plan and a model that submits what its step says. `seal_lower` false leaves

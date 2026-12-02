@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
+use super::argument_archive::{self, CommittedArguments};
 use super::contract::{StageContract, TargetKey};
 use super::receipt::{CheckResult, sha256_hex};
 use super::resume::{
@@ -523,13 +524,43 @@ impl StageLedger {
         self.apply(|machine| machine.cas_check(ticket))
     }
 
-    /// Reached through a [`CommitPermit`], so no intent goes unanswered.
-    fn record_commit(
+    /// The commit's outcome, and, only when it seals, the bytes its digest covered kept beside the
+    /// record (Issue #1182). Reached through a [`CommitPermit`], so no intent goes unanswered.
+    /// The seal is decided on a copy first, and the file is written before the record is changed,
+    /// both under this ledger's lock: a sealed record never reaches the disk without its file. A
+    /// file that cannot be written ends the call without recording the seal, and the ledger keeps
+    /// no state it cannot vouch for.
+    fn record_commit_archiving(
         &mut self,
         ticket: &AttemptTicket,
         observation: CommitObservation,
+        arguments: Option<&CommittedArguments<'_>>,
     ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
-        self.apply(|machine| machine.record_commit(ticket, observation))
+        if let Some(refusal) = &self.failed {
+            return Err(refusal.clone());
+        }
+        if let Err(refusal) = self.store.verify_unchanged() {
+            self.failed = Some(refusal.clone());
+            return Err(refusal);
+        }
+        let mut next = self.machine.clone();
+        let decision = next.record_commit(ticket, observation);
+        if matches!(&decision, Ok(CommitDecision::Sealed { .. }))
+            && let Some(arguments) = arguments
+            && let Err(error) = argument_archive::write(&self.store.directory, arguments)
+        {
+            let refusal = unavailable(error);
+            self.failed = Some(refusal.clone());
+            return Err(refusal);
+        }
+        if next.snapshot() != self.machine.snapshot() {
+            if let Err(refusal) = self.store.write(next.snapshot()) {
+                self.failed = Some(refusal.clone());
+                return Err(refusal);
+            }
+            self.machine = next;
+        }
+        Ok(decision)
     }
 
     /// Whether the obligations are met, by the bytes there now (S1, S5). This is the only
@@ -768,7 +799,18 @@ impl CommitPermit {
         observation: CommitObservation,
     ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
         self.answered = true;
-        self.record(observation)
+        self.record(observation, None)
+    }
+
+    /// The same as [`Self::answer`], and, when the commit sealed, the bytes its digest covered are
+    /// kept beside the record under the same lock (Issue #1182).
+    pub(crate) fn answer_with_arguments(
+        mut self,
+        observation: CommitObservation,
+        arguments: &CommittedArguments<'_>,
+    ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
+        self.answered = true;
+        self.record(observation, Some(arguments))
     }
 
     /// A poisoned lock means something panicked while holding the state, so this live ledger
@@ -777,9 +819,10 @@ impl CommitPermit {
     fn record(
         &self,
         observation: CommitObservation,
+        arguments: Option<&CommittedArguments<'_>>,
     ) -> Result<Result<CommitDecision, StageRefusal>, LedgerRefusal> {
         match self.ledger.lock() {
-            Ok(mut ledger) => ledger.record_commit(&self.ticket, observation),
+            Ok(mut ledger) => ledger.record_commit_archiving(&self.ticket, observation, arguments),
             Err(poisoned) => {
                 poisoned
                     .into_inner()
@@ -796,7 +839,7 @@ impl Drop for CommitPermit {
     /// on it refuses everything.
     fn drop(&mut self) {
         if !self.answered {
-            let _ = self.record(CommitObservation::OutcomeUnknown);
+            let _ = self.record(CommitObservation::OutcomeUnknown, None);
         }
     }
 }
@@ -897,6 +940,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, PoisonError};
 
+    use super::super::argument_archive::{self, CommittedArguments};
     use super::super::contract::{
         NarrowedStageLimits, StageContract, StageSetDeclaration, TargetKey,
     };
@@ -1096,7 +1140,7 @@ mod tests {
             &sha_of(content),
         );
         let decision = ledger
-            .record_commit(&ticket, CommitObservation::Stood(Box::new(commit)))
+            .record_commit_archiving(&ticket, CommitObservation::Stood(Box::new(commit)), None)
             .unwrap()
             .unwrap();
         assert!(decision.is_progress(), "{decision:?}");
@@ -1113,6 +1157,109 @@ mod tests {
             world.bytes = bytes;
         }
         held
+    }
+
+    /// Issue #1182: a commit the ledger does not seal keeps no arguments, even though the call
+    /// reached the commit and handed them over. Not adopted, an unknown outcome, and a rename that
+    /// was not durable each leave `arguments/` without a file; the seal after them writes one, so
+    /// the directory is looked at where the writes go.
+    #[test]
+    fn only_a_sealed_commit_keeps_its_arguments() {
+        let world = world();
+        let registry = LedgerRegistry::default();
+        let held = registry.open(&world.request(LedgerEntry::Fresh)).unwrap();
+        let mut ledger = held.lock().unwrap();
+        let mut bytes = world.bytes.clone();
+        let contract = ledger.contract().clone();
+        let target = alpha();
+        let path = contract.target(&target).unwrap().output_path.clone();
+        let leaf = ledger
+            .store
+            .directory
+            .join(argument_archive::ARGUMENTS_LEAF);
+        let stood = |bytes: &FakeBytes, turn: u64, arguments: &str, durable: bool| {
+            let inputs = request_for(
+                &contract,
+                &target,
+                "x",
+                bytes,
+                turn,
+                NOW,
+                arguments,
+                &ObservedBytes::Absent,
+            );
+            let mut commit = commit_for(
+                &contract,
+                &target,
+                &inputs.pins,
+                &inputs.schema_sha256,
+                &inputs.input_revision,
+                &sha_of(b"alpha v1"),
+            );
+            commit.durable = durable;
+            CommitObservation::Stood(Box::new(commit))
+        };
+        for (turn, label) in (1u64..).zip(["not adopted", "outcome unknown", "not durable"]) {
+            let arguments = format!("{{\"mode\":\"{label}\"}}");
+            let digest = sha256_hex(arguments.as_bytes());
+            let ticket = to_intent(&mut ledger, &target, b"alpha v1", &bytes, turn, &arguments);
+            let decision = ledger
+                .record_commit_archiving(
+                    &ticket,
+                    match label {
+                        "not adopted" => CommitObservation::NotAdopted,
+                        "outcome unknown" => CommitObservation::OutcomeUnknown,
+                        _ => stood(&bytes, turn, &arguments, false),
+                    },
+                    Some(&CommittedArguments {
+                        sha256: &digest,
+                        bytes: arguments.as_bytes(),
+                        withheld: false,
+                    }),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(!decision.is_progress(), "{label}: {decision:?}");
+            assert!(
+                !leaf.exists(),
+                "{label}: a commit that did not seal kept its arguments"
+            );
+        }
+
+        let arguments = b"{\"mode\":\"sealed\"}";
+        let digest = sha256_hex(arguments);
+        let observation = stood(&bytes, 9, "{\"mode\":\"sealed\"}", true);
+        let ticket = to_intent(
+            &mut ledger,
+            &target,
+            b"alpha v1",
+            &bytes,
+            9,
+            "{\"mode\":\"sealed\"}",
+        );
+        bytes.put(&path, b"alpha v1");
+        let decision = ledger
+            .record_commit_archiving(
+                &ticket,
+                observation,
+                Some(&CommittedArguments {
+                    sha256: &digest,
+                    bytes: arguments,
+                    withheld: false,
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(decision.is_progress(), "{decision:?}");
+        let kept = fs::read_dir(&leaf)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [format!("{digest}.json")]);
+        assert_eq!(
+            fs::read(leaf.join(format!("{digest}.json"))).unwrap(),
+            arguments
+        );
     }
 
     #[test]

@@ -96,6 +96,11 @@ pub(crate) struct SchemaGuard {
 }
 
 impl SchemaGuard {
+    /// The function name the model calls this tool by.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn published_schema(&self) -> &Value {
         self.adoption.schema().source()
     }

@@ -22,6 +22,7 @@ pub(crate) fn run_with_pack_context(
     mut config: Config,
     pack_context: pack_selection::ReplPackContext,
 ) -> anyhow::Result<()> {
+    crate::planner::structured_stages::session_policy::resolve_from_env()?;
     let stdin_is_terminal = io::stdin().is_terminal();
     if !stdin_is_terminal {
         if !config.fresh_session

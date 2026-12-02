@@ -39,6 +39,10 @@ const PROCESS_TOOL_ID: &str = "feedback-propose";
 const PROCESS_TOOL: &str = "ProposeFeedback";
 const DUMMY_SECRET: &str = "fake-dummy-credential-997-not-a-real-key";
 const SNIPPET_LIMIT: usize = 500;
+/// Issue #1183: the one fixed sentence a `wrong_type` refusal adds, in the bytes
+/// the provider receives.
+const SENTENCE: &str =
+    "Send values in the JSON type the schema declares; never wrap objects or arrays in a string.";
 /// What the model was left with before #997, for a refusal too long for the snippet.
 const LOST: &str = "profile_tool_refused: schema_violation:";
 
@@ -363,15 +367,20 @@ impl Run {
 
 /// One refused call and then `done`. `secret` installs a dummy credential first.
 fn run(env: &Env, raw: &str, secret: bool) -> Run {
+    run_registered(env, raw, secret.then_some(DUMMY_SECRET))
+}
+
+/// One refused call and then `done`. `credential` is registered before the run.
+fn run_registered(env: &Env, raw: &str, credential: Option<&str>) -> Run {
     let reader = Arc::new(RecordingReader::default());
     register_read_executor(RUNTIME, reader.clone());
     let http = FakeHttp::start(vec![tool_reply(env.tool, raw), text_reply("done")]);
     let mut config = env.config();
     config.lm_studio_host = http.url.clone();
-    if secret {
+    if let Some(credential) = credential {
         let mut catalog = SecretCatalog::new();
         catalog
-            .register_credential("DUMMY_API_KEY", DUMMY_SECRET)
+            .register_credential("DUMMY_API_KEY", credential)
             .unwrap();
         install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
     }
@@ -395,14 +404,18 @@ fn run(env: &Env, raw: &str, secret: bool) -> Run {
     }
 }
 
-/// The summary's own part, before the refusal's text that follows it.
+/// The summary's own part, before the fixed sentence or the refusal's text that
+/// follows it (Issue #1183).
 fn summary_part(feedback: &str) -> &str {
     let start = feedback
         .find("schema_violation stage=")
         .unwrap_or_else(|| panic!("no summary: {feedback}"));
-    let end = feedback
+    let end = feedback[start..]
+        .find(SENTENCE)
+        .map_or(feedback.len(), |offset| start + offset);
+    let end = feedback[start..end]
         .find("extension_tool_rejected:")
-        .unwrap_or(feedback.len());
+        .map_or(end, |offset| start + offset);
     &feedback[start..end]
 }
 
@@ -534,11 +547,13 @@ fn a_short_refusal_is_today_s_feedback_byte_for_byte() {
 
 /// The refusal that failed `tests/profile_tool_schema.rs:683` when a summary went first:
 /// four violations fit today, and a summary in front would push the JSON out.
+/// Issue #1183: none of the four is a `wrong_type`, since only that one adds the
+/// fixed sentence and so no longer fits.
 #[test]
 fn a_four_violation_refusal_that_fits_today_is_today_s_feedback_byte_for_byte() {
     let _guard = lock();
     let env = Env::new();
-    let raw = r#"{"mode":"slow","limits":{"retries":9},"targets":[1],"name":"toolong"}"#;
+    let raw = r#"{"mode":"slow","limits":{"retries":9},"targets":["ok"],"name":"toolong","zzz":1}"#;
     let run = run(&env, raw, false);
     let feedback = assert_bounded_refusal(&run, "four");
     let expected = today(
@@ -547,7 +562,7 @@ fn a_four_violation_refusal_that_fits_today_is_today_s_feedback_byte_for_byte() 
             ("above_maximum", "/limits/retries"),
             ("enum_mismatch", "/mode"),
             ("string_too_long", "/name"),
-            ("wrong_type", "/targets/0"),
+            ("unknown_key", "/zzz"),
         ],
     );
     let length = expected.chars().count();
@@ -573,6 +588,100 @@ fn a_refusal_of_exactly_the_snippet_limit_is_today_s_feedback_byte_for_byte() {
     set_env(REGISTRY_ENV, None);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #1183: `wrong_type` adds one fixed sentence; no other refusal changes.
+// ---------------------------------------------------------------------------
+
+const LAST_SENTENCE_TEXT: &str = "Retry with the same tool or another available tool using a valid JSON object that matches the tool schema.";
+
+/// Today's bytes, with the sentence between the refusal's own text and the fixed
+/// last sentence.
+fn today_with_sentence(tool: &str, violations: &[(&str, &str)]) -> String {
+    let violations = violations
+        .iter()
+        .map(|(code, path)| json!({"code": code, "path": path}))
+        .collect::<Vec<_>>();
+    let data = json!({"stage": "received_native", "violations": violations});
+    format!(
+        "Tool call `{tool}` was rejected with a recoverable validation error: extension_tool_rejected: `{tool}`: profile_tool_refused: schema_violation: {data}. {SENTENCE} {LAST_SENTENCE_TEXT}"
+    )
+}
+
+/// A `wrong_type` refusal that still fits with the sentence reaches the model with
+/// the refusal's own data, the marker and the sentence, whole.
+#[test]
+fn a_wrong_type_refusal_that_fits_with_the_sentence_keeps_its_data_and_gains_it() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run(&env, r#"{"mode":1}"#, false);
+    let feedback = assert_bounded_refusal(&run, "wrong type");
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    assert!(
+        feedback.contains("wrong_type")
+            && feedback.contains("profile_tool_refused: schema_violation: "),
+        "{feedback}"
+    );
+    assert_eq!(
+        feedback,
+        today_with_sentence(TOOL, &[("wrong_type", "/mode")])
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// A refusal without `wrong_type` never names the sentence, so today's bytes stand.
+#[test]
+fn a_refusal_without_wrong_type_never_names_the_sentence() {
+    let _guard = lock();
+    for raw in [
+        r#"{"mode":"slow"}"#,
+        r#"{"mode":"slow","limits":{"retries":9},"name":"toolong"}"#,
+    ] {
+        let env = Env::new();
+        let run = run(&env, raw, false);
+        let feedback = assert_bounded_refusal(&run, raw);
+        assert!(!feedback.contains(SENTENCE), "{raw}: {feedback}");
+        set_env(REGISTRY_ENV, None);
+    }
+}
+
+/// A `wrong_type` refusal that fits today but not with the sentence leads with the
+/// summary, as every cut refusal does. The sentence follows the summary, so it and
+/// the refusal's own text are what a cut reaches first, never a shown violation.
+#[test]
+fn a_wrong_type_refusal_too_long_with_the_sentence_keeps_every_shown_violation() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run(
+        &env,
+        r#"{"mode":"slow","limits":{"retries":9},"targets":[1],"name":"toolong"}"#,
+        false,
+    );
+    let feedback = assert_bounded_refusal(&run, "wrong type, four");
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    assert!(
+        feedback.contains("schema_violation stage=received_native violations=4 shown=3 omitted=1:"),
+        "{feedback}"
+    );
+    assert_eq!(
+        shown(&feedback),
+        [
+            ("above_maximum", "/limits/retries"),
+            ("enum_mismatch", "/mode"),
+            ("string_too_long", "/name"),
+        ]
+        .map(|(code, pointer)| (code.to_string(), pointer.to_string())),
+        "{feedback}"
+    );
+    let sentence_at = feedback.find(SENTENCE).expect("the sentence");
+    for pointer in ["/limits/retries", "/mode", "/name"] {
+        assert!(
+            feedback.find(pointer).expect(pointer) < sentence_at,
+            "{feedback}"
+        );
+    }
+    set_env(REGISTRY_ENV, None);
+}
+
 #[test]
 fn a_refusal_one_character_over_the_limit_leads_with_the_summary() {
     let _guard = lock();
@@ -592,6 +701,65 @@ fn a_refusal_one_character_over_the_limit_leads_with_the_summary() {
             ("unknown_key".to_string(), format!("/{first}")),
             ("unknown_key".to_string(), format!("/{second}")),
         ],
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1183 review: a registered value that is one of the fixed sentence's own
+/// words still leaves the sentence whole, while an input-derived path that holds
+/// the same value stays redacted in the same message. The sentence is host text, so
+/// it is rebuilt after the scrub from the typed refusal (Issue #1129's idea), never
+/// taken from what the scrub left.
+#[test]
+fn a_registered_word_of_the_sentence_does_not_hide_it_and_the_path_stays_redacted() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run_registered(&env, r#"{"mode":1,"declares":1}"#, Some("declares"));
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "declares");
+    // The sentence is host text: it reaches the model whole, word for word.
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    // The refusal's own data is readable, and the path that held the registered
+    // value is still redacted: only the sentence is held out of the scrub.
+    assert!(
+        feedback.contains(r#"{"code":"unknown_key","path":"/<redacted>"}"#),
+        "{feedback}"
+    );
+    assert!(
+        feedback.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
+        "{feedback}"
+    );
+    // `declares` never appears outside the fixed sentence.
+    let outside = feedback.replace(SENTENCE, "");
+    assert!(!outside.contains("declares"), "{feedback}");
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1183 review: holding the fixed sentence out of the scrub opens no path for
+/// a secret. A value that is not one of the sentence's words is still redacted
+/// wherever it came from, inside a `wrong_type` refusal's path as in any other.
+#[test]
+fn the_held_out_sentence_does_not_let_a_registered_value_through() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run(&env, &json!({"mode": 1, DUMMY_SECRET: 1}).to_string(), true);
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "wrong type, secret");
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    for fragment in [DUMMY_SECRET, &DUMMY_SECRET[..12]] {
+        assert!(!feedback.contains(fragment), "`{fragment}`: {feedback}");
+        assert!(
+            !run.requests[1].contains(fragment),
+            "`{fragment}` in the request"
+        );
+    }
+    assert!(
+        feedback.contains(r#"{"code":"unknown_key","path":"/<redacted>"}"#),
+        "{feedback}"
+    );
+    assert!(
+        feedback.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
         "{feedback}"
     );
     set_env(REGISTRY_ENV, None);

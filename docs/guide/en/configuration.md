@@ -22,7 +22,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `narration` | `--quiet` > preset > top-level key > `normal` |
 | `footer` | `--no-footer` or `--footer` > preset > top-level key > `on` |
 | `stream` | `--stream` > preset > top-level key > on for REPL, off for direct actions |
-| `model`, `provider`, `context_budget`, `chat_timeout_secs` | CLI > preset > built-in/provider-dependent default |
+| `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict` | CLI > preset > built-in/provider-dependent default |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
 | `api` | `--api` > preset > `chat_completions` (OpenAI and LM Studio) |
 | `tool_protocol` | CLI > preset > provider capability default |
@@ -32,11 +32,13 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `profile` | CLI > preset > goal/workspace inference > `generic` |
 | `pack` | CLI `--pack` > selected preset; contradictory explicit values fail |
 | `extension_root` | CLI `--extension-root` > top-level key > repository-only search |
-| `ollama_host`, `think`, `lm_studio_host`, `num_predict`, `max_iterations`, `chat_retries`, `style`, `state_dir`, and other CLI-only fields | CLI value or CLI-declared/built-in default; config files do not accept them |
+| `ollama_host`, `think`, `lm_studio_host`, `max_iterations`, `chat_retries`, `style`, `state_dir`, and other CLI-only fields | CLI value or CLI-declared/built-in default; config files do not accept them |
 
 The timeout default is `600` seconds if any executor, planner, or classifier
 role uses Ollama or LM Studio and `180` seconds when all roles are remote.
-`context_budget` defaults to `65536`.
+`context_budget` defaults to `65536`. `num_predict` defaults to `8192`; a preset
+may raise it for a thinking model whose reasoning and tool-call arguments share
+one output budget.
 `plan_preset` is normally `none`; explicit `data` plus `fix` or `investigate`
 can compute `profile` before the planner-model default is applied.
 
@@ -65,7 +67,7 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 23 current
+Select a preset with `--preset <name>`. A preset section accepts all 25 current
 keys below. String/enumeration values must be double-quoted; numeric values are
 unquoted integers.
 
@@ -86,6 +88,7 @@ unquoted integers.
 | `classifier_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, or `"gemini"` | planner provider |
 | `context_budget` | non-negative platform-sized integer | `65536` |
 | `chat_timeout_secs` | non-negative 64-bit integer | provider-dependent `600` or `180` |
+| `num_predict` | positive integer (`${ENV}` expansion allowed); zero, a negative, or a non-integer is a configuration error | `8192` |
 | `profile` | profile string | inferred, then `"generic"` |
 | `narration` | `"normal"` or `"quiet"` | `"normal"` |
 | `footer` | `"on"` or `"off"` | `"on"` |
@@ -94,6 +97,7 @@ unquoted integers.
 | `plan_preset` | `"none"` or `"profile"` | top-level/computed planner value |
 | `openrouter_provider` | one-line inline table with only `only`, `order` (provider slug arrays), and `allow_fallbacks` (boolean), sent as the `provider` object by `openai-compatible` roles; for example with `api = "chat_completions"`, `{ only = ["open-inference/fp4"], allow_fallbacks = false }`; `{}` clears an inherited table (see [Providers](providers.md)) | no routing |
 | `classifier_disable_thinking` | `true` or `false`; when `true`, the generic `openai-compatible` Classifier role adds `"chat_template_kwargs": {"enable_thinking": false}` to its Chat Completions body and sends no `reasoning_effort`, so a thinking model can answer within the 64-token classifier cap; requires at least one `openai-compatible` role and is never sent to `Executor`/`Planner`, LM Studio, OpenAI, Ollama, Gemini, or the Responses API | `false` |
+| `compatible_reasoning_replay` | `true` or `false`; when `true`, generic `openai-compatible` roles replay the provider's own reasoning blocks on every later request (non-streaming and `stream = "on"` SSE); requires at least one `openai-compatible` role; a non-empty `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` wins over it | `false` |
 
 `extends` performs single inheritance. The child wins for every field it
 defines, while missing fields come from the parent. Parents may themselves
@@ -174,14 +178,15 @@ Preset merging stops early once these 11 fields are present: `model`,
 
 `prompt_layout`, `api`, `tool_protocol`, `pack`, `planner_think`,
 `classifier_model`, `classifier_provider`, `base_url`, `api_key_env`,
-`openrouter_provider`, `classifier_disable_thinking`, and `extends` are
+`openrouter_provider`, `classifier_disable_thinking`, `compatible_reasoning_replay`,
+`num_predict`, and `extends` are
 accepted but are **not** part
 of that completeness test. If a
 higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 23 accepted keys are the same as
+lower layer to be visited. Do not assume the 25 accepted keys are the same as
 the 11-key early-stop condition.
 
 ### Disabling thinking for the classifier
@@ -206,9 +211,33 @@ request succeeds normally (HTTP 200); only when the connected endpoint rejects
 it with HTTP 400 does that single Classifier POST fail, recorded as an ordinary
 non-retryable provider error, and CommandAgent does not resend without the field.
 
+### Replaying compatible reasoning
+
+`compatible_reasoning_replay` is a per-preset opt-in for the same switch the
+`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` process environment variable provides
+(Issue #1103), so a thinking model's recommended settings can live entirely in
+`[preset.*]`. When `true`, generic `openai-compatible` (`api = "chat_completions"`)
+roles record the provider's own reasoning blocks and send them back unchanged on
+every later request, in both non-streaming and `stream = "on"` SSE modes; it
+requires at least one `openai-compatible` role and is a configuration error
+otherwise. The default is `false`.
+
+Precedence is fixed: `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` wins whenever it
+is set to anything but the exact empty string, including a false value (`0`,
+`false`, `off`, `no`) and whitespace-only or non-UTF-8 bytes, which parse as off;
+when that variable is unset or exactly empty the preset declaration decides; when
+neither exists the setting is off. An unknown environment value is therefore off,
+not an error. An invalid **preset** value (a quoted string, a number, or any
+other non-boolean TOML shape) is a configuration error and never echoes the
+value. With the setting off, the request body and events stay byte-identical to
+before, and `--doctor` and `/status` report whether it actually applies, its
+source (`env`, `preset:<name>`, or `default`), and the reason it does not apply
+when an explicit request cannot take effect (no `openai-compatible` role, or the
+Responses API), without ever printing reasoning text.
+
 ## Top-level keys
 
-Only eight keys are valid at the top level of a `config.toml` file:
+Only eleven keys are valid at the top level of a `config.toml` file:
 
 | Key | Accepted value | Matching CLI override |
 | --- | --- | --- |
@@ -220,6 +249,9 @@ Only eight keys are valid at the top level of a `config.toml` file:
 | `plan_preset` | `"none"` or `"profile"` | `--plan-preset` |
 | `request_pattern` | `"off"` or `"jev"`; jev classifies a direct `--prompt` request to add request guidance | `--request-pattern` |
 | `request_pattern_threshold` | number from `0` to `1` (default `0.8`); a lower jev confidence adds no guidance | none |
+| `request_pattern_endpoint` | `http` or `https` URL without userinfo (default `https://api.typesafe.ai/v1/systemone`) | none |
+| `request_pattern_model` | printable ASCII without whitespace, at most 64 characters (default `jev-latest`) | none |
+| `request_pattern_timeout_secs` | integer from `1` to `60` (default `3`) | none |
 
 An explicit `stream = "on"` (from `--stream on`, a preset, or this key) also
 carries the `openai-compatible` provider's `chat_completions` transport as a
@@ -229,6 +261,49 @@ absent or `"off"` value, LM Studio, the `responses` API, and any run under a
 `usage_tariff` wallet or a provider-billed wallet (`run_budget`) all stay on the
 single non-streaming response. See
 [CLI reference](cli-reference.md) for the `--stream` flag.
+
+### Running System One locally
+
+The three `request_pattern_endpoint`, `request_pattern_model`, and
+`request_pattern_timeout_secs` keys point `--request-pattern jev` at a local or
+custom `/v1/systemone` server instead of the hosted TypeSafe API, with the
+defaults `https://api.typesafe.ai/v1/systemone`, `jev-latest`, and `3` seconds
+unchanged when unset. For example, `kev.serve --run jaredpalmer/kev-4b --port
+8009` and:
+
+```toml
+request_pattern = "jev"
+request_pattern_endpoint = "http://127.0.0.1:8009/v1/systemone"
+request_pattern_model = "kev-4b"
+request_pattern_timeout_secs = 5
+```
+
+The send side accepts a repo-style model id such as `jaredpalmer/kev-4b`, while
+the recorded response `model` stays a short identifier-only value. The server
+answers to `kev-latest`, `jev-latest`, or `kev-4b`, so prefer one of those
+aliases for `request_pattern_model`.
+
+Authentication is keyed to the endpoint. `JEV_API_KEY` is sent as
+`Authorization: Bearer` **only** to the default hosted endpoint
+(`api.typesafe.ai`), which stays fail-closed: with no key set, nothing is sent
+and the run falls back to `DEFAULT`. When `request_pattern_endpoint` names any
+other endpoint, the request carries **no** `Authorization` header even if
+`JEV_API_KEY` is set, so a rewritten `config.toml` cannot forward the key
+elsewhere. A local keyless server therefore needs no dummy `JEV_API_KEY`. An
+invalid value fails startup with the file, line, and key name only; the value is
+never echoed.
+
+A calibrated local System One model may report lower `confidence` than the
+hosted one. `Kev-4B` is temperature-calibrated and often answers a correct
+choice at `0.46`–`0.70`, below the default `request_pattern_threshold` of `0.8`,
+so the guidance is dropped. For such a model, lower the threshold to roughly
+`0.45`–`0.55`:
+
+```toml
+request_pattern_threshold = 0.5
+```
+
+The default stays `0.8`; set it to match the model you run.
 
 ```toml
 extension_root = "extensions"

@@ -22,7 +22,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `narration` | `--quiet` > preset > トップレベルキー > `normal` |
 | `footer` | `--no-footer` または `--footer` > preset > トップレベルキー > `on` |
 | `stream` | `--stream` > preset > トップレベルキー > REPL ではオン、直接アクションではオフ |
-| `model`、`provider`、`context_budget`、`chat_timeout_secs` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
+| `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
 | `api` | `--api` > preset > `chat_completions`（OpenAI と LM Studio） |
 | `tool_protocol` | CLI > preset > プロバイダ能力の既定値 |
@@ -32,11 +32,13 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `profile` | CLI > preset > ゴール／ワークスペース推論 > `generic` |
 | `pack` | CLI `--pack` > 選択 preset。明示値が矛盾すると失敗 |
 | `extension_root` | CLI `--extension-root` > トップレベルキー > repository のみ探索 |
-| `ollama_host`、`think`、`lm_studio_host`、`num_predict`、`max_iterations`、`chat_retries`、`style`、`state_dir`、その他の CLI 専用フィールド | CLI 値または CLI 宣言／組み込み既定値。設定ファイルでは受け付けない |
+| `ollama_host`、`think`、`lm_studio_host`、`max_iterations`、`chat_retries`、`style`、`state_dir`、その他の CLI 専用フィールド | CLI 値または CLI 宣言／組み込み既定値。設定ファイルでは受け付けない |
 
 timeout の既定値は、executor、planner、classifier のいずれかが Ollama または LM Studio なら `600` 秒、
 全役割がリモートなら `180` 秒です。
-`context_budget` の既定値は `65536` です。`plan_preset` は通常 `none` ですが、明示した `data` と
+`context_budget` の既定値は `65536` です。`num_predict` の既定値は `8192` で、思考と
+ツール呼び出しの引数が 1 つの出力予算を共有する思考ありモデル向けに preset で引き上げられます。
+`plan_preset` は通常 `none` ですが、明示した `data` と
 `fix` または `investigate` の組み合わせでは、planner model の既定値を適用する前に `profile` を
 計算値として選ぶことがあります。
 
@@ -63,7 +65,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 
 ## Preset
 
-`--preset <name>` で preset を選択します。preset セクションでは、現在の 23 キーすべてを
+`--preset <name>` で preset を選択します。preset セクションでは、現在の 25 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -83,6 +85,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | planner provider |
 | `context_budget` | 非負のプラットフォームサイズ整数 | `65536` |
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
+| `num_predict` | 正の整数（`${ENV}` 展開可）。0・負数・整数でない値は構成エラー | `8192` |
 | `profile` | profile 文字列 | 推論後に `"generic"` |
 | `narration` | `"normal"` または `"quiet"` | `"normal"` |
 | `footer` | `"on"` または `"off"` | `"on"` |
@@ -91,6 +94,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `plan_preset` | `"none"` または `"profile"` | トップレベル／計算された planner 値 |
 | `openrouter_provider` | `only`・`order`（provider slug の配列）と `allow_fallbacks`（boolean）だけを持つ 1 行の inline table。`openai-compatible` の役割が `provider` object として送る。例：`api = "chat_completions"` と `{ only = ["open-inference/fp4"], allow_fallbacks = false }`。`{}` は継承した table を解除（[プロバイダ](providers.md) を参照） | routing なし |
 | `classifier_disable_thinking` | `true` または `false`。`true` のとき、generic `openai-compatible` の Classifier 役割が Chat Completions の本文に `"chat_template_kwargs": {"enable_thinking": false}` を付け、`reasoning_effort` を送らない。思考ありモデルが 64 トークンの classifier 上限内で答えられる。少なくとも 1 つの `openai-compatible` 役割を要求し、`Executor`／`Planner`、LM Studio、OpenAI、Ollama、Gemini、Responses API には送らない | `false` |
+| `compatible_reasoning_replay` | `true` または `false`。`true` のとき、generic `openai-compatible` の役割が provider 自身の reasoning ブロックを後のリクエストで再送する（非ストリーミングと `stream = "on"` の SSE の両方）。少なくとも 1 つの `openai-compatible` 役割を要求する。空でない `COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` はこの値より優先される | `false` |
 
 `extends` は単一継承です。子が定義したフィールドを優先し、不足フィールドを親から継承します。
 親も 1 個の親を継承できますが、親が見つからない場合や `a -> b -> a` のような循環はエラーです。
@@ -199,12 +203,13 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 
 `prompt_layout`、`api`、`tool_protocol`、`pack`、`planner_think`、
 `classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、
-`openrouter_provider`、`classifier_disable_thinking`、`extends` は受け付けるキーですが、
+`openrouter_provider`、`classifier_disable_thinking`、`compatible_reasoning_replay`、
+`num_predict`、`extends` は受け付けるキーですが、
 この完全性判定には**含まれません**。優先度の高い preset が
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 23 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 25 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
 
 ### 分類器の思考を無効化する
 
@@ -225,9 +230,29 @@ LM Studio、OpenAI、Ollama、Gemini、Responses API は影響を受けず、設
 した場合に限り、その Classifier の POST 1 件が通常の非リトライのプロバイダエラーとして失敗し、
 CommandAgent はこの field を外して再送しません。
 
+### compatible の reasoning を再送する
+
+`compatible_reasoning_replay` は、`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` 環境変数
+（Issue #1103）と同じ切り替えを preset ごとに宣言する opt-in です。これにより、思考あり
+モデル向けの推奨設定を `[preset.*]` の中だけで完結できます。`true` のとき、generic
+`openai-compatible`（`api = "chat_completions"`）の役割が provider 自身の reasoning
+ブロックを記録し、後のリクエストで変更せずに再送します（非ストリーミングと
+`stream = "on"` の SSE の両方）。少なくとも 1 つの `openai-compatible` 役割を要求し、
+無い場合は構成エラーです。既定は `false` です。
+
+優先順位は固定です。`COMMANDAGENT_COMPATIBLE_REASONING_REPLAY` は、完全な空文字列以外の
+値が設定されていれば勝ちます。偽の値（`0`、`false`、`off`、`no`）も、空白だけや非 UTF-8 の
+バイトも同様で、いずれも off として解釈されます。未設定または完全な空文字列のときだけ
+preset の宣言が決め、どちらも無ければ off です。したがって環境変数の未知の値はエラーでは
+なく off です。**preset** の不正な値（クォート文字列、数値、その他の boolean でない TOML の
+形）は構成エラーで、値をエコーしません。off のときはリクエスト本文とイベントが従来と
+バイト完全一致し、`--doctor` と `/status` は実際に効くかどうか、出どころ（`env`、
+`preset:<name>`、`default`）、および明示した要求が効かない理由（`openai-compatible` の
+役割が無い、Responses API）を、思考の本文を出さずに報告します。
+
 ## トップレベルキー
 
-`config.toml` のトップレベルで有効なキーは次の 8 個だけです。
+`config.toml` のトップレベルで有効なキーは次の 11 個だけです。
 
 | キー | 受け付ける値 | 対応する CLI 上書き |
 | --- | --- | --- |
@@ -239,6 +264,9 @@ CommandAgent はこの field を外して再送しません。
 | `plan_preset` | `"none"` または `"profile"` | `--plan-preset` |
 | `request_pattern` | `"off"` または `"jev"`。jev は direct の `--prompt` の依頼を判定して案内を足します | `--request-pattern` |
 | `request_pattern_threshold` | `0` から `1` の数（既定 `0.8`）。jev の確信度がこれ未満なら案内を足しません | なし |
+| `request_pattern_endpoint` | userinfo を含まない `http` または `https` の URL（既定 `https://api.typesafe.ai/v1/systemone`） | なし |
+| `request_pattern_model` | 空白を含まない印字可能な ASCII、64 文字以内（既定 `jev-latest`） | なし |
+| `request_pattern_timeout_secs` | `1` から `60` の整数（既定 `3`） | なし |
 
 明示的な `stream = "on"`（`--stream on`、preset、またはこのキー）は、
 `openai-compatible` プロバイダの `chat_completions` 輸送もサーバー送信イベントの
@@ -248,6 +276,47 @@ CommandAgent はこの field を外して再送しません。
 `usage_tariff` の wallet または provider-billed の wallet（`run_budget`）が
 有効な実行は、いずれも単一の非ストリーミング応答のままです。`--stream` フラグは
 [CLI リファレンス](cli-reference.md) を参照してください。
+
+### System One をローカルで動かす
+
+`request_pattern_endpoint`、`request_pattern_model`、`request_pattern_timeout_secs`
+の 3 つのキーは、`--request-pattern jev` の宛先をホスト版の TypeSafe API ではなく
+ローカルまたは独自の `/v1/systemone` サーバーへ向けます。未指定のときの既定
+（`https://api.typesafe.ai/v1/systemone`、`jev-latest`、`3` 秒）は変わりません。
+たとえば `kev.serve --run jaredpalmer/kev-4b --port 8009` に対して次のように
+設定します。
+
+```toml
+request_pattern = "jev"
+request_pattern_endpoint = "http://127.0.0.1:8009/v1/systemone"
+request_pattern_model = "kev-4b"
+request_pattern_timeout_secs = 5
+```
+
+送る側のモデル id は `jaredpalmer/kev-4b` のような `/` を含む値も受け付けますが、
+応答から記録する `model` は短い識別子の形だけに限られます。サーバーは
+`kev-latest`、`jev-latest`、`kev-4b` の別名に応答するので、
+`request_pattern_model` にはこれらの別名を推奨します。
+
+認証は endpoint に紐づきます。`JEV_API_KEY` は既定のホスト版 endpoint
+（`api.typesafe.ai`）にだけ `Authorization: Bearer` として送られ、鍵が無ければ
+何も送らずに `DEFAULT` へ退避します（fail-closed）。`request_pattern_endpoint`
+がそれ以外を指すときは、`JEV_API_KEY` があっても `Authorization` の header を
+付けません。`config.toml` を書き換えても鍵が他所へ流れないようにするためです。
+そのため鍵の無いローカルサーバーにダミーの `JEV_API_KEY` は要りません。不正な
+値は起動時にファイル・行・キー名だけを出して失敗し、値は出しません。
+
+較正されたローカルの System One モデルは、ホスト版より低い `confidence` を
+返すことがあります。`Kev-4B` は温度較正されており、正しい choice でも
+`0.46`〜`0.70` になることが多く、既定の `request_pattern_threshold` の `0.8`
+を下回るため案内が落ちます。そのようなモデルではしきい値を `0.45`〜`0.55`
+程度に下げます。
+
+```toml
+request_pattern_threshold = 0.5
+```
+
+既定は `0.8` のままで、動かすモデルに合わせて設定します。
 
 ```toml
 extension_root = "extensions"
