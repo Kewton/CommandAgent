@@ -8,6 +8,57 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-02
+
+### Added
+
+- The System One `request_pattern` classifier can be pointed at another
+  endpoint and model with its own timeout: new top-level keys
+  `request_pattern_endpoint` (an `http`/`https` URL without userinfo, control
+  characters or whitespace), `request_pattern_model` (printable ASCII without
+  spaces, at most 64 characters) and `request_pattern_timeout_secs` (1–60).
+  Defaults are unchanged (`https://api.typesafe.ai/v1/systemone`,
+  `jev-latest`, 3 s). `JEV_API_KEY` is sent only to the default endpoint,
+  which stays fail-closed without a key; a custom endpoint never receives an
+  `Authorization` header. An invalid value fails at startup in every mode,
+  including `--request-pattern off`, naming the file, line and key but never
+  the value. Environment references in the endpoint or model are refused
+  (#1201).
+- Preset key `compatible_reasoning_replay` turns on reasoning replay for an
+  `openai-compatible` preset without the environment variable. The
+  environment variable still wins when both are set, and `--doctor` and the
+  TUI show which source decided (#1171).
+- Preset key `num_predict` (0 is refused). The preset value also caps the
+  classifier (#1173).
+- `COMMANDAGENT_STAGE_SESSION_POLICY=fresh_per_stage` (experimental,
+  opt-in): when a structured stage is fully sealed and stages remain, the
+  conversation is reset before the next provider turn. The next request
+  carries the original prompt and a host-built handoff. Only tool answers the
+  model has not read yet are carried over; seal receipts are folded into the
+  handoff summary. Ledger, budgets, attempt counters and gates continue
+  across the reset. Unset, empty or `shared` are unchanged; any other value
+  fails before any request without echoing the value (#1169).
+- Structured stages keep each sealed tool call's committed arguments beside
+  the ledger, content-addressed and written once, so an audit no longer
+  depends on the mutable `session.json`. Arguments that contain a registered
+  secret are withheld; only their SHA-256 is kept (#1182).
+
+### Changed
+
+- On a `wrong_type` schema refusal, the tool feedback adds one fixed sentence
+  asking the model to send each value as its declared JSON type. The
+  send-time scrub keeps that sentence whole. Other refusals are unchanged
+  (#1183).
+- Split-write recovery guidance at the output limit is stronger (#1173).
+- Compaction drops stale reasoning replay payloads before it removes
+  tool-call history. With replay off, the request body is unchanged (#1184).
+
+### Fixed
+
+- `--model-probe` labels an `openai-compatible` route as openai-compatible
+  instead of the built-in provider, and its Classifier calls emit the same
+  audit events as a run. Scoring and the JSON output are unchanged (#1175).
+
 ## [0.1.5] - 2026-12-01
 
 ### Added
