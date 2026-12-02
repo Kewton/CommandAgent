@@ -456,9 +456,10 @@ info. `[profile.release]` is untouched, and no gate command, `RUSTFLAGS`, or
 
 ### Measurement environment
 
-- Same machine for every run (arm64 macOS, 28 CPUs); the same HEAD commit
-  `0e97465c1be3e3431a4123cdec7862b48e762155` for both arms, with only the
-  working-tree `Cargo.toml` differing.
+- Same machine for every run (arm64 macOS, 28 CPUs). The load-controlled main
+  table used HEAD `a8f2c282bf14acf7be625b1e0a456c8935c46474` for both arms, with
+  only the working-tree `Cargo.toml` differing. The slotless reference was
+  measured at HEAD `0e97465c1be3e3431a4123cdec7862b48e762155`.
 - Toolchain: `rustc 1.94.0`, `cargo 1.94.0`.
 - Dedicated worktree target dir from `.cargo/config.toml`
   (`target-dir = .../cargo-target/<worktree>`, `jobs = 8`,
@@ -468,9 +469,11 @@ info. `[profile.release]` is untouched, and no gate command, `RUSTFLAGS`, or
   binary; each build was also wrapped by the `with-cargo-slot` slot holder.
 - `load15` (`sysctl -n vm.loadavg`, third field) gates every repetition: a run
   starts only after `start < 20`, and a repetition is discarded and retried if
-  its clean-end or end `load15` reaches 20 or any build fails. Before the
-  adopted runs, one baseline attempt (end 34.93) and eight after attempts
-  (clean-end or end >= 20) were discarded. The accepted runs are:
+  its clean-end or end `load15` reaches 20 or any build fails. Discarded
+  attempts occurred both before the first accepted run and between accepted
+  runs: baseline attempt 1 (end 34.93) before its first accepted run, and after
+  attempts 1-4 before its first accepted run plus 6-7 and 9-10 between accepted
+  runs (all clean-end or end >= 20). The accepted runs are:
 
 | arm | run | start | clean-end | end | clean wall | touch wall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -483,7 +486,10 @@ info. `[profile.release]` is untouched, and no gate command, `RUSTFLAGS`, or
 
 `load15` is a 15-minute average, so a short CPU burst from another worktree can
 still inflate a run that starts and ends below 20 (the before clean runs span
-64.22-130.29 s). The wall-clock delta is therefore indicative; the RSS and
+64.22-130.29 s). The wall values are the whole command under the slot wrapper,
+so they include slot acquisition; for the two slow baseline clean runs the
+outer 85.74 s and 130.29 s correspond to Cargo's own 68 s and 90 s, so the
+-33.2% clean wall delta should be read as an upper bound. The RSS and
 target-size deltas are the stable effects.
 
 ### Before/after (median of 3 accepted runs, under `with-cargo-slot`)
