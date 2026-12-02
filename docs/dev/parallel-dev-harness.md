@@ -87,6 +87,9 @@ Approval is always written, never implied: the PM's dispatch brief says
    design choices, and, with the user's approval, adds the decisions and the
    `## 対象ファイル` section to the Issue body.
 
+   The Fast Track lane (section 3b) may skip this step when every eligibility
+   condition holds.
+
    For an Issue that protects secrets or otherwise changes a security
    boundary, the investigation also writes the adversarial checks the
    pre-merge review would run (step 4a): each boundary, the fake canary value
@@ -233,6 +236,8 @@ Approval is always written, never implied: the PM's dispatch brief says
    while workers are running, and ask the user not to run it from other
    sessions during a run: any sync resets the pin (Kewton/CommandMate#2917).
    If it was reset, re-pin or send with `--instance command-code`.
+   When Command Code cannot carry an Issue, the worker switches to Claude Code
+   in the same worktree without a new worktree or branch (section 3d).
    The leader supervises Waves, resumes partial runs with `--resume`, and
    reports each Wave to the PM.
 4a. **Pre-merge review (reviewer, PM-briefed).** Only Issues
@@ -308,7 +313,12 @@ Approval is always written, never implied: the PM's dispatch brief says
    - Do not add a permission rule for PR merges. The PM and the leader share
      this worktree's settings, so such a rule would let the leader merge too.
    - After the merge, the leader runs the integration verify on the
-     merge commit, and the PM closes the Issue (step 8).
+     merge commit, and the PM closes the Issue (step 8). A Fast Track Issue may
+     batch that verify per merge window or milestone (section 3b); the per-merge
+     GitHub CI green is still required.
+   - An independent Issue rolls: an approved, verified PR whose checks are green
+     merges and frees its worktree and slot without waiting for the rest of its
+     Wave (section 3c).
 7. **UAT (leader, PM-approved).** Run the uat runner; the fix loop stays within
    `--max-attempts`. Failures return to the PM with evidence. The user may
    waive UAT for a run; record the waiver in the ledger.
@@ -358,6 +368,106 @@ owned (102 SIGTERM exits in the launchd log; #673).
 
 The signal sites, their defenses, and the functions to compare against
 `cargo mutants --list` are listed in `docs/dev/dangerous-commands.md`.
+
+## 3b. Fast Track lane
+
+The Standard flow (section 3) is the default for every Issue. The PM may put an
+Issue on the Fast Track lane only when **all** of these hold, and records the
+classification and its evidence in the ledger. The leader may move an Issue back
+to the Standard Track at any point; it never moves one forward.
+
+- It touches no security boundary: no secret, credential, `.env`, auth,
+  permission, sandbox, or network-egress code, and it needs no adversarial
+  review (step 4a stays for security Issues, which this lane excludes).
+- Its `## 対象ファイル` section already exists, is a flat list with no
+  sub-heading, and names at most three files (a new file counts as one).
+- None of those files is a guardrail-bound chokepoint or tripwire
+  (`src/planner/runner.rs`, `src/minimal_loop/loop_run.rs`, any file whose
+  guardrail baseline or ratchet would move), or under `.commandmate/` or
+  `.github/`.
+- It changes no schema, event name, completion or acceptance contract, gate,
+  guardrail baseline, or migration.
+- No harness path is in scope: `AGENTS.md`, `CLAUDE.md`,
+  `docs/dev/parallel-dev-harness.md`, `docs/dev/team-operations.md`,
+  `.agents/skills/`, or `.commandmate/`.
+- It has no open design question: the PM and the leader can name every fix
+  location from the Issue body alone.
+
+Permitted skips:
+
+- Step 2 (reviewer pre-dispatch investigation) is skipped. The PM does not ask
+  the reviewer for a target-file proposal; the `## 対象ファイル` section already
+  present is the scope. If any file, fix location, or design choice is still
+  unclear, the Issue is not Fast Track.
+- Integration verification is batched: the leader runs the integrated verify
+  once per merge window or milestone on the integrated `develop` head, instead
+  of after every merge. The batch runs before the PM closes the Issues of that
+  window and before any release step.
+
+Mandatory floor, never skipped on either lane (user decision, 2026-12-02):
+
+- Every merge keeps its own GitHub CI green — `CI` and `acceptance`, plus any
+  gate the Issue adds — on a PR head that equals the verified head and is based
+  on the current `develop`. A merge without its own green CI is not allowed,
+  even when the integration verify is batched.
+- The verify gates on the PR head, the changed-files-within-scope check, the
+  step 5 PR-creation conditions, the step 6 merge conditions, and every
+  authority boundary in section 2 are unchanged. Fast Track removes
+  coordination steps, never a gate.
+
+Excluded from Fast Track with no exception: a security-boundary Issue, a schema
+or event-contract change, a guardrail baseline or tripwire change, a
+`.commandmate/` or `.github/` change, and any harness path (the two operating
+documents, `CLAUDE.md`, `AGENTS.md`, `.agents/skills/`). These stay on the
+Standard Track.
+
+If an Issue classified as Fast Track turns out to need a skipped step, the
+leader stops it and the PM moves it back to the Standard Track; it does not
+proceed halfway.
+
+## 3c. Rolling merge and slot refill
+
+A Wave is a batch for dispatch, not a gate on merging. Merging rolls per Issue:
+
+- An Issue whose PR passes step 5, whose verify gates pass on the head, and
+  whose GitHub CI is green merges on its own and frees its worktree and slot
+  immediately. It does not wait for unrelated siblings in the same Wave.
+- An explicit `depends on #N` edge holds the dependent until #N merges; the
+  edge is written in the Issue body (section 3, step 2). Without such an edge,
+  no sibling blocks a merge.
+- After a merge frees a slot, the leader may dispatch the next ready Issue into
+  it without waiting for the rest of the Wave. The cap of at most 3 concurrent
+  workers still applies (team-operations, section 3).
+- The PM approves PR creation per Issue and merges per Issue under steps 5 and
+  6; rolling changes when a ready Issue merges, not who may merge. PRs that
+  touch operating documents, `.commandmate/`, or `.tf` files are merged by the
+  user (`CLAUDE.md`), Fast Track or not.
+- The leader reports each Issue's merge as it happens, not one summary at the
+  end of the Wave.
+
+`commandmate sync` is not part of rolling. Do not run it while any worker is
+running: it resets every worktree's pin (Kewton/CommandMate#2917). Defer it
+until the active workers have finished and their branches are merged or idle,
+then re-pin each Issue worktree (section 3, step 4) before the next dispatch. If
+a sync is unavoidable, re-pin or send with `--instance command-code`.
+
+## 3d. Worker switch to Claude Code
+
+When Command Code cannot carry an Issue, the worker switches to Claude Code in
+the same worktree (user decision, 2026-12-02). The triggers are in
+`docs/dev/team-operations.md`, "Early escalation from Command Code".
+
+- Keep the same worktree, branch, task contract
+  (`.commandmate/tasks/issue-<n>.yaml`), and the uncommitted work already there.
+  Do not create a new worktree or branch and do not reset the tree.
+- Register or reuse a Claude Code instance in that Issue worktree and send the
+  remaining work to it explicitly with `--instance`, because the worktree's
+  default is pinned to Command Code (section 3, step 4). The switch is an
+  exception to the default Command Code worker (`CLAUDE.md`), so record it and
+  its trigger in the ledger.
+- The fallback still ends at a single commit and keeps the same prohibitions:
+  no remote push, no PR creation, no merge. Authority in section 2 is unchanged.
+- The 3-concurrent-worker cap still counts the switched worktree.
 
 ## 4. auto-yes policy
 
