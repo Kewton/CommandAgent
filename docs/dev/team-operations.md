@@ -49,8 +49,11 @@ Lessons and procedures that every session must follow belong here.
 - **Fast Track keeps a per-merge CI floor** (2026-12-02). The Fast Track lane
   may skip the reviewer's pre-dispatch investigation and batch the integrated
   verification, but every merge still needs its own green GitHub CI on the
-  verified head and base. Security, schema/event, guardrail, and harness-path
-  Issues stay on the Standard Track. The lane is defined in harness section 3b.
+  verified head. A Fast Track merge also needs its head based on the current
+  `develop` (the batched verify assumes prior merges are in its base); a
+  Standard Track merge keeps harness step 6 as written. Security,
+  schema/event, guardrail, and harness-path Issues stay on the Standard Track.
+  The lane is defined in harness section 3b.
 - **Claude Code sessions run Opus 5.5 with effort medium** (2026-11-18,
   「なるべく opus5.5 medium として」). This covers every Claude Code
   session in the team: the PM (`claude-2`), the development leader
@@ -177,6 +180,9 @@ trigger.
 Escalate to Claude Code in the same worktree (harness section 3d) when any of
 these holds:
 
+- Command Code itself is unavailable: credits or plan limits, a usage
+  restriction, an error that repeats after `continue` (for example a 500), the
+  CLI does not start, or no instance can be registered on the worktree.
 - Two consecutive verification rounds fail on the same defect, with the worker
   reporting a fix each time and the same gate failing again.
 - 30 minutes pass with no forward progress toward a passing test or gate: no new
@@ -195,10 +201,10 @@ above, or when the Issue is complex enough that the user prefers it at the
 start.
 
 The switch keeps the same worktree, branch, task contract and uncommitted work
-(harness section 3d). Record the trigger, the time, and the outcome in the
-ledger. Escalation changes the worker, not the gates: the same verify gates and
-the same merge conditions apply, and authority in harness section 2 is
-unchanged.
+(harness section 3d). The PM owns the ledger, so the leader reports the Issue,
+the time and the trigger to the PM, and the PM writes it. Escalation changes the
+worker, not the gates: the same verify gates and the same merge conditions
+apply, and authority in harness section 2 is unchanged.
 
 ## 3. Machine resources
 

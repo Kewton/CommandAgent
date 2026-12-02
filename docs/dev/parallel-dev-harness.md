@@ -371,10 +371,12 @@ The signal sites, their defenses, and the functions to compare against
 
 ## 3b. Fast Track lane
 
-The Standard flow (section 3) is the default for every Issue. The PM may put an
-Issue on the Fast Track lane only when **all** of these hold, and records the
-classification and its evidence in the ledger. The leader may move an Issue back
-to the Standard Track at any point; it never moves one forward.
+The Standard flow (section 3) is the default for every Issue. The PM alone moves
+an Issue between lanes: it puts an Issue on the Fast Track lane only when **all**
+of these hold, records the classification and its evidence in the ledger, and
+moves an Issue back to the Standard Track when a condition stops holding. The
+leader does not move an Issue itself; it stops the Fast Track Issue and reports
+to the PM, who moves it back.
 
 - It touches no security boundary: no secret, credential, `.env`, auth,
   permission, sandbox, or network-egress code, and it needs no adversarial
@@ -404,12 +406,27 @@ Permitted skips:
   of after every merge. The batch runs before the PM closes the Issues of that
   window and before any release step.
 
+A **merge window** is a PM-opened, PM-closed batch of Fast Track merges whose
+integration verify runs once. The PM opens it by writing its start and Issue
+list in the ledger; it closes it at whichever comes first: the next dispatch, a
+fixed count of merged Issues that the PM names when opening, or the milestone's
+release step. When the batched verify fails, the PM closes the window as failed,
+stops merging the rest of it, identifies the merge that broke it (verify each
+window Issue alone, newest first, as step 4 does for a flake), moves that Issue
+back to the Standard Track, and does not close any window Issue until the
+integrated `develop` is green again. A milestone is the same mechanism with the
+milestone as the window.
+
 Mandatory floor, never skipped on either lane (user decision, 2026-12-02):
 
 - Every merge keeps its own GitHub CI green — `CI` and `acceptance`, plus any
-  gate the Issue adds — on a PR head that equals the verified head and is based
-  on the current `develop`. A merge without its own green CI is not allowed,
-  even when the integration verify is batched.
+  gate the Issue adds — on a PR head that equals the verified head.
+- A Fast Track merge additionally needs its head based on the current `develop`,
+  because its integration verify is batched: the batch assumes each merged head
+  already contained the previous merges. Standard Track merges keep step 6 as
+  written (no base-freshness condition beyond the integration verify after each
+  merge). A merge without its own green CI is not allowed on either lane, even
+  when the integration verify is batched.
 - The verify gates on the PR head, the changed-files-within-scope check, the
   step 5 PR-creation conditions, the step 6 merge conditions, and every
   authority boundary in section 2 are unchanged. Fast Track removes
@@ -444,6 +461,13 @@ A Wave is a batch for dispatch, not a gate on merging. Merging rolls per Issue:
   user (`CLAUDE.md`), Fast Track or not.
 - The leader reports each Issue's merge as it happens, not one summary at the
   end of the Wave.
+- A Fast Track PR that goes stale waits instead of merging: after a sibling merges
+  first, the leader updates its base onto the current `develop`
+  (`gh pr update-branch <N>` or a merge of `origin/develop` in the worktree),
+  then re-runs the verify gates and GitHub CI on the new head before the PM
+  merges. Check freshness with `git merge-base --is-ancestor origin/develop
+  <head>`: exit 0 means the head already contains `develop`. A Standard Track PR
+  keeps step 6 as written.
 
 `commandmate sync` is not part of rolling. Do not run it while any worker is
 running: it resets every worktree's pin (Kewton/CommandMate#2917). Defer it
@@ -462,11 +486,18 @@ the same worktree (user decision, 2026-12-02). The triggers are in
   Do not create a new worktree or branch and do not reset the tree.
 - Register or reuse a Claude Code instance in that Issue worktree and send the
   remaining work to it explicitly with `--instance`, because the worktree's
-  default is pinned to Command Code (section 3, step 4). The switch is an
-  exception to the default Command Code worker (`CLAUDE.md`), so record it and
-  its trigger in the ledger.
-- The fallback still ends at a single commit and keeps the same prohibitions:
-  no remote push, no PR creation, no merge. Authority in section 2 is unchanged.
+  default is pinned to Command Code (section 3, step 4). The switch does not go
+  through a dispatch, so it does not inherit dispatch's contract or auto-yes:
+  pass the same contract (`--contract .commandmate/tasks/issue-<n>.yaml`) and
+  auto-yes with the same `--stop-pattern` and `--duration` as the run (section
+  4). After the switch, confirm the worktree's `cliToolId` with
+  `commandmate ls --json` points at the Claude Code instance.
+- The switch is an exception to the default Command Code worker (`CLAUDE.md`).
+  The PM owns the ledger, so the leader reports the Issue, the time and the
+  trigger to the PM, and the PM writes it.
+- The fallback keeps the same prohibitions and the same commit discipline: no
+  remote push, no PR creation, no merge, and fixes are new commits on the same
+  branch (never amend, rebase, or reset). Authority in section 2 is unchanged.
 - The 3-concurrent-worker cap still counts the switched worktree.
 
 ## 4. auto-yes policy
