@@ -320,7 +320,7 @@ apply, and authority in harness section 2 is unchanged.
       must show `Cache location` under `/Volumes/SSD_NX/tmp/sccache` and
       `Max cache size` at 20 GiB; otherwise the wrong server is running.
     - Disable the wrapper on an existing worktree by regenerating its config
-      with the opt-out, which removes the key and stops a later re-add:
+      with the opt-out, which removes the key for this generation:
       `SCCACHE_WRAPPER=off install-worktree-config <worktree>`. Then confirm
       `scripts/check-issue-worktree.sh <worktree>` reports
       `rustc-wrapper: not configured`. The opt-out is **per invocation**: a
