@@ -410,12 +410,22 @@ A **merge window** is a PM-opened, PM-closed batch of Fast Track merges whose
 integration verify runs once. The PM opens it by writing its start and Issue
 list in the ledger; it closes it at whichever comes first: the next dispatch, a
 fixed count of merged Issues that the PM names when opening, or the milestone's
-release step. When the batched verify fails, the PM closes the window as failed,
-stops merging the rest of it, identifies the merge that broke it (verify each
-window Issue alone, newest first, as step 4 does for a flake), moves that Issue
-back to the Standard Track, and does not close any window Issue until the
-integrated `develop` is green again. A milestone is the same mechanism with the
-milestone as the window.
+release step. When the batched verify fails, the PM closes the window as failed
+and stops merging the rest of it, then finds the cause in this order:
+
+1. Re-run the batched verify once, after the load check in step 4 (`uptime`, and
+   no other `cargo test` or `commandmate verify` running). If it passes, the
+   failure was a flake: record both results and keep the window open.
+2. If it still fails, verify `develop` at each window merge commit, newest first
+   or by bisecting the window, and take the Issue of the first failing merge
+   commit as the cause. Verifying each Issue alone does not find it: every Issue
+   was green alone before its merge, and the batched verify fails on the
+   combination.
+3. Leave the cause Issue open and fix it through the Standard flow (a new Issue
+   or a fix PR). A revert goes through the step 6 approval. Do not close any
+   window Issue until the integrated `develop` is green again.
+
+A milestone is the same mechanism with the milestone as the window.
 
 Mandatory floor, never skipped on either lane (user decision, 2026-12-02):
 
@@ -462,12 +472,12 @@ A Wave is a batch for dispatch, not a gate on merging. Merging rolls per Issue:
 - The leader reports each Issue's merge as it happens, not one summary at the
   end of the Wave.
 - A Fast Track PR that goes stale waits instead of merging: after a sibling merges
-  first, the leader updates its base onto the current `develop`
-  (`gh pr update-branch <N>` or a merge of `origin/develop` in the worktree),
-  then re-runs the verify gates and GitHub CI on the new head before the PM
-  merges. Check freshness with `git merge-base --is-ancestor origin/develop
-  <head>`: exit 0 means the head already contains `develop`. A Standard Track PR
-  keeps step 6 as written.
+  first, the leader merges `origin/develop` into the branch in the worktree and
+  pushes it, exactly as step 6 treats a remote push (stop and report to the PM
+  before the push), then re-runs the verify gates and GitHub CI on the new head
+  before the PM merges. Check freshness with `git fetch origin develop` and then
+  `git merge-base --is-ancestor origin/develop <head>`: exit 0 means the head
+  already contains `develop`. A Standard Track PR keeps step 6 as written.
 
 `commandmate sync` is not part of rolling. Do not run it while any worker is
 running: it resets every worktree's pin (Kewton/CommandMate#2917). Defer it
