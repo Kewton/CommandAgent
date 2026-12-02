@@ -33,7 +33,9 @@ const UPPER_OUTPUT: &str = "out/upper.json";
 const LOWER_OUTPUT: &str = "out/lower.json";
 const THREE_PROFILE: &str = "stage-three";
 const THIRD_TOOL_ID: &str = "stage-third-tool";
+#[cfg(target_os = "macos")]
 const THIRD_TOOL: &str = "ProposeThird";
+#[cfg(target_os = "macos")]
 const THIRD_OUTPUT: &str = "out/third.json";
 const FIXED_INPUT: &str = "fixed/seed.json";
 const CANDIDATE: &[u8] = b"{\"stage\":\"candidate\"}\n";
@@ -314,6 +316,7 @@ impl Env {
     }
 
     /// The walk, and a third stage that reads the lower stage's output (Issue #1169).
+    #[cfg(target_os = "macos")]
     fn write_three_tools(&self, floor: Option<Value>) {
         self.write_walk_tools(floor.clone());
         self.write_tool(
