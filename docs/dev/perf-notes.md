@@ -465,32 +465,49 @@ info. `[profile.release]` is untouched, and no gate command, `RUSTFLAGS`, or
   `incremental = false`, `rustflags = ["-D", "warnings"]`).
 - `with-cargo-slot` is configured as the test-binary runner. The timing command
   is `cargo test --all-targets --no-run` (compile only), which executes no test
-  binary; the under-slot rows additionally wrapped the whole command with the
-  `with-cargo-slot` slot holder.
-- `load15` (`sysctl -n vm.loadavg`, third field) was recorded before each arm:
-  before `18.27`, after `19.03`. Other worktrees built concurrently, so a first
-  slot attempt with two contended before runs (255.21 s, 204.93 s) was discarded
-  and the before arm was re-measured.
+  binary; each build was also wrapped by the `with-cargo-slot` slot holder.
+- `load15` (`sysctl -n vm.loadavg`, third field) gates every repetition: a run
+  starts only after `start < 20`, and a repetition is discarded and retried if
+  its clean-end or end `load15` reaches 20 or any build fails. Before the
+  adopted runs, one baseline attempt (end 34.93) and eight after attempts
+  (clean-end or end >= 20) were discarded. The accepted runs are:
 
-### Before/after (median of 3 runs, under `with-cargo-slot`)
+| arm | run | start | clean-end | end | clean wall | touch wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| before | 1 | 19.51 | 18.72 | 17.46 | 85.74 s | 60.18 s |
+| before | 2 | 17.46 | 16.56 | 16.92 | 130.29 s | 66.29 s |
+| before | 3 | 16.92 | 16.01 | 16.72 | 64.22 s | 56.98 s |
+| after | 1 | 19.52 | 18.82 | 19.52 | 57.29 s | 51.22 s |
+| after | 2 | 19.95 | 19.42 | 19.34 | 58.35 s | 51.11 s |
+| after | 3 | 19.77 | 18.57 | 15.92 | 55.21 s | 88.30 s |
+
+`load15` is a 15-minute average, so a short CPU burst from another worktree can
+still inflate a run that starts and ends below 20 (the before clean runs span
+64.22-130.29 s). The wall-clock delta is therefore indicative; the RSS and
+target-size deltas are the stable effects.
+
+### Before/after (median of 3 accepted runs, under `with-cargo-slot`)
 
 | metric | before | after | delta |
 | --- | ---: | ---: | ---: |
-| clean `cargo test --all-targets --no-run` wall | 73.15 s | 59.15 s | -19.1% |
-| clean build peak RSS (largest process) | 6.11 GiB | 5.59 GiB | -8.6% |
-| touch-one-source incremental wall | 80.23 s | 63.36 s | -21.0% |
-| incremental peak RSS | 6.15 GiB | 5.57 GiB | -9.4% |
-| target dir size, clean build | 6.862 GiB | 5.706 GiB | -16.8% |
+| clean `cargo test --all-targets --no-run` wall | 85.74 s | 57.29 s | -33.2% |
+| clean build peak RSS (largest process) | 6.15 GiB | 5.59 GiB | -9.0% |
+| touch-one-source incremental wall | 60.18 s | 51.22 s | -14.9% |
+| incremental peak RSS | 6.16 GiB | 5.54 GiB | -10.0% |
+| target dir size, clean build | 6.862 GiB | 5.705 GiB | -16.9% |
 | target dir size, after touch | 6.908 GiB | 5.753 GiB | -16.7% |
 
-The same comparison without the slot wrapper (back-to-back, separate quiet
-window) reproduced the direction and magnitude: clean 72.91 s -> 63.30 s
-(-13.2%), clean peak RSS 6.14 -> 5.57 GiB (-9.3%), incremental 68.64 s ->
-66.99 s (-2.4%, within noise), target dir 6.862 -> 5.706 GiB (-16.8%). The
-incremental wall time is the noisy metric; the size and memory reductions are
-consistent because they follow directly from the debug-info settings. `peak
-RSS` is `/usr/bin/time -l`'s maximum resident set size (the largest single
-process in the build tree). Raw per-run samples are under the gitignored
+The main table's incremental wall gain (-14.9%) is larger than the slotless
+reference's (-2.4%): the touch rebuild is load-sensitive, and the valid
+slotless pair shows no established gain, so the incremental improvement is not
+claimed as robust.
+
+The same comparison without the slot wrapper (back-to-back, separate window)
+reproduced the size and memory changes: clean 72.91 s -> 63.30 s (-13.2%),
+clean peak RSS 6.14 -> 5.56 GiB (-9.3%), incremental 68.64 s -> 66.99 s
+(-2.4%, within noise), target dir 6.862 -> 5.706 GiB (-16.8%). `peak RSS` is
+`/usr/bin/time -l`'s maximum resident set size (the largest single process in
+the build tree). Raw per-run samples are under the gitignored
 `target/perf-measure/`.
 
 ### Backtrace line numbers preserved
@@ -514,24 +531,32 @@ dropped for the crate, and dependency crates get none. The probe was reverted.
 
 This worktree's `.cargo/config.toml` already sets
 `rustflags = ["-D","warnings"]`, so the verify gates' `RUSTFLAGS='-D warnings'`
-is fingerprint-equivalent. Measured with
-`CARGO_LOG=cargo::core::compiler::fingerprint=info`:
+is fingerprint-equivalent. All probes used
+`CARGO_LOG=cargo::core::compiler::fingerprint=info`.
 
-- `cargo test --lib`, then `RUSTFLAGS='-D warnings' cargo test --lib --no-run`:
-  0.17 s, 0 dirty units, 0 `rustflags` mentions.
-- Warm `cargo test --all-targets --no-run`, then
-  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run`: 0.67 s, 0 dirty
-  units, 0 `rustflags` mentions.
-- Warm `cargo clippy --all-targets -- -D warnings`, then the same command with
-  `RUSTFLAGS='-D warnings'`: 0.52 s, 0 dirty units, 0 `rustflags` mentions.
+- After a normal `cargo test --lib --no-run`, re-running the same command with
+  the environment changed (`rustflags_probe.sh:25-41`):
+  `RUSTFLAGS='-D warnings' cargo test --lib --no-run` took 0.17 s, with 0 dirty
+  units and 0 `rustflags` mentions.
+- With the all-target and clippy artifacts already warm first (the worker's
+  normal `cargo test --all-targets --no-run` and
+  `cargo clippy --all-targets -- -D warnings` were run without the env var),
+  then only the environment changed (`rustflags_probe2.sh:27-45`):
+  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run` took 0.67 s and
+  `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` took
+  0.52 s, each with 0 dirty units and 0 `rustflags` mentions.
+- A separate trial that warmed only `cargo test --lib --no-run` before
+  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run` took 74.00 s and
+  marked 173 units dirty: 1 `FsStatusOutdated(StaleDependency { ... })` and 172
+  `FsStatusOutdated(StaleDepFingerprint { ... })`, all from the deliberate
+  `touch src/lib.rs` mtime. The 346 matching log lines are the 173
+  `fingerprint dirty for ...` notifications plus the 173 `dirty: ...` reason
+  lines. There were 0 `rustflags` mentions.
 
-A separate probe that touched `src/lib.rs` between runs did rebuild (74 s, 346
-dirty lines), but every reason was
-`FsStatusOutdated(StaleDependency { ... })` from the source mtime, with zero
-`rustflags` mentions. No RUSTFLAGS-mismatch recompile occurs in this worktree,
-so nothing was changed for this point: per the issue, RUSTFLAGS unification is
-left to a separate issue. The reliance on an untracked local
-`.cargo/config.toml` remains the risk that issue should remove.
+No RUSTFLAGS-mismatch recompile occurs in this worktree, so nothing was changed
+for this point: per the issue, RUSTFLAGS unification is left to a separate
+issue. The reliance on an untracked local `.cargo/config.toml` remains the risk
+that issue should remove.
 
 ### Honest-failure equivalence
 
