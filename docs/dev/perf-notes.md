@@ -608,24 +608,42 @@ a separate Issue.
   the slot. `after` runs only the checker against a saved log: it does **not**
   include `mktemp` and the `tee` that `scripts/ci.sh` uses to capture the log, so
   the after figure is a lower bound on that step's cost.
-- One `after` attempt was discarded because the machine's heavy-lock RSS cap
-  (12288 MB) stopped a cargo process tree at 12295 MB; it was retried and is not
-  counted.
+- The table below is a fresh 3-run set for **both** arms. The `before` rows ran
+  the three duplicate invocations under the slot through one Python harness; the
+  `after` rows ran the current checker in that same harness. It supersedes an
+  earlier `after` figure of `0.285 s`, which was measured with the `7c518f6f`
+  checker through a different (`bash` + `mktemp`) wrapper; the two are not
+  comparable, so only this set is used.
+- One `after` attempt in the earlier set was discarded because the machine's
+  heavy-lock RSS cap (12288 MB) stopped a cargo process tree at 12295 MB; none of
+  the runs below was stopped.
+- Full `bash scripts/ci.sh` runs after the count-pairing fix passed twice (exit
+  0; the all-targets check reported all three targets, providerless 235/0/0) and
+  failed once on an unrelated, load-sensitive test,
+  `profile_tool_commit::strict::the_launch_watch_sees_a_tool_that_really_starts`
+  (`seen_in_time` was false at `load1` around 30). That test passed in isolation
+  and in the next full run once load dropped, and it is not in the three files
+  this Issue touches.
 
 | arm | run | start load1 | end load1 | wall |
 | --- | ---: | ---: | ---: | ---: |
-| before (3 duplicate cargo test runs) | 1 | 9.72 | 9.11 | 29.178 s |
-| before | 2 | 9.02 | 8.96 | 29.189 s |
-| before | 3 | 8.64 | 8.96 | 29.185 s |
-| after (checker on a saved log) | 1 | 9.04 | 9.04 | 0.282 s |
-| after | 2 | 9.12 | 9.12 | 0.295 s |
-| after | 3 | 9.11 | 9.11 | 0.285 s |
+| before (3 duplicate cargo test runs) | 1 | 7.58 | 6.93 | 40.212 s |
+| before | 2 | 6.93 | 6.84 | 28.031 s |
+| before | 3 | 6.84 | 6.23 | 27.022 s |
+| after (current checker on a saved log) | 1 | 17.42 | 17.42 | 0.032 s |
+| after | 2 | 17.42 | 17.42 | 0.031 s |
+| after | 3 | 17.42 | 17.42 | 0.032 s |
 
-Median: `29.185 s` before, `0.285 s` after. This is the **local interval delta**
-— the removed three cargo test invocations versus the log check — not a full
-`scripts/ci.sh` or GitHub wall-clock comparison. GitHub's saving is stated
-separately below and is not yet measured. Raw samples and the extracted checker
-are under the gitignored `target/perf-measure/`.
+Median: `28.031 s` before, `0.032 s` after (the first `before` run at 40.212 s
+includes cargo's own warm-up and is the high sample; the other two are 28.031 s
+and 27.022 s, matching the earlier set's ~29 s). The `after` rows were measured
+after the count-pairing fix, so they match the committed checker; six attempts
+at `load1 >= 20` were discarded first, then three were accepted at `load1`. This
+is the **local interval delta** — the removed three cargo test invocations
+versus the log check — not a full `scripts/ci.sh` or GitHub wall-clock
+comparison. GitHub's saving is stated separately below and is not yet measured.
+Raw samples and the extracted checker are under the gitignored
+`target/perf-measure/`.
 
 ### Test coverage is unchanged
 
@@ -647,25 +665,42 @@ guarantee at no cost. No test, assertion, `#[ignore]`, or lint level changed.
 ### The log check fails closed
 
 Each `Running` line opens a block that ends at the next `Running` line (or the
-end of the log), and the checker reads the result only inside that block, so a
-target whose own result is missing cannot borrow the next target's result. The
-extracted checker was run against the real log and against mutations of it:
+end of the log). Some lib-test blocks interleave child-process output, so 5 of
+the 171 blocks in the real log carry more than one `test result:` line (for
+example `unittests src/lib.rs` has 14). The checker therefore pairs the block's
+`running N tests` line with the block's **last** `test result:` line and
+requires `passed + failed + ignored + measured + filtered out == N` with
+`failed == 0`; a missing `running N tests` line, a missing result, a non-`ok`
+result, or a count that does not add up to N fails. The extracted checker was
+run against the real log and against mutations:
 
 | input | exit | message |
 | --- | ---: | --- |
 | real all-targets log | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
 | `conformance` `Running` line removed | 1 | `conformance: no Running line in the --all-targets log` |
-| `conformance` result changed to `FAILED. ... 2 failed` | 1 | `conformance: test result: FAILED. 18 passed; 2 failed; ...` |
+| `conformance` result changed to `FAILED. ... 2 failed` | 1 | `conformance: declared 19 tests, summary ... 2 failed ... (total 21)` |
 | only `conformance`'s own result line deleted (its next block is `corpus_regression`) | 1 | `conformance: no test result line before the next target` |
-| `conformance` last in the log and its result line deleted (no following `Running`) | 1 | `conformance: no test result line before the next target` |
+| `conformance` last in the log and its result deleted (no following `Running`) | 1 | `conformance: no test result line before the next target` |
+| a decoy `ok. 1 passed` inserted inside `conformance`'s block **and** its own result deleted | 1 | `conformance: declared 19 tests, summary test result: ok. 1 passed; ... (total 1)` |
 
-The fourth row is the case the earlier revision missed: it scanned from the
-`Running` line to the first `test result:` anywhere after it, so deleting only
+The fourth row was the first miss: the earlier revision read the first
+`test result:` anywhere after the `Running` line, so deleting only
 `conformance`'s result made it read `corpus_regression`'s result and report
-`all-targets log ran and passed` (exit 0). The bounded lookup reads a result
-only inside the target's own block, so the same log now exits 1. A target that
-stops being built or run, that fails, or that loses its own result line fails
-`scripts/ci.sh` instead of passing as a silent gap.
+success. The last row was the second (`31dd309d`): bounding the search to the
+block was not enough when the block already held another successful result, so
+`31dd309d` still passed this input (exit 0) and the count pairing above is what
+now rejects it.
+
+**Limit.** The check is a consistency check on the log text, not a proof of the
+test outcome. A log that forges the block's own summary to a matching
+`ok. 18 passed; 0 failed; 1 ignored` line would pass (verified: exit 0), so a
+*crafted* log is not distinguishable from a real one. That is acceptable as a
+coverage guard because the actual verdict is cargo's exit code: `scripts/ci.sh`
+runs `cargo test --all-targets` under `set -o pipefail`, so a real test failure
+exits non-zero and aborts the script before this checker runs (verified: a
+failing command in the same `cargo ... | tee` pipeline exits 1). The checker's
+job is only to catch a target that silently stopped running, and it fails
+closed for that.
 
 ### Honest-failure equivalence
 
@@ -701,12 +736,13 @@ These values differ from the figures quoted in the Issue body
 numbers above are the attempt-1 job clocks for `c411dbea`, and they are what this
 Issue's before/after comparison uses.
 
-`e418ce21` is a **descendant** of `c411dbea` (two merges later: `898bce4a` then
-`e418ce21`), so its runs are newer, not older. They were read only to check that
+`e418ce21` is the **immediately following** merge on the first-parent line, not
+an older commit: the first-parent order is `898bce4a` → `c411dbea` →
+`e418ce21`, and `e418ce21^1` is `c411dbea`. Its runs were read only to check that
 the pattern holds and are not the baseline: on `e418ce21`, `CI` run
 `46904155398` took 926 s and `acceptance` run `46904155629` took 1142 s, with
 `Repository acceptance suite` 14:34:58 to 14:53:17 (1099 s). That the acceptance
-job is the same size on a later commit supports the ~18-minute baseline.
+job is the same size on the next commit supports the ~18-minute baseline.
 
 The after numbers are **not measured yet**. The GitHub CI and acceptance times
 for this branch, and the test total from `ci.yml`'s log, are to be recorded once

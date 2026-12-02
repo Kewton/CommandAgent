@@ -34,9 +34,15 @@ lines = [
     .splitlines()
 ]
 # Each `Running` line opens a target block that ends at the next `Running` line
-# (or the end of the log). The result is read inside that block only, so a
-# target whose own result line is missing cannot pass on the next target's
-# result.
+# (or the end of the log). Some lib-test blocks interleave child-process output,
+# so a block can hold several `test result:` lines; the block's own summary is
+# its last one. The `running N tests` line right after `Running` declares how
+# many tests the block ran, so the last result must add up to exactly N
+# (passed + failed + ignored + measured + filtered out) with 0 failed.
+result_re = re.compile(
+    r"test result: (\S+)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+    r"(\d+) measured; (\d+) filtered out"
+)
 running = [
     index
     for index, line in enumerate(lines)
@@ -56,20 +62,30 @@ for target in required:
         problems.append(f"{target}: no Running line in the --all-targets log")
         continue
     end = next((index for index in running if index > start), len(lines))
-    result = next(
+    block = lines[start + 1 : end]
+    declared = next(
         (
-            line.strip()
-            for line in lines[start + 1 : end]
-            if line.strip().startswith("test result:")
+            int(match.group(1))
+            for line in block
+            if (match := re.match(r"running (\d+) tests?$", line.strip()))
         ),
         None,
     )
-    if result is None:
+    if declared is None:
+        problems.append(f"{target}: no 'running N tests' line")
+        continue
+    results = [match for line in block if (match := result_re.match(line.strip()))]
+    if not results:
         problems.append(f"{target}: no test result line before the next target")
         continue
-    counts = re.search(r"test result: ok\. (\d+) passed; (\d+) failed;", result)
-    if counts is None or int(counts.group(1)) < 1 or int(counts.group(2)) != 0:
-        problems.append(f"{target}: {result}")
+    summary = results[-1]
+    counts = [int(summary.group(index)) for index in range(2, 7)]
+    total = sum(counts)
+    if summary.group(1) != "ok" or counts[0] < 1 or counts[1] != 0 or total != declared:
+        problems.append(
+            f"{target}: declared {declared} tests, summary "
+            f"{summary.group(0)} (total {total})"
+        )
 if problems:
     print(
         "cargo test --all-targets did not run and pass every required target:",
