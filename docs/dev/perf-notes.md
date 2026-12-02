@@ -445,3 +445,104 @@ opt-in. `musubi-ca-pack`'s `arguments_sha256` audit needs Issue #1182 in place
 first: a boundary reset drops earlier stages' `tool_calls` from the active
 session. If re-reads erode the gain, the follow-up is a richer host-side handoff,
 not LLM summarization.
+
+## Cargo Dev/Test Profile and Verify Cache Measurement (Issue #1203)
+
+`Cargo.toml` now sets `[profile.dev] debug = "line-tables-only"` and
+`[profile.dev.package."*"] debug = false`. The `test` profile inherits `dev`, so
+test binaries keep file:line backtraces while third-party crates carry no debug
+info. `[profile.release]` is untouched, and no gate command, `RUSTFLAGS`, or
+`[lints.*]` setting changed.
+
+### Measurement environment
+
+- Same machine for every run (arm64 macOS, 28 CPUs); the same HEAD commit
+  `0e97465c1be3e3431a4123cdec7862b48e762155` for both arms, with only the
+  working-tree `Cargo.toml` differing.
+- Toolchain: `rustc 1.94.0`, `cargo 1.94.0`.
+- Dedicated worktree target dir from `.cargo/config.toml`
+  (`target-dir = .../cargo-target/<worktree>`, `jobs = 8`,
+  `incremental = false`, `rustflags = ["-D", "warnings"]`).
+- `with-cargo-slot` is configured as the test-binary runner. The timing command
+  is `cargo test --all-targets --no-run` (compile only), which executes no test
+  binary; the under-slot rows additionally wrapped the whole command with the
+  `with-cargo-slot` slot holder.
+- `load15` (`sysctl -n vm.loadavg`, third field) was recorded before each arm:
+  before `18.27`, after `19.03`. Other worktrees built concurrently, so a first
+  slot attempt with two contended before runs (255.21 s, 204.93 s) was discarded
+  and the before arm was re-measured.
+
+### Before/after (median of 3 runs, under `with-cargo-slot`)
+
+| metric | before | after | delta |
+| --- | ---: | ---: | ---: |
+| clean `cargo test --all-targets --no-run` wall | 73.15 s | 59.15 s | -19.1% |
+| clean build peak RSS (largest process) | 6.11 GiB | 5.59 GiB | -8.6% |
+| touch-one-source incremental wall | 80.23 s | 63.36 s | -21.0% |
+| incremental peak RSS | 6.15 GiB | 5.57 GiB | -9.4% |
+| target dir size, clean build | 6.862 GiB | 5.706 GiB | -16.8% |
+| target dir size, after touch | 6.908 GiB | 5.753 GiB | -16.7% |
+
+The same comparison without the slot wrapper (back-to-back, separate quiet
+window) reproduced the direction and magnitude: clean 72.91 s -> 63.30 s
+(-13.2%), clean peak RSS 6.14 -> 5.57 GiB (-9.3%), incremental 68.64 s ->
+66.99 s (-2.4%, within noise), target dir 6.862 -> 5.706 GiB (-16.8%). The
+incremental wall time is the noisy metric; the size and memory reductions are
+consistent because they follow directly from the debug-info settings. `peak
+RSS` is `/usr/bin/time -l`'s maximum resident set size (the largest single
+process in the build tree). Raw per-run samples are under the gitignored
+`target/perf-measure/`.
+
+### Backtrace line numbers preserved
+
+With the new profile, a temporary probe test that panicked reported:
+
+```text
+thread '__issue1203_backtrace_probe::__issue1203_probe_panics' panicked at src/lib.rs:2353:9:
+issue1203 backtrace probe
+stack backtrace:
+   2: __issue1203_probe_panics
+             at ./src/lib.rs:2353:9
+   3: {closure#0}
+             at ./src/lib.rs:2352:34
+```
+
+`line-tables-only` keeps file:line frames; only full local-variable DWARF is
+dropped for the crate, and dependency crates get none. The probe was reverted.
+
+### Verify cache / RUSTFLAGS transition
+
+This worktree's `.cargo/config.toml` already sets
+`rustflags = ["-D","warnings"]`, so the verify gates' `RUSTFLAGS='-D warnings'`
+is fingerprint-equivalent. Measured with
+`CARGO_LOG=cargo::core::compiler::fingerprint=info`:
+
+- `cargo test --lib`, then `RUSTFLAGS='-D warnings' cargo test --lib --no-run`:
+  0.17 s, 0 dirty units, 0 `rustflags` mentions.
+- Warm `cargo test --all-targets --no-run`, then
+  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run`: 0.67 s, 0 dirty
+  units, 0 `rustflags` mentions.
+- Warm `cargo clippy --all-targets -- -D warnings`, then the same command with
+  `RUSTFLAGS='-D warnings'`: 0.52 s, 0 dirty units, 0 `rustflags` mentions.
+
+A separate probe that touched `src/lib.rs` between runs did rebuild (74 s, 346
+dirty lines), but every reason was
+`FsStatusOutdated(StaleDependency { ... })` from the source mtime, with zero
+`rustflags` mentions. No RUSTFLAGS-mismatch recompile occurs in this worktree,
+so nothing was changed for this point: per the issue, RUSTFLAGS unification is
+left to a separate issue. The reliance on an untracked local
+`.cargo/config.toml` remains the risk that issue should remove.
+
+### Honest-failure equivalence
+
+A temporary `pub fn issue1203_unused_probe() { let issue1203_unused = 1; }` was
+added to `src/lib.rs` and then reverted. With `-D warnings` unchanged, each
+gate still fails with `error: unused variable: issue1203_unused`:
+
+| command | exit |
+| --- | ---: |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 |
+| `bash scripts/ci.sh` | 101 |
+
+No gate, lint level, warning, test count, or assertion was changed.
