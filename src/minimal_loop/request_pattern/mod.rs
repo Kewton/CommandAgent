@@ -25,7 +25,7 @@ use std::cell::Cell;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -42,7 +42,8 @@ use crate::tui::InteractionUi;
 
 pub use guidance::GUIDANCE_VERSION;
 pub use jev::{
-    JEV_API_KEY_ENV, JEV_ENDPOINT, JEV_TIMEOUT, JevClassifier, parse_response, request_body,
+    JEV_API_KEY_ENV, JEV_ENDPOINT, JEV_MODEL, JEV_TIMEOUT, JevClassifier, parse_response,
+    request_body,
 };
 
 pub const DEFAULT_THRESHOLD: f64 = 0.8;
@@ -93,6 +94,22 @@ pub fn parse_threshold(value: &str) -> Option<f64> {
 
 const MODE_KEY: &str = "request_pattern";
 const THRESHOLD_KEY: &str = "request_pattern_threshold";
+pub(crate) const ENDPOINT_KEY: &str = "request_pattern_endpoint";
+pub(crate) const MODEL_KEY: &str = "request_pattern_model";
+pub(crate) const TIMEOUT_SECS_KEY: &str = "request_pattern_timeout_secs";
+
+const MAX_MODEL_CHARS: usize = 64;
+const MIN_TIMEOUT_SECS: u64 = 1;
+const MAX_TIMEOUT_SECS: u64 = 60;
+
+/// The resolved System One target: where jev sends, which model it names, and
+/// how long it waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemOneTarget {
+    pub endpoint: String,
+    pub model: String,
+    pub timeout: Duration,
+}
 
 fn config_mode(path: &Path, line_no: usize, key: &str, value: &str) -> Result<RequestPatternMode> {
     let value = config::parse_string_value(path, line_no, key, value)?;
@@ -115,12 +132,74 @@ fn config_threshold(path: &Path, line_no: usize, key: &str, value: &str) -> Resu
     })
 }
 
-/// Checks one `request_pattern` or `request_pattern_threshold` value wherever
-/// a config file is parsed. Diagnostics name the file, line and key only.
+/// A custom endpoint: an `http` or `https` URL with no userinfo. The diagnostic
+/// names the key only, never the value.
+fn parse_endpoint(value: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(value).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// A model id: printable ASCII with no whitespace, at most 64 characters. `/` is
+/// allowed on the send side (repo-style ids), unlike the recorded response id.
+fn parse_model(value: &str) -> Option<String> {
+    let valid = !value.is_empty()
+        && value.chars().count() <= MAX_MODEL_CHARS
+        && value.chars().all(|ch| ch.is_ascii_graphic());
+    valid.then(|| value.to_string())
+}
+
+fn parse_timeout_secs(value: &str) -> Option<u64> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|secs| (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(secs))
+}
+
+fn config_endpoint(path: &Path, line_no: usize, key: &str, value: &str) -> Result<String> {
+    let value = config::parse_string_value(path, line_no, key, value)?;
+    parse_endpoint(&value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}:{} {key} expects an http or https URL without credentials",
+            path.display(),
+            line_no
+        )
+    })
+}
+
+fn config_model(path: &Path, line_no: usize, key: &str, value: &str) -> Result<String> {
+    let value = config::parse_string_value(path, line_no, key, value)?;
+    parse_model(&value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}:{} {key} expects printable ASCII without whitespace, at most 64 characters",
+            path.display(),
+            line_no
+        )
+    })
+}
+
+fn config_timeout_secs(path: &Path, line_no: usize, key: &str, value: &str) -> Result<u64> {
+    parse_timeout_secs(value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}:{} {key} expects an integer from 1 to 60",
+            path.display(),
+            line_no
+        )
+    })
+}
+
+/// Checks one `request_pattern*` value wherever a config file is parsed.
+/// Diagnostics name the file, line and key only.
 ///
 /// This is the last arm of the config file's top-level key match, which keeps
 /// the growth-capped `config.rs` to one line: every other supported key is
-/// handled there, so any key other than these two is a bug.
+/// handled there, so any key other than these is a bug.
 pub(crate) fn check_config_value(
     path: &Path,
     line_no: usize,
@@ -130,8 +209,72 @@ pub(crate) fn check_config_value(
     match key {
         MODE_KEY => config_mode(path, line_no, key, value).map(drop),
         THRESHOLD_KEY => config_threshold(path, line_no, key, value).map(drop),
+        ENDPOINT_KEY => config_endpoint(path, line_no, key, value).map(drop),
+        MODEL_KEY => config_model(path, line_no, key, value).map(drop),
+        TIMEOUT_SECS_KEY => config_timeout_secs(path, line_no, key, value).map(drop),
         _ => unreachable!("SUPPORTED_TOP_LEVEL_KEYS contains unhandled key '{key}'"),
     }
+}
+
+/// The first value of `key` at the top level of `text`, if any. Only lines
+/// before the first section header are read, matching the other top-level keys.
+fn first_top_level_value(text: &str, key: &str) -> Option<(usize, String)> {
+    for (index, raw_line) in text.lines().enumerate() {
+        let line = config::strip_toml_comment(raw_line).trim();
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() == key {
+            return Some((index + 1, value.trim().to_string()));
+        }
+    }
+    None
+}
+
+/// Resolves the System One target: the first config layer that sets each key,
+/// else the default (`JEV_ENDPOINT`, `JEV_MODEL`, 3s). A bad value is a
+/// configuration error naming the file, line and key only.
+pub(crate) fn systemone_target(root: &Path) -> Result<SystemOneTarget> {
+    let mut endpoint = None;
+    let mut model = None;
+    let mut timeout = None;
+    for path in config::config_paths(root) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        if endpoint.is_none()
+            && let Some((line_no, value)) = first_top_level_value(&text, ENDPOINT_KEY)
+        {
+            endpoint = Some(config_endpoint(&path, line_no, ENDPOINT_KEY, &value)?);
+        }
+        if model.is_none()
+            && let Some((line_no, value)) = first_top_level_value(&text, MODEL_KEY)
+        {
+            model = Some(config_model(&path, line_no, MODEL_KEY, &value)?);
+        }
+        if timeout.is_none()
+            && let Some((line_no, value)) = first_top_level_value(&text, TIMEOUT_SECS_KEY)
+        {
+            timeout = Some(config_timeout_secs(
+                &path,
+                line_no,
+                TIMEOUT_SECS_KEY,
+                &value,
+            )?);
+        }
+    }
+    Ok(SystemOneTarget {
+        endpoint: endpoint.unwrap_or_else(|| JEV_ENDPOINT.to_string()),
+        model: model.unwrap_or_else(|| JEV_MODEL.to_string()),
+        timeout: Duration::from_secs(timeout.unwrap_or(JEV_TIMEOUT.as_secs())),
+    })
 }
 
 /// Resolves the settings: the `--request-pattern` flag, else the first config
@@ -338,9 +481,11 @@ pub(crate) fn run_direct_prompt(
 ) -> anyhow::Result<RunSessionOutcome> {
     let common = common_guidance::from_env()?;
     let settings = current();
-    let classifier = routes(settings, config)
-        .then(JevClassifier::from_env)
-        .flatten();
+    let classifier = if routes(settings, config) {
+        JevClassifier::from_config(&config.workspace_root)?
+    } else {
+        None
+    };
     run_direct_prompt_with_common(
         client,
         session,

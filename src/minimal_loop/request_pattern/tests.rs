@@ -4,9 +4,9 @@ use std::path::Path;
 use clap::Parser;
 
 use super::{
-    Classification, ClassifyFailure, GUIDANCE_VERSION, JevClassifier, PatternClassifier,
-    RequestPattern, RequestPatternMode, RequestPatternSettings, current, install, parse_response,
-    request_body, resolve, routes, settings,
+    Classification, ClassifyFailure, DEFAULT_THRESHOLD, GUIDANCE_VERSION, JevClassifier,
+    PatternClassifier, RequestPattern, RequestPatternMode, RequestPatternSettings, current,
+    install, parse_response, request_body, resolve, routes, settings,
 };
 use crate::cli::{Cli, RequestPatternArg};
 use crate::config::{Action, Config};
@@ -537,4 +537,134 @@ fn request_pattern_flag_parses_off_and_jev_only() {
     assert_eq!(off.request_pattern, Some(RequestPatternArg::Off));
     assert_eq!(omitted.request_pattern, None);
     assert!(Cli::try_parse_from(["commandagent", "--request-pattern", "auto"]).is_err());
+}
+
+#[test]
+fn systemone_target_defaults_to_the_hosted_endpoint_model_and_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    let target = super::systemone_target(root.path()).unwrap();
+    assert_eq!(target.endpoint, super::JEV_ENDPOINT);
+    assert_eq!(target.model, super::JEV_MODEL);
+    assert_eq!(target.timeout, super::JEV_TIMEOUT);
+}
+
+#[test]
+fn systemone_target_resolves_endpoint_model_and_timeout_from_config() {
+    let root = tempfile::tempdir().unwrap();
+    write_config(
+        root.path(),
+        "request_pattern_endpoint = \"http://127.0.0.1:8009/v1/systemone\"\n\
+         request_pattern_model = \"jaredpalmer/kev-4b\"\n\
+         request_pattern_timeout_secs = 7\n",
+    );
+    let target = super::systemone_target(root.path()).unwrap();
+    assert_eq!(target.endpoint, "http://127.0.0.1:8009/v1/systemone");
+    assert_eq!(target.model, "jaredpalmer/kev-4b");
+    assert_eq!(target.timeout, std::time::Duration::from_secs(7));
+}
+
+#[test]
+fn systemone_target_defaults_are_kept_for_absent_keys() {
+    let root = tempfile::tempdir().unwrap();
+    write_config(root.path(), "request_pattern_model = \"kev-4b\"\n");
+    let target = super::systemone_target(root.path()).unwrap();
+    assert_eq!(target.endpoint, super::JEV_ENDPOINT);
+    assert_eq!(target.model, "kev-4b");
+    assert_eq!(target.timeout, super::JEV_TIMEOUT);
+}
+
+#[test]
+fn invalid_systemone_values_fail_with_file_line_and_key_only() {
+    let long_model = format!("request_pattern_model = \"{}\"", "a".repeat(65));
+    for (line, key) in [
+        (
+            "request_pattern_endpoint = \"ftp://127.0.0.1/x\"".to_string(),
+            "request_pattern_endpoint",
+        ),
+        (
+            "request_pattern_endpoint = \"http://user:pw@127.0.0.1/x\"".to_string(),
+            "request_pattern_endpoint",
+        ),
+        (
+            "request_pattern_endpoint = \"not a url\"".to_string(),
+            "request_pattern_endpoint",
+        ),
+        (
+            "request_pattern_model = \"has space\"".to_string(),
+            "request_pattern_model",
+        ),
+        (long_model, "request_pattern_model"),
+        (
+            "request_pattern_timeout_secs = 0".to_string(),
+            "request_pattern_timeout_secs",
+        ),
+        (
+            "request_pattern_timeout_secs = 61".to_string(),
+            "request_pattern_timeout_secs",
+        ),
+        (
+            "request_pattern_timeout_secs = \"5\"".to_string(),
+            "request_pattern_timeout_secs",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), &format!("{line}\n"));
+        let error = super::systemone_target(dir.path())
+            .expect_err(&line)
+            .to_string();
+        assert!(error.contains(key), "{line}: {error}");
+        assert!(error.contains(":1 "), "{line}: {error}");
+        assert!(
+            !error.contains("secret"),
+            "{line}: leaks the value: {error}"
+        );
+        assert!(!error.contains("pw"), "{line}: leaks the value: {error}");
+    }
+}
+
+#[test]
+fn mode_key_validation_still_rejects_unknown_values() {
+    let root = tempfile::tempdir().unwrap();
+    write_config(root.path(), "request_pattern = \"on\"\n");
+    let error = settings(Some(RequestPatternArg::Jev), root.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("request_pattern"), "{error}");
+}
+
+#[test]
+fn custom_endpoint_never_sends_the_key_and_the_default_stays_fail_closed() {
+    // Endpoint targeting decides auth without contacting anything.
+    assert!(super::jev::endpoint_accepts_key(super::JEV_ENDPOINT));
+    assert!(!super::jev::endpoint_accepts_key(
+        "http://127.0.0.1:8009/v1/systemone"
+    ));
+}
+
+#[test]
+fn systemone_model_predicate_allows_slashes_for_the_send_side_only() {
+    // The recorded response id stays strict; the send-side model accepts `/`.
+    let sent = super::parse_model("jaredpalmer/kev-4b").unwrap();
+    assert_eq!(sent, "jaredpalmer/kev-4b");
+    assert!(super::parse_model("has space").is_none());
+    assert_eq!(
+        parse_response(r#"{"model":"jaredpalmer/kev-4b","answers":{"work":{"choice":"ANSWER","confidence":0.9}}}"#)
+            .unwrap()
+            .model,
+        None
+    );
+    assert_eq!(
+        parse_response(
+            r#"{"model":"kev-4b","answers":{"work":{"choice":"ANSWER","confidence":0.9}}}"#
+        )
+        .unwrap()
+        .model
+        .as_deref(),
+        Some("kev-4b")
+    );
+}
+
+#[test]
+fn default_threshold_stays_point_eight() {
+    assert_eq!(DEFAULT_THRESHOLD, 0.8);
 }

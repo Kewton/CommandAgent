@@ -1,0 +1,433 @@
+//! Issue #1201: `--request-pattern jev` can target a custom `/v1/systemone`
+//! endpoint, model, and timeout, with optional auth kept off any non-default
+//! endpoint. Every request below goes to a loopback mock; nothing reaches a real
+//! provider. Each case is a two-point measurement: it fails on the parent commit
+//! (no configurable endpoint) and passes here.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use commandagent::config::{
+    Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
+    PromptLayout, Provider,
+};
+use commandagent::minimal_loop::loop_run::RunSessionOutcome;
+use commandagent::minimal_loop::request_pattern::{
+    JevClassifier, PatternClassifier, RequestPatternMode, RequestPatternSettings, request_body,
+};
+use commandagent::providers::{AssistantReply, ChatClient};
+use commandagent::state::{ConversationMessage, SessionSnapshot, ToolCall};
+use commandagent::tools::registry::ToolSpec;
+use commandagent::tui::NOOP_UI;
+use serde_json::{Value, json};
+
+const REQUEST: &str = "Create notes.md with a two line summary of the project.";
+const CUSTOM_KEY: &str = "test-key-1201-custom-not-real";
+const MODEL_BODY: &str =
+    r#"{"model":"kev-4b","answers":{"work":{"choice":"MODIFY","confidence":0.97}}}"#;
+
+#[derive(Clone)]
+struct RecordingClient {
+    replies: Arc<Mutex<Vec<AssistantReply>>>,
+}
+
+impl RecordingClient {
+    fn new() -> Self {
+        let write = AssistantReply {
+            content: String::new(),
+            tool_calls: vec![ToolCall::new(
+                "Write",
+                json!({"path": "notes.md", "content": "# Notes\nA small project.\n"}),
+            )],
+            prompt_tokens: None,
+            completion_tokens: None,
+        };
+        Self {
+            replies: Arc::new(Mutex::new(vec![
+                write,
+                AssistantReply::text("Created notes.md."),
+                AssistantReply::text("Created notes.md."),
+            ])),
+        }
+    }
+}
+
+impl ChatClient for RecordingClient {
+    fn label(&self) -> &str {
+        "recording"
+    }
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+    fn chat(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        let mut replies = self.replies.lock().unwrap();
+        Ok(replies.remove(0))
+    }
+}
+
+fn config(root: &Path) -> Config {
+    Config {
+        workspace_root: root.to_path_buf(),
+        state_dir: root.join("state"),
+        eval_events_path: Some(root.join("events.jsonl")),
+        completion_contract_path: None,
+        yes: true,
+        offline: false,
+        context_budget: 100_000,
+        model: "m".to_string(),
+        provider: Provider::Ollama,
+        tool_protocol: None,
+        openai_api: OpenAiApi::ChatCompletions,
+        prompt_layout: PromptLayout::Stable,
+        plan_preset: PlanPreset::None,
+        intent_override: None,
+        planner_model: "m".to_string(),
+        planner_provider: Provider::Ollama,
+        planner_think: Some(OllamaThink::False),
+        classifier_model: "m".to_string(),
+        classifier_provider: Provider::Ollama,
+        openai_compatible: None,
+        ollama_host: "http://localhost:11434".to_string(),
+        ollama_think: None,
+        lm_studio_host: "http://localhost:1234".to_string(),
+        num_predict: 100,
+        max_iterations: 4,
+        recovery_plan_auto_runs: 0,
+        chat_timeout_secs: 30,
+        chat_timeout_source: "override:test".to_string(),
+        field_sources: ConfigFieldSources::default(),
+        chat_retries: 1,
+        stream: false,
+        resume: None,
+        fresh_session: false,
+        no_footer: false,
+        narration: NarrationMode::Normal,
+        profile: "generic".to_string(),
+        profile_explicit: false,
+        profile_inference: None,
+        style: "default".to_string(),
+        action: Action::Prompt(REQUEST.to_string()),
+    }
+}
+
+fn jev() -> RequestPatternSettings {
+    RequestPatternSettings {
+        mode: RequestPatternMode::Jev,
+        threshold: 0.8,
+    }
+}
+
+/// A one-shot `/v1/systemone` stand-in on loopback that records the raw request.
+struct MockJev {
+    url: String,
+    received: Arc<Mutex<Option<Vec<u8>>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockJev {
+    fn start(status: u16, body: &str, delay: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        let received = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&received);
+        let body = body.to_string();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            *sink.lock().unwrap() = Some(read_request(&mut stream));
+            std::thread::sleep(delay);
+            let reason = if status == 200 { "OK" } else { "Error" };
+            let response = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        Self {
+            url,
+            received,
+            handle: Some(handle),
+        }
+    }
+
+    fn request(&mut self) -> Option<(String, Value)> {
+        if let Some(handle) = self.handle.take() {
+            handle.join().unwrap();
+        }
+        let raw = self.received.lock().unwrap().clone()?;
+        let text = String::from_utf8(raw).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        Some((head.to_string(), serde_json::from_str(body).unwrap()))
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let Ok(count) = stream.read(&mut buffer) else {
+            return data;
+        };
+        if count == 0 {
+            return data;
+        }
+        data.extend_from_slice(&buffer[..count]);
+        let text = String::from_utf8_lossy(&data);
+        if let Some(end) = text.find("\r\n\r\n") {
+            let length = text[..end]
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            if data.len() >= end + 4 + length {
+                return data;
+            }
+        }
+    }
+}
+
+fn write_config(root: &Path, text: &str) {
+    std::fs::create_dir_all(root.join(".commandagent")).unwrap();
+    std::fs::write(root.join(".commandagent/config.toml"), text).unwrap();
+}
+
+fn resolved(root: &Path) -> Vec<Value> {
+    std::fs::read_to_string(root.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "request_pattern_resolved")
+        .collect()
+}
+
+/// Runs the direct prompt once, resolving jev from `root`'s config as the CLI
+/// entry does.
+fn run_with_config(root: &Path) -> RunSessionOutcome {
+    let mut session = SessionSnapshot::new();
+    let mut client = RecordingClient::new();
+    let classifier = JevClassifier::from_config(root).unwrap();
+    let config = config(root);
+    commandagent::minimal_loop::request_pattern::run_direct_prompt_with_common(
+        &mut client,
+        &mut session,
+        REQUEST,
+        &config,
+        &NOOP_UI,
+        jev(),
+        classifier
+            .as_ref()
+            .map(|classifier| classifier as &dyn PatternClassifier),
+        None,
+    )
+    .unwrap()
+}
+
+fn authorization(head: &str) -> Vec<String> {
+    head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value.trim().to_string())
+        .collect()
+}
+
+/// Re-runs `test` in a child with a cleared environment, so a credential this
+/// test needs set (or absent) is the child's alone and no parallel test sees it.
+fn in_own_process(test: &str, key: Option<&str>) {
+    let child = std::env::var_os("ISSUE_1201_CHILD").is_some();
+    if child {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("ISSUE_1201_CHILD", "1")
+        .current_dir(home.path());
+    if let Some(key) = key {
+        command.env("JEV_API_KEY", key);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child {test} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn child() -> bool {
+    std::env::var_os("ISSUE_1201_CHILD").is_some()
+}
+
+#[test]
+fn custom_endpoint_model_and_timeout_are_the_target_of_the_send() {
+    let mut server = MockJev::start(200, MODEL_BODY, Duration::ZERO);
+    let root = tempfile::tempdir().unwrap();
+    write_config(
+        root.path(),
+        &format!(
+            "request_pattern_endpoint = \"{url}\"\nrequest_pattern_model = \"jaredpalmer/kev-4b\"\nrequest_pattern_timeout_secs = 30\n",
+            url = server.url
+        ),
+    );
+    let outcome = run_with_config(root.path());
+    assert!(outcome.final_text.contains("Created notes.md."));
+
+    let (head, sent) = server.request().expect("jev was called once");
+    assert!(
+        head.starts_with("POST /v1/systemone HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert_eq!(sent["model"], "jaredpalmer/kev-4b");
+    assert_eq!(sent["state"], REQUEST);
+    let event = &resolved(root.path())[0];
+    assert_eq!(event["source"], "jev");
+    assert_eq!(event["pattern"], "MODIFY");
+}
+
+#[test]
+fn custom_endpoint_works_without_a_key_and_sends_no_authorization() {
+    if !child() {
+        in_own_process(
+            "custom_endpoint_works_without_a_key_and_sends_no_authorization",
+            None,
+        );
+        return;
+    }
+    let mut server = MockJev::start(200, MODEL_BODY, Duration::ZERO);
+    let root = tempfile::tempdir().unwrap();
+    write_config(
+        root.path(),
+        &format!("request_pattern_endpoint = \"{}\"\n", server.url),
+    );
+    let outcome = run_with_config(root.path());
+    assert!(outcome.final_text.contains("Created notes.md."));
+
+    let (head, sent) = server.request().expect("jev was called without a key");
+    assert!(authorization(&head).is_empty(), "{head}");
+    assert_eq!(sent["state"], REQUEST);
+    assert_eq!(resolved(root.path())[0]["pattern"], "MODIFY");
+}
+
+#[test]
+fn custom_endpoint_sends_no_authorization_even_with_a_key() {
+    const NAME: &str = "custom_endpoint_sends_no_authorization_even_with_a_key";
+    if !child() {
+        in_own_process(NAME, Some(CUSTOM_KEY));
+        return;
+    }
+    let mut server = MockJev::start(200, MODEL_BODY, Duration::ZERO);
+    let root = tempfile::tempdir().unwrap();
+    write_config(
+        root.path(),
+        &format!("request_pattern_endpoint = \"{}\"\n", server.url),
+    );
+    run_with_config(root.path());
+
+    let (head, _) = server.request().expect("jev was called once");
+    assert!(authorization(&head).is_empty(), "{head}");
+    assert!(!head.contains(CUSTOM_KEY), "{head}");
+}
+
+#[test]
+fn default_endpoint_stays_fail_closed_without_a_key() {
+    const NAME: &str = "default_endpoint_stays_fail_closed_without_a_key";
+    if !child() {
+        in_own_process(NAME, None);
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    // No endpoint key: the target is the default hosted endpoint, and with no
+    // key `from_config` builds no classifier, so nothing is sent.
+    assert!(
+        JevClassifier::from_config(root.path()).unwrap().is_none(),
+        "the hosted endpoint must send nothing without JEV_API_KEY"
+    );
+}
+
+#[test]
+fn invalid_config_fails_before_any_send_and_names_no_value() {
+    let root = tempfile::tempdir().unwrap();
+    write_config(
+        root.path(),
+        "request_pattern_endpoint = \"http://user:leak-me@127.0.0.1:1/v1/systemone\"\n",
+    );
+    let error = JevClassifier::from_config(root.path())
+        .expect_err("an invalid endpoint is a configuration error")
+        .to_string();
+    assert!(error.contains("request_pattern_endpoint"), "{error}");
+    assert!(error.contains(":1 "), "{error}");
+    assert!(!error.contains("leak-me"), "{error}");
+}
+
+#[test]
+fn default_settings_keep_the_request_body_byte_identical() {
+    // The model, question, and state are the default body even when only the
+    // endpoint moves; the captured body equals `request_body` byte for byte.
+    let mut server = MockJev::start(200, MODEL_BODY, Duration::ZERO);
+    let root = tempfile::tempdir().unwrap();
+    write_config(
+        root.path(),
+        &format!(
+            "request_pattern = \"jev\"\nrequest_pattern_endpoint = \"{}\"\n",
+            server.url
+        ),
+    );
+    let _ = run_with_config(root.path());
+    let (_, sent) = server.request().expect("jev was called once");
+    assert_eq!(sent, request_body(REQUEST));
+}
+
+#[test]
+fn a_timeout_falls_back_to_default() {
+    // A server that never answers in time: the classifier times out, and the
+    // resolution is a DEFAULT fallback with reason `timeout`.
+    let root = tempfile::tempdir().unwrap();
+    let mut server = MockJev::start(200, MODEL_BODY, Duration::from_secs(3));
+    write_config(
+        root.path(),
+        &format!(
+            "request_pattern_endpoint = \"{}\"\nrequest_pattern_timeout_secs = 1\n",
+            server.url
+        ),
+    );
+    let outcome = run_with_config(root.path());
+    assert!(outcome.final_text.contains("Created notes.md."));
+    let event = &resolved(root.path())[0];
+    assert_eq!(event["reason"], "timeout");
+    assert_eq!(event["adopted"], false);
+    assert_eq!(event["pattern"], "default");
+    let _ = server.request();
+}

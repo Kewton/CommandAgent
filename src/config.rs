@@ -20,27 +20,19 @@ pub mod openrouter_routing;
 mod preset_keys;
 mod resolution;
 mod toml_comment;
+mod top_level_keys;
 mod validation;
 pub use preset_keys::SUPPORTED_PRESET_KEYS;
 use resolution::{
     ProviderResolution, load_named_preset, merge_preset, preset_missing_keys, resolve_named_preset,
     resolve_providers,
 };
+pub use top_level_keys::SUPPORTED_TOP_LEVEL_KEYS;
 
 pub const LOCAL_PROVIDER_CHAT_TIMEOUT_SECS: u64 = 600;
 pub const REMOTE_PROVIDER_CHAT_TIMEOUT_SECS: u64 = 180;
 pub const DEFAULT_CONTEXT_BUDGET: usize = 65_536;
 pub const DEFAULT_MODEL: &str = "qwen3.6:27b-coding-nvfp4";
-pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
-    "extension_root",
-    "narration",
-    "footer",
-    "stream",
-    "prompt_layout",
-    "plan_preset",
-    "request_pattern",
-    "request_pattern_threshold",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

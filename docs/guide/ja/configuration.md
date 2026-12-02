@@ -252,7 +252,7 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 
 ## トップレベルキー
 
-`config.toml` のトップレベルで有効なキーは次の 8 個だけです。
+`config.toml` のトップレベルで有効なキーは次の 11 個だけです。
 
 | キー | 受け付ける値 | 対応する CLI 上書き |
 | --- | --- | --- |
@@ -264,6 +264,9 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 | `plan_preset` | `"none"` または `"profile"` | `--plan-preset` |
 | `request_pattern` | `"off"` または `"jev"`。jev は direct の `--prompt` の依頼を判定して案内を足します | `--request-pattern` |
 | `request_pattern_threshold` | `0` から `1` の数（既定 `0.8`）。jev の確信度がこれ未満なら案内を足しません | なし |
+| `request_pattern_endpoint` | userinfo を含まない `http` または `https` の URL（既定 `https://api.typesafe.ai/v1/systemone`） | なし |
+| `request_pattern_model` | 空白を含まない印字可能な ASCII、64 文字以内（既定 `jev-latest`） | なし |
+| `request_pattern_timeout_secs` | `1` から `60` の整数（既定 `3`） | なし |
 
 明示的な `stream = "on"`（`--stream on`、preset、またはこのキー）は、
 `openai-compatible` プロバイダの `chat_completions` 輸送もサーバー送信イベントの
@@ -273,6 +276,47 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 `usage_tariff` の wallet または provider-billed の wallet（`run_budget`）が
 有効な実行は、いずれも単一の非ストリーミング応答のままです。`--stream` フラグは
 [CLI リファレンス](cli-reference.md) を参照してください。
+
+### System One をローカルで動かす
+
+`request_pattern_endpoint`、`request_pattern_model`、`request_pattern_timeout_secs`
+の 3 つのキーは、`--request-pattern jev` の宛先をホスト版の TypeSafe API ではなく
+ローカルまたは独自の `/v1/systemone` サーバーへ向けます。未指定のときの既定
+（`https://api.typesafe.ai/v1/systemone`、`jev-latest`、`3` 秒）は変わりません。
+たとえば `kev.serve --run jaredpalmer/kev-4b --port 8009` に対して次のように
+設定します。
+
+```toml
+request_pattern = "jev"
+request_pattern_endpoint = "http://127.0.0.1:8009/v1/systemone"
+request_pattern_model = "kev-4b"
+request_pattern_timeout_secs = 5
+```
+
+送る側のモデル id は `jaredpalmer/kev-4b` のような `/` を含む値も受け付けますが、
+応答から記録する `model` は短い識別子の形だけに限られます。サーバーは
+`kev-latest`、`jev-latest`、`kev-4b` の別名に応答するので、
+`request_pattern_model` にはこれらの別名を推奨します。
+
+認証は endpoint に紐づきます。`JEV_API_KEY` は既定のホスト版 endpoint
+（`api.typesafe.ai`）にだけ `Authorization: Bearer` として送られ、鍵が無ければ
+何も送らずに `DEFAULT` へ退避します（fail-closed）。`request_pattern_endpoint`
+がそれ以外を指すときは、`JEV_API_KEY` があっても `Authorization` の header を
+付けません。`config.toml` を書き換えても鍵が他所へ流れないようにするためです。
+そのため鍵の無いローカルサーバーにダミーの `JEV_API_KEY` は要りません。不正な
+値は起動時にファイル・行・キー名だけを出して失敗し、値は出しません。
+
+較正されたローカルの System One モデルは、ホスト版より低い `confidence` を
+返すことがあります。`Kev-4B` は温度較正されており、正しい choice でも
+`0.46`〜`0.70` になることが多く、既定の `request_pattern_threshold` の `0.8`
+を下回るため案内が落ちます。そのようなモデルではしきい値を `0.45`〜`0.55`
+程度に下げます。
+
+```toml
+request_pattern_threshold = 0.5
+```
+
+既定は `0.8` のままで、動かすモデルに合わせて設定します。
 
 ```toml
 extension_root = "extensions"
