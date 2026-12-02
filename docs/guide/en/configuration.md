@@ -237,7 +237,7 @@ Responses API), without ever printing reasoning text.
 
 ## Top-level keys
 
-Only eight keys are valid at the top level of a `config.toml` file:
+Only eleven keys are valid at the top level of a `config.toml` file:
 
 | Key | Accepted value | Matching CLI override |
 | --- | --- | --- |
@@ -249,6 +249,9 @@ Only eight keys are valid at the top level of a `config.toml` file:
 | `plan_preset` | `"none"` or `"profile"` | `--plan-preset` |
 | `request_pattern` | `"off"` or `"jev"`; jev classifies a direct `--prompt` request to add request guidance | `--request-pattern` |
 | `request_pattern_threshold` | number from `0` to `1` (default `0.8`); a lower jev confidence adds no guidance | none |
+| `request_pattern_endpoint` | `http` or `https` URL without userinfo (default `https://api.typesafe.ai/v1/systemone`) | none |
+| `request_pattern_model` | printable ASCII without whitespace, at most 64 characters (default `jev-latest`) | none |
+| `request_pattern_timeout_secs` | integer from `1` to `60` (default `3`) | none |
 
 An explicit `stream = "on"` (from `--stream on`, a preset, or this key) also
 carries the `openai-compatible` provider's `chat_completions` transport as a
@@ -258,6 +261,49 @@ absent or `"off"` value, LM Studio, the `responses` API, and any run under a
 `usage_tariff` wallet or a provider-billed wallet (`run_budget`) all stay on the
 single non-streaming response. See
 [CLI reference](cli-reference.md) for the `--stream` flag.
+
+### Running System One locally
+
+The three `request_pattern_endpoint`, `request_pattern_model`, and
+`request_pattern_timeout_secs` keys point `--request-pattern jev` at a local or
+custom `/v1/systemone` server instead of the hosted TypeSafe API, with the
+defaults `https://api.typesafe.ai/v1/systemone`, `jev-latest`, and `3` seconds
+unchanged when unset. For example, `kev.serve --run jaredpalmer/kev-4b --port
+8009` and:
+
+```toml
+request_pattern = "jev"
+request_pattern_endpoint = "http://127.0.0.1:8009/v1/systemone"
+request_pattern_model = "kev-4b"
+request_pattern_timeout_secs = 5
+```
+
+The send side accepts a repo-style model id such as `jaredpalmer/kev-4b`, while
+the recorded response `model` stays a short identifier-only value. The server
+answers to `kev-latest`, `jev-latest`, or `kev-4b`, so prefer one of those
+aliases for `request_pattern_model`.
+
+Authentication is keyed to the endpoint. `JEV_API_KEY` is sent as
+`Authorization: Bearer` **only** to the default hosted endpoint
+(`api.typesafe.ai`), which stays fail-closed: with no key set, nothing is sent
+and the run falls back to `DEFAULT`. When `request_pattern_endpoint` names any
+other endpoint, the request carries **no** `Authorization` header even if
+`JEV_API_KEY` is set, so a rewritten `config.toml` cannot forward the key
+elsewhere. A local keyless server therefore needs no dummy `JEV_API_KEY`. An
+invalid value fails startup with the file, line, and key name only; the value is
+never echoed.
+
+A calibrated local System One model may report lower `confidence` than the
+hosted one. `Kev-4B` is temperature-calibrated and often answers a correct
+choice at `0.46`–`0.70`, below the default `request_pattern_threshold` of `0.8`,
+so the guidance is dropped. For such a model, lower the threshold to roughly
+`0.45`–`0.55`:
+
+```toml
+request_pattern_threshold = 0.5
+```
+
+The default stays `0.8`; set it to match the model you run.
 
 ```toml
 extension_root = "extensions"

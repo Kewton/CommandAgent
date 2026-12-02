@@ -15,6 +15,7 @@ pub mod profile_tool_schema;
 pub(crate) mod reasoning_replay;
 pub(crate) mod startup;
 pub mod streaming;
+pub mod systemone;
 pub mod usage_observation;
 pub mod xml_fallback;
 pub(crate) mod xml_repair;
