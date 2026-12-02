@@ -133,8 +133,12 @@ fn config_threshold(path: &Path, line_no: usize, key: &str, value: &str) -> Resu
 }
 
 /// A custom endpoint: an `http` or `https` URL with no userinfo. The diagnostic
-/// names the key only, never the value.
+/// names the key only, never the value. An authority that carries `@` is
+/// userinfo even when both halves are empty, so it is refused too.
 fn parse_endpoint(value: &str) -> Option<String> {
+    if authority_has_at(value) {
+        return None;
+    }
     let parsed = reqwest::Url::parse(value).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
@@ -143,6 +147,16 @@ fn parse_endpoint(value: &str) -> Option<String> {
         return None;
     }
     Some(value.to_string())
+}
+
+/// Whether the URL's authority (between `://` and the first `/`, `?`, or `#`)
+/// contains an `@`, which introduces userinfo even when it is empty.
+fn authority_has_at(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    rest[..end].contains('@')
 }
 
 /// A model id: printable ASCII with no whitespace, at most 64 characters. `/` is
@@ -162,8 +176,33 @@ fn parse_timeout_secs(value: &str) -> Option<u64> {
         .filter(|secs| (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(secs))
 }
 
+/// Parses a quoted string without expanding `${ENV}` references. These keys are
+/// taken literally so a key value can never be routed into an endpoint's query
+/// or a model id; a value that contains the reference syntax is refused by a
+/// fixed sentence that names the file, line and key only, never the value.
+fn parse_literal_string(path: &Path, line_no: usize, key: &str, value: &str) -> Result<String> {
+    let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        anyhow::bail!(
+            "{}:{} {key} expects a quoted string",
+            path.display(),
+            line_no
+        );
+    };
+    if inner.contains("${") {
+        anyhow::bail!(
+            "{}:{} {key} must not contain an environment reference",
+            path.display(),
+            line_no
+        );
+    }
+    Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
 fn config_endpoint(path: &Path, line_no: usize, key: &str, value: &str) -> Result<String> {
-    let value = config::parse_string_value(path, line_no, key, value)?;
+    let value = parse_literal_string(path, line_no, key, value)?;
     parse_endpoint(&value).ok_or_else(|| {
         anyhow::anyhow!(
             "{}:{} {key} expects an http or https URL without credentials",
@@ -174,7 +213,7 @@ fn config_endpoint(path: &Path, line_no: usize, key: &str, value: &str) -> Resul
 }
 
 fn config_model(path: &Path, line_no: usize, key: &str, value: &str) -> Result<String> {
-    let value = config::parse_string_value(path, line_no, key, value)?;
+    let value = parse_literal_string(path, line_no, key, value)?;
     parse_model(&value).ok_or_else(|| {
         anyhow::anyhow!(
             "{}:{} {key} expects printable ASCII without whitespace, at most 64 characters",

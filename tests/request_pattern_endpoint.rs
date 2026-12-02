@@ -431,3 +431,125 @@ fn a_timeout_falls_back_to_default() {
     assert_eq!(event["pattern"], "default");
     let _ = server.request();
 }
+
+/// An environment reference in the endpoint or model is refused at startup
+/// before any send, so a key can never be routed into a query or a model id.
+/// The mock records nothing, and the diagnostic never shows the resolved value.
+#[test]
+fn an_environment_reference_in_endpoint_or_model_is_refused_before_any_send() {
+    const NAME: &str = "an_environment_reference_in_endpoint_or_model_is_refused_before_any_send";
+    if !child() {
+        // The child gets a JEV_API_KEY and a QUERY_TOKEN that must not travel.
+        in_own_process_with(
+            NAME,
+            &[
+                ("JEV_API_KEY", CUSTOM_KEY),
+                ("QUERY_TOKEN", "synthetic-query-1201"),
+            ],
+        );
+        return;
+    }
+    for (line, leaked) in [
+        (
+            "request_pattern_endpoint = \"http://127.0.0.1:9/v1/systemone?k=${QUERY_TOKEN}\"\n"
+                .to_string(),
+            "synthetic-query-1201",
+        ),
+        (
+            "request_pattern_model = \"kev-${QUERY_TOKEN}\"\n".to_string(),
+            "synthetic-query-1201",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        write_config(root.path(), &line);
+        let error = JevClassifier::from_config(root.path())
+            .expect_err("an environment reference is a configuration error")
+            .to_string();
+        assert!(
+            error.contains("must not contain an environment reference"),
+            "{error}"
+        );
+        assert!(!error.contains(leaked), "{error}");
+        assert!(!error.contains(CUSTOM_KEY), "{error}");
+    }
+}
+
+fn in_own_process_with(test: &str, envs: &[(&str, &str)]) {
+    if child() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", test, "--nocapture"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("ISSUE_1201_CHILD", "1")
+        .current_dir(home.path());
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child {test} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Debug of the classifier hides the endpoint and model as well as the key.
+#[test]
+fn classifier_debug_hides_endpoint_and_model() {
+    let classifier = JevClassifier::new(
+        "http://127.0.0.1:9/v1/systemone?k=synthetic-debug-1201",
+        "synthetic-model-1201",
+        Duration::from_millis(10),
+    );
+    let debug = format!("{classifier:?}");
+    assert!(!debug.contains("synthetic-debug-1201"), "{debug}");
+    assert!(!debug.contains("synthetic-model-1201"), "{debug}");
+    assert!(!debug.contains("127.0.0.1:9"), "{debug}");
+    assert!(debug.contains("<configured>"), "{debug}");
+}
+
+/// A handler that accepts and then never answers, so the caller's token decides
+/// when the wait ends.
+fn start_silent_server() -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        // Hold the connection open until the client gives up.
+        std::thread::sleep(Duration::from_secs(5));
+    });
+    (url, handle)
+}
+
+/// A caller's cancel token stops a pending send with `Cancelled`.
+#[test]
+fn a_caller_cancel_token_stops_the_send_as_cancelled() {
+    use commandagent::providers::streaming::CancelToken;
+    use commandagent::providers::systemone::{ChoiceQuestion, SystemOneClient, SystemOneError};
+    use std::collections::BTreeMap;
+
+    let (url, handle) = start_silent_server();
+    let client = SystemOneClient::new(url, "kev-4b", Duration::from_secs(30), None);
+    let criteria: BTreeMap<String, Option<String>> = BTreeMap::from([("ANSWER".to_string(), None)]);
+    let question = ChoiceQuestion {
+        id: "work",
+        instructions: "classify",
+        criteria: &criteria,
+    };
+    let cancel = CancelToken::default();
+    let trigger = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        trigger.cancel();
+    });
+    let result = client.ask_choice_with_cancel("state", &question, &cancel);
+    canceller.join().unwrap();
+    assert_eq!(result, Err(SystemOneError::Cancelled));
+    let _ = handle.join();
+}

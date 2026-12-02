@@ -74,7 +74,8 @@ pub fn request_body(request: &str) -> Value {
 /// confidence outside `0..=1` is a parse failure; the label is not checked
 /// here, so an unknown label stays distinguishable.
 pub fn parse_response(body: &str) -> Result<Classification, ClassifyFailure> {
-    let answer = systemone::parse_choice_answer(body, QUESTION_ID).map_err(classify_failure)?;
+    let answer =
+        systemone::parse_choice_answer(body.as_bytes(), QUESTION_ID).map_err(classify_failure)?;
     Ok(Classification {
         pattern: RequestPattern::from_label(&answer.choice),
         confidence: answer.confidence,
@@ -91,10 +92,12 @@ pub struct JevClassifier {
 
 impl fmt::Debug for JevClassifier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The endpoint and model are configuration values that may carry a query
+        // or a synthetic id; Debug shows only that they are set, never the text.
         formatter
             .debug_struct("JevClassifier")
-            .field("endpoint", &self.endpoint)
-            .field("model", &self.model)
+            .field("endpoint", &"<configured>")
+            .field("model", &"<configured>")
             .field("timeout", &self.timeout)
             .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
             .finish()

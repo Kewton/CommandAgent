@@ -76,12 +76,19 @@ pub struct ChoiceAnswer {
     pub body_sha256: String,
 }
 
-/// Parses `answers.<id>.{choice, confidence}` from a raw body. A missing field, a
-/// non-finite confidence, or one outside `0..=1` is a parse failure. The label is
-/// not checked here. The response model is recorded only when it is a short
-/// identifier-shaped id; a repo-style id with `/` becomes `None`.
-pub fn parse_choice_answer(body: &str, question_id: &str) -> Result<ChoiceAnswer, SystemOneError> {
-    let value: Value = serde_json::from_str(body).map_err(|_| SystemOneError::Parse)?;
+/// Parses `answers.<id>.{choice, confidence}` from the raw response bytes. The
+/// body digest covers those bytes, before any decoding, so a byte the lossy
+/// decode rewrites is still counted. A missing field, a non-finite confidence,
+/// or one outside `0..=1` is a parse failure. The label is not checked here. The
+/// response model is recorded only when it is a short identifier-shaped id; a
+/// repo-style id with `/` becomes `None`.
+pub fn parse_choice_answer(body: &[u8], question_id: &str) -> Result<ChoiceAnswer, SystemOneError> {
+    let body_sha256 = format!("{:x}", Sha256::digest(body));
+    // The bytes are decoded lossily exactly as `reqwest::Response::text` does
+    // without its `charset` feature, so parsing rules are unchanged; only the
+    // digest now covers the raw bytes.
+    let text = String::from_utf8_lossy(body);
+    let value: Value = serde_json::from_str(&text).map_err(|_| SystemOneError::Parse)?;
     let answer = value
         .get("answers")
         .and_then(|answers| answers.get(question_id))
@@ -104,7 +111,7 @@ pub fn parse_choice_answer(body: &str, question_id: &str) -> Result<ChoiceAnswer
             .and_then(Value::as_str)
             .filter(|model| is_plain_model_id(model))
             .map(str::to_string),
-        body_sha256: format!("{:x}", Sha256::digest(body.as_bytes())),
+        body_sha256,
     })
 }
 
@@ -128,10 +135,12 @@ pub struct SystemOneClient {
 
 impl fmt::Debug for SystemOneClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The endpoint and model are configuration values that may carry a query
+        // or a synthetic id; Debug shows only that they are set, never the text.
         formatter
             .debug_struct("SystemOneClient")
-            .field("endpoint", &self.endpoint)
-            .field("model", &self.model)
+            .field("endpoint", &"<configured>")
+            .field("model", &"<configured>")
             .field("timeout", &self.timeout)
             .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -165,14 +174,27 @@ impl SystemOneClient {
         self.timeout
     }
 
-    /// Sends the question and parses the answer. A timeout is `Timeout`; a
-    /// cancelled wait is `Cancelled`; any other transport failure is `Http`.
+    /// Sends the question and parses the answer with a fresh, uncancelled token.
+    /// A timeout is `Timeout`; a cancelled wait is `Cancelled`; any other
+    /// transport failure is `Http`.
     pub fn ask_choice(
         &self,
         state: &str,
         question: &ChoiceQuestion<'_>,
     ) -> Result<ChoiceAnswer, SystemOneError> {
-        let call = HttpCall::new(&CancelToken::default()).map_err(|_| SystemOneError::Http)?;
+        self.ask_choice_with_cancel(state, question, &CancelToken::default())
+    }
+
+    /// Sends the question with the caller's cancel token, so a caller that owns
+    /// one can stop the wait. Dropping the in-flight request closes its socket,
+    /// and the wait returns `Cancelled`.
+    pub fn ask_choice_with_cancel(
+        &self,
+        state: &str,
+        question: &ChoiceQuestion<'_>,
+        cancel: &CancelToken,
+    ) -> Result<ChoiceAnswer, SystemOneError> {
+        let call = HttpCall::new(cancel).map_err(|_| SystemOneError::Http)?;
         let body = choice_body(state, &self.model, question);
         // The client is built inside the call's runtime, which its timers need.
         let response = call
@@ -194,11 +216,11 @@ impl SystemOneClient {
         if !response.status().is_success() {
             return Err(SystemOneError::Http);
         }
-        let text = call
-            .run(response.text())
+        let bytes = call
+            .run(response.bytes())
             .map_err(|_| SystemOneError::Cancelled)?
             .map_err(failure_from)?;
-        parse_choice_answer(&text, question.id)
+        parse_choice_answer(&bytes, question.id)
     }
 }
 

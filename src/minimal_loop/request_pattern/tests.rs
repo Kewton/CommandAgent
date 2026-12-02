@@ -668,3 +668,96 @@ fn systemone_model_predicate_allows_slashes_for_the_send_side_only() {
 fn default_threshold_stays_point_eight() {
     assert_eq!(DEFAULT_THRESHOLD, 0.8);
 }
+
+#[test]
+fn environment_references_are_refused_for_endpoint_and_model_without_echoing() {
+    for (line, key) in [
+        (
+            "request_pattern_endpoint = \"http://127.0.0.1:8009/v1/systemone?k=${SECRET_1201}\"",
+            "request_pattern_endpoint",
+        ),
+        (
+            "request_pattern_endpoint = \"${SECRET_1201}\"",
+            "request_pattern_endpoint",
+        ),
+        (
+            "request_pattern_model = \"${SECRET_1201}\"",
+            "request_pattern_model",
+        ),
+        (
+            "request_pattern_model = \"kev-${SECRET_1201}\"",
+            "request_pattern_model",
+        ),
+    ] {
+        // The reference is never expanded, so whether the variable exists is
+        // irrelevant; the value space never sees it. The integration test checks
+        // the same with the variable actually set, in a child process.
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), &format!("{line}\n"));
+        let error = super::systemone_target(dir.path())
+            .expect_err(line)
+            .to_string();
+        assert!(error.contains(key), "{line}: {error}");
+        assert!(error.contains(":1 "), "{line}: {error}");
+        assert!(!error.contains("synthetic-1201-value"), "{line}: {error}");
+    }
+}
+
+#[test]
+fn an_empty_userinfo_authority_is_refused() {
+    for value in [
+        "http://@127.0.0.1:8009/v1/systemone",
+        "http://:pw@127.0.0.1:8009/v1/systemone",
+        "http://user:@127.0.0.1:8009/v1/systemone",
+    ] {
+        assert!(super::parse_endpoint(value).is_none(), "{value}");
+    }
+    assert!(
+        super::parse_endpoint("http://127.0.0.1:8009/v1/systemone").is_some(),
+        "a plain authority is accepted"
+    );
+}
+
+#[test]
+fn classifier_debug_hides_endpoint_and_model_too() {
+    // A query-carrying endpoint and a synthetic model never appear in Debug.
+    let classifier = JevClassifier::new(
+        "http://127.0.0.1:9/v1/systemone?token=synthetic-1201-debug",
+        "synthetic-1201-model-value",
+        std::time::Duration::from_millis(10),
+    );
+    let debug = format!("{classifier:?}");
+    assert!(!debug.contains("synthetic-1201-debug"), "{debug}");
+    assert!(!debug.contains("synthetic-1201-model-value"), "{debug}");
+    assert!(!debug.contains("127.0.0.1:9"), "{debug}");
+    assert!(debug.contains("<configured>"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+}
+
+#[test]
+fn response_digest_covers_raw_bytes_including_invalid_utf8() {
+    use sha2::{Digest, Sha256};
+    // One invalid UTF-8 byte sits inside an unused string field, so the lossy
+    // string is still valid JSON but is not the bytes; the digest must cover
+    // the bytes, not the replacement character that decoding produced.
+    let mut body =
+        br#"{"unused":"","answers":{"work":{"choice":"ANSWER","confidence":0.9}}}"#.to_vec();
+    let marker = b"\"unused\":\"";
+    let at = body
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .unwrap()
+        + marker.len();
+    body.insert(at, 0x80);
+    let expected = format!("{:x}", Sha256::digest(&body));
+    let answer = crate::providers::systemone::parse_choice_answer(&body, "work").unwrap();
+    assert_eq!(answer.body_sha256, expected);
+    assert_eq!(answer.choice, "ANSWER");
+    // The same bytes through `parse_response` parse as before the digest change;
+    // only the coverage of the digest moved.
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(
+        parse_response(&text).unwrap().pattern,
+        Some(RequestPattern::Answer)
+    );
+}
