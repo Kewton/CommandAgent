@@ -618,8 +618,21 @@ fn a_dollar_escape_cannot_hide_an_environment_reference() {
     ]))
     .expect_err("an escaped environment reference is refused")
     .to_string();
-    assert!(error.contains("request_pattern_model"), "{error}");
-    assert!(!error.contains("SECRET_1201"), "{error}");
+    // The startup path canonicalizes the workspace; check only the body after
+    // the fixed `path:line ` prefix, so a random temporary path cannot fail it.
+    let prefix = format!(
+        "{}:1 ",
+        dir.path()
+            .canonicalize()
+            .unwrap()
+            .join(".commandagent/config.toml")
+            .display()
+    );
+    let body = error
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("diagnostic lacks the file:line prefix: {error}"));
+    assert!(body.contains("request_pattern_model"), "{body}");
+    assert!(!body.contains("SECRET_1201"), "{body}");
 }
 
 #[test]
@@ -695,12 +708,21 @@ fn an_environment_reference_in_endpoint_or_model_is_refused_before_any_send() {
         let error = JevClassifier::from_config(root.path())
             .expect_err("an environment reference is a configuration error")
             .to_string();
-        assert!(
-            error.contains("must not contain an environment reference"),
-            "{error}"
+        // `from_config` reads the path as given; check only the body after the
+        // fixed `path:line ` prefix, so a random temporary path cannot fail it.
+        let prefix = format!(
+            "{}:1 ",
+            root.path().join(".commandagent/config.toml").display()
         );
-        assert!(!error.contains(leaked), "{error}");
-        assert!(!error.contains(CUSTOM_KEY), "{error}");
+        let body = error
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{line}: {error}"));
+        assert!(
+            body.contains("must not contain an environment reference"),
+            "{body}"
+        );
+        assert!(!body.contains(leaked), "{body}");
+        assert!(!body.contains(CUSTOM_KEY), "{body}");
     }
 }
 
