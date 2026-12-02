@@ -612,13 +612,19 @@ fn invalid_systemone_values_fail_with_file_line_and_key_only() {
         let error = super::systemone_target(dir.path())
             .expect_err(&line)
             .to_string();
-        assert!(error.contains(key), "{line}: {error}");
-        assert!(error.contains(":1 "), "{line}: {error}");
-        assert!(
-            !error.contains("secret"),
-            "{line}: leaks the value: {error}"
+        // The leading `path:line ` is fixed; only the diagnostic body after it
+        // must not carry the value, so a random temporary path cannot fail the
+        // leak check.
+        let prefix = format!(
+            "{}:1 ",
+            dir.path().join(".commandagent/config.toml").display()
         );
-        assert!(!error.contains("pw"), "{line}: leaks the value: {error}");
+        let body = error
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{line}: diagnostic lacks the file:line prefix: {error}"));
+        assert!(body.contains(key), "{line}: {body}");
+        assert!(!body.contains("secret"), "{line}: leaks the value: {body}");
+        assert!(!body.contains("pw"), "{line}: leaks the value: {body}");
     }
 }
 
@@ -734,9 +740,15 @@ fn environment_references_are_refused_for_endpoint_and_model_without_echoing() {
         let error = super::systemone_target(dir.path())
             .expect_err(line)
             .to_string();
-        assert!(error.contains(key), "{line}: {error}");
-        assert!(error.contains(":1 "), "{line}: {error}");
-        assert!(!error.contains("synthetic-1201-value"), "{line}: {error}");
+        let prefix = format!(
+            "{}:1 ",
+            dir.path().join(".commandagent/config.toml").display()
+        );
+        let body = error
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{line}: {error}"));
+        assert!(body.contains(key), "{line}: {body}");
+        assert!(!body.contains("synthetic-1201-value"), "{line}: {body}");
     }
 }
 

@@ -388,9 +388,15 @@ fn invalid_config_fails_before_any_send_and_names_no_value() {
     let error = JevClassifier::from_config(root.path())
         .expect_err("an invalid endpoint is a configuration error")
         .to_string();
-    assert!(error.contains("request_pattern_endpoint"), "{error}");
-    assert!(error.contains(":1 "), "{error}");
-    assert!(!error.contains("leak-me"), "{error}");
+    let prefix = format!(
+        "{}:1 ",
+        root.path().join(".commandagent/config.toml").display()
+    );
+    let body = error
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("diagnostic lacks the file:line prefix: {error}"));
+    assert!(body.contains("request_pattern_endpoint"), "{body}");
+    assert!(!body.contains("leak-me"), "{body}");
 }
 
 /// The spellings the URL parser normalizes an empty userinfo out of are all
@@ -546,9 +552,21 @@ fn bad_systemone_values_are_refused_at_startup_under_any_mode() {
             ]))
             .expect_err(bad)
             .to_string();
-            assert!(error.contains(key), "{mode} {bad}: {error}");
-            assert!(error.contains(":2 "), "{mode} {bad}: {error}");
-            assert!(!error.contains("has space"), "{mode} {bad}: {error}");
+            // The startup path canonicalizes the workspace, so the prefix uses
+            // the canonical config path.
+            let prefix = format!(
+                "{}:2 ",
+                dir.path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(".commandagent/config.toml")
+                    .display()
+            );
+            let body = error
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("{mode} {bad}: {error}"));
+            assert!(body.contains(key), "{mode} {bad}: {body}");
+            assert!(!body.contains("has space"), "{mode} {bad}: {body}");
         }
         // Unspecified mode: only the bad key is set.
         let dir = tempfile::tempdir().unwrap();
