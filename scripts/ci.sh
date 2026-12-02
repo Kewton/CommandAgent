@@ -33,25 +33,39 @@ lines = [
     .read_text(encoding="utf-8", errors="replace")
     .splitlines()
 ]
+# Each `Running` line opens a target block that ends at the next `Running` line
+# (or the end of the log). The result is read inside that block only, so a
+# target whose own result line is missing cannot pass on the next target's
+# result.
+running = [
+    index
+    for index, line in enumerate(lines)
+    if re.match(r"\s*Running (unittests|tests/|benches/)", line)
+]
 problems = []
 for target in required:
     start = next(
         (
             index
-            for index, line in enumerate(lines)
-            if line.strip().startswith(f"Running tests/{target}.rs")
+            for index in running
+            if lines[index].strip().startswith(f"Running tests/{target}.rs")
         ),
         None,
     )
     if start is None:
         problems.append(f"{target}: no Running line in the --all-targets log")
         continue
+    end = next((index for index in running if index > start), len(lines))
     result = next(
-        (line.strip() for line in lines[start:] if line.strip().startswith("test result:")),
+        (
+            line.strip()
+            for line in lines[start + 1 : end]
+            if line.strip().startswith("test result:")
+        ),
         None,
     )
     if result is None:
-        problems.append(f"{target}: no test result line")
+        problems.append(f"{target}: no test result line before the next target")
         continue
     counts = re.search(r"test result: ok\. (\d+) passed; (\d+) failed;", result)
     if counts is None or int(counts.group(1)) < 1 or int(counts.group(2)) != 0:

@@ -596,29 +596,36 @@ a separate Issue.
 - Same machine (arm64 macOS, 28 CPUs), same toolchain (`rustc 1.94.0`, `cargo
   1.94.0`), same commit (`c411dbea`), dedicated worktree target dir from
   `.cargo/config.toml`, and every cargo invocation under `with-cargo-slot`.
-- `load15` (`sysctl -n vm.loadavg`, third field) gates each repetition: a run
-  starts and is accepted only when `load15 < 20` at both ends. One `after`
-  attempt was discarded because the machine's heavy-lock RSS cap (12288 MB)
-  stopped the process tree at 12295 MB; it was retried and is not counted.
+- `load1` gates each repetition. `sysctl -n vm.loadavg` prints
+  `{ load1 load5 load15 }` on macOS, so the harness read field 2, which is the
+  1-minute average, and a run is accepted only when `load1 < 20` at both ends.
+  (The earlier revision of this note mislabelled that field `load15`; the
+  threshold and the accepted samples are unchanged, only the name was wrong.)
 - The local change is confined to the region between `cargo test --all-targets`
   and the next step, so both arms were measured on that region alone (3 accepted
   runs each), not on a full `bash scripts/ci.sh` that would repeat ~12 minutes of
   identical work per run. `before` runs the three duplicate invocations under
-  the slot; `after` runs the log check.
+  the slot. `after` runs only the checker against a saved log: it does **not**
+  include `mktemp` and the `tee` that `scripts/ci.sh` uses to capture the log, so
+  the after figure is a lower bound on that step's cost.
+- One `after` attempt was discarded because the machine's heavy-lock RSS cap
+  (12288 MB) stopped a cargo process tree at 12295 MB; it was retried and is not
+  counted.
 
-| arm | run | start load15 | end load15 | wall |
+| arm | run | start load1 | end load1 | wall |
 | --- | ---: | ---: | ---: | ---: |
 | before (3 duplicate cargo test runs) | 1 | 9.72 | 9.11 | 29.178 s |
 | before | 2 | 9.02 | 8.96 | 29.189 s |
 | before | 3 | 8.64 | 8.96 | 29.185 s |
-| after (all-targets log check) | 1 | 9.04 | 9.04 | 0.282 s |
+| after (checker on a saved log) | 1 | 9.04 | 9.04 | 0.282 s |
 | after | 2 | 9.12 | 9.12 | 0.295 s |
 | after | 3 | 9.11 | 9.11 | 0.285 s |
 
-Median: `29.185 s` before, `0.285 s` after; the removed region costs every
-`ci.yml` run ~29 s (and cost every `acceptance` run the same, on top of its own
-`bash scripts/ci.sh`). Raw samples and the extracted checker are under the
-gitignored `target/perf-measure/`.
+Median: `29.185 s` before, `0.285 s` after. This is the **local interval delta**
+— the removed three cargo test invocations versus the log check — not a full
+`scripts/ci.sh` or GitHub wall-clock comparison. GitHub's saving is stated
+separately below and is not yet measured. Raw samples and the extracted checker
+are under the gitignored `target/perf-measure/`.
 
 ### Test coverage is unchanged
 
@@ -639,17 +646,26 @@ guarantee at no cost. No test, assertion, `#[ignore]`, or lint level changed.
 
 ### The log check fails closed
 
-The extracted checker was run against the real log and against two mutations of
-it (verification two-point):
+Each `Running` line opens a block that ends at the next `Running` line (or the
+end of the log), and the checker reads the result only inside that block, so a
+target whose own result is missing cannot borrow the next target's result. The
+extracted checker was run against the real log and against mutations of it:
 
 | input | exit | message |
 | --- | ---: | --- |
 | real all-targets log | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
 | `conformance` `Running` line removed | 1 | `conformance: no Running line in the --all-targets log` |
 | `conformance` result changed to `FAILED. ... 2 failed` | 1 | `conformance: test result: FAILED. 18 passed; 2 failed; ...` |
+| only `conformance`'s own result line deleted (its next block is `corpus_regression`) | 1 | `conformance: no test result line before the next target` |
+| `conformance` last in the log and its result line deleted (no following `Running`) | 1 | `conformance: no test result line before the next target` |
 
-So a target that stops being built or run, or that fails, fails `scripts/ci.sh`
-instead of passing as a silent gap.
+The fourth row is the case the earlier revision missed: it scanned from the
+`Running` line to the first `test result:` anywhere after it, so deleting only
+`conformance`'s result made it read `corpus_regression`'s result and report
+`all-targets log ran and passed` (exit 0). The bounded lookup reads a result
+only inside the target's own block, so the same log now exits 1. A target that
+stops being built or run, that fails, or that loses its own result line fails
+`scripts/ci.sh` instead of passing as a silent gap.
 
 ### Honest-failure equivalence
 
@@ -667,23 +683,34 @@ each gate still fails with `error: unused variable: issue1207_unused`:
 
 ### GitHub runner minutes
 
-Baseline from `gh run view --json jobs` on `develop` pushes (job wall clock,
-`startedAt` to `completedAt`):
+Baseline read with `gh run view --json jobs` and taken as `completedAt` minus
+`startedAt`. Comparison run: `c411dbea`, attempt 1 of both workflows, on a
+`develop` push (`CI` run `46903618578`, `acceptance` run `46903618311`):
 
-| run | commit | workflow | job | wall |
+| workflow | job | started | completed | wall |
 | --- | --- | --- | --- | ---: |
-| `46903618578` | `c411dbea` | CI | CommandAgent Test and Guardrails | 1225 s (20m25s) |
-| `46903618311` | `c411dbea` | acceptance | acceptance | 1024 s (17m04s) |
-| `46904155398` | `e418ce21` | CI | CommandAgent Test and Guardrails | 926 s (15m26s) |
-| `46904155629` | `e418ce21` | acceptance | acceptance | 1142 s (19m02s) |
+| CI | CommandAgent Test and Guardrails | 14:31:42 | 14:46:46 | 904 s |
+| acceptance | acceptance | 14:31:42 | 14:50:49 | 1147 s |
 
-The second pair is a cross-check on a different commit, not the baseline:
-`e418ce21` is an older merge than `c411dbea`, and the acceptance job varies with
-cache warmth (19m02s vs 17m04s). Inside the `c411dbea` acceptance job, the
-`Repository acceptance suite` step (the duplicate `bash scripts/ci.sh`) ran
-983 s (16m23s) of the 1024 s job; `scrub changed files` is the only remaining
-work. Dropping that step and the duplicate re-runs removes the whole acceptance
-Rust build/test time (~16 min per PR and per `develop` push, on top of the `CI`
-job's ~29 s from the re-run removal). The "after" GitHub number is not recorded
-here: it needs a run on a pushed branch, which this worker does not do. The PM
-records it in the PR body once the branch is pushed.
+Inside the acceptance job, `Repository acceptance suite` (the duplicate
+`bash scripts/ci.sh`) ran 14:32:21 to 14:50:39, or **1098 s** of the 1147 s job;
+`scrub changed files` is the only remaining work.
+
+These values differ from the figures quoted in the Issue body
+(`guardrails 20m52s`, `acceptance 15m24s`). That summary was not this run: the
+numbers above are the attempt-1 job clocks for `c411dbea`, and they are what this
+Issue's before/after comparison uses.
+
+`e418ce21` is a **descendant** of `c411dbea` (two merges later: `898bce4a` then
+`e418ce21`), so its runs are newer, not older. They were read only to check that
+the pattern holds and are not the baseline: on `e418ce21`, `CI` run
+`46904155398` took 926 s and `acceptance` run `46904155629` took 1142 s, with
+`Repository acceptance suite` 14:34:58 to 14:53:17 (1099 s). That the acceptance
+job is the same size on a later commit supports the ~18-minute baseline.
+
+The after numbers are **not measured yet**. The GitHub CI and acceptance times
+for this branch, and the test total from `ci.yml`'s log, are to be recorded once
+the branch's PR CI finishes. Dropping the duplicate `bash scripts/ci.sh` removes
+the acceptance job's whole Rust build/test time (the 1098 s suite step) and the
+re-run removal removes the local interval delta measured above; the remaining
+acceptance job will be only `scrub changed files`.
