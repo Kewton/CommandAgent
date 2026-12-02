@@ -33,7 +33,8 @@ def make_worktree(
     cargo_config: bool = True,
     worker_skill: bool = True,
     wrapper: str | None = None,
-    cargo_executable: str | None = None,
+    root_executable: str | None = None,
+    cargo_file: str | None = None,
     name: str = "CommandAgent-issue-1069-case",
 ) -> Path:
     worktree = base / name
@@ -51,10 +52,14 @@ def make_worktree(
         if wrapper is not None:
             lines.append(f'rustc-wrapper = "{wrapper}"')
         config.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        if cargo_executable is not None:
-            executable = config.parent / cargo_executable
+        if root_executable is not None:
+            executable = worktree / root_executable
             executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             executable.chmod(0o755)
+        if cargo_file is not None:
+            non_executable = config.parent / cargo_file
+            non_executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_executable.chmod(0o644)
     subprocess.run(["git", "init", "-q", str(worktree)], check=True)
     run_git(worktree, "config", "user.email", "worker@example.invalid")
     run_git(worktree, "config", "user.name", "Worker")
@@ -216,11 +221,11 @@ def test_configured_wrapper_that_is_missing_is_reported_without_failing(
     assert "rustc-wrapper: issue1205-missing-wrapper (not found)" in result.stderr
 
 
-def test_relative_wrapper_is_resolved_from_the_cargo_config_dir(
+def test_relative_wrapper_is_resolved_from_the_worktree_root(
     tmp_path: Path, env: dict[str, str]
 ) -> None:
     worktree = make_worktree(
-        tmp_path, wrapper="./fake-wrapper", cargo_executable="fake-wrapper"
+        tmp_path, wrapper="./fake-wrapper", root_executable="fake-wrapper"
     )
 
     result = run_script(worktree, env)
@@ -228,6 +233,26 @@ def test_relative_wrapper_is_resolved_from_the_cargo_config_dir(
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert "rustc-wrapper: ./fake-wrapper (found)" in result.stderr
+
+
+def test_relative_wrapper_at_the_root_wins_over_a_cargo_dir_file(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    # The same name exists in the worktree root (executable) and in .cargo/
+    # (not executable). The config-relative base is the root, so the wrapper is
+    # found; a .cargo/-relative base would report it as not found.
+    worktree = make_worktree(
+        tmp_path,
+        wrapper="./shared-wrapper",
+        root_executable="shared-wrapper",
+        cargo_file="shared-wrapper",
+    )
+
+    result = run_script(worktree, env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert "rustc-wrapper: ./shared-wrapper (found)" in result.stderr
 
 
 def test_relative_wrapper_path_that_is_missing_is_not_found(

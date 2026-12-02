@@ -147,20 +147,22 @@ def report(message):
     print("rustc-wrapper: " + message, file=sys.stderr)
 
 
-def wrapper_is_available(wrapper, config):
+def wrapper_is_available(wrapper, worktree):
     if os.sep in wrapper or (os.altsep and os.altsep in wrapper):
         if os.path.isabs(wrapper):
             candidate = wrapper
         else:
-            # Cargo resolves config-relative paths from the config file's
-            # parent directory, not from the process working directory.
-            candidate = os.path.join(os.path.dirname(os.path.abspath(config)), wrapper)
+            # Cargo resolves config-relative paths from the worktree root
+            # (the parent of the .cargo directory), not from the process
+            # working directory or the .cargo directory itself.
+            candidate = os.path.join(worktree, wrapper)
         return os.path.isfile(candidate) and os.access(candidate, os.X_OK)
     return shutil.which(wrapper) is not None
 
 
 try:
-    config = os.path.join(sys.argv[1], ".cargo", "config.toml")
+    worktree = os.path.abspath(sys.argv[1])
+    config = os.path.join(worktree, ".cargo", "config.toml")
     with open(config, "rb") as handle:
         document = tomllib.load(handle)
     build = document.get("build")
@@ -168,7 +170,7 @@ try:
     if not isinstance(wrapper, str) or not wrapper:
         report("not configured")
     else:
-        state = "found" if wrapper_is_available(wrapper, config) else "not found"
+        state = "found" if wrapper_is_available(wrapper, worktree) else "not found"
         report(wrapper + " (" + state + ")")
 except Exception:
     # Reporting only: any failure here must not hide the three checks below.

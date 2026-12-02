@@ -248,24 +248,37 @@ apply, and authority in harness section 2 is unchanged.
     `cargo test` in a checkout without it stays zero-config and unchanged. The
     user, not the worker, installs it and edits the machine config; a worker
     only documents and reports it. A `rustc-wrapper` that names a missing
-    `sccache` fails every cargo run, so the wrapper is written per worktree
-    only while `command -v sccache` still succeeds and is never baked into a
-    template that is copied to every worktree.
+    command fails every cargo run, so the wrapper is never baked into the
+    shared `/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml` template; it is
+    generated into each worktree at creation, only while it can work.
+    - **Opt-in conditions (defined here only; `docs/dev/perf-notes.md` points
+      to this bullet and does not restate them).** A worktree gets
+      `rustc-wrapper = "sccache"` when `command -v sccache` succeeds at
+      creation **and** `SCCACHE_WRAPPER` is not `off`. It is generated
+      wrapper-free when `command -v sccache` fails **or** `SCCACHE_WRAPPER=off`.
+      The generator removes any existing `rustc-wrapper` line first, so a
+      re-run can neither leave nor re-add a stale wrapper.
     - Install `sccache` (`cargo install sccache` or a package manager) and
       confirm `command -v sccache` succeeds.
-    - Generate `rustc-wrapper = "sccache"` into each worktree's
-      `.cargo/config.toml` at creation time, **only when `command -v sccache`
-      succeeds at that moment**. Add the key inside the existing `[build]`
-      table (the same one that holds `target-dir`); do not emit a second
-      `[build]` header, which is a TOML duplicate-table error. The
-      `install-worktree-config` generator does the check on every invocation
-      so a worktree created on a host without `sccache` never receives a
-      wrapper; the static
-      `/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml` template stays
-      wrapper-free.
+    - The user adds per-worktree generation to their own
+      `/Volumes/SSD_NX/tmp/heavy-lock/install-worktree-config`; that file is
+      outside the repository and the worker does not edit it. After the
+      existing `target-dir` insertion, insert the key inside the same
+      `[build]` table — never a second `[build]` header, which is a TOML
+      duplicate-table error:
+
+      ```bash
+      # Removing first makes a re-run idempotent and lets the opt-out leave
+      # no stale key behind.
+      sed -i '' '/^rustc-wrapper = /d' "$W/.cargo/config.toml"
+      if [ "${SCCACHE_WRAPPER:-on}" != "off" ] && command -v sccache >/dev/null 2>&1; then
+        sed -i '' '/^target-dir = /a\
+      rustc-wrapper = "sccache"' "$W/.cargo/config.toml"
+      fi
+      ```
     - Bound the shared cache on the SSD so it never fills the internal disk.
       These values are harmless when `sccache` is absent, so they may stay in
-      the template's `[env]` table:
+      the shared template's `[env]` table:
 
       ```toml
       [env]
@@ -279,7 +292,7 @@ apply, and authority in harness section 2 is unchanged.
       `[env]` alone for a manual start (see the start procedure below).
     - `CARGO_INCREMENTAL` interaction: `sccache` does not cache incrementally
       compiled crates, and an explicit `CARGO_INCREMENTAL=1` can make the
-      current `sccache` wrapper fail. Keep the base config's
+      current `sccache` wrapper fail. Keep the shared config's
       `incremental = false` (or export `CARGO_INCREMENTAL=0`) for every
       cacheable build.
     - `cargo-zigbuild` compatibility: `rustc-wrapper` lives in the same
@@ -306,18 +319,18 @@ apply, and authority in harness section 2 is unchanged.
       the `[env]` value, so unset it or make it match. `sccache --show-stats`
       must show `Cache location` under `/Volumes/SSD_NX/tmp/sccache` and
       `Max cache size` at 20 GiB; otherwise the wrong server is running.
-    - Disable the wrapper on an existing worktree by removing the
-      `rustc-wrapper` key from that worktree's `.cargo/config.toml` `[build]`
-      table (or reinstall the config from a wrapper-free template), then
-      confirm `scripts/check-issue-worktree.sh <worktree>` reports
+    - Disable the wrapper on an existing worktree by regenerating its config
+      with the opt-out, which removes the key and stops a later re-add:
+      `SCCACHE_WRAPPER=off install-worktree-config <worktree>`. Then confirm
+      `scripts/check-issue-worktree.sh <worktree>` reports
       `rustc-wrapper: not configured`. Do not add a second `[build]` header to
       remove it.
     - `scripts/check-issue-worktree.sh <worktree>` reports the configured
       wrapper on stderr: `<name> (found|not found)`. A bare command name is
       resolved through `PATH`; a value that contains a path separator is
-      resolved relative to the `.cargo/config.toml` directory, as Cargo
-      resolves config-relative paths. The report is informational and never
-      changes the check's exit code.
+      resolved relative to the worktree root (the parent of the `.cargo`
+      directory), as Cargo resolves config-relative paths. The report is
+      informational and never changes the check's exit code.
 - When testing a mutant in a copy of the tree, run cargo from inside the copy,
   never with `--manifest-path` from the worktree (#976, 2026-11-06).
 - Docker: remove each check image after its run and prune the build cache
