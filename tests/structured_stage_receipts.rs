@@ -195,6 +195,31 @@ fn stage_schema(inputs: &[&str]) -> Value {
     })
 }
 
+/// `stage_schema`, and a free `note` a call's arguments can carry (Issue #1182: a registered secret
+/// value in the bytes the digest covers, with the call still accepted).
+fn stage_schema_with_note(inputs: &[&str]) -> Value {
+    json!({
+        "protocol": "profile-tool.schema/v1",
+        "root": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "expected_revision"],
+            "properties": {
+                "mode": {"type": "string", "enum": ["good", "bad"]},
+                "expected_revision": {"type": "string"},
+                "note": {"type": "string"},
+            },
+        },
+        "inputs": inputs,
+    })
+}
+
+/// A process that reads its request and prints `secret`, so a call's output carries a registered
+/// value and the run ends with `ended_by_secret_value`.
+fn secret_output_script(secret: &str) -> String {
+    format!("IFS= read -r request\nprintf '%s' '{secret}'\n")
+}
+
 struct Env {
     _workspace: tempfile::TempDir,
     _evidence: tempfile::TempDir,
@@ -250,11 +275,21 @@ impl Env {
     }
 
     fn write_tool(&self, tool: (&str, &str, &str), schema: &Value, stage: Option<Value>) {
+        self.write_tool_with_script(tool, schema, stage, &tool_script());
+    }
+
+    fn write_tool_with_script(
+        &self,
+        tool: (&str, &str, &str),
+        schema: &Value,
+        stage: Option<Value>,
+        body: &str,
+    ) {
         let (tool_id, name, output) = tool;
         let directory = self.tools.join(tool_id);
         std::fs::create_dir_all(&directory).unwrap();
         let script = directory.join("tool.sh");
-        std::fs::write(&script, tool_script()).unwrap();
+        std::fs::write(&script, body).unwrap();
         let shell = std::fs::canonicalize(if cfg!(target_os = "macos") {
             "/bin/bash"
         } else {
@@ -312,6 +347,37 @@ impl Env {
             (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
             &stage_schema(&[UPPER_OUTPUT, FIXED_INPUT]),
             floor,
+        );
+    }
+
+    /// The walk, with a schema that also takes a free `note`, so a call's arguments can carry a
+    /// registered secret value (Issue #1182).
+    fn write_walk_tools_with_note(&self, floor: Option<Value>) {
+        self.write_tool(
+            (UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT),
+            &stage_schema_with_note(&[FIXED_INPUT]),
+            floor.clone(),
+        );
+        self.write_tool(
+            (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
+            &stage_schema_with_note(&[UPPER_OUTPUT, FIXED_INPUT]),
+            floor,
+        );
+    }
+
+    /// The walk with a `note`, and the lower tool's process printing `secret` to its output
+    /// (Issue #1182). The note keeps the lower call's arguments apart from the upper call's.
+    fn write_walk_tools_with_secret_output(&self, secret: &str, floor: Option<Value>) {
+        self.write_tool(
+            (UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT),
+            &stage_schema_with_note(&[FIXED_INPUT]),
+            floor.clone(),
+        );
+        self.write_tool_with_script(
+            (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
+            &stage_schema_with_note(&[UPPER_OUTPUT, FIXED_INPUT]),
+            floor,
+            &secret_output_script(secret),
         );
     }
 
@@ -2167,6 +2233,7 @@ mod with_the_strict_isolation {
     use commandagent::planner::step_plan::{PlanStep, StepPlan};
     use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan};
     use commandagent::providers::client_from_config;
+    use commandagent::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
     use commandagent::state::SessionSnapshot;
     use commandagent::tools::os_sandbox::{
         SandboxAvailability, SandboxMode, SandboxPolicy, install_for_test, reset_for_test,
@@ -2282,6 +2349,33 @@ mod with_the_strict_isolation {
         }}]})
         .to_string()
     }
+
+    /// A call whose arguments are whatever the test needs, not just a mode and a revision.
+    fn raw_tool_reply(name: &str, arguments: &Value) -> String {
+        json!({"choices": [{"message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-0",
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()},
+            }],
+        }}]})
+        .to_string()
+    }
+
+    /// The bytes `arguments_sha256` covers for these arguments: the revision is removed first, as
+    /// the host does (`arguments_without_revision`).
+    fn asked_bytes(arguments: &Value) -> Vec<u8> {
+        let mut asked = arguments.clone();
+        if let Some(fields) = asked.as_object_mut() {
+            fields.remove("expected_revision");
+        }
+        serde_json::to_vec(&asked).unwrap()
+    }
+
+    /// A registered secret value that is not a real credential (Issue #1182).
+    const SECRET_VALUE: &str = "fake-dummy-credential-1182-not-a-real-key";
 
     fn read_reply(path: &str) -> String {
         json!({"choices": [{"message": {
@@ -2613,6 +2707,251 @@ mod with_the_strict_isolation {
             sealed_arguments_sha256(&directory, "lower"),
             None,
             "the call whose file could not be written is not sealed"
+        );
+    }
+
+    /// What the host answered to the last call, as the text the model reads (a schema refusal is
+    /// not always an object).
+    fn last_tool_answer_text(body: &Value) -> String {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .and_then(|message| message["content"].as_str())
+            .unwrap_or_else(|| panic!("no tool answer: {body}"))
+            .to_string()
+    }
+
+    /// The sealed digest of `stage`, and that its kept file is exactly the bytes it covers. Every
+    /// file under `arguments/` is returned too, so a test can say what else is there.
+    fn kept_for(directory: &std::path::Path, stage: &str, asked: &Value) -> Vec<(String, Vec<u8>)> {
+        let sealed = sealed_arguments_sha256(directory, stage)
+            .unwrap_or_else(|| panic!("{stage} is sealed"));
+        let bytes = asked_bytes(asked);
+        assert_eq!(
+            super::sha256(&bytes),
+            sealed,
+            "{stage}: the digest covers these bytes"
+        );
+        let files = argument_files(directory);
+        let kept = files
+            .iter()
+            .find(|(name, _)| name == &sealed)
+            .unwrap_or_else(|| panic!("{stage}: no file for its seal: {files:?}"));
+        assert_eq!(kept.1, bytes, "{stage}: the file holds the exact bytes");
+        files
+    }
+
+    /// No file under `arguments/` is named by `asked`'s digest or holds its bytes.
+    fn assert_not_kept(directory: &std::path::Path, asked: &Value, label: &str) {
+        let bytes = asked_bytes(asked);
+        let digest = super::sha256(&bytes);
+        for (name, content) in argument_files(directory) {
+            assert_ne!(name, digest, "{label}: a file is named by its digest");
+            assert_ne!(content, bytes, "{label}: a file holds its bytes");
+        }
+    }
+
+    /// The upper stage's answer names the lower stage's revision; `asked` is sent on it.
+    fn on_lower_revision(body: &Value, asked: &Value) -> String {
+        let answer = last_tool_answer(body);
+        let revision = answer["stage"]["downstream"][0]["revision"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no revision below: {answer}"))
+            .to_string();
+        let mut asked = asked.clone();
+        asked["expected_revision"] = json!(revision);
+        raw_tool_reply(LOWER_TOOL, &asked)
+    }
+
+    /// A run with `SECRET_VALUE` registered for this workspace, ended the same way `run` ends.
+    fn run_with_secret(
+        env: &Env,
+        prompt: &str,
+        responder: Responder,
+    ) -> (Vec<Value>, Result<(), String>) {
+        let http = FakeHttp::start(responder);
+        let config = config(env, WALK_PROFILE, &http.url);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECRET_VALUE)
+            .unwrap();
+        install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        let mut client = client_from_config(&config, false).unwrap();
+        let result = run_session_with_outcome_with_ui(
+            client.as_mut(),
+            &mut SessionSnapshot::new(),
+            prompt,
+            &[],
+            &config,
+            &NOOP_UI,
+        )
+        .map(|_| ())
+        .map_err(|error| format!("{error:#}"));
+        let requests = http.finish();
+        reset_scopes_for_tests();
+        (requests, result)
+    }
+
+    /// Issue #1182 (1): a call the schema refuses is answered as data and runs nothing, and none
+    /// of its bytes reach `arguments/`. The corrected call after it seals, and only it is kept.
+    #[test]
+    fn a_schema_refused_call_writes_no_argument_file() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_note(Some(floor()));
+        install_sandbox(&env);
+        let refused =
+            json!({"mode": "other", "note": "refused-1182", "expected_revision": "initial"});
+        let sealed = json!({"mode": "good", "note": "sealed-1182", "expected_revision": "initial"});
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let seen = answers.clone();
+        let (refused_reply, sealed_reply) = (refused.clone(), sealed.clone());
+        let responder: Responder = Arc::new(move |index, body| {
+            if index > 1 {
+                seen.lock().unwrap().push(last_tool_answer_text(body));
+            }
+            match index {
+                1 => raw_tool_reply(UPPER_TOOL, &refused_reply),
+                2 => raw_tool_reply(UPPER_TOOL, &sealed_reply),
+                _ => text_reply("done"),
+            }
+        });
+        let (requests, _) = run(&env, WALK_PROFILE, responder);
+        reset_for_test();
+        assert!(requests.len() >= 3, "{}", requests.len());
+
+        let answers = answers.lock().unwrap();
+        assert!(
+            answers[0].contains("schema_violation"),
+            "the first call is refused by the schema: {}",
+            answers[0]
+        );
+        assert!(answers[1].contains("sealed"), "{}", answers[1]);
+        let directory = ledger_directory(&env);
+        let files = kept_for(&directory, "upper", &sealed);
+        assert_eq!(files.len(), 1, "only the sealed call is kept: {files:?}");
+        assert_not_kept(&directory, &refused, "the schema-refused call");
+    }
+
+    /// Issue #1182 (2): calls that do not commit are not kept. One asks below a stage that has
+    /// not sealed and is answered without a process; one fails its check, and the run ends on it
+    /// with no commit after it. Only the upper stage's sealed call is under `arguments/`.
+    #[test]
+    fn an_uncommitted_call_writes_no_argument_file() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_note(Some(floor()));
+        install_sandbox(&env);
+        let sealed = json!({"mode": "good", "note": "sealed-1182", "expected_revision": "initial"});
+        let early = json!({"mode": "good", "note": "early-1182", "expected_revision": "initial"});
+        let failed = json!({"mode": "bad", "note": "failed-1182", "expected_revision": "initial"});
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let seen = answers.clone();
+        let (sealed_reply, early_reply, failed_reply) =
+            (sealed.clone(), early.clone(), failed.clone());
+        let responder: Responder = Arc::new(move |index, body| {
+            if index > 1 {
+                seen.lock().unwrap().push(last_tool_answer(body));
+            }
+            match index {
+                1 => raw_tool_reply(LOWER_TOOL, &early_reply),
+                2 => raw_tool_reply(UPPER_TOOL, &sealed_reply),
+                3 => on_lower_revision(body, &failed_reply),
+                _ => text_reply("done"),
+            }
+        });
+        let (requests, _) = run(&env, WALK_PROFILE, responder);
+        reset_for_test();
+        assert!(requests.len() >= 4, "{}", requests.len());
+
+        let answers = answers.lock().unwrap();
+        assert_ne!(answers[0]["stage"]["status"], "sealed", "{}", answers[0]);
+        assert_ne!(answers[0]["status"], "sealed", "{}", answers[0]);
+        assert_eq!(answers[1]["stage"]["status"], "sealed", "{}", answers[1]);
+        assert_eq!(answers[2]["status"], "resubmit", "{}", answers[2]);
+        let directory = ledger_directory(&env);
+        assert_eq!(sealed_arguments_sha256(&directory, "lower"), None);
+        let files = kept_for(&directory, "upper", &sealed);
+        assert_eq!(files.len(), 1, "only the sealed call is kept: {files:?}");
+        assert_not_kept(&directory, &early, "the call below an unsealed stage");
+        // The revision is not in the bytes the digest covers, so any spelling of it names them.
+        assert_not_kept(&directory, &failed, "the call the run ended on");
+    }
+
+    /// Issue #1182 (3): a registered secret value in a process's output ends the run with
+    /// `ended_by_secret_value`, and the call it ended on is not kept. The upper stage sealed
+    /// before it and is the only file, and no file holds the secret.
+    #[test]
+    fn a_call_that_ends_on_a_secret_value_writes_no_argument_file() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_secret_output(SECRET_VALUE, Some(floor()));
+        install_sandbox(&env);
+        let sealed = json!({"mode": "good", "note": "sealed-1182", "expected_revision": "initial"});
+        let ended = json!({"mode": "good", "note": "ended-1182", "expected_revision": "initial"});
+        let (sealed_reply, ended_reply) = (sealed.clone(), ended.clone());
+        let responder: Responder = Arc::new(move |index, body| match index {
+            1 => raw_tool_reply(UPPER_TOOL, &sealed_reply),
+            2 => on_lower_revision(body, &ended_reply),
+            _ => text_reply("done"),
+        });
+        let (_, result) = run_with_secret(&env, "Submit both stages.", responder);
+        reset_for_test();
+        let error = result.expect_err("a secret value in an output ends the run");
+        assert!(error.contains("secret_value"), "{error}");
+
+        let directory = ledger_directory(&env);
+        assert_eq!(sealed_arguments_sha256(&directory, "lower"), None);
+        let files = kept_for(&directory, "upper", &sealed);
+        assert_eq!(files.len(), 1, "only the sealed call is kept: {files:?}");
+        assert_not_kept(&directory, &ended, "the call that ended on a secret");
+        for (_, content) in &files {
+            assert!(
+                !String::from_utf8_lossy(content).contains(SECRET_VALUE),
+                "a secret value reached an argument file"
+            );
+        }
+    }
+
+    /// Issue #1182: a call whose arguments carry a registered secret value still seals through a
+    /// real run, and its file holds only the digest and the `withheld` mark, never the bytes.
+    #[test]
+    fn a_sealed_call_with_a_secret_argument_keeps_only_the_withheld_mark() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools_with_note(Some(floor()));
+        install_sandbox(&env);
+        let asked = json!({"mode": "good", "note": SECRET_VALUE, "expected_revision": "initial"});
+        let reply = asked.clone();
+        let responder: Responder = Arc::new(move |index, _| match index {
+            1 => raw_tool_reply(UPPER_TOOL, &reply),
+            _ => text_reply("done"),
+        });
+        let _ = run_with_secret(&env, "Submit the upper stage.", responder);
+        reset_for_test();
+
+        let directory = ledger_directory(&env);
+        let sealed = sealed_arguments_sha256(&directory, "upper").expect("upper is sealed");
+        let bytes = asked_bytes(&asked);
+        assert_eq!(
+            super::sha256(&bytes),
+            sealed,
+            "the digest covers the asked bytes"
+        );
+        let files = argument_files(&directory);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let (name, content) = &files[0];
+        assert_eq!(name, &sealed, "the mark is named by the sealed digest");
+        let record: Value = serde_json::from_slice(content).unwrap();
+        assert_eq!(record["arguments_sha256"], sealed.as_str());
+        assert_eq!(record["withheld"], true);
+        assert_ne!(content, &bytes, "only the mark is kept, not the bytes");
+        assert!(
+            !String::from_utf8_lossy(content).contains(SECRET_VALUE),
+            "a secret value reached an argument file"
         );
     }
 
