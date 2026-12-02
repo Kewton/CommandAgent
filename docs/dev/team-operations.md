@@ -39,6 +39,21 @@ Lessons and procedures that every session must follow belong here.
   worker (2026-10-16; the model was replaced on 2026-11-18, 「Codexのモデルを
   gpt6.2-sol highに変えてください」, and was Codex `gpt-6.1-Sol` medium before).
   Antigravity is never used (harness section 1).
+- **Fallback worker: Claude Code in the same worktree** (2026-12-02). When
+  Command Code cannot carry an Issue, switch that Issue worktree to a Claude
+  Code worker and finish there, keeping the same worktree, branch, task
+  contract and uncommitted work. This is an exception to the Command Code
+  default, not a new lane; the objective triggers and the switch steps are in
+  section 2a and harness section 3d. Codex `gpt-6.2-sol` high (2026-11-18)
+  stays the heavier authorized fallback. Antigravity is never used.
+- **Fast Track keeps a per-merge CI floor** (2026-12-02). The Fast Track lane
+  may skip the reviewer's pre-dispatch investigation and batch the integrated
+  verification, but every merge still needs its own green GitHub CI on the
+  verified head. A Fast Track merge also needs its head based on the current
+  `develop` (the batched verify assumes prior merges are in its base); a
+  Standard Track merge keeps harness step 6 as written. Security,
+  schema/event, guardrail, and harness-path Issues stay on the Standard Track.
+  The lane is defined in harness section 3b.
 - **Claude Code sessions run Opus 5.5 with effort medium** (2026-11-18,
   「なるべく opus5.5 medium として」). This covers every Claude Code
   session in the team: the PM (`claude-2`), the development leader
@@ -88,6 +103,13 @@ Lessons and procedures that every session must follow belong here.
   Wait with `commandmate wait <worktree>` (returns when the worker goes idle),
   not with a loop on `git rev-parse HEAD`; a stop without a commit never moves
   HEAD (#972, 2026-11-02).
+- Merge rolls per Issue (harness section 3c). A verified, CI-green PR merges and
+  frees its worktree and slot without waiting for unrelated siblings in the same
+  Wave; only an explicit `depends on #N` edge holds a dependent. The PM keeps
+  approving PR creation and merging per Issue under harness steps 5 and 6, and
+  the leader reports each merge as it lands. Do not run `commandmate sync` while
+  a worker is running (the pin reset, Kewton/CommandMate#2917); defer it until
+  the active workers finish.
 - A Claude Code session cannot run `/compact` on itself. At Issue boundaries
   the PM sends `/compact` to `claude-3` (and `claude-4`) and checks the pane
   for "Compacted". Watchers also match "maximum context length" and
@@ -146,6 +168,43 @@ Lessons and procedures that every session must follow belong here.
   - A dispatch reached the worktree's default `claude` instance instead of
     `command-code`. Before every dispatch or fix, confirm that the target
     instance is `command-code` and that its auto-yes is on.
+
+## 2a. Early escalation from Command Code
+
+Command Code (DeepSeek V4.1 Flash) is the default worker. A complex or very
+large Issue can make it loop, so the leader escalates early on an objective
+trigger instead of waiting for a whole session to burn. The triggers below are
+observable from the pane, the verify output and the diff; a hunch is not a
+trigger.
+
+Escalate to Claude Code in the same worktree (harness section 3d) when any of
+these holds:
+
+- Command Code itself is unavailable: credits or plan limits, a usage
+  restriction, an error that repeats after `continue` (for example a 500), the
+  CLI does not start, or no instance can be registered on the worktree.
+- Two consecutive verification rounds fail on the same defect, with the worker
+  reporting a fix each time and the same gate failing again.
+- 30 minutes pass with no forward progress toward a passing test or gate: no new
+  failing-to-passing test, no gate count moving, and the diff not shrinking
+  toward the acceptance criteria. Measure it from the last change the worker
+  made, not from dispatch.
+- The Issue's target file is larger than 3,000 lines and the change needs a
+  coordinated edit across modules or a state machine, which the worker keeps
+  re-reading without producing a coherent diff.
+- The worker reports a false result (claims green while a gate is red, or edits
+  outside its scope) or stalls (pane unchanged past `--stall-minutes`).
+
+Escalate to the heavier Codex `gpt-6.2-sol` high worker (section 1) instead,
+through the user, when the switched Claude Code worker also hits a trigger
+above, or when the Issue is complex enough that the user prefers it at the
+start.
+
+The switch keeps the same worktree, branch, task contract and uncommitted work
+(harness section 3d). The PM owns the ledger, so the leader reports the Issue,
+the time and the trigger to the PM, and the PM writes it. Escalation changes the
+worker, not the gates: the same verify gates and the same merge conditions
+apply, and authority in harness section 2 is unchanged.
 
 ## 3. Machine resources
 
