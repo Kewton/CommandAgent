@@ -940,6 +940,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, PoisonError};
 
+    use super::super::argument_archive::{self, CommittedArguments};
     use super::super::contract::{
         NarrowedStageLimits, StageContract, StageSetDeclaration, TargetKey,
     };
@@ -1156,6 +1157,109 @@ mod tests {
             world.bytes = bytes;
         }
         held
+    }
+
+    /// Issue #1182: a commit the ledger does not seal keeps no arguments, even though the call
+    /// reached the commit and handed them over. Not adopted, an unknown outcome, and a rename that
+    /// was not durable each leave `arguments/` without a file; the seal after them writes one, so
+    /// the directory is looked at where the writes go.
+    #[test]
+    fn only_a_sealed_commit_keeps_its_arguments() {
+        let world = world();
+        let registry = LedgerRegistry::default();
+        let held = registry.open(&world.request(LedgerEntry::Fresh)).unwrap();
+        let mut ledger = held.lock().unwrap();
+        let mut bytes = world.bytes.clone();
+        let contract = ledger.contract().clone();
+        let target = alpha();
+        let path = contract.target(&target).unwrap().output_path.clone();
+        let leaf = ledger
+            .store
+            .directory
+            .join(argument_archive::ARGUMENTS_LEAF);
+        let stood = |bytes: &FakeBytes, turn: u64, arguments: &str, durable: bool| {
+            let inputs = request_for(
+                &contract,
+                &target,
+                "x",
+                bytes,
+                turn,
+                NOW,
+                arguments,
+                &ObservedBytes::Absent,
+            );
+            let mut commit = commit_for(
+                &contract,
+                &target,
+                &inputs.pins,
+                &inputs.schema_sha256,
+                &inputs.input_revision,
+                &sha_of(b"alpha v1"),
+            );
+            commit.durable = durable;
+            CommitObservation::Stood(Box::new(commit))
+        };
+        for (turn, label) in (1u64..).zip(["not adopted", "outcome unknown", "not durable"]) {
+            let arguments = format!("{{\"mode\":\"{label}\"}}");
+            let digest = sha256_hex(arguments.as_bytes());
+            let ticket = to_intent(&mut ledger, &target, b"alpha v1", &bytes, turn, &arguments);
+            let decision = ledger
+                .record_commit_archiving(
+                    &ticket,
+                    match label {
+                        "not adopted" => CommitObservation::NotAdopted,
+                        "outcome unknown" => CommitObservation::OutcomeUnknown,
+                        _ => stood(&bytes, turn, &arguments, false),
+                    },
+                    Some(&CommittedArguments {
+                        sha256: &digest,
+                        bytes: arguments.as_bytes(),
+                        withheld: false,
+                    }),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(!decision.is_progress(), "{label}: {decision:?}");
+            assert!(
+                !leaf.exists(),
+                "{label}: a commit that did not seal kept its arguments"
+            );
+        }
+
+        let arguments = b"{\"mode\":\"sealed\"}";
+        let digest = sha256_hex(arguments);
+        let observation = stood(&bytes, 9, "{\"mode\":\"sealed\"}", true);
+        let ticket = to_intent(
+            &mut ledger,
+            &target,
+            b"alpha v1",
+            &bytes,
+            9,
+            "{\"mode\":\"sealed\"}",
+        );
+        bytes.put(&path, b"alpha v1");
+        let decision = ledger
+            .record_commit_archiving(
+                &ticket,
+                observation,
+                Some(&CommittedArguments {
+                    sha256: &digest,
+                    bytes: arguments,
+                    withheld: false,
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(decision.is_progress(), "{decision:?}");
+        let kept = fs::read_dir(&leaf)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [format!("{digest}.json")]);
+        assert_eq!(
+            fs::read(leaf.join(format!("{digest}.json"))).unwrap(),
+            arguments
+        );
     }
 
     #[test]
