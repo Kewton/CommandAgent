@@ -204,37 +204,45 @@ fn parse_model(value: &str) -> Option<String> {
     valid.then(|| value.to_string())
 }
 
-fn parse_timeout_secs(value: &str) -> Option<u64> {
-    value
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|secs| (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(secs))
+/// Decodes one TOML value with the TOML parser the repository already uses, so
+/// escapes such as `\t`, `\r`, `\n`, `\u0000`, and `\u{...}` are decoded as TOML
+/// says. `None` when the snippet is not a single valid TOML value.
+fn decode_toml_value(value: &str) -> Option<toml::Value> {
+    format!("value = {value}")
+        .parse::<toml::Table>()
+        .ok()?
+        .get("value")
+        .cloned()
 }
 
-/// Parses a quoted string without expanding `${ENV}` references. These keys are
-/// taken literally so a key value can never be routed into an endpoint's query
-/// or a model id; a value that contains the reference syntax is refused by a
-/// fixed sentence that names the file, line and key only, never the value.
+/// Decodes a quoted string with the TOML parser, without expanding `${ENV}`
+/// references. These keys are taken literally so a key value can never be
+/// routed into an endpoint's query or a model id; a decoded value that contains
+/// the reference syntax is refused by a fixed sentence that names the file, line
+/// and key only, never the value.
 fn parse_literal_string(path: &Path, line_no: usize, key: &str, value: &str) -> Result<String> {
-    let Some(inner) = value
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-    else {
+    let Some(decoded) = decode_toml_value(value) else {
         anyhow::bail!(
             "{}:{} {key} expects a quoted string",
             path.display(),
             line_no
         );
     };
-    if inner.contains("${") {
+    let Some(text) = decoded.as_str() else {
+        anyhow::bail!(
+            "{}:{} {key} expects a quoted string",
+            path.display(),
+            line_no
+        );
+    };
+    if text.contains("${") {
         anyhow::bail!(
             "{}:{} {key} must not contain an environment reference",
             path.display(),
             line_no
         );
     }
-    Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+    Ok(text.to_string())
 }
 
 fn config_endpoint(path: &Path, line_no: usize, key: &str, value: &str) -> Result<String> {
@@ -260,13 +268,18 @@ fn config_model(path: &Path, line_no: usize, key: &str, value: &str) -> Result<S
 }
 
 fn config_timeout_secs(path: &Path, line_no: usize, key: &str, value: &str) -> Result<u64> {
-    parse_timeout_secs(value).ok_or_else(|| {
-        anyhow::anyhow!(
+    let secs = decode_toml_value(value)
+        .as_ref()
+        .and_then(toml::Value::as_integer)
+        .filter(|secs| (MIN_TIMEOUT_SECS as i64..=MAX_TIMEOUT_SECS as i64).contains(secs));
+    match secs {
+        Some(secs) => Ok(secs as u64),
+        None => anyhow::bail!(
             "{}:{} {key} expects an integer from 1 to 60",
             path.display(),
             line_no
-        )
-    })
+        ),
+    }
 }
 
 /// Checks one `request_pattern*` value wherever a config file is parsed.

@@ -670,6 +670,43 @@ fn default_threshold_stays_point_eight() {
 }
 
 #[test]
+fn toml_escaped_control_characters_in_the_endpoint_are_refused() {
+    // The value is decoded as TOML, so an escape such as `\t` is a real tab by
+    // the time the control check sees it. Each escape goes in the query and in
+    // the authority; every one is refused, without echoing the decoded value.
+    let escapes = [
+        "\\t", "\\r", "\\n", "\\u00a0", "\\u0000", "\\u3000", "\\u007f",
+    ];
+    for escape in escapes {
+        for line in [
+            format!("request_pattern_endpoint = \"http://127.0.0.1:8009/v1/systemone?k={escape}\""),
+            format!("request_pattern_endpoint = \"http://127.0.0.1:8009{escape}/systemone\""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path(), &format!("{line}\n"));
+            let error = super::systemone_target(dir.path())
+                .expect_err(&line)
+                .to_string();
+            assert!(
+                error.contains("request_pattern_endpoint"),
+                "{line}: {error}"
+            );
+            assert!(error.contains(":1 "), "{line}: {error}");
+        }
+    }
+    // A percent-encoded space in the query is ordinary and stays accepted.
+    let dir = tempfile::tempdir().unwrap();
+    write_config(
+        dir.path(),
+        "request_pattern_endpoint = \"http://127.0.0.1:8009/v1/systemone?k=a%20b\"\n",
+    );
+    assert!(
+        super::systemone_target(dir.path()).is_ok(),
+        "a percent-encoded space must stay accepted"
+    );
+}
+
+#[test]
 fn environment_references_are_refused_for_endpoint_and_model_without_echoing() {
     for (line, key) in [
         (

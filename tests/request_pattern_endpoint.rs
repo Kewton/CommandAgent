@@ -448,7 +448,7 @@ fn an_empty_userinfo_spelling_is_refused_and_posts_nothing() {
 /// mock without an `Authorization` header.
 #[test]
 fn valid_normalized_endpoints_are_accepted_and_send_without_authorization() {
-    for path in ["/v1/systemone", "/v1/./systemone"] {
+    for path in ["/v1/systemone", "/v1/./systemone", "/v1/systemone?k=a%20b"] {
         let mut server = MockJev::start(200, MODEL_BODY, Duration::ZERO);
         // `server.url` is `http://<addr>/v1/systemone`; swap in the path under test.
         let base = server.url.trim_end_matches("/v1/systemone").to_string();
@@ -463,6 +463,52 @@ fn valid_normalized_endpoints_are_accepted_and_send_without_authorization() {
         assert!(authorization(&head).is_empty(), "{path}: {head}");
         assert_eq!(sent["state"], REQUEST, "{path}");
     }
+}
+
+/// A TOML escape for a control character or whitespace in the endpoint is
+/// decoded by the parser and refused at startup, so nothing connects. A
+/// percent-encoded space stays accepted (checked by the test above).
+#[test]
+fn toml_escaped_controls_in_the_endpoint_are_refused_and_post_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let accepted = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&accepted);
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if listener.accept().is_ok() {
+                *seen.lock().unwrap() = true;
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    for escape in ["\\t", "\\r", "\\n", "\\u00a0", "\\u0000"] {
+        for endpoint in [
+            format!("http://127.0.0.1:{}/v1/systemone?k={escape}", addr.port()),
+            format!("http://127.0.0.1:{}{escape}/v1/systemone", addr.port()),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            write_config(
+                root.path(),
+                &format!("request_pattern_endpoint = \"{endpoint}\"\n"),
+            );
+            let error = JevClassifier::from_config(root.path())
+                .expect_err("an escaped control character is a configuration error")
+                .to_string();
+            assert!(
+                error.contains("request_pattern_endpoint"),
+                "{endpoint}: {error}"
+            );
+        }
+    }
+    handle.join().unwrap();
+    assert!(
+        !*accepted.lock().unwrap(),
+        "a refused endpoint must not connect"
+    );
 }
 
 #[test]
