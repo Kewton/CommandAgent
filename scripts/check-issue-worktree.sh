@@ -100,7 +100,7 @@ if os.path.exists(home_config):
 try:
     with open(config, "rb") as handle:
         document = tomllib.load(handle)
-except (OSError, tomllib.TOMLDecodeError) as error:
+except (OSError, ValueError) as error:
     fail("cannot read " + config + ": " + str(error))
 
 build = document.get("build")
@@ -132,29 +132,50 @@ PY
 }
 
 report_wrapper() {
-  python3 - "$worktree" <<'PY'
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "rustc-wrapper: unknown (python3 unavailable)" >&2
+    return 0
+  fi
+  python3 - "$worktree" <<'PY' || true
+import os
 import shutil
 import sys
 import tomllib
 
-worktree = sys.argv[1]
-config = worktree + "/.cargo/config.toml"
+
+def report(message):
+    print("rustc-wrapper: " + message, file=sys.stderr)
+
+
+def wrapper_is_available(wrapper, config):
+    if os.sep in wrapper or (os.altsep and os.altsep in wrapper):
+        if os.path.isabs(wrapper):
+            candidate = wrapper
+        else:
+            # Cargo resolves config-relative paths from the config file's
+            # parent directory, not from the process working directory.
+            candidate = os.path.join(os.path.dirname(os.path.abspath(config)), wrapper)
+        return os.path.isfile(candidate) and os.access(candidate, os.X_OK)
+    return shutil.which(wrapper) is not None
+
+
 try:
+    config = os.path.join(sys.argv[1], ".cargo", "config.toml")
     with open(config, "rb") as handle:
         document = tomllib.load(handle)
-except (OSError, tomllib.TOMLDecodeError):
-    print("rustc-wrapper: unreadable .cargo/config.toml", file=sys.stderr)
-    raise SystemExit(0)
-
-build = document.get("build")
-wrapper = build.get("rustc-wrapper") if isinstance(build, dict) else None
-if not isinstance(wrapper, str) or not wrapper:
-    print("rustc-wrapper: not configured", file=sys.stderr)
-    raise SystemExit(0)
-state = "found" if shutil.which(wrapper) is not None else "not found"
-print("rustc-wrapper: " + wrapper + " (" + state + ")", file=sys.stderr)
+    build = document.get("build")
+    wrapper = build.get("rustc-wrapper") if isinstance(build, dict) else None
+    if not isinstance(wrapper, str) or not wrapper:
+        report("not configured")
+    else:
+        state = "found" if wrapper_is_available(wrapper, config) else "not found"
+        report(wrapper + " (" + state + ")")
+except Exception:
+    # Reporting only: any failure here must not hide the three checks below.
+    report("unknown (could not read .cargo/config.toml)")
 raise SystemExit(0)
 PY
+  return 0
 }
 
 check_worker_skill() {
@@ -189,7 +210,7 @@ check_clean() {
   return 0
 }
 
-report_wrapper
+report_wrapper || true
 
 missing=0
 if ! check_cargo_config; then

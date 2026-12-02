@@ -828,44 +828,80 @@ timing runs, so even a baseline-only sample would be noise.
 
 No number is invented here. Environment observed while writing this note: arm64
 macOS, 28 CPUs, `rustc 1.94.0`, `cargo 1.94.0`, `cargo-zigbuild` and `zig`
-present, `sccache` absent. The protocol below is what the user runs after
-opting in (same commit, same machine, a dedicated `--target-dir`, each arm 3
-times, median):
+present, `sccache` absent.
+
+### Measurement procedure (run after opt-in)
+
+Conditions: same commit, same machine, every run wrapped by `with-cargo-slot`,
+and **a different empty target dir for every run**. Reusing a target dir lets
+cargo's own fingerprints decide what to rebuild, which measures cargo, not
+`sccache`, so even the warm arm needs a fresh `--target-dir`.
 
 ```bash
-# Arm WITHOUT sccache: the base config has no rustc-wrapper
-with-cargo-slot cargo test --all-targets --no-run \
-  --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-no-sccache
+# Start the server with the cache settings in its own environment. Cargo's
+# [env] table does not reach a server started by hand, and a running server
+# keeps its original cache location and size.
+sccache --stop-server 2>/dev/null || true
+SCCACHE_DIR=/Volumes/SSD_NX/tmp/sccache \
+  SCCACHE_CACHE_SIZE=20G sccache --start-server
 
-# Arm WITH warm sccache: install it, add rustc-wrapper + [env] as above,
-# then warm the cache and build into a fresh target dir
-sccache --start-server
+# Arm A (no sccache): the config has no rustc-wrapper. Repeat 3x, each into a
+# new empty dir (issue1205-no-sccache-1..3).
 with-cargo-slot cargo test --all-targets --no-run \
-  --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-warm
-sccache --show-stats
+  --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-no-sccache-1
+
+# Warm the cache first with a throwaway target dir that is not measured.
+with-cargo-slot cargo test --all-targets --no-run \
+  --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-warmup
+
+# Arm B (warm sccache): snapshot the counters, run into a new empty dir, then
+# snapshot again. Repeat 3x (issue1205-warm-1..3).
+sccache --show-stats > "$WORK/target/perf-measure/stats-before.txt"
+with-cargo-slot cargo test --all-targets --no-run \
+  --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-warm-1
+sccache --show-stats > "$WORK/target/perf-measure/stats-after.txt"
 ```
 
-`--show-stats` separates compile requests, cache hits, cache misses, and the
-cache size; `--timings` on the build names individual crates for the
-dependency-versus-workspace split. Dependency crates share source and flags
-across worktrees and are expected to hit; the workspace crate embeds its
-absolute source path, so the not-yet-cached workspace crate is expected to miss
-in a different worktree. Record the result as observed rather than as a target.
+Read hit/miss from the **difference** of the two `--show-stats` snapshots
+(`Compile requests`, `Cache hits`, `Cache misses`), not from the absolute
+totals, because the warm-up and earlier runs also count. `--show-stats` also
+prints `Cache location` and `Max cache size`; confirm the SSD path and 20 GiB
+before timing anything, and stop and restart the server if they differ.
+
+To split dependency crates from the workspace crate, add `--timings` to the
+build and open the generated `target/cargo-timings/cargo-timing-*.html`: the
+`commandagent` crate is the workspace crate and the rest are dependencies.
+Dependencies share source and flags across worktrees and are expected to hit;
+the workspace crate embeds its absolute source path, so the not-yet-cached
+workspace crate is expected to miss in a different worktree. Record the result
+as observed rather than as a target.
+
+`CARGO_INCREMENTAL`: `sccache` does not cache incrementally compiled crates,
+and an explicit `CARGO_INCREMENTAL=1` can make the current `sccache` wrapper
+fail. Keep `incremental = false` (or export `CARGO_INCREMENTAL=0`) for every
+measured build.
 
 To confirm the wrapper also works for the Linux cross-check, run
 `cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu` once and
 check that `sccache --show-stats` counts the new compilations (no wrapper
-conflict). That confirmation is also pending the user's opt-in for the same
-reason.
+conflict). That confirmation is also pending the user's opt-in.
 
-### Gates unchanged
+### Gates unchanged (honest-failure probe)
 
+A temporary probe added `pub fn issue1205_unused_probe() { let
+issue1205_unused = 1; }` to `src/lib.rs` and was removed before the commit.
+`cargo fmt --all -- --check` still passed with the probe in place, and each gate
+failed on the injected variable:
+
+| command | exit | reason |
+| --- | ---: | --- |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 | `error: unused variable: issue1205_unused` at `src/lib.rs:13:9` |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 | same compile error |
+| `bash scripts/ci.sh` | 101 | failed at the clippy step, after `cargo fmt` passed |
+
+`src/lib.rs` was restored byte-for-byte: its SHA-256 is
+`b34c91ec92005c2adb0e0d8907177c535f5c946c56353a5657363f3dc23cee42`, identical
+before and after the probe, and `git status --porcelain src/lib.rs` is empty.
 No gate, `RUSTFLAGS`, `[lints.*]` level, test count, or assertion was changed or
-removed. This Issue adds no Rust source, so `cargo fmt`, `cargo clippy`, `cargo
-test`, and `scripts/ci.sh` see the same inputs as on the base commit. The
-acceptance's temporary unused-variable injection was **not performed**: it
-requires editing a Rust source file such as `src/lib.rs`, which is outside this
-Issue's declared change set, and the contract forbids touching files outside
-that set. The plain `cargo build` / `cargo test` path without `sccache` stays
+removed. The plain `cargo build` / `cargo test` path without `sccache` stays
 zero-config; only this note and the informational wrapper report mention it.
-
