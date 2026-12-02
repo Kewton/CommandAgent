@@ -261,6 +261,16 @@ fn authorization(head: &str) -> Vec<String> {
         .collect()
 }
 
+/// The diagnostic body after the fixed `path:line ` prefix. Checking only this
+/// keeps every assertion independent of the random temporary path, which may
+/// itself contain a key name, a line number, or a synthetic value.
+fn diagnostic_body<'a>(diagnostic: &'a str, path: &Path, line: usize) -> &'a str {
+    let prefix = format!("{}:{line} ", path.display());
+    diagnostic
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("diagnostic lacks the prefix {prefix:?}: {diagnostic}"))
+}
+
 /// Re-runs `test` in a child with a cleared environment, so a credential this
 /// test needs set (or absent) is the child's alone and no parallel test sees it.
 fn in_own_process(test: &str, key: Option<&str>) {
@@ -388,13 +398,8 @@ fn invalid_config_fails_before_any_send_and_names_no_value() {
     let error = JevClassifier::from_config(root.path())
         .expect_err("an invalid endpoint is a configuration error")
         .to_string();
-    let prefix = format!(
-        "{}:1 ",
-        root.path().join(".commandagent/config.toml").display()
-    );
-    let body = error
-        .strip_prefix(&prefix)
-        .unwrap_or_else(|| panic!("diagnostic lacks the file:line prefix: {error}"));
+    let path = root.path().join(".commandagent/config.toml");
+    let body = diagnostic_body(&error, &path, 1);
     assert!(body.contains("request_pattern_endpoint"), "{body}");
     assert!(!body.contains("leak-me"), "{body}");
 }
@@ -441,7 +446,11 @@ fn an_empty_userinfo_spelling_is_refused_and_posts_nothing() {
         let error = JevClassifier::from_config(root.path())
             .expect_err("an empty userinfo is a configuration error")
             .to_string();
-        assert!(error.contains("request_pattern_endpoint"), "{error}");
+        let path = root.path().join(".commandagent/config.toml");
+        assert!(
+            diagnostic_body(&error, &path, 1).contains("request_pattern_endpoint"),
+            "{error}"
+        );
     }
     handle.join().unwrap();
     assert!(
@@ -505,8 +514,9 @@ fn toml_escaped_controls_in_the_endpoint_are_refused_and_post_nothing() {
             let error = JevClassifier::from_config(root.path())
                 .expect_err("an escaped control character is a configuration error")
                 .to_string();
+            let path = root.path().join(".commandagent/config.toml");
             assert!(
-                error.contains("request_pattern_endpoint"),
+                diagnostic_body(&error, &path, 1).contains("request_pattern_endpoint"),
                 "{endpoint}: {error}"
             );
         }
@@ -554,17 +564,12 @@ fn bad_systemone_values_are_refused_at_startup_under_any_mode() {
             .to_string();
             // The startup path canonicalizes the workspace, so the prefix uses
             // the canonical config path.
-            let prefix = format!(
-                "{}:2 ",
-                dir.path()
-                    .canonicalize()
-                    .unwrap()
-                    .join(".commandagent/config.toml")
-                    .display()
-            );
-            let body = error
-                .strip_prefix(&prefix)
-                .unwrap_or_else(|| panic!("{mode} {bad}: {error}"));
+            let path = dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(".commandagent/config.toml");
+            let body = diagnostic_body(&error, &path, 2);
             assert!(body.contains(key), "{mode} {bad}: {body}");
             assert!(!body.contains("has space"), "{mode} {bad}: {body}");
         }
@@ -580,7 +585,13 @@ fn bad_systemone_values_are_refused_at_startup_under_any_mode() {
         ]))
         .expect_err(bad)
         .to_string();
-        assert!(error.contains(key), "unspecified {bad}: {error}");
+        let path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".commandagent/config.toml");
+        let body = diagnostic_body(&error, &path, 1);
+        assert!(body.contains(key), "unspecified {bad}: {body}");
     }
 }
 
@@ -620,17 +631,12 @@ fn a_dollar_escape_cannot_hide_an_environment_reference() {
     .to_string();
     // The startup path canonicalizes the workspace; check only the body after
     // the fixed `path:line ` prefix, so a random temporary path cannot fail it.
-    let prefix = format!(
-        "{}:1 ",
-        dir.path()
-            .canonicalize()
-            .unwrap()
-            .join(".commandagent/config.toml")
-            .display()
-    );
-    let body = error
-        .strip_prefix(&prefix)
-        .unwrap_or_else(|| panic!("diagnostic lacks the file:line prefix: {error}"));
+    let path = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".commandagent/config.toml");
+    let body = diagnostic_body(&error, &path, 1);
     assert!(body.contains("request_pattern_model"), "{body}");
     assert!(!body.contains("SECRET_1201"), "{body}");
 }
@@ -710,13 +716,8 @@ fn an_environment_reference_in_endpoint_or_model_is_refused_before_any_send() {
             .to_string();
         // `from_config` reads the path as given; check only the body after the
         // fixed `path:line ` prefix, so a random temporary path cannot fail it.
-        let prefix = format!(
-            "{}:1 ",
-            root.path().join(".commandagent/config.toml").display()
-        );
-        let body = error
-            .strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("{line}: {error}"));
+        let path = root.path().join(".commandagent/config.toml");
+        let body = diagnostic_body(&error, &path, 1);
         assert!(
             body.contains("must not contain an environment reference"),
             "{body}"

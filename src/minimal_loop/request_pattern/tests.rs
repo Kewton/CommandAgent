@@ -466,6 +466,16 @@ fn write_config(root: &Path, text: &str) {
     std::fs::write(root.join(".commandagent/config.toml"), text).unwrap();
 }
 
+/// The diagnostic body after the fixed `path:line ` prefix. Checking only this
+/// keeps every assertion independent of the random temporary path, which may
+/// itself contain a key name, a line number, or a synthetic value.
+fn diagnostic_body<'a>(diagnostic: &'a str, path: &Path, line: usize) -> &'a str {
+    let prefix = format!("{}:{line} ", path.display());
+    diagnostic
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("diagnostic lacks the prefix {prefix:?}: {diagnostic}"))
+}
+
 #[test]
 fn settings_default_to_off_and_read_the_flag_and_config_keys() {
     let root = tempfile::tempdir().unwrap();
@@ -523,8 +533,9 @@ fn out_of_range_threshold_and_unknown_mode_are_configuration_errors() {
         let error = settings(Some(RequestPatternArg::Jev), root.path())
             .expect_err(line)
             .to_string();
-        assert!(error.contains(key), "{line}: {error}");
-        assert!(error.contains(":1 "), "{line}: {error}");
+        let path = root.path().join(".commandagent/config.toml");
+        let body = diagnostic_body(&error, &path, 1);
+        assert!(body.contains(key), "{line}: {body}");
     }
 }
 
@@ -615,13 +626,8 @@ fn invalid_systemone_values_fail_with_file_line_and_key_only() {
         // The leading `path:line ` is fixed; only the diagnostic body after it
         // must not carry the value, so a random temporary path cannot fail the
         // leak check.
-        let prefix = format!(
-            "{}:1 ",
-            dir.path().join(".commandagent/config.toml").display()
-        );
-        let body = error
-            .strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("{line}: diagnostic lacks the file:line prefix: {error}"));
+        let path = dir.path().join(".commandagent/config.toml");
+        let body = diagnostic_body(&error, &path, 1);
         assert!(body.contains(key), "{line}: {body}");
         assert!(!body.contains("secret"), "{line}: leaks the value: {body}");
         assert!(!body.contains("pw"), "{line}: leaks the value: {body}");
@@ -635,7 +641,11 @@ fn mode_key_validation_still_rejects_unknown_values() {
     let error = settings(Some(RequestPatternArg::Jev), root.path())
         .unwrap_err()
         .to_string();
-    assert!(error.contains("request_pattern"), "{error}");
+    let path = root.path().join(".commandagent/config.toml");
+    assert!(
+        diagnostic_body(&error, &path, 1).contains("request_pattern"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -693,11 +703,9 @@ fn toml_escaped_control_characters_in_the_endpoint_are_refused() {
             let error = super::systemone_target(dir.path())
                 .expect_err(&line)
                 .to_string();
-            assert!(
-                error.contains("request_pattern_endpoint"),
-                "{line}: {error}"
-            );
-            assert!(error.contains(":1 "), "{line}: {error}");
+            let path = dir.path().join(".commandagent/config.toml");
+            let body = diagnostic_body(&error, &path, 1);
+            assert!(body.contains("request_pattern_endpoint"), "{line}: {body}");
         }
     }
     // A percent-encoded space in the query is ordinary and stays accepted.
@@ -740,13 +748,8 @@ fn environment_references_are_refused_for_endpoint_and_model_without_echoing() {
         let error = super::systemone_target(dir.path())
             .expect_err(line)
             .to_string();
-        let prefix = format!(
-            "{}:1 ",
-            dir.path().join(".commandagent/config.toml").display()
-        );
-        let body = error
-            .strip_prefix(&prefix)
-            .unwrap_or_else(|| panic!("{line}: {error}"));
+        let path = dir.path().join(".commandagent/config.toml");
+        let body = diagnostic_body(&error, &path, 1);
         assert!(body.contains(key), "{line}: {body}");
         assert!(!body.contains("synthetic-1201-value"), "{line}: {body}");
     }
