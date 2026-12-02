@@ -392,6 +392,44 @@ fn invalid_config_fails_before_any_send_and_names_no_value() {
     assert!(!error.contains("leak-me"), "{error}");
 }
 
+/// The spellings the URL parser normalizes an empty userinfo out of are all
+/// refused at startup, and nothing connects to a listening mock.
+#[test]
+fn an_empty_userinfo_spelling_is_refused_and_posts_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let accepted = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&accepted);
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if listener.accept().is_ok() {
+                *seen.lock().unwrap() = true;
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    for spelling in ["http:/@", "http:///@", "http://@"] {
+        let endpoint = format!("{spelling}{addr}/v1/systemone");
+        let root = tempfile::tempdir().unwrap();
+        write_config(
+            root.path(),
+            &format!("request_pattern_endpoint = \"{endpoint}\"\n"),
+        );
+        let error = JevClassifier::from_config(root.path())
+            .expect_err("an empty userinfo is a configuration error")
+            .to_string();
+        assert!(error.contains("request_pattern_endpoint"), "{error}");
+    }
+    handle.join().unwrap();
+    assert!(
+        !*accepted.lock().unwrap(),
+        "an invalid endpoint must not connect"
+    );
+}
+
 #[test]
 fn default_settings_keep_the_request_body_byte_identical() {
     // The model, question, and state are the default body even when only the

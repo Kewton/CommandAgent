@@ -135,13 +135,13 @@ pub struct SystemOneClient {
 
 impl fmt::Debug for SystemOneClient {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The endpoint and model are configuration values that may carry a query
-        // or a synthetic id; Debug shows only that they are set, never the text.
+        // No configured value is shown: the endpoint and model may carry a query
+        // or a synthetic id, and the timeout is a configured setting too.
         formatter
             .debug_struct("SystemOneClient")
             .field("endpoint", &"<configured>")
             .field("model", &"<configured>")
-            .field("timeout", &self.timeout)
+            .field("timeout", &"<configured>")
             .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
             .finish()
     }

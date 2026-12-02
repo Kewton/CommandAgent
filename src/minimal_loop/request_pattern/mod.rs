@@ -103,12 +103,24 @@ const MIN_TIMEOUT_SECS: u64 = 1;
 const MAX_TIMEOUT_SECS: u64 = 60;
 
 /// The resolved System One target: where jev sends, which model it names, and
-/// how long it waits.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// how long it waits. Its `Debug` shows only that each value is set, never a
+/// configured endpoint, model, or timeout.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SystemOneTarget {
     pub endpoint: String,
     pub model: String,
     pub timeout: Duration,
+}
+
+impl std::fmt::Debug for SystemOneTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SystemOneTarget")
+            .field("endpoint", &"<configured>")
+            .field("model", &"<configured>")
+            .field("timeout", &"<configured>")
+            .finish()
+    }
 }
 
 fn config_mode(path: &Path, line_no: usize, key: &str, value: &str) -> Result<RequestPatternMode> {
@@ -133,12 +145,15 @@ fn config_threshold(path: &Path, line_no: usize, key: &str, value: &str) -> Resu
 }
 
 /// A custom endpoint: an `http` or `https` URL with no userinfo. The diagnostic
-/// names the key only, never the value. An authority that carries `@` is
-/// userinfo even when both halves are empty, so it is refused too.
+/// names the key only, never the value.
+///
+/// The judgement is taken against the parsed URL, not a raw `://` slice: the
+/// parser normalizes extra or backslashes and an empty `@` away, so a raw
+/// authority check would miss `http:/@host`, `http:///@host`, or a mixed-slash
+/// spelling. A URL the parser rewrites from the input is refused, and so is one
+/// whose authority (before or after normalization) carries `@`. An `@` inside
+/// the query is ordinary and stays accepted.
 fn parse_endpoint(value: &str) -> Option<String> {
-    if authority_has_at(value) {
-        return None;
-    }
     let parsed = reqwest::Url::parse(value).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
@@ -146,17 +161,38 @@ fn parse_endpoint(value: &str) -> Option<String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
+    if authority_contains_at(value) || authority_contains_at(parsed.as_str()) {
+        return None;
+    }
+    // Anything the parser folds into a different string (extra slashes,
+    // backslashes, a stripped empty userinfo) is refused, except the scheme's
+    // letter case.
+    if !same_url_modulo_scheme_case(value, parsed.as_str()) {
+        return None;
+    }
     Some(value.to_string())
 }
 
 /// Whether the URL's authority (between `://` and the first `/`, `?`, or `#`)
 /// contains an `@`, which introduces userinfo even when it is empty.
-fn authority_has_at(value: &str) -> bool {
+fn authority_contains_at(value: &str) -> bool {
     let Some((_, rest)) = value.split_once("://") else {
         return false;
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     rest[..end].contains('@')
+}
+
+/// Whether `input` and the parser's `normalized` form differ only in the
+/// scheme's letter case.
+fn same_url_modulo_scheme_case(input: &str, normalized: &str) -> bool {
+    let Some((input_scheme, input_rest)) = input.split_once("://") else {
+        return false;
+    };
+    let Some((normalized_scheme, normalized_rest)) = normalized.split_once("://") else {
+        return false;
+    };
+    input_scheme.eq_ignore_ascii_case(normalized_scheme) && input_rest == normalized_rest
 }
 
 /// A model id: printable ASCII with no whitespace, at most 64 characters. `/` is

@@ -704,33 +704,84 @@ fn environment_references_are_refused_for_endpoint_and_model_without_echoing() {
 }
 
 #[test]
-fn an_empty_userinfo_authority_is_refused() {
+fn an_empty_userinfo_authority_is_refused_in_every_spelling() {
     for value in [
         "http://@127.0.0.1:8009/v1/systemone",
         "http://:pw@127.0.0.1:8009/v1/systemone",
         "http://user:@127.0.0.1:8009/v1/systemone",
+        // The parser normalizes these spellings, so the literal `://` slice
+        // does not see the empty userinfo; the parsed form decides instead.
+        "http:/@127.0.0.1:8009/v1/systemone",
+        "http:///@127.0.0.1:8009/v1/systemone",
+        "http://@127.0.0.1:8009\\v1/systemone",
+        "http:\\\\@127.0.0.1:8009/v1/systemone",
     ] {
         assert!(super::parse_endpoint(value).is_none(), "{value}");
     }
-    assert!(
-        super::parse_endpoint("http://127.0.0.1:8009/v1/systemone").is_some(),
-        "a plain authority is accepted"
-    );
+    // A plain authority, an `@` inside the query, and an upper-case scheme that
+    // only differs in letter case are all accepted.
+    for value in [
+        "http://127.0.0.1:8009/v1/systemone",
+        "http://127.0.0.1:8009/v1/systemone?owner=a@b",
+        "HTTP://127.0.0.1:8009/v1/systemone",
+    ] {
+        assert!(super::parse_endpoint(value).is_some(), "{value}");
+    }
 }
 
 #[test]
-fn classifier_debug_hides_endpoint_and_model_too() {
-    // A query-carrying endpoint and a synthetic model never appear in Debug.
+fn debug_of_configured_values_hides_endpoint_model_and_timeout() {
+    // Build the classifier from a real config with synthetic values, and build
+    // the shared client with the same values, then check neither Debug shows
+    // any of them.
+    let endpoint = "http://127.0.0.1:8009/v1/systemone?marker=synthetic-endpoint-1201";
+    let model = "synthetic-model-1201";
+    let dir = tempfile::tempdir().unwrap();
+    write_config(
+        dir.path(),
+        &format!(
+            "request_pattern_endpoint = \"{endpoint}\"\n\
+             request_pattern_model = \"{model}\"\n\
+             request_pattern_timeout_secs = 7\n"
+        ),
+    );
+    let classifier = JevClassifier::from_config(dir.path()).unwrap().unwrap();
+    let client = crate::providers::systemone::SystemOneClient::new(
+        endpoint,
+        model,
+        std::time::Duration::from_secs(7),
+        None,
+    );
+
+    for (label, debug) in [
+        ("JevClassifier", format!("{classifier:?}")),
+        ("SystemOneClient", format!("{client:?}")),
+        (
+            "SystemOneTarget",
+            format!("{:?}", super::systemone_target(dir.path()).unwrap()),
+        ),
+    ] {
+        assert!(
+            !debug.contains("synthetic-endpoint-1201"),
+            "{label}: {debug}"
+        );
+        assert!(!debug.contains("synthetic-model-1201"), "{label}: {debug}");
+        assert!(!debug.contains("127.0.0.1:8009"), "{label}: {debug}");
+        assert!(!debug.contains("7s"), "{label}: {debug}");
+        assert_eq!(debug.matches("<configured>").count(), 3, "{label}: {debug}");
+    }
+}
+
+#[test]
+fn classifier_debug_hides_the_key() {
+    // The second `JevClassifier::new` argument is the auth value, not a model.
     let classifier = JevClassifier::new(
-        "http://127.0.0.1:9/v1/systemone?token=synthetic-1201-debug",
-        "synthetic-1201-model-value",
+        "http://127.0.0.1:9/v1/systemone",
+        "secret-test-key-1201",
         std::time::Duration::from_millis(10),
     );
     let debug = format!("{classifier:?}");
-    assert!(!debug.contains("synthetic-1201-debug"), "{debug}");
-    assert!(!debug.contains("synthetic-1201-model-value"), "{debug}");
-    assert!(!debug.contains("127.0.0.1:9"), "{debug}");
-    assert!(debug.contains("<configured>"), "{debug}");
+    assert!(!debug.contains("secret-test-key-1201"), "{debug}");
     assert!(debug.contains("<redacted>"), "{debug}");
 }
 
