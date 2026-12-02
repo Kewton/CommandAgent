@@ -197,6 +197,7 @@ fn stage_schema(inputs: &[&str]) -> Value {
 
 /// `stage_schema`, and a free `note` a call's arguments can carry (Issue #1182: a registered secret
 /// value in the bytes the digest covers, with the call still accepted).
+#[cfg(target_os = "macos")]
 fn stage_schema_with_note(inputs: &[&str]) -> Value {
     json!({
         "protocol": "profile-tool.schema/v1",
@@ -216,6 +217,7 @@ fn stage_schema_with_note(inputs: &[&str]) -> Value {
 
 /// A process that reads its request and prints `secret`, so a call's output carries a registered
 /// value and the run ends with `ended_by_secret_value`.
+#[cfg(target_os = "macos")]
 fn secret_output_script(secret: &str) -> String {
     format!("IFS= read -r request\nprintf '%s' '{secret}'\n")
 }
@@ -352,6 +354,7 @@ impl Env {
 
     /// The walk, with a schema that also takes a free `note`, so a call's arguments can carry a
     /// registered secret value (Issue #1182).
+    #[cfg(target_os = "macos")]
     fn write_walk_tools_with_note(&self, floor: Option<Value>) {
         self.write_tool(
             (UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT),
@@ -367,6 +370,7 @@ impl Env {
 
     /// The walk with a `note`, and the lower tool's process printing `secret` to its output
     /// (Issue #1182). The note keeps the lower call's arguments apart from the upper call's.
+    #[cfg(target_os = "macos")]
     fn write_walk_tools_with_secret_output(&self, secret: &str, floor: Option<Value>) {
         self.write_tool(
             (UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT),
