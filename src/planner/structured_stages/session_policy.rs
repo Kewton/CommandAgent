@@ -76,6 +76,8 @@ pub(crate) struct TargetCopy {
     pub(crate) attempts_left: u32,
     /// Whether this session's calls named the target (`StageRun`'s touched set).
     pub(crate) touched: bool,
+    /// The function name the model calls the target's tool by.
+    pub(crate) function: Option<String>,
 }
 
 impl StageCopy {
@@ -161,9 +163,14 @@ impl StageBoundaryTracker {
 
 /// The one user message a reset seeds: the original request, then from the ledger copy alone the
 /// fully sealed stages' targets with their adopted output paths, then the ready stages' unmet
-/// targets with their tool, output path, `expected_revision`, and attempts left. No tool
-/// transcript, model statement, `arguments/` body, or secret.
-pub(crate) fn render_handoff(prompt: &str, copy: &StageBoundaryCopy) -> String {
+/// targets with the function to call, tool ID, output path, `expected_revision`, and attempts
+/// left, then the boundary batch's answers the model has not read (`unread`). No replayed call
+/// or tool record, model statement, `arguments/` body, or secret.
+pub(crate) fn render_handoff(
+    prompt: &str,
+    copy: &StageBoundaryCopy,
+    unread: &[(String, String)],
+) -> String {
     let sealed = copy
         .stages
         .iter()
@@ -189,7 +196,7 @@ pub(crate) fn render_handoff(prompt: &str, copy: &StageBoundaryCopy) -> String {
         text.push_str("- none\n");
     }
     text.push_str(
-        "Ready stages (target: tool id, output path, expected_revision, attempts left):\n",
+        "Ready stages (target: function to call, tool id, output path, expected_revision, attempts left):\n",
     );
     let mut any = false;
     for stage in copy.stages.iter().filter(|stage| {
@@ -202,9 +209,10 @@ pub(crate) fn render_handoff(prompt: &str, copy: &StageBoundaryCopy) -> String {
         for target in stage.targets.iter().filter(|target| !target.sealed) {
             any = true;
             text.push_str(&format!(
-                "- {}/{}: tool id {}, output {}, expected_revision {}, {} attempt(s) left\n",
+                "- {}/{}: function {}, tool id {}, output {}, expected_revision {}, {} attempt(s) left\n",
                 stage.id,
                 target.target,
+                target.function.as_deref().unwrap_or("unknown"),
                 target.tool,
                 target.output_path,
                 target.revision,
@@ -216,7 +224,42 @@ pub(crate) fn render_handoff(prompt: &str, copy: &StageBoundaryCopy) -> String {
         text.push_str("- none\n");
     }
     text.push_str(&format!("Run attempts left: {}\n", copy.run_attempts_left));
+    if !unread.is_empty() {
+        text.push_str("Answers to your last calls that you have not read yet:\n");
+        for (name, content) in unread {
+            text.push_str(&format!("--- {name}\n{content}\n"));
+        }
+    }
     text
+}
+
+/// The answers of the boundary batch a reset keeps for the model (Issue #1169): every tool
+/// answer after the batch's assistant call, except a stage tool's, whose receipt the handoff
+/// already holds. Returned as `(tool name, answer)`; the call and its raw record are not kept.
+pub(crate) fn unread_answers(
+    messages: &[crate::state::ConversationMessage],
+    copy: &StageBoundaryCopy,
+) -> Vec<(String, String)> {
+    let stage_functions = copy
+        .stages
+        .iter()
+        .flat_map(|stage| &stage.targets)
+        .filter_map(|target| target.function.as_deref())
+        .collect::<BTreeSet<_>>();
+    let Some(at) = messages
+        .iter()
+        .rposition(|message| message.role == "assistant" && !message.tool_calls.is_empty())
+    else {
+        return Vec::new();
+    };
+    messages[at + 1..]
+        .iter()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| {
+            let name = message.name.as_deref().unwrap_or("tool");
+            (!stage_functions.contains(name)).then(|| (name.to_string(), message.content.clone()))
+        })
+        .collect()
 }
 
 #[cfg(not(test))]
@@ -260,6 +303,7 @@ mod tests {
             attempts_left: 3,
             // A sealed target here is one this session sealed; `inherited` turns that off.
             touched: sealed,
+            function: Some(format!("Propose{name}")),
         }
     }
 
@@ -413,13 +457,14 @@ mod tests {
         let text = render_handoff(
             "Submit every stage.",
             &copy([(true, 0), (true, 0)], (false, 2), (false, 0)),
+            &[],
         );
         assert!(text.starts_with("Submit every stage.\n"), "{text}");
         assert!(text.contains("- upper/a: out/a.json\n"), "{text}");
         assert!(text.contains("- upper/b: out/b.json\n"), "{text}");
         assert!(
             text.contains(
-                "- middle/m: tool id m-tool, output out/m.json, expected_revision rev-m-2, 3 attempt(s) left\n"
+                "- middle/m: function Proposem, tool id m-tool, output out/m.json, expected_revision rev-m-2, 3 attempt(s) left\n"
             ),
             "{text}"
         );

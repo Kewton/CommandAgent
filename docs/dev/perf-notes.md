@@ -356,9 +356,10 @@ the ledger:
   stage remains, the next provider turn starts from a fresh session seeded with
   the original prompt and a minimal host-derived stage handoff (sealed stages and
   targets with their adopted output paths, and the ready stages' unmet targets
-  with their tool ID, expected revision, output path, and remaining attempts),
-  followed by the boundary batch's own call and tool answers, which the model has
-  not read yet. No earlier tool transcript, model prose, or secret is carried over;
+  with the function to call, tool ID, expected revision, output path, and
+  remaining attempts). The boundary batch's stage receipts are folded into that
+  summary and its other unread answers are appended as text; no call or tool
+  record is replayed, and no earlier transcript, model prose, or secret is carried over;
 - any other value or invalid UTF-8 fails configuration resolution at the run
   entry points, before the first provider call, with a fixed message that never
   echoes the input.
@@ -384,8 +385,8 @@ parts): with the variable unset, empty, or `shared`, the two-stage synthetic
 scene must send byte-identical requests and emit identical events as before this
 change, including the `structured-stage-receipts` off corpus fixtures. With
 `fresh_per_stage`, the same scene must show the upstream stage's failed-check log
-absent from the downstream stage's first request (which holds the original prompt,
-the handoff, and the sealing batch's own call and answer only), exactly one `structured_stage_session_reset` event naming
+absent from the downstream stage's first request (which holds the original prompt
+and the handoff only), exactly one `structured_stage_session_reset` event naming
 the newly sealed stage IDs, the pre-reset message count, and the remaining target
 count with no prompt, tool output, or secret, a `not_ready` batch that does not reset, and a same-stage
 `resubmit` that does not reset while the ledger keeps its attempt counts.

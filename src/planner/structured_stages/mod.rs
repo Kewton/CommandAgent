@@ -339,6 +339,10 @@ pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::Stag
                             counts.target.limit.saturating_sub(counts.target.used)
                         }),
                         touched: touched.contains(&target.key),
+                        function: run
+                            .members
+                            .get(&target.tool_id)
+                            .map(|member| member.guard.name().to_string()),
                     }
                 })
                 .collect(),

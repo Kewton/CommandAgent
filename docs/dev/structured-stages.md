@@ -249,11 +249,16 @@ at a structured stage boundary. It changes no verification, no acceptance, and n
   that calls an already sealed stage again then counts that stage as this session's.)
 - **What it seeds.** One `user` message: the original request and, from the ledger alone, the
   fully sealed stages' targets with their adopted output paths, then the targets still unmet in the
-  ready stages (every dependency sealed) with their tool ID, output path, `expected_revision`, and
-  attempts left, and the run's attempts left. No earlier tool transcript, model statement,
-  `arguments/` body, or secret. After it come the batch that crossed the boundary — its assistant
-  call and every tool answer — because the model has not read them yet: no answer is dropped
-  unread. The earlier stage's pending feedback and empty-response counter are dropped.
+  ready stages (every dependency sealed) with the function the model calls, the tool ID, output
+  path, `expected_revision`, and attempts left, and the run's attempts left. The boundary batch's
+  stage receipts are folded into that summary; its other answers, which the model has not read yet
+  (a `Read` in the same batch, say), are appended as text so none is dropped unread. No call or
+  tool record is replayed, and no earlier attempt, failed check, model statement, `arguments/`
+  body, or secret is carried. The earlier stage's pending feedback and empty-response counter are
+  dropped.
+- **Where it is refused.** An invalid value is refused before any provider or classifier send:
+  at `--prompt` dispatch (before the request-pattern step), at the REPL's entry (before its
+  startup probe and Gate 1 classifier), and at the plan, ultra-plan, and session entries.
 - **What it keeps.** `StageLedger` attempt counts, generations, invalidations, `SchemaRefusals`,
   `calls_without_process`, `StageHold`'s holds, the G5 wallet, and the iteration count are not
   reset, and `StageFunnel`'s final gating is unchanged. The step wall clock is not restarted: every

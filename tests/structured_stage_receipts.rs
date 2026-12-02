@@ -3029,13 +3029,13 @@ mod with_the_strict_isolation {
             .to_string()
     }
 
-    /// The call a model makes from the handoff: `function`, on the revision the handoff names
-    /// for `stage`.
-    fn call_from_handoff(body: &Value, stage: &str, function: &str) -> String {
+    /// The call a model makes from the handoff alone: the function and the revision the handoff
+    /// names for `stage`. Nothing here comes from the test's own tool names.
+    fn call_from_handoff(body: &Value, stage: &str) -> String {
         let text = request_text(body);
         let line = text
             .lines()
-            .find(|line| line.starts_with(&format!("- {stage}/main: tool id ")))
+            .find(|line| line.starts_with(&format!("- {stage}/main: function ")))
             .unwrap_or_else(|| panic!("no handoff line for {stage}: {text}"));
         let field = |name: &str| {
             line.split(&format!("{name} "))
@@ -3045,7 +3045,7 @@ mod with_the_strict_isolation {
                 .unwrap_or_else(|| panic!("no {name} in {line}"))
                 .to_string()
         };
-        tool_reply(function, "good", &field("expected_revision"))
+        tool_reply(&field("function"), "good", &field("expected_revision"))
     }
 
     fn tool_roles(request: &Value) -> usize {
@@ -3055,9 +3055,10 @@ mod with_the_strict_isolation {
             .count()
     }
 
-    /// A: the upper stage seals after a `resubmit`. The next request carries the original prompt,
-    /// the handoff, and the seal's own call and answer — not the failed check before it. The model
-    /// calls the lower stage on the revision the handoff names, and the run completes.
+    /// A: the upper stage seals after a `resubmit`. The next request carries the original prompt
+    /// and the handoff only — not the seal's call and answer, nor the failed check before it. The
+    /// model calls the lower stage by the function and revision the handoff names, and the run
+    /// completes.
     #[test]
     fn fresh_per_stage_resets_before_the_next_stage_and_drops_the_failed_check_log() {
         let _guard = lock();
@@ -3067,7 +3068,7 @@ mod with_the_strict_isolation {
         let responder: Responder = Arc::new(|index, body| match index {
             1 => tool_reply(UPPER_TOOL, "bad", "initial"),
             2 => tool_reply(UPPER_TOOL, "good", "initial"),
-            3 => call_from_handoff(body, "lower", LOWER_TOOL),
+            3 => call_from_handoff(body, "lower"),
             _ => text_reply("done"),
         });
         let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
@@ -3103,12 +3104,7 @@ mod with_the_strict_isolation {
             1,
             "{roles:?}"
         );
-        assert_eq!(
-            tool_roles(lower_first),
-            1,
-            "only the seal's answer: {roles:?}"
-        );
-        assert_eq!(last_tool_answer(lower_first)["stage"]["status"], "sealed");
+        assert_eq!(roles, vec!["system", "user"], "the prompt and handoff only");
         let text = request_text(lower_first);
         assert!(
             text.contains("Submit both stages"),
@@ -3149,7 +3145,7 @@ mod with_the_strict_isolation {
                 (UPPER_TOOL, "good", "initial"),
             ]),
             2 => read_reply(UPPER_OUTPUT),
-            3 => call_from_handoff(body, "lower", LOWER_TOOL),
+            3 => call_from_handoff(body, "lower"),
             _ => text_reply("done"),
         });
         let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
@@ -3171,19 +3167,21 @@ mod with_the_strict_isolation {
         );
         // The `Read` batch took the boundary, and its answer is in the next request.
         let after_read = &requests[2];
-        assert_eq!(tool_roles(after_read), 1, "{:?}", message_roles(after_read));
-        let read_answer = after_read["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|message| message["role"] == "tool")
-            .unwrap();
+        // Folded into the handoff as text, not replayed as a tool record.
+        assert_eq!(
+            message_roles(after_read),
+            vec!["system", "user"],
+            "{:?}",
+            message_roles(after_read)
+        );
+        let handoff = request_text(after_read);
         assert!(
-            read_answer["content"]
-                .as_str()
-                .unwrap()
-                .contains("candidate"),
-            "the Read answer reaches the model: {read_answer}"
+            handoff.contains("--- Read\n") && handoff.contains("candidate"),
+            "the Read answer reaches the model: {handoff}"
+        );
+        assert!(
+            !handoff.contains("not_ready"),
+            "the earlier batch, already read, is not carried: {handoff}"
         );
         assert!(request_text(after_read).contains("Ready stages"));
         let events = reset_events(&env);
@@ -3197,8 +3195,8 @@ mod with_the_strict_isolation {
 
     /// E (review finding 2): a later session over a ledger whose upper stage an earlier session
     /// sealed. A `Read` alone is no boundary and its answer stays; sealing the middle stage in
-    /// this session is one, while the last stage remains. The model reaches the last stage on the
-    /// revision the handoff names.
+    /// this session is one, while the last stage remains. The model reaches the last stage by the
+    /// function and revision the handoff names.
     #[test]
     fn fresh_per_stage_takes_an_inherited_seal_as_its_base() {
         let _guard = lock();
@@ -3221,10 +3219,10 @@ mod with_the_strict_isolation {
                 if answer["status"] == "stale" {
                     tool_reply(LOWER_TOOL, "good", answer["revision"].as_str().unwrap())
                 } else {
-                    call_from_handoff(body, "third", super::THIRD_TOOL)
+                    call_from_handoff(body, "third")
                 }
             }
-            4 if !has_handoff_answered(body) => call_from_handoff(body, "third", super::THIRD_TOOL),
+            4 if !has_handoff_answered(body) => call_from_handoff(body, "third"),
             _ => text_reply("done"),
         });
         let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
@@ -3681,6 +3679,68 @@ mod with_the_strict_isolation {
             .unwrap()
     }
 
+    /// The binary with `COMMANDAGENT_STAGE_SESSION_POLICY` set to `value`, events at `events`, no
+    /// classifier key, and stdin closed.
+    fn policy_binary(
+        env: &Env,
+        url: &str,
+        arguments: &[&str],
+        events: &std::path::Path,
+        value: &std::ffi::OsStr,
+    ) -> std::process::Output {
+        let home = tempfile::tempdir().unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_commandagent"))
+            .arg("--extension-root")
+            .arg(super::extension_root())
+            .args(["--model", "m", "--chat-retries", "0"])
+            .args(["--provider", "lm-studio", "--lm-studio-host", url, "--yes"])
+            .args(["--max-iterations", "8"])
+            .arg("--state-dir")
+            .arg(env.evidence.join("state"))
+            .args(["--profile", WALK_PROFILE])
+            .args(arguments)
+            .current_dir(&env.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env(super::REGISTRY_ENV, &env.registry)
+            .env("COMMANDAGENT_EVAL_EVENTS", events)
+            .env(STAGE_SESSION_POLICY_ENV, value)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// The interactive session (no action: the REPL) refuses an invalid policy at its entry, before
+    /// its TTY check, its startup model-list probe, and its Gate 1 classifier. Without a terminal
+    /// the probe and the classifier cannot run here; what shows the order is that the refusal is
+    /// the policy's, not the TTY's, and that nothing reaches the 127.0.0.1 provider.
+    #[test]
+    fn the_binary_repl_refuses_an_invalid_stage_policy_at_its_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = lock();
+        for value in [
+            std::ffi::OsStr::new("bogus"),
+            std::ffi::OsStr::from_bytes(b"fresh\xff_per_stage"),
+        ] {
+            let env = Env::new();
+            env.write_walk_tools(Some(floor()));
+            let events = env.evidence.join("repl-events.jsonl");
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let output = policy_binary(&env, &http.url, &[], &events, value);
+            let requests = http.finish();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let said = format!("{value:?}: {}\n--- stderr\n{stderr}", output.status);
+            assert!(!output.status.success(), "{said}");
+            assert!(
+                stderr.contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "{said}"
+            );
+            assert!(!stderr.contains("stdin is not a TTY"), "{said}");
+            assert!(requests.is_empty(), "no provider send: {said}");
+        }
+    }
+
     /// Review of #1169, finding 1: `--prompt --request-pattern jev` with an invalid
     /// `COMMANDAGENT_STAGE_SESSION_POLICY` is refused before the request-pattern step, so it
     /// neither resolves a pattern (`request_pattern_resolved`, the step that would POST to the
@@ -3698,38 +3758,18 @@ mod with_the_strict_isolation {
             env.write_walk_tools(Some(floor()));
             let events = env.evidence.join("prompt-events.jsonl");
             let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
-            let home = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(env!("CARGO_BIN_EXE_commandagent"))
-                .arg("--extension-root")
-                .arg(super::extension_root())
-                .args(["--model", "m", "--chat-retries", "0"])
-                .args([
-                    "--provider",
-                    "lm-studio",
-                    "--lm-studio-host",
-                    &http.url,
-                    "--yes",
-                ])
-                .args(["--max-iterations", "8"])
-                .arg("--state-dir")
-                .arg(env.evidence.join("state"))
-                .args(["--profile", WALK_PROFILE])
-                .args([
+            let output = policy_binary(
+                &env,
+                &http.url,
+                &[
                     "--request-pattern",
                     "jev",
                     "--prompt",
                     "Submit both stages.",
-                ])
-                .current_dir(&env.root)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", home.path())
-                .env(super::REGISTRY_ENV, &env.registry)
-                .env("COMMANDAGENT_EVAL_EVENTS", &events)
-                .env(STAGE_SESSION_POLICY_ENV, value)
-                .stdin(std::process::Stdio::null())
-                .output()
-                .unwrap();
+                ],
+                &events,
+                value,
+            );
             let requests = http.finish();
             let said = format!(
                 "{value:?}: {}\n--- stderr\n{}",

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::planner::structured_stages::session_policy::{
     StageBoundaryCopy, StageBoundaryTracker, StageSessionPolicy, render_handoff, resolve_from_env,
+    unread_answers,
 };
 use crate::planner::structured_stages::{
     StageNote, StageRun, StageScope, StageShortfall, refuse_unmet_session, stage_boundary_copy,
@@ -85,18 +86,14 @@ fn reset_with_copy(
             "stage_ids": crossed.stage_ids,
         }),
     );
-    // The batch just run: its assistant call and every answer after it, which the model has not
-    // read yet. Everything before it is the earlier history the reset drops.
-    let unread = session
-        .messages
-        .iter()
-        .rposition(|message| message.role == "assistant" && !message.tool_calls.is_empty())
-        .map_or_else(Vec::new, |at| session.messages.split_off(at));
+    // The batch just run left answers the model has not read: they go into the handoff as
+    // text. A stage tool's receipt is folded into the handoff; no call or tool record is kept.
+    let unread = unread_answers(&session.messages, copy);
     session.messages = vec![crate::state::ConversationMessage::user(render_handoff(
         user_prompt,
         copy,
+        &unread,
     ))];
-    session.messages.extend(unread);
     true
 }
 
@@ -504,8 +501,9 @@ mod tests {
     }
 
     /// Issue #1169: `shared` reads nothing and changes nothing. `fresh_per_stage` at a boundary
-    /// replaces only `session.messages` (the session's ID and other fields go on) with the prompt
-    /// and the handoff, and records one event with numbers and stage IDs only.
+    /// replaces only `session.messages` (the session's ID and other fields go on) with one message:
+    /// the prompt, the handoff, and the batch's unread answers; it records one event with numbers
+    /// and stage IDs only.
     #[test]
     fn a_stage_boundary_replaces_only_the_messages_and_records_one_event() {
         use crate::planner::structured_stages::session_policy::{
@@ -526,6 +524,7 @@ mod tests {
             revision: format!("rev-{name}"),
             attempts_left: 2,
             touched: sealed,
+            function: Some(format!("Propose{name}")),
         };
         let copy = StageBoundaryCopy {
             stages: vec![
@@ -544,21 +543,24 @@ mod tests {
         };
         let mut session = SessionSnapshot::new();
         session.native_tools_disabled = true;
-        let call = |id: &str| crate::state::ToolCall {
+        let call = |id: &str, name: &str| crate::state::ToolCall {
             id: id.to_string(),
-            name: "ProposeUpper".to_string(),
+            name: name.to_string(),
             arguments: serde_json::json!({"mode": "good"}),
         };
         session.messages = vec![
             ConversationMessage::user("Submit both stages."),
-            ConversationMessage::assistant("the shape is off, again", vec![call("call-1")]),
-            ConversationMessage::tool_result(
-                "ProposeUpper",
-                Some("call-1"),
-                "check_failed transcript",
+            ConversationMessage::assistant(
+                "the shape is off, again",
+                vec![call("call-1", "Proposeu")],
             ),
-            ConversationMessage::assistant("", vec![call("call-2")]),
-            ConversationMessage::tool_result("ProposeUpper", Some("call-2"), "sealed answer"),
+            ConversationMessage::tool_result("Proposeu", Some("call-1"), "check_failed transcript"),
+            ConversationMessage::assistant(
+                "",
+                vec![call("call-2", "Proposeu"), call("call-3", "Read")],
+            ),
+            ConversationMessage::tool_result("Proposeu", Some("call-2"), "sealed receipt"),
+            ConversationMessage::tool_result("Read", Some("call-3"), "unread file text"),
         ];
         let id = session.id.clone();
 
@@ -571,7 +573,7 @@ mod tests {
             &mut tracker,
             &config,
         ));
-        assert_eq!(session.messages.len(), 5);
+        assert_eq!(session.messages.len(), 6);
 
         assert!(super::reset_with_copy(
             &mut session,
@@ -582,19 +584,24 @@ mod tests {
         ));
         assert_eq!(session.id, id);
         assert!(session.native_tools_disabled);
-        // The handoff, then this batch's call and answer, which the model has not read yet.
-        assert_eq!(session.messages.len(), 3);
-        let text = &session.messages[0].content;
+        // One user message: the handoff, with the batch's unread `Read` answer folded in as text.
+        // The seal's receipt is in the handoff; no call or tool record is replayed.
+        assert_eq!(session.messages.len(), 1);
         assert_eq!(session.messages[0].role, "user");
+        assert!(session.messages[0].tool_calls.is_empty());
+        let text = &session.messages[0].content;
         assert!(text.starts_with("Submit both stages."), "{text}");
         assert!(text.contains("upper/u: out/u.json"), "{text}");
-        assert!(text.contains("lower/l: tool id l-tool"), "{text}");
-        assert_eq!(session.messages[1].tool_calls[0].id, "call-2");
-        assert_eq!(session.messages[2].content, "sealed answer");
-        let all = serde_json::to_string(&session.messages).unwrap();
         assert!(
-            !all.contains("shape is off") && !all.contains("check_failed"),
-            "{all}"
+            text.contains("lower/l: function Proposel, tool id l-tool"),
+            "{text}"
+        );
+        assert!(text.contains("--- Read\nunread file text\n"), "{text}");
+        assert!(
+            !text.contains("shape is off")
+                && !text.contains("check_failed")
+                && !text.contains("sealed receipt"),
+            "{text}"
         );
 
         // The same seal again: no second reset, no second event.
@@ -615,7 +622,7 @@ mod tests {
             event,
             serde_json::json!({
                 "event": super::STAGE_SESSION_RESET_EVENT,
-                "session_message_count": 5,
+                "session_message_count": 6,
                 "remaining_target_count": 1,
                 "stage_ids": ["upper"],
             })
