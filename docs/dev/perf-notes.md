@@ -577,3 +577,113 @@ gate still fails with `error: unused variable: issue1203_unused`:
 | `bash scripts/ci.sh` | 101 |
 
 No gate, lint level, warning, test count, or assertion was changed.
+
+## CI/Acceptance Dedup and `scripts/ci.sh` Re-run Removal (Issue #1207)
+
+`acceptance.yml` no longer runs `bash scripts/ci.sh` a second time; it keeps only
+the `scrub changed files` step, and the job id and name stay `acceptance` because
+`main` branch protection requires that context. `scripts/ci.sh` no longer re-runs
+`corpus_regression`, `generality_guardrails`, and `conformance` after
+`cargo test --all-targets`; instead it reads that run's log and fails unless all
+three targets have a `Running tests/<target>.rs` line whose `test result:` line
+is `ok` with at least one pass and no failures. `.commandmate/verify.yaml` is
+unchanged: its non-Rust gates are not path-gated (a v1 verify has no path
+condition, so gating them would pass with nothing run), and `npm ci` is left for
+a separate Issue.
+
+### What was measured and how
+
+- Same machine (arm64 macOS, 28 CPUs), same toolchain (`rustc 1.94.0`, `cargo
+  1.94.0`), same commit (`c411dbea`), dedicated worktree target dir from
+  `.cargo/config.toml`, and every cargo invocation under `with-cargo-slot`.
+- `load15` (`sysctl -n vm.loadavg`, third field) gates each repetition: a run
+  starts and is accepted only when `load15 < 20` at both ends. One `after`
+  attempt was discarded because the machine's heavy-lock RSS cap (12288 MB)
+  stopped the process tree at 12295 MB; it was retried and is not counted.
+- The local change is confined to the region between `cargo test --all-targets`
+  and the next step, so both arms were measured on that region alone (3 accepted
+  runs each), not on a full `bash scripts/ci.sh` that would repeat ~12 minutes of
+  identical work per run. `before` runs the three duplicate invocations under
+  the slot; `after` runs the log check.
+
+| arm | run | start load15 | end load15 | wall |
+| --- | ---: | ---: | ---: | ---: |
+| before (3 duplicate cargo test runs) | 1 | 9.72 | 9.11 | 29.178 s |
+| before | 2 | 9.02 | 8.96 | 29.189 s |
+| before | 3 | 8.64 | 8.96 | 29.185 s |
+| after (all-targets log check) | 1 | 9.04 | 9.04 | 0.282 s |
+| after | 2 | 9.12 | 9.12 | 0.295 s |
+| after | 3 | 9.11 | 9.11 | 0.285 s |
+
+Median: `29.185 s` before, `0.285 s` after; the removed region costs every
+`ci.yml` run ~29 s (and cost every `acceptance` run the same, on top of its own
+`bash scripts/ci.sh`). Raw samples and the extracted checker are under the
+gitignored `target/perf-measure/`.
+
+### Test coverage is unchanged
+
+The all-targets section of each `before` run has the same 171 result blocks as the
+direct `after` run, compared per target on `(result, passed, failed, ignored,
+measured, filtered out)`; only the durations differ. In every `before` run the
+three appended re-runs duplicate a result that the all-targets pass already
+contained, with the same counts:
+
+| target | all-targets result | appended re-run result |
+| --- | --- | --- |
+| `corpus_regression` | `ok. 8 passed; 0 failed; 0 ignored` | `ok. 8 passed; 0 failed; 0 ignored` |
+| `generality_guardrails` | `ok. 10 passed; 0 failed; 0 ignored` | `ok. 10 passed; 0 failed; 0 ignored` |
+| `conformance` | `ok. 18 passed; 0 failed; 1 ignored` | `ok. 18 passed; 0 failed; 1 ignored` |
+
+So the removed lines added no test execution, and the log check keeps the same
+guarantee at no cost. No test, assertion, `#[ignore]`, or lint level changed.
+
+### The log check fails closed
+
+The extracted checker was run against the real log and against two mutations of
+it (verification two-point):
+
+| input | exit | message |
+| --- | ---: | --- |
+| real all-targets log | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
+| `conformance` `Running` line removed | 1 | `conformance: no Running line in the --all-targets log` |
+| `conformance` result changed to `FAILED. ... 2 failed` | 1 | `conformance: test result: FAILED. 18 passed; 2 failed; ...` |
+
+So a target that stops being built or run, or that fails, fails `scripts/ci.sh`
+instead of passing as a silent gap.
+
+### Honest-failure equivalence
+
+A temporary
+`mod __issue1207_unused_probe { fn probe_gate() { let issue1207_unused = 1; } }`
+was added to `src/lib.rs` (formatted, so `cargo fmt --check` still passed) and
+then reverted byte-for-byte (sha256 `9256a368...`). With `-D warnings` unchanged,
+each gate still fails with `error: unused variable: issue1207_unused`:
+
+| command | exit |
+| --- | ---: |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 |
+| `bash scripts/ci.sh` | 101 |
+
+### GitHub runner minutes
+
+Baseline from `gh run view --json jobs` on `develop` pushes (job wall clock,
+`startedAt` to `completedAt`):
+
+| run | commit | workflow | job | wall |
+| --- | --- | --- | --- | ---: |
+| `46903618578` | `c411dbea` | CI | CommandAgent Test and Guardrails | 1225 s (20m25s) |
+| `46903618311` | `c411dbea` | acceptance | acceptance | 1024 s (17m04s) |
+| `46904155398` | `e418ce21` | CI | CommandAgent Test and Guardrails | 926 s (15m26s) |
+| `46904155629` | `e418ce21` | acceptance | acceptance | 1142 s (19m02s) |
+
+The second pair is a cross-check on a different commit, not the baseline:
+`e418ce21` is an older merge than `c411dbea`, and the acceptance job varies with
+cache warmth (19m02s vs 17m04s). Inside the `c411dbea` acceptance job, the
+`Repository acceptance suite` step (the duplicate `bash scripts/ci.sh`) ran
+983 s (16m23s) of the 1024 s job; `scrub changed files` is the only remaining
+work. Dropping that step and the duplicate re-runs removes the whole acceptance
+Rust build/test time (~16 min per PR and per `develop` push, on top of the `CI`
+job's ~29 s from the re-run removal). The "after" GitHub number is not recorded
+here: it needs a run on a pushed branch, which this worker does not do. The PM
+records it in the PR body once the branch is pushed.

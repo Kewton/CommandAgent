@@ -6,10 +6,66 @@ export RUSTFLAGS="-D warnings"
 echo "Ignored Rust tests: 68 on Linux, 66 on macOS; the 10 PTY cases run nightly via scripts/ci-pty.sh (documented in docs/dev/ci-ignored-tests.md)"
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-cargo test --test corpus_regression
-cargo test --test generality_guardrails
-cargo test --test conformance
+# `--all-targets` runs every test target, including corpus_regression,
+# generality_guardrails, and conformance (none of them is #[ignore]d), so they
+# are not invoked a second time here. The run log is checked below so that a
+# target which stops being built or run fails the run instead of passing as a
+# silent coverage gap.
+rust_log="$(mktemp)"
+providerless_report=""
+cleanup() {
+  rm -f "$rust_log"
+  if [ -n "$providerless_report" ]; then
+    rm -f "$providerless_report"
+  fi
+}
+trap cleanup EXIT
+cargo test --all-targets 2>&1 | tee "$rust_log"
+python3 - "$rust_log" <<'PY'
+import pathlib
+import re
+import sys
+
+required = ("corpus_regression", "generality_guardrails", "conformance")
+lines = [
+    re.sub(r"\x1b\[[0-9;]*m", "", line)
+    for line in pathlib.Path(sys.argv[1])
+    .read_text(encoding="utf-8", errors="replace")
+    .splitlines()
+]
+problems = []
+for target in required:
+    start = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if line.strip().startswith(f"Running tests/{target}.rs")
+        ),
+        None,
+    )
+    if start is None:
+        problems.append(f"{target}: no Running line in the --all-targets log")
+        continue
+    result = next(
+        (line.strip() for line in lines[start:] if line.strip().startswith("test result:")),
+        None,
+    )
+    if result is None:
+        problems.append(f"{target}: no test result line")
+        continue
+    counts = re.search(r"test result: ok\. (\d+) passed; (\d+) failed;", result)
+    if counts is None or int(counts.group(1)) < 1 or int(counts.group(2)) != 0:
+        problems.append(f"{target}: {result}")
+if problems:
+    print(
+        "cargo test --all-targets did not run and pass every required target:",
+        file=sys.stderr,
+    )
+    for problem in problems:
+        print(f"  {problem}", file=sys.stderr)
+    sys.exit(1)
+print("all-targets log ran and passed: " + ", ".join(required))
+PY
 
 # The providerless black-box cases run the built binary through tests/cli_cases/harness.py,
 # so the binary is built first. The three pytest modules (not the runner alone) also check
@@ -26,7 +82,6 @@ from cli_cases import harness
 print("providerless network guard: " + harness.detect_guard().name)
 ' || echo "providerless network guard: unavailable (the pytest run below fails closed)"
 providerless_report="$(mktemp)"
-trap 'rm -f "$providerless_report"' EXIT
 python3 -m pytest -q -ra --junitxml="$providerless_report" \
   tests/test_providerless_cli.py \
   tests/test_providerless_doctor.py \
