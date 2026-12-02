@@ -221,6 +221,45 @@ secret value left; moving or deleting the file by hand removes it too. Without i
 that does not resume starts the counts and the deadline over, except on such a record, which it
 refuses. A damaged record is refused either way (below).
 
+## Stage-boundary session reset (Issue #1169)
+
+`COMMANDAGENT_STAGE_SESSION_POLICY` is an experimental opt-in that resets the model's conversation
+at a structured stage boundary. It changes no verification, no acceptance, and no ledger byte.
+
+| value | behavior |
+| --- | --- |
+| unset, empty, `shared` | one session for every stage, as before; outbound requests, events, and `session.json` are byte-identical |
+| `fresh_per_stage` | when a stage becomes fully `sealed` while an unmet stage remains, the next provider turn starts from a fresh session seeded with the original prompt and a minimal host handoff |
+| any other value, invalid UTF-8 | refused at the run entry points, before the first provider call, with one fixed message that never echoes the value |
+
+- **When it fires.** The boundary is judged from the host ledger on a copy (`observed_verdict`)
+  after a tool batch finishes; `StageRun::judge` writes, so it is not used. A ledger that this
+  process never opened is not opened here. The trigger is an edge: the session remembers, as of
+  its last reset, each fully sealed stage's targets and generations, and resets once when a stage
+  is fully sealed now with targets or generations it did not have then, while a target is still
+  unmet. A `resubmit`, a `stale`, a `not_ready`, another target of the same stage, a `Read` turn
+  after the reset, or the same seal seen again crosses no new boundary; an `invalidation` crosses
+  one only when the stage is sealed again on its next generation. A batch that leaves an answer
+  unread or a recoverable tool error does not reset; the model reads it first, and the boundary is
+  taken on the next batch that has neither. The tracker lives for one execution session, so a
+  session that starts with a stage already sealed (a resumed ledger, a later plan step) resets
+  once after its first eligible batch.
+- **What it seeds.** One `user` message: the original request and, from the ledger alone, the
+  fully sealed stages' targets with their adopted output paths, then the targets still unmet in the
+  ready stages (every dependency sealed) with their tool ID, output path, `expected_revision`, and
+  attempts left, and the run's attempts left. No earlier tool transcript, model statement,
+  `arguments/` body, or secret. The earlier stage's pending feedback and empty-response counter are
+  dropped.
+- **What it keeps.** `StageLedger` attempt counts, generations, invalidations, `SchemaRefusals`,
+  `calls_without_process`, `StageHold`'s holds, the G5 wallet, and the iteration count are not
+  reset, and `StageFunnel`'s final gating is unchanged. The step wall clock is not restarted: every
+  stage of one `--prompt` session shares the one `step_started` budget.
+- **The event.** `structured_stage_session_reset`, with the pre-reset `session_message_count`, the
+  `remaining_target_count` still unmet, and the newly sealed `stage_ids`. It carries no prompt,
+  model text, tool output, or secret.
+
+A run that declares no structured stage does nothing here and emits no event.
+
 ## Known limits
 
 Each row names what an operator sees and what to do.

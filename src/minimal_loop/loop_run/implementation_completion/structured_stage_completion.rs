@@ -10,11 +10,68 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use crate::config::Config;
+use crate::planner::structured_stages::session_policy::{
+    StageBoundaryCopy, StageBoundaryTracker, StageSessionPolicy, render_handoff, resolve_from_env,
+};
 use crate::planner::structured_stages::{
-    StageNote, StageRun, StageScope, StageShortfall, refuse_unmet_session,
+    StageNote, StageRun, StageScope, StageShortfall, refuse_unmet_session, stage_boundary_copy,
 };
 
 use super::super::context::{RunSessionOptions, RunSessionScope};
+
+/// The event a stage-boundary session reset records. Its name and its number keys are fixed
+/// identifiers; the stage IDs are under `stage_ids` because `stage` is a fixed-value key.
+pub(in super::super) const STAGE_SESSION_RESET_EVENT: &str = "structured_stage_session_reset";
+
+/// After a tool batch, with a `fresh_per_stage` policy, a newly sealed upstream stage while an
+/// unmet stage remains resets the execution session to one host-derived user message (Issue #1169).
+/// The ledger, holds, wall clock, and G5's wallet are untouched; only `session.messages` changes.
+/// Returns whether a reset happened. With `shared`, no stage, or no boundary, nothing is read.
+pub(in super::super) fn reset_session_at_stage_boundary(
+    session: &mut crate::state::SessionSnapshot,
+    user_prompt: &str,
+    tracker: &mut StageBoundaryTracker,
+    config: &Config,
+) -> bool {
+    if resolve_from_env().unwrap_or(StageSessionPolicy::Shared) != StageSessionPolicy::FreshPerStage
+    {
+        return false;
+    }
+    let Some(run) = current_stage_run() else {
+        return false;
+    };
+    let Some(copy) = stage_boundary_copy(&run) else {
+        return false;
+    };
+    reset_with_copy(session, user_prompt, tracker, &copy, config)
+}
+
+/// The reset itself, over a copy already taken.
+fn reset_with_copy(
+    session: &mut crate::state::SessionSnapshot,
+    user_prompt: &str,
+    tracker: &mut StageBoundaryTracker,
+    copy: &StageBoundaryCopy,
+    config: &Config,
+) -> bool {
+    let Some(crossed) = tracker.observe(copy) else {
+        return false;
+    };
+    crate::eval_events::emit(
+        config.eval_events_path.as_deref(),
+        serde_json::json!({
+            "event": STAGE_SESSION_RESET_EVENT,
+            "session_message_count": session.messages.len(),
+            "remaining_target_count": crossed.remaining_target_count,
+            "stage_ids": crossed.stage_ids,
+        }),
+    );
+    session.messages = vec![crate::state::ConversationMessage::user(render_handoff(
+        user_prompt,
+        copy,
+    ))];
+    true
+}
 
 /// How many times one session is sent back. The session's own budgets may stop it sooner.
 const MAX_STAGE_HOLDS: usize = 8;
@@ -417,5 +474,111 @@ mod tests {
         let funnel = StageFunnel::enter(&RunSessionOptions::default());
         let error = funnel.finish(Ok(1), &config).unwrap_err();
         assert!(command_refusal(&error).is_some(), "{error}");
+    }
+
+    /// Issue #1169: `shared` reads nothing and changes nothing. `fresh_per_stage` at a boundary
+    /// replaces only `session.messages` (the session's ID and other fields go on) with the prompt
+    /// and the handoff, and records one event with numbers and stage IDs only.
+    #[test]
+    fn a_stage_boundary_replaces_only_the_messages_and_records_one_event() {
+        use crate::planner::structured_stages::session_policy::{
+            StageBoundaryCopy, StageBoundaryTracker, StageCopy, TargetCopy, set_thread_policy_env,
+        };
+        use crate::state::{ConversationMessage, SessionSnapshot};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::tools::profile_tools::effects::config_for_test(temp.path());
+        let events = temp.path().join("events.jsonl");
+        config.eval_events_path = Some(events.clone());
+        let target = |name: &str, sealed: bool| TargetCopy {
+            target: name.to_string(),
+            tool: format!("{name}-tool"),
+            output_path: format!("out/{name}.json"),
+            sealed,
+            generation: 0,
+            revision: format!("rev-{name}"),
+            attempts_left: 2,
+        };
+        let copy = StageBoundaryCopy {
+            stages: vec![
+                StageCopy {
+                    id: "upper".to_string(),
+                    depends_on: Default::default(),
+                    targets: vec![target("u", true)],
+                },
+                StageCopy {
+                    id: "lower".to_string(),
+                    depends_on: ["upper".to_string()].into_iter().collect(),
+                    targets: vec![target("l", false)],
+                },
+            ],
+            run_attempts_left: 5,
+        };
+        let mut session = SessionSnapshot::new();
+        session.native_tools_disabled = true;
+        session.messages = vec![
+            ConversationMessage::user("Submit both stages."),
+            ConversationMessage::assistant("the upper stage failed: the shape is off", Vec::new()),
+            ConversationMessage::tool_result(
+                "ProposeUpper",
+                Some("call-1"),
+                "check_failed transcript",
+            ),
+        ];
+        let id = session.id.clone();
+
+        // `shared` (unset): no copy is read and the session is untouched.
+        set_thread_policy_env(None);
+        let mut tracker = StageBoundaryTracker::default();
+        assert!(!super::reset_session_at_stage_boundary(
+            &mut session,
+            "Submit both stages.",
+            &mut tracker,
+            &config,
+        ));
+        assert_eq!(session.messages.len(), 3);
+
+        assert!(super::reset_with_copy(
+            &mut session,
+            "Submit both stages.",
+            &mut tracker,
+            &copy,
+            &config,
+        ));
+        assert_eq!(session.id, id);
+        assert!(session.native_tools_disabled);
+        assert_eq!(session.messages.len(), 1);
+        let text = &session.messages[0].content;
+        assert!(text.starts_with("Submit both stages."), "{text}");
+        assert!(text.contains("upper/u: out/u.json"), "{text}");
+        assert!(text.contains("lower/l: tool id l-tool"), "{text}");
+        assert!(
+            !text.contains("shape is off") && !text.contains("transcript"),
+            "{text}"
+        );
+
+        // The same seal again: no second reset, no second event.
+        assert!(!super::reset_with_copy(
+            &mut session,
+            "Submit both stages.",
+            &mut tracker,
+            &copy,
+            &config,
+        ));
+        let recorded = std::fs::read_to_string(&events).unwrap();
+        let lines = recorded.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1, "{recorded}");
+        let mut event: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        // The writer stamps every record's schema version; the rest is this event's own.
+        event.as_object_mut().unwrap().remove("schema_version");
+        assert_eq!(
+            event,
+            serde_json::json!({
+                "event": super::STAGE_SESSION_RESET_EVENT,
+                "session_message_count": 3,
+                "remaining_target_count": 1,
+                "stage_ids": ["upper"],
+            })
+        );
     }
 }

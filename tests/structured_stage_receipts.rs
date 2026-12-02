@@ -396,7 +396,12 @@ mod off_control {
     /// Next to the secret: the words this feature made fixed, as text a run can carry.
     const RESERVED_WORDS_PROMPT: &str = "Check fake-dummy-credential-975-not-a-real-key next to stage_incomplete structured_stage_incomplete structured_stage_refused structured_stage_unmet.";
 
-    fn set_env(name: &str, value: Option<&str>) {
+    pub(super) fn set_env(name: &str, value: Option<&str>) {
+        set_env_os(name, value.map(std::ffi::OsStr::new));
+    }
+
+    /// As `set_env`, for a value that need not be UTF-8.
+    pub(super) fn set_env_os(name: &str, value: Option<&std::ffi::OsStr>) {
         // SAFETY: every env mutation in this binary holds `LOCK`.
         unsafe {
             match value {
@@ -2928,6 +2933,329 @@ mod with_the_strict_isolation {
             !events.contains("post_write_read_confirmation_completed"),
             "{events}"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Issue #1169: the opt-in `fresh_per_stage` session reset at a structured stage boundary.
+    // ---------------------------------------------------------------------------------------
+
+    const STAGE_SESSION_POLICY_ENV: &str = "COMMANDAGENT_STAGE_SESSION_POLICY";
+
+    /// Sets the policy for the length of `body`. The caller holds the process-wide `LOCK` that
+    /// every env mutation in this binary holds.
+    fn with_stage_policy<R>(value: Option<&str>, body: impl FnOnce() -> R) -> R {
+        with_stage_policy_os(value.map(std::ffi::OsStr::new), body)
+    }
+
+    /// As `with_stage_policy`, for a value that need not be UTF-8.
+    fn with_stage_policy_os<R>(value: Option<&std::ffi::OsStr>, body: impl FnOnce() -> R) -> R {
+        super::off_control::set_env_os(STAGE_SESSION_POLICY_ENV, value);
+        let out = body();
+        super::off_control::set_env(STAGE_SESSION_POLICY_ENV, None);
+        out
+    }
+
+    fn reset_events(env: &Env) -> Vec<Value> {
+        std::fs::read_to_string(env.evidence.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "structured_stage_session_reset")
+            .collect()
+    }
+
+    fn message_roles(request: &Value) -> Vec<String> {
+        request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|message| message["role"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn request_text(request: &Value) -> String {
+        request["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|message| message["content"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    }
+
+    /// Two tool calls in one reply, in the given order: `(name, mode, revision)` pairs.
+    fn double_tool_reply(calls: &[(&str, &str, &str)]) -> String {
+        let calls = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, mode, revision))| {
+                json!({
+                    "id": format!("call-{index}"),
+                    "type": "function",
+                    "function": {
+                        "name": *name,
+                        "arguments": json!({"mode": *mode, "expected_revision": *revision}).to_string(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"choices": [{"message": {"role": "assistant", "content": "", "tool_calls": calls}}]})
+            .to_string()
+    }
+
+    /// A: the upper stage seals after a `resubmit`, and the lower stage's first request carries
+    /// only the original prompt and the minimal handoff — not the upper stage's failed-check log.
+    #[test]
+    fn fresh_per_stage_resets_before_the_next_stage_and_drops_the_failed_check_log() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => tool_reply(UPPER_TOOL, "bad", "initial"),
+            2 => tool_reply(UPPER_TOOL, "good", "initial"),
+            3 => {
+                // After the reset the seeded handoff names the lower stage's revision.
+                let text = body.to_string();
+                let revision = text
+                    .split("lower/main:")
+                    .nth(1)
+                    .and_then(|rest| rest.split("expected_revision ").nth(1))
+                    .and_then(|rest| rest.split([',', '\n']).next())
+                    .map(str::trim)
+                    .unwrap_or("initial");
+                tool_reply(LOWER_TOOL, "good", revision)
+            }
+            _ => text_reply("done"),
+        });
+        let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, WALK_PROFILE, responder)
+        });
+        reset_for_test();
+        result.unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            std::fs::read(env.root.join(LOWER_OUTPUT)).unwrap(),
+            CANDIDATE
+        );
+
+        let events = reset_events(&env);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["stage_ids"], json!(["upper"]), "{}", events[0]);
+        assert!(
+            events[0]["session_message_count"].as_u64().unwrap() > 0,
+            "{}",
+            events[0]
+        );
+        assert!(
+            !events[0].to_string().contains("the shape is off"),
+            "the event never carries tool output: {}",
+            events[0]
+        );
+
+        // The lower stage's first request is after the upper seal, at request index 2.
+        let lower_first = &requests[2];
+        let roles = message_roles(lower_first);
+        assert!(
+            !roles.iter().any(|role| role == "tool"),
+            "no earlier tool transcript: {roles:?}"
+        );
+        assert_eq!(
+            roles.iter().filter(|role| *role == "user").count(),
+            1,
+            "{roles:?}"
+        );
+        let text = request_text(lower_first);
+        assert!(
+            text.contains("Submit both stages"),
+            "the prompt is kept: {text}"
+        );
+        assert!(
+            text.contains("Sealed stages"),
+            "the handoff is seeded: {text}"
+        );
+        assert!(
+            text.contains("Ready stages") && text.contains(super::LOWER_TOOL_ID),
+            "the handoff names the ready stage's tool: {text}"
+        );
+        assert!(
+            text.contains(&format!("upper/main: {UPPER_OUTPUT}")),
+            "the handoff names the sealed output: {text}"
+        );
+        assert!(
+            !text.contains("the shape is off") && !text.contains("check_failed"),
+            "the failed check log is not replayed: {text}"
+        );
+        assert_eq!(events[0]["remaining_target_count"], 1, "{}", events[0]);
+        assert_eq!(requests.len(), 4, "one request per turn, as before");
+
+        // The ledger went on through the reset: the run spent three attempts (a failed check, the
+        // upper seal, the lower seal), not a count started over at the boundary.
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(ledger_directory(&env).join("ledger.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["body"]["attempts_used"], 3, "{saved}");
+    }
+
+    /// B: one reply calls the lower stage `not_ready` and then seals the upper stage. That batch
+    /// leaves an answer unread, so no reset fires and the next request still carries it.
+    #[test]
+    fn fresh_per_stage_does_not_reset_a_batch_that_left_an_answer_unread() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let responder: Responder = Arc::new(|index, _| match index {
+            1 => double_tool_reply(&[
+                (LOWER_TOOL, "good", "initial"),
+                (UPPER_TOOL, "good", "initial"),
+            ]),
+            2 => tool_reply(LOWER_TOOL, "good", "initial"),
+            _ => text_reply("done"),
+        });
+        let (requests, _result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, WALK_PROFILE, responder)
+        });
+        reset_for_test();
+        // The batch after the unread `not_ready` answer still replays the tool history, and that
+        // history is the `not_ready` answer itself.
+        let after_unread = message_roles(&requests[1]);
+        assert!(
+            after_unread.iter().any(|role| role == "tool"),
+            "the unread answer is replayed: {after_unread:?}"
+        );
+        assert!(
+            request_text(&requests[1]).contains("not_ready"),
+            "the not_ready answer is the one read: {}",
+            request_text(&requests[1])
+        );
+        // The batch with the unread answer did not reset, and the lower seal that followed left
+        // no unmet stage: no boundary at all.
+        assert!(reset_events(&env).is_empty(), "{:?}", reset_events(&env));
+    }
+
+    /// C: two `resubmit`s of the same target are not a boundary. No reset fires, and the ledger
+    /// keeps both attempts.
+    #[test]
+    fn fresh_per_stage_does_not_reset_within_one_stage_and_keeps_attempt_counts() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_walk_tools(Some(floor()));
+        install_sandbox(&env);
+        let responder: Responder = Arc::new(|index, _| match index {
+            1 | 2 => tool_reply(UPPER_TOOL, "bad", "initial"),
+            _ => text_reply("stopping"),
+        });
+        let (_requests, _result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, WALK_PROFILE, responder)
+        });
+        reset_for_test();
+        assert!(
+            reset_events(&env).is_empty(),
+            "a same-stage resubmit is no boundary: {:?}",
+            reset_events(&env)
+        );
+        let directory = ledger_directory(&env);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("ledger.json")).unwrap()).unwrap();
+        let used = saved["body"]["attempts_used"].as_u64().unwrap_or(0);
+        assert!(used >= 2, "both attempts are kept: {saved}");
+    }
+
+    /// D: an invalid value fails before the first provider call in every entry point, with the
+    /// same fixed message, and never echoes the value.
+    #[test]
+    fn an_invalid_stage_session_policy_fails_before_any_provider_call() {
+        let _guard = lock();
+        let mut values: Vec<std::ffi::OsString> = ["bogus", "fresh_per_stage ", "fresh"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            values.push(std::ffi::OsStr::from_bytes(b"fresh\xff_per_stage").to_os_string());
+        }
+        for value in values.iter().map(std::ffi::OsString::as_os_str) {
+            let env = Env::new();
+            env.write_walk_tools(Some(floor()));
+            install_sandbox(&env);
+            // `--prompt`
+            let responder: Responder = Arc::new(|_, _| text_reply("never asked"));
+            let http = FakeHttp::start(responder);
+            let prompt_config = config(&env, WALK_PROFILE, &http.url);
+            let mut client = client_from_config(&prompt_config, false).unwrap();
+            let prompt = with_stage_policy_os(Some(value), || {
+                run_session_with_outcome_with_ui(
+                    client.as_mut(),
+                    &mut SessionSnapshot::new(),
+                    "Submit both stages.",
+                    &[],
+                    &prompt_config,
+                    &NOOP_UI,
+                )
+            });
+            let prompt_requests = http.finish();
+            reset_for_test();
+            let error = prompt
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert_eq!(
+                error,
+                "invalid COMMANDAGENT_STAGE_SESSION_POLICY: expected unset, empty, `shared`, or `fresh_per_stage`",
+                "{value:?}"
+            );
+            assert!(prompt_requests.is_empty(), "no provider call: {value:?}");
+
+            // `--plan-run`
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let plan_config = config(&env, WALK_PROFILE, &http.url);
+            let mut client = client_from_config(&plan_config, false).unwrap();
+            let plan = StepPlan {
+                goal: "Submit both stages.".to_string(),
+                steps: vec![setup_step("Submit the upper stage")],
+            };
+            let plan_run = with_stage_policy_os(Some(value), || {
+                run_step_plan(client.as_mut(), &plan, &plan_config)
+            });
+            let plan_requests = http.finish();
+            reset_for_test();
+            let error = plan_run
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                error.contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "plan-run: {value:?}: {error}"
+            );
+            assert!(plan_requests.is_empty(), "no provider call: {value:?}");
+
+            // `--ultra-plan-run`
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let ultra_config = config(&env, WALK_PROFILE, &http.url);
+            let mut planner = client_from_config(&ultra_config, true).unwrap();
+            let mut execution = client_from_config(&ultra_config, false).unwrap();
+            let plan = two_phase_plan(
+                "create",
+                "submit the upper stage.",
+                "submit the lower stage.",
+            );
+            let ultra_run = with_stage_policy_os(Some(value), || {
+                run_ultra_plan(planner.as_mut(), execution.as_mut(), &plan, &ultra_config)
+            });
+            let ultra_requests = http.finish();
+            reset_for_test();
+            let error = ultra_run
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                error.contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "ultra-plan-run: {value:?}: {error}"
+            );
+            assert!(ultra_requests.is_empty(), "no provider call: {value:?}");
+        }
     }
 
     /// An implement step counts what starts no process as reading (S8), and a seal as a move. The
