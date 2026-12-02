@@ -279,6 +279,7 @@ pub fn generate_and_run_ultra_plan_with_ui(
 ) -> anyhow::Result<String> {
     super::repair_session_policy::resolve_from_env()?;
     phase_session_policy::resolve_from_env()?;
+    super::super::driver::resolve_stage_session_policy()?;
     crate::tools::profile_tools::refuse_for_client(config, &*execution)?;
     let plan = generate_ultra_plan_with_ui(planner, goal, config, ui)?;
     save_ultra_plan(&config.workspace_root, &plan)?;
@@ -303,6 +304,7 @@ pub fn run_ultra_plan_with_ui(
 ) -> anyhow::Result<String> {
     super::repair_session_policy::resolve_from_env()?;
     phase_session_policy::resolve_from_env()?;
+    super::super::driver::resolve_stage_session_policy()?;
     crate::structured_budget::command::guard(config)?;
     crate::tools::profile_tools::refuse_plan_for_client(&plan.profile, config, &*execution)?;
     let preset_plan = crate::planner::ultra_preset::is_profile_preset_plan(config, plan);

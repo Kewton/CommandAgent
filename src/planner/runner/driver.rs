@@ -927,6 +927,13 @@ pub fn generate_and_run_step_plan(
     generate_and_run_step_plan_with_ui(planner, execution, goal, config, &NOOP_UI)
 }
 
+/// Validates the opt-in stage-session policy before the first provider call (Issue #1169). The
+/// UltraPlan flow calls this from its entry points; the audit's one `structured_stages` literal in
+/// `flow.rs` is what keeps the path there, so the read lives here.
+pub(crate) fn resolve_stage_session_policy() -> anyhow::Result<()> {
+    crate::planner::structured_stages::session_policy::resolve_from_env().map(|_| ())
+}
+
 pub fn generate_and_run_step_plan_with_ui(
     planner: &mut dyn ChatClient,
     execution: &mut dyn ChatClient,
@@ -935,6 +942,7 @@ pub fn generate_and_run_step_plan_with_ui(
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
     super::phase::repair_session_policy::resolve_from_env()?;
+    crate::planner::structured_stages::session_policy::resolve_from_env()?;
     crate::tools::profile_tools::refuse_for_client(config, &*execution)?;
     let plan = generate_step_plan_with_ui(planner, goal, config, ui)?;
     save_step_plan(&config.workspace_root, &plan)?;
@@ -956,6 +964,7 @@ pub fn run_step_plan_with_ui(
     ui: &dyn InteractionUi,
 ) -> anyhow::Result<String> {
     super::phase::repair_session_policy::resolve_from_env()?;
+    crate::planner::structured_stages::session_policy::resolve_from_env()?;
     crate::tools::profile_tools::refuse_for_client(config, &*client)?;
     let mut session = SessionSnapshot::new();
     run_step_plan_with_session_with_ui(
