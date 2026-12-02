@@ -271,6 +271,19 @@ fn diagnostic_body<'a>(diagnostic: &'a str, path: &Path, line: usize) -> &'a str
         .unwrap_or_else(|| panic!("diagnostic lacks the prefix {prefix:?}: {diagnostic}"))
 }
 
+/// The count line a libtest child prints, so a run that executed nothing cannot
+/// pass on stray text elsewhere in the output.
+const CHILD_SUMMARY: &str = "test result: ok. 1 passed; 0 failed;";
+
+fn assert_child_passed(test: &str, output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line.starts_with(CHILD_SUMMARY)),
+        "child {test} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Re-runs `test` in a child with a cleared environment, so a credential this
 /// test needs set (or absent) is the child's alone and no parallel test sees it.
 fn in_own_process(test: &str, key: Option<&str>) {
@@ -290,12 +303,7 @@ fn in_own_process(test: &str, key: Option<&str>) {
         command.env("JEV_API_KEY", key);
     }
     let output = command.output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "child {test} failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_child_passed(test, &output);
 }
 
 fn child() -> bool {
@@ -743,12 +751,7 @@ fn in_own_process_with(test: &str, envs: &[(&str, &str)]) {
         command.env(name, value);
     }
     let output = command.output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "child {test} failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_child_passed(test, &output);
 }
 
 /// Debug of the classifier hides the endpoint and model as well as the key.
@@ -760,6 +763,11 @@ fn classifier_debug_hides_endpoint_and_model() {
         Duration::from_millis(10),
     );
     let debug = format!("{classifier:?}");
+    assert_eq!(
+        debug,
+        r#"JevClassifier { endpoint: "<configured>", model: "<configured>", timeout: "<configured>", auth: Some("<redacted>") }"#,
+        "{debug}"
+    );
     assert!(!debug.contains("synthetic-debug-1201"), "{debug}");
     assert!(!debug.contains("synthetic-model-1201"), "{debug}");
     assert!(!debug.contains("127.0.0.1:9"), "{debug}");

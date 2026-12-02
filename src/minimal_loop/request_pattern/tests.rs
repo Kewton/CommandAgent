@@ -461,6 +461,24 @@ fn explicit_intent_and_off_mode_do_not_route() {
     }
 }
 
+/// The fixed diagnostic body for each System One key. Comparing the whole body
+/// to this detects a leaked value, an environment-reference name, or a path in
+/// one assertion, instead of a negative check for one substring.
+fn expected_diagnostic(key: &str) -> &'static str {
+    match key {
+        "request_pattern_endpoint" => {
+            "request_pattern_endpoint expects an http or https URL without credentials"
+        }
+        "request_pattern_model" => {
+            "request_pattern_model expects printable ASCII without whitespace, at most 64 characters"
+        }
+        "request_pattern_timeout_secs" => {
+            "request_pattern_timeout_secs expects an integer from 1 to 60"
+        }
+        other => panic!("unexpected key {other}"),
+    }
+}
+
 fn write_config(root: &Path, text: &str) {
     std::fs::create_dir_all(root.join(".commandagent")).unwrap();
     std::fs::write(root.join(".commandagent/config.toml"), text).unwrap();
@@ -628,9 +646,9 @@ fn invalid_systemone_values_fail_with_file_line_and_key_only() {
         // leak check.
         let path = dir.path().join(".commandagent/config.toml");
         let body = diagnostic_body(&error, &path, 1);
-        assert!(body.contains(key), "{line}: {body}");
-        assert!(!body.contains("secret"), "{line}: leaks the value: {body}");
-        assert!(!body.contains("pw"), "{line}: leaks the value: {body}");
+        // The whole fixed body: a leaked value, a path, or the key missing all
+        // fail this one equality.
+        assert_eq!(body, expected_diagnostic(key), "{line}: {body}");
     }
 }
 
@@ -750,8 +768,16 @@ fn environment_references_are_refused_for_endpoint_and_model_without_echoing() {
             .to_string();
         let path = dir.path().join(".commandagent/config.toml");
         let body = diagnostic_body(&error, &path, 1);
-        assert!(body.contains(key), "{line}: {body}");
-        assert!(!body.contains("synthetic-1201-value"), "{line}: {body}");
+        // The whole fixed body, so the reference name or its expanded value
+        // leaking fails the equality.
+        assert_eq!(
+            body,
+            format!("{key} must not contain an environment reference"),
+            "{line}: {body}"
+        );
+        // And neither the full reference nor the bare name appears.
+        assert!(!body.contains("SECRET_1201"), "{line}: {body}");
+        assert!(!body.contains("${"), "{line}: {body}");
     }
 }
 
@@ -830,22 +856,34 @@ fn debug_of_configured_values_hides_endpoint_model_and_timeout() {
         None,
     );
 
-    for (label, debug) in [
-        ("JevClassifier", format!("{classifier:?}")),
-        ("SystemOneClient", format!("{client:?}")),
+    for (label, debug, expected) in [
+        (
+            "JevClassifier",
+            format!("{classifier:?}"),
+            r#"JevClassifier { endpoint: "<configured>", model: "<configured>", timeout: "<configured>", auth: None }"#,
+        ),
+        (
+            "SystemOneClient",
+            format!("{client:?}"),
+            r#"SystemOneClient { endpoint: "<configured>", model: "<configured>", timeout: "<configured>", auth: None }"#,
+        ),
         (
             "SystemOneTarget",
             format!("{:?}", super::systemone_target(dir.path()).unwrap()),
+            r#"SystemOneTarget { endpoint: "<configured>", model: "<configured>", timeout: "<configured>" }"#,
         ),
     ] {
-        assert!(
-            !debug.contains("synthetic-endpoint-1201"),
-            "{label}: {debug}"
-        );
-        assert!(!debug.contains("synthetic-model-1201"), "{label}: {debug}");
-        assert!(!debug.contains("127.0.0.1:8009"), "{label}: {debug}");
-        assert!(!debug.contains("7s"), "{label}: {debug}");
-        assert_eq!(debug.matches("<configured>").count(), 3, "{label}: {debug}");
+        // The whole Debug string, so any configured endpoint, model, or timeout,
+        // or any other stray field, fails the equality.
+        assert_eq!(debug, expected, "{label}: {debug}");
+        for leaked in [
+            "synthetic-endpoint-1201",
+            "synthetic-model-1201",
+            "127.0.0.1:8009",
+            "7s",
+        ] {
+            assert!(!debug.contains(leaked), "{label}: {leaked} in {debug}");
+        }
     }
 }
 
@@ -858,6 +896,11 @@ fn classifier_debug_hides_the_key() {
         std::time::Duration::from_millis(10),
     );
     let debug = format!("{classifier:?}");
+    assert_eq!(
+        debug,
+        r#"JevClassifier { endpoint: "<configured>", model: "<configured>", timeout: "<configured>", auth: Some("<redacted>") }"#,
+        "{debug}"
+    );
     assert!(!debug.contains("secret-test-key-1201"), "{debug}");
     assert!(debug.contains("<redacted>"), "{debug}");
 }
