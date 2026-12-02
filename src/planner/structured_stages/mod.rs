@@ -307,6 +307,11 @@ pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::Stag
         .iter()
         .map(|status| (&status.key, status))
         .collect::<BTreeMap<_, _>>();
+    let touched = run
+        .touched
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let mut run_attempts_left = None;
     let stages = contract
         .stages()
@@ -333,6 +338,7 @@ pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::Stag
                         attempts_left: counts.map_or(0, |counts| {
                             counts.target.limit.saturating_sub(counts.target.used)
                         }),
+                        touched: touched.contains(&target.key),
                     }
                 })
                 .collect(),

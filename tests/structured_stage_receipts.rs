@@ -31,6 +31,10 @@ const UPPER_TOOL: &str = "ProposeUpper";
 const LOWER_TOOL: &str = "ProposeLower";
 const UPPER_OUTPUT: &str = "out/upper.json";
 const LOWER_OUTPUT: &str = "out/lower.json";
+const THREE_PROFILE: &str = "stage-three";
+const THIRD_TOOL_ID: &str = "stage-third-tool";
+const THIRD_TOOL: &str = "ProposeThird";
+const THIRD_OUTPUT: &str = "out/third.json";
 const FIXED_INPUT: &str = "fixed/seed.json";
 const CANDIDATE: &[u8] = b"{\"stage\":\"candidate\"}\n";
 
@@ -119,6 +123,18 @@ fn extension_root() -> &'static Path {
         for (profile, text) in [
             (WALK_PROFILE, manifest(WALK_PROFILE, &both, &walk)),
             (NO_FLOOR_PROFILE, manifest(NO_FLOOR_PROFILE, &both, &walk)),
+            (
+                THREE_PROFILE,
+                manifest(
+                    THREE_PROFILE,
+                    &[UPPER_TOOL_ID, LOWER_TOOL_ID, THIRD_TOOL_ID],
+                    &[
+                        ("upper", UPPER_TOOL_ID),
+                        ("lower", LOWER_TOOL_ID),
+                        ("third", THIRD_TOOL_ID),
+                    ],
+                ),
+            ),
             (
                 UNKNOWN_TOOL_PROFILE,
                 manifest(
@@ -293,6 +309,16 @@ impl Env {
         self.write_tool(
             (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
             &stage_schema(&[UPPER_OUTPUT, FIXED_INPUT]),
+            floor,
+        );
+    }
+
+    /// The walk, and a third stage that reads the lower stage's output (Issue #1169).
+    fn write_three_tools(&self, floor: Option<Value>) {
+        self.write_walk_tools(floor.clone());
+        self.write_tool(
+            (THIRD_TOOL_ID, THIRD_TOOL, THIRD_OUTPUT),
+            &stage_schema(&[LOWER_OUTPUT, FIXED_INPUT]),
             floor,
         );
     }
@@ -3003,8 +3029,35 @@ mod with_the_strict_isolation {
             .to_string()
     }
 
-    /// A: the upper stage seals after a `resubmit`, and the lower stage's first request carries
-    /// only the original prompt and the minimal handoff — not the upper stage's failed-check log.
+    /// The call a model makes from the handoff: `function`, on the revision the handoff names
+    /// for `stage`.
+    fn call_from_handoff(body: &Value, stage: &str, function: &str) -> String {
+        let text = request_text(body);
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("- {stage}/main: tool id ")))
+            .unwrap_or_else(|| panic!("no handoff line for {stage}: {text}"));
+        let field = |name: &str| {
+            line.split(&format!("{name} "))
+                .nth(1)
+                .and_then(|rest| rest.split(',').next())
+                .map(str::trim)
+                .unwrap_or_else(|| panic!("no {name} in {line}"))
+                .to_string()
+        };
+        tool_reply(function, "good", &field("expected_revision"))
+    }
+
+    fn tool_roles(request: &Value) -> usize {
+        message_roles(request)
+            .iter()
+            .filter(|role| *role == "tool")
+            .count()
+    }
+
+    /// A: the upper stage seals after a `resubmit`. The next request carries the original prompt,
+    /// the handoff, and the seal's own call and answer — not the failed check before it. The model
+    /// calls the lower stage on the revision the handoff names, and the run completes.
     #[test]
     fn fresh_per_stage_resets_before_the_next_stage_and_drops_the_failed_check_log() {
         let _guard = lock();
@@ -3014,18 +3067,7 @@ mod with_the_strict_isolation {
         let responder: Responder = Arc::new(|index, body| match index {
             1 => tool_reply(UPPER_TOOL, "bad", "initial"),
             2 => tool_reply(UPPER_TOOL, "good", "initial"),
-            3 => {
-                // After the reset the seeded handoff names the lower stage's revision.
-                let text = body.to_string();
-                let revision = text
-                    .split("lower/main:")
-                    .nth(1)
-                    .and_then(|rest| rest.split("expected_revision ").nth(1))
-                    .and_then(|rest| rest.split([',', '\n']).next())
-                    .map(str::trim)
-                    .unwrap_or("initial");
-                tool_reply(LOWER_TOOL, "good", revision)
-            }
+            3 => call_from_handoff(body, "lower", LOWER_TOOL),
             _ => text_reply("done"),
         });
         let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
@@ -3041,6 +3083,7 @@ mod with_the_strict_isolation {
         let events = reset_events(&env);
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0]["stage_ids"], json!(["upper"]), "{}", events[0]);
+        assert_eq!(events[0]["remaining_target_count"], 1, "{}", events[0]);
         assert!(
             events[0]["session_message_count"].as_u64().unwrap() > 0,
             "{}",
@@ -3055,27 +3098,21 @@ mod with_the_strict_isolation {
         // The lower stage's first request is after the upper seal, at request index 2.
         let lower_first = &requests[2];
         let roles = message_roles(lower_first);
-        assert!(
-            !roles.iter().any(|role| role == "tool"),
-            "no earlier tool transcript: {roles:?}"
-        );
         assert_eq!(
             roles.iter().filter(|role| *role == "user").count(),
             1,
             "{roles:?}"
         );
+        assert_eq!(
+            tool_roles(lower_first),
+            1,
+            "only the seal's answer: {roles:?}"
+        );
+        assert_eq!(last_tool_answer(lower_first)["stage"]["status"], "sealed");
         let text = request_text(lower_first);
         assert!(
             text.contains("Submit both stages"),
             "the prompt is kept: {text}"
-        );
-        assert!(
-            text.contains("Sealed stages"),
-            "the handoff is seeded: {text}"
-        );
-        assert!(
-            text.contains("Ready stages") && text.contains(super::LOWER_TOOL_ID),
-            "the handoff names the ready stage's tool: {text}"
         );
         assert!(
             text.contains(&format!("upper/main: {UPPER_OUTPUT}")),
@@ -3085,7 +3122,6 @@ mod with_the_strict_isolation {
             !text.contains("the shape is off") && !text.contains("check_failed"),
             "the failed check log is not replayed: {text}"
         );
-        assert_eq!(events[0]["remaining_target_count"], 1, "{}", events[0]);
         assert_eq!(requests.len(), 4, "one request per turn, as before");
 
         // The ledger went on through the reset: the run spent three attempts (a failed check, the
@@ -3097,41 +3133,125 @@ mod with_the_strict_isolation {
         assert_eq!(saved["body"]["attempts_used"], 3, "{saved}");
     }
 
-    /// B: one reply calls the lower stage `not_ready` and then seals the upper stage. That batch
-    /// leaves an answer unread, so no reset fires and the next request still carries it.
+    /// B (review finding 3): one reply calls the lower stage `not_ready` and seals the upper
+    /// stage. That batch leaves an answer unread, so it does not reset. The next batch only
+    /// `Read`s the upper output: the boundary is taken then, once, and the `Read` answer still
+    /// reaches the next request with the handoff. The model goes on from the handoff alone.
     #[test]
     fn fresh_per_stage_does_not_reset_a_batch_that_left_an_answer_unread() {
         let _guard = lock();
         let env = Env::new();
         env.write_walk_tools(Some(floor()));
         install_sandbox(&env);
-        let responder: Responder = Arc::new(|index, _| match index {
+        let responder: Responder = Arc::new(|index, body| match index {
             1 => double_tool_reply(&[
                 (LOWER_TOOL, "good", "initial"),
                 (UPPER_TOOL, "good", "initial"),
             ]),
-            2 => tool_reply(LOWER_TOOL, "good", "initial"),
+            2 => read_reply(UPPER_OUTPUT),
+            3 => call_from_handoff(body, "lower", LOWER_TOOL),
             _ => text_reply("done"),
         });
-        let (requests, _result) = with_stage_policy(Some("fresh_per_stage"), || {
+        let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
             run(&env, WALK_PROFILE, responder)
         });
         reset_for_test();
-        // The batch after the unread `not_ready` answer still replays the tool history, and that
-        // history is the `not_ready` answer itself.
-        let after_unread = message_roles(&requests[1]);
-        assert!(
-            after_unread.iter().any(|role| role == "tool"),
-            "the unread answer is replayed: {after_unread:?}"
+        result.unwrap_or_else(|error| panic!("{error}"));
+        // The batch with the unread `not_ready` answer did not reset: that answer is read.
+        assert_eq!(
+            tool_roles(&requests[1]),
+            2,
+            "{:?}",
+            message_roles(&requests[1])
         );
         assert!(
             request_text(&requests[1]).contains("not_ready"),
             "the not_ready answer is the one read: {}",
             request_text(&requests[1])
         );
-        // The batch with the unread answer did not reset, and the lower seal that followed left
-        // no unmet stage: no boundary at all.
-        assert!(reset_events(&env).is_empty(), "{:?}", reset_events(&env));
+        // The `Read` batch took the boundary, and its answer is in the next request.
+        let after_read = &requests[2];
+        assert_eq!(tool_roles(after_read), 1, "{:?}", message_roles(after_read));
+        let read_answer = after_read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert!(
+            read_answer["content"]
+                .as_str()
+                .unwrap()
+                .contains("candidate"),
+            "the Read answer reaches the model: {read_answer}"
+        );
+        assert!(request_text(after_read).contains("Ready stages"));
+        let events = reset_events(&env);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["stage_ids"], json!(["upper"]), "{}", events[0]);
+        assert_eq!(
+            std::fs::read(env.root.join(LOWER_OUTPUT)).unwrap(),
+            CANDIDATE
+        );
+    }
+
+    /// E (review finding 2): a later session over a ledger whose upper stage an earlier session
+    /// sealed. A `Read` alone is no boundary and its answer stays; sealing the middle stage in
+    /// this session is one, while the last stage remains. The model reaches the last stage on the
+    /// revision the handoff names.
+    #[test]
+    fn fresh_per_stage_takes_an_inherited_seal_as_its_base() {
+        let _guard = lock();
+        let env = Env::new();
+        env.write_three_tools(Some(floor()));
+        install_sandbox(&env);
+        // The earlier session, with the policy off: it seals the upper stage and stops.
+        let first: Responder = Arc::new(|index, _| match index {
+            1 => tool_reply(UPPER_TOOL, "good", "initial"),
+            _ => text_reply("stopping"),
+        });
+        let (_requests, _result) = run(&env, super::THREE_PROFILE, first);
+        assert!(reset_events(&env).is_empty());
+
+        let later: Responder = Arc::new(|index, body| match index {
+            1 => read_reply(UPPER_OUTPUT),
+            2 => tool_reply(LOWER_TOOL, "good", "initial"),
+            3 => {
+                let answer = last_tool_answer(body);
+                if answer["status"] == "stale" {
+                    tool_reply(LOWER_TOOL, "good", answer["revision"].as_str().unwrap())
+                } else {
+                    call_from_handoff(body, "third", super::THIRD_TOOL)
+                }
+            }
+            4 if !has_handoff_answered(body) => call_from_handoff(body, "third", super::THIRD_TOOL),
+            _ => text_reply("done"),
+        });
+        let (requests, result) = with_stage_policy(Some("fresh_per_stage"), || {
+            run(&env, super::THREE_PROFILE, later)
+        });
+        reset_for_test();
+        result.unwrap_or_else(|error| panic!("{error}"));
+        // The `Read` reset nothing: its answer and the prompt are both there, with no handoff.
+        let after_read = &requests[1];
+        assert_eq!(tool_roles(after_read), 1, "{:?}", message_roles(after_read));
+        assert!(
+            !request_text(after_read).contains("Ready stages"),
+            "{}",
+            request_text(after_read)
+        );
+        let events = reset_events(&env);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["stage_ids"], json!(["lower"]), "{}", events[0]);
+        assert_eq!(
+            std::fs::read(env.root.join(super::THIRD_OUTPUT)).unwrap(),
+            CANDIDATE
+        );
+    }
+
+    /// Whether the last answer is the third stage's seal: the run has nothing left to call.
+    fn has_handoff_answered(body: &Value) -> bool {
+        has_tool_answer(body) && last_tool_answer(body)["path"] == super::THIRD_OUTPUT
     }
 
     /// C: two `resubmit`s of the same target are not a boundary. No reset fires, and the ledger
@@ -3559,6 +3679,80 @@ mod with_the_strict_isolation {
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
+    }
+
+    /// Review of #1169, finding 1: `--prompt --request-pattern jev` with an invalid
+    /// `COMMANDAGENT_STAGE_SESSION_POLICY` is refused before the request-pattern step, so it
+    /// neither resolves a pattern (`request_pattern_resolved`, the step that would POST to the
+    /// classifier) nor sends to the provider. `JEV_API_KEY` stays unset, so no run of this test can
+    /// reach the real classifier; the resolution event is what shows the step ran.
+    #[test]
+    fn the_binary_on_prompt_refuses_an_invalid_stage_policy_before_the_request_pattern() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = lock();
+        for value in [
+            std::ffi::OsStr::new("bogus"),
+            std::ffi::OsStr::from_bytes(b"fresh\xff_per_stage"),
+        ] {
+            let env = Env::new();
+            env.write_walk_tools(Some(floor()));
+            let events = env.evidence.join("prompt-events.jsonl");
+            let http = FakeHttp::start(Arc::new(|_, _| text_reply("never asked")));
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_commandagent"))
+                .arg("--extension-root")
+                .arg(super::extension_root())
+                .args(["--model", "m", "--chat-retries", "0"])
+                .args([
+                    "--provider",
+                    "lm-studio",
+                    "--lm-studio-host",
+                    &http.url,
+                    "--yes",
+                ])
+                .args(["--max-iterations", "8"])
+                .arg("--state-dir")
+                .arg(env.evidence.join("state"))
+                .args(["--profile", WALK_PROFILE])
+                .args([
+                    "--request-pattern",
+                    "jev",
+                    "--prompt",
+                    "Submit both stages.",
+                ])
+                .current_dir(&env.root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home.path())
+                .env(super::REGISTRY_ENV, &env.registry)
+                .env("COMMANDAGENT_EVAL_EVENTS", &events)
+                .env(STAGE_SESSION_POLICY_ENV, value)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let requests = http.finish();
+            let said = format!(
+                "{value:?}: {}\n--- stderr\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!output.status.success(), "{said}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("invalid COMMANDAGENT_STAGE_SESSION_POLICY"),
+                "{said}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stderr).contains("bogus"),
+                "the value is never echoed: {said}"
+            );
+            assert!(requests.is_empty(), "no provider send: {said}");
+            let recorded = std::fs::read_to_string(&events).unwrap_or_default();
+            assert!(
+                !recorded.contains("request_pattern_resolved"),
+                "the request-pattern step never ran: {recorded}"
+            );
+        }
     }
 
     /// An entry's plan and a model that submits what its step says. `seal_lower` false leaves

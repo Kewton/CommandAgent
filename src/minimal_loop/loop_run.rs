@@ -10,7 +10,6 @@ use crate::eval_events;
 use crate::mode::ExecutionMode;
 use crate::planner::profile::resolve_profile_runtime;
 use crate::planner::setup_step_policy;
-use crate::planner::structured_stages::session_policy::StageBoundaryTracker;
 use crate::planner::verify::{
     RuntimeCommandConnector, RuntimeNormalizedCommand, RuntimeNormalizedCommandSegment,
     VerifyInstallCommandFamily, diagnose_verify_command,
@@ -532,7 +531,8 @@ fn run_session_planned(
         explicit_required_paths || (contract_runtime_enabled && completion_contract.is_some());
     let mut artifact_non_edit_streak = 0usize;
     let mut artifact_recovery_state = ArtifactRecoveryState::default();
-    let mut stage_boundary_tracker = StageBoundaryTracker::default();
+    let mut stage_boundary_tracker =
+        implementation_completion::structured_stage_completion::stage_boundary_tracker();
     let mut verify_repair_state = VerifyRepairState::default();
     let mut write_required_state = WriteRequiredState::default();
     let mut recoverable_tool_error_state = RecoverableToolErrorState::default();
@@ -1917,8 +1917,8 @@ fn run_session_planned(
             }
         }
         // Issue #1169: a `fresh_per_stage` run resets at a stage boundary after the batch, so a
-        // multi-call turn or an upstream invalidation cannot fire it. A batch that left an answer
-        // unread or a recoverable tool error resets nothing: the model reads those first.
+        // multi-call turn or an upstream invalidation cannot fire it. A batch that left a stage
+        // answer unread or a recoverable tool error resets nothing; a reset keeps this batch's answers.
         if !batch_had_recoverable_tool_error
             && !batch_had_unread_stage_answer
             && implementation_completion::structured_stage_completion::reset_session_at_stage_boundary(

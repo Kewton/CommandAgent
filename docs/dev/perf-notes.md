@@ -356,8 +356,9 @@ the ledger:
   stage remains, the next provider turn starts from a fresh session seeded with
   the original prompt and a minimal host-derived stage handoff (sealed stages and
   targets with their adopted output paths, and the ready stages' unmet targets
-  with their tool ID, expected revision, output path, and remaining attempts). No raw tool
-  transcript, model prose, or secret is carried over;
+  with their tool ID, expected revision, output path, and remaining attempts),
+  followed by the boundary batch's own call and tool answers, which the model has
+  not read yet. No earlier tool transcript, model prose, or secret is carried over;
 - any other value or invalid UTF-8 fails configuration resolution at the run
   entry points, before the first provider call, with a fixed message that never
   echoes the input.
@@ -366,8 +367,9 @@ The boundary is judged from the host ledger on a copy (`observed_verdict`) after
 tool batch finishes, so a multi-call turn, a `stale`, a `not_ready`, a `resubmit`,
 or a repeated look at the same seal cannot fire a spurious or repeated reset; an
 invalidation fires once more only when the stage seals again on a new generation.
-A batch that leaves an answer unread or a recoverable tool error does not reset:
-the model reads it first. The reset never touches `StageLedger` attempt counts,
+A batch that leaves a stage answer unread or a recoverable tool error does not
+reset: the model reads it first. Seals a session inherits (a later session over
+the same ledger) are its base, never a boundary. The reset never touches `StageLedger` attempt counts,
 generations, invalidations, `SchemaRefusals`, `StageHold`'s holds, the G5 wallet,
 the iteration count, or the step wall clock: all stages of one `--prompt` session
 share a single wall-clock budget, and that budget is not restarted at a boundary.
@@ -382,8 +384,8 @@ parts): with the variable unset, empty, or `shared`, the two-stage synthetic
 scene must send byte-identical requests and emit identical events as before this
 change, including the `structured-stage-receipts` off corpus fixtures. With
 `fresh_per_stage`, the same scene must show the upstream stage's failed-check log
-absent from the downstream stage's first request (which holds the original prompt
-and the handoff only), exactly one `structured_stage_session_reset` event naming
+absent from the downstream stage's first request (which holds the original prompt,
+the handoff, and the sealing batch's own call and answer only), exactly one `structured_stage_session_reset` event naming
 the newly sealed stage IDs, the pre-reset message count, and the remaining target
 count with no prompt, tool output, or secret, a `not_ready` batch that does not reset, and a same-stage
 `resubmit` that does not reset while the ledger keeps its attempt counts.

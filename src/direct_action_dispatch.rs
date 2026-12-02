@@ -50,6 +50,7 @@ pub(crate) fn run(config: &Config, repl_pack: Option<ReplPackContext>) -> anyhow
             }
         }
         Action::Prompt(prompt) => {
+            planner::structured_stages::session_policy::resolve_from_env()?;
             let mut client = providers::client_from_config(config, false)?;
             let ui = DirectActionUi::new(config);
             let resume = if config.fresh_session {

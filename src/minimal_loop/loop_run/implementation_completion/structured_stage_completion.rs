@@ -23,18 +23,37 @@ use super::super::context::{RunSessionOptions, RunSessionScope};
 /// identifiers; the stage IDs are under `stage_ids` because `stage` is a fixed-value key.
 pub(in super::super) const STAGE_SESSION_RESET_EVENT: &str = "structured_stage_session_reset";
 
-/// After a tool batch, with a `fresh_per_stage` policy, a newly sealed upstream stage while an
-/// unmet stage remains resets the execution session to one host-derived user message (Issue #1169).
-/// The ledger, holds, wall clock, and G5's wallet are untouched; only `session.messages` changes.
-/// Returns whether a reset happened. With `shared`, no stage, or no boundary, nothing is read.
+/// Whether this session resets at stage boundaries (Issue #1169). `shared` reads nothing.
+fn fresh_per_stage() -> bool {
+    resolve_from_env().unwrap_or(StageSessionPolicy::Shared) == StageSessionPolicy::FreshPerStage
+}
+
+/// The session's boundary tracker, based on the ledger as the session starts when this process
+/// already holds it (a later session over the same ledger). Otherwise the first copy is its base.
+pub(in super::super) fn stage_boundary_tracker() -> StageBoundaryTracker {
+    if !fresh_per_stage() {
+        return StageBoundaryTracker::default();
+    }
+    current_stage_run()
+        .and_then(|run| stage_boundary_copy(&run))
+        .map_or_else(StageBoundaryTracker::default, |copy| {
+            StageBoundaryTracker::based_on(&copy)
+        })
+}
+
+/// After a tool batch, with a `fresh_per_stage` policy, a stage this session newly sealed while a
+/// target remains unmet resets the execution session (Issue #1169): one host-derived user message,
+/// followed by this batch's own call and tool answers, so no answer is dropped before the model
+/// reads it. The ledger, holds, wall clock, and G5's wallet are untouched; only `session.messages`
+/// changes. Returns whether a reset happened. With `shared`, no stage, or no boundary, nothing is
+/// read or changed.
 pub(in super::super) fn reset_session_at_stage_boundary(
     session: &mut crate::state::SessionSnapshot,
     user_prompt: &str,
     tracker: &mut StageBoundaryTracker,
     config: &Config,
 ) -> bool {
-    if resolve_from_env().unwrap_or(StageSessionPolicy::Shared) != StageSessionPolicy::FreshPerStage
-    {
+    if !fresh_per_stage() {
         return false;
     }
     let Some(run) = current_stage_run() else {
@@ -66,10 +85,18 @@ fn reset_with_copy(
             "stage_ids": crossed.stage_ids,
         }),
     );
+    // The batch just run: its assistant call and every answer after it, which the model has not
+    // read yet. Everything before it is the earlier history the reset drops.
+    let unread = session
+        .messages
+        .iter()
+        .rposition(|message| message.role == "assistant" && !message.tool_calls.is_empty())
+        .map_or_else(Vec::new, |at| session.messages.split_off(at));
     session.messages = vec![crate::state::ConversationMessage::user(render_handoff(
         user_prompt,
         copy,
     ))];
+    session.messages.extend(unread);
     true
 }
 
@@ -498,6 +525,7 @@ mod tests {
             generation: 0,
             revision: format!("rev-{name}"),
             attempts_left: 2,
+            touched: sealed,
         };
         let copy = StageBoundaryCopy {
             stages: vec![
@@ -516,14 +544,21 @@ mod tests {
         };
         let mut session = SessionSnapshot::new();
         session.native_tools_disabled = true;
+        let call = |id: &str| crate::state::ToolCall {
+            id: id.to_string(),
+            name: "ProposeUpper".to_string(),
+            arguments: serde_json::json!({"mode": "good"}),
+        };
         session.messages = vec![
             ConversationMessage::user("Submit both stages."),
-            ConversationMessage::assistant("the upper stage failed: the shape is off", Vec::new()),
+            ConversationMessage::assistant("the shape is off, again", vec![call("call-1")]),
             ConversationMessage::tool_result(
                 "ProposeUpper",
                 Some("call-1"),
                 "check_failed transcript",
             ),
+            ConversationMessage::assistant("", vec![call("call-2")]),
+            ConversationMessage::tool_result("ProposeUpper", Some("call-2"), "sealed answer"),
         ];
         let id = session.id.clone();
 
@@ -536,7 +571,7 @@ mod tests {
             &mut tracker,
             &config,
         ));
-        assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.messages.len(), 5);
 
         assert!(super::reset_with_copy(
             &mut session,
@@ -547,14 +582,19 @@ mod tests {
         ));
         assert_eq!(session.id, id);
         assert!(session.native_tools_disabled);
-        assert_eq!(session.messages.len(), 1);
+        // The handoff, then this batch's call and answer, which the model has not read yet.
+        assert_eq!(session.messages.len(), 3);
         let text = &session.messages[0].content;
+        assert_eq!(session.messages[0].role, "user");
         assert!(text.starts_with("Submit both stages."), "{text}");
         assert!(text.contains("upper/u: out/u.json"), "{text}");
         assert!(text.contains("lower/l: tool id l-tool"), "{text}");
+        assert_eq!(session.messages[1].tool_calls[0].id, "call-2");
+        assert_eq!(session.messages[2].content, "sealed answer");
+        let all = serde_json::to_string(&session.messages).unwrap();
         assert!(
-            !text.contains("shape is off") && !text.contains("transcript"),
-            "{text}"
+            !all.contains("shape is off") && !all.contains("check_failed"),
+            "{all}"
         );
 
         // The same seal again: no second reset, no second event.
@@ -575,7 +615,7 @@ mod tests {
             event,
             serde_json::json!({
                 "event": super::STAGE_SESSION_RESET_EVENT,
-                "session_message_count": 3,
+                "session_message_count": 5,
                 "remaining_target_count": 1,
                 "stage_ids": ["upper"],
             })

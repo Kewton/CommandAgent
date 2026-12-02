@@ -74,6 +74,8 @@ pub(crate) struct TargetCopy {
     pub(crate) generation: u64,
     pub(crate) revision: String,
     pub(crate) attempts_left: u32,
+    /// Whether this session's calls named the target (`StageRun`'s touched set).
+    pub(crate) touched: bool,
 }
 
 impl StageCopy {
@@ -98,27 +100,46 @@ pub(crate) struct StageBoundaryCrossed {
     pub(crate) remaining_target_count: usize,
 }
 
-/// The edge-triggered boundary of a `fresh_per_stage` session. It remembers, as of the last reset,
-/// each fully sealed stage's targets and generations, and fires only when a stage is fully sealed
-/// now with targets or generations it did not have then, while an unmet stage remains. A
-/// `resubmit`, `stale`, `not_ready`, another target of the same stage, a `Read` turn, or a
-/// repeated look at the same seal fires nothing. The copy moves forward only on a reset.
+/// The edge-triggered boundary of a `fresh_per_stage` session. Its base is the ledger as the
+/// session first saw it: taken at the session's start when the ledger is already held, or else at
+/// the first copy, where a sealed stage none of whose targets this session called is one it
+/// inherited. That first look never resets. After it, a stage fully sealed with targets or
+/// generations the base did not have, while a target is still unmet, is one boundary, and the base
+/// moves to that state. A `resubmit`, `stale`, `not_ready`, another target of the same stage, a
+/// `Read` turn, an inherited seal, or a repeated look at the same seal fires nothing.
 #[derive(Debug, Default)]
 pub(crate) struct StageBoundaryTracker {
-    at_last_reset: BTreeMap<String, Vec<(String, u64)>>,
+    at_last_reset: Option<BTreeMap<String, Vec<(String, u64)>>>,
+}
+
+fn sealed_stages(copy: &StageBoundaryCopy) -> BTreeMap<String, Vec<(String, u64)>> {
+    copy.stages
+        .iter()
+        .filter(|stage| stage.sealed())
+        .map(|stage| (stage.id.clone(), stage.seal()))
+        .collect()
 }
 
 impl StageBoundaryTracker {
+    /// A tracker whose base is the ledger as the session starts.
+    pub(crate) fn based_on(copy: &StageBoundaryCopy) -> Self {
+        Self {
+            at_last_reset: Some(sealed_stages(copy)),
+        }
+    }
+
     pub(crate) fn observe(&mut self, copy: &StageBoundaryCopy) -> Option<StageBoundaryCrossed> {
-        let sealed_now = copy
-            .stages
-            .iter()
-            .filter(|stage| stage.sealed())
-            .map(|stage| (stage.id.clone(), stage.seal()))
-            .collect::<BTreeMap<_, _>>();
+        let sealed_now = sealed_stages(copy);
+        let base = self.at_last_reset.get_or_insert_with(|| {
+            copy.stages
+                .iter()
+                .filter(|stage| stage.sealed() && !stage.targets.iter().any(|t| t.touched))
+                .map(|stage| (stage.id.clone(), stage.seal()))
+                .collect()
+        });
         let moved = sealed_now
             .iter()
-            .filter(|(id, seal)| self.at_last_reset.get(*id) != Some(*seal))
+            .filter(|(id, seal)| base.get(*id) != Some(*seal))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         let remaining_target_count = copy
@@ -130,7 +151,7 @@ impl StageBoundaryTracker {
         if moved.is_empty() || remaining_target_count == 0 {
             return None;
         }
-        self.at_last_reset = sealed_now;
+        self.at_last_reset = Some(sealed_now);
         Some(StageBoundaryCrossed {
             stage_ids: moved,
             remaining_target_count,
@@ -237,7 +258,17 @@ mod tests {
             generation,
             revision: format!("rev-{name}-{generation}"),
             attempts_left: 3,
+            // A sealed target here is one this session sealed; `inherited` turns that off.
+            touched: sealed,
         }
+    }
+
+    /// The same copy as a session that called none of its targets sees it.
+    fn inherited(mut copy: StageBoundaryCopy) -> StageBoundaryCopy {
+        for target in copy.stages.iter_mut().flat_map(|stage| &mut stage.targets) {
+            target.touched = false;
+        }
+        copy
     }
 
     fn stage(id: &str, depends_on: &[&str], targets: Vec<TargetCopy>) -> StageCopy {
@@ -333,6 +364,41 @@ mod tests {
         assert_eq!(
             tracker.observe(&copy([(true, 1), (true, 0)], (false, 0), (false, 0))),
             None
+        );
+    }
+
+    /// Review of #1169, finding 2: a session over a ledger whose upper stage another session
+    /// sealed does not reset on its first look (a `Read`), only when it seals a stage itself.
+    #[test]
+    fn an_inherited_seal_is_the_base_and_never_a_boundary() {
+        // The first copy is the base: nothing this session called is sealed.
+        let mut tracker = StageBoundaryTracker::default();
+        let start = inherited(copy([(true, 0), (true, 0)], (false, 0), (false, 0)));
+        for _ in 0..3 {
+            assert_eq!(tracker.observe(&start), None);
+        }
+        let mut sealed_here = inherited(copy([(true, 0), (true, 0)], (true, 0), (false, 0)));
+        sealed_here.stages[1].targets[0].touched = true;
+        assert_eq!(
+            tracker.observe(&sealed_here),
+            Some(StageBoundaryCrossed {
+                stage_ids: vec!["middle".to_string()],
+                remaining_target_count: 1,
+            })
+        );
+
+        // Based at the session's start: the same.
+        let mut tracker = StageBoundaryTracker::based_on(&start);
+        assert_eq!(tracker.observe(&start), None);
+        assert_eq!(
+            tracker
+                .observe(&inherited(copy(
+                    [(true, 0), (true, 0)],
+                    (true, 0),
+                    (false, 0)
+                )))
+                .map(|crossed| crossed.stage_ids),
+            Some(vec!["middle".to_string()])
         );
     }
 
