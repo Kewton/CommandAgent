@@ -779,3 +779,93 @@ the branch's PR CI finishes. Dropping the duplicate `bash scripts/ci.sh` removes
 the acceptance job's whole Rust build/test time (the 1098 s suite step) and the
 re-run removal removes the local interval delta measured above; the remaining
 acceptance job will be only `scrub changed files`.
+
+## sccache Compilation Cache for Issue Worktrees (Issue #1205)
+
+`sccache` is an opt-in local compilation cache for the parallel harness. A raw
+shared `target-dir` is forbidden because cargo uses equal unit hashes and can
+reuse another checkout's binary, but `sccache` keys each cached object/rlib on
+the exact compiler inputs (source, flags, rustc version, crate graph), so a
+cache shared across isolated worktrees cannot return another checkout's binary.
+It only avoids recompilation: every worktree keeps its own `target-dir`, and the
+cache lives separately under `/Volumes/SSD_NX/tmp/sccache` with a
+`SCCACHE_CACHE_SIZE` cap.
+
+The configuration contract is in `docs/dev/team-operations.md` section 3,
+"Machine resources". It is opt-in and the user owns the machine-side steps; the
+worker does not install `sccache` or edit `cargo-config.toml` /
+`install-worktree-config`:
+
+- `rustc-wrapper = "sccache"` in the `[build]` table of the base
+  `/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml`, written only when
+  `command -v sccache` succeeds (a missing wrapper fails every cargo run);
+- `SCCACHE_DIR=/Volumes/SSD_NX/tmp/sccache` and `SCCACHE_CACHE_SIZE=20G` via the
+  config's `[env]` table;
+- `incremental = false` (already in that base config), because `sccache` skips
+  incrementally compiled crates;
+- the same `[build]` wrapper is read by `cargo-zigbuild` for the Linux
+  cross-check.
+
+`scripts/check-issue-worktree.sh` reports the wrapper on stderr
+(`rustc-wrapper: <name> (found|not found)` or `rustc-wrapper: not configured`)
+and never fails when it is absent. `tests/test_check_issue_worktree.py` covers
+the absent, found, and missing-binary cases; the existing checks and assertions
+are unchanged (7 tests before, 10 after).
+
+### Measurement status: not measured (blocked by the opt-in decision)
+
+The required comparison is a fresh Issue worktree with warm `sccache` against
+one without, split into dependency crates and workspace crates, with
+`sccache --show-stats` hit rate. **This was not measured.**
+
+`command -v sccache` returns nothing on this machine, and the Issue's own
+acceptance criteria make installing `sccache` and adding `rustc-wrapper` /
+`SCCACHE_DIR` a user action that the worker must not perform. Without
+`sccache` installed there is no warm-cache arm and no `--show-stats` output, so
+a with/without median cannot be produced. The machine's 1-minute load average
+was also about 20 when this work ran, above the `< 20` gate #1203 used for its
+timing runs, so even a baseline-only sample would be noise.
+
+No number is invented here. Environment observed while writing this note: arm64
+macOS, 28 CPUs, `rustc 1.94.0`, `cargo 1.94.0`, `cargo-zigbuild` and `zig`
+present, `sccache` absent. The protocol below is what the user runs after
+opting in (same commit, same machine, a dedicated `--target-dir`, each arm 3
+times, median):
+
+```bash
+# Arm WITHOUT sccache: the base config has no rustc-wrapper
+with-cargo-slot cargo test --all-targets --no-run \
+  --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-no-sccache
+
+# Arm WITH warm sccache: install it, add rustc-wrapper + [env] as above,
+# then warm the cache and build into a fresh target dir
+sccache --start-server
+with-cargo-slot cargo test --all-targets --no-run \
+  --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-warm
+sccache --show-stats
+```
+
+`--show-stats` separates compile requests, cache hits, cache misses, and the
+cache size; `--timings` on the build names individual crates for the
+dependency-versus-workspace split. Dependency crates share source and flags
+across worktrees and are expected to hit; the workspace crate embeds its
+absolute source path, so the not-yet-cached workspace crate is expected to miss
+in a different worktree. Record the result as observed rather than as a target.
+
+To confirm the wrapper also works for the Linux cross-check, run
+`cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu` once and
+check that `sccache --show-stats` counts the new compilations (no wrapper
+conflict). That confirmation is also pending the user's opt-in for the same
+reason.
+
+### Gates unchanged
+
+No gate, `RUSTFLAGS`, `[lints.*]` level, test count, or assertion was changed or
+removed. This Issue adds no Rust source, so `cargo fmt`, `cargo clippy`, `cargo
+test`, and `scripts/ci.sh` see the same inputs as on the base commit. The
+acceptance's temporary unused-variable injection was **not performed**: it
+requires editing a Rust source file such as `src/lib.rs`, which is outside this
+Issue's declared change set, and the contract forbids touching files outside
+that set. The plain `cargo build` / `cargo test` path without `sccache` stays
+zero-config; only this note and the informational wrapper report mention it.
+

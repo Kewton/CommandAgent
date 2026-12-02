@@ -14,6 +14,10 @@ Checks an Issue worktree before dispatch and prints one line per missing item:
                 <id>" exits 0
   clean         git -C <worktree> status --porcelain is empty
 
+It also reports on stderr the optional [build] rustc-wrapper: whether one is
+configured and whether its command is found. A missing or unavailable wrapper
+is never a failure because the compilation cache (sccache) is opt-in.
+
 Exits 0 when all three pass and 1 when any is missing. It only reads: it never
 creates, installs, or repairs anything.
 USAGE
@@ -127,6 +131,32 @@ for candidate in candidates:
 PY
 }
 
+report_wrapper() {
+  python3 - "$worktree" <<'PY'
+import shutil
+import sys
+import tomllib
+
+worktree = sys.argv[1]
+config = worktree + "/.cargo/config.toml"
+try:
+    with open(config, "rb") as handle:
+        document = tomllib.load(handle)
+except (OSError, tomllib.TOMLDecodeError):
+    print("rustc-wrapper: unreadable .cargo/config.toml", file=sys.stderr)
+    raise SystemExit(0)
+
+build = document.get("build")
+wrapper = build.get("rustc-wrapper") if isinstance(build, dict) else None
+if not isinstance(wrapper, str) or not wrapper:
+    print("rustc-wrapper: not configured", file=sys.stderr)
+    raise SystemExit(0)
+state = "found" if shutil.which(wrapper) is not None else "not found"
+print("rustc-wrapper: " + wrapper + " (" + state + ")", file=sys.stderr)
+raise SystemExit(0)
+PY
+}
+
 check_worker_skill() {
   local skill="$worktree/.claude/skills/cmate-worker-development/SKILL.md"
   if [ ! -f "$skill" ]; then
@@ -158,6 +188,8 @@ check_clean() {
   fi
   return 0
 }
+
+report_wrapper
 
 missing=0
 if ! check_cargo_config; then

@@ -32,6 +32,7 @@ def make_worktree(
     *,
     cargo_config: bool = True,
     worker_skill: bool = True,
+    wrapper: str | None = None,
     name: str = "CommandAgent-issue-1069-case",
 ) -> Path:
     worktree = base / name
@@ -45,7 +46,10 @@ def make_worktree(
         target = base / "cargo-target" / name
         config = worktree / ".cargo/config.toml"
         config.parent.mkdir()
-        config.write_text(f'[build]\ntarget-dir = "{target}"\n', encoding="utf-8")
+        lines = ["[build]", f'target-dir = "{target}"']
+        if wrapper is not None:
+            lines.append(f'rustc-wrapper = "{wrapper}"')
+        config.write_text("\n".join(lines) + "\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q", str(worktree)], check=True)
     run_git(worktree, "config", "user.email", "worker@example.invalid")
     run_git(worktree, "config", "user.name", "Worker")
@@ -169,3 +173,39 @@ def test_launcher_failure_names_worker_skill(
     )
 
     assert_only(result, "worker-skill")
+
+
+def test_absent_wrapper_is_reported_without_failing(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+
+    result = run_script(worktree, env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert "rustc-wrapper: not configured" in result.stderr
+
+
+def test_configured_wrapper_that_is_found_is_reported(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path, wrapper="sh")
+
+    result = run_script(worktree, env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert "rustc-wrapper: sh (found)" in result.stderr
+
+
+def test_configured_wrapper_that_is_missing_is_reported_without_failing(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path, wrapper="issue1205-missing-wrapper")
+
+    result = run_script(worktree, env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert "rustc-wrapper: issue1205-missing-wrapper (not found)" in result.stderr

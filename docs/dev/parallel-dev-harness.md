@@ -215,7 +215,11 @@ Approval is always written, never implied: the PM's dispatch brief says
    item: fix `cargo-config` with `install-worktree-config <worktree>` (section
    3 of team-operations), `worker-skill` with the install command above, and
    `clean` by committing the listed changes; then rerun it. Stop and report if
-   it still exits non-zero.
+   it still exits non-zero. The same check also reports the optional
+   `sccache` wrapper on stderr (`rustc-wrapper: <name> (found|not found)` or
+   `rustc-wrapper: not configured`); that line is informational because the
+   cache is opt-in. Setup, the cache-size cap and the verification steps are in
+   "Machine resources" (section 3) of team-operations.
 
    Dispatch sends without `--instance`, so the worker CLI is the worktree's
    default (`cliToolId` in `commandmate ls --json`). New worktrees default to

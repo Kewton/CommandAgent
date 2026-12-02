@@ -243,6 +243,49 @@ apply, and authority in harness section 2 is unchanged.
   - `cargo mutants` always with an explicit `--timeout` (about 2x baseline) and
     `--jobs 1`; a memory-stopped mutant counts as a timeout, not as caught.
     Harness section 3a covers isolation.
+  - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
+    `sccache` is not installed and not required: a plain `cargo build` or
+    `cargo test` in a checkout without it stays zero-config and unchanged.
+    The user, not the worker, installs it and edits the machine config; a
+    worker only documents and reports it.
+    - Install `sccache` (`cargo install sccache` or a package manager) and
+      confirm `command -v sccache` succeeds before writing any wrapper. Do not
+      name a wrapper that is not installed: cargo fails every invocation whose
+      `rustc-wrapper` is missing.
+    - Add these to the base
+      `/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml` so
+      `install-worktree-config` copies them into every worktree:
+
+      ```toml
+      [build]
+      rustc-wrapper = "sccache"
+
+      [env]
+      SCCACHE_DIR = "/Volumes/SSD_NX/tmp/sccache"
+      SCCACHE_CACHE_SIZE = "20G"
+      ```
+
+      `SCCACHE_DIR` and `SCCACHE_CACHE_SIZE` bound the shared local cache on
+      the SSD so it never fills the internal disk. The per-worktree `target-dir`
+      stays separate: `sccache` caches per compilation unit by exact inputs
+      (source, flags, rustc version, crate graph) and never reuses another
+      checkout's binary.
+    - `CARGO_INCREMENTAL` interaction: `sccache` skips crates compiled with
+      incremental compilation, so the base config's `incremental = false` is
+      the cacheable setting. A worktree that enables incremental builds gets no
+      cache hit for the workspace crate; for a cacheable cold build export
+      `CARGO_INCREMENTAL=0`.
+    - `cargo-zigbuild` compatibility: `rustc-wrapper` lives in the same
+      `[build]` table, so
+      `cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu`
+      also runs through the wrapper. Run it once and confirm
+      `sccache --show-stats` counts the new compilations without a wrapper
+      conflict.
+    - Verify with `sccache --start-server` once, `sccache --show-stats` (hits,
+      misses and cache size), and `scripts/check-issue-worktree.sh <worktree>`.
+      The check prints `rustc-wrapper: <name> (found|not found)` or
+      `rustc-wrapper: not configured` on stderr; an absent or unavailable
+      wrapper is reported, never a failure.
 - When testing a mutant in a copy of the tree, run cargo from inside the copy,
   never with `--manifest-path` from the worktree (#976, 2026-11-06).
 - Docker: remove each check image after its run and prune the build cache
