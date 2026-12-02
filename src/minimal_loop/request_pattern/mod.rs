@@ -304,6 +304,36 @@ pub(crate) fn check_config_value(
     }
 }
 
+/// Validates the three System One keys in every config layer at startup,
+/// whatever `request_pattern` is set to. A bad value is refused before any
+/// provider send, even under `off` or when it is hidden by a higher layer's
+/// valid value. Diagnostics name the file, line and key only.
+pub fn validate_systemone_config(root: &Path) -> Result<()> {
+    for path in config::config_paths(root) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        for (index, raw_line) in text.lines().enumerate() {
+            let line = config::strip_toml_comment(raw_line).trim();
+            if line.starts_with('[') {
+                break;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let (key, value, line_no) = (key.trim(), value.trim(), index + 1);
+            if matches!(key, ENDPOINT_KEY | MODEL_KEY | TIMEOUT_SECS_KEY) {
+                check_config_value(&path, line_no, key, value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The first value of `key` at the top level of `text`, if any. Only lines
 /// before the first section header are read, matching the other top-level keys.
 fn first_top_level_value(text: &str, key: &str) -> Option<(usize, String)> {

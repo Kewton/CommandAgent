@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use clap::Parser;
 use commandagent::config::{
     Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
     PromptLayout, Provider,
@@ -509,6 +510,98 @@ fn toml_escaped_controls_in_the_endpoint_are_refused_and_post_nothing() {
         !*accepted.lock().unwrap(),
         "a refused endpoint must not connect"
     );
+}
+
+/// A bad System One value is refused at startup whatever the mode is, including
+/// `--request-pattern off` and an unspecified mode, and before any send.
+#[test]
+fn bad_systemone_values_are_refused_at_startup_under_any_mode() {
+    let bad_configs = [
+        (
+            "request_pattern_endpoint = \"http://127.0.0.1:9/v1/sys\\ttemone\"",
+            "request_pattern_endpoint",
+        ),
+        (
+            "request_pattern_model = \"has space\"",
+            "request_pattern_model",
+        ),
+        (
+            "request_pattern_timeout_secs = 61",
+            "request_pattern_timeout_secs",
+        ),
+    ];
+    for (bad, key) in bad_configs {
+        for mode in ["off", "jev"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(
+                dir.path(),
+                &format!("request_pattern = \"{mode}\"\n{bad}\n"),
+            );
+            let cwd = dir.path().to_string_lossy().to_string();
+            let error = Config::from_cli(commandagent::cli::Cli::parse_from([
+                "commandagent",
+                "--cwd",
+                &cwd,
+                "--offline",
+            ]))
+            .expect_err(bad)
+            .to_string();
+            assert!(error.contains(key), "{mode} {bad}: {error}");
+            assert!(error.contains(":2 "), "{mode} {bad}: {error}");
+            assert!(!error.contains("has space"), "{mode} {bad}: {error}");
+        }
+        // Unspecified mode: only the bad key is set.
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), &format!("{bad}\n"));
+        let cwd = dir.path().to_string_lossy().to_string();
+        let error = Config::from_cli(commandagent::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--offline",
+        ]))
+        .expect_err(bad)
+        .to_string();
+        assert!(error.contains(key), "unspecified {bad}: {error}");
+    }
+}
+
+/// With none of the three keys written, startup still succeeds.
+#[test]
+fn default_startup_without_systemone_keys_still_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), "request_pattern = \"off\"\n");
+    let cwd = dir.path().to_string_lossy().to_string();
+    Config::from_cli(commandagent::cli::Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &cwd,
+        "--offline",
+    ]))
+    .expect("the default startup must pass");
+}
+
+/// The new keys are decoded with the TOML parser, so escaping a `$` does not
+/// hide a `${...}` environment reference from the refusal.
+#[test]
+fn a_dollar_escape_cannot_hide_an_environment_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    // `\u0024` decodes to `$`, so the decoded value is `${SECRET}`.
+    write_config(
+        dir.path(),
+        "request_pattern_model = \"\\u0024{SECRET_1201}\"\n",
+    );
+    let cwd = dir.path().to_string_lossy().to_string();
+    let error = Config::from_cli(commandagent::cli::Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &cwd,
+        "--offline",
+    ]))
+    .expect_err("an escaped environment reference is refused")
+    .to_string();
+    assert!(error.contains("request_pattern_model"), "{error}");
+    assert!(!error.contains("SECRET_1201"), "{error}");
 }
 
 #[test]

@@ -649,6 +649,7 @@ impl Config {
             .context("failed to canonicalize workspace root")?;
         toml_comment::validate_config_files(&workspace_root)?;
         validation::validate_config_files(&workspace_root)?;
+        crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
         let preset = load_named_preset(&workspace_root, cli.preset.as_deref())?;
         let extension_root = cli
             .extension_root
