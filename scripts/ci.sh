@@ -33,19 +33,27 @@ lines = [
     .read_text(encoding="utf-8", errors="replace")
     .splitlines()
 ]
-# Each `Running` line opens a target block that ends at the next `Running` line
-# (or the end of the log). Some lib-test blocks interleave child-process output,
-# so a block can hold several `test result:` lines; the block's own summary is
-# its last one. The `running N tests` line right after `Running` declares how
-# many tests the block ran, so the last result must add up to exactly N
-# (passed + failed + ignored + measured + filtered out) with 0 failed.
+# Every test block cargo starts — `Running <source> (<exe>)` for any source path,
+# and `Doc-tests <crate>` — closes the previous block, whatever the source's
+# directory is. Limiting the boundaries to `unittests`, `tests/`, and `benches/`
+# let a block whose next target lives elsewhere (e.g. `checks/smoke.rs`) stay
+# open and borrow that target's result.
+block_start_re = re.compile(r"^\s*(?:Running |Doc-tests )")
+#
+# Some lib-test blocks interleave child-process output, so a block can hold
+# several `test result:` lines; the block's own summary is its last one. The
+# `running N tests` line right after the start declares how many tests the block
+# ran, so the last result must add up to exactly N (passed + failed + ignored +
+# measured + filtered out) with 0 failed.
 #
 # A required target is matched on its exact source path (`tests/<name>.rs`, with
 # the ` (` that follows it) and on the executable name in parentheses, because
 # cargo prints both: `Running tests/conformance.rs (.../deps/conformance-<hash>)`.
 # A prefix match would also accept another target whose source merely starts with
 # the required name (e.g. `tests/conformance.rs-smoke.rs`), and a source match
-# alone would accept a block whose binary is a different target.
+# alone would accept a block whose binary is a different target. The parenthesized
+# path is taken greedily up to the line's last `)`, so a parent directory whose
+# name contains parentheses is still read whole.
 result_re = re.compile(
     r"test result: (\S+)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
     r"(\d+) measured; (\d+) filtered out"
@@ -53,11 +61,11 @@ result_re = re.compile(
 running = [
     index
     for index, line in enumerate(lines)
-    if re.match(r"\s*Running (unittests|tests/|benches/)", line)
+    if block_start_re.match(line)
 ]
 problems = []
 for target in required:
-    source_re = re.compile(rf"^\s*Running tests/{re.escape(target)}\.rs \(([^()]+)\)\s*$")
+    source_re = re.compile(rf"^\s*Running tests/{re.escape(target)}\.rs \((.+)\)\s*$")
     match = None
     start = None
     for index in running:

@@ -668,23 +668,26 @@ guarantee at no cost. No test, assertion, `#[ignore]`, or lint level changed.
 
 ### The log check fails closed
 
-Each `Running` line opens a block that ends at the next `Running` line (or the
-end of the log). Some lib-test blocks interleave child-process output, so 5 of
-the 171 blocks in the real log carry more than one `test result:` line (for
-example `unittests src/lib.rs` has 14). The checker therefore pairs the block's
-`running N tests` line with the block's **last** `test result:` line and
-requires `passed + failed + ignored + measured + filtered out == N` with
-`failed == 0`; a missing `running N tests` line, a missing result, a non-`ok`
-result, or a count that does not add up to N fails.
+Every block cargo starts closes the previous one, whatever the source's
+directory: a `Running ` line at any indentation (any source path) or a
+`Doc-tests ` line. On the real log this yields the same 171 boundaries as
+before. Some lib-test blocks interleave child-process output, so 5 of the 171
+blocks carry more than one `test result:` line (for example `unittests
+src/lib.rs` has 14). The checker therefore pairs the block's `running N tests`
+line with the block's **last** `test result:` line and requires
+`passed + failed + ignored + measured + filtered out == N` with `failed == 0`; a
+missing `running N tests` line, a missing result, a non-`ok` result, or a count
+that does not add up to N fails.
 
 A target is identified by its exact source path and by the executable cargo
-prints. The match is `^\s*Running tests/<target>\.rs \(([^()]+)\)\s*$`, a
-full-line match with the literal ` (` that follows the source, plus a check that
-the executable's stem (`<name>-<hash>` with the trailing `-<hash>` removed)
-equals the target name. A prefix match would also accept a different target
-whose source starts with the required name, and a source-only match would accept
-a block whose binary is another target. The extracted checker was run against the
-real log and against mutations:
+prints. The match is `^\s*Running tests/<target>\.rs \((.+)\)\s*$`, a full-line
+match with the literal ` (` that follows the source; the parenthesized path is
+taken greedily to the line's last `)`, so a parent directory whose name contains
+parentheses is read whole. The executable's basename with a trailing `-<hash>`
+removed must equal the target name. A prefix match would also accept a different
+target whose source starts with the required name, and a source-only match would
+accept a block whose binary is another target. The extracted checker was run
+against the real log and against mutations:
 
 | input | exit | message |
 | --- | ---: | --- |
@@ -696,6 +699,9 @@ real log and against mutations:
 | a decoy `ok. 1 passed` inserted inside `conformance`'s block **and** its own result deleted | 1 | `conformance: declared 19 tests, summary test result: ok. 1 passed; ... (total 1)` |
 | `conformance`'s block replaced by `Running tests/conformance.rs-smoke.rs (.../deps/conformance_smoke-deadbeef00)` | 1 | `conformance: no Running tests/conformance.rs line in the --all-targets log` |
 | same source `tests/conformance.rs`, executable changed to `.../deps/conformance_smoke-deadbeef00` | 1 | `conformance: Running line names executable conformance_smoke-deadbeef00` |
+| `conformance`'s own result deleted, next block is `Running checks/smoke.rs (...)` reporting `19 passed` | 1 | `conformance: no test result line before the next target` |
+| `conformance`'s own result deleted, next block is `Doc-tests commandagent` reporting `19 passed` | 1 | `conformance: no test result line before the next target` |
+| valid log whose `conformance` executable sits under a directory named `(parent) dir` | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
 
 The fourth row was the first miss: the earlier revision read the first
 `test result:` anywhere after the `Running` line, so deleting only
@@ -703,10 +709,16 @@ The fourth row was the first miss: the earlier revision read the first
 success. The sixth row was the second (`31dd309d`): bounding the search to the
 block was not enough when the block already held another successful result, so
 `31dd309d` still passed this input (exit 0) and the count pairing above is what
-now rejects it. The last two rows were the third (`c4590df6`): a prefix-only
-source match accepted `tests/conformance.rs-smoke.rs`, and neither a source check
-nor a binary check alone caught a same-source line naming another binary; both
-exited 0 on `c4590df6` and exit 1 now.
+now rejects it. The seventh and eighth rows were the third (`c4590df6`): a
+prefix-only source match accepted `tests/conformance.rs-smoke.rs`, and neither a
+source check nor a binary check alone caught a same-source line naming another
+binary; both exited 0 on `c4590df6` and exit 1 now. The ninth and tenth rows were
+the fourth (`ddadea7a`): boundaries limited to `unittests`/`tests/`/`benches/`
+left the block open past a `checks/smoke.rs` or a `Doc-tests` block, so a
+matching `19 passed` there was borrowed and the deleted result still reported
+success (exit 0); both exit 1 now. The eleventh row was also `ddadea7a`: the
+executable was captured with `([^()]+)`, so a parent directory containing
+parentheses made a valid log fail (exit 1); it passes now.
 
 **Limit.** The check is a consistency check on the log text, not a proof of the
 test outcome. A log that forges the required block's source, executable, and a
