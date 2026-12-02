@@ -833,7 +833,8 @@ present, `sccache` absent.
 This is a checklist of requirements, not an end-to-end script; run them
 yourself and keep the logs. Notation: `$WT`, `$CACHE`, `$TARGET`, and `$REC`
 are one repetition's new worktree, empty cache path, uncreated target dir, and
-new record dir; `$WARM` and `$MEASURED` are the two worktree roots.
+new record dir; `$WARM` and `$MEASURED` are the two worktree roots, and
+`$WARM_TARGET` is a second new target dir for the warm-up.
 
 - **Run in a subshell with a clean environment.** Wrap the whole measurement in
   a subshell and unset inherited selectors first.
@@ -847,26 +848,42 @@ new record dir; `$WARM` and `$MEASURED` are the two worktree roots.
   ```bash
   export SCCACHE_SERVER_PORT=4301
   ```
-- **Start and stop only your measurement server.** Confirm it started, then
-  stop only that server with the same endpoint.
-  ```bash
-  SCCACHE_LOG=debug SCCACHE_ERROR_LOG="$REC/server.log" sccache --start-server
-  ```
-  ```bash
-  sccache --show-stats   # confirm Cache location and Max cache size
-  ```
 - **Use fresh paths and verify they are new.** Each repetition and campaign
   gets a new worktree (`git worktree add` fails if the path exists), an empty
-  cache path, an uncreated target dir, and a new record dir.
+  cache path, uncreated target dirs, and a new record dir.
   ```bash
-  test ! -e "$CACHE" && test ! -e "$TARGET" && test ! -e "$REC"
+  test ! -e "$CACHE" && test ! -e "$WARM_TARGET" && test ! -e "$TARGET" && test ! -e "$REC"
   ```
   ```bash
   git worktree add --detach "$WT" "$BASE"
   ```
+- **Compare on equal terms.** Pin the warm-up and both arms to the same commit.
+  Warm-up and the measured run use the same command
+  (`cargo test --all-targets --no-run`) and the same settings, each against a
+  different new target dir; do not share a target dir between them. Require
+  three valid repetitions per arm, and record the median of both the
+  slot-inclusive outer wall and the cargo build time.
+- **Start and stop only your measurement server.** Create a new record dir and
+  an empty cache dir, pass the SSD cache path and size explicitly, and confirm
+  that the running server uses them.
+  ```bash
+  mkdir -p "$REC" "$CACHE"
+  SCCACHE_DIR="$CACHE" SCCACHE_CACHE_SIZE=20G \
+    SCCACHE_LOG=debug SCCACHE_ERROR_LOG="$REC/server.log" \
+    sccache --start-server
+  ```
+  ```bash
+  sccache --show-stats   # Cache location must be $CACHE; Max cache size must be 20G
+  ```
+  If `Cache location` is not `$CACHE` or `Max cache size` is not the requested
+  cap, mark the repetition invalid and do not adopt its time or statistics.
 - **Warm up first, then set the boundary.** The warm-up fills the cache on its
-  own worktree; its misses are not part of the measured interval. After it
-  succeeds, record the server-log byte offset and take the "before" stats.
+  own worktree with its own new target dir; its misses are not part of the
+  measured interval. After it succeeds, record the server-log byte offset and
+  take the "before" stats.
+  ```bash
+  RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run --target-dir "$WARM_TARGET"
+  ```
   ```bash
   wc -c < "$REC/server.log" > "$REC/server-log-offset.txt"
   ```
