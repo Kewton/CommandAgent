@@ -156,7 +156,18 @@ fn config_threshold(path: &Path, line_no: usize, key: &str, value: &str) -> Resu
 /// empty userinfo the parser strips (`http:/@host`, `http:///@host`,
 /// `http:////@host`, and mixed-slash spellings). An `@` in the query or the path
 /// is ordinary and stays accepted.
+///
+/// A value carrying any ASCII control character or whitespace is refused first.
+/// The parser strips a tab, LF, or CR before the authority is read, so a tab
+/// inside the empty userinfo's separators would otherwise slip past both checks;
+/// a correct URL has none of these, so the accepted range is unchanged.
 fn parse_endpoint(value: &str) -> Option<String> {
+    if value
+        .chars()
+        .any(|ch| ch.is_ascii_control() || ch.is_whitespace())
+    {
+        return None;
+    }
     let parsed = reqwest::Url::parse(value).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;

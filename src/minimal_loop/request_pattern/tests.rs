@@ -717,8 +717,17 @@ fn an_empty_userinfo_authority_is_refused_in_every_spelling() {
         "http://@127.0.0.1:8009\\v1/systemone",
         "http:\\\\@127.0.0.1:8009/v1/systemone",
         "http:/\\/@127.0.0.1:8009/v1/systemone",
+        // A tab, LF, or CR the parser strips before reading the authority must
+        // not let the empty userinfo through; any control or space is refused.
+        "http:/\t/@127.0.0.1:8009/v1/systemone",
+        "http:/\n/@127.0.0.1:8009/v1/systemone",
+        "http:/\r/@127.0.0.1:8009/v1/systemone",
+        "http:/\\\t/@127.0.0.1:8009/v1/systemone",
+        "http://\t@127.0.0.1:8009/v1/systemone",
+        "\thttp://@127.0.0.1:8009/v1/systemone",
+        "http://@127.0.0.1:8009/v1/systemone\n",
     ] {
-        assert!(super::parse_endpoint(value).is_none(), "{value}");
+        assert!(super::parse_endpoint(value).is_none(), "{value:?}");
     }
     // A plain authority, an `@` inside the query or the path, and every form the
     // parser accepts without userinfo are all accepted.

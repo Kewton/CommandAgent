@@ -418,6 +418,12 @@ fn an_empty_userinfo_spelling_is_refused_and_posts_nothing() {
         "http://@",
         "http:\\\\@",
         "http:/\\/@",
+        // A raw tab (valid in a TOML basic string) inside the empty userinfo's
+        // separators: the parser strips it, and any control character is refused.
+        "http:/\t/@",
+        "http:/\t@",
+        "http:/\\\t/@",
+        "http://\t@",
     ] {
         let endpoint = format!("{spelling}{addr}/v1/systemone");
         let root = tempfile::tempdir().unwrap();
