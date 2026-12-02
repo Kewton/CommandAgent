@@ -830,113 +830,88 @@ present, `sccache` absent.
 
 ### Measurement procedure (run after opt-in)
 
-The question is whether the shared cache helps a **new** Issue worktree, so
-measure across worktrees at the same commit. Use a non-default port and a
-separate cache directory: `4226` is sccache's default port and the default
-`SCCACHE_DIR` is the normal store, so reusing either collides with the normal
-server and lets other builds into the counters. The example uses `4301` and
-`/Volumes/SSD_NX/tmp/sccache-measure`; pick another free port if `4301` is busy.
+This is a checklist of requirements, not an end-to-end script; run them
+yourself and keep the logs. Notation: `$WT`, `$CACHE`, `$TARGET`, and `$REC`
+are one repetition's new worktree, empty cache path, uncreated target dir, and
+new record dir; `$WARM` and `$MEASURED` are the two worktree roots.
 
-Leave `SCCACHE_BASEDIRS` unset by default: sccache keys on absolute source
-paths, so a cold new worktree can miss the entry warmed under another worktree,
-and that miss is recorded as observed. The commented line is the optional
-normalization attempt: each worktree's absolute root, joined with `:`.
-
-Each repetition uses a new, unused measured worktree and its own fresh cache
-directory, with `warm-up -> measured` as one pair, so the cache state right
-after warm-up is the same in every repetition. Each build uses a new target
-directory. Use a new `CACHE_ROOT` and `WT_ROOT` for a second campaign so the
-directories start empty and do not already exist.
-
-```bash
-WORK=$(git rev-parse --show-toplevel)
-BASE=$(git rev-parse HEAD)
-PORT=4301                                  # not sccache's default 4226
-CACHE_ROOT=/Volumes/SSD_NX/tmp/sccache-measure
-TARGET_ROOT=/Volumes/SSD_NX/tmp/cargo-target
-WT_ROOT=/Volumes/SSD_NX/tmp/issue1205-worktrees
-mkdir -p "$WORK/target/perf-measure" "$WT_ROOT"
-
-# Arm B: warm sccache, measured on a new worktree per repetition.
-for rep in 1 2 3; do
-  warm="$WT_ROOT/warm-$rep"
-  measured="$WT_ROOT/measured-$rep"
-  cache="$CACHE_ROOT/rep-$rep"
-  git worktree add --detach "$warm" "$BASE"
-  git worktree add --detach "$measured" "$BASE"
-  mkdir -p "$cache"
-
-  export SCCACHE_SERVER_PORT="$PORT"
-  export SCCACHE_DIR="$cache"
-  export SCCACHE_CACHE_SIZE=20G
-  # Default: leave SCCACHE_BASEDIRS unset so differing absolute paths miss.
-  # Optional normalization: list each worktree root, colon-separated.
-  # export SCCACHE_BASEDIRS="$warm:$measured"
-
-  # The exported port and directory scope these calls to this measurement
-  # server; the normal server on its default port and store is untouched.
-  sccache --stop-server >/dev/null 2>&1 || true
-  SCCACHE_LOG=debug \
-    SCCACHE_ERROR_LOG="$WORK/target/perf-measure/server-$rep.log" \
-    sccache --start-server
-  sccache --show-stats > "$WORK/target/perf-measure/stats-$rep-before.txt"
-
-  ( cd "$warm" && RUSTC_WRAPPER=sccache with-cargo-slot cargo test \
-      --all-targets --no-run --target-dir "$TARGET_ROOT/issue1205-warm-$rep" ) \
-    > "$WORK/target/perf-measure/build-$rep-warmup.log" 2>&1
-
-  start=$(date +%s)
-  ( cd "$measured" && RUSTC_WRAPPER=sccache with-cargo-slot cargo test \
-      --all-targets --no-run --target-dir "$TARGET_ROOT/issue1205-measured-$rep" ) \
-    > "$WORK/target/perf-measure/build-$rep-measured.log" 2>&1
-  end=$(date +%s)
-  printf 'rep %s outer wall %ss\n' "$rep" "$((end - start))" \
-    >> "$WORK/target/perf-measure/wall-$rep.txt"
-
-  sccache --show-stats > "$WORK/target/perf-measure/stats-$rep-after.txt"
-  sccache --stop-server >/dev/null 2>&1 || true
-done
-
-# Arm A: no sccache, same new-worktree pattern. RUSTC_WRAPPER= is set
-# explicitly so a wrapper in the worktree config cannot take effect.
-for rep in 1 2 3; do
-  measured="$WT_ROOT/no-sccache-$rep"
-  git worktree add --detach "$measured" "$BASE"
-  start=$(date +%s)
-  ( cd "$measured" && RUSTC_WRAPPER= with-cargo-slot cargo test \
-      --all-targets --no-run --target-dir "$TARGET_ROOT/issue1205-no-sccache-$rep" ) \
-    > "$WORK/target/perf-measure/build-$rep-nosccache.log" 2>&1
-  end=$(date +%s)
-  printf 'rep %s outer wall %ss\n' "$rep" "$((end - start))" \
-    >> "$WORK/target/perf-measure/wall-$rep-nosccache.txt"
-done
-```
-
-The `--stop-server`/`--start-server` calls see the exported
-`SCCACHE_SERVER_PORT` and `SCCACHE_DIR`, so they only start and stop the
-measurement server. The same exported port reaches the wrapper and both
-`--show-stats` calls.
-
-Each `wall-$rep*.txt` is the outer wall and includes `with-cargo-slot` wait.
-The cargo `Finished ... in Xs` line in each `build-$rep-*.log` is the build
-time without that wait. Record both and take the median per arm. Read hit/miss
-from the **difference** of the two `--show-stats` snapshots (`Compile
-requests`, `Cache hits`, `Cache misses`) for each repetition. Because the port
-is dedicated, no other build shares its counters; still, do not run anything
-else against that port during the interval.
-
-`--show-stats` and `cargo --timings` cannot attribute hits or misses to
-individual crates: `--timings` gives per-crate compile time but not per-crate
-cache results, and `--show-stats` only has server-wide counters. For a
-per-crate hit/miss verdict, read the measurement server's debug log
-(`server-$rep.log`) and count its per-compilation records by crate; verify the
-record fields against the installed sccache version. Do not derive a per-crate
-rate from the server totals.
-
-`CARGO_INCREMENTAL`: `sccache` does not cache incrementally compiled crates,
-and an explicit `CARGO_INCREMENTAL=1` can make the current `sccache` wrapper
-fail. Keep `incremental = false` (or export `CARGO_INCREMENTAL=0`) for every
-measured build.
+- **Run in a subshell with a clean environment.** Wrap the whole measurement in
+  a subshell and unset inherited selectors first.
+  ```bash
+  unset SCCACHE_SERVER_UDS SCCACHE_BASEDIRS
+  ```
+- **Use a measurement-only endpoint.** Pick a free port that is not the default
+  `4226` (or a measurement-only socket), and give the same endpoint to the
+  server, the wrapper, and `--show-stats`. `SCCACHE_DIR` is the on-disk store
+  and does not select the server.
+  ```bash
+  export SCCACHE_SERVER_PORT=4301
+  ```
+- **Start and stop only your measurement server.** Confirm it started, then
+  stop only that server with the same endpoint.
+  ```bash
+  SCCACHE_LOG=debug SCCACHE_ERROR_LOG="$REC/server.log" sccache --start-server
+  ```
+  ```bash
+  sccache --show-stats   # confirm Cache location and Max cache size
+  ```
+- **Use fresh paths and verify they are new.** Each repetition and campaign
+  gets a new worktree (`git worktree add` fails if the path exists), an empty
+  cache path, an uncreated target dir, and a new record dir.
+  ```bash
+  test ! -e "$CACHE" && test ! -e "$TARGET" && test ! -e "$REC"
+  ```
+  ```bash
+  git worktree add --detach "$WT" "$BASE"
+  ```
+- **Warm up first, then set the boundary.** The warm-up fills the cache on its
+  own worktree; its misses are not part of the measured interval. After it
+  succeeds, record the server-log byte offset and take the "before" stats.
+  ```bash
+  wc -c < "$REC/server.log" > "$REC/server-log-offset.txt"
+  ```
+  ```bash
+  sccache --show-stats > "$REC/stats-before.txt"
+  ```
+- **Measure on the new worktree with the wrapper, keeping the timings apart.**
+  ```bash
+  RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run --target-dir "$TARGET"
+  ```
+  ```bash
+  date +%s > "$REC/wall-end.txt"
+  ```
+  Compare it with a `wall-start.txt` taken before the build; that outer wall
+  includes `with-cargo-slot` wait, while the cargo `Finished ... in Xs` line in
+  the build log is the build time without it.
+- **Arm A: no cache, explicit empty wrapper.** Set `RUSTC_WRAPPER=` explicitly
+  so a wrapper in the worktree config cannot take effect.
+  ```bash
+  RUSTC_WRAPPER= with-cargo-slot cargo test --all-targets --no-run --target-dir "$TARGET"
+  ```
+- **Save per-rep statistics and take the median per arm.**
+  ```bash
+  sccache --show-stats > "$REC/stats-after.txt"
+  ```
+  The measured hit/miss is the difference between `stats-after.txt` and
+  `stats-before.txt`; for per-crate detail, count the `server.log` records after
+  `server-log-offset.txt` (verify the fields against the installed sccache
+  version). Record the median of the per-rep walls per arm.
+- **Invalidate a failed repetition.** If the server start, worktree creation,
+  warm-up, or measured run fails, mark the repetition invalid, keep the logs,
+  and do not adopt its time or statistics.
+  ```bash
+  printf 'rep %s invalid\n' "$REP" >> "$REC/invalid.txt"
+  ```
+- **Normalization is off by default.** With `SCCACHE_BASEDIRS` unset, record the
+  absolute-path miss as observed. To test normalization, list each worktree's
+  absolute root joined with `:`.
+  ```bash
+  export SCCACHE_BASEDIRS="$WARM:$MEASURED"
+  ```
+- **`CARGO_INCREMENTAL`.** `sccache` does not cache incrementally compiled
+  crates, and an explicit `CARGO_INCREMENTAL=1` can make the current wrapper
+  fail. Keep `incremental = false` or `CARGO_INCREMENTAL=0` for every measured
+  build.
 
 To confirm the wrapper also works for the Linux cross-check, run
 `cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu` once and
