@@ -577,3 +577,205 @@ gate still fails with `error: unused variable: issue1203_unused`:
 | `bash scripts/ci.sh` | 101 |
 
 No gate, lint level, warning, test count, or assertion was changed.
+
+## CI/Acceptance Dedup and `scripts/ci.sh` Re-run Removal (Issue #1207)
+
+`acceptance.yml` no longer runs `bash scripts/ci.sh` a second time; it keeps only
+the `scrub changed files` step, and the job id and name stay `acceptance` because
+`main` branch protection requires that context. `scripts/ci.sh` no longer re-runs
+`corpus_regression`, `generality_guardrails`, and `conformance` after
+`cargo test --all-targets`; instead it reads that run's log and fails unless all
+three targets have a `Running tests/<target>.rs` line whose `test result:` line
+is `ok` with at least one pass and no failures. `.commandmate/verify.yaml` is
+unchanged: its non-Rust gates are not path-gated (a v1 verify has no path
+condition, so gating them would pass with nothing run), and `npm ci` is left for
+a separate Issue.
+
+### What was measured and how
+
+- Same machine (arm64 macOS, 28 CPUs), same toolchain (`rustc 1.94.0`, `cargo
+  1.94.0`), same commit (`c411dbea`), dedicated worktree target dir from
+  `.cargo/config.toml`, and every cargo invocation under `with-cargo-slot`.
+- `load1` gates each repetition. `sysctl -n vm.loadavg` prints
+  `{ load1 load5 load15 }` on macOS, so the harness read field 2, which is the
+  1-minute average, and a run is accepted only when `load1 < 20` at both ends.
+  (The earlier revision of this note mislabelled that field `load15`; the
+  threshold and the accepted samples are unchanged, only the name was wrong.)
+- The local change is confined to the region between `cargo test --all-targets`
+  and the next step, so both arms were measured on that region alone (3 accepted
+  runs each), not on a full `bash scripts/ci.sh` that would repeat ~12 minutes of
+  identical work per run. `before` runs the three duplicate invocations under
+  the slot. `after` runs only the checker against a saved log: it does **not**
+  include `mktemp` and the `tee` that `scripts/ci.sh` uses to capture the log, so
+  the after figure is a lower bound on that step's cost.
+- The table below is one 3-run set from a **single** script,
+  `target/perf-measure/measure-both-arms-final.py`, which times both arms in the
+  same process with the current committed checker. Rows are
+  `target/perf-measure/delta-final.log` line 1/3/5 (before) and line 2/4/6
+  (after). This supersedes two earlier figures that the note had mixed: the
+  `0.285 s` after-value was the `7c518f6f` checker measured through a different
+  (`bash` + `mktemp`) wrapper, and the `0.032 s` after rows that once sat beside
+  the `delta-both-arms.log` before rows came from a separate
+  `measure-after-gated.py` that timed only the after arm. Only `delta-final.log`
+  is used here.
+- One `after` attempt in an earlier set was discarded because the machine's
+  heavy-lock RSS cap (12288 MB) stopped a cargo process tree at 12295 MB; none of
+  the runs below was stopped or retried.
+- Full `bash scripts/ci.sh` runs for this Issue passed 4 times and failed twice,
+  always on the same unrelated test,
+  `profile_tool_commit::strict::the_launch_watch_sees_a_tool_that_really_starts`
+  (`seen_in_time` was false; the panicked assertion prints
+  `tests/profile_tool_commit.rs:3469`). One failure was at `load1` around 30 and
+  the other at 5.66, so this is not only load. The test passed 5/5 in isolation
+  (`--exact`), passed twice when its whole test binary ran alone (41/41), and
+  `RUSTFLAGS='-D warnings' cargo test --all-targets` passed with 200 result
+  blocks and 0 failed. This branch changes no `src/` or `tests/` file, so the
+  flake is in a parallel-run timing assertion this Issue does not touch; it is
+  recorded here rather than hidden.
+
+| arm | run | start load1 | end load1 | wall |
+| --- | ---: | ---: | ---: | ---: |
+| before (3 duplicate cargo test runs) | 1 | 6.65 | 6.33 | 27.049 s |
+| before | 2 | 6.33 | 5.77 | 27.030 s |
+| before | 3 | 5.77 | 6.17 | 27.035 s |
+| after (current checker on a saved log) | 1 | 6.33 | 6.33 | 0.032 s |
+| after | 2 | 5.77 | 5.77 | 0.032 s |
+| after | 3 | 6.17 | 6.17 | 0.032 s |
+
+Median: `27.035 s` before, `0.032 s` after, from one script and one accepted
+set. This is the **local interval delta** — the removed three cargo test
+invocations versus the log check — not a full `scripts/ci.sh` or GitHub
+wall-clock comparison. GitHub's saving is stated separately below and is not yet
+measured. Raw samples and the extracted checker are under the gitignored
+`target/perf-measure/`.
+
+### Test coverage is unchanged
+
+The all-targets section of each `before` run has the same 171 result blocks as the
+direct `after` run, compared per target on `(result, passed, failed, ignored,
+measured, filtered out)`; only the durations differ. In every `before` run the
+three appended re-runs duplicate a result that the all-targets pass already
+contained, with the same counts:
+
+| target | all-targets result | appended re-run result |
+| --- | --- | --- |
+| `corpus_regression` | `ok. 8 passed; 0 failed; 0 ignored` | `ok. 8 passed; 0 failed; 0 ignored` |
+| `generality_guardrails` | `ok. 10 passed; 0 failed; 0 ignored` | `ok. 10 passed; 0 failed; 0 ignored` |
+| `conformance` | `ok. 18 passed; 0 failed; 1 ignored` | `ok. 18 passed; 0 failed; 1 ignored` |
+
+So the removed lines added no test execution, and the log check keeps the same
+guarantee at no cost. No test, assertion, `#[ignore]`, or lint level changed.
+
+### The log check fails closed
+
+Every block cargo starts closes the previous one, whatever the source's
+directory: a `Running ` line at any indentation (any source path) or a
+`Doc-tests ` line. On the real log this yields the same 171 boundaries as
+before. Some lib-test blocks interleave child-process output, so 5 of the 171
+blocks carry more than one `test result:` line (for example `unittests
+src/lib.rs` has 14). The checker therefore pairs the block's `running N tests`
+line with the block's **last** `test result:` line and requires
+`passed + failed + ignored + measured + filtered out == N` with `failed == 0`; a
+missing `running N tests` line, a missing result, a non-`ok` result, or a count
+that does not add up to N fails.
+
+A target is identified by its exact source path and by the executable cargo
+prints. The match is `^\s*Running tests/<target>\.rs \((.+)\)\s*$`, a full-line
+match with the literal ` (` that follows the source; the parenthesized path is
+taken greedily to the line's last `)`, so a parent directory whose name contains
+parentheses is read whole. The executable's basename with a trailing `-<hash>`
+removed must equal the target name. A prefix match would also accept a different
+target whose source starts with the required name, and a source-only match would
+accept a block whose binary is another target. The extracted checker was run
+against the real log and against mutations:
+
+| input | exit | message |
+| --- | ---: | --- |
+| real all-targets log | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
+| `conformance` `Running` line removed | 1 | `conformance: no Running tests/conformance.rs line in the --all-targets log` |
+| `conformance` result changed to `FAILED. ... 2 failed` | 1 | `conformance: declared 19 tests, summary ... 2 failed ... (total 21)` |
+| only `conformance`'s own result line deleted (its next block is `corpus_regression`) | 1 | `conformance: no test result line before the next target` |
+| `conformance` last in the log and its result deleted (no following `Running`) | 1 | `conformance: no test result line before the next target` |
+| a decoy `ok. 1 passed` inserted inside `conformance`'s block **and** its own result deleted | 1 | `conformance: declared 19 tests, summary test result: ok. 1 passed; ... (total 1)` |
+| `conformance`'s block replaced by `Running tests/conformance.rs-smoke.rs (.../deps/conformance_smoke-deadbeef00)` | 1 | `conformance: no Running tests/conformance.rs line in the --all-targets log` |
+| same source `tests/conformance.rs`, executable changed to `.../deps/conformance_smoke-deadbeef00` | 1 | `conformance: Running line names executable conformance_smoke-deadbeef00` |
+| `conformance`'s own result deleted, next block is `Running checks/smoke.rs (...)` reporting `19 passed` | 1 | `conformance: no test result line before the next target` |
+| `conformance`'s own result deleted, next block is `Doc-tests commandagent` reporting `19 passed` | 1 | `conformance: no test result line before the next target` |
+| valid log whose `conformance` executable sits under a directory named `(parent) dir` | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
+
+The fourth row was the first miss: the earlier revision read the first
+`test result:` anywhere after the `Running` line, so deleting only
+`conformance`'s result made it read `corpus_regression`'s result and report
+success. The sixth row was the second (`31dd309d`): bounding the search to the
+block was not enough when the block already held another successful result, so
+`31dd309d` still passed this input (exit 0) and the count pairing above is what
+now rejects it. The seventh and eighth rows were the third (`c4590df6`): a
+prefix-only source match accepted `tests/conformance.rs-smoke.rs`, and neither a
+source check nor a binary check alone caught a same-source line naming another
+binary; both exited 0 on `c4590df6` and exit 1 now. The ninth and tenth rows were
+the fourth (`ddadea7a`): boundaries limited to `unittests`/`tests/`/`benches/`
+left the block open past a `checks/smoke.rs` or a `Doc-tests` block, so a
+matching `19 passed` there was borrowed and the deleted result still reported
+success (exit 0); both exit 1 now. The eleventh row was also `ddadea7a`: the
+executable was captured with `([^()]+)`, so a parent directory containing
+parentheses made a valid log fail (exit 1); it passes now.
+
+**Limit.** The check is a consistency check on the log text, not a proof of the
+test outcome. A log that forges the required block's source, executable, and a
+matching `ok` summary would pass (verified: exit 0), so a *crafted* log is not
+distinguishable from a real one. That is acceptable as a coverage guard because
+the actual verdict is cargo's exit code: `scripts/ci.sh` runs
+`cargo test --all-targets` under `set -o pipefail`, so a real test failure exits
+non-zero and aborts the script before this checker runs (verified: a failing
+command in the same `cargo ... | tee` pipeline exits 1). The checker's job is
+only to catch a target that silently stopped running, and it fails closed for
+that.
+
+### Honest-failure equivalence
+
+A temporary
+`mod __issue1207_unused_probe { fn probe_gate() { let issue1207_unused = 1; } }`
+was added to `src/lib.rs` (formatted, so `cargo fmt --check` still passed) and
+then reverted byte-for-byte (sha256 `9256a368...`). With `-D warnings` unchanged,
+each gate still fails with `error: unused variable: issue1207_unused`:
+
+| command | exit |
+| --- | ---: |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 |
+| `bash scripts/ci.sh` | 101 |
+
+### GitHub runner minutes
+
+Baseline read with `gh run view --json jobs` and taken as `completedAt` minus
+`startedAt`. Comparison run: `c411dbea`, attempt 1 of both workflows, on a
+`develop` push (`CI` run `46903618578`, `acceptance` run `46903618311`):
+
+| workflow | job | started | completed | wall |
+| --- | --- | --- | --- | ---: |
+| CI | CommandAgent Test and Guardrails | 14:31:42 | 14:46:46 | 904 s |
+| acceptance | acceptance | 14:31:42 | 14:50:49 | 1147 s |
+
+Inside the acceptance job, `Repository acceptance suite` (the duplicate
+`bash scripts/ci.sh`) ran 14:32:21 to 14:50:39, or **1098 s** of the 1147 s job;
+`scrub changed files` is the only remaining work.
+
+These values differ from the figures quoted in the Issue body
+(`guardrails 20m52s`, `acceptance 15m24s`). That summary was not this run: the
+numbers above are the attempt-1 job clocks for `c411dbea`, and they are what this
+Issue's before/after comparison uses.
+
+`e418ce21` is the **immediately following** merge on the first-parent line, not
+an older commit: the first-parent order is `898bce4a` → `c411dbea` →
+`e418ce21`, and `e418ce21^1` is `c411dbea`. Its runs were read only to check that
+the pattern holds and are not the baseline: on `e418ce21`, `CI` run
+`46904155398` took 926 s and `acceptance` run `46904155629` took 1142 s, with
+`Repository acceptance suite` 14:34:58 to 14:53:17 (1099 s). That the acceptance
+job is the same size on the next commit supports the ~18-minute baseline.
+
+The after numbers are **not measured yet**. The GitHub CI and acceptance times
+for this branch, and the test total from `ci.yml`'s log, are to be recorded once
+the branch's PR CI finishes. Dropping the duplicate `bash scripts/ci.sh` removes
+the acceptance job's whole Rust build/test time (the 1098 s suite step) and the
+re-run removal removes the local interval delta measured above; the remaining
+acceptance job will be only `scrub changed files`.
