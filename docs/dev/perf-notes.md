@@ -830,39 +830,56 @@ present, `sccache` absent.
 
 ### Measurement procedure (run after opt-in)
 
-Conditions: same commit, same machine, every run wrapped by `with-cargo-slot`,
-and **a target dir that does not exist yet for every run**. Reusing a target
-dir lets cargo's own fingerprints decide what to rebuild, which measures cargo,
-not `sccache`, so even the warm arm needs a fresh `--target-dir`.
+The question is whether the shared cache helps a **new** Issue worktree, so
+measure across worktrees rather than inside one:
 
-Set up a record directory under the gitignored target tree, and control the
-wrapper explicitly per arm with `RUSTC_WRAPPER` so the result does not depend
-on whether the generated worktree config happens to carry the key:
+- Create two temporary worktrees at the same commit: a warm-up worktree and a
+  measured worktree (`git worktree add <dir> <commit>`). The measured run must
+  use a worktree it did not build before, and every repetition uses a new
+  `--target-dir` that does not exist yet. Reusing a target dir lets cargo's own
+  fingerprints decide what to rebuild, which measures cargo, not `sccache`.
+- `sccache` keys on absolute source paths. The two worktrees have different
+  absolute paths, so a unit warmed under the warm-up worktree can miss under
+  the measured worktree. The sccache README documents `SCCACHE_BASEDIRS`
+  (comma-separated base directories for path normalization) for this; set it
+  to the common parent of the worktrees so both normalize the same way. If it
+  is not used, expect the workspace crate, whose absolute path changes, to
+  miss, and record that as a measurement caveat rather than a cache failure.
+- Give the measurement its own server so other builds cannot land in its
+  counters. `SCCACHE_SERVER_PORT` selects the server port; start the server,
+  run the wrapper, and read `--show-stats` with the same value.
+  `with-cargo-slot` alone is not enough: the harness allows two cargo slots, so
+  a second build can run during a measured interval.
+- Capture each run's per-compilation records from the measurement server's
+  debug log (`SCCACHE_LOG=debug`, server stderr to `SCCACHE_ERROR_LOG=<file>`)
+  and count them for the dependency-versus-workspace split; verify the record
+  fields against the installed sccache version.
 
 ```bash
 WORK=$(git rev-parse --show-toplevel)
 mkdir -p "$WORK/target/perf-measure"
+export SCCACHE_SERVER_PORT=4226          # a dedicated endpoint for this run
+export SCCACHE_DIR=/Volumes/SSD_NX/tmp/sccache
+export SCCACHE_CACHE_SIZE=20G
+export SCCACHE_BASEDIRS=<common parent of the two worktrees>
 
-# Start the server with the cache settings in its own environment. Cargo's
-# [env] table does not reach a server started by hand, and a running server
-# keeps its original cache location and size.
 sccache --stop-server 2>/dev/null || true
-SCCACHE_DIR=/Volumes/SSD_NX/tmp/sccache \
-  SCCACHE_CACHE_SIZE=20G sccache --start-server
+SCCACHE_LOG=debug \
+  SCCACHE_ERROR_LOG="$WORK/target/perf-measure/measure-server.log" \
+  sccache --start-server
+sccache --show-stats   # same port: check Cache location and Max cache size
 
-# Arm A (no sccache): an empty (or unset) RUSTC_WRAPPER plus a config
-# generated with SCCACHE_WRAPPER=off keeps the wrapper off. Repeat 3x with new
-# dirs issue1205-no-sccache-1..3.
+# Arm A, on the measured worktree (no sccache): empty/unset RUSTC_WRAPPER.
+# Repeat 3x with new dirs issue1205-no-sccache-1..3.
 RUSTC_WRAPPER= with-cargo-slot cargo test --all-targets --no-run \
   --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-no-sccache-1
 
-# Warm the cache first with a throwaway dir that is not measured, with the
-# wrapper explicit so the warm-up does not depend on the worktree config.
+# Warm-up worktree (same commit), own throwaway target dir, wrapper on.
 RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run \
   --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-warmup
 
-# Arm B (warm sccache): the same explicit wrapper. Snapshot, run into a new
-# dir, snapshot. Repeat 3x (issue1205-warm-1..3).
+# Measured worktree (a different new worktree, same commit). Snapshot, run
+# into a new dir, snapshot. Repeat 3x (issue1205-warm-1..3).
 sccache --show-stats > "$WORK/target/perf-measure/stats-before.txt"
 RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run \
   --target-dir /Volumes/SSD_NX/tmp/cargo-target/issue1205-warm-1
@@ -871,29 +888,27 @@ sccache --show-stats > "$WORK/target/perf-measure/stats-after.txt"
 
 `RUSTC_WRAPPER` is Cargo's documented variable for the wrapper and overrides
 the config key, so Arm A (empty or unset) uses no wrapper and the warm arm
-uses `sccache` regardless of the generated worktree config.
+uses `sccache` regardless of the generated worktree config. The exported
+`SCCACHE_SERVER_PORT` keeps the start command, the wrapper, and both
+`--show-stats` calls on the same server.
 
 Read hit/miss from the **difference** of the two `--show-stats` snapshots
 (`Compile requests`, `Cache hits`, `Cache misses`), not from the absolute
-totals. That difference is server-wide: do not run another build against the
-same `sccache` server while a measured window is open, or the extra requests
-land in the same delta. Either serialize every build with `with-cargo-slot`, or
-give the measurement its own server with a separate `SCCACHE_DIR` and record
-which server produced the figures. `--show-stats` also prints `Cache location`
-and `Max cache size`; confirm the SSD path and 20 GiB before timing anything,
-and stop and restart the server if they differ.
+totals. Because the port is dedicated to this measurement, no other build
+shares its counters; still, do not run anything else against that port during
+the interval. `--show-stats` also prints `Cache location` and `Max cache size`;
+confirm the SSD path and 20 GiB before timing anything, and stop and restart
+the server if they differ.
 
 `--show-stats` and `cargo --timings` cannot attribute hits or misses to
 individual crates: `--timings` gives per-crate compile time (which separates
 the dependency crates from the `commandagent` workspace crate) but not
-per-crate cache results, and `--show-stats` only has server-wide counters. If a
-per-crate hit/miss verdict is required, capture sccache's own debug log with
-`SCCACHE_LOG=debug` and read its per-compilation records (verify the fields
-against the installed version). Do not derive a per-crate rate from the server
-totals. Dependency crates share source and flags across worktrees and are
-expected to hit; the workspace crate embeds its absolute source path, so the
-not-yet-cached workspace crate is expected to miss in a different worktree.
-Record the result as observed rather than as a target.
+per-crate cache results, and `--show-stats` only has server-wide counters. For
+a per-crate hit/miss verdict, read the measurement server's debug log captured
+above and count its per-compilation records by crate; do not derive a per-crate
+rate from the server totals. With `SCCACHE_BASEDIRS` unset, the workspace crate
+is expected to miss in a different worktree because its absolute source path
+changes.
 
 `CARGO_INCREMENTAL`: `sccache` does not cache incrementally compiled crates,
 and an explicit `CARGO_INCREMENTAL=1` can make the current `sccache` wrapper

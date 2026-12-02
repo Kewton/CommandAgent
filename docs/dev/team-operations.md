@@ -323,8 +323,11 @@ apply, and authority in harness section 2 is unchanged.
       with the opt-out, which removes the key and stops a later re-add:
       `SCCACHE_WRAPPER=off install-worktree-config <worktree>`. Then confirm
       `scripts/check-issue-worktree.sh <worktree>` reports
-      `rustc-wrapper: not configured`. Do not add a second `[build]` header to
-      remove it.
+      `rustc-wrapper: not configured`. The opt-out is **per invocation**: a
+      later regeneration without `SCCACHE_WRAPPER=off` adds the wrapper again,
+      so pass it on every regeneration that should stay wrapper-free (or
+      export it for the whole session). Do not add a second `[build]` header
+      to remove it.
     - `scripts/check-issue-worktree.sh <worktree>` reports the configured
       wrapper on stderr: `<name> (found|not found)`. A bare command name is
       resolved through `PATH`; a value that contains a path separator is
