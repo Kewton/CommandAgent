@@ -147,12 +147,15 @@ fn config_threshold(path: &Path, line_no: usize, key: &str, value: &str) -> Resu
 /// A custom endpoint: an `http` or `https` URL with no userinfo. The diagnostic
 /// names the key only, never the value.
 ///
-/// The judgement is taken against the parsed URL, not a raw `://` slice: the
-/// parser normalizes extra or backslashes and an empty `@` away, so a raw
-/// authority check would miss `http:/@host`, `http:///@host`, or a mixed-slash
-/// spelling. A URL the parser rewrites from the input is refused, and so is one
-/// whose authority (before or after normalization) carries `@`. An `@` inside
-/// the query is ordinary and stays accepted.
+/// Only userinfo is refused. The URL is otherwise accepted as the parser reads
+/// it, so a path shorthand, an explicit default port, an upper-case or
+/// internationalized host, an expanded IPv6 address, and a dot-segment path are
+/// all fine. Userinfo is present when the parsed URL carries a username or
+/// password, or when the input's authority — read the way the parser skips the
+/// `:` and any run of `/` and `\` that follows it — carries `@`, which catches an
+/// empty userinfo the parser strips (`http:/@host`, `http:///@host`,
+/// `http:////@host`, and mixed-slash spellings). An `@` in the query or the path
+/// is ordinary and stays accepted.
 fn parse_endpoint(value: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(value).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -161,38 +164,24 @@ fn parse_endpoint(value: &str) -> Option<String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    if authority_contains_at(value) || authority_contains_at(parsed.as_str()) {
-        return None;
-    }
-    // Anything the parser folds into a different string (extra slashes,
-    // backslashes, a stripped empty userinfo) is refused, except the scheme's
-    // letter case.
-    if !same_url_modulo_scheme_case(value, parsed.as_str()) {
+    if authority_contains_at(value) {
         return None;
     }
     Some(value.to_string())
 }
 
-/// Whether the URL's authority (between `://` and the first `/`, `?`, or `#`)
-/// contains an `@`, which introduces userinfo even when it is empty.
+/// Whether the input URL's authority carries `@`. The authority starts after the
+/// scheme's `:` and any run of `/` or `\` the parser skips, and ends at the next
+/// `/`, `\`, `?`, or `#`.
 fn authority_contains_at(value: &str) -> bool {
-    let Some((_, rest)) = value.split_once("://") else {
+    let Some((_, rest)) = value.split_once(':') else {
         return false;
     };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    rest[..end].contains('@')
-}
-
-/// Whether `input` and the parser's `normalized` form differ only in the
-/// scheme's letter case.
-fn same_url_modulo_scheme_case(input: &str, normalized: &str) -> bool {
-    let Some((input_scheme, input_rest)) = input.split_once("://") else {
-        return false;
-    };
-    let Some((normalized_scheme, normalized_rest)) = normalized.split_once("://") else {
-        return false;
-    };
-    input_scheme.eq_ignore_ascii_case(normalized_scheme) && input_rest == normalized_rest
+    let authority = rest.trim_start_matches(['/', '\\']);
+    let end = authority
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(authority.len());
+    authority[..end].contains('@')
 }
 
 /// A model id: printable ASCII with no whitespace, at most 64 characters. `/` is

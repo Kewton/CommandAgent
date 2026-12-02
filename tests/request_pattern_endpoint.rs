@@ -411,7 +411,14 @@ fn an_empty_userinfo_spelling_is_refused_and_posts_nothing() {
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-    for spelling in ["http:/@", "http:///@", "http://@"] {
+    for spelling in [
+        "http:/@",
+        "http:///@",
+        "http:////@",
+        "http://@",
+        "http:\\\\@",
+        "http:/\\/@",
+    ] {
         let endpoint = format!("{spelling}{addr}/v1/systemone");
         let root = tempfile::tempdir().unwrap();
         write_config(
@@ -428,6 +435,28 @@ fn an_empty_userinfo_spelling_is_refused_and_posts_nothing() {
         !*accepted.lock().unwrap(),
         "an invalid endpoint must not connect"
     );
+}
+
+/// A userinfo-free endpoint the parser normalizes (a dot-segment path, an
+/// explicit default port, an expanded IPv6 address) is accepted and reaches the
+/// mock without an `Authorization` header.
+#[test]
+fn valid_normalized_endpoints_are_accepted_and_send_without_authorization() {
+    for path in ["/v1/systemone", "/v1/./systemone"] {
+        let mut server = MockJev::start(200, MODEL_BODY, Duration::ZERO);
+        // `server.url` is `http://<addr>/v1/systemone`; swap in the path under test.
+        let base = server.url.trim_end_matches("/v1/systemone").to_string();
+        let root = tempfile::tempdir().unwrap();
+        write_config(
+            root.path(),
+            &format!("request_pattern_endpoint = \"{base}{path}\"\n"),
+        );
+        let outcome = run_with_config(root.path());
+        assert!(outcome.final_text.contains("Created notes.md."), "{path}");
+        let (head, sent) = server.request().expect("jev was called once");
+        assert!(authorization(&head).is_empty(), "{path}: {head}");
+        assert_eq!(sent["state"], REQUEST, "{path}");
+    }
 }
 
 #[test]

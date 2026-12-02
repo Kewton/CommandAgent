@@ -709,21 +709,37 @@ fn an_empty_userinfo_authority_is_refused_in_every_spelling() {
         "http://@127.0.0.1:8009/v1/systemone",
         "http://:pw@127.0.0.1:8009/v1/systemone",
         "http://user:@127.0.0.1:8009/v1/systemone",
-        // The parser normalizes these spellings, so the literal `://` slice
-        // does not see the empty userinfo; the parsed form decides instead.
+        // The parser strips an empty userinfo and normalizes extra slashes, so
+        // the authority is read past the `:` and its run of `/` and `\` too.
         "http:/@127.0.0.1:8009/v1/systemone",
         "http:///@127.0.0.1:8009/v1/systemone",
+        "http:////@127.0.0.1:8009/v1/systemone",
         "http://@127.0.0.1:8009\\v1/systemone",
         "http:\\\\@127.0.0.1:8009/v1/systemone",
+        "http:/\\/@127.0.0.1:8009/v1/systemone",
     ] {
         assert!(super::parse_endpoint(value).is_none(), "{value}");
     }
-    // A plain authority, an `@` inside the query, and an upper-case scheme that
-    // only differs in letter case are all accepted.
+    // A plain authority, an `@` inside the query or the path, and every form the
+    // parser accepts without userinfo are all accepted.
     for value in [
         "http://127.0.0.1:8009/v1/systemone",
         "http://127.0.0.1:8009/v1/systemone?owner=a@b",
+        "http://127.0.0.1:8009/v1/a@b/systemone",
         "HTTP://127.0.0.1:8009/v1/systemone",
+        // Path omitted.
+        "http://127.0.0.1:8009",
+        // Explicit default ports.
+        "http://127.0.0.1:80/v1/systemone",
+        "https://127.0.0.1:443/v1/systemone",
+        // Upper-case DNS name.
+        "http://EXAMPLE.COM/v1/systemone",
+        // Internationalized DNS name.
+        "http://bücher.example/v1/systemone",
+        // Expanded IPv6 form.
+        "http://[0:0:0:0:0:0:0:1]:8009/v1/systemone",
+        // A dot-segment path.
+        "http://127.0.0.1:8009/v1/./systemone",
     ] {
         assert!(super::parse_endpoint(value).is_some(), "{value}");
     }
