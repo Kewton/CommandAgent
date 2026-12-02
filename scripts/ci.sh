@@ -39,6 +39,13 @@ lines = [
 # its last one. The `running N tests` line right after `Running` declares how
 # many tests the block ran, so the last result must add up to exactly N
 # (passed + failed + ignored + measured + filtered out) with 0 failed.
+#
+# A required target is matched on its exact source path (`tests/<name>.rs`, with
+# the ` (` that follows it) and on the executable name in parentheses, because
+# cargo prints both: `Running tests/conformance.rs (.../deps/conformance-<hash>)`.
+# A prefix match would also accept another target whose source merely starts with
+# the required name (e.g. `tests/conformance.rs-smoke.rs`), and a source match
+# alone would accept a block whose binary is a different target.
 result_re = re.compile(
     r"test result: (\S+)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
     r"(\d+) measured; (\d+) filtered out"
@@ -50,16 +57,20 @@ running = [
 ]
 problems = []
 for target in required:
-    start = next(
-        (
-            index
-            for index in running
-            if lines[index].strip().startswith(f"Running tests/{target}.rs")
-        ),
-        None,
-    )
+    source_re = re.compile(rf"^\s*Running tests/{re.escape(target)}\.rs \(([^()]+)\)\s*$")
+    match = None
+    start = None
+    for index in running:
+        match = source_re.match(lines[index])
+        if match:
+            start = index
+            break
     if start is None:
-        problems.append(f"{target}: no Running line in the --all-targets log")
+        problems.append(f"{target}: no Running tests/{target}.rs line in the --all-targets log")
+        continue
+    executable = pathlib.PurePath(match.group(1)).name
+    if re.sub(r"-[0-9a-f]+$", "", executable) != target:
+        problems.append(f"{target}: Running line names executable {executable}")
         continue
     end = next((index for index in running if index > start), len(lines))
     block = lines[start + 1 : end]

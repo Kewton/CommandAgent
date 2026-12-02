@@ -608,41 +608,45 @@ a separate Issue.
   the slot. `after` runs only the checker against a saved log: it does **not**
   include `mktemp` and the `tee` that `scripts/ci.sh` uses to capture the log, so
   the after figure is a lower bound on that step's cost.
-- The table below is a fresh 3-run set for **both** arms. The `before` rows ran
-  the three duplicate invocations under the slot through one Python harness; the
-  `after` rows ran the current checker in that same harness. It supersedes an
-  earlier `after` figure of `0.285 s`, which was measured with the `7c518f6f`
-  checker through a different (`bash` + `mktemp`) wrapper; the two are not
-  comparable, so only this set is used.
-- One `after` attempt in the earlier set was discarded because the machine's
+- The table below is one 3-run set from a **single** script,
+  `target/perf-measure/measure-both-arms-final.py`, which times both arms in the
+  same process with the current committed checker. Rows are
+  `target/perf-measure/delta-final.log` line 1/3/5 (before) and line 2/4/6
+  (after). This supersedes two earlier figures that the note had mixed: the
+  `0.285 s` after-value was the `7c518f6f` checker measured through a different
+  (`bash` + `mktemp`) wrapper, and the `0.032 s` after rows that once sat beside
+  the `delta-both-arms.log` before rows came from a separate
+  `measure-after-gated.py` that timed only the after arm. Only `delta-final.log`
+  is used here.
+- One `after` attempt in an earlier set was discarded because the machine's
   heavy-lock RSS cap (12288 MB) stopped a cargo process tree at 12295 MB; none of
-  the runs below was stopped.
-- Full `bash scripts/ci.sh` runs after the count-pairing fix passed twice (exit
-  0; the all-targets check reported all three targets, providerless 235/0/0) and
-  failed once on an unrelated, load-sensitive test,
+  the runs below was stopped or retried.
+- Full `bash scripts/ci.sh` runs for this Issue passed 4 times and failed twice,
+  always on the same unrelated test,
   `profile_tool_commit::strict::the_launch_watch_sees_a_tool_that_really_starts`
-  (`seen_in_time` was false at `load1` around 30). That test passed in isolation
-  and in the next full run once load dropped, and it is not in the three files
-  this Issue touches.
+  (`seen_in_time` was false; the panicked assertion prints
+  `tests/profile_tool_commit.rs:3469`). One failure was at `load1` around 30 and
+  the other at 5.66, so this is not only load. The test passed 5/5 in isolation
+  (`--exact`), passed twice when its whole test binary ran alone (41/41), and
+  `RUSTFLAGS='-D warnings' cargo test --all-targets` passed with 200 result
+  blocks and 0 failed. This branch changes no `src/` or `tests/` file, so the
+  flake is in a parallel-run timing assertion this Issue does not touch; it is
+  recorded here rather than hidden.
 
 | arm | run | start load1 | end load1 | wall |
 | --- | ---: | ---: | ---: | ---: |
-| before (3 duplicate cargo test runs) | 1 | 7.58 | 6.93 | 40.212 s |
-| before | 2 | 6.93 | 6.84 | 28.031 s |
-| before | 3 | 6.84 | 6.23 | 27.022 s |
-| after (current checker on a saved log) | 1 | 17.42 | 17.42 | 0.032 s |
-| after | 2 | 17.42 | 17.42 | 0.031 s |
-| after | 3 | 17.42 | 17.42 | 0.032 s |
+| before (3 duplicate cargo test runs) | 1 | 6.65 | 6.33 | 27.049 s |
+| before | 2 | 6.33 | 5.77 | 27.030 s |
+| before | 3 | 5.77 | 6.17 | 27.035 s |
+| after (current checker on a saved log) | 1 | 6.33 | 6.33 | 0.032 s |
+| after | 2 | 5.77 | 5.77 | 0.032 s |
+| after | 3 | 6.17 | 6.17 | 0.032 s |
 
-Median: `28.031 s` before, `0.032 s` after (the first `before` run at 40.212 s
-includes cargo's own warm-up and is the high sample; the other two are 28.031 s
-and 27.022 s, matching the earlier set's ~29 s). The `after` rows were measured
-after the count-pairing fix, so they match the committed checker; six attempts
-at `load1 >= 20` were discarded first, then three were accepted at `load1`. This
-is the **local interval delta** — the removed three cargo test invocations
-versus the log check — not a full `scripts/ci.sh` or GitHub wall-clock
-comparison. GitHub's saving is stated separately below and is not yet measured.
-Raw samples and the extracted checker are under the gitignored
+Median: `27.035 s` before, `0.032 s` after, from one script and one accepted
+set. This is the **local interval delta** — the removed three cargo test
+invocations versus the log check — not a full `scripts/ci.sh` or GitHub
+wall-clock comparison. GitHub's saving is stated separately below and is not yet
+measured. Raw samples and the extracted checker are under the gitignored
 `target/perf-measure/`.
 
 ### Test coverage is unchanged
@@ -671,36 +675,49 @@ example `unittests src/lib.rs` has 14). The checker therefore pairs the block's
 `running N tests` line with the block's **last** `test result:` line and
 requires `passed + failed + ignored + measured + filtered out == N` with
 `failed == 0`; a missing `running N tests` line, a missing result, a non-`ok`
-result, or a count that does not add up to N fails. The extracted checker was
-run against the real log and against mutations:
+result, or a count that does not add up to N fails.
+
+A target is identified by its exact source path and by the executable cargo
+prints. The match is `^\s*Running tests/<target>\.rs \(([^()]+)\)\s*$`, a
+full-line match with the literal ` (` that follows the source, plus a check that
+the executable's stem (`<name>-<hash>` with the trailing `-<hash>` removed)
+equals the target name. A prefix match would also accept a different target
+whose source starts with the required name, and a source-only match would accept
+a block whose binary is another target. The extracted checker was run against the
+real log and against mutations:
 
 | input | exit | message |
 | --- | ---: | --- |
 | real all-targets log | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
-| `conformance` `Running` line removed | 1 | `conformance: no Running line in the --all-targets log` |
+| `conformance` `Running` line removed | 1 | `conformance: no Running tests/conformance.rs line in the --all-targets log` |
 | `conformance` result changed to `FAILED. ... 2 failed` | 1 | `conformance: declared 19 tests, summary ... 2 failed ... (total 21)` |
 | only `conformance`'s own result line deleted (its next block is `corpus_regression`) | 1 | `conformance: no test result line before the next target` |
 | `conformance` last in the log and its result deleted (no following `Running`) | 1 | `conformance: no test result line before the next target` |
 | a decoy `ok. 1 passed` inserted inside `conformance`'s block **and** its own result deleted | 1 | `conformance: declared 19 tests, summary test result: ok. 1 passed; ... (total 1)` |
+| `conformance`'s block replaced by `Running tests/conformance.rs-smoke.rs (.../deps/conformance_smoke-deadbeef00)` | 1 | `conformance: no Running tests/conformance.rs line in the --all-targets log` |
+| same source `tests/conformance.rs`, executable changed to `.../deps/conformance_smoke-deadbeef00` | 1 | `conformance: Running line names executable conformance_smoke-deadbeef00` |
 
 The fourth row was the first miss: the earlier revision read the first
 `test result:` anywhere after the `Running` line, so deleting only
 `conformance`'s result made it read `corpus_regression`'s result and report
-success. The last row was the second (`31dd309d`): bounding the search to the
+success. The sixth row was the second (`31dd309d`): bounding the search to the
 block was not enough when the block already held another successful result, so
 `31dd309d` still passed this input (exit 0) and the count pairing above is what
-now rejects it.
+now rejects it. The last two rows were the third (`c4590df6`): a prefix-only
+source match accepted `tests/conformance.rs-smoke.rs`, and neither a source check
+nor a binary check alone caught a same-source line naming another binary; both
+exited 0 on `c4590df6` and exit 1 now.
 
 **Limit.** The check is a consistency check on the log text, not a proof of the
-test outcome. A log that forges the block's own summary to a matching
-`ok. 18 passed; 0 failed; 1 ignored` line would pass (verified: exit 0), so a
-*crafted* log is not distinguishable from a real one. That is acceptable as a
-coverage guard because the actual verdict is cargo's exit code: `scripts/ci.sh`
-runs `cargo test --all-targets` under `set -o pipefail`, so a real test failure
-exits non-zero and aborts the script before this checker runs (verified: a
-failing command in the same `cargo ... | tee` pipeline exits 1). The checker's
-job is only to catch a target that silently stopped running, and it fails
-closed for that.
+test outcome. A log that forges the required block's source, executable, and a
+matching `ok` summary would pass (verified: exit 0), so a *crafted* log is not
+distinguishable from a real one. That is acceptable as a coverage guard because
+the actual verdict is cargo's exit code: `scripts/ci.sh` runs
+`cargo test --all-targets` under `set -o pipefail`, so a real test failure exits
+non-zero and aborts the script before this checker runs (verified: a failing
+command in the same `cargo ... | tee` pipeline exits 1). The checker's job is
+only to catch a target that silently stopped running, and it fails closed for
+that.
 
 ### Honest-failure equivalence
 
