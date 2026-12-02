@@ -21,6 +21,12 @@ include = [
 
 [workspace]
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [features]
 default = []
 gui = ["dep:axum", "tokio/fs", "tokio/macros", "tokio/net", "tokio/rt-multi-thread"]

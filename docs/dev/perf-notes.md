@@ -445,3 +445,135 @@ opt-in. `musubi-ca-pack`'s `arguments_sha256` audit needs Issue #1182 in place
 first: a boundary reset drops earlier stages' `tool_calls` from the active
 session. If re-reads erode the gain, the follow-up is a richer host-side handoff,
 not LLM summarization.
+
+## Cargo Dev/Test Profile and Verify Cache Measurement (Issue #1203)
+
+`Cargo.toml` now sets `[profile.dev] debug = "line-tables-only"` and
+`[profile.dev.package."*"] debug = false`. The `test` profile inherits `dev`, so
+test binaries keep file:line backtraces while third-party crates carry no debug
+info. `[profile.release]` is untouched, and no gate command, `RUSTFLAGS`, or
+`[lints.*]` setting changed.
+
+### Measurement environment
+
+- Same machine for every run (arm64 macOS, 28 CPUs). The load-controlled main
+  table used HEAD `a8f2c282bf14acf7be625b1e0a456c8935c46474` for both arms, with
+  only the working-tree `Cargo.toml` differing. The slotless reference was
+  measured at HEAD `0e97465c1be3e3431a4123cdec7862b48e762155`.
+- Toolchain: `rustc 1.94.0`, `cargo 1.94.0`.
+- Dedicated worktree target dir from `.cargo/config.toml`
+  (`target-dir = .../cargo-target/<worktree>`, `jobs = 8`,
+  `incremental = false`, `rustflags = ["-D", "warnings"]`).
+- `with-cargo-slot` is configured as the test-binary runner. The timing command
+  is `cargo test --all-targets --no-run` (compile only), which executes no test
+  binary; each build was also wrapped by the `with-cargo-slot` slot holder.
+- `load15` (`sysctl -n vm.loadavg`, third field) gates every repetition: a run
+  starts only after `start < 20`, and a repetition is discarded and retried if
+  its clean-end or end `load15` reaches 20 or any build fails. Discarded
+  attempts occurred both before the first accepted run and between accepted
+  runs: baseline attempt 1 (end 34.93) before its first accepted run, and after
+  attempts 1-4 before its first accepted run plus 6-7 and 9-10 between accepted
+  runs (all clean-end or end >= 20). The accepted runs are:
+
+| arm | run | start | clean-end | end | clean wall | touch wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| before | 1 | 19.51 | 18.72 | 17.46 | 85.74 s | 60.18 s |
+| before | 2 | 17.46 | 16.56 | 16.92 | 130.29 s | 66.29 s |
+| before | 3 | 16.92 | 16.01 | 16.72 | 64.22 s | 56.98 s |
+| after | 1 | 19.52 | 18.82 | 19.52 | 57.29 s | 51.22 s |
+| after | 2 | 19.95 | 19.42 | 19.34 | 58.35 s | 51.11 s |
+| after | 3 | 19.77 | 18.57 | 15.92 | 55.21 s | 88.30 s |
+
+`load15` is a 15-minute average, so a short CPU burst from another worktree can
+still inflate a run that starts and ends below 20 (the before clean runs span
+64.22-130.29 s). The wall values are the whole command under the slot wrapper,
+so they include slot acquisition; for the two slow baseline clean runs the
+outer 85.74 s and 130.29 s correspond to Cargo's own 68 s and 90 s, so the
+-33.2% clean wall delta should be read as an upper bound. The RSS and
+target-size deltas are the stable effects.
+
+### Before/after (median of 3 accepted runs, under `with-cargo-slot`)
+
+| metric | before | after | delta |
+| --- | ---: | ---: | ---: |
+| clean `cargo test --all-targets --no-run` wall | 85.74 s | 57.29 s | -33.2% |
+| clean build peak RSS (largest process) | 6.15 GiB | 5.59 GiB | -9.0% |
+| touch-one-source incremental wall | 60.18 s | 51.22 s | -14.9% |
+| incremental peak RSS | 6.16 GiB | 5.54 GiB | -10.0% |
+| target dir size, clean build | 6.862 GiB | 5.705 GiB | -16.9% |
+| target dir size, after touch | 6.908 GiB | 5.753 GiB | -16.7% |
+
+The main table's incremental wall gain (-14.9%) is larger than the slotless
+reference's (-2.4%): the touch rebuild is load-sensitive, and the valid
+slotless pair shows no established gain, so the incremental improvement is not
+claimed as robust.
+
+The same comparison without the slot wrapper (back-to-back, separate window)
+reproduced the size and memory changes: clean 72.91 s -> 63.30 s (-13.2%),
+clean peak RSS 6.14 -> 5.56 GiB (-9.3%), incremental 68.64 s -> 66.99 s
+(-2.4%, within noise), target dir 6.862 -> 5.706 GiB (-16.8%). `peak RSS` is
+`/usr/bin/time -l`'s maximum resident set size (the largest single process in
+the build tree). Raw per-run samples are under the gitignored
+`target/perf-measure/`.
+
+### Backtrace line numbers preserved
+
+With the new profile, a temporary probe test that panicked reported:
+
+```text
+thread '__issue1203_backtrace_probe::__issue1203_probe_panics' panicked at src/lib.rs:2353:9:
+issue1203 backtrace probe
+stack backtrace:
+   2: __issue1203_probe_panics
+             at ./src/lib.rs:2353:9
+   3: {closure#0}
+             at ./src/lib.rs:2352:34
+```
+
+`line-tables-only` keeps file:line frames; only full local-variable DWARF is
+dropped for the crate, and dependency crates get none. The probe was reverted.
+
+### Verify cache / RUSTFLAGS transition
+
+This worktree's `.cargo/config.toml` already sets
+`rustflags = ["-D","warnings"]`, so the verify gates' `RUSTFLAGS='-D warnings'`
+is fingerprint-equivalent. All probes used
+`CARGO_LOG=cargo::core::compiler::fingerprint=info`.
+
+- After a normal `cargo test --lib --no-run`, re-running the same command with
+  the environment changed (`rustflags_probe.sh:25-41`):
+  `RUSTFLAGS='-D warnings' cargo test --lib --no-run` took 0.17 s, with 0 dirty
+  units and 0 `rustflags` mentions.
+- With the all-target and clippy artifacts already warm first (the worker's
+  normal `cargo test --all-targets --no-run` and
+  `cargo clippy --all-targets -- -D warnings` were run without the env var),
+  then only the environment changed (`rustflags_probe2.sh:27-45`):
+  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run` took 0.67 s and
+  `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` took
+  0.52 s, each with 0 dirty units and 0 `rustflags` mentions.
+- A separate trial that warmed only `cargo test --lib --no-run` before
+  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run` took 74.00 s and
+  marked 173 units dirty: 1 `FsStatusOutdated(StaleDependency { ... })` and 172
+  `FsStatusOutdated(StaleDepFingerprint { ... })`, all from the deliberate
+  `touch src/lib.rs` mtime. The 346 matching log lines are the 173
+  `fingerprint dirty for ...` notifications plus the 173 `dirty: ...` reason
+  lines. There were 0 `rustflags` mentions.
+
+No RUSTFLAGS-mismatch recompile occurs in this worktree, so nothing was changed
+for this point: per the issue, RUSTFLAGS unification is left to a separate
+issue. The reliance on an untracked local `.cargo/config.toml` remains the risk
+that issue should remove.
+
+### Honest-failure equivalence
+
+A temporary `pub fn issue1203_unused_probe() { let issue1203_unused = 1; }` was
+added to `src/lib.rs` and then reverted. With `-D warnings` unchanged, each
+gate still fails with `error: unused variable: issue1203_unused`:
+
+| command | exit |
+| --- | ---: |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 |
+| `bash scripts/ci.sh` | 101 |
+
+No gate, lint level, warning, test count, or assertion was changed.
