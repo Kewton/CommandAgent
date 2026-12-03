@@ -566,6 +566,12 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         );
         let mut config = in_process_config(&root, &evidence, &url);
         config.completion_contract_path = Some(contract);
+        use std::os::unix::process::CommandExt as _;
+        let mut bystander = std::process::Command::new("sleep")
+            .arg("10")
+            .process_group(0)
+            .spawn()
+            .expect("a bystander child");
         {
             let mut client = client_from_config(&config, false).unwrap();
             let _ = run_session_with_outcome_with_ui(
@@ -579,6 +585,10 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         }
         reset_for_test();
         std::thread::sleep(Duration::from_millis(2000));
+        let survived = bystander.try_wait().expect("try_wait").is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(survived, "a pre-existing child was killed");
         let events = std::fs::read_to_string(evidence.join("events.jsonl")).unwrap_or_default();
         let events = events
             .lines()
@@ -918,6 +928,49 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
                 .any(|event| event["event"] == "completion_verify"),
             "a verify event after the stop: {:?}",
             &events[stop_index + 1..]
+        );
+    }
+
+    /// P1: a verification that finishes in time still records completion_verify
+    /// before the loop_stop; only a cut-off verification goes silent.
+    #[test]
+    fn a_completed_verify_records_before_the_stop() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        std::fs::write(fixture.root.join("notes.txt"), "the notes\n").unwrap();
+        let contract = fixture.root.join("contract.json");
+        std::fs::write(&contract, r#"{"verify_commands":["test -f notes.txt"]}"#).unwrap();
+        let contract_arg = contract.to_string_lossy().to_string();
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => tool_reply(UPPER_TOOL, "good", "initial"),
+            2 => tool_reply(LOWER_TOOL, "good", &downstream_revision(body)),
+            3 => tool_reply(THIRD_TOOL, "good", &downstream_revision(body)),
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let output = run_binary(
+            &fixture,
+            &http.url,
+            PROFILE,
+            Some("30000"),
+            &["--completion-contract-json", &contract_arg],
+            true,
+        );
+        http.finish();
+        assert!(output.status.success(), "{}", stderr(&output));
+        let events = fixture.events();
+        let verify = events
+            .iter()
+            .position(|event| event["event"] == "completion_verify")
+            .unwrap_or_else(|| panic!("no completion_verify: {events:?}"));
+        let stop = events
+            .iter()
+            .position(|event| event["event"] == "loop_stop")
+            .unwrap_or_else(|| panic!("no loop_stop: {events:?}"));
+        assert!(
+            verify < stop,
+            "completion_verify after the stop: {events:?}"
         );
     }
 
