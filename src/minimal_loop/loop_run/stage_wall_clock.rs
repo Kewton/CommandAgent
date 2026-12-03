@@ -87,6 +87,7 @@ pub(crate) struct StageWallClock {
     current_stage: usize,
     exhausted: Option<ClockBound>,
     exhausted_stage: usize,
+    exhausted_elapsed: Option<Duration>,
     stage_sinks: BTreeMap<String, Vec<TimeSink>>,
 }
 
@@ -105,6 +106,7 @@ impl StageWallClock {
             current_stage,
             exhausted: None,
             exhausted_stage: 0,
+            exhausted_elapsed: None,
             stage_sinks: BTreeMap::new(),
         }
     }
@@ -126,6 +128,7 @@ impl StageWallClock {
             current_stage: 0,
             exhausted: None,
             exhausted_stage: 0,
+            exhausted_elapsed: None,
             stage_sinks: BTreeMap::new(),
         }
     }
@@ -163,7 +166,7 @@ impl StageWallClock {
         let mut event = json!({
             "event": "loop_stop",
             "reason": "step_wall_clock_exhausted",
-            "elapsed_ms": self.elapsed(now).as_millis(),
+            "elapsed_ms": self.elapsed_for(bound, now).as_millis(),
             "cap_ms": self.cap.as_millis(),
             "dominant_time_sink": dominant,
             "top_time_sinks": time_sinks,
@@ -298,6 +301,10 @@ impl StageWallClock {
         result
     }
 
+    pub(crate) fn has_stages(&self) -> bool {
+        self.stages.is_some()
+    }
+
     pub(crate) fn current_stage_id(&self) -> Option<&str> {
         let stages = self.stages.as_ref()?;
         stages
@@ -346,19 +353,8 @@ impl StageWallClock {
         notes: &[StageNote],
         now: Instant,
     ) {
-        let previous_complete = self
-            .stages
-            .as_ref()
-            .map(|stages| {
-                stages
-                    .iter()
-                    .filter(|stage| stage.complete)
-                    .map(|stage| stage.id.clone())
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
         let current_before = self.current_stage;
-        let (completed_now, current_after, count) = {
+        let (current_after, count) = {
             let stages = self.stages.as_mut().expect("checked by the caller");
             match copy {
                 Some(copy) => apply_copy(stages, copy),
@@ -366,25 +362,16 @@ impl StageWallClock {
                     let _ = apply_notes(stages, notes);
                 }
             }
-            let completed_now = stages
-                .iter()
-                .filter(|stage| stage.complete && !previous_complete.contains(&stage.id))
-                .map(|stage| stage.id.clone())
-                .collect::<Vec<_>>();
-            let current = first_open(stages);
-            (completed_now, current, stages.len().max(1))
+            (first_open(stages), stages.len().max(1))
         };
         let stage_elapsed = now.duration_since(self.stage_started);
+        let run_elapsed = now.duration_since(self.run_started);
         self.move_to_stage(current_after, now);
-        if completed_now.is_empty() {
-            return;
-        }
         if stage_elapsed >= self.cap {
             self.exhausted = Some(ClockBound::PerStage);
             self.exhausted_stage = current_before;
-            return;
-        }
-        if now.duration_since(self.run_started) >= self.cap.saturating_mul(count as u32) {
+            self.exhausted_elapsed = Some(stage_elapsed);
+        } else if run_elapsed >= self.cap.saturating_mul(count as u32) {
             self.exhausted = Some(ClockBound::Run);
             self.exhausted_stage = current_before;
         }
@@ -433,11 +420,20 @@ impl StageWallClock {
             "stage_count": stages.len(),
             "run_cap_ms": self.cap.saturating_mul(stages.len() as u32).as_millis(),
             "run_elapsed_ms": now.duration_since(self.run_started).as_millis(),
-            "stage_elapsed_ms": now.duration_since(self.stage_started).as_millis(),
+            "stage_elapsed_ms": self.elapsed_for(bound, now).as_millis(),
         });
         if let (Some(object), Some(fields)) = (event.as_object_mut(), fields.as_object()) {
             object.extend(fields.clone());
         }
+    }
+
+    fn elapsed_for(&self, bound: ClockBound, now: Instant) -> Duration {
+        if bound == ClockBound::PerStage
+            && let Some(elapsed) = self.exhausted_elapsed
+        {
+            return elapsed;
+        }
+        self.elapsed(now)
     }
 
     fn stage_index(&self) -> usize {
@@ -580,12 +576,17 @@ fn declared_stages(config: &Config) -> (Option<Vec<ClockStage>>, Option<Sampler>
     }
     let mut stages = clock_stages(&contract);
     let initial = stage_boundary_copy(&run).or_else(|| {
-        crate::planner::structured_stages::saved_stage_boundary_copy(
-            &contract,
-            &config.state_dir,
-            &config.workspace_root,
-            &config.profile,
-        )
+        if config.resume.is_some() && !config.fresh_session {
+            crate::planner::structured_stages::saved_stage_boundary_copy(
+                &contract,
+                &run,
+                &config.state_dir,
+                &config.workspace_root,
+                &config.profile,
+            )
+        } else {
+            None
+        }
     });
     if let Some(copy) = initial.as_ref() {
         apply_copy(&mut stages, copy);
@@ -626,7 +627,7 @@ pub(crate) fn verify_completion_contract_with_enforcement(
     setup_authority: NodeDependencySetupAuthority,
     offline: bool,
     options: &RunSessionOptions,
-    pre_terminal: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
+    mut pre_terminal: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
 ) -> anyhow::Result<ContractVerificationOutcome> {
     *verify_attempts += 1;
     let (report, build_verifier_lifecycles) = contract
@@ -818,6 +819,9 @@ pub(crate) fn verify_completion_contract_with_enforcement(
                 "recovery_yaml_missing": recovery_paths.is_none(),
             }),
         );
+        if let Some(check) = pre_terminal.as_mut() {
+            (*check)()?;
+        }
         eval_events::emit(
             eval_events_path,
             json!({

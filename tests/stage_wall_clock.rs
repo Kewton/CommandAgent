@@ -396,6 +396,20 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         json!({"choices": [{"message": {"role": "assistant", "content": content}}]}).to_string()
     }
 
+    fn bash_reply(command: &str) -> String {
+        let arguments = json!({"command": command}).to_string();
+        json!({"choices": [{"message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-bash",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": arguments},
+            }],
+        }}]})
+        .to_string()
+    }
+
     fn tool_reply(name: &str, mode: &str, revision: &str) -> String {
         let arguments = json!({"mode": mode, "expected_revision": revision}).to_string();
         json!({"choices": [{"message": {
@@ -870,6 +884,78 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         );
     }
 
+    /// P1: an unfixable verification past the cap records one terminal stop, not
+    /// the unreachable reason followed by the wall-clock reason.
+    #[test]
+    fn a_slow_unfixable_verify_emits_one_stop() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        std::fs::write(fixture.root.join("notes.txt"), "the notes\n").unwrap();
+        std::fs::write(
+            fixture.root.join("verify_missing.py"),
+            "import time\ntime.sleep(5.2)\nraise ModuleNotFoundError(\"No module named 'missing_dependency'\")\n",
+        )
+        .unwrap();
+        let contract = fixture.root.join("contract.json");
+        std::fs::write(
+            &contract,
+            r#"{"verify_commands":["python3 verify_missing.py"]}"#,
+        )
+        .unwrap();
+        let contract_arg = contract.to_string_lossy().to_string();
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(UPPER_TOOL, "good", "initial")
+            }
+            2 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(LOWER_TOOL, "good", &downstream_revision(body))
+            }
+            3 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(THIRD_TOOL, "good", &downstream_revision(body))
+            }
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let output = run_binary(
+            &fixture,
+            &http.url,
+            PROFILE,
+            Some("1600"),
+            &["--completion-contract-json", &contract_arg],
+            true,
+        );
+        http.finish();
+        assert!(
+            !output.status.success(),
+            "the cap must stop the run: {}",
+            stderr(&output)
+        );
+        let events = fixture.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "completion_verify"),
+            "{events:?} stderr: {}",
+            stderr(&output)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "repair_unreachable"),
+            "{events:?}"
+        );
+        let stops = events
+            .iter()
+            .filter(|event| event["event"] == "loop_stop")
+            .collect::<Vec<_>>();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        assert_eq!(stops[0]["reason"], "step_wall_clock_exhausted", "{stops:?}");
+    }
+
     /// P1: a verification that finishes in time still records completion_verify
     /// before the loop_stop; only a cut-off verification goes silent.
     #[test]
@@ -1012,6 +1098,37 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         );
     }
 
+    /// A stage-less run keeps develop's stop record: the new general tool time
+    /// is not added to the run-level sinks.
+    #[test]
+    fn a_stage_less_stop_keeps_the_develop_record() {
+        let _serial = serial();
+        let fixture = Fixture::new(false);
+        let responder: Responder = Arc::new(|index, _| match index {
+            1 => bash_reply("sleep 1.2"),
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let output = run_binary(&fixture, &http.url, "generic", Some("1000"), &[], false);
+        http.finish();
+        assert!(!output.status.success(), "the cap must stop the run");
+        let stop = fixture.wall_clock_stop();
+        let kinds = stop["top_time_sinks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sink| sink["kind"].as_str().unwrap_or(""))
+            .collect::<Vec<_>>();
+        assert!(!kinds.contains(&"tool"), "{stop}");
+        assert!(kinds.contains(&"command"), "{stop}");
+        let dominant = stop["dominant_time_sink"].as_str().unwrap_or("");
+        assert!(dominant.contains("command"), "{stop}");
+        assert!(!dominant.contains("tool"), "{stop}");
+        let error = stderr(&output);
+        assert!(error.contains("step_wall_clock_exhausted"), "{error}");
+        assert!(!error.contains("tool `Bash`"), "{error}");
+    }
+
     /// P1: a later CLI process starts at the saved ledger's current stage. The
     /// first process seals only "upper"; the second process must measure
     /// "middle" as the current stage, not the first declared one.
@@ -1060,6 +1177,80 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             .unwrap_or_else(|| panic!("no wall-clock stop"));
         assert_eq!(stop["stage"], "middle", "{stop}");
         assert_eq!(stop["stage_index"], 2, "{stop}");
+    }
+
+    /// P1: a resumed process rechecks the saved artifacts before choosing the
+    /// current stage; a fresh session ignores the saved ledger and starts upper.
+    #[test]
+    fn a_resumed_cli_rechecks_saved_artifacts_and_fresh_starts_at_upper() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        let first: Responder = Arc::new(|index, body| match index {
+            1 => tool_reply(UPPER_TOOL, "good", "initial"),
+            2 => tool_reply(LOWER_TOOL, "good", &downstream_revision(body)),
+            _ => text_reply("stopping"),
+        });
+        let first_http = FakeHttp::start(first);
+        let _ = run_binary(&fixture, &first_http.url, PROFILE, Some("5000"), &[], true);
+        first_http.finish();
+        std::fs::remove_file(fixture.root.join(LOWER_OUTPUT)).unwrap();
+        let mut session = SessionSnapshot::new();
+        session.id = "resume-middle".to_string();
+        SessionStore::new(fixture.evidence.join("state"))
+            .save(&session)
+            .unwrap();
+        let second: Responder = Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(1200));
+            tool_reply(LOWER_TOOL, "good", "initial")
+        });
+        let second_http = FakeHttp::start(second);
+        let output = run_binary(
+            &fixture,
+            &second_http.url,
+            PROFILE,
+            Some("800"),
+            &["--resume", "resume-middle"],
+            true,
+        );
+        second_http.finish();
+        assert!(
+            !output.status.success(),
+            "the cap must stop the resumed run"
+        );
+        let stop = fixture
+            .events()
+            .into_iter()
+            .rev()
+            .find(|event| {
+                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
+            })
+            .unwrap_or_else(|| panic!("no resumed wall-clock stop"));
+        assert_eq!(stop["stage"], "middle", "{stop}");
+        let third: Responder = Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(1200));
+            tool_reply(UPPER_TOOL, "good", "initial")
+        });
+        let third_http = FakeHttp::start(third);
+        let output = run_binary(
+            &fixture,
+            &third_http.url,
+            PROFILE,
+            Some("800"),
+            &["--resume", "resume-middle", "--fresh-session"],
+            true,
+        );
+        third_http.finish();
+        assert!(!output.status.success(), "the cap must stop the fresh run");
+        let stop = fixture
+            .events()
+            .into_iter()
+            .rev()
+            .find(|event| {
+                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
+            })
+            .unwrap_or_else(|| panic!("no fresh wall-clock stop"));
+        assert_eq!(stop["stage"], "upper", "{stop}");
     }
 
     /// P2: a later, independent stage sealing first does not restart the
@@ -1117,6 +1308,14 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         assert!(!output.status.success(), "the cap must stop the run");
         let stop = fixture.wall_clock_stop();
         assert_eq!(stop["stage"], "middle", "{stop}");
+        assert!(
+            stop["elapsed_ms"].as_u64().unwrap_or(0) >= 5000,
+            "the sealed stage's elapsed must survive the switch: {stop}"
+        );
+        assert!(
+            stop["stage_elapsed_ms"].as_u64().unwrap_or(0) >= 5000,
+            "the sealed stage's elapsed must survive the switch: {stop}"
+        );
         let dominant = stop["dominant_time_sink"]
             .as_str()
             .unwrap_or_default()

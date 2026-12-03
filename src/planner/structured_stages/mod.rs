@@ -313,7 +313,7 @@ pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::Stag
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let mut run_attempts_left = None;
-    let stages = contract
+    let stages: Vec<session_policy::StageCopy> = contract
         .stages()
         .iter()
         .map(|stage| session_policy::StageCopy {
@@ -360,12 +360,18 @@ pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::Stag
 /// (the sealed targets and the stage order) are filled.
 pub(crate) fn saved_stage_boundary_copy(
     contract: &StageContract,
+    run: &StageRun,
     state_dir: &Path,
     workspace: &Path,
     profile: &str,
 ) -> Option<session_policy::StageBoundaryCopy> {
     let path = ledger::ledger_file(state_dir, workspace, profile)?;
-    let bytes = std::fs::read(path).ok()?;
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+    let bytes = match ledger::WorkspaceBytes::new(parent).observe(name) {
+        state::ObservedBytes::Present(bytes) => bytes,
+        state::ObservedBytes::Absent | state::ObservedBytes::Unreadable => return None,
+    };
     #[derive(serde::Deserialize)]
     struct Saved {
         sha256: String,
@@ -379,12 +385,30 @@ pub(crate) fn saved_stage_boundary_copy(
     if snapshot.schema != state::SNAPSHOT_SCHEMA {
         return None;
     }
-    let records = snapshot
+    let pins = run
+        .members
+        .iter()
+        .map(|(tool, member)| (tool.clone(), member.pins.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let artifacts = ledger::WorkspaceBytes::new(workspace);
+    let lowered = resume::lower_saved(
+        snapshot,
+        &Arc::new(contract.clone()),
+        &resume::ResumeFacts {
+            process_nonce: String::new(),
+            now_ms: 0,
+            bytes: &artifacts,
+            pins: &pins,
+        },
+    )
+    .ok()?;
+    let records = lowered
+        .snapshot()
         .targets
         .iter()
         .map(|record| (&record.key, record))
         .collect::<BTreeMap<_, _>>();
-    let stages = contract
+    let stages: Vec<session_policy::StageCopy> = contract
         .stages()
         .iter()
         .map(|stage| session_policy::StageCopy {
@@ -399,7 +423,12 @@ pub(crate) fn saved_stage_boundary_copy(
                         target: target.key.target.clone(),
                         tool: target.tool_id.clone(),
                         output_path: target.output_path.clone(),
-                        sealed: record.is_some_and(|record| record.phase == state::Phase::Sealed),
+                        sealed: record.is_some_and(|record| {
+                            record.phase == state::Phase::Sealed
+                                || (record.phase == state::Phase::Unverified
+                                    && record.unverified_reason
+                                        == Some(state::UnverifiedReason::Resumed))
+                        }),
                         generation: record.map_or(0, |record| record.generation),
                         revision: String::new(),
                         attempts_left: 0,

@@ -1654,7 +1654,9 @@ fn run_session_planned(
                 duration_ms: tool_started.elapsed().as_millis(),
             };
             step_wall_clock.record_sink(tool_stage.as_deref(), sink.clone());
-            record_time_sink(&mut time_sinks, sink);
+            if step_wall_clock.has_stages() {
+                record_time_sink(&mut time_sinks, sink);
+            }
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
             let result = match result {
                 Ok(result) => {
