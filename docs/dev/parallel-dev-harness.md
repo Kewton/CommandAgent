@@ -244,6 +244,27 @@ Approval is always written, never implied: the PM's dispatch brief says
    in the same worktree without a new worktree or branch (section 3d).
    The leader supervises Waves, resumes partial runs with `--resume`, and
    reports each Wave to the PM.
+
+   **One-command preparation.** `scripts/prepare-issue-worktree.sh` does the
+   steps above in this fixed order: install the cargo config when it is missing
+   (refusing if `~/.cargo/config.toml` exists), optionally `commandmate sync`,
+   remove `claude`, `codex` and `antigravity` and require
+   `cliToolId == command-code` (rewriting the alias when the pin sticks),
+   install `cmate-worker-development` without `--git`, then run
+   `scripts/check-issue-worktree.sh` as the last step and exit with its status.
+   It is idempotent and refuses the primary base worktree (`develop` or a
+   directory named `commandagent-develop`). `--sync` is opt-in because sync
+   resets the pin while other workers may be running, and `--dry-run` prints
+   the ordered plan without calling the launcher or writing a file:
+
+   ```bash
+   scripts/prepare-issue-worktree.sh <worktree> --worktree-id <id> \
+     --commandmate "<launcher>" --config-installer <install-worktree-config> \
+     [--sync] [--dry-run]
+   ```
+
+   Use it for a hand-created worktree too; the per-item fixes above still apply
+   when it stops on a failing check.
 4a. **Pre-merge review (reviewer, PM-briefed).** Only Issues
    that protect secrets or change a security boundary get an independent
    review; other Issues go to PR creation (step 5) on the runner verdict and

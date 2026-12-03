@@ -221,8 +221,15 @@ apply, and authority in harness section 2 is unchanged.
     `/Volumes/SSD_NX/tmp/heavy-lock/install-worktree-config <worktree>` before
     dispatch; each worktree gets its own target dir under
     `/Volumes/SSD_NX/tmp/cargo-target/`, deleted at cleanup.
-  - Before dispatch, run `scripts/check-issue-worktree.sh <worktree>` on the
-    worktree. Add `--commandmate <launcher> --worktree-id <id>` to also ask the
+  - Before dispatch, run `scripts/prepare-issue-worktree.sh <worktree>
+    --worktree-id <id> --commandmate "<launcher>" --config-installer
+    <install-worktree-config>` to do the steps below in order (cargo config,
+    optional `--sync`, the Command Code pin, the worker skill, then the check).
+    It is idempotent, refuses the primary base worktree, and `--dry-run` prints
+    the plan without changing anything. When it stops, fix the named item with
+    `scripts/check-issue-worktree.sh <worktree>` as described next and rerun.
+  - Running `scripts/check-issue-worktree.sh <worktree>` alone is read-only.
+    Add `--commandmate <launcher> --worktree-id <id>` to also ask the
     launcher for the worker skill. It applies to every Issue worktree,
     including one created by hand without `--prepare-worktrees`. It prints one
     line per missing item and exits non-zero:
