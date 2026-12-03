@@ -73,11 +73,24 @@ impl DoctorCheck {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepWallClockReport {
+    pub cap_ms: u64,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DoctorReport {
     pub schema_version: &'static str,
     pub status: CheckStatus,
     pub checks: Vec<DoctorCheck>,
+    /// Shown in JSON only when a layer declares the cap, so the pre-#1013
+    /// whole-JSON golden stays byte-identical when it is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_wall_clock: Option<StepWallClockReport>,
+    /// The default cap and source, shown in the human report only.
+    #[serde(skip)]
+    pub step_wall_clock_default: Option<StepWallClockReport>,
 }
 
 impl DoctorReport {
@@ -93,6 +106,8 @@ impl DoctorReport {
             schema_version: SCHEMA_VERSION,
             status,
             checks,
+            step_wall_clock: None,
+            step_wall_clock_default: None,
         }
     }
 
@@ -124,6 +139,16 @@ impl DoctorReport {
             {
                 lines.push(format!("  Remediation: {remediation}"));
             }
+        }
+        if let Some(line) = self
+            .step_wall_clock
+            .as_ref()
+            .or(self.step_wall_clock_default.as_ref())
+        {
+            lines.push(format!(
+                "Step wall-clock cap: {} ms per structured stage (source={})",
+                line.cap_ms, line.source
+            ));
         }
         lines.join("\n")
     }
@@ -252,7 +277,20 @@ fn collect_report(
     ));
     checks.push(dotenv_check(root));
     scrub_checks(&mut checks, root, resolved);
-    DoctorReport::from_checks(checks)
+    let mut report = DoctorReport::from_checks(checks);
+    let step_wall_clock = resolved.map(|config| StepWallClockReport {
+        cap_ms: u64::try_from(config.field_sources.step_wall_clock_cap.cap.as_millis())
+            .unwrap_or(u64::MAX),
+        source: config.field_sources.step_wall_clock_cap.source.clone(),
+    });
+    if let Some(cap) = step_wall_clock {
+        if cap.source == "default" {
+            report.step_wall_clock_default = Some(cap);
+        } else {
+            report.step_wall_clock = Some(cap);
+        }
+    }
+    report
 }
 
 /// Scrub every diagnostic message and detail with the run and `${ENV}` staging

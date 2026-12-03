@@ -25,7 +25,10 @@ before parsing finishes or in the resolved configuration after parsing; see
 Clap also generates `-h`/`--help` and `-V`/`--version`. They are not part of the
 69 application flags below. The hidden `--completion-contract-json <PATH>` is an
 internal integration surface and is intentionally not a public user flag. The
-hidden `--stream-idle-timeout-secs <SECS>` and `--stream-total-timeout-secs
+hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
+described in [Configuration](configuration.md#environment-variables); the preset
+`step_wall_clock_cap_secs` and `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` set the same
+value. The hidden `--stream-idle-timeout-secs <SECS>` and `--stream-total-timeout-secs
 <SECS>` bound a streamed turn only (see [Streamed turn deadlines](#streamed-turn-deadlines));
 they are real flags, also settable from a preset, but are kept out of the counted
 public set.
