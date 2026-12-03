@@ -374,6 +374,7 @@ impl StageWallClock {
         } else if run_elapsed >= self.cap.saturating_mul(count as u32) {
             self.exhausted = Some(ClockBound::Run);
             self.exhausted_stage = current_before;
+            self.exhausted_elapsed = Some(stage_elapsed);
         }
     }
 
@@ -427,10 +428,8 @@ impl StageWallClock {
         }
     }
 
-    fn elapsed_for(&self, bound: ClockBound, now: Instant) -> Duration {
-        if bound == ClockBound::PerStage
-            && let Some(elapsed) = self.exhausted_elapsed
-        {
+    fn elapsed_for(&self, _bound: ClockBound, now: Instant) -> Duration {
+        if let Some(elapsed) = self.exhausted_elapsed {
             return elapsed;
         }
         self.elapsed(now)
@@ -1105,6 +1104,44 @@ mod tests {
         assert_eq!(event["stage_index"], 1);
         assert_eq!(event["bound"], "per_stage");
         assert_eq!(event["stage_count"], 1);
+    }
+
+    /// A run bound at a stage switch keeps the elapsed of the stage the record
+    /// names, not the reset clock of the new current stage.
+    #[test]
+    fn a_run_bound_at_a_stage_switch_keeps_the_stage_elapsed() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(13618);
+        let mut clock = StageWallClock::for_test(
+            Duration::from_millis(3800),
+            "env",
+            Some(three_stages()),
+            start,
+        );
+        clock.current_stage = 1;
+        clock.stage_started = now - Duration::from_millis(2890);
+        clock.observe_copy_for_test(
+            &boundary(&[
+                ("upper", "a", true),
+                ("middle", "b", true),
+                ("third", "c", false),
+            ]),
+            now,
+        );
+        assert_eq!(clock.exhausted, Some(ClockBound::Run));
+        assert_eq!(clock.exhausted_stage, 1);
+        let elapsed = clock.elapsed_for(ClockBound::Run, now);
+        assert_eq!(elapsed, Duration::from_millis(2890));
+        let mut event = serde_json::json!({
+            "event": "loop_stop",
+            "elapsed_ms": elapsed.as_millis(),
+        });
+        clock.extend_event(now, ClockBound::Run, &mut event);
+        assert_eq!(event["bound"], "run");
+        assert_eq!(event["stage"], "middle");
+        assert_eq!(event["stage_index"], 2);
+        assert_eq!(event["elapsed_ms"], 2890);
+        assert_eq!(event["stage_elapsed_ms"], 2890);
     }
 
     /// The product bound still ends a run whose stages all stayed under it.
