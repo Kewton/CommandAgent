@@ -39,6 +39,50 @@ impl DeadlineKind {
     }
 }
 
+/// The bound that ended a streamed turn, with the seconds it reports. Carried
+/// from `provider_call` to the loop on the existing outcome, so the executor's
+/// `provider_turn_timeout` event and `loop_stop` name the deadline that actually
+/// fired instead of reusing `chat_timeout_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fired {
+    pub kind: DeadlineKind,
+    pub secs: u64,
+}
+
+impl Fired {
+    /// The `timeout_source` value for this bound, or `None` for the plain chat
+    /// cap (which keeps the configured source, so an unset turn is unchanged).
+    pub fn timeout_source(&self) -> Option<&'static str> {
+        self.kind.timeout_source()
+    }
+}
+
+/// The deadline accounting of one completed provider call, decided here so the
+/// loop only wires the result in.
+///
+/// `timeout_cap_secs` is the whole-turn cap the loop compares the elapsed time
+/// against: the stream total when a stream deadline is in force, else the
+/// `chat_timeout_secs` cap. A streamed turn whose total exceeds the old chat cap
+/// therefore keeps a success that ran past the old cap, while a non-streamed turn
+/// and an unset turn keep the old single cap exactly. `fired` names the bound
+/// that ended the call, for the executor's timeout event and `loop_stop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settlement {
+    pub timeout_cap_secs: u64,
+    pub fired: Option<Fired>,
+}
+
+impl Settlement {
+    /// The settlement for a call with no stream deadline in force: the plain
+    /// `chat_timeout_secs` cap and no named bound.
+    pub fn chat(chat_secs: u64) -> Self {
+        Self {
+            timeout_cap_secs: chat_secs,
+            fired: None,
+        }
+    }
+}
+
 /// The bounds in force for one provider call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
@@ -108,6 +152,45 @@ impl Bounds {
             DeadlineKind::Chat => chat_secs,
             DeadlineKind::StreamIdle => self.idle.unwrap_or_default().as_secs(),
             DeadlineKind::StreamTotal => self.total.as_secs(),
+        }
+    }
+
+    /// Whether any stream deadline is in force for this call (a stream turn with
+    /// at least one setting).
+    pub fn stream_configured(&self) -> bool {
+        self.idle.is_some() || self.total_is_explicit
+    }
+
+    /// The settlement for a call that did not end on a stream deadline.
+    ///
+    /// With no stream deadline in force this is exactly the plain chat cap, so
+    /// the loop's elapsed fallback, events, and stop reason are unchanged. With
+    /// one in force the loop compares the elapsed time against the stream total,
+    /// so a producing stream past the old chat cap is not discarded.
+    pub fn settlement(&self, chat_secs: u64) -> Settlement {
+        if !self.stream_configured() {
+            return Settlement::chat(chat_secs);
+        }
+        Settlement {
+            timeout_cap_secs: self.total.as_secs(),
+            fired: None,
+        }
+    }
+
+    /// The settlement for a call the loop's `Deadline` step ended: `kind` and
+    /// `secs` name the bound that fired, so the executor's timeout event and
+    /// `loop_stop` carry it instead of reusing the chat cap.
+    ///
+    /// With no stream deadline in force the bound is the plain chat cap itself,
+    /// so the settlement stays [`Settlement::chat`] and the existing event and
+    /// stop reason are unchanged.
+    pub fn fired_settlement(&self, chat_secs: u64, kind: DeadlineKind, secs: u64) -> Settlement {
+        if !self.stream_configured() {
+            return Settlement::chat(chat_secs);
+        }
+        Settlement {
+            fired: Some(Fired { kind, secs }),
+            ..self.settlement(chat_secs)
         }
     }
 }
@@ -223,5 +306,56 @@ mod tests {
             bounds.kind_at(secs(400), Duration::ZERO),
             DeadlineKind::StreamTotal
         );
+    }
+
+    #[test]
+    fn a_settlement_without_a_stream_deadline_is_the_chat_cap() {
+        let bounds = bounds_for(true, secs(180), None, None);
+        let settlement = bounds.settlement(180);
+        assert_eq!(settlement, Settlement::chat(180));
+        assert_eq!(settlement.fired, None);
+    }
+
+    #[test]
+    fn a_non_streamed_turn_keeps_the_chat_cap_even_with_a_larger_total() {
+        let bounds = bounds_for(false, secs(8), Some(1), Some(30));
+        let settlement = bounds.settlement(8);
+        assert_eq!(settlement.timeout_cap_secs, 8);
+        assert_eq!(settlement.fired, None);
+    }
+
+    #[test]
+    fn a_configured_stream_turn_settles_on_its_total_cap() {
+        let bounds = bounds_for(true, secs(8), Some(1), Some(30));
+        let settlement = bounds.settlement(8);
+        assert_eq!(settlement.timeout_cap_secs, 30);
+        assert_eq!(settlement.fired, None);
+    }
+
+    #[test]
+    fn an_unset_total_settles_on_the_chat_cap() {
+        let bounds = bounds_for(true, secs(8), Some(1), None);
+        let settlement = bounds.settlement(8);
+        assert_eq!(settlement.timeout_cap_secs, 8);
+    }
+
+    #[test]
+    fn a_fired_settlement_names_the_bound_for_the_executor_event() {
+        let bounds = bounds_for(true, secs(8), Some(1), Some(8));
+        let settlement = bounds.fired_settlement(8, DeadlineKind::StreamIdle, 1);
+        assert_eq!(settlement.timeout_cap_secs, 8);
+        // The event and stop reason name 1s and `stream_idle`, not 8s.
+        let fired = settlement.fired.expect("a fired bound");
+        assert_eq!(fired.kind, DeadlineKind::StreamIdle);
+        assert_eq!(fired.secs, 1);
+        assert_eq!(fired.timeout_source(), Some("stream_idle"));
+    }
+
+    #[test]
+    fn an_unset_fired_settlement_stays_the_chat_cap() {
+        let bounds = bounds_for(true, secs(8), None, None);
+        let settlement = bounds.fired_settlement(8, DeadlineKind::Chat, 8);
+        assert_eq!(settlement, Settlement::chat(8));
+        assert_eq!(settlement.fired, None);
     }
 }

@@ -31,6 +31,15 @@ enum Script {
     Producing { chunks: usize, every: Duration },
     /// Send exactly one delta, then hold the socket open and silent.
     OneChunkThenSilent,
+    /// Send one delta, wait `after` (past the chat cap, under the stream total),
+    /// then close the socket without a terminating frame: a mid-stream failure
+    /// that is not a deadline and must stay a retryable timeout.
+    OneChunkThenCloseAfter { after: Duration },
+    /// Send no chunk at all, wait `after` (past the chat cap, under the stream
+    /// total), then close: a pre-first-chunk stream failure that, with the
+    /// stream deadlines set, must be judged against the stream total rather than
+    /// the old chat cap.
+    NoChunkThenCloseAfter { after: Duration },
 }
 
 impl FakeSse {
@@ -71,6 +80,18 @@ impl FakeSse {
                         let _ = write_event(&mut socket, &delta("partial"));
                         // Hold the connection open and send nothing more.
                         std::thread::sleep(Duration::from_secs(30));
+                    }
+                    Script::OneChunkThenCloseAfter { after } => {
+                        let _ = write_event(&mut socket, &delta("partial"));
+                        std::thread::sleep(*after);
+                        // Close without `[DONE]`: a truncated stream, not a
+                        // deadline. No terminating chunk is written.
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                    }
+                    Script::NoChunkThenCloseAfter { after } => {
+                        // Send no frame, then close without `[DONE]`.
+                        std::thread::sleep(*after);
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
                     }
                 }
             }
@@ -280,17 +301,229 @@ fn doctor_reports_the_effective_deadlines_and_sources() {
         "5",
     ])
     .expect("parse");
-    let _config = Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+    let config = Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
         .expect("resolve");
 
     // The resolution itself is the contract: idle from the flag, total from the
     // chat cap with its own source.
-    let resolved = &_config.field_sources.stream_timeouts;
+    let resolved = &config.field_sources.stream_timeouts;
     assert_eq!(resolved.idle_secs(), Some(5));
     assert_eq!(resolved.idle_source(), Some("flag"));
     assert_eq!(resolved.total_secs(), None);
     assert_eq!(
-        resolved.effective_total_secs(_config.chat_timeout_secs),
-        _config.chat_timeout_secs
+        resolved.effective_total_secs(config.chat_timeout_secs),
+        config.chat_timeout_secs
     );
+}
+
+// ---------------------------------------------------------------------------
+// Review finding 2: the executor's terminal timeout event and `loop_stop` must
+// name the deadline that actually fired, not `chat_timeout_secs`.
+// ---------------------------------------------------------------------------
+
+/// Run one real loop turn against `fake` and return the child's run events.
+///
+/// It drives `run_session_with_outcome_with_ui` (the loop's own entry) with the
+/// real `openai-compatible` client the CLI builds, so the whole path — the
+/// stream deadlines, the provider call, and the loop's timeout handling — is the
+/// shipped one. The events go to a scratch file and are parsed back.
+fn loop_run_events(
+    fake: &FakeSse,
+    chat: u64,
+    idle: Option<u64>,
+    total: Option<u64>,
+) -> Vec<serde_json::Value> {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let events_path = workspace.path().join("events.jsonl");
+    let config = {
+        let mut config = stream_config(&fake.base_url, chat, idle, total);
+        config.eval_events_path = Some(events_path.clone());
+        config.workspace_root = workspace.path().to_path_buf();
+        config.state_dir = workspace.path().join("state");
+        config
+    };
+    let mut client = commandagent::providers::client_from_config(&config, false).expect("client");
+    let mut session = commandagent::state::SessionSnapshot::new();
+    let _ = commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui(
+        client.as_mut(),
+        &mut session,
+        "Do a bounded, streamed step.",
+        &[],
+        &config,
+        &commandagent::tui::NOOP_UI,
+    );
+    std::fs::read_to_string(&events_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn event_named<'a>(events: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+    events
+        .iter()
+        .find(|event| event["event"] == name)
+        .unwrap_or_else(|| panic!("no {name} event in {events:?}"))
+}
+
+/// Finding 2: with idle 1s and the chat cap 8s, the idle deadline fires. The
+/// executor's `provider_turn_timeout` event, the `loop_stop`, and the saved
+/// recovery handoff must all name 1s and `stream_idle`, not 8s.
+#[test]
+fn the_executor_timeout_event_and_loop_stop_name_the_fired_idle_deadline() {
+    let fake = FakeSse::spawn(Script::OneChunkThenSilent);
+    let events = loop_run_events(&fake, 8, Some(1), Some(8));
+
+    let timeout = event_named(&events, "provider_turn_timeout");
+    assert_eq!(timeout["timeout_secs"], serde_json::json!(1), "{timeout}");
+    assert_eq!(
+        timeout["timeout_source"],
+        serde_json::json!("stream_idle"),
+        "{timeout}"
+    );
+
+    let stop = event_named(&events, "loop_stop");
+    assert_eq!(stop["reason"], serde_json::json!("provider_turn_timeout"));
+    assert_eq!(
+        stop["provider_turn_timeout_secs"],
+        serde_json::json!(1),
+        "{stop}"
+    );
+}
+
+/// Finding 2/3 control: with both settings unset the event shape is exactly the
+/// old one — `timeout_secs` is the chat cap and there is no `timeout_source`.
+#[test]
+fn an_unset_executor_timeout_event_keeps_the_old_shape() {
+    let fake = FakeSse::spawn(Script::OneChunkThenSilent);
+    let events = loop_run_events(&fake, 1, None, None);
+
+    let timeout = event_named(&events, "provider_turn_timeout");
+    assert_eq!(timeout["timeout_secs"], serde_json::json!(1), "{timeout}");
+    assert!(
+        timeout.get("timeout_source").is_none(),
+        "an unset turn gains no field: {timeout}"
+    );
+    let stop = event_named(&events, "loop_stop");
+    assert_eq!(
+        stop["provider_turn_timeout_secs"],
+        serde_json::json!(1),
+        "{stop}"
+    );
+}
+
+/// Finding 3: a streamed turn that fails between the old chat cap and the new
+/// total is not mistaken for a completed turn. With chat 1s, idle 5s, total 30s,
+/// a stream truncated 3s in (after one chunk) is a terminal after-first-chunk
+/// failure: it is reported honestly, the run does not continue as if it
+/// succeeded, and the outcome is not the retryable timeout of the plain cap.
+#[test]
+fn a_stream_failure_between_the_caps_is_reported_not_hidden() {
+    let fake = FakeSse::spawn(Script::OneChunkThenCloseAfter {
+        after: Duration::from_secs(3),
+    });
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let events_path = workspace.path().join("events.jsonl");
+    let config = {
+        let mut config = stream_config(&fake.base_url, 1, Some(5), Some(30));
+        config.eval_events_path = Some(events_path.clone());
+        config.workspace_root = workspace.path().to_path_buf();
+        config.state_dir = workspace.path().join("state");
+        config
+    };
+    let mut client = commandagent::providers::client_from_config(&config, false).expect("client");
+    let mut session = commandagent::state::SessionSnapshot::new();
+    let error = commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui(
+        client.as_mut(),
+        &mut session,
+        "Do a bounded, streamed step.",
+        &[],
+        &config,
+        &commandagent::tui::NOOP_UI,
+    )
+    .expect_err("a truncated stream past the chat cap must not pass as done")
+    .to_string();
+    assert!(!error.is_empty());
+    // One send: a failure after the first chunk is terminal, never resent
+    // (#1142/#1156), even though 3s is still under the 30s stream total.
+    assert_eq!(fake.requests(), 1, "no resend after the first chunk");
+    assert!(
+        !error.contains("exceeded the configured wall-clock cap"),
+        "a truncated stream is not a cap timeout: {error}"
+    );
+}
+
+/// Finding 3: a streamed turn that fails *before its first chunk* between the
+/// old chat cap and the new total is not reported as a timeout at all. With chat
+/// 1s, idle 30s, total 30s the pre-first-chunk close at ~3s is inside every
+/// configured bound, so the run must not emit `provider_turn_timeout` for it.
+/// The old code passed the chat seconds to `turn_timed_out`, which called a 3s
+/// failure a 1s-cap timeout.
+#[test]
+fn a_pre_chunk_stream_failure_under_the_stream_total_is_not_a_timeout() {
+    let fake = FakeSse::spawn(Script::NoChunkThenCloseAfter {
+        after: Duration::from_secs(3),
+    });
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let events_path = workspace.path().join("events.jsonl");
+    let config = {
+        let mut config = stream_config(&fake.base_url, 1, Some(30), Some(30));
+        config.eval_events_path = Some(events_path.clone());
+        config.workspace_root = workspace.path().to_path_buf();
+        config.state_dir = workspace.path().join("state");
+        config
+    };
+    let mut client = commandagent::providers::client_from_config(&config, false).expect("client");
+    let mut session = commandagent::state::SessionSnapshot::new();
+    let _ = commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui(
+        client.as_mut(),
+        &mut session,
+        "Do a bounded, streamed step.",
+        &[],
+        &config,
+        &commandagent::tui::NOOP_UI,
+    );
+    let events = std::fs::read_to_string(&events_path).unwrap_or_default();
+    assert!(
+        !events.contains("\"provider_turn_timeout\""),
+        "a 3s pre-chunk failure under a 30s stream total is not a timeout: {events}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review finding 4: a preset must reject zero, like the CLI flag.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_preset_rejects_a_zero_stream_deadline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
+    std::fs::write(
+        dir.path().join(".commandagent/config.toml"),
+        "[preset.bad]\nstream_idle_timeout_secs = 0\n",
+    )
+    .unwrap();
+    let cwd = dir.path().to_string_lossy().to_string();
+    let parsed =
+        commandagent::provider_cli::parse_from(["commandagent", "--cwd", &cwd, "--preset", "bad"])
+            .expect("parse");
+    let error = Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+        .expect_err("a zero idle deadline must be rejected")
+        .to_string();
+    assert!(error.contains("stream_idle_timeout_secs"), "{error}");
+    assert!(error.contains("positive"), "{error}");
+
+    std::fs::write(
+        dir.path().join(".commandagent/config.toml"),
+        "[preset.bad]\nstream_total_timeout_secs = 0\n",
+    )
+    .unwrap();
+    let parsed =
+        commandagent::provider_cli::parse_from(["commandagent", "--cwd", &cwd, "--preset", "bad"])
+            .expect("parse");
+    let error = Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options)
+        .expect_err("a zero total deadline must be rejected")
+        .to_string();
+    assert!(error.contains("stream_total_timeout_secs"), "{error}");
+    assert!(error.contains("positive"), "{error}");
 }

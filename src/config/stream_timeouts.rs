@@ -103,16 +103,33 @@ pub(super) fn parse_into(
         ));
         return Ok(());
     }
-    let parsed = sourced(
-        super::parse_u64_value(path, line_no, full_key, value)?,
-        source,
-    );
+    let parsed = sourced(parse_positive_u64(path, line_no, full_key, value)?, source);
     match key {
         "stream_idle_timeout_secs" => preset.stream_idle_timeout_secs = Some(parsed),
         "stream_total_timeout_secs" => preset.stream_total_timeout_secs = Some(parsed),
         _ => unreachable!("`{key}` is not a stream preset key"),
     }
     Ok(())
+}
+
+/// Parse a preset deadline as a positive integer, the same rule the CLI flag
+/// enforces (`value_parser = ... .range(1..)`). Zero is rejected, and the value
+/// is never echoed.
+fn parse_positive_u64(
+    path: &std::path::Path,
+    line_no: usize,
+    full_key: &str,
+    value: &str,
+) -> anyhow::Result<u64> {
+    let parsed = super::parse_u64_value(path, line_no, full_key, value)?;
+    if parsed == 0 {
+        anyhow::bail!(
+            "{}:{} {full_key} must be a positive integer (the value is not shown)",
+            path.display(),
+            line_no
+        );
+    }
+    Ok(parsed)
 }
 
 /// Merge this leaf's preset fields from `source` into `target` (inherited

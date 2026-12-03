@@ -198,6 +198,12 @@ pub struct ProviderCallOutcome {
     /// false) that is never resent, but it is still a timeout the loop reports
     /// once as terminal. False for every other outcome.
     pub(crate) deadline_after_first_chunk: bool,
+    /// Issue #1192: the whole-turn cap and, when the call ended on a stream
+    /// deadline, the bound that fired. The loop compares its elapsed fallback
+    /// against `timeout_cap_secs` and names `fired` in the executor's timeout
+    /// event and `loop_stop`, instead of reusing `chat_timeout_secs`. Defaults to
+    /// the plain chat cap, so an unset turn is unchanged.
+    pub(crate) stream_settlement: crate::providers::stream_deadline::Settlement,
     /// The send this very call's reply came from, when a wallet settled it (Issue #976). Only a
     /// reply that is this call's result has one: a call that gave up, failed, or was cut has none.
     pub(crate) response: Option<ResponseIdentity>,
@@ -383,6 +389,9 @@ where
             timed_out: false,
             aborted_by_user: false,
             deadline_after_first_chunk: false,
+            stream_settlement: crate::providers::stream_deadline::Settlement::chat(
+                config.chat_timeout_secs,
+            ),
             response: None,
             reasoning: None,
         };
@@ -562,6 +571,9 @@ where
                     timed_out: false,
                     aborted_by_user: false,
                     deadline_after_first_chunk: false,
+                    stream_settlement: crate::providers::stream_deadline::Settlement::chat(
+                        config.chat_timeout_secs,
+                    ),
                     response: None,
                     reasoning: None,
                 };
@@ -689,6 +701,9 @@ where
             timed_out: false,
             aborted_by_user: false,
             deadline_after_first_chunk: false,
+            stream_settlement: crate::providers::stream_deadline::Settlement::chat(
+                config.chat_timeout_secs,
+            ),
             response: None,
             reasoning: None,
         };
@@ -912,6 +927,11 @@ where
                     // marks that case so it can do so without resending. It is
                     // not a retryable timeout (`timed_out` stays false).
                     deadline_after_first_chunk: streamed,
+                    stream_settlement: bounds.fired_settlement(
+                        config.chat_timeout_secs,
+                        kind,
+                        deadline_secs,
+                    ),
                     response: None,
                     reasoning: None,
                 };
@@ -973,6 +993,9 @@ where
                         timed_out: false,
                         aborted_by_user: false,
                         deadline_after_first_chunk: false,
+                        stream_settlement: crate::providers::stream_deadline::Settlement::chat(
+                            config.chat_timeout_secs,
+                        ),
                         response: None,
                         reasoning: None,
                     };
@@ -1071,6 +1094,7 @@ where
                     timed_out: false,
                     aborted_by_user: false,
                     deadline_after_first_chunk,
+                    stream_settlement: bounds.settlement(config.chat_timeout_secs),
                     response,
                     reasoning,
                 };
@@ -1181,6 +1205,9 @@ where
                     timed_out: false,
                     aborted_by_user: false,
                     deadline_after_first_chunk: false,
+                    stream_settlement: crate::providers::stream_deadline::Settlement::chat(
+                        config.chat_timeout_secs,
+                    ),
                     response: None,
                     reasoning: None,
                 };
@@ -1653,6 +1680,9 @@ fn provider_aborted_by_user(
         timed_out: false,
         aborted_by_user: true,
         deadline_after_first_chunk: false,
+        stream_settlement: crate::providers::stream_deadline::Settlement::chat(
+            config.chat_timeout_secs,
+        ),
         response: None,
         reasoning: None,
     }
@@ -2181,6 +2211,7 @@ mod tests {
             timed_out: true,
             aborted_by_user: false,
             deadline_after_first_chunk: false,
+            stream_settlement: crate::providers::stream_deadline::Settlement::chat(60),
             response: None,
             reasoning: None,
         };
@@ -2197,6 +2228,7 @@ mod tests {
             timed_out: false,
             aborted_by_user: false,
             deadline_after_first_chunk: true,
+            stream_settlement: crate::providers::stream_deadline::Settlement::chat(60),
             response: None,
             reasoning: None,
         };
