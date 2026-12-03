@@ -165,13 +165,13 @@ pub(super) fn resolve_providers(
         preset
             .as_ref()
             .and_then(|preset| preset.base_url.as_ref())
-            .map(|v| v.value.clone())
+            .map(|value| value.value.clone())
     });
     let configured_api_key_env = provider_options.api_key_env.clone().or_else(|| {
         preset
             .as_ref()
             .and_then(|preset| preset.api_key_env.as_ref())
-            .map(|v| v.value.clone())
+            .map(|value| value.value.clone())
     });
     let routing = super::openrouter_routing::resolve(preset.as_ref(), any_openai_compatible)?;
     let openai_compatible = super::compatible_classifier_thinking::resolve_config(
