@@ -15,14 +15,65 @@ const MAX_PATH_BYTES: usize = 128;
 /// The marker the tool feedback writes before a schema refusal's data.
 pub(crate) const REFUSAL_MARKER: &str = "profile_tool_refused: schema_violation: ";
 
+/// A JSON type as a schema declares it or a value measures it (Issue #1222). The
+/// vocabulary is closed, so a refusal can name only a type and never a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonType {
+    Object,
+    Array,
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Null,
+}
+
+impl JsonType {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::Array => "array",
+            Self::String => "string",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
+            Self::Null => "null",
+        }
+    }
+
+    /// The type of a value as JSON measures it. `1.0` is a `number` and `1` is an
+    /// `integer`, the same split the validator's scalar check makes.
+    pub(crate) fn of(value: &Value) -> Self {
+        match value {
+            Value::Object(_) => Self::Object,
+            Value::Array(_) => Self::Array,
+            Value::String(_) => Self::String,
+            Value::Bool(_) => Self::Boolean,
+            Value::Null => Self::Null,
+            Value::Number(number) if number.is_i64() || number.is_u64() => Self::Integer,
+            Value::Number(_) => Self::Number,
+        }
+    }
+}
+
+/// The type a `wrong_type` refusal expected and the one it measured (Issue #1222).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TypeMismatch {
+    pub(crate) expected: JsonType,
+    pub(crate) got: JsonType,
+}
+
 /// One reason an argument was refused. A path can hold a key the model sent, so
 /// it is bounded data and is never read as an instruction. A size refusal also
-/// carries the limit and the measured value (Issue #1087).
+/// carries the limit and the measured value (Issue #1087). A `wrong_type`
+/// refusal also carries the two type names (Issue #1222).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Violation {
     pub(crate) path: String,
     pub(crate) code: &'static str,
     pub(crate) detail: Option<SizeDetail>,
+    /// The expected and measured types, for a `wrong_type` violation only.
+    pub(crate) types: Option<TypeMismatch>,
     /// The path was longer than the bound, so only its prefix is kept and the
     /// rest is no longer known (Issue #1129 review).
     pub(crate) path_truncated: bool,
@@ -34,6 +85,7 @@ impl Violation {
             path,
             code,
             detail: None,
+            types: None,
             path_truncated: false,
         }
     }
@@ -43,6 +95,7 @@ impl Violation {
             path,
             code,
             detail: Some(detail),
+            types: None,
             path_truncated: false,
         }
     }
@@ -114,7 +167,7 @@ fn walk(node: &Node, value: &Value, path: &str, out: &mut Vec<Violation>) {
             required,
         } => {
             let Some(members) = value.as_object() else {
-                return push(out, path, "wrong_type");
+                return push_wrong_type(out, path, JsonType::Object, JsonType::of(value));
             };
             for name in required {
                 if !members.contains_key(name) {
@@ -134,7 +187,7 @@ fn walk(node: &Node, value: &Value, path: &str, out: &mut Vec<Violation>) {
             max_items,
         } => {
             let Some(values) = value.as_array() else {
-                return push(out, path, "wrong_type");
+                return push_wrong_type(out, path, JsonType::Array, JsonType::of(value));
             };
             if min_items.is_some_and(|min| values.len() < min) {
                 push(out, path, "too_few_items");
@@ -172,8 +225,22 @@ fn walk(node: &Node, value: &Value, path: &str, out: &mut Vec<Violation>) {
             ) else {
                 return;
             };
-            push(out, path, code);
+            let types = (code == "wrong_type").then(|| TypeMismatch {
+                expected: scalar_type(*kind),
+                got: JsonType::of(value),
+            });
+            push_with(out, path, code, types);
         }
+    }
+}
+
+fn scalar_type(kind: ScalarKind) -> JsonType {
+    match kind {
+        ScalarKind::String => JsonType::String,
+        ScalarKind::Integer { .. } => JsonType::Integer,
+        ScalarKind::Number { .. } => JsonType::Number,
+        ScalarKind::Boolean => JsonType::Boolean,
+        ScalarKind::Null => JsonType::Null,
     }
 }
 
@@ -214,6 +281,26 @@ fn child(path: &str, name: &str) -> String {
 }
 
 fn push(out: &mut Vec<Violation>, path: &str, code: &'static str) {
+    push_with(out, path, code, None);
+}
+
+/// A `wrong_type` violation carries only the two type names, never the value that
+/// was measured (Issue #1222).
+fn push_wrong_type(out: &mut Vec<Violation>, path: &str, expected: JsonType, got: JsonType) {
+    push_with(
+        out,
+        path,
+        "wrong_type",
+        Some(TypeMismatch { expected, got }),
+    );
+}
+
+fn push_with(
+    out: &mut Vec<Violation>,
+    path: &str,
+    code: &'static str,
+    types: Option<TypeMismatch>,
+) {
     if out.len() >= MAX_DIAGNOSTICS {
         return;
     }
@@ -223,6 +310,7 @@ fn push(out: &mut Vec<Violation>, path: &str, code: &'static str) {
     // (Issue #1129 review B1). The bound and the JSON encoding come after.
     let scrubbed = crate::sensitive_data::scrub_active(path);
     let mut violation = Violation::new(truncate(&scrubbed).to_string(), code);
+    violation.types = types;
     // Say that the rest of the path is unknown: a later scope may register a value
     // that this cut left as a fragment, so the send-time assembly must not trust
     // the prefix (Issue #1129 review).
@@ -248,11 +336,12 @@ pub(crate) fn diagnostic(stage: &str, violations: &[Violation]) -> RefusalDiagno
         violations
             .iter()
             .map(|violation| {
-                RefusalViolation::with_path_state(
+                RefusalViolation::with_types(
                     violation.code,
                     violation.path.clone(),
                     violation.detail.map(MeasuredSize::from_detail),
                     violation.path_truncated,
+                    violation.types,
                 )
             })
             .collect(),
@@ -387,18 +476,19 @@ pub(crate) fn sanitized(
             .violations
             .iter()
             .map(|violation| {
-                RefusalViolation::with_path_state(
+                RefusalViolation::with_types(
                     &violation.code,
                     safe_path(violation, scrub_path),
                     violation.size,
                     false,
+                    violation.types,
                 )
             })
             .collect(),
     )
 }
 
-const REDACTED_PATH: &str = "<redacted>";
+pub(crate) const REDACTED_PATH: &str = "<redacted>";
 
 /// The refusal JSON that follows the first marker, with the text around it kept
 /// as it is. `content` is left unchanged when there is no marker or JSON.
@@ -434,7 +524,7 @@ mod tests {
 
     use super::super::admission::{CompiledSchema, compile};
     use super::super::{Limits, MAX_DIAGNOSTICS};
-    use super::{diagnostic, validate};
+    use super::{JsonType, TypeMismatch, diagnostic, validate};
 
     fn schema(root: Value) -> CompiledSchema {
         compile(&root, Limits::OPENING).unwrap()
@@ -525,6 +615,79 @@ mod tests {
             value.as_object_mut().unwrap().remove(key);
             assert_eq!(codes(&schema, value), vec!["missing_required"], "{key}");
         }
+    }
+
+    /// Issue #1222: only a `wrong_type` violation carries the two type names, and
+    /// only the closed vocabulary. The rendered refusal and its event keep today's
+    /// bytes, so the types stay outside the JSON.
+    #[test]
+    fn a_wrong_type_names_the_expected_and_measured_types_only() {
+        let schema = settings();
+        let typed = |value: Value| {
+            let refused = validate(&schema, &value).unwrap_err();
+            assert_eq!(refused.len(), 1, "{value}");
+            assert_eq!(refused[0].code, "wrong_type", "{value}");
+            refused[0].types
+        };
+        for (value, expected, got) in [
+            (with("mode", json!(1)), JsonType::String, JsonType::Integer),
+            (with("mode", Value::Null), JsonType::String, JsonType::Null),
+            (
+                with("retries", json!(1.0)),
+                JsonType::Integer,
+                JsonType::Number,
+            ),
+            (
+                with("retries", json!(1.5)),
+                JsonType::Integer,
+                JsonType::Number,
+            ),
+            (
+                with("enabled", json!("true")),
+                JsonType::Boolean,
+                JsonType::String,
+            ),
+            (with("note", json!(0)), JsonType::Null, JsonType::Integer),
+            (with("tags", json!({})), JsonType::Array, JsonType::Object),
+        ] {
+            assert_eq!(
+                typed(value.clone()),
+                Some(TypeMismatch { expected, got }),
+                "{value}"
+            );
+        }
+        // The root object's own mismatch is typed too.
+        assert_eq!(
+            validate(&schema, &json!("mode")).unwrap_err()[0].types,
+            Some(TypeMismatch {
+                expected: JsonType::Object,
+                got: JsonType::String,
+            })
+        );
+        // Every other code carries none.
+        for (value, code) in [
+            (with("mode", json!("slow")), "enum_mismatch"),
+            (with("retries", json!(0)), "below_minimum"),
+            (with("name", json!("a")), "string_too_short"),
+            (with("tags", json!([])), "too_few_items"),
+            (with("target", json!("h")), "union_no_match"),
+            (with("extra", json!(1)), "unknown_key"),
+        ] {
+            let refused = validate(&schema, &value).unwrap_err();
+            assert_eq!(refused[0].code, code, "{value}");
+            assert!(refused[0].types.is_none(), "{value}");
+        }
+        // The refusal JSON is today's: the types are not in it.
+        let rendered = diagnostic(
+            "received_native",
+            &validate(&schema, &with("mode", json!(1))).unwrap_err(),
+        )
+        .render();
+        assert_eq!(
+            rendered,
+            r#"{"stage":"received_native","violations":[{"code":"wrong_type","path":"/mode"}]}"#
+        );
+        assert!(!rendered.contains("expected") && !rendered.contains("got"));
     }
 
     #[test]
