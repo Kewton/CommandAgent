@@ -1009,12 +1009,48 @@ Measured on the same base commit and machine (macOS), before and after:
 The leaf-name set is byte-identical before and after; every moved file is a
 `git mv` rename whose `#[test]` count and assert-line count are unchanged.
 
-### Measurement limitations
+### Measured before/after (`with-cargo-slot`)
 
-`with-cargo-slot` is not installed in this environment and the build uses a
-shared, pre-warmed `CARGO_TARGET_DIR`, so the requested 3× clean-build median
-under `with-cargo-slot` was not reproduced. The exact, reproducible effect is
-the executable count (169 → 85); clean `--no-run` wall-clock and per-worktree
-`target/` size before and after are left to the PR measurement run. The gates
-were not weakened: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`,
-and `cargo test --all-targets` cover the moved modules unchanged.
+Measured on the same machine through the machine's `with-cargo-slot` runner
+(under the heavy-lock cargo slots), with `jobs = 8`, `incremental = false`, and
+`rustflags = ["-D", "warnings"]`. Before is `da2a8a29`; after is this
+consolidation's HEAD. Each repetition used a fresh, dedicated target directory
+under this worktree's `target/` (one per clean run, so "clean" means no
+artifacts at all, dependencies included), created with `git archive` for the
+before tree. The load gate (`verify.lock` absent and load15 < 20) ran before
+every sub-run. Three repetitions per tree; the table gives medians. The only
+non-zero slot wait was before/repetition 2 (181 s), and it is subtracted from
+that repetition's reported clean time.
+
+| measure (median of 3) | before `da2a8a29` | after HEAD |
+| --- | ---: | ---: |
+| integration test executables (`--all-targets`, no gui) | 168 | 84 |
+| clean `cargo test --all-targets --no-run` | 63 s | 58 s |
+| incremental `--no-run` | 1 s | 1 s |
+| full `cargo test --all-targets` execution | 826 s | 685 s |
+| target directory size | 5,979 MB | 4,469 MB |
+
+Per-repetition wall clocks (clean / incremental / execution, seconds):
+
+| tree | r1 | r2 | r3 |
+| --- | --- | --- | --- |
+| before | 63 / 1 / 930 | 242 / 1 / 817 | 65 / 2 / 826 |
+| after | 60 / 2 / 676 | 56 / 1 / 685 | 58 / 1 / 709 |
+
+Including the feature-gated `gui_server` target, the executable count is
+169 → 85. The clean time is dominated by compiling the ~165 dependency crates
+plus the library, which is why halving the test binaries moves it by only ~8%;
+the execution time and the per-checkout target size drop by ~17% and ~25%.
+
+### Gate probe
+
+A temporary, uncommitted probe added `let issue1204_unused = 1;` as the first
+statement of `pub fn run` in `src/lib.rs`. With the probe in place,
+`cargo fmt --all -- --check` still passed, and each of
+`RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings`,
+`RUSTFLAGS='-D warnings' cargo test --all-targets`, and `bash scripts/ci.sh`
+exited 101 with `error: unused variable: issue1204_unused`. `src/lib.rs` was
+restored byte-for-byte (SHA-256
+`b34c91ec92005c2adb0e0d8907177c535f5c946c56353a5657363f3dc23cee42`, identical
+before and after) and `git status --porcelain src/lib.rs` is empty. No probe
+change was committed.
