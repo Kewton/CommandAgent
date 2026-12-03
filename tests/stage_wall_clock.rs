@@ -20,7 +20,7 @@ mod with_the_strict_isolation {
     };
     use commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui;
     use commandagent::providers::client_from_config;
-    use commandagent::state::SessionSnapshot;
+    use commandagent::state::{SessionSnapshot, SessionStore};
     use commandagent::tools::os_sandbox::{
         SandboxAvailability, SandboxMode, SandboxPolicy, install_for_test, reset_for_test,
     };
@@ -1027,6 +1027,11 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         let first_http = FakeHttp::start(first);
         let _ = run_binary(&fixture, &first_http.url, PROFILE, Some("500"), &[], true);
         first_http.finish();
+        let mut session = SessionSnapshot::new();
+        session.id = "resume-test".to_string();
+        SessionStore::new(fixture.evidence.join("state"))
+            .save(&session)
+            .unwrap();
         let second: Responder = Arc::new(|index, _| match index {
             1 => {
                 std::thread::sleep(Duration::from_millis(1200));
@@ -1035,7 +1040,14 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             _ => text_reply("done"),
         });
         let second_http = FakeHttp::start(second);
-        let output = run_binary(&fixture, &second_http.url, PROFILE, Some("800"), &[], true);
+        let output = run_binary(
+            &fixture,
+            &second_http.url,
+            PROFILE,
+            Some("800"),
+            &["--resume", "resume-test"],
+            true,
+        );
         second_http.finish();
         assert!(!output.status.success(), "the cap must stop the second run");
         let stop = fixture
