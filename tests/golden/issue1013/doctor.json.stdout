@@ -415,5 +415,9 @@
         "path": "<ROOT>/ws/.env"
       }
     }
-  ]
+  ],
+  "step_wall_clock": {
+    "cap_ms": 900000,
+    "source": "default"
+  }
 }

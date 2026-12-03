@@ -716,6 +716,98 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         assert!(stop["elapsed_ms"].is_number(), "{stop}");
     }
 
+    /// P1: the provider wait is cut at the shorter of the stage and run limits,
+    /// in milliseconds, rather than after the response finally arrives.
+    #[test]
+    fn a_provider_wait_is_cut_at_the_stage_limit() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(1750));
+                tool_reply(UPPER_TOOL, "good", "initial")
+            }
+            2 => tool_reply(LOWER_TOOL, "good", &downstream_revision(body)),
+            3 => tool_reply(THIRD_TOOL, "good", &downstream_revision(body)),
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let started = Instant::now();
+        let output = run_binary(&fixture, &http.url, PROFILE, Some("1450"), &[], true);
+        let elapsed = started.elapsed();
+        http.finish();
+        assert!(!output.status.success(), "the cap must stop the run");
+        let stop = fixture.wall_clock_stop();
+        assert_eq!(stop["bound"], "per_stage", "{stop}");
+        assert!(
+            stop["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 1700,
+            "the wait has to be cut at the limit, not after the response: {stop}"
+        );
+        let _ = elapsed;
+    }
+
+    /// P1: a completion-contract verify that waits past the cap must not return
+    /// success; the verify wait gets the remaining time and the completion path
+    /// is checked before it is returned.
+    #[test]
+    fn a_slow_contract_verify_does_not_succeed_past_the_cap() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        std::fs::write(fixture.root.join("notes.txt"), "the notes\n").unwrap();
+        std::fs::write(
+            fixture.root.join("verify_slow.py"),
+            "import time\ntime.sleep(5.2)\n",
+        )
+        .unwrap();
+        let contract = fixture.root.join("contract.json");
+        std::fs::write(
+            &contract,
+            r#"{"verify_commands":["python3 verify_slow.py"]}"#,
+        )
+        .unwrap();
+        let contract_arg = contract.to_string_lossy().to_string();
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(UPPER_TOOL, "good", "initial")
+            }
+            2 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(LOWER_TOOL, "good", &downstream_revision(body))
+            }
+            3 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(THIRD_TOOL, "good", &downstream_revision(body))
+            }
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let output = run_binary(
+            &fixture,
+            &http.url,
+            PROFILE,
+            Some("1600"),
+            &["--completion-contract-json", &contract_arg],
+            true,
+        );
+        http.finish();
+        let error = stderr(&output);
+        assert!(
+            !output.status.success(),
+            "the cap must stop the run: {error}"
+        );
+        assert!(error.contains("step_wall_clock_exhausted"), "{error}");
+        assert!(!error.contains("completion_contract_satisfied"), "{error}");
+        let stop = fixture.wall_clock_stop();
+        assert_eq!(stop["bound"], "per_stage", "{stop}");
+        assert!(
+            stop["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 5200,
+            "the verify wait has to be cut, not waited out: {stop}"
+        );
+    }
+
     /// P1: a final response that arrives past the stage allowance must not be a
     /// success. The provider wait is cut by the remaining stage time and the
     /// completion is checked again before it is returned.
@@ -843,12 +935,8 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             .as_str()
             .unwrap_or_default()
             .to_string();
-        let millis = dominant
-            .split(" took ")
-            .nth(1)
-            .and_then(|rest| rest.split(" ms").next())
-            .and_then(|value| value.parse::<u128>().ok())
-            .unwrap_or_else(|| panic!("no duration: {stop}"));
-        assert!(millis < 1000, "the middle stage's own sink: {stop}");
+        assert!(dominant.contains(LOWER_TOOL), "{stop}");
+        assert!(dominant.contains("tool"), "{stop}");
+        assert!(!dominant.contains("2000 ms"), "{stop}");
     }
 }

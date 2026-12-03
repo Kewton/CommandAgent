@@ -73,15 +73,19 @@ impl DoctorCheck {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepWallClockReport {
+    pub cap_ms: u64,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DoctorReport {
     pub schema_version: &'static str,
     pub status: CheckStatus,
     pub checks: Vec<DoctorCheck>,
-    /// The default cap is shown in the human report without changing the pinned
-    /// pre-#1013 JSON, which the golden test compares whole.
-    #[serde(skip)]
-    pub step_wall_clock: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_wall_clock: Option<StepWallClockReport>,
 }
 
 impl DoctorReport {
@@ -131,7 +135,10 @@ impl DoctorReport {
             }
         }
         if let Some(line) = &self.step_wall_clock {
-            lines.push(line.clone());
+            lines.push(format!(
+                "Step wall-clock cap: {} ms per structured stage (source={})",
+                line.cap_ms, line.source
+            ));
         }
         lines.join("\n")
     }
@@ -261,20 +268,12 @@ fn collect_report(
     checks.push(dotenv_check(root));
     scrub_checks(&mut checks, root, resolved);
     let mut report = DoctorReport::from_checks(checks);
-    report.step_wall_clock = resolved.and_then(default_step_wall_clock_line);
+    report.step_wall_clock = resolved.map(|config| StepWallClockReport {
+        cap_ms: u64::try_from(config.field_sources.step_wall_clock_cap.cap.as_millis())
+            .unwrap_or(u64::MAX),
+        source: config.field_sources.step_wall_clock_cap.source.clone(),
+    });
     report
-}
-
-/// The human report always shows the effective cap. When no layer declares it,
-/// the JSON would change the pre-#1013 golden, so the default is human-only.
-fn default_step_wall_clock_line(config: &Config) -> Option<String> {
-    let resolved = &config.field_sources.step_wall_clock_cap;
-    (resolved.source == "default").then(|| {
-        format!(
-            "Step wall-clock cap: {} ms per structured stage (source=default)",
-            resolved.cap.as_millis()
-        )
-    })
 }
 
 /// Scrub every diagnostic message and detail with the run and `${ENV}` staging
@@ -438,9 +437,6 @@ fn add_resolved_configuration_checks(checks: &mut Vec<DoctorCheck>, config: &Con
             &config.field_sources.num_predict,
         ));
     }
-    if let Some(check) = step_wall_clock_cap_check(config) {
-        checks.push(check);
-    }
     add_setting_check(
         checks,
         "config.profile",
@@ -580,30 +576,6 @@ fn num_predict_check(num_predict: usize, source_detail: &str) -> DoctorCheck {
             "source_detail": source_detail,
         }),
     )
-}
-
-fn step_wall_clock_cap_check(config: &Config) -> Option<DoctorCheck> {
-    let resolved = &config.field_sources.step_wall_clock_cap;
-    if resolved.source == "default" {
-        return None;
-    }
-    let millis = resolved.cap.as_millis();
-    Some(DoctorCheck::new(
-        "config.step_wall_clock_cap",
-        "configuration",
-        "Step wall-clock cap",
-        CheckStatus::Pass,
-        format!(
-            "{millis} ms per structured stage (source={})",
-            resolved.source
-        ),
-        None,
-        json!({
-            "per_stage_cap_ms": millis,
-            "source": resolved.source,
-            "structured_run_cap": "per_stage_cap_ms x stage count",
-        }),
-    ))
 }
 
 fn ollama_think_check(

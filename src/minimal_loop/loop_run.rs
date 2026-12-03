@@ -171,6 +171,15 @@ fn dominant_time_sink_text(sinks: &[TimeSink]) -> String {
         .unwrap_or_else(|| "no timed command/provider recorded".to_string())
 }
 
+fn stop_structured(
+    step_wall_clock: &stage_wall_clock::StageWallClock,
+    config: &Config,
+    options: &RunSessionOptions,
+    time_sinks: &[TimeSink],
+) -> anyhow::Result<()> {
+    step_wall_clock.stop_if_structured_exhausted(Instant::now(), config, options, time_sinks)
+}
+
 fn command_timeout_similarity_key(message: &str) -> String {
     let command = extract_command_timeout_command(message).unwrap_or_else(|| message.to_string());
     let normalized = command
@@ -747,7 +756,7 @@ fn run_session_planned(
                     tools: &request_tools,
                     native_tools_enabled,
                 },
-                || ui.interrupted(),
+                || ui.interrupted() || step_wall_clock.structured_expired(Instant::now()),
                 &mut |chunk| guard.push_assistant_chunk(chunk),
             );
             if let Err(err) = guard.finish_assistant_stream()
@@ -766,12 +775,7 @@ fn run_session_planned(
         };
         step_wall_clock.record_sink(provider_stage.as_deref(), provider_sink.clone());
         record_time_sink(&mut time_sinks, provider_sink);
-        step_wall_clock.stop_if_structured_exhausted(
-            Instant::now(),
-            config,
-            &options,
-            &time_sinks,
-        )?;
+        stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
         let provider_turn_timed_out =
             chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
         // Issue #1156: a streamed turn whose deadline came after the first chunk
@@ -1226,7 +1230,9 @@ fn run_session_planned(
                         });
                     }
                 }
-                let contract_outcome = verify_completion_contract_with_enforcement(
+                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+                let contract_outcome = stage_wall_clock::verify_with_clock(
+                    &step_wall_clock,
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
                     contract,
@@ -1240,8 +1246,11 @@ fn run_session_planned(
                     true,
                     options.dependency_setup_authority,
                     config.offline,
+                    config,
                     &options,
+                    &time_sinks,
                 )?;
+                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
                 match map_contract_outcome(
                     ContractSite::AssistantFinal {
                         reply_text: reply.content,
@@ -1303,12 +1312,7 @@ fn run_session_planned(
                 pending_feedback = Some(feedback.to_string());
                 continue;
             }
-            step_wall_clock.stop_if_structured_exhausted(
-                Instant::now(),
-                config,
-                &options,
-                &time_sinks,
-            )?;
+            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
             return Ok(RunSessionOutcome {
                 final_text: reply.content,
                 stop_reason: RunStopReason::AssistantFinal,
@@ -1604,6 +1608,7 @@ fn run_session_planned(
                 }
                 split_bash_segments = decision.split_segments.clone();
             }
+            let tool_started = Instant::now();
             let result = {
                 let _guard = ui.before_tool_call(&call.name);
                 let split_has_install = split_bash_segments
@@ -1646,12 +1651,15 @@ fn run_session_planned(
                     )
                 }
             };
-            step_wall_clock.stop_if_structured_exhausted(
-                Instant::now(),
-                config,
-                &options,
-                &time_sinks,
-            )?;
+            step_wall_clock.record_sink(
+                provider_stage.as_deref(),
+                TimeSink {
+                    kind: "tool",
+                    label: call.name.clone(),
+                    duration_ms: tool_started.elapsed().as_millis(),
+                },
+            );
+            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
             let result = match result {
                 Ok(result) => {
@@ -1988,12 +1996,7 @@ fn run_session_planned(
                 pending_feedback = Some(feedback.to_string());
                 continue;
             }
-            step_wall_clock.stop_if_structured_exhausted(
-                Instant::now(),
-                config,
-                &options,
-                &time_sinks,
-            )?;
+            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({
@@ -2130,12 +2133,7 @@ fn run_session_planned(
             )
             && !implementation_completion.stage_holds_tool_only_completion()
         {
-            step_wall_clock.stop_if_structured_exhausted(
-                Instant::now(),
-                config,
-                &options,
-                &time_sinks,
-            )?;
+            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({
@@ -2225,7 +2223,9 @@ fn run_session_planned(
                         }
                     }
                 }
-                let contract_outcome = verify_completion_contract_with_enforcement(
+                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+                let contract_outcome = stage_wall_clock::verify_with_clock(
+                    &step_wall_clock,
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
                     contract,
@@ -2239,8 +2239,11 @@ fn run_session_planned(
                     batch_had_edit,
                     options.dependency_setup_authority,
                     config.offline,
+                    config,
                     &options,
+                    &time_sinks,
                 )?;
+                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
                 match map_contract_outcome(
                     ContractSite::AfterToolBatch,
                     contract_outcome,

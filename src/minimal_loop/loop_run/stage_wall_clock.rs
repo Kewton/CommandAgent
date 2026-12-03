@@ -9,17 +9,22 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::context::{RunSessionOptions, RunSessionStepKind};
-use super::state::TimeSink;
+use super::state::{ContractVerificationOutcome, TimeSink};
 use crate::config::{Config, StepWallClockCap};
+use crate::minimal_loop::completion::CompletionContract;
+use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
+use crate::minimal_loop::repair_progress::VerificationSignature;
+use crate::minimal_loop::repair_target::RepairTarget;
 use crate::planner::structured_stages::contract::{StageContract, StageRunFacts};
 use crate::planner::structured_stages::ledger::LedgerEntry;
-use crate::planner::structured_stages::session_policy::{StageBoundaryCopy, StageBoundaryTracker};
+use crate::planner::structured_stages::session_policy::StageBoundaryCopy;
 use crate::planner::structured_stages::{StageNote, StageRun, stage_boundary_copy};
 
 /// Which bound ended the run.
@@ -50,7 +55,6 @@ struct ClockStage {
 /// The ledger view this session reads, exactly as `fresh_per_stage` does.
 struct Sampler {
     run: Arc<StageRun>,
-    tracker: StageBoundaryTracker,
 }
 
 /// The clock for one session. It reads the declared stage set and the ledger
@@ -193,6 +197,20 @@ impl StageWallClock {
         self.stages.is_some() && self.verdict(now).is_some()
     }
 
+    /// The shorter of the stage's and the run's remaining time, for a wait that
+    /// can be cut at a millisecond deadline. `None` for a run with no stage.
+    pub(crate) fn wait_budget(&self, now: Instant) -> Option<Duration> {
+        self.stages.as_ref()?;
+        let stage = self
+            .cap
+            .saturating_sub(now.duration_since(self.stage_started));
+        let run = self
+            .cap
+            .saturating_mul(self.stage_count() as u32)
+            .saturating_sub(now.duration_since(self.run_started));
+        Some(stage.min(run))
+    }
+
     pub(crate) fn current_stage_id(&self) -> Option<&str> {
         let stages = self.stages.as_ref()?;
         stages
@@ -213,10 +231,11 @@ impl StageWallClock {
     }
 
     /// Takes in what the tool batch's stage calls did. The ledger snapshot is
-    /// the authority for which stages are sealed and which one is current; a
-    /// stage that just sealed is a boundary. A stage that finished past its
-    /// allowance (or the run past its product bound) is remembered as the
-    /// reason to stop.
+    /// the authority for which stages are sealed and which one is current. The
+    /// stage clock restarts only when the current stage (the first uncompleted)
+    /// changes; a later, independent stage sealing does not move it. A stage
+    /// that finished past its allowance (or the run past its product bound) is
+    /// remembered as the reason to stop.
     pub(crate) fn observe_stage_notes(&mut self, notes: &[StageNote], now: Instant) {
         if self.stages.is_none() {
             return;
@@ -238,14 +257,15 @@ impl StageWallClock {
             })
             .unwrap_or_default();
         let current_before = self.current_stage;
+        let current_before_id = self
+            .stages
+            .as_ref()
+            .and_then(|stages| stages.get(current_before))
+            .map(|stage| stage.id.clone());
         let copy = self
             .sampler
             .as_ref()
             .and_then(|sampler| stage_boundary_copy(&sampler.run));
-        let boundary = match (copy.as_ref(), self.sampler.as_mut()) {
-            (Some(copy), Some(sampler)) => sampler.tracker.observe(copy).is_some(),
-            _ => false,
-        };
         let (completed_now, current_after, count) = {
             let stages = self.stages.as_mut().expect("checked above");
             match copy.as_ref() {
@@ -262,21 +282,18 @@ impl StageWallClock {
             let current = first_open(stages);
             (completed_now, current, stages.len().max(1))
         };
+        let current_after_id = self
+            .stages
+            .as_ref()
+            .and_then(|stages| stages.get(current_after))
+            .map(|stage| stage.id.clone());
         self.current_stage = current_after;
-        if !boundary && completed_now.is_empty() {
+        if completed_now.is_empty() {
             return;
         }
         if now.duration_since(self.stage_started) >= self.cap {
-            let failing = completed_now
-                .first()
-                .and_then(|id| {
-                    self.stages
-                        .as_ref()
-                        .and_then(|stages| stages.iter().position(|stage| &stage.id == id))
-                })
-                .unwrap_or(current_before);
             self.exhausted = Some(ClockBound::PerStage);
-            self.exhausted_stage = failing;
+            self.exhausted_stage = current_before;
             return;
         }
         if now.duration_since(self.run_started) >= self.cap.saturating_mul(count as u32) {
@@ -284,7 +301,7 @@ impl StageWallClock {
             self.exhausted_stage = current_before;
             return;
         }
-        if boundary || !completed_now.is_empty() {
+        if current_after_id != current_before_id {
             self.stage_started = now;
         }
     }
@@ -455,11 +472,7 @@ fn declared_stages(config: &Config) -> (Option<Vec<ClockStage>>, Option<Sampler>
     if let Some(copy) = initial.as_ref() {
         apply_copy(&mut stages, copy);
     }
-    let tracker = initial.as_ref().map_or_else(
-        StageBoundaryTracker::default,
-        StageBoundaryTracker::based_on,
-    );
-    (Some(stages), Some(Sampler { run, tracker }))
+    (Some(stages), Some(Sampler { run }))
 }
 
 fn clock_stages(contract: &StageContract) -> Vec<ClockStage> {
@@ -477,6 +490,94 @@ fn clock_stages(contract: &StageContract) -> Vec<ClockStage> {
             complete: false,
         })
         .collect()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the verify function's own borrows"
+)]
+pub(crate) fn verify_with_clock(
+    step_wall_clock: &StageWallClock,
+    root: &Path,
+    eval_events_path: Option<&Path>,
+    contract: &CompletionContract,
+    goal: &str,
+    verify_attempts: &mut usize,
+    previous_signature: Option<&VerificationSignature>,
+    previous_target: Option<RepairTarget>,
+    changed_paths_before: &[String],
+    changed_paths_after: &[String],
+    repair_turn_changed_paths: &[String],
+    had_edit: bool,
+    setup_authority: NodeDependencySetupAuthority,
+    offline: bool,
+    config: &Config,
+    options: &RunSessionOptions,
+    time_sinks: &[TimeSink],
+) -> anyhow::Result<ContractVerificationOutcome> {
+    let Some(budget) = step_wall_clock.wait_budget(Instant::now()) else {
+        return super::verify_completion_contract_with_enforcement(
+            root,
+            eval_events_path,
+            contract,
+            goal,
+            verify_attempts,
+            previous_signature,
+            previous_target,
+            changed_paths_before,
+            changed_paths_after,
+            repair_turn_changed_paths,
+            had_edit,
+            setup_authority,
+            offline,
+            options,
+        );
+    };
+    let root = root.to_path_buf();
+    let eval_events_path = eval_events_path.map(Path::to_path_buf);
+    let contract = contract.clone();
+    let goal = goal.to_string();
+    let mut attempts = *verify_attempts;
+    let previous_signature = previous_signature.cloned();
+    let before = changed_paths_before.to_vec();
+    let after = changed_paths_after.to_vec();
+    let repair = repair_turn_changed_paths.to_vec();
+    let thread_options = options.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = super::verify_completion_contract_with_enforcement(
+            &root,
+            eval_events_path.as_deref(),
+            &contract,
+            &goal,
+            &mut attempts,
+            previous_signature.as_ref(),
+            previous_target,
+            &before,
+            &after,
+            &repair,
+            had_edit,
+            setup_authority,
+            offline,
+            &thread_options,
+        );
+        let _ = sender.send((result, attempts));
+    });
+    match receiver.recv_timeout(budget) {
+        Ok((result, attempts)) => {
+            *verify_attempts = attempts;
+            result
+        }
+        Err(_) => {
+            step_wall_clock.stop_if_structured_exhausted(
+                Instant::now(),
+                config,
+                options,
+                time_sinks,
+            )?;
+            anyhow::bail!("completion verification did not finish within the step wall clock")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -609,12 +710,34 @@ mod tests {
             Some(three_stages()),
             start,
         );
-        clock.observe_stage_notes(&[note("upper", "a")], start + Duration::from_millis(90));
-        clock.observe_stage_notes(&[note("middle", "b")], start + Duration::from_millis(180));
-        clock.observe_stage_notes(&[note("third", "c")], start + Duration::from_millis(270));
+        clock.stage_started = start + Duration::from_millis(290);
         assert_eq!(
             clock.verdict(start + Duration::from_millis(350)),
             Some(ClockBound::Run)
+        );
+    }
+
+    /// A later, independent stage sealing does not restart the current stage's
+    /// clock; only a change of the current stage (the first uncompleted) does.
+    #[test]
+    fn a_later_stage_sealing_does_not_restart_the_current_stage_clock() {
+        let start = Instant::now();
+        let mut clock = StageWallClock::for_test(
+            Duration::from_millis(100),
+            "env",
+            Some(three_stages()),
+            start,
+        );
+        clock.observe_stage_notes(&[note("third", "c")], start + Duration::from_millis(80));
+        assert_eq!(
+            clock.elapsed(start + Duration::from_millis(150)),
+            Duration::from_millis(150),
+            "the upper stage's clock was not restarted"
+        );
+        assert_eq!(
+            clock.verdict(start + Duration::from_millis(150)),
+            Some(ClockBound::PerStage),
+            "the upper stage's cap still ends the run"
         );
     }
 
