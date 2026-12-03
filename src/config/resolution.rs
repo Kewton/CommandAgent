@@ -229,7 +229,7 @@ pub(super) fn resolve_named_preset(
         };
         found = true;
         merge_preset(&mut merged, preset);
-        if preset_complete(&merged) {
+        if preset_missing_keys(&merged).is_empty() {
             break;
         }
     }
@@ -248,10 +248,6 @@ pub(super) fn resolve_named_preset(
     }
     chain.pop();
     Ok(merged)
-}
-
-pub(super) fn preset_complete(preset: &PresetConfig) -> bool {
-    preset_missing_keys(preset).is_empty()
 }
 
 pub(super) fn preset_missing_keys(preset: &PresetConfig) -> Vec<&'static str> {
@@ -293,6 +289,10 @@ pub(super) fn merge_inherited_preset(target: &mut PresetConfig, source: &PresetC
     merge_preset_field(&mut target.classifier_provider, &source.classifier_provider);
     merge_preset_field(&mut target.context_budget, &source.context_budget);
     merge_preset_field(&mut target.chat_timeout_secs, &source.chat_timeout_secs);
+    merge_preset_field(
+        &mut target.step_wall_clock_cap_secs,
+        &source.step_wall_clock_cap_secs,
+    );
     merge_preset_field(&mut target.num_predict, &source.num_predict);
     merge_preset_field(&mut target.prompt_layout, &source.prompt_layout);
     merge_preset_field(&mut target.plan_preset, &source.plan_preset);
@@ -309,13 +309,8 @@ pub(super) fn merge_inherited_preset(target: &mut PresetConfig, source: &PresetC
     super::compatible_reasoning_replay::merge_inherited(target, source);
 }
 
-pub(super) fn merge_preset_field<T: Clone>(
-    target: &mut Option<Sourced<T>>,
-    source: &Option<Sourced<T>>,
-) {
-    if target.is_none() {
-        *target = source.clone();
-    }
+pub(super) fn merge_preset_field<T: Clone>(t: &mut Option<Sourced<T>>, s: &Option<Sourced<T>>) {
+    *t = t.take().or_else(|| s.clone());
 }
 
 pub(super) fn parse_preset_key(
@@ -335,6 +330,9 @@ pub(super) fn parse_preset_key(
             path.display(),
             line_no
         );
+    }
+    if super::preset_keys::parse_step_cap(preset, path, line_no, &full_key, value, source)? {
+        return Ok(());
     }
     match key {
         "extends" => {
