@@ -90,11 +90,18 @@ pub fn single_shot_http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Cl
 /// chunk is retried only by `lm_studio`, within `retries`); and it pools
 /// nothing, as every provider call here. Every other client this module builds
 /// stays as it is.
+///
+/// Issue #1192: the bound is per read (a stall between reads), not the whole
+/// request. A `.timeout()` here times the body too, so it would cut a stream
+/// that is still producing tokens at the old `chat_timeout_secs` even after the
+/// caller raised the stream's total cap. `read_timeout` resets on every byte, so
+/// a producing stream survives while a silent one still ends; the caller's total
+/// cap (the wait loop) remains the whole-turn bound.
 pub fn http_client_stream(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
     let timeout = Duration::from_secs(timeout_secs);
     reqwest::Client::builder()
         .connect_timeout(timeout)
-        .timeout(timeout)
+        .read_timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         // reqwest's default policy retransmits a request whose protocol NACK
         // arrives, up to twice, without the provider call's own accounting. A

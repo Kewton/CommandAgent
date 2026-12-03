@@ -602,7 +602,16 @@ where
     // TTY test, so a stream carried only by a client's explicit `stream = "on"`
     // opt-in never renders where the old rule would not have.
     let render_stream_chunks = selected && scope.renders_stream_chunks();
-    let timeout = Duration::from_secs(config.chat_timeout_secs);
+    let chat_total = Duration::from_secs(config.chat_timeout_secs);
+    // Issue #1192: a streamed turn may be bounded by an idle (inter-chunk)
+    // deadline as well as its total cap. When neither is configured, `bounds` is
+    // the single total deadline this call always had, and nothing below changes.
+    let bounds = crate::providers::stream_deadline::bounds_for(
+        stream,
+        chat_total,
+        config.field_sources.stream_timeouts.idle_secs(),
+        config.field_sources.stream_timeouts.total_secs(),
+    );
     let estimated_prompt_tokens =
         estimate_prompt_tokens_sent(messages, tools, native_tools_enabled);
     // Issue #1123: a review neither reads nor updates the process-wide prefix
@@ -758,11 +767,16 @@ where
     // one is a terminal cut with content already delivered, not a quiet
     // timeout the caller may retry.
     let mut streamed = false;
+    // Issue #1192: the elapsed time of the last chunk, from which the idle
+    // deadline is measured. Before the first chunk it is the call's start, so the
+    // idle deadline also bounds the wait for the first chunk. With no idle
+    // deadline the loop uses the total cap exactly as before.
+    let mut last_chunk_at = Duration::ZERO;
     loop {
         let step = wait_clock::wait_step(
             &mut clock,
             &mut boundary,
-            timeout,
+            bounds.next_deadline(last_chunk_at),
             PROVIDER_WAIT_SLICE,
             &is_cancelled,
             |elapsed| {
@@ -806,8 +820,16 @@ where
             }
             wait_clock::WaitStep::Deadline => {
                 let elapsed = clock.elapsed();
+                // Issue #1192: which bound the loop reached. With no stream
+                // deadline configured this is `Chat`, the single cap the call
+                // always had, and every message and event below is unchanged.
+                let kind = bounds.kind_at(elapsed, last_chunk_at);
+                let deadline_secs = bounds.secs_for(kind, config.chat_timeout_secs);
+                let timeout_source = kind
+                    .timeout_source()
+                    .unwrap_or(config.chat_timeout_source.as_str());
                 crate::tui::status_bus::publish_provider_finished(elapsed);
-                emit_provider_turn_duration(
+                emit_provider_turn_duration_with_source(
                     config,
                     ProviderTurnTelemetry {
                         scope,
@@ -838,9 +860,19 @@ where
                         ok: false,
                     },
                     review,
+                    timeout_source,
+                    deadline_secs,
                 );
                 if scope.is_planner() {
-                    emit_provider_turn_timeout(config, scope, &provider, &model, elapsed);
+                    emit_provider_turn_timeout(
+                        config,
+                        scope,
+                        &provider,
+                        &model,
+                        elapsed,
+                        timeout_source,
+                        deadline_secs,
+                    );
                 }
                 // Issue #1142: a deadline after a stream chunk is a terminal
                 // cut with content already delivered. It is marked the way
@@ -851,13 +883,13 @@ where
                     crate::providers::streaming::after_first_chunk(anyhow!(
                         "{}: provider call exceeded configured deadline of {}s after partial output",
                         scope.timeout_kind(),
-                        config.chat_timeout_secs
+                        deadline_secs
                     ))
                 } else {
                     anyhow!(
                         "{}: provider call exceeded configured deadline of {}s",
                         scope.timeout_kind(),
-                        config.chat_timeout_secs
+                        deadline_secs
                     )
                 });
                 record_provider_trace(
@@ -886,6 +918,10 @@ where
             }
             wait_clock::WaitStep::Message(ProviderWorkerMessage::Chunk(chunk)) => {
                 streamed = true;
+                // Issue #1192: a chunk resets the idle deadline. It is measured
+                // from when the chunk reached the loop, not from when the worker
+                // wrote it.
+                last_chunk_at = clock.elapsed();
                 let scrubbed = match display_scrubber.as_mut() {
                     Some(scrubber) => scrubber.push(&chunk),
                     None => chunk,
@@ -990,7 +1026,11 @@ where
                 // decided by type (a duration comparison), not by matching the
                 // error text, and a streamed failure that ends before the
                 // deadline stays an ordinary after-first-chunk error.
-                let deadline_after_first_chunk = streamed && result.is_err() && elapsed >= timeout;
+                // Issue #1192: the bound a streamed turn is measured against is
+                // its total cap. With no stream deadline configured `bounds.total`
+                // is `chat_total`, so this is exactly the check it always was.
+                let deadline_after_first_chunk =
+                    streamed && result.is_err() && elapsed >= bounds.total;
                 emit_provider_turn_duration(
                     config,
                     provider_turn_telemetry_from_result(
@@ -1750,6 +1790,25 @@ fn emit_provider_turn_duration(
     telemetry: ProviderTurnTelemetry<'_>,
     review: bool,
 ) {
+    emit_provider_turn_duration_with_source(
+        config,
+        telemetry,
+        review,
+        &config.chat_timeout_source,
+        config.chat_timeout_secs,
+    );
+}
+
+/// Issue #1192: [`emit_provider_turn_duration`] with the bound that ended the
+/// turn named on the existing `timeout_secs`/`timeout_source` fields. Every other
+/// caller passes the configured chat cap and source, so its event is unchanged.
+fn emit_provider_turn_duration_with_source(
+    config: &Config,
+    telemetry: ProviderTurnTelemetry<'_>,
+    review: bool,
+    timeout_source: &str,
+    deadline_secs: u64,
+) {
     let mut value = json!({
         "event": "provider_turn_duration",
         "caller_scope": telemetry.scope.as_str(),
@@ -1757,9 +1816,9 @@ fn emit_provider_turn_duration(
         "model": eval_events::body_snippet(telemetry.model),
         "think": telemetry.think.map(OllamaThink::as_str).unwrap_or("omitted"),
         "duration_ms": telemetry.elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
-        "timeout_ms": Duration::from_secs(config.chat_timeout_secs).as_millis().min(u128::from(u64::MAX)) as u64,
-        "timeout_secs": config.chat_timeout_secs,
-        "timeout_source": config.chat_timeout_source,
+        "timeout_ms": Duration::from_secs(deadline_secs).as_millis().min(u128::from(u64::MAX)) as u64,
+        "timeout_secs": deadline_secs,
+        "timeout_source": timeout_source,
         "prompt_layout": config.prompt_layout.as_str(),
         "timed_out": telemetry.timed_out,
         "aborted_by_user": telemetry.aborted_by_user,
@@ -1909,6 +1968,8 @@ fn emit_provider_turn_timeout(
     provider: &str,
     model: &str,
     elapsed: Duration,
+    timeout_source: &str,
+    deadline_secs: u64,
 ) {
     eval_events::emit(
         config.eval_events_path.as_deref(),
@@ -1919,8 +1980,8 @@ fn emit_provider_turn_timeout(
         "model": eval_events::body_snippet(model),
         "classification": scope.timeout_kind(),
         "duration_ms": elapsed.as_millis().min(u128::from(u64::MAX)) as u64,
-            "timeout_secs": config.chat_timeout_secs,
-            "timeout_source": config.chat_timeout_source,
+            "timeout_secs": deadline_secs,
+            "timeout_source": timeout_source,
             "prompt_layout": config.prompt_layout.as_str(),
         }),
     );

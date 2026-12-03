@@ -781,8 +781,16 @@ fn run_session_planned(
                 duration_ms: provider_turn_elapsed.as_millis(),
             },
         );
-        let provider_turn_timed_out =
-            chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
+        // Issue #1192: a streamed turn bounded by its own (larger) total cap may
+        // finish successfully after the old `chat_timeout_secs`. The elapsed
+        // fallback of `turn_timed_out` exists for the transport-timeout race of
+        // the single cap, so it must not discard such a success. When no stream
+        // deadline is configured the computation is exactly as before.
+        let stream_deadline_ok = config.field_sources.stream_timeouts.is_configured()
+            && chat_outcome.result.is_ok()
+            && provider_turn_elapsed >= Duration::from_secs(config.chat_timeout_secs);
+        let provider_turn_timed_out = !stream_deadline_ok
+            && chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
         // Issue #1156: a streamed turn whose deadline came after the first chunk
         // is terminal (never resent), but still a timeout to report once.
         let streamed_timeout = chat_outcome.deadline_after_first_chunk;

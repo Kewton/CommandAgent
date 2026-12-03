@@ -24,7 +24,11 @@ before parsing finishes or in the resolved configuration after parsing; see
 
 Clap also generates `-h`/`--help` and `-V`/`--version`. They are not part of the
 69 application flags below. The hidden `--completion-contract-json <PATH>` is an
-internal integration surface and is intentionally not a public user flag.
+internal integration surface and is intentionally not a public user flag. The
+hidden `--stream-idle-timeout-secs <SECS>` and `--stream-total-timeout-secs
+<SECS>` bound a streamed turn only (see [Streamed turn deadlines](#streamed-turn-deadlines));
+they are real flags, also settable from a preset, but are kept out of the counted
+public set.
 
 ## Flag reference
 
@@ -223,6 +227,28 @@ See [Configuration](configuration.md) for the exact per-field layers.
 | `chat_timeout_secs` | `600` seconds when either provider role is Ollama or LM Studio; `180` seconds when both are remote |
 | `chat_retries` | `1` retry after the first attempt |
 | `context_budget` | `65536` |
+
+### Streamed turn deadlines
+
+A streamed turn (the `--stream on` SSE path, and any scope the transport streams)
+may be bounded by an idle (inter-chunk) deadline and a separate total cap. Both
+are unset by default, so a streamed turn and a non-streamed turn behave exactly
+as before when neither is set.
+
+- `--stream-idle-timeout-secs <SECS>` (preset `stream_idle_timeout_secs`): abort
+  the turn when no SSE chunk arrives for this many seconds. A stream that keeps
+  producing tokens never reaches it.
+- `--stream-total-timeout-secs <SECS>` (preset `stream_total_timeout_secs`): the
+  total wall-clock cap of a streamed turn. When unset, the total stays
+  `chat_timeout_secs`, even when the idle deadline is set.
+
+The precedence is the same as `chat_timeout_secs` (CLI > preset). Following
+#1142 and #1156, a deadline after the first chunk is a terminal cut
+(`… after partial output`) that is never resent. Which deadline fired is recorded
+in the existing `timeout_source` field as `stream_idle` or `stream_total`. These
+deadlines bound streamed turns only; a non-streamed turn keeps the single
+`chat_timeout_secs` cap. `--doctor` reports the effective idle deadline and total
+cap with their sources.
 
 ### Missing built-in default model
 

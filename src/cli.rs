@@ -622,6 +622,26 @@ pub struct Cli {
         help = "Set connect and whole-request timeouts for provider calls."
     )]
     pub chat_timeout_secs: Option<u64>,
+    // Issue #1192: kept out of the public flag count (like `--completion-contract-json`)
+    // so the advertised application-flag total, documented in the guide index, is
+    // unchanged. The flags are real and documented in the CLI reference; they are
+    // simply not part of the counted public set.
+    #[arg(
+        long,
+        hide = true,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help_heading = "Models and Providers",
+        help = "Set the idle (inter-chunk) deadline for streamed provider turns: abort when no stream chunk arrives for this many seconds. Unset keeps only the total cap."
+    )]
+    pub stream_idle_timeout_secs: Option<u64>,
+    #[arg(
+        long,
+        hide = true,
+        value_parser = clap::value_parser!(u64).range(1..),
+        help_heading = "Models and Providers",
+        help = "Set the total wall-clock cap for streamed provider turns. Unset keeps `chat_timeout_secs` as the total even when the idle deadline is set."
+    )]
+    pub stream_total_timeout_secs: Option<u64>,
     #[arg(
         long,
         default_value_t = 1,
