@@ -1654,6 +1654,7 @@ mod tests {
             context_budget: "flag".to_string(),
             chat_timeout_secs: "preset:local".to_string(),
             step_wall_clock_cap: crate::config::StepWallClockCap::default(),
+            step_wall_clock_preset: None,
             num_predict: "flag".to_string(),
             prompt_layout: "default".to_string(),
             plan_preset: "default".to_string(),

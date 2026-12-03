@@ -82,7 +82,6 @@ mod short_circuit;
 mod stage_wall_clock;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
-use short_circuit::{ShortCircuitContext, maybe_short_circuit_satisfied_step};
 #[path = "loop_run/state.rs"]
 mod state;
 use super::repair_target::{
@@ -569,7 +568,7 @@ fn run_session_planned(
         ..PressureInputs::default()
     };
     let mut pressure_state: PressureState;
-    if let Some(outcome) = maybe_short_circuit_satisfied_step(
+    if let Some(outcome) = step_wall_clock.short_circuit_step(
         config,
         &options,
         user_prompt,
@@ -577,15 +576,13 @@ fn run_session_planned(
         completion_contract
             .as_ref()
             .filter(|_| contract_runtime_enabled),
-        ShortCircuitContext {
-            verify_attempts: &mut verify_attempts,
-            at: StepShortCircuitAt::Start,
-            write_or_edit_seen,
-            implementation: &implementation_completion,
-            changed_paths: &changed_paths,
-        },
+        &mut verify_attempts,
+        StepShortCircuitAt::Start,
+        write_or_edit_seen,
+        &implementation_completion,
+        &changed_paths,
+        &mut time_sinks,
     )? {
-        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         return Ok(outcome);
     }
     session
@@ -594,9 +591,9 @@ fn run_session_planned(
     let profile_guidance = resolve_profile_runtime(&config.profile).guidance(user_prompt);
 
     for iteration in 0..iteration_limit {
-        if iteration > 0
-            && pending_feedback.is_none()
-            && let Some(mut outcome) = maybe_short_circuit_satisfied_step(
+        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+        let short_circuit = if iteration > 0 && pending_feedback.is_none() {
+            step_wall_clock.short_circuit_step(
                 config,
                 &options,
                 user_prompt,
@@ -604,16 +601,17 @@ fn run_session_planned(
                 completion_contract
                     .as_ref()
                     .filter(|_| contract_runtime_enabled),
-                ShortCircuitContext {
-                    verify_attempts: &mut verify_attempts,
-                    at: StepShortCircuitAt::Iteration,
-                    write_or_edit_seen,
-                    implementation: &implementation_completion,
-                    changed_paths: &changed_paths,
-                },
+                &mut verify_attempts,
+                StepShortCircuitAt::Iteration,
+                write_or_edit_seen,
+                &implementation_completion,
+                &changed_paths,
+                &mut time_sinks,
             )?
-        {
-            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+        } else {
+            None
+        };
+        if let Some(mut outcome) = short_circuit {
             outcome.iterations = iteration;
             outcome.tool_calls = tool_call_count;
             return Ok(outcome);
@@ -1237,7 +1235,7 @@ fn run_session_planned(
                 }
                 step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                 let verify_started = Instant::now();
-                let contract_outcome = verify_completion_contract_with_enforcement(
+                let verification = verify_completion_contract_with_enforcement(
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
                     contract,
@@ -1252,9 +1250,10 @@ fn run_session_planned(
                     options.dependency_setup_authority,
                     config.offline,
                     &options,
-                )?;
+                );
                 step_wall_clock.record_verify_sink(verify_started, &mut time_sinks);
                 step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+                let contract_outcome = verification?;
                 match map_contract_outcome(
                     ContractSite::AssistantFinal {
                         reply_text: reply.content,
@@ -1653,15 +1652,13 @@ fn run_session_planned(
                 }
             };
             let tool_stage = step_wall_clock.current_stage_id().map(str::to_string);
-            step_wall_clock.record_sink(
-                tool_stage.as_deref(),
-                TimeSink {
-                    kind: "tool",
-                    label: call.name.clone(),
-                    duration_ms: tool_started.elapsed().as_millis(),
-                },
-            );
-            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+            let sink = TimeSink {
+                kind: "tool",
+                label: call.name.clone(),
+                duration_ms: tool_started.elapsed().as_millis(),
+            };
+            step_wall_clock.record_sink(tool_stage.as_deref(), sink.clone());
+            record_time_sink(&mut time_sinks, sink);
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
             let result = match result {
                 Ok(result) => {
@@ -1770,7 +1767,7 @@ fn run_session_planned(
                                 .unwrap_or_else(|| call.name.clone()),
                             duration_ms: u128::from(duration_ms),
                         };
-                        step_wall_clock.record_sink(provider_stage.as_deref(), sink.clone());
+                        step_wall_clock.record_sink(tool_stage.as_deref(), sink.clone());
                         record_time_sink(&mut time_sinks, sink);
                     }
                     eval_events::emit(
@@ -1886,7 +1883,7 @@ fn run_session_planned(
                         .unwrap_or_else(|| "Bash".to_string()),
                     duration_ms: u128::from(duration_ms),
                 };
-                step_wall_clock.record_sink(provider_stage.as_deref(), sink.clone());
+                step_wall_clock.record_sink(tool_stage.as_deref(), sink.clone());
                 record_time_sink(&mut time_sinks, sink);
             }
             let execution_progress = (call.name == "Bash" && !bash_policy_substituted).then(|| {
@@ -1931,6 +1928,7 @@ fn run_session_planned(
                 pending_feedback = Some(feedback);
             }
         }
+        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         // Issue #1169: a `fresh_per_stage` run resets at a stage boundary after the batch, so a
         // multi-call turn or an upstream invalidation cannot fire it. A batch that left a stage
         // answer unread or a recoverable tool error resets nothing; a reset keeps this batch's answers.
@@ -2228,7 +2226,7 @@ fn run_session_planned(
                 }
                 step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                 let verify_started = Instant::now();
-                let contract_outcome = verify_completion_contract_with_enforcement(
+                let verification = verify_completion_contract_with_enforcement(
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
                     contract,
@@ -2243,9 +2241,10 @@ fn run_session_planned(
                     options.dependency_setup_authority,
                     config.offline,
                     &options,
-                )?;
+                );
                 step_wall_clock.record_verify_sink(verify_started, &mut time_sinks);
                 step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+                let contract_outcome = verification?;
                 match map_contract_outcome(
                     ContractSite::AfterToolBatch,
                     contract_outcome,
@@ -2295,6 +2294,7 @@ fn run_session_planned(
                 pending_feedback = Some(feedback);
                 continue;
             }
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             if let Some(stop) = after_tool_completion::stop(
                 config.eval_events_path.as_deref(),
                 &options,
@@ -2325,6 +2325,7 @@ fn run_session_planned(
             )?;
             missing = missing_paths(&config.workspace_root, &required_paths);
             if missing.is_empty() {
+                step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                 return Ok(stop_for_required_artifacts_satisfied(
                     config,
                     &required_paths,
@@ -2353,6 +2354,7 @@ fn run_session_planned(
         )? {
             missing = missing_paths(&config.workspace_root, &required_paths);
             if missing.is_empty() {
+                step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                 return Ok(stop_for_required_artifacts_satisfied(
                     config,
                     &required_paths,
@@ -2403,6 +2405,7 @@ fn run_session_planned(
         )?;
         missing = missing_paths(&config.workspace_root, &required_paths);
         if missing.is_empty() {
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             return Ok(stop_for_required_artifacts_satisfied(
                 config,
                 &required_paths,
@@ -4506,6 +4509,7 @@ fn normalized_tool_path_arg(root: &Path, arguments: &serde_json::Value) -> Optio
 
 #[cfg(test)]
 mod tests {
+    use super::short_circuit::{ShortCircuitContext, maybe_short_circuit_satisfied_step};
     use super::*;
     use crate::minimal_loop::repair_target::classify_repair_target;
     use crate::planner::verify::VerificationReport;

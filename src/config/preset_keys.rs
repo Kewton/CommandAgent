@@ -64,16 +64,24 @@ pub(super) fn resolve_step_wall_clock_cap(
     if let Some(environment) = StepWallClockCap::from_environment() {
         return environment;
     }
-    if let Some(declared) = preset
-        .as_ref()
-        .and_then(|preset| preset.step_wall_clock_cap_secs.as_ref())
-    {
-        return StepWallClockCap {
-            cap: Duration::from_secs(declared.value),
-            source: declared.source.clone(),
-        };
+    if let Some(preset_cap) = preset_step_wall_clock_cap(preset) {
+        return preset_cap;
     }
     StepWallClockCap::default()
+}
+
+/// The preset's declared cap, kept so a session that starts after the
+/// environment variable disappeared still falls back to the preset.
+pub(super) fn preset_step_wall_clock_cap(
+    preset: &Option<PresetConfig>,
+) -> Option<StepWallClockCap> {
+    preset
+        .as_ref()
+        .and_then(|preset| preset.step_wall_clock_cap_secs.as_ref())
+        .map(|declared| StepWallClockCap {
+            cap: Duration::from_secs(declared.value),
+            source: declared.source.clone(),
+        })
 }
 
 /// Parses the cap key when it is the one at `key`. Returns whether it handled it.

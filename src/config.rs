@@ -445,6 +445,7 @@ pub struct ConfigFieldSources {
     pub context_budget: String,
     pub chat_timeout_secs: String,
     pub step_wall_clock_cap: StepWallClockCap,
+    pub step_wall_clock_preset: Option<StepWallClockCap>,
     pub num_predict: String,
     pub prompt_layout: String,
     pub plan_preset: String,
@@ -473,6 +474,7 @@ impl Default for ConfigFieldSources {
             context_budget: "default".to_string(),
             chat_timeout_secs: "default".to_string(),
             step_wall_clock_cap: StepWallClockCap::default(),
+            step_wall_clock_preset: None,
             num_predict: "default".to_string(),
             prompt_layout: "default".to_string(),
             plan_preset: "default".to_string(),
@@ -825,6 +827,7 @@ impl Config {
         }
         let replay = compatible_reasoning_replay::resolve(&preset, openai_compatible.is_some())?;
         let stream_timeouts = stream_timeouts::resolve(&cli, preset.as_ref());
+        let step_wall_clock_preset = preset_keys::preset_step_wall_clock_cap(&preset);
         let field_sources = ConfigFieldSources {
             model: model.source.clone(),
             provider: provider.source.clone(),
@@ -836,6 +839,7 @@ impl Config {
             context_budget: context_budget.source.clone(),
             chat_timeout_secs: chat_timeout_source.clone(),
             step_wall_clock_cap,
+            step_wall_clock_preset,
             num_predict: num_predict.source.clone(),
             prompt_layout: prompt_layout.source.clone(),
             plan_preset: plan_preset.source.clone(),

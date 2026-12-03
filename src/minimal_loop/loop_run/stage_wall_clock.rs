@@ -177,19 +177,66 @@ impl StageWallClock {
     }
 
     pub(crate) fn record_verify_sink(&mut self, started: Instant, time_sinks: &mut Vec<TimeSink>) {
+        self.record_verify_sink_label("completion_contract", started, time_sinks);
+    }
+
+    pub(crate) fn record_verify_sink_label(
+        &mut self,
+        label: &str,
+        started: Instant,
+        time_sinks: &mut Vec<TimeSink>,
+    ) {
         if self.stages.is_none() {
             return;
         }
         let stage = self.current_stage_id().map(str::to_string);
         let sink = TimeSink {
             kind: "verify",
-            label: "completion_contract".to_string(),
+            label: label.to_string(),
             duration_ms: started.elapsed().as_millis(),
         };
         self.record_sink(stage.as_deref(), sink.clone());
         if sink.duration_ms > 0 {
             time_sinks.push(sink);
         }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the short-circuit's own borrows plus the clock"
+    )]
+    pub(crate) fn short_circuit_step(
+        &mut self,
+        config: &Config,
+        options: &RunSessionOptions,
+        user_prompt: &str,
+        required_paths: &[String],
+        contract: Option<&crate::minimal_loop::completion::CompletionContract>,
+        verify_attempts: &mut usize,
+        at: super::state::StepShortCircuitAt,
+        write_or_edit_seen: bool,
+        implementation: &super::implementation_completion::ImplementationCompletion,
+        changed_paths: &[String],
+        time_sinks: &mut Vec<TimeSink>,
+    ) -> anyhow::Result<Option<super::RunSessionOutcome>> {
+        let started = Instant::now();
+        let result = super::short_circuit::maybe_short_circuit_satisfied_step(
+            config,
+            options,
+            user_prompt,
+            required_paths,
+            contract,
+            super::short_circuit::ShortCircuitContext {
+                verify_attempts,
+                at,
+                write_or_edit_seen,
+                implementation,
+                changed_paths,
+            },
+        );
+        self.record_verify_sink_label("short_circuit", started, time_sinks);
+        self.stop_structured(config, options, time_sinks)?;
+        result
     }
 
     pub(crate) fn current_stage_id(&self) -> Option<&str> {
@@ -213,9 +260,10 @@ impl StageWallClock {
 
     /// Takes in what the tool batch's stage calls did. The ledger snapshot is
     /// the authority for which stages are sealed and which one is current. The
-    /// stage clock restarts only when the current stage (the first uncompleted)
-    /// changes; a later, independent stage sealing does not move it. A stage
-    /// that finished past its allowance (or the run past its product bound) is
+    /// stage clock restarts whenever the current stage (the first uncompleted)
+    /// changes, even when the change reopens an earlier stage without a new
+    /// seal; a later, independent stage sealing does not move it. A stage that
+    /// finished past its allowance (or the run past its product bound) is
     /// remembered as the reason to stop.
     pub(crate) fn observe_stage_notes(&mut self, notes: &[StageNote], now: Instant) {
         if self.stages.is_none() {
@@ -226,6 +274,19 @@ impl StageWallClock {
                 let _ = sampler.run.note_call(&note.target, note.progress);
             }
         }
+        let copy = self
+            .sampler
+            .as_ref()
+            .and_then(|sampler| stage_boundary_copy(&sampler.run));
+        self.apply_observed(copy.as_ref(), notes, now);
+    }
+
+    fn apply_observed(
+        &mut self,
+        copy: Option<&StageBoundaryCopy>,
+        notes: &[StageNote],
+        now: Instant,
+    ) {
         let previous_complete = self
             .stages
             .as_ref()
@@ -238,18 +299,9 @@ impl StageWallClock {
             })
             .unwrap_or_default();
         let current_before = self.current_stage;
-        let current_before_id = self
-            .stages
-            .as_ref()
-            .and_then(|stages| stages.get(current_before))
-            .map(|stage| stage.id.clone());
-        let copy = self
-            .sampler
-            .as_ref()
-            .and_then(|sampler| stage_boundary_copy(&sampler.run));
         let (completed_now, current_after, count) = {
-            let stages = self.stages.as_mut().expect("checked above");
-            match copy.as_ref() {
+            let stages = self.stages.as_mut().expect("checked by the caller");
+            match copy {
                 Some(copy) => apply_copy(stages, copy),
                 None => {
                     let _ = apply_notes(stages, notes);
@@ -263,16 +315,12 @@ impl StageWallClock {
             let current = first_open(stages);
             (completed_now, current, stages.len().max(1))
         };
-        let current_after_id = self
-            .stages
-            .as_ref()
-            .and_then(|stages| stages.get(current_after))
-            .map(|stage| stage.id.clone());
-        self.current_stage = current_after;
+        let stage_elapsed = now.duration_since(self.stage_started);
+        self.move_to_stage(current_after, now);
         if completed_now.is_empty() {
             return;
         }
-        if now.duration_since(self.stage_started) >= self.cap {
+        if stage_elapsed >= self.cap {
             self.exhausted = Some(ClockBound::PerStage);
             self.exhausted_stage = current_before;
             return;
@@ -280,11 +328,29 @@ impl StageWallClock {
         if now.duration_since(self.run_started) >= self.cap.saturating_mul(count as u32) {
             self.exhausted = Some(ClockBound::Run);
             self.exhausted_stage = current_before;
-            return;
         }
+    }
+
+    fn move_to_stage(&mut self, current_after: usize, now: Instant) {
+        let current_before_id = self
+            .stages
+            .as_ref()
+            .and_then(|stages| stages.get(self.current_stage))
+            .map(|stage| stage.id.clone());
+        self.current_stage = current_after;
+        let current_after_id = self
+            .stages
+            .as_ref()
+            .and_then(|stages| stages.get(current_after))
+            .map(|stage| stage.id.clone());
         if current_after_id != current_before_id {
             self.stage_started = now;
         }
+    }
+
+    #[cfg(test)]
+    fn observe_copy_for_test(&mut self, copy: &StageBoundaryCopy, now: Instant) {
+        self.apply_observed(Some(copy), &[], now);
     }
 
     /// Adds the effective cap, its source, and the stage to a
@@ -414,7 +480,12 @@ fn effective_cap_with(
         return (environment.cap, environment.source);
     }
     if resolved.source == "env" {
-        return (StepWallClockCap::default().cap, "default".to_string());
+        return config
+            .field_sources
+            .step_wall_clock_preset
+            .as_ref()
+            .map(|preset| (preset.cap, preset.source.clone()))
+            .unwrap_or_else(|| (StepWallClockCap::default().cap, "default".to_string()));
     }
     (resolved.cap, resolved.source.clone())
 }
@@ -648,6 +719,14 @@ mod tests {
             effective_cap_with(&config, &options, None).0,
             Duration::from_secs(900)
         );
+        config.field_sources.step_wall_clock_preset = Some(StepWallClockCap {
+            cap: Duration::from_secs(5),
+            source: "preset:slow".to_string(),
+        });
+        assert_eq!(
+            effective_cap_with(&config, &options, None),
+            (Duration::from_secs(5), "preset:slow".to_string())
+        );
         let environment = StepWallClockCap {
             cap: Duration::from_secs(2),
             source: "env".to_string(),
@@ -754,5 +833,34 @@ mod tests {
         );
         assert_eq!(first_open(&stages), 2, "the invalidation reopens third");
         assert!(!stages[2].complete);
+    }
+
+    /// A reopened earlier stage becomes current without a new seal; the stage
+    /// clock switches to it instead of inheriting the previous stage's elapsed.
+    #[test]
+    fn a_reopened_stage_switches_the_stage_clock_without_a_new_seal() {
+        let start = Instant::now();
+        let mut clock =
+            StageWallClock::for_test(Duration::from_secs(30), "test", Some(three_stages()), start);
+        clock.observe_copy_for_test(
+            &boundary(&[
+                ("upper", "a", true),
+                ("middle", "b", true),
+                ("third", "c", true),
+            ]),
+            start,
+        );
+        let now = start + Duration::from_secs(5);
+        assert_eq!(clock.elapsed(now), Duration::from_secs(5));
+        clock.observe_copy_for_test(
+            &boundary(&[
+                ("upper", "a", true),
+                ("middle", "b", false),
+                ("third", "c", true),
+            ]),
+            now,
+        );
+        assert_eq!(clock.current_stage_id(), Some("middle"));
+        assert_eq!(clock.elapsed(now), Duration::ZERO);
     }
 }

@@ -775,6 +775,10 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
                 .any(|event| event["event"] == "provider_response"),
             "the provider turn has to finish before the boundary check: {events:?}"
         );
+        assert!(
+            !fixture.root.join("out/upper.json").exists(),
+            "the tool after the exceeded provider turn must not run"
+        );
         let stop = fixture.wall_clock_stop();
         assert_eq!(stop["bound"], "per_stage", "{stop}");
         assert!(
