@@ -12,6 +12,7 @@ pub(super) struct ShortCircuitContext<'a> {
     pub(super) changed_paths: &'a [String],
 }
 
+#[cfg(test)]
 pub(super) fn maybe_short_circuit_satisfied_step(
     config: &Config,
     options: &RunSessionOptions,
@@ -19,6 +20,26 @@ pub(super) fn maybe_short_circuit_satisfied_step(
     required_paths: &[String],
     contract: Option<&CompletionContract>,
     context: ShortCircuitContext<'_>,
+) -> anyhow::Result<Option<RunSessionOutcome>> {
+    maybe_short_circuit_satisfied_step_with_check(
+        config,
+        options,
+        user_prompt,
+        required_paths,
+        contract,
+        context,
+        &mut || Ok(()),
+    )
+}
+
+pub(super) fn maybe_short_circuit_satisfied_step_with_check(
+    config: &Config,
+    options: &RunSessionOptions,
+    user_prompt: &str,
+    required_paths: &[String],
+    contract: Option<&CompletionContract>,
+    context: ShortCircuitContext<'_>,
+    pre_success: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<RunSessionOutcome>> {
     let ShortCircuitContext {
         verify_attempts,
@@ -64,8 +85,10 @@ pub(super) fn maybe_short_circuit_satisfied_step(
             options.dependency_setup_authority,
             config.offline,
             options,
+            Some(pre_success),
         )? {
             ContractVerificationOutcome::Satisfied => {
+                pre_success()?;
                 emit_step_short_circuited(
                     config,
                     options,
@@ -101,6 +124,7 @@ pub(super) fn maybe_short_circuit_satisfied_step(
     if !setup_short_circuit_allowed(options, user_prompt) {
         return Ok(None);
     }
+    pre_success()?;
     emit_step_short_circuited(
         config,
         options,
@@ -177,4 +201,64 @@ fn setup_short_circuit_allowed(options: &RunSessionOptions, user_prompt: &str) -
         .unwrap_or("")
         .to_ascii_lowercase();
     phase_scope.contains("setup") || phase_scope.contains("scaffold")
+}
+
+#[cfg(test)]
+mod event_order {
+    use super::*;
+    use crate::planner::recovery_repair_obligation::tests::{options, plan, setup};
+
+    fn has_event(config: &Config, name: &str) -> bool {
+        config
+            .eval_events_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| text.lines().any(|line| line.contains(name)))
+    }
+
+    #[test]
+    fn the_success_event_follows_the_pre_success_check() {
+        let (_root, config) = setup();
+        let options = options(&config, &plan(), 0);
+        let paths = vec!["src/api.js".to_string()];
+        let implementation = ImplementationCompletion::capture(&config, &options, &paths);
+        let contract = CompletionContract::load_for_config(&config)
+            .unwrap()
+            .unwrap();
+        let path = config.workspace_root.join(&paths[0]);
+        let source = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            path,
+            source.replace("validateShift(input)", "validateShift(input, policy)"),
+        )
+        .unwrap();
+        let mut attempts = 0;
+        let mut called = false;
+        let result = maybe_short_circuit_satisfied_step_with_check(
+            &config,
+            &options,
+            "Repair shift validation",
+            &paths,
+            Some(&contract),
+            ShortCircuitContext {
+                verify_attempts: &mut attempts,
+                at: StepShortCircuitAt::Iteration,
+                write_or_edit_seen: false,
+                implementation: &implementation,
+                changed_paths: &[],
+            },
+            &mut || {
+                called = true;
+                assert!(
+                    !has_event(&config, "step_short_circuited"),
+                    "the success event was emitted before the clock check"
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(result.is_some());
+        assert!(called);
+        assert!(has_event(&config, "step_short_circuited"));
+    }
 }
