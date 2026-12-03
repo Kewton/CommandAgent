@@ -15,6 +15,9 @@ usage: prepare-issue-worktree.sh <worktree> --worktree-id <id>
                                  [--config-installer <path>] [--sync] [--dry-run]
 
 Prepares one Issue worktree for a CommandMate dispatch in this fixed order:
+  0. identity      refuse the primary base ID `commandagent-develop`, then
+                   require the launcher's `ls --json` to register <id> at the
+                   worktree's path; a mismatch refuses before any change
   1. cargo-config  install <worktree>/.cargo/config.toml with --config-installer
                    (or `install-worktree-config` on PATH) when it is missing,
                    and refuse when ~/.cargo/config.toml exists, so a mis-split
@@ -29,15 +32,23 @@ Prepares one Issue worktree for a CommandMate dispatch in this fixed order:
   5. check         finish by running check-issue-worktree.sh and exiting with
                    its status
 
-It refuses the primary base worktree: a `develop` branch or a worktree
-directory named commandagent-develop. It is idempotent; a second run on a
-prepared worktree changes nothing.
+It refuses the primary base worktree: a `develop` branch, a worktree directory
+named commandagent-develop, or the ID commandagent-develop. It is idempotent
+without --sync; a second run on a prepared worktree changes nothing.
 
 --dry-run prints the ordered plan and changes nothing: it calls no launcher and
 writes no file. <launcher> may carry arguments, e.g.
 "node <checkout>/bin/commandmate.js".
 
-Exit codes: 0 done, 1 a step failed, 2 usage or safety refusal.
+Exit codes:
+  0  done
+  2  usage or safety refusal: bad arguments, the primary base worktree or base
+     ID, or a worktree ID that is unregistered or registered to another path
+  1  another preparation step failed
+The cargo-config installer, each instance removal, the worker-skill,
+and the final check-issue-worktree.sh are run as they are: when one fails, that
+command's own non-zero exit status is returned unchanged. A failed sync is
+reported as 1.
 USAGE
   exit 2
 }
@@ -49,6 +60,7 @@ worktree=""
 worktree_id=""
 launcher=""
 config_installer=""
+installer_cmd=""
 want_sync=0
 dry_run=0
 
@@ -111,9 +123,10 @@ if ! branch=$(git -C "$worktree" rev-parse --abbrev-ref HEAD 2>/dev/null); then
   echo "not a git worktree: $worktree" >&2
   exit 2
 fi
-if [ "$branch" = "develop" ] || [ "$worktree_name" = "commandagent-develop" ]; then
-  echo "refusing the primary base worktree ($worktree_name on $branch):" \
-    "prepare an Issue worktree instead" >&2
+if [ "$branch" = "develop" ] || [ "$worktree_name" = "commandagent-develop" ] \
+  || [ "$worktree_id" = "commandagent-develop" ]; then
+  echo "refusing the primary base worktree ($worktree_name on $branch," \
+    "id $worktree_id): prepare an Issue worktree instead" >&2
   exit 2
 fi
 
@@ -129,28 +142,38 @@ resolve_installer() {
   command -v install-worktree-config
 }
 
-if [ ! -f "$config_file" ] && ! installer_cmd=$(resolve_installer); then
-  echo "cargo-config is missing and neither --config-installer nor" \
-    "install-worktree-config on PATH was found:$config_file" >&2
-  exit 2
-fi
-
 run_launcher() {
   local -a parsed
   read -r -a parsed <<< "$launcher"
   "${parsed[@]}" "$@"
 }
 
-roster_instances() {
-  run_launcher instances "$worktree_id" list --json | python3 -c '
+# Compare the ID the caller passes with the path the launcher registers for it,
+# so a worktree path and a worktree ID given together cannot name two different
+# trees. Prints `ok` or `mismatch`; exits 3 when the ID is not registered and
+# 4 when a matching row carries no path.
+identity_match() {
+  run_launcher ls --json | python3 -c '
 import json
+import os
 import sys
 
+worktree_id = sys.argv[1]
+target = os.path.realpath(sys.argv[2])
 for row in json.load(sys.stdin):
-    instance = row.get("instanceId") or ""
-    if instance:
-        print(instance)
-'
+    if row.get("id") != worktree_id:
+        continue
+    path = row.get("path")
+    if not isinstance(path, str) or not path:
+        sys.exit(4)
+    try:
+        same = os.path.samefile(path, target)
+    except OSError:
+        same = os.path.realpath(path) == target
+    print("ok" if same else "mismatch")
+    sys.exit(0)
+sys.exit(3)
+' "$worktree_id" "$worktree"
 }
 
 current_cli_tool() {
@@ -165,6 +188,18 @@ for row in json.load(sys.stdin):
         raise SystemExit(0)
 raise SystemExit(3)
 ' "$worktree_id"
+}
+
+roster_instances() {
+  run_launcher instances "$worktree_id" list --json | python3 -c '
+import json
+import sys
+
+for row in json.load(sys.stdin):
+    instance = row.get("instanceId") or ""
+    if instance:
+        print(instance)
+'
 }
 
 has_instance() {
@@ -192,6 +227,10 @@ if [ "$dry_run" -eq 1 ]; then
   echo "worktree:    $worktree"
   echo "worktree-id: $worktree_id"
   echo "launcher:    $launcher"
+  echo "0. identity:"
+  echo "   refuse worktree-id commandagent-develop"
+  echo "   read: $launcher ls --json"
+  echo "   require $worktree_id registered at $worktree, else refuse"
   echo "1. cargo-config:"
   if [ -f "$config_file" ]; then
     echo "   skip (present: $config_file)"
@@ -225,12 +264,41 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
-echo "cargo-config:"
+# Refuse a broken environment before touching the launcher at all.
 if [ -e "$home_config" ]; then
-  echo "  refusing: unexpected user-level cargo config $home_config" >&2
+  echo "refusing: unexpected user-level cargo config $home_config" >&2
   echo "  remove it before preparing a worktree; the installer writes the worktree file" >&2
   exit 1
 fi
+
+# The ID and the path must name the same worktree before anything is changed.
+echo "identity:"
+identity_status=0
+match=$(identity_match) || identity_status=$?
+if [ "$identity_status" -eq 3 ]; then
+  echo "worktree id $worktree_id is not registered with the launcher;" \
+    "refusing to change any instance" >&2
+  exit 2
+fi
+if [ "$identity_status" -ne 0 ]; then
+  echo "cannot read the path registered for worktree id $worktree_id;" \
+    "refusing to change any instance" >&2
+  exit 2
+fi
+if [ "$match" != "ok" ]; then
+  echo "worktree id $worktree_id is registered to a different path than" \
+    "$worktree; refusing to change any instance" >&2
+  exit 2
+fi
+echo "  $worktree_id -> $worktree"
+
+if [ ! -f "$config_file" ] && ! installer_cmd=$(resolve_installer); then
+  echo "cargo-config is missing and neither --config-installer nor" \
+    "install-worktree-config on PATH was found:$config_file" >&2
+  exit 2
+fi
+
+echo "cargo-config:"
 if [ -f "$config_file" ]; then
   echo "  present: $config_file"
 else

@@ -2,8 +2,11 @@
 
 Each case builds a throwaway Git worktree, points HOME at another throwaway
 directory, and runs the script as a child. The ``--commandmate`` launcher and
-the ``--config-installer`` are fake shell scripts that record their arguments,
-so neither the real CommandMate nor the machine-wide installer is invoked.
+the ``--config-installer`` are fake scripts that record their arguments, so
+neither the real CommandMate nor the machine-wide installer is invoked. Git runs
+under the same temporary HOME with global and system config disabled and
+signing switched off, so the fixture never reads or writes the user's Git
+configuration.
 """
 
 from __future__ import annotations
@@ -20,35 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "prepare-issue-worktree.sh"
 
 INSTANCES_REMOVED = ("claude", "codex", "antigravity")
-
-
-def run_git(worktree: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-C", str(worktree), *args],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
-def make_worktree(
-    base: Path,
-    *,
-    branch: str = "feature/issue-1208-case",
-    name: str = "CommandAgent-issue-1208-case",
-) -> Path:
-    worktree = base / name
-    worktree.mkdir()
-    (worktree / ".gitignore").write_text(
-        "/.cargo/config.toml\n/.claude/skills/cmate-*/\n", encoding="utf-8"
-    )
-    subprocess.run(["git", "init", "-q", "-b", branch, str(worktree)], check=True)
-    run_git(worktree, "config", "user.email", "worker@example.invalid")
-    run_git(worktree, "config", "user.name", "Worker")
-    run_git(worktree, "add", "-A")
-    run_git(worktree, "commit", "-q", "-m", "fixture")
-    return worktree
-
+DEFAULT_INSTANCES = [*INSTANCES_REMOVED, "command-code"]
 
 NEEDED_TOOLS = (
     "bash",
@@ -74,12 +49,71 @@ def isolated_path(bin_dir: Path) -> str:
     needed tool is symlinked in, and nothing else (no ``heavy-lock`` directory,
     no installer, no ``.commandmate``) is reachable.
     """
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     for name in NEEDED_TOOLS:
+        target = bin_dir / name
+        if target.exists():
+            continue
         source = shutil.which(name)
         if source is not None:
-            (bin_dir / name).symlink_to(source)
+            target.symlink_to(source)
     return str(bin_dir)
+
+
+def git_env(home: Path, bin_dir: Path) -> dict[str, str]:
+    """A Git environment with no reach to the user's global or system config."""
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GIT_", "CM_", "COMMANDMATE_"))
+    }
+    environment["HOME"] = str(home)
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["GIT_CONFIG_SYSTEM"] = os.devnull
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment["PATH"] = isolated_path(bin_dir)
+    return environment
+
+
+def run_git(worktree: Path, environment: dict[str, str], *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(worktree), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+
+
+def make_worktree(
+    base: Path,
+    *,
+    home: Path,
+    bin_dir: Path,
+    branch: str = "feature/issue-1208-case",
+    name: str = "CommandAgent-issue-1208-case",
+) -> Path:
+    worktree = base / name
+    worktree.mkdir()
+    (worktree / ".gitignore").write_text(
+        "/.cargo/config.toml\n/.claude/skills/cmate-*/\n", encoding="utf-8"
+    )
+    environment = git_env(home, bin_dir)
+    subprocess.run(
+        ["git", "init", "-q", "-b", branch, str(worktree)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    run_git(worktree, environment, "config", "user.email", "worker@example.invalid")
+    run_git(worktree, environment, "config", "user.name", "Worker")
+    # Do not depend on the caller's signing configuration.
+    run_git(worktree, environment, "config", "commit.gpgsign", "false")
+    run_git(worktree, environment, "add", "-A")
+    run_git(worktree, environment, "commit", "-q", "-m", "fixture")
+    return worktree
 
 
 @pytest.fixture
@@ -97,6 +131,20 @@ def env(tmp_path: Path) -> dict[str, str]:
     environment.pop("CARGO_HOME", None)
     environment["PATH"] = isolated_path(tmp_path / "bin")
     return environment
+
+
+@pytest.fixture
+def worktree(tmp_path: Path, env: dict[str, str]) -> Path:
+    return make_worktree(tmp_path, home=Path(env["HOME"]), bin_dir=tmp_path / "bin")
+
+
+def another_worktree(tmp_path: Path, env: dict[str, str], name: str) -> Path:
+    return make_worktree(
+        tmp_path,
+        home=Path(env["HOME"]),
+        bin_dir=tmp_path / "bin",
+        name=name,
+    )
 
 
 def write_config(worktree: Path, base: Path) -> Path:
@@ -137,47 +185,54 @@ def installer(path: Path, log: Path, *, writes_home: bool = False) -> Path:
 
 
 class FakeCommandmate:
-    """A launcher stub with a mutable roster and cliToolId pin.
+    """A launcher stub whose registry maps worktree IDs to real paths.
 
-    Its behaviour mirrors the launcher surface the script reads:
-    ``sync``, ``instances <id> list --json``, ``instances <id> remove``,
-    ``instances <id> alias``, ``ls --json``, and ``skill status|install``.
-    ``skill status`` exits 0 only while the skill is installed, and
-    ``skill install`` writes the SKILL.md into the worktree like the real one.
+    ``ls --json`` answers from the registry, so the script's identity check sees
+    the path each ID is registered at and can reject a swapped ID or a worktree
+    whose path is not the one the ID names. Every other action also looks the ID
+    up: an unregistered ID is refused rather than accepted on the spot, so a
+    test can assert that no ``instances ... remove`` call was ever sent.
+
+    Modelled surface: ``sync``, ``ls --json``, ``instances <id> list|remove|
+    alias``, and ``skill status|install``.
     """
 
     def __init__(
         self,
         path: Path,
-        state: Path,
+        state_dir: Path,
         log: Path,
         *,
-        instances: tuple[str, ...] = INSTANCES_REMOVED + ("command-code",),
+        worktrees: dict[str, Path],
+        instances: dict[str, list[str]] | None = None,
         cli_tool: str = "claude",
         alias_fixes: bool = True,
         skill_installed: bool = True,
         sync_fails: bool = False,
-        worktree: Path | None = None,
     ) -> None:
         self.path = path
-        self.state = state
+        self.state_dir = state_dir
         self.log = log
-        self.state.mkdir()
+        self.state_dir.mkdir()
+        if instances is None:
+            instances = {worktree_id: list(DEFAULT_INSTANCES) for worktree_id in worktrees}
         self.write_state(
             {
-                "instances": list(instances),
-                "cliToolId": cli_tool,
-                "alias_fixes": alias_fixes,
+                "worktrees": {
+                    worktree_id: {"path": str(directory), "cliToolId": cli_tool}
+                    for worktree_id, directory in worktrees.items()
+                },
+                "instances": {key: list(value) for key, value in instances.items()},
+                "aliasFixes": alias_fixes,
                 "skillInstalled": skill_installed,
                 "syncFails": sync_fails,
-                "worktreePath": str(worktree) if worktree else "",
             }
         )
         path.write_text(
             "#!/usr/bin/env python3\n"
             "import json\n"
             "import sys\n"
-            f"state_path = {str(self.state / 'state.json')!r}\n"
+            f"state_path = {str(self.state_dir / 'state.json')!r}\n"
             f"log_path = {str(self.log)!r}\n"
             "state = json.load(open(state_path, encoding='utf-8'))\n"
             "argv = sys.argv[1:]\n"
@@ -185,50 +240,58 @@ class FakeCommandmate:
             "    log.write(' '.join(argv) + '\\n')\n"
             "def save():\n"
             "    json.dump(state, open(state_path, 'w', encoding='utf-8'))\n"
-            "def ls():\n"
-            "    print(json.dumps([{'id': 'other', 'cliToolId': 'claude'},\n"
-            "        {'id': state['worktreeId'],\n"
-            "         'cliToolId': state['cliToolId']}]))\n"
+            "def rows():\n"
+            "    return [{'id': key, 'path': value['path'],\n"
+            "             'cliToolId': value['cliToolId']}\n"
+            "            for key, value in state['worktrees'].items()]\n"
+            "def known(worktree_id):\n"
+            "    return worktree_id in state['worktrees']\n"
             "if argv[0] == 'sync':\n"
             "    if state['syncFails']:\n"
             "        sys.exit(1)\n"
-            "    state['cliToolId'] = 'claude'\n"
+            "    for value in state['worktrees'].values():\n"
+            "        value['cliToolId'] = 'claude'\n"
             "    save()\n"
             "elif argv[0] == 'ls':\n"
-            "    ls()\n"
+            "    print(json.dumps(rows()))\n"
             "elif argv[0] == 'instances':\n"
+            "    worktree_id = argv[1]\n"
+            "    if not known(worktree_id):\n"
+            "        sys.stderr.write('unknown worktree ' + worktree_id + '\\n')\n"
+            "        sys.exit(3)\n"
             "    action = argv[2]\n"
             "    if action == 'list':\n"
-            "        state['worktreeId'] = argv[1]\n"
-            "        save()\n"
-            "        print(json.dumps([{'instanceId': name}\n"
-            "                          for name in state['instances']]))\n"
+            "        names = state['instances'].get(worktree_id, [])\n"
+            "        print(json.dumps([{'instanceId': name} for name in names]))\n"
             "    elif action == 'remove':\n"
-            "        if argv[3] in state['instances']:\n"
-            "            state['instances'].remove(argv[3])\n"
+            "        names = state['instances'].get(worktree_id, [])\n"
+            "        if argv[3] in names:\n"
+            "            names.remove(argv[3])\n"
             "        save()\n"
             "    elif action == 'alias':\n"
-            "        if state['alias_fixes']:\n"
-            "            state['cliToolId'] = 'command-code'\n"
+            "        if state['aliasFixes']:\n"
+            "            state['worktrees'][worktree_id]['cliToolId'] = 'command-code'\n"
             "        save()\n"
             "    else:\n"
             "        sys.exit(2)\n"
             "elif argv[0] == 'skill':\n"
-            "    state['worktreeId'] = argv[argv.index('--worktree') + 1]\n"
+            "    worktree_id = argv[argv.index('--worktree') + 1]\n"
+            "    if not known(worktree_id):\n"
+            "        sys.stderr.write('unknown worktree ' + worktree_id + '\\n')\n"
+            "        sys.exit(3)\n"
             "    if argv[1] == 'status':\n"
             "        sys.exit(0 if state['skillInstalled'] else 1)\n"
             "    if argv[1] == 'install':\n"
             "        if '--git' in argv:\n"
             "            sys.stderr.write('--git is forbidden\\n')\n"
             "            sys.exit(3)\n"
-            "        root = state.get('worktreePath') or ''\n"
-            "        if root:\n"
-            "            import pathlib\n"
-            "            skill = (pathlib.Path(root) / '.claude' / 'skills'\n"
-            "                     / 'cmate-worker-development' / 'SKILL.md')\n"
-            "            skill.parent.mkdir(parents=True, exist_ok=True)\n"
-            "            skill.write_text('# cmate-worker-development\\n',\n"
-            "                             encoding='utf-8')\n"
+            "        import pathlib\n"
+            "        root = pathlib.Path(state['worktrees'][worktree_id]['path'])\n"
+            "        skill = (root / '.claude' / 'skills'\n"
+            "                 / 'cmate-worker-development' / 'SKILL.md')\n"
+            "        skill.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        skill.write_text('# cmate-worker-development\\n',\n"
+            "                         encoding='utf-8')\n"
             "        state['skillInstalled'] = True\n"
             "        save()\n"
             "    else:\n"
@@ -240,17 +303,36 @@ class FakeCommandmate:
         path.chmod(0o755)
 
     def write_state(self, state: dict) -> None:
-        (self.state / "state.json").write_text(
+        (self.state_dir / "state.json").write_text(
             json.dumps(state), encoding="utf-8"
         )
 
     def read_state(self) -> dict:
-        return json.loads((self.state / "state.json").read_text(encoding="utf-8"))
+        return json.loads((self.state_dir / "state.json").read_text(encoding="utf-8"))
+
+    def set_worktree(
+        self,
+        worktree_id: str,
+        directory: Path,
+        *,
+        instances: list[str],
+        cli_tool: str,
+    ) -> None:
+        state = self.read_state()
+        state["worktrees"][worktree_id] = {
+            "path": str(directory),
+            "cliToolId": cli_tool,
+        }
+        state["instances"][worktree_id] = list(instances)
+        self.write_state(state)
 
     def calls(self) -> list[str]:
         if not self.log.exists():
             return []
         return self.log.read_text(encoding="utf-8").splitlines()
+
+    def instance_mutations(self) -> list[str]:
+        return [call for call in self.calls() if call.startswith("instances wt-1")]
 
 
 def prepare(
@@ -258,6 +340,7 @@ def prepare(
     env: dict[str, str],
     launcher: Path,
     *extra: str,
+    worktree_id: str = "wt-1",
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -265,7 +348,7 @@ def prepare(
             str(SCRIPT),
             str(worktree),
             "--worktree-id",
-            "wt-1",
+            worktree_id,
             "--commandmate",
             str(launcher),
             *extra,
@@ -276,15 +359,31 @@ def prepare(
     )
 
 
-def test_dry_run_prints_the_ordered_plan_without_mutating(
-    tmp_path: Path, env: dict[str, str]
-) -> None:
-    worktree = make_worktree(tmp_path)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
+def fake_for(tmp_path: Path, worktree: Path, **overrides: object) -> FakeCommandmate:
+    """A fake launcher registering ``wt-1`` at ``worktree``."""
+    return FakeCommandmate(
+        tmp_path / "fake-commandmate",
+        tmp_path / "state",
+        tmp_path / "calls",
+        worktrees={"wt-1": worktree},
+        **overrides,
     )
-    fake_log = tmp_path / "installer.log"
-    config_installer = installer(tmp_path / "install-worktree-config", fake_log)
+
+
+def assert_no_instance_work(fake: FakeCommandmate) -> None:
+    """No removal, alias or skill install reached the launcher."""
+    joined = " ".join(fake.calls())
+    assert " remove " not in joined
+    assert " alias " not in joined
+    assert " install " not in joined
+
+
+def test_dry_run_prints_the_ordered_plan_without_mutating(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    fake = fake_for(tmp_path, worktree)
+    installer_log = tmp_path / "installer.log"
+    config_installer = installer(tmp_path / "install-worktree-config", installer_log)
 
     result = prepare(
         worktree,
@@ -297,28 +396,34 @@ def test_dry_run_prints_the_ordered_plan_without_mutating(
     )
 
     assert result.returncode == 0, result.stderr
-    lines = result.stdout.splitlines()
     headings = [
         line.split(". ", 1)[1].rstrip(":")
-        for line in lines
+        for line in result.stdout.splitlines()
         if line[:1].isdigit() and ". " in line and line.endswith(":")
     ]
-    assert headings == ["cargo-config", "sync", "pin", "worker-skill", "check"]
+    assert headings == [
+        "identity",
+        "cargo-config",
+        "sync",
+        "pin",
+        "worker-skill",
+        "check",
+    ]
     # Nothing ran and nothing was written.
     assert fake.calls() == []
-    assert not fake_log.exists()
+    assert not installer_log.exists()
     assert not (worktree / ".cargo/config.toml").exists()
     assert not (tmp_path / "home/.cargo/config.toml").exists()
-    assert fake.read_state()["instances"] == list(INSTANCES_REMOVED) + ["command-code"]
+    assert fake.read_state()["instances"]["wt-1"] == DEFAULT_INSTANCES
 
 
 def test_refuses_the_primary_develop_worktree(
     tmp_path: Path, env: dict[str, str]
 ) -> None:
-    worktree = make_worktree(tmp_path, branch="develop")
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
+    worktree = make_worktree(
+        tmp_path, home=Path(env["HOME"]), bin_dir=tmp_path / "bin", branch="develop"
     )
+    fake = fake_for(tmp_path, worktree)
 
     result = prepare(worktree, env, fake.path)
 
@@ -331,11 +436,13 @@ def test_refuses_the_commandagent_develop_directory(
     tmp_path: Path, env: dict[str, str]
 ) -> None:
     worktree = make_worktree(
-        tmp_path, branch="some-branch", name="commandagent-develop"
+        tmp_path,
+        home=Path(env["HOME"]),
+        bin_dir=tmp_path / "bin",
+        branch="some-branch",
+        name="commandagent-develop",
     )
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
-    )
+    fake = fake_for(tmp_path, worktree)
 
     result = prepare(worktree, env, fake.path)
 
@@ -344,19 +451,70 @@ def test_refuses_the_commandagent_develop_directory(
     assert fake.calls() == []
 
 
-def test_fresh_worktree_is_prepared_in_order(
-    tmp_path: Path, env: dict[str, str]
+def test_refuses_the_base_worktree_id(
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
-    installer_log = tmp_path / "installer.log"
-    config_installer = installer(tmp_path / "install-worktree-config", installer_log)
     fake = FakeCommandmate(
         tmp_path / "fake-commandmate",
         tmp_path / "state",
         tmp_path / "calls",
-        skill_installed=False,
-        worktree=worktree,
+        worktrees={"commandagent-develop": worktree},
     )
+
+    result = prepare(worktree, env, fake.path, worktree_id="commandagent-develop")
+
+    assert result.returncode != 0
+    assert "refusing the primary base worktree" in result.stderr
+    # The base ID is refused before the launcher is even asked.
+    assert fake.calls() == []
+
+
+def test_refuses_an_id_registered_to_another_path(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    other = another_worktree(tmp_path, env, "CommandAgent-issue-1208-other")
+    # wt-1 is registered at a different worktree than the one passed here.
+    fake = FakeCommandmate(
+        tmp_path / "fake-commandmate",
+        tmp_path / "state",
+        tmp_path / "calls",
+        worktrees={"wt-1": other},
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "different path" in result.stderr
+    assert_no_instance_work(fake)
+
+
+def test_refuses_an_unregistered_id(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake = FakeCommandmate(
+        tmp_path / "fake-commandmate",
+        tmp_path / "state",
+        tmp_path / "calls",
+        worktrees={"other": worktree},
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "not registered" in result.stderr
+    assert_no_instance_work(fake)
+
+
+def test_fresh_worktree_is_prepared_in_order(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    installer_log = tmp_path / "installer.log"
+    config_installer = installer(tmp_path / "install-worktree-config", installer_log)
+    fake = fake_for(tmp_path, worktree, skill_installed=False)
 
     result = prepare(
         worktree, env, fake.path, "--config-installer", str(config_installer)
@@ -366,95 +524,86 @@ def test_fresh_worktree_is_prepared_in_order(
     assert installer_log.read_text(encoding="utf-8").splitlines() == [str(worktree)]
     assert (worktree / ".cargo/config.toml").is_file()
     state = fake.read_state()
-    assert state["cliToolId"] == "command-code"
-    assert "claude" not in state["instances"]
-    assert "codex" not in state["instances"]
-    assert "antigravity" not in state["instances"]
+    assert state["worktrees"]["wt-1"]["cliToolId"] == "command-code"
+    assert state["instances"]["wt-1"] == ["command-code"]
     assert state["skillInstalled"] is True
 
     calls = fake.calls()
-    positions = [
-        calls.index("instances wt-1 list --json"),
-        calls.index("instances wt-1 remove claude --kill"),
-        calls.index("instances wt-1 remove codex"),
-        calls.index("instances wt-1 remove antigravity"),
-        calls.index("ls --json"),
-        calls.index("skill install cmate-worker-development --worktree wt-1 -y"),
+    ordered = [
+        "instances wt-1 list --json",
+        "instances wt-1 remove claude --kill",
+        "instances wt-1 remove codex",
+        "instances wt-1 remove antigravity",
+        "instances wt-1 alias command-code Command Code",
+        "skill install cmate-worker-development --worktree wt-1 -y",
     ]
+    positions = [calls.index(call) for call in ordered]
     assert positions == sorted(positions)
-    assert calls[-2] == "skill install cmate-worker-development --worktree wt-1 -y"
-    assert calls[-1] == "skill status cmate-worker-development --worktree wt-1"
+    # The identity check ran first, and sync never ran.
+    assert calls.index("ls --json") < calls.index("instances wt-1 list --json")
+    assert "sync" not in calls
+    assert not any("--git" in call for call in calls)
 
 
 def test_sync_runs_only_when_requested_and_still_pins(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     write_config(worktree, tmp_path)
     write_skill(worktree)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
-    )
+    fake = fake_for(tmp_path, worktree)
 
     skipped = prepare(worktree, env, fake.path)
     assert skipped.returncode == 0, skipped.stderr
     assert "sync" not in fake.calls()
     before = len(fake.calls())
 
-    fake.write_state(
-        {
-            "instances": ["claude", "codex", "antigravity", "command-code"],
-            "cliToolId": "claude",
-            "alias_fixes": True,
-            "skillInstalled": True,
-            "syncFails": False,
-            "worktreePath": str(worktree),
-        }
+    fake.set_worktree(
+        "wt-1",
+        worktree,
+        instances=list(DEFAULT_INSTANCES),
+        cli_tool="claude",
     )
     synced = prepare(worktree, env, fake.path, "--sync")
     assert synced.returncode == 0, synced.stderr
     calls = fake.calls()[before:]
-    assert calls[0] == "sync"
+    # The identity check's own `ls --json` comes first; sync then runs before
+    # any instance is removed.
+    assert calls[0] == "ls --json"
     assert calls.index("sync") < calls.index("instances wt-1 remove claude --kill")
-    assert fake.read_state()["cliToolId"] == "command-code"
+    assert fake.read_state()["worktrees"]["wt-1"]["cliToolId"] == "command-code"
 
 
 def test_second_run_on_a_prepared_worktree_changes_nothing(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     write_config(worktree, tmp_path)
     write_skill(worktree)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate",
-        tmp_path / "state",
-        tmp_path / "calls",
-        instances=("command-code",),
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
         cli_tool="command-code",
     )
 
     result = prepare(worktree, env, fake.path)
 
     assert result.returncode == 0, result.stderr
-    assert fake.calls() == [
-        "instances wt-1 list --json",
-        "ls --json",
-        "skill status cmate-worker-development --worktree wt-1",
-        "skill status cmate-worker-development --worktree wt-1",
-    ]
+    joined = " ".join(fake.calls())
+    assert " remove " not in joined
+    assert " alias " not in joined
+    assert " install " not in joined
+    assert "sync" not in fake.calls()
 
 
 def test_alias_rewrite_switches_a_stuck_pin(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     write_config(worktree, tmp_path)
     write_skill(worktree)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate",
-        tmp_path / "state",
-        tmp_path / "calls",
-        instances=("command-code",),
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
         cli_tool="claude",
         alias_fixes=True,
     )
@@ -463,20 +612,18 @@ def test_alias_rewrite_switches_a_stuck_pin(
 
     assert result.returncode == 0, result.stderr
     assert "instances wt-1 alias command-code Command Code" in fake.calls()
-    assert fake.read_state()["cliToolId"] == "command-code"
+    assert fake.read_state()["worktrees"]["wt-1"]["cliToolId"] == "command-code"
 
 
 def test_alias_that_does_not_switch_the_pin_fails(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     write_config(worktree, tmp_path)
     write_skill(worktree)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate",
-        tmp_path / "state",
-        tmp_path / "calls",
-        instances=("command-code",),
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
         cli_tool="claude",
         alias_fixes=False,
     )
@@ -485,20 +632,17 @@ def test_alias_that_does_not_switch_the_pin_fails(
 
     assert result.returncode != 0
     assert "expected command-code" in result.stderr
-    assert "skill install" not in " ".join(fake.calls())
+    assert " install " not in " ".join(fake.calls())
 
 
 def test_existing_home_cargo_config_fails_before_any_call(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     home_config = Path(env["HOME"]) / ".cargo" / "config.toml"
     home_config.parent.mkdir()
     home_config.write_text('[build]\ntarget-dir = "/tmp/elsewhere"\n', encoding="utf-8")
     write_config(worktree, tmp_path)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
-    )
+    fake = fake_for(tmp_path, worktree)
 
     result = prepare(worktree, env, fake.path)
 
@@ -508,16 +652,13 @@ def test_existing_home_cargo_config_fails_before_any_call(
 
 
 def test_installer_that_writes_the_home_config_is_rejected(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     installer_log = tmp_path / "installer.log"
     config_installer = installer(
         tmp_path / "install-worktree-config", installer_log, writes_home=True
     )
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
-    )
+    fake = fake_for(tmp_path, worktree)
 
     result = prepare(
         worktree, env, fake.path, "--config-installer", str(config_installer)
@@ -525,28 +666,25 @@ def test_installer_that_writes_the_home_config_is_rejected(
 
     assert result.returncode != 0
     assert "user-level cargo config" in result.stderr
-    assert fake.calls() == []
+    assert_no_instance_work(fake)
 
 
 def test_missing_cargo_config_without_installer_is_a_usage_error(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
-    )
+    fake = fake_for(tmp_path, worktree)
 
     result = prepare(worktree, env, fake.path)
 
     assert result.returncode == 2
     assert "install-worktree-config" in result.stderr
-    assert fake.calls() == []
+    # Only the identity read happened; no change was sent.
+    assert fake.calls() == ["ls --json"]
 
 
 def test_cargo_config_installer_on_path_is_used(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     write_skill(worktree)
     installer_log = tmp_path / "installer.log"
     # A separate directory in front of the isolated PATH, holding only the fake
@@ -554,9 +692,7 @@ def test_cargo_config_installer_on_path_is_used(
     bin_dir = tmp_path / "installer-bin"
     bin_dir.mkdir()
     installer(bin_dir / "install-worktree-config", installer_log)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate", tmp_path / "state", tmp_path / "calls"
-    )
+    fake = fake_for(tmp_path, worktree)
     with_path = dict(env)
     with_path["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
 
@@ -568,19 +704,16 @@ def test_cargo_config_installer_on_path_is_used(
 
 
 def test_check_failure_propagates_the_non_zero_status(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     write_config(worktree, tmp_path)
     write_skill(worktree)
     (worktree / "uncommitted.txt").write_text("dirty\n", encoding="utf-8")
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate",
-        tmp_path / "state",
-        tmp_path / "calls",
-        instances=("command-code",),
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
         cli_tool="command-code",
-        skill_installed=True,
     )
 
     result = prepare(worktree, env, fake.path)
@@ -590,16 +723,10 @@ def test_check_failure_propagates_the_non_zero_status(
 
 
 def test_sync_failure_stops_before_the_pin(
-    tmp_path: Path, env: dict[str, str]
+    tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:
-    worktree = make_worktree(tmp_path)
     write_config(worktree, tmp_path)
-    fake = FakeCommandmate(
-        tmp_path / "fake-commandmate",
-        tmp_path / "state",
-        tmp_path / "calls",
-        sync_fails=True,
-    )
+    fake = fake_for(tmp_path, worktree, sync_fails=True)
 
     result = prepare(worktree, env, fake.path, "--sync")
 

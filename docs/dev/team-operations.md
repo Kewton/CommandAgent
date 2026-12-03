@@ -223,10 +223,16 @@ apply, and authority in harness section 2 is unchanged.
     `/Volumes/SSD_NX/tmp/cargo-target/`, deleted at cleanup.
   - Before dispatch, run `scripts/prepare-issue-worktree.sh <worktree>
     --worktree-id <id> --commandmate "<launcher>" --config-installer
-    <install-worktree-config>` to do the steps below in order (cargo config,
-    optional `--sync`, the Command Code pin, the worker skill, then the check).
-    It is idempotent, refuses the primary base worktree, and `--dry-run` prints
-    the plan without changing anything. When it stops, fix the named item with
+    <install-worktree-config>` to do the steps below in order (the worktree ID
+    and path check, cargo config, optional `--sync`, the Command Code pin, the
+    worker skill, then the check). It refuses the primary base worktree and a
+    worktree ID registered to another path, so a swapped ID or path changes
+    nothing. It is idempotent without `--sync`; a run with `--sync` always runs
+    sync. `--sync` needs the user's yes for that run (an approved dispatch
+    counts, harness section 2 and `CLAUDE.md`) because `commandmate sync`
+    affects every registered repository and resets every worktree's pin, so do
+    not run it while workers are active. `--dry-run` prints the plan without
+    changing anything. When it stops, fix the named item with
     `scripts/check-issue-worktree.sh <worktree>` as described next and rerun.
   - Running `scripts/check-issue-worktree.sh <worktree>` alone is read-only.
     Add `--commandmate <launcher> --worktree-id <id>` to also ask the

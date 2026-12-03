@@ -246,16 +246,25 @@ Approval is always written, never implied: the PM's dispatch brief says
    reports each Wave to the PM.
 
    **One-command preparation.** `scripts/prepare-issue-worktree.sh` does the
-   steps above in this fixed order: install the cargo config when it is missing
-   (refusing if `~/.cargo/config.toml` exists), optionally `commandmate sync`,
-   remove `claude`, `codex` and `antigravity` and require
-   `cliToolId == command-code` (rewriting the alias when the pin sticks),
-   install `cmate-worker-development` without `--git`, then run
-   `scripts/check-issue-worktree.sh` as the last step and exit with its status.
-   It is idempotent and refuses the primary base worktree (`develop` or a
-   directory named `commandagent-develop`). `--sync` is opt-in because sync
-   resets the pin while other workers may be running, and `--dry-run` prints
-   the ordered plan without calling the launcher or writing a file:
+   steps above in this fixed order. It first refuses the primary base worktree
+   and base ID (`commandagent-develop`), then requires the launcher's
+   `ls --json` to register `<id>` at the worktree's own path and refuses before
+   any change when the ID names another path or no worktree. It then installs
+   the cargo config when it is missing (refusing if `~/.cargo/config.toml`
+   exists), optionally runs `commandmate sync`, removes `claude`, `codex` and
+   `antigravity` and requires `cliToolId == command-code` (rewriting the alias
+   when the pin sticks), installs `cmate-worker-development` without `--git`,
+   then runs `scripts/check-issue-worktree.sh` as the last step and exits with
+   its status. It is idempotent without `--sync`; a run with `--sync` always
+   runs sync.
+
+   `--sync` is opt-in and needs the user's yes for that run (an approved
+   dispatch counts; section 2 and `CLAUDE.md`), and it is worth saying aloud
+   before running it: `commandmate sync` affects **every** registered
+   repository, not only this worktree, and resets every worktree's pin
+   (Kewton/CommandMate#2917), so do not run it while workers are active.
+   `--dry-run` prints the ordered plan without calling the launcher or writing
+   a file:
 
    ```bash
    scripts/prepare-issue-worktree.sh <worktree> --worktree-id <id> \
