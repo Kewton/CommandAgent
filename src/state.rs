@@ -8,6 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::tools::profile_tools::schema::SizeDetail;
+use crate::tools::profile_tools::schema::validate::TypeMismatch;
 
 pub(crate) mod tool_history;
 
@@ -94,12 +95,16 @@ impl MeasuredSize {
 /// One violation of a schema refusal, carried from the validator that made it to
 /// the tool message and the send-time assembly (Issue #1129). `size` is the typed
 /// count, limit, unit and floor flag; `path` is bounded data the model supplied.
+/// `types` is the expected and measured type of a `wrong_type` violation
+/// (Issue #1222): memory only, never the wire or the saved session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RefusalViolationWire", into = "RefusalViolationWire")]
 pub struct RefusalViolation {
     pub(crate) code: String,
     pub(crate) path: String,
     pub(crate) size: Option<MeasuredSize>,
+    /// The closed type names a `wrong_type` violation measured, never a value.
+    pub(crate) types: Option<TypeMismatch>,
     /// The path was cut at the path bound when this refusal was made, so the full
     /// text it came from is no longer known (Issue #1129 review). The send-time
     /// assembly treats it as unverifiable.
@@ -109,19 +114,23 @@ pub struct RefusalViolation {
 impl RefusalViolation {
     #[cfg(test)]
     pub(crate) fn new(code: &str, path: String, size: Option<MeasuredSize>) -> Self {
-        Self::with_path_state(code, path, size, false)
+        Self::with_types(code, path, size, false, None)
     }
 
-    pub(crate) fn with_path_state(
+    /// A violation that also carries the closed type names a `wrong_type` check
+    /// measured (Issue #1222). The types live only here in memory.
+    pub(crate) fn with_types(
         code: &str,
         path: String,
         size: Option<MeasuredSize>,
         path_truncated: bool,
+        types: Option<TypeMismatch>,
     ) -> Self {
         Self {
             code: code.to_string(),
             path,
             size,
+            types,
             path_truncated,
         }
     }
@@ -215,12 +224,14 @@ impl From<RefusalViolationWire> for RefusalViolation {
                 code,
                 path,
                 size,
+                types: None,
                 path_truncated,
             },
             RefusalViolationWire::Legacy((code, path, size)) => Self {
                 code,
                 path,
                 size,
+                types: None,
                 path_truncated: true,
             },
         }
@@ -661,6 +672,41 @@ mod tests {
         assert_eq!(refusal.stage, "received_native");
         assert!(refusal.violations[0].path_truncated);
         assert_eq!(refusal.violations[0].detail().unwrap().measured, 513);
+    }
+
+    /// Issue #1222: the typed names live in memory only. The rendered refusal, the
+    /// current four-element wire and the legacy three-element wire carry none, and
+    /// both wire forms load without them.
+    #[test]
+    fn a_typed_violation_keeps_its_types_in_memory_but_never_on_the_wire() {
+        use crate::tools::profile_tools::schema::validate::JsonType;
+
+        let types = Some(TypeMismatch {
+            expected: JsonType::String,
+            got: JsonType::Integer,
+        });
+        let violation =
+            RefusalViolation::with_types("wrong_type", "/mode".to_string(), None, false, types);
+        let diagnostic = RefusalDiagnostic::new("received_native", vec![violation.clone()]);
+        assert_eq!(
+            diagnostic.render(),
+            r#"{"stage":"received_native","violations":[{"code":"wrong_type","path":"/mode"}]}"#
+        );
+
+        // The current form is four elements and still has no type.
+        let wire = serde_json::to_string(&violation).unwrap();
+        assert_eq!(wire, r#"["wrong_type","/mode",null,false]"#);
+        let loaded: RefusalViolation = serde_json::from_str(&wire).unwrap();
+        assert!(loaded.types.is_none());
+
+        // The legacy form is three elements and loads without a type too.
+        let legacy: RefusalViolation =
+            serde_json::from_str(r#"["wrong_type","/mode",null]"#).unwrap();
+        assert!(legacy.types.is_none());
+        assert!(legacy.path_truncated);
+
+        // The in-memory violation keeps them, so the send-time rebuild can read them.
+        assert_eq!(violation.types, types);
     }
 
     #[test]
