@@ -115,6 +115,8 @@ pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
     "narration",
     "footer",
     "stream",
+    "stream_idle_timeout_secs",
+    "stream_total_timeout_secs",
     "prompt_layout",
     "plan_preset",
     "openrouter_provider",

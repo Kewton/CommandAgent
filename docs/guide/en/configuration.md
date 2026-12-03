@@ -22,7 +22,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `narration` | `--quiet` > preset > top-level key > `normal` |
 | `footer` | `--no-footer` or `--footer` > preset > top-level key > `on` |
 | `stream` | `--stream` > preset > top-level key > on for REPL, off for direct actions |
-| `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict` | CLI > preset > built-in/provider-dependent default |
+| `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict`, `stream_idle_timeout_secs`, `stream_total_timeout_secs` | CLI > preset > built-in/provider-dependent default |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` seconds |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
 | `api` | `--api` > preset > `chat_completions` (OpenAI and LM Studio) |
@@ -68,7 +68,7 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 26 current
+Select a preset with `--preset <name>`. A preset section accepts all 28 current
 keys below. String/enumeration values must be double-quoted; numeric values are
 unquoted integers.
 
@@ -95,6 +95,8 @@ unquoted integers.
 | `narration` | `"normal"` or `"quiet"` | `"normal"` |
 | `footer` | `"on"` or `"off"` | `"on"` |
 | `stream` | `"on"` or `"off"` | on for REPL, off otherwise |
+| `stream_idle_timeout_secs` | positive 64-bit integer; a streamed turn aborts when no SSE chunk arrives within this many seconds | unset: only the total cap applies |
+| `stream_total_timeout_secs` | positive 64-bit integer; the total wall-clock cap of a streamed turn | unset: `chat_timeout_secs` is the total |
 | `prompt_layout` | `"stable"` or `"legacy"` | top-level value, then `"legacy"` |
 | `plan_preset` | `"none"` or `"profile"` | top-level/computed planner value |
 | `openrouter_provider` | one-line inline table with only `only`, `order` (provider slug arrays), and `allow_fallbacks` (boolean), sent as the `provider` object by `openai-compatible` roles; for example with `api = "chat_completions"`, `{ only = ["open-inference/fp4"], allow_fallbacks = false }`; `{}` clears an inherited table (see [Providers](providers.md)) | no routing |
@@ -188,7 +190,7 @@ higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 25 accepted keys are the same as
+lower layer to be visited. Do not assume the 27 accepted keys are the same as
 the 11-key early-stop condition.
 
 ### Disabling thinking for the classifier

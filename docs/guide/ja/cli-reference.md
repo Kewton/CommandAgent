@@ -26,6 +26,9 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
 [構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
 `step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
+同様に非表示の `--stream-idle-timeout-secs <SECS>` と
+`--stream-total-timeout-secs <SECS>` は stream の手番だけを制限します（[stream の手番の期限](#stream-の手番の期限) を参照）。
+実在するフラグで preset からも設定できますが、公開フラグ数には数えません。
 
 ## フラグ一覧
 
@@ -158,6 +161,27 @@ context budget、timeout、profile、footer、stream などは `Config::from_cli
 | `chat_timeout_secs` | いずれかのプロバイダ役割が Ollama または LM Studio なら `600` 秒、両方がリモートなら `180` 秒 |
 | `chat_retries` | 最初の試行後に `1` 回再試行 |
 | `context_budget` | `65536` |
+
+### stream の手番の期限
+
+stream の手番（`--stream on` の SSE 経路と、transport が stream するすべての scope）
+は、idle（chunk の間）の期限と、それとは別の全体の上限で制限されます。どちらも
+既定では未設定なので、どちらも設定しないとき stream の手番も非 stream の手番も今までと
+同じに振る舞います。
+
+- `--stream-idle-timeout-secs <SECS>`（preset `stream_idle_timeout_secs`）：この秒数の
+  間 SSE chunk が届かなければ手番を中止します。token を出し続ける stream はこれに
+  達しません。
+- `--stream-total-timeout-secs <SECS>`（preset `stream_total_timeout_secs`）：stream の
+  手番の全体の上限。未設定のとき、idle の期限が設定されていても全体の上限は
+  `chat_timeout_secs` のままです。
+
+優先順位は `chat_timeout_secs` と同じです（CLI > preset）。#1142 と #1156 に従い、
+最初の chunk の後の期限は `… after partial output` の終端の打ち切りであり、送り直しません。
+どちらの期限が効いたかは、既存の `timeout_source` に `stream_idle` または `stream_total`
+として記録します。これらの期限は stream の手番だけを制限し、非 stream の手番は
+`chat_timeout_secs` の単一の上限のままです。`--doctor` は効いている idle の期限と
+全体の上限を、その出どころとともに表示します。
 
 ### 組み込みの既定モデルが無いとき
 

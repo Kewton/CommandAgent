@@ -243,6 +243,97 @@ apply, and authority in harness section 2 is unchanged.
   - `cargo mutants` always with an explicit `--timeout` (about 2x baseline) and
     `--jobs 1`; a memory-stopped mutant counts as a timeout, not as caught.
     Harness section 3a covers isolation.
+  - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
+    `sccache` is not installed and not required: a plain `cargo build` or
+    `cargo test` in a checkout without it stays zero-config and unchanged. The
+    user, not the worker, installs it and edits the machine config; a worker
+    only documents and reports it. A `rustc-wrapper` that names a missing
+    command fails every cargo run, so the wrapper is never baked into the
+    shared `/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml` template; it is
+    generated into each worktree at creation, only while it can work.
+    - **Opt-in conditions (defined here only; `docs/dev/perf-notes.md` points
+      to this bullet and does not restate them).** A worktree gets
+      `rustc-wrapper = "sccache"` when `command -v sccache` succeeds at
+      creation **and** `SCCACHE_WRAPPER` is not `off`. It is generated
+      wrapper-free when `command -v sccache` fails **or** `SCCACHE_WRAPPER=off`.
+      The generator removes any existing `rustc-wrapper` line first, so a
+      re-run can neither leave nor re-add a stale wrapper.
+    - Install `sccache` (`cargo install sccache` or a package manager) and
+      confirm `command -v sccache` succeeds.
+    - The user adds per-worktree generation to their own
+      `/Volumes/SSD_NX/tmp/heavy-lock/install-worktree-config`; that file is
+      outside the repository and the worker does not edit it. After the
+      existing `target-dir` insertion, insert the key inside the same
+      `[build]` table — never a second `[build]` header, which is a TOML
+      duplicate-table error:
+
+      ```bash
+      # Removing first makes a re-run idempotent and lets the opt-out leave
+      # no stale key behind.
+      sed -i '' '/^rustc-wrapper = /d' "$W/.cargo/config.toml"
+      if [ "${SCCACHE_WRAPPER:-on}" != "off" ] && command -v sccache >/dev/null 2>&1; then
+        sed -i '' '/^target-dir = /a\
+      rustc-wrapper = "sccache"' "$W/.cargo/config.toml"
+      fi
+      ```
+    - Bound the shared cache on the SSD so it never fills the internal disk.
+      These values are harmless when `sccache` is absent, so they may stay in
+      the shared template's `[env]` table:
+
+      ```toml
+      [env]
+      SCCACHE_DIR = "/Volumes/SSD_NX/tmp/sccache"
+      SCCACHE_CACHE_SIZE = "20G"
+      ```
+
+      Cargo applies `[env]` only to processes it starts. A server started by
+      hand from a shell that lacks these variables (or one that was already
+      running) keeps its own cache location and size, so do not rely on
+      `[env]` alone for a manual start (see the start procedure below).
+    - `CARGO_INCREMENTAL` interaction: `sccache` does not cache incrementally
+      compiled crates, and an explicit `CARGO_INCREMENTAL=1` can make the
+      current `sccache` wrapper fail. Keep the shared config's
+      `incremental = false` (or export `CARGO_INCREMENTAL=0`) for every
+      cacheable build.
+    - `cargo-zigbuild` compatibility: `rustc-wrapper` lives in the same
+      `[build]` table, so
+      `cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu`
+      runs through the wrapper too. Run it once and confirm
+      `sccache --show-stats` counts the new compilations without a wrapper
+      conflict.
+    - Start the server with the cache settings in its own environment. When
+      starting it by hand, pass both variables and stop any server that is
+      already running first, because a running server keeps its original cache
+      location and size:
+
+      ```bash
+      sccache --stop-server 2>/dev/null || true
+      SCCACHE_DIR=/Volumes/SSD_NX/tmp/sccache \
+        SCCACHE_CACHE_SIZE=20G sccache --start-server
+      sccache --show-stats   # check Cache location and Max cache size
+      ```
+
+      Alternatively, do not pre-start the server and let the first cargo
+      invocation launch it through `rustc-wrapper`, where the `[env]` table
+      applies. A `SCCACHE_DIR` already exported in the parent shell overrides
+      the `[env]` value, so unset it or make it match. `sccache --show-stats`
+      must show `Cache location` under `/Volumes/SSD_NX/tmp/sccache` and
+      `Max cache size` at 20 GiB; otherwise the wrong server is running.
+    - Disable the wrapper on an existing worktree by regenerating its config
+      with the opt-out, which removes the key for this generation:
+      `SCCACHE_WRAPPER=off install-worktree-config <worktree>`. Then confirm
+      `scripts/check-issue-worktree.sh <worktree>` reports
+      `rustc-wrapper: not configured`. The opt-out is **per invocation**: a
+      later regeneration without `SCCACHE_WRAPPER=off` adds the wrapper again,
+      so pass it on every regeneration that should stay wrapper-free (or
+      export it for the whole session). Do not add a second `[build]` header
+      to remove it.
+    - `scripts/check-issue-worktree.sh <worktree>` reports the configured
+      wrapper on stderr: `<name> (found|not found)`. A bare command name is
+      resolved through `PATH`; a value that contains a path separator is
+      resolved relative to the worktree root (the parent of the `.cargo`
+      directory), as Cargo resolves config-relative paths. The report is
+      informational and never changes the check's exit code.
 - When testing a mutant in a copy of the tree, run cargo from inside the copy,
   never with `--manifest-path` from the worktree (#976, 2026-11-06).
 - Docker: remove each check image after its run and prune the build cache

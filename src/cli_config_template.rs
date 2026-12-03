@@ -25,6 +25,8 @@ profile = "generic"
 narration = "normal"
 footer = "on"
 stream = "on"
+stream_idle_timeout_secs = 30
+stream_total_timeout_secs = 900
 prompt_layout = "legacy"
 plan_preset = "none"
 "#;

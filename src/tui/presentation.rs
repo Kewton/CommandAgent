@@ -1661,6 +1661,7 @@ mod tests {
             narration: "preset:local".to_string(),
             footer: "preset:local".to_string(),
             stream: "default:repl".to_string(),
+            stream_timeouts: crate::config::stream_timeouts::Resolved::default(),
             compatible_reasoning_replay: crate::config::compatible_reasoning_replay::Resolved {
                 enabled: true,
                 source: "preset:local".to_string(),

@@ -471,6 +471,48 @@ fn add_resolved_configuration_checks(checks: &mut Vec<DoctorCheck>, config: &Con
         checks.push(check);
     }
     checks.push(openrouter_routing::routing_check(config));
+    if let Some(check) = stream_timeouts_check(config) {
+        checks.push(check);
+    }
+}
+
+/// Issue #1192: the effective idle deadline and total cap of a streamed turn,
+/// with the source of each. Reported only when at least one is set, so a
+/// configuration that names neither keeps its prior `--doctor` output byte for
+/// byte (the same rule `num_predict` and `compatible_reasoning_replay` follow).
+fn stream_timeouts_check(config: &Config) -> Option<DoctorCheck> {
+    let resolved = &config.field_sources.stream_timeouts;
+    if !resolved.is_configured() {
+        return None;
+    }
+    let idle = match (resolved.idle_secs(), resolved.idle_source()) {
+        (Some(secs), Some(source)) => format!("{secs}s (source={source})"),
+        _ => "unset".to_string(),
+    };
+    // An unset total falls back to `chat_timeout_secs`, whose own source is the
+    // effective one; say so rather than reporting a bare number.
+    let total = match (resolved.total_secs(), resolved.total_source()) {
+        (Some(secs), Some(source)) => format!("{secs}s (source={source})"),
+        _ => format!(
+            "{}s (source={}; from chat_timeout_secs)",
+            config.chat_timeout_secs, config.chat_timeout_source
+        ),
+    };
+    Some(DoctorCheck::new(
+        "config.stream_timeouts",
+        "configuration",
+        "Stream deadlines",
+        CheckStatus::Pass,
+        format!("idle {idle}; total {total}"),
+        None,
+        json!({
+            "idle_secs": resolved.idle_secs(),
+            "idle_source": resolved.idle_source(),
+            "total_secs": resolved.effective_total_secs(config.chat_timeout_secs),
+            "total_source": resolved.total_source().unwrap_or(config.chat_timeout_source.as_str()),
+            "total_from_chat_timeout": resolved.total_secs().is_none(),
+        }),
+    ))
 }
 
 /// `compatible_reasoning_replay`: whether reasoning replay actually applies and
@@ -1871,6 +1913,43 @@ mod tests {
         assert!(check.message.contains("enabled"), "{}", check.message);
         assert!(
             check.message.contains("preset:thinking"),
+            "{}",
+            check.message
+        );
+    }
+
+    #[test]
+    fn stream_timeouts_check_is_absent_when_unset_and_reports_the_fallback_total() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
+        std::fs::write(
+            dir.path().join(".commandagent/config.toml"),
+            "[preset.streaming]\nstream_idle_timeout_secs = 5\n",
+        )
+        .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let state_dir = dir.path().join("state").to_string_lossy().into_owned();
+        let base = ["commandagent", "--cwd", &cwd, "--state-dir", &state_dir];
+
+        // Unset: no check, so a prior `--doctor` output is unchanged.
+        let unset = Config::from_cli(<Cli as clap::Parser>::parse_from(base)).unwrap();
+        assert!(stream_timeouts_check(&unset).is_none());
+
+        let cli =
+            <Cli as clap::Parser>::parse_from(base.into_iter().chain(["--preset", "streaming"]));
+        let config = Config::from_cli(cli).unwrap();
+        let check = stream_timeouts_check(&config).expect("a stream-deadline check");
+        assert_eq!(check.id, "config.stream_timeouts");
+        assert_eq!(check.details["idle_secs"], 5);
+        assert_eq!(check.details["idle_source"], "preset:streaming");
+        assert_eq!(check.details["total_from_chat_timeout"], true);
+        assert_eq!(
+            check.details["total_secs"], config.chat_timeout_secs,
+            "an unset total reports the chat cap"
+        );
+        assert!(check.message.contains("idle 5s"), "{}", check.message);
+        assert!(
+            check.message.contains("from chat_timeout_secs"),
             "{}",
             check.message
         );
