@@ -541,73 +541,6 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
     }
 
     const P2_CHILD_ENV: &str = "STAGE_WALL_CLOCK_P2_CHILD";
-    const VERIFY_CHILD_ENV: &str = "STAGE_WALL_CLOCK_VERIFY_CHILD";
-
-    /// Not a test by itself: the parent starts this in a child process so the
-    /// process outlives the stopped run and a late verification event would be
-    /// visible. The verification's own child and thread must leave none.
-    #[test]
-    fn verify_child() {
-        let Some(_marker) = std::env::var_os(VERIFY_CHILD_ENV) else {
-            return;
-        };
-        let root = PathBuf::from(std::env::var_os("V_ROOT").expect("V_ROOT"));
-        let evidence = PathBuf::from(std::env::var_os("V_EVIDENCE").expect("V_EVIDENCE"));
-        let extension = PathBuf::from(std::env::var_os("V_EXTENSION").expect("V_EXTENSION"));
-        let contract = PathBuf::from(std::env::var_os("V_CONTRACT").expect("V_CONTRACT"));
-        let url = std::env::var("V_URL").expect("V_URL");
-        commandagent::planner::extension_profiles::register(&extension).unwrap();
-        let tmp = evidence.join("sandbox/run");
-        std::fs::create_dir_all(&tmp).unwrap();
-        install_for_test(
-            SandboxMode::Auto,
-            SandboxPolicy::new(&root, &tmp),
-            SandboxAvailability::Available,
-        );
-        let mut config = in_process_config(&root, &evidence, &url);
-        config.completion_contract_path = Some(contract);
-        use std::os::unix::process::CommandExt as _;
-        let mut bystander = std::process::Command::new("sleep")
-            .arg("10")
-            .process_group(0)
-            .spawn()
-            .expect("a bystander child");
-        {
-            let mut client = client_from_config(&config, false).unwrap();
-            let _ = run_session_with_outcome_with_ui(
-                client.as_mut(),
-                &mut SessionSnapshot::new(),
-                PROMPT,
-                &[],
-                &config,
-                &NOOP_UI,
-            );
-        }
-        reset_for_test();
-        std::thread::sleep(Duration::from_millis(2000));
-        let survived = bystander.try_wait().expect("try_wait").is_none();
-        let _ = bystander.kill();
-        let _ = bystander.wait();
-        assert!(survived, "a pre-existing child was killed");
-        let events = std::fs::read_to_string(evidence.join("events.jsonl")).unwrap_or_default();
-        let events = events
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect::<Vec<_>>();
-        let stop = events
-            .iter()
-            .position(|event| {
-                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
-            })
-            .unwrap_or_else(|| panic!("no wall-clock stop"));
-        assert!(
-            !events[stop + 1..]
-                .iter()
-                .any(|event| event["event"] == "completion_verify"),
-            "a verify event after the stop: {:?}",
-            &events[stop + 1..]
-        );
-    }
 
     /// Not a test by itself: the parent starts this in a child process so the
     /// environment (and the cap) is set without touching this process, while two
@@ -814,10 +747,11 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         assert!(stop["elapsed_ms"].is_number(), "{stop}");
     }
 
-    /// P1: a provider wait stopped by the clock is a wall-clock stop, not a
-    /// user-aborted turn, and the user-abort record keeps its own meaning.
+    /// The cap is judged after the provider turn: the same 1450 ms cap and
+    /// 1750 ms response finish, then the run stops at the boundary instead of
+    /// succeeding. The wait itself is left alone (Issue #1226).
     #[test]
-    fn a_provider_wait_cut_by_the_clock_is_not_an_aborted_turn() {
+    fn a_provider_wait_past_the_cap_ends_with_the_wall_clock_stop() {
         let _serial = serial();
         let fixture = Fixture::new(true);
         fixture.write_three_tools();
@@ -834,39 +768,37 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         let output = run_binary(&fixture, &http.url, PROFILE, Some("1450"), &[], true);
         http.finish();
         assert!(!output.status.success(), "the cap must stop the run");
-        let stop = fixture.wall_clock_stop();
-        assert_eq!(stop["bound"], "per_stage", "{stop}");
         let events = fixture.events();
         assert!(
-            !events
+            events
                 .iter()
-                .any(|event| event["event"] == "provider_turn_aborted_by_user"),
-            "{events:?}"
+                .any(|event| event["event"] == "provider_response"),
+            "the provider turn has to finish before the boundary check: {events:?}"
         );
+        let stop = fixture.wall_clock_stop();
+        assert_eq!(stop["bound"], "per_stage", "{stop}");
         assert!(
-            !events.iter().any(|event| event["aborted_by_user"] == true),
-            "{events:?}"
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|event| event["finish_reason"] == "aborted_by_user"),
-            "{events:?}"
+            stop["dominant_time_sink"]
+                .as_str()
+                .unwrap_or("")
+                .contains("provider"),
+            "{stop}"
         );
     }
 
-    /// P1: a completion-contract verify that waits past the cap must not return
-    /// success; the verify wait gets the remaining time and the completion path
-    /// is checked before it is returned.
+    /// The cap is judged after the verification: the same 1600 ms cap and
+    /// 5.2 s verify finish, then the run stops at the boundary instead of
+    /// recording completion_contract_satisfied. The wait itself is left alone
+    /// (Issue #1226).
     #[test]
-    fn a_slow_contract_verify_does_not_succeed_past_the_cap() {
+    fn a_slow_contract_verify_finishes_then_ends_with_the_wall_clock_stop() {
         let _serial = serial();
         let fixture = Fixture::new(true);
         fixture.write_three_tools();
         std::fs::write(fixture.root.join("notes.txt"), "the notes\n").unwrap();
         std::fs::write(
             fixture.root.join("verify_slow.py"),
-            "import time\ntime.sleep(3.0)\n",
+            "import time\ntime.sleep(5.2)\n",
         )
         .unwrap();
         let contract = fixture.root.join("contract.json");
@@ -908,26 +840,29 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         );
         assert!(error.contains("step_wall_clock_exhausted"), "{error}");
         assert!(!error.contains("completion_contract_satisfied"), "{error}");
-        let stop = fixture.wall_clock_stop();
-        assert_eq!(stop["bound"], "per_stage", "{stop}");
-        assert!(
-            stop["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 5200,
-            "the verify wait has to be cut, not waited out: {stop}"
-        );
-        std::thread::sleep(Duration::from_millis(500));
         let events = fixture.events();
-        let stop_index = events
+        let verify = events
+            .iter()
+            .position(|event| event["event"] == "completion_verify")
+            .unwrap_or_else(|| panic!("the verify has to finish: {events:?}"));
+        let stop = events
             .iter()
             .position(|event| {
                 event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
             })
-            .expect("the wall-clock stop");
+            .unwrap_or_else(|| panic!("no wall-clock stop: {events:?}"));
+        assert_eq!(events[stop]["bound"], "per_stage", "{events:?}");
         assert!(
-            !events[stop_index + 1..]
-                .iter()
-                .any(|event| event["event"] == "completion_verify"),
-            "a verify event after the stop: {:?}",
-            &events[stop_index + 1..]
+            events[stop]["dominant_time_sink"]
+                .as_str()
+                .unwrap_or("")
+                .contains("verify"),
+            "{:?}",
+            events[stop]
+        );
+        assert!(
+            verify < stop,
+            "completion_verify after the stop: {events:?}"
         );
     }
 
@@ -974,81 +909,9 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         );
     }
 
-    /// P2: a verification stopped at the deadline leaves no event after the
-    /// wall-clock stop. The child process outlives the run, so a late verify
-    /// thread would be visible.
-    #[test]
-    fn a_verify_timeout_leaves_no_event_after_the_stop() {
-        let _serial = serial();
-        let fixture = Fixture::new(true);
-        fixture.write_three_tools();
-        std::fs::write(fixture.root.join("notes.txt"), "the notes\n").unwrap();
-        std::fs::write(
-            fixture.root.join("verify_slow.py"),
-            "import time\ntime.sleep(3.0)\n",
-        )
-        .unwrap();
-        let contract = fixture.root.join("contract.json");
-        std::fs::write(
-            &contract,
-            r#"{"verify_commands":["python3 verify_slow.py"]}"#,
-        )
-        .unwrap();
-        for directory in ["home", "state-home", "tmp"] {
-            std::fs::create_dir_all(fixture.evidence.join(directory)).unwrap();
-        }
-        let responder: Responder = Arc::new(|index, body| match index {
-            1 => {
-                std::thread::sleep(Duration::from_millis(100));
-                tool_reply(UPPER_TOOL, "good", "initial")
-            }
-            2 => {
-                std::thread::sleep(Duration::from_millis(100));
-                tool_reply(LOWER_TOOL, "good", &downstream_revision(body))
-            }
-            3 => {
-                std::thread::sleep(Duration::from_millis(100));
-                tool_reply(THIRD_TOOL, "good", &downstream_revision(body))
-            }
-            _ => text_reply("done"),
-        });
-        let http = FakeHttp::start(responder);
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "with_the_strict_isolation::verify_child",
-                "--test-threads=1",
-            ])
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
-            )
-            .env("HOME", fixture.evidence.join("home"))
-            .env("XDG_STATE_HOME", fixture.evidence.join("state-home"))
-            .env("TMPDIR", fixture.evidence.join("tmp"))
-            .env(REGISTRY_ENV, &fixture.registry)
-            .env(CAP_ENV, "1600")
-            .env(VERIFY_CHILD_ENV, "1")
-            .env("V_ROOT", &fixture.root)
-            .env("V_EVIDENCE", &fixture.evidence)
-            .env("V_EXTENSION", &fixture.extension_root)
-            .env("V_CONTRACT", &contract)
-            .env("V_URL", &http.url)
-            .output()
-            .expect("run the verify child");
-        http.finish();
-        assert!(
-            child.status.success(),
-            "child failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
-        );
-    }
-
     /// P1: a final response that arrives past the stage allowance must not be a
-    /// success. The provider wait is cut by the remaining stage time and the
-    /// completion is checked again before it is returned.
+    /// success. The response is allowed to finish, then the boundary check
+    /// stops the run instead of returning it; the wait is not cut (Issue #1226).
     #[test]
     fn a_final_response_past_the_stage_cap_does_not_succeed() {
         let _serial = serial();

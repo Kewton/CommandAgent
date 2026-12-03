@@ -29,7 +29,9 @@ use crate::tui::{InteractionUi, NOOP_UI};
 
 use super::build_verifier::{BuildVerifierLifecycleObservation, BuildVerifierStatus};
 use super::compact::compact_and_record;
-use super::completion::{CompletionContract, target_implementation_files};
+use super::completion::{
+    CompletionContract, format_verify_feedback_with_contract, target_implementation_files,
+};
 use super::completion_obligation_review::CompletionObligationReview;
 use super::dependency_setup::{self, NodeDependencySetupAuthority, NodeDependencySetupStatus};
 use super::edit_anchor_recovery::{
@@ -40,12 +42,17 @@ use super::execution_progress::{ExecutionProgress, ExecutionProgressTracker};
 use super::import_scan::{format_missing_import_feedback, scan_relative_imports};
 use super::post_write_completion::PostWriteCompletionTracker;
 use super::prompt::{ToolPromptMode, build_guided_request_messages};
-use super::reachability::RepairReachability;
+use super::reachability::{
+    RepairReachability, assess_repair_reachability_at_root, reachability_failure_kind,
+    reachability_recovery_reason,
+};
 use super::repair_pressure::{
     NO_PROGRESS_FEEDBACK_LIMIT, NO_PROGRESS_STAGNATION_REASON, PressureInputs, PressureLevel,
     PressureState, PressureTerminalReason, READ_ONLY_STAGNATION_REASON, transition,
 };
-use super::repair_progress::{RepairProgressVerdict, VerificationSignature};
+use super::repair_progress::{
+    RepairProgressVerdict, VerificationSignature, classify_repair_progress,
+};
 use super::requirement_plan::RequirementPlan;
 
 mod after_tool_completion;
@@ -78,9 +85,12 @@ use implementation_completion::ImplementationCompletion;
 use short_circuit::{ShortCircuitContext, maybe_short_circuit_satisfied_step};
 #[path = "loop_run/state.rs"]
 mod state;
-use super::repair_target::{RepairFollowThrough, RepairTarget};
+use super::repair_target::{
+    RepairFollowThrough, RepairTarget, classify_repair_follow_through, classify_repair_target,
+};
 use super::stagnation_carryover::{self, EscalationCarryoverHandle};
 use super::stagnation_escalation::{ReadOnlyToolRejectionContext, WriteRequiredState};
+use super::verifier_bootstrap;
 use context::provider_call_scope_for_options;
 pub(crate) use context::{
     ActionNoToolPolicy, CompletionContractPathMerge, CompletionContractVerification,
@@ -159,15 +169,6 @@ fn dominant_time_sink_text(sinks: &[TimeSink]) -> String {
             )
         })
         .unwrap_or_else(|| "no timed command/provider recorded".to_string())
-}
-
-fn stop_structured(
-    step_wall_clock: &stage_wall_clock::StageWallClock,
-    config: &Config,
-    options: &RunSessionOptions,
-    time_sinks: &[TimeSink],
-) -> anyhow::Result<()> {
-    step_wall_clock.stop_if_structured_exhausted(Instant::now(), config, options, time_sinks)
 }
 
 fn command_timeout_similarity_key(message: &str) -> String {
@@ -584,6 +585,7 @@ fn run_session_planned(
             changed_paths: &changed_paths,
         },
     )? {
+        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         return Ok(outcome);
     }
     session
@@ -611,6 +613,7 @@ fn run_session_planned(
                 },
             )?
         {
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             outcome.iterations = iteration;
             outcome.tool_calls = tool_call_count;
             return Ok(outcome);
@@ -729,7 +732,6 @@ fn run_session_planned(
         let label = format!("{} {}", client.label(), config.model);
         let call_scope = provider_call_scope_for_options(&options, pending_feedback.as_deref());
         let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
-        let provider_config = step_wall_clock.provider_config(config, Instant::now());
         let mut turn_events =
             eval_events::provider_turn::ExecutionTelemetry::new(config.eval_events_path.as_deref());
         let chat_outcome = {
@@ -738,7 +740,7 @@ fn run_session_planned(
             let mut outcome = budget_closing.chat_with_cancel_and_stream(
                 &mut watch,
                 shared,
-                &provider_config,
+                config,
                 provider_call::ProviderChatRequest {
                     scope: call_scope,
                     model: &config.model,
@@ -765,7 +767,7 @@ fn run_session_planned(
         };
         step_wall_clock.record_sink(provider_stage.as_deref(), provider_sink.clone());
         record_time_sink(&mut time_sinks, provider_sink);
-        stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         // Issue #1192: the stream deadlines (idle / total) are decided in the
         // stream_deadline leaf; the loop only wires the settlement in. With no
         // stream deadline in force `timeout_cap_secs` is the chat cap and
@@ -988,6 +990,7 @@ fn run_session_planned(
                     missing = missing_paths(&config.workspace_root, &required_paths);
                     if missing.is_empty() {
                         session.messages.pop();
+                        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                         return Ok(stop_for_required_artifacts_satisfied(
                             config,
                             &required_paths,
@@ -1020,6 +1023,7 @@ fn run_session_planned(
                 )? {
                     missing = missing_paths(&config.workspace_root, &required_paths);
                     if missing.is_empty() {
+                        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                         return Ok(stop_for_required_artifacts_satisfied(
                             config,
                             &required_paths,
@@ -1214,6 +1218,7 @@ fn run_session_planned(
                         continue;
                     }
                     VerifyRepairNoEditOutcome::ObservationIncomplete(observation) => {
+                        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                         return Ok(RunSessionOutcome {
                             final_text: reply.content,
                             stop_reason: RunStopReason::CompletionContractObservedIncomplete,
@@ -1230,9 +1235,9 @@ fn run_session_planned(
                         });
                     }
                 }
-                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
-                let contract_outcome = stage_wall_clock::verify_with_clock(
-                    &step_wall_clock,
+                step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+                let verify_started = Instant::now();
+                let contract_outcome = verify_completion_contract_with_enforcement(
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
                     contract,
@@ -1246,11 +1251,10 @@ fn run_session_planned(
                     true,
                     options.dependency_setup_authority,
                     config.offline,
-                    config,
                     &options,
-                    &time_sinks,
                 )?;
-                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+                step_wall_clock.record_verify_sink(verify_started, &mut time_sinks);
+                step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                 match map_contract_outcome(
                     ContractSite::AssistantFinal {
                         reply_text: reply.content,
@@ -1312,7 +1316,7 @@ fn run_session_planned(
                 pending_feedback = Some(feedback.to_string());
                 continue;
             }
-            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             return Ok(RunSessionOutcome {
                 final_text: reply.content,
                 stop_reason: RunStopReason::AssistantFinal,
@@ -1633,10 +1637,7 @@ fn run_session_planned(
                             options.dependency_setup_authority,
                             context.offline,
                             config.eval_events_path.as_deref(),
-                            || {
-                                ui.interrupted()
-                                    || step_wall_clock.structured_expired(Instant::now())
-                            },
+                            || ui.interrupted(),
                             || ui.force_interrupted(),
                         )
                     })
@@ -1646,20 +1647,21 @@ fn run_session_planned(
                         &call.name,
                         &call.arguments,
                         &context,
-                        || ui.interrupted() || step_wall_clock.structured_expired(Instant::now()),
+                        || ui.interrupted(),
                         || ui.force_interrupted(),
                     )
                 }
             };
+            let tool_stage = step_wall_clock.current_stage_id().map(str::to_string);
             step_wall_clock.record_sink(
-                provider_stage.as_deref(),
+                tool_stage.as_deref(),
                 TimeSink {
                     kind: "tool",
                     label: call.name.clone(),
                     duration_ms: tool_started.elapsed().as_millis(),
                 },
             );
-            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
             let result = match result {
                 Ok(result) => {
@@ -1996,7 +1998,7 @@ fn run_session_planned(
                 pending_feedback = Some(feedback.to_string());
                 continue;
             }
-            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({
@@ -2133,7 +2135,7 @@ fn run_session_planned(
             )
             && !implementation_completion.stage_holds_tool_only_completion()
         {
-            stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({
@@ -2203,6 +2205,7 @@ fn run_session_planned(
                             continue;
                         }
                         VerifyRepairNoEditOutcome::ObservationIncomplete(observation) => {
+                            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                             return Ok(RunSessionOutcome {
                                 final_text: format!(
                                     "completion contract observed incomplete: {}",
@@ -2223,9 +2226,9 @@ fn run_session_planned(
                         }
                     }
                 }
-                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
-                let contract_outcome = stage_wall_clock::verify_with_clock(
-                    &step_wall_clock,
+                step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+                let verify_started = Instant::now();
+                let contract_outcome = verify_completion_contract_with_enforcement(
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
                     contract,
@@ -2239,11 +2242,10 @@ fn run_session_planned(
                     batch_had_edit,
                     options.dependency_setup_authority,
                     config.offline,
-                    config,
                     &options,
-                    &time_sinks,
                 )?;
-                stop_structured(&step_wall_clock, config, &options, &time_sinks)?;
+                step_wall_clock.record_verify_sink(verify_started, &mut time_sinks);
+                step_wall_clock.stop_structured(config, &options, &time_sinks)?;
                 match map_contract_outcome(
                     ContractSite::AfterToolBatch,
                     contract_outcome,
@@ -2999,23 +3001,356 @@ fn verify_completion_contract_with_enforcement(
     offline: bool,
     options: &RunSessionOptions,
 ) -> anyhow::Result<ContractVerificationOutcome> {
-    stage_wall_clock::verify_completion_contract_with_enforcement_cancellable(
-        root,
-        eval_events_path,
-        contract,
-        goal,
-        verify_attempts,
-        previous_signature,
-        previous_target,
-        changed_paths_before,
-        changed_paths_after,
-        repair_turn_changed_paths,
-        had_edit,
+    *verify_attempts += 1;
+    let (report, build_verifier_lifecycles) = contract
+        .verify_with_goal_observed_with_setup_authority(root, goal, setup_authority, offline);
+    let build_verifier_observations = build_verifier_lifecycles
+        .iter()
+        .map(|lifecycle| lifecycle.final_observation().clone())
+        .collect::<Vec<_>>();
+    let runtime_acceptance = contract.runtime_acceptance_report(root);
+    let ok = report.is_pass();
+    let (signature, verdict) = classify_repair_progress(previous_signature, &report, had_edit);
+    let repair_target = classify_repair_target(&report);
+    let repair_follow_through = previous_target
+        .map(|target| classify_repair_follow_through(target, repair_turn_changed_paths));
+    let repair_follow_through_label = repair_follow_through
+        .map(RepairFollowThrough::as_str)
+        .unwrap_or("");
+    let repair_failure_kind = repair_follow_through
+        .and_then(RepairFollowThrough::failure_kind)
+        .unwrap_or("");
+    let repair_target_followed = repair_follow_through.map(RepairFollowThrough::followed);
+    let previous_repair_target = previous_target.map(RepairTarget::as_str).unwrap_or("");
+    let build_verifier_required = build_verifier_lifecycles
+        .iter()
+        .any(|lifecycle| lifecycle.requirement.required_for_completion);
+    let build_verifier_attempted = build_verifier_lifecycles.iter().any(|lifecycle| {
+        lifecycle.before_setup.attempted
+            || lifecycle
+                .after_setup
+                .as_ref()
+                .is_some_and(|observation| observation.attempted)
+            || lifecycle
+                .setup
+                .as_ref()
+                .is_some_and(|setup| setup.attempted)
+    });
+    let build_verifier_statuses = build_verifier_observations
+        .iter()
+        .map(|observation| format!("{}:{}", observation.command, observation.status_str()))
+        .collect::<Vec<_>>();
+    let dependency_setup_status = dependency_setup_status(&build_verifier_lifecycles);
+    let verifier_bootstrap_state = verifier_bootstrap::state_from_lifecycles(
+        build_verifier_required,
+        &build_verifier_lifecycles,
+    );
+    let reachability = assess_repair_reachability_at_root(
+        Some(root),
+        &report,
+        Some(contract),
         setup_authority,
         offline,
-        options,
-        None,
-    )
+    );
+    eval_events::emit(
+        eval_events_path,
+        json!({
+            "event": "completion_verify",
+            "ok": ok,
+            "attempt": *verify_attempts,
+            "repair_cap": contract.verify_repair_cap,
+            "contract_enforcement": options.contract_enforcement_label(),
+            "session_scope": options.scope.as_str(),
+            "step_kind": options.step_kind.map(RunSessionStepKind::as_str).unwrap_or(""),
+            "phase_scope": options.phase_scope.as_deref().unwrap_or(""),
+            "missing_paths": report.missing_paths.clone(),
+            "command_failures": report.command_failures.len(),
+            "verifier_command_false_negatives": report.verifier_command_false_negatives.clone(),
+            "dependency_missing": report.dependency_missing.clone(),
+            "compile_errors": report.compile_errors.clone(),
+            "profile": contract.profile.as_deref().unwrap_or(""),
+            "profile_failures": report.profile_failures.clone(),
+            "required_capabilities": contract.required_capabilities.clone(),
+            "required_evidence": contract.required_evidence.clone(),
+            "required_obligations": contract.required_obligations.clone(),
+            "missing_capabilities": runtime_acceptance.missing_capabilities.clone(),
+            "missing_evidence": runtime_acceptance.missing_evidence.clone(),
+            "missing_obligations": runtime_acceptance.missing_obligations.clone(),
+            "weak_evidence": runtime_acceptance.weak_evidence.clone(),
+            "evidence_tiers": runtime_acceptance.evidence_tiers.clone(),
+            "artifact_obligations": runtime_acceptance.artifact_obligations.clone(),
+            "capability_evidence_bindings": runtime_acceptance.capability_evidence_bindings.clone(),
+            "obligation_repair_targets": runtime_acceptance.obligation_repair_targets.clone(),
+            "inconclusive_reasons": runtime_acceptance.inconclusive_reasons.clone(),
+            "browser_readiness_status": runtime_acceptance.browser_readiness_status.clone(),
+            "browser_readiness_evidence_path": runtime_acceptance.browser_readiness_evidence_path.clone(),
+            "interaction_evidence_status": runtime_acceptance.interaction_evidence_status.clone(),
+            "interaction_evidence_path": runtime_acceptance.interaction_evidence_path.clone(),
+            "runtime_acceptance_passed": runtime_acceptance.passed,
+            "runtime_acceptance_inconclusive": runtime_acceptance.inconclusive,
+            "runtime_acceptance_primary_reason": eval_events::body_snippet(&runtime_acceptance.primary_reason),
+            "deferred_verify_requirements": contract.deferred_status_summary(root, goal),
+            "build_verifier_required": build_verifier_required,
+            "build_verifier_attempted": build_verifier_attempted,
+            "build_verifier_statuses": build_verifier_statuses,
+            "build_verifier_observations": build_verifier_observations.clone(),
+            "build_verifier_lifecycle": build_verifier_lifecycles.clone(),
+            "dependency_setup_status": dependency_setup_status,
+            "dependency_setup_authority": setup_authority.as_str(),
+            "verifier_bootstrap_state": verifier_bootstrap_state.as_str(),
+            "repair_reachable": reachability.reachable,
+            "reachable": reachability.reachable,
+            "viable_actions": reachability_action_labels(&reachability),
+            "blocked_requirements": reachability.blocked_requirements.clone(),
+            "repair_target": repair_target.as_str(),
+            "primary_reason": eval_events::body_snippet(&report.primary_reason()),
+            "failure_signature": signature.label(),
+            "repair_progress": verdict.as_str(),
+        }),
+    );
+    if previous_target.is_some() {
+        eval_events::emit(
+            eval_events_path,
+            json!({
+                "event": "step_verify_repair",
+                "mode": "minimal-loop",
+                "attempt": *verify_attempts,
+                "ok": ok,
+                "repair_target": repair_target.as_str(),
+                "previous_repair_target": previous_repair_target,
+                "repair_target_followed": repair_target_followed,
+                "target_relation": repair_follow_through_label,
+                "repair_follow_through": repair_follow_through_label,
+                "failure_kind": repair_failure_kind,
+                "changed_paths_before": changed_paths_before,
+                "changed_paths_after": changed_paths_after,
+                "repair_turn_changed_paths": repair_turn_changed_paths,
+                "allowed_action": previous_target.map(RepairTarget::allowed_action).unwrap_or(""),
+                "primary_reason": eval_events::body_snippet(&report.primary_reason()),
+            }),
+        );
+    }
+    for lifecycle in &build_verifier_lifecycles {
+        super::build_verifier::emit_dependency_build_lifecycle(
+            eval_events_path,
+            "minimal-loop",
+            None,
+            lifecycle,
+        );
+    }
+    if ok {
+        return Ok(ContractVerificationOutcome::Satisfied);
+    }
+    if !reachability.reachable {
+        let failure_kind = reachability_failure_kind(&reachability).to_string();
+        let recovery_reason = reachability_recovery_reason(&reachability);
+        if options.contract_enforcement == ContractEnforcement::Observe {
+            let observation = ContractObservation::from_report(&report, &runtime_acceptance);
+            emit_contract_observation_incomplete(
+                eval_events_path,
+                options,
+                contract,
+                &observation,
+                *verify_attempts,
+                "repair_unreachable",
+                &reachability.blocked_requirements,
+            );
+            return Ok(ContractVerificationOutcome::ObservationIncomplete(
+                observation,
+            ));
+        }
+        let recovery_paths = save_minimal_recovery_handoff(
+            root,
+            eval_events_path,
+            contract,
+            goal,
+            &failure_kind,
+            &recovery_reason,
+            &report,
+            changed_paths_after,
+            repair_target,
+        );
+        eval_events::emit(
+            eval_events_path,
+            json!({
+                "event": "repair_unreachable",
+                "mode": "minimal-loop",
+                "reason": failure_kind,
+                "blocked_requirements": reachability.blocked_requirements.clone(),
+                "viable_actions": reachability_action_labels(&reachability),
+                "repair_target": repair_target.as_str(),
+                "primary_reason": eval_events::body_snippet(&recovery_reason),
+                "recovery_prompt_path": recovery_paths
+                    .as_ref()
+                    .map(|paths| paths.prompt_path.clone())
+                    .unwrap_or_default(),
+                "recovery_ultra_plan_path": recovery_paths
+                    .as_ref()
+                    .map(|paths| paths.yaml_path.clone())
+                    .unwrap_or_default(),
+                "recovery_yaml_missing": recovery_paths.is_none(),
+            }),
+        );
+        eval_events::emit(
+            eval_events_path,
+            json!({
+                "event": "loop_stop",
+                "reason": failure_kind,
+                "verify_attempts": *verify_attempts,
+                "primary_reason": eval_events::body_snippet(&recovery_reason),
+                "repair_target": repair_target.as_str(),
+                "repair_reachable": false,
+                "blocked_requirements": reachability.blocked_requirements.clone(),
+                "recovery_prompt_path": recovery_paths
+                    .as_ref()
+                    .map(|paths| paths.prompt_path.clone())
+                    .unwrap_or_default(),
+                "recovery_ultra_plan_path": recovery_paths
+                    .as_ref()
+                    .map(|paths| paths.yaml_path.clone())
+                    .unwrap_or_default(),
+                "recovery_yaml_missing": recovery_paths.is_none(),
+            }),
+        );
+        return Err(RunSessionError::new(
+            render_minimal_recovery_stop_reason(
+                format!("completion contract verify repair unreachable: {recovery_reason}"),
+                recovery_paths.as_ref(),
+            ),
+            RunSessionErrorContext::from_runtime_acceptance(&runtime_acceptance, repair_target),
+        )
+        .into());
+    }
+    if previous_signature.is_some() {
+        eval_events::emit(
+            eval_events_path,
+            json!({
+                "event": "verify_repair_progress",
+                "verdict": verdict.as_str(),
+                "previous_signature": previous_signature.map(VerificationSignature::label).unwrap_or_default(),
+                "current_signature": signature.label(),
+                "had_edit": had_edit,
+            }),
+        );
+    }
+    let effective_repair_cap =
+        if previous_signature.is_some() && matches!(verdict, RepairProgressVerdict::Improved) {
+            contract.verify_repair_cap.saturating_add(1)
+        } else {
+            contract.verify_repair_cap
+        };
+    if *verify_attempts >= effective_repair_cap {
+        let stop_reason = terminal_verify_stop_reason(
+            &report,
+            &signature,
+            previous_signature,
+            verdict,
+            repair_target,
+        );
+        if options.contract_enforcement == ContractEnforcement::Observe {
+            let observation = ContractObservation::from_report(&report, &runtime_acceptance);
+            emit_contract_observation_incomplete(
+                eval_events_path,
+                options,
+                contract,
+                &observation,
+                *verify_attempts,
+                &stop_reason,
+                &reachability.blocked_requirements,
+            );
+            return Ok(ContractVerificationOutcome::ObservationIncomplete(
+                observation,
+            ));
+        }
+        let recovery_paths = save_minimal_recovery_handoff(
+            root,
+            eval_events_path,
+            contract,
+            goal,
+            &stop_reason,
+            &report.primary_reason(),
+            &report,
+            changed_paths_after,
+            repair_target,
+        );
+        eval_events::emit(
+            eval_events_path,
+            json!({
+                "event": "loop_stop",
+                "reason": stop_reason,
+                "verify_attempts": *verify_attempts,
+                "primary_reason": eval_events::body_snippet(&report.primary_reason()),
+                "missing_capabilities": runtime_acceptance.missing_capabilities.clone(),
+                "missing_evidence": runtime_acceptance.missing_evidence.clone(),
+                "missing_obligations": runtime_acceptance.missing_obligations.clone(),
+                "weak_evidence": runtime_acceptance.weak_evidence.clone(),
+                "inconclusive_reasons": runtime_acceptance.inconclusive_reasons.clone(),
+                "browser_readiness_status": runtime_acceptance.browser_readiness_status.clone(),
+                "browser_readiness_evidence_path": runtime_acceptance.browser_readiness_evidence_path.clone(),
+                "interaction_evidence_status": runtime_acceptance.interaction_evidence_status.clone(),
+                "interaction_evidence_path": runtime_acceptance.interaction_evidence_path.clone(),
+                "runtime_acceptance_inconclusive": runtime_acceptance.inconclusive,
+                "repair_progress": verdict.as_str(),
+                "failure_signature": signature.label(),
+                "repair_target": repair_target.as_str(),
+                "previous_repair_target": previous_repair_target,
+                "repair_target_followed": repair_target_followed,
+                "target_relation": repair_follow_through_label,
+                "repair_follow_through": repair_follow_through_label,
+                "changed_paths_before": changed_paths_before,
+                "changed_paths_after": changed_paths_after,
+                "repair_turn_changed_paths": repair_turn_changed_paths,
+                "dependency_setup_status": dependency_setup_status,
+                "verifier_bootstrap_state": verifier_bootstrap_state.as_str(),
+                "recovery_prompt_path": recovery_paths
+                    .as_ref()
+                    .map(|paths| paths.prompt_path.clone())
+                    .unwrap_or_default(),
+                "recovery_ultra_plan_path": recovery_paths
+                    .as_ref()
+                    .map(|paths| paths.yaml_path.clone())
+                    .unwrap_or_default(),
+                "recovery_yaml_missing": recovery_paths.is_none(),
+                "build_verifier_lifecycle": build_verifier_lifecycles.clone(),
+                "build_verifier_statuses": build_verifier_observations
+                    .iter()
+                    .map(|observation| format!("{}:{}", observation.command, observation.status_str()))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+        return Err(RunSessionError::new(
+            render_minimal_recovery_stop_reason(
+                format!(
+                    "completion contract verify failed after {} attempts: {}",
+                    *verify_attempts,
+                    report.primary_reason()
+                ),
+                recovery_paths.as_ref(),
+            ),
+            RunSessionErrorContext::from_runtime_acceptance(&runtime_acceptance, repair_target),
+        )
+        .into());
+    }
+    let feedback = reanchored_verify_feedback_if_needed(
+        format_verify_feedback_with_contract(&report, Some(contract)),
+        root,
+        repair_follow_through,
+        repair_target,
+        &report,
+        contract,
+        &runtime_acceptance,
+    );
+    Ok(ContractVerificationOutcome::NeedsRepair(
+        VerifyFailureFeedback {
+            feedback,
+            signature,
+            target: repair_target,
+            error_context: RunSessionErrorContext::from_runtime_acceptance(
+                &runtime_acceptance,
+                repair_target,
+            ),
+        },
+    ))
 }
 
 fn emit_contract_observation_incomplete(
