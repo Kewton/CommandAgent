@@ -1702,7 +1702,7 @@ impl LaunchWatch {
         let seen = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (seen, stop) = (seen.clone(), stop.clone());
+            let (seen, stop, script) = (seen.clone(), stop.clone(), script.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     if running_command_lines()
@@ -1722,6 +1722,9 @@ impl LaunchWatch {
         }
     }
 
+    /// Stops sampling and answers how many samples saw the tool. A sample that was already
+    /// reading the process list when the loop was told to stop still runs to its end here, and
+    /// its answer counts: this joins the thread rather than discarding the read in flight.
     fn finish(mut self) -> usize {
         self.stop.store(true, Ordering::SeqCst);
         self.thread.take().unwrap().join().unwrap();
@@ -3192,21 +3195,31 @@ mod strict {
     }
 
     /// How long a start may take to be seen, and how long stopping may take.
-    const SEEN_WITHIN: Duration = Duration::from_secs(10);
+    ///
+    /// The wait returns the moment a sample sees the tool, so a normal run pays none of this.
+    /// A miss is not concluded on a timeout alone: the wait also ends as soon as the run itself
+    /// has exited. A run that holds a staying tool cannot exit early — the tool's own clock
+    /// (`timeout_ms`, 30 s here) outlasts the run — so a running tool always gets its whole live
+    /// window, however slow a process-list read is under load. One `/bin/ps` sample has been
+    /// measured at over 10 s on a busy machine, longer than a short bound would allow. The cap is
+    /// a safety valve at twice the tool's clock, reached only if a run neither sees the tool nor
+    /// ends.
+    const SEEN_WITHIN: Duration = Duration::from_secs(60);
     const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
     impl super::LaunchWatch {
-        /// Whether a sample has seen the tool yet, returning as soon as one has. The same samples
-        /// as [`Self::finish`] counts: this only stops waiting for the run to end.
-        fn seen_within(&self, limit: Duration) -> bool {
+        /// Waits until a sample has seen the tool, the run has ended, or `limit` passes. The
+        /// caller joins the watch with [`Self::finish`] before stopping the run, so a sample that
+        /// read the process list while the tool was still alive is counted even if it had not
+        /// reported by the end of the wait.
+        fn wait_for_seen(&self, run: &mut StayingRun, limit: Duration) {
             let deadline = Instant::now() + limit;
-            while self.seen.load(Ordering::SeqCst) == 0 {
-                if Instant::now() >= deadline {
-                    return false;
-                }
+            while self.seen.load(Ordering::SeqCst) == 0
+                && !run.has_ended()
+                && Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            true
         }
     }
 
@@ -3344,13 +3357,31 @@ mod strict {
             }
         }
 
+        /// Whether the binary has exited by itself. It is reaped here if so, so a later `stop`
+        /// has nothing left to signal. A run that is still up, with a staying tool below it,
+        /// cannot answer yes: the tool's clock keeps the binary waiting.
+        fn has_ended(&mut self) -> bool {
+            let Some(child) = self.child.as_mut() else {
+                return true;
+            };
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.child = None;
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        }
+
         /// Stops the binary and what is below it, and answers with the binary's stderr. The
         /// binary is held first and reaped last: while it is held it starts nothing new and reaps
         /// nothing, so a child it read here keeps its pid until that pid has been signalled. The
-        /// binary is killed and reaped even when the list could not be read.
+        /// binary is killed and reaped even when the list could not be read. If `has_ended` already
+        /// reaped it, there is nothing left to signal and its streams are drained here.
         fn stop(&mut self) -> Result<String, String> {
             let Some(mut child) = self.child.take() else {
-                return Err("already stopped".to_string());
+                return self.finish_streams(Instant::now() + STOPPED_WITHIN);
             };
             let deadline = Instant::now() + STOPPED_WITHIN;
             let top = child.id().cast_signed();
@@ -3391,8 +3422,14 @@ mod strict {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.finish_streams(deadline)
+        }
+
+        /// Reads both streams to their end by `deadline`, and answers with stderr. Used when the
+        /// binary has already exited and been reaped, so only its output is left.
+        fn finish_streams(&self, deadline: Instant) -> Result<String, String> {
             let closed = "a stream of the binary did not close in time";
+            let remaining = deadline.saturating_duration_since(Instant::now());
             self.stdout
                 .recv_timeout(remaining)
                 .map_err(|_| closed.to_string())?;
@@ -3429,7 +3466,9 @@ mod strict {
 
     /// The witness for the zero in the refusal tests: the same watch sees the tool when it
     /// really starts, in the binary too. The watch starts first, and the tool's clock outlasts
-    /// the limit here, so only a tool that never ran can go unseen.
+    /// the limit here, so only a tool that never ran can go unseen. The watch is joined while the
+    /// run is still alive, so a sample that read the process list while the tool was up counts
+    /// even if a slow machine returned it after the wait.
     #[test]
     fn the_launch_watch_sees_a_tool_that_really_starts() {
         let _guard = lock();
@@ -3460,13 +3499,13 @@ mod strict {
                 "Submit the object.",
             ]);
         let mut run = StayingRun::spawn(command, script.to_str().unwrap().to_string());
-        let seen_in_time = watch.seen_within(SEEN_WITHIN);
-        let stopped = run.stop();
+        watch.wait_for_seen(&mut run, SEEN_WITHIN);
         let seen = watch.finish();
+        let stopped = run.stop();
         set_env(REGISTRY_ENV, None);
         let stderr = stopped.unwrap_or_else(|reason| panic!("not stopped: {reason}"));
         http.finish();
-        assert!(seen_in_time && seen > 0, "{stderr}");
+        assert!(seen > 0, "{stderr}");
     }
 
     #[cfg(target_os = "macos")]
