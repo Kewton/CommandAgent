@@ -288,68 +288,6 @@ pub(crate) fn remember_admission_without_stages(config: &Config) {
 /// stage-boundary session reset (Issue #1169). Judged on a copy (`observed_verdict`): it writes
 /// nothing, and `StageRun::judge` (which writes what moved) is not used. A ledger this process has
 /// not opened is never opened here: `None` when no session is bound or no ledger is held.
-/// Reads a saved ledger without opening, locking, or changing it. The clock
-/// uses this before the first provider turn of a resumed process; a missing,
-/// unreadable, or mismatched file is `None`. Only the fields the clock needs
-/// (the sealed targets and the stage order) are filled.
-pub(crate) fn saved_stage_boundary_copy(
-    contract: &StageContract,
-    state_dir: &Path,
-    workspace: &Path,
-    profile: &str,
-) -> Option<session_policy::StageBoundaryCopy> {
-    let path = ledger::ledger_file(state_dir, workspace, profile)?;
-    let bytes = std::fs::read(path).ok()?;
-    #[derive(serde::Deserialize)]
-    struct Saved {
-        sha256: String,
-        body: Box<serde_json::value::RawValue>,
-    }
-    let saved: Saved = serde_json::from_slice(&bytes).ok()?;
-    if sha256_hex(saved.body.get().as_bytes()) != saved.sha256 {
-        return None;
-    }
-    let snapshot: state::MachineSnapshot = serde_json::from_str(saved.body.get()).ok()?;
-    if snapshot.schema != state::SNAPSHOT_SCHEMA {
-        return None;
-    }
-    let records = snapshot
-        .targets
-        .iter()
-        .map(|record| (&record.key, record))
-        .collect::<BTreeMap<_, _>>();
-    let stages = contract
-        .stages()
-        .iter()
-        .map(|stage| session_policy::StageCopy {
-            id: stage.id.clone(),
-            depends_on: stage.depends_on.clone(),
-            targets: stage
-                .targets
-                .iter()
-                .map(|target| {
-                    let record = records.get(&target.key);
-                    session_policy::TargetCopy {
-                        target: target.key.target.clone(),
-                        tool: target.tool_id.clone(),
-                        output_path: target.output_path.clone(),
-                        sealed: record.is_some_and(|record| record.phase == state::Phase::Sealed),
-                        generation: record.map_or(0, |record| record.generation),
-                        revision: String::new(),
-                        attempts_left: 0,
-                        touched: false,
-                        function: None,
-                    }
-                })
-                .collect(),
-        })
-        .collect();
-    Some(session_policy::StageBoundaryCopy {
-        stages,
-        run_attempts_left: 0,
-    })
-}
-
 pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::StageBoundaryCopy> {
     let deadline = std::time::Instant::now() + crate::structured_budget::summary::END_OF_RUN_WAIT;
     let contract = lock_within(&run.session, deadline)?
@@ -413,6 +351,68 @@ pub(crate) fn stage_boundary_copy(run: &StageRun) -> Option<session_policy::Stag
     Some(session_policy::StageBoundaryCopy {
         stages,
         run_attempts_left: run_attempts_left.unwrap_or(0),
+    })
+}
+
+/// Reads a saved ledger without opening, locking, or changing it. The clock
+/// uses this before the first provider turn of a resumed process; a missing,
+/// unreadable, or mismatched file is `None`. Only the fields the clock needs
+/// (the sealed targets and the stage order) are filled.
+pub(crate) fn saved_stage_boundary_copy(
+    contract: &StageContract,
+    state_dir: &Path,
+    workspace: &Path,
+    profile: &str,
+) -> Option<session_policy::StageBoundaryCopy> {
+    let path = ledger::ledger_file(state_dir, workspace, profile)?;
+    let bytes = std::fs::read(path).ok()?;
+    #[derive(serde::Deserialize)]
+    struct Saved {
+        sha256: String,
+        body: Box<serde_json::value::RawValue>,
+    }
+    let saved: Saved = serde_json::from_slice(&bytes).ok()?;
+    if sha256_hex(saved.body.get().as_bytes()) != saved.sha256 {
+        return None;
+    }
+    let snapshot: state::MachineSnapshot = serde_json::from_str(saved.body.get()).ok()?;
+    if snapshot.schema != state::SNAPSHOT_SCHEMA {
+        return None;
+    }
+    let records = snapshot
+        .targets
+        .iter()
+        .map(|record| (&record.key, record))
+        .collect::<BTreeMap<_, _>>();
+    let stages = contract
+        .stages()
+        .iter()
+        .map(|stage| session_policy::StageCopy {
+            id: stage.id.clone(),
+            depends_on: stage.depends_on.clone(),
+            targets: stage
+                .targets
+                .iter()
+                .map(|target| {
+                    let record = records.get(&target.key);
+                    session_policy::TargetCopy {
+                        target: target.key.target.clone(),
+                        tool: target.tool_id.clone(),
+                        output_path: target.output_path.clone(),
+                        sealed: record.is_some_and(|record| record.phase == state::Phase::Sealed),
+                        generation: record.map_or(0, |record| record.generation),
+                        revision: String::new(),
+                        attempts_left: 0,
+                        touched: false,
+                        function: None,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    Some(session_policy::StageBoundaryCopy {
+        stages,
+        run_attempts_left: 0,
     })
 }
 
