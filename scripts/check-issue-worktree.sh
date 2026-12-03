@@ -5,8 +5,13 @@ usage() {
   cat >&2 <<'USAGE'
 usage: check-issue-worktree.sh <worktree> [--commandmate <launcher> --worktree-id <id>]
 
-<launcher> is either an executable path, which may contain spaces and is used
-whole, or a command with arguments, e.g. "node <checkout>/bin/commandmate.js".
+<launcher> is resolved the same way as in prepare-issue-worktree.sh. If the
+whole value names an executable file it is one argument, so a path with spaces
+works as is. Otherwise it is split on whitespace into a command and its
+arguments, e.g. "node <checkout>/bin/commandmate.js". A value that names a file
+but is not executable is split like any other command line; a directory is
+split too. When a value is both an executable file and a command line, the file
+reading wins.
 
 Checks an Issue worktree before dispatch and prints one line per missing item:
   cargo-config  .cargo/config.toml has an absolute [build] target-dir whose last
@@ -191,10 +196,10 @@ check_worker_skill() {
   fi
   if [ -n "$launcher" ]; then
     local -a command
-    # A launcher that is itself an executable path (which may contain spaces) is
-    # one command; anything else keeps the "command and arguments" form, e.g.
-    # `node <checkout>/bin/commandmate.js`.
-    if [ -x "$launcher" ] && [ ! -d "$launcher" ]; then
+    # An executable file named by the whole value (which may contain spaces) is
+    # one argument; anything else keeps the "command and arguments" form split
+    # on whitespace, e.g. `node <checkout>/bin/commandmate.js`. See the usage.
+    if [ -f "$launcher" ] && [ -x "$launcher" ]; then
       command=("$launcher")
     else
       read -r -a command <<< "$launcher"

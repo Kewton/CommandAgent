@@ -37,9 +37,16 @@ named commandagent-develop, or the ID commandagent-develop. It is idempotent
 without --sync; a second run on a prepared worktree changes nothing.
 
 --dry-run prints the ordered plan and changes nothing: it calls no launcher and
-writes no file. <launcher> is either an executable path, which may contain
-spaces and is used whole, or a command with arguments, e.g.
-"node <checkout>/bin/commandmate.js".
+writes no file.
+
+<launcher> is resolved the same way as in check-issue-worktree.sh. If the whole
+value names an executable file it is one argument, so a path with spaces works
+as is. Otherwise it is split on whitespace into a command and its arguments,
+e.g. "node <checkout>/bin/commandmate.js". A value that names a file but is not
+executable is not run as a path; it is split like any other command line, which
+usually fails with "permission denied" or "not found". A directory is split the
+same way. When a value is both an executable file and a command line, the file
+reading wins, so pass the `node <path>` form when you need the arguments.
 
 Exit codes:
   0  done
@@ -144,10 +151,11 @@ resolve_installer() {
 }
 
 run_launcher() {
-  # A launcher that is itself an executable path (which may contain spaces) is
-  # one command; anything else keeps the "command and arguments" form, e.g.
-  # `node <checkout>/bin/commandmate.js`.
-  if [ -x "$launcher" ] && [ ! -d "$launcher" ]; then
+  # An executable file named by the whole value (which may contain spaces) is
+  # one argument; anything else keeps the "command and arguments" form split on
+  # whitespace, e.g. `node <checkout>/bin/commandmate.js`. This rule matches
+  # check-issue-worktree.sh; see the usage for the ambiguous case.
+  if [ -f "$launcher" ] && [ -x "$launcher" ]; then
     "$launcher" "$@"
     return
   fi

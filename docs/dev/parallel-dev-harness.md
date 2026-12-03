@@ -272,10 +272,14 @@ Approval is always written, never implied: the PM's dispatch brief says
      [--sync] [--dry-run]
    ```
 
-   `<launcher>` is either an executable path, which may contain spaces and is
-   used whole, or a command with arguments such as
-   `node <checkout>/bin/commandmate.js`; `check-issue-worktree.sh` takes the
-   same forms.
+   `<launcher>` is resolved the same way in both scripts. If the whole value
+   names an executable file it is one argument, so a path that contains spaces
+   works as is. Otherwise the value is split on whitespace into a command and
+   its arguments, so `node <checkout>/bin/commandmate.js` still works. A value
+   that names a file but is not executable, or names a directory, is split like
+   any other command line and normally fails; when a value is both an executable
+   file and a command line, the file reading wins, so use the `node <path>` form
+   when you need arguments.
 
    Use it for a hand-created worktree too; the per-item fixes above still apply
    when it stops on a failing check.

@@ -236,8 +236,12 @@ apply, and authority in harness section 2 is unchanged.
     `scripts/check-issue-worktree.sh <worktree>` as described next and rerun.
   - Running `scripts/check-issue-worktree.sh <worktree>` alone is read-only.
     Add `--commandmate <launcher> --worktree-id <id>` to also ask the
-    launcher for the worker skill. It applies to every Issue worktree,
-    including one created by hand without `--prepare-worktrees`. It prints one
+    launcher for the worker skill. `<launcher>` follows the same rule as
+    `prepare-issue-worktree.sh`: an executable file named by the whole value
+    (spaces allowed) is one argument, and anything else splits on whitespace as
+    a command plus arguments (`node <checkout>/bin/commandmate.js`). It applies
+    to every Issue worktree, including one created by hand without
+    `--prepare-worktrees`. It prints one
     line per missing item and exits non-zero:
     - `cargo-config`: install it with `install-worktree-config <worktree>`, then
       confirm `<worktree>/.cargo/config.toml` exists and

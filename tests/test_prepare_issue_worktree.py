@@ -21,6 +21,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "prepare-issue-worktree.sh"
+CHECK_SCRIPT = ROOT / "scripts" / "check-issue-worktree.sh"
 
 INSTANCES_REMOVED = ("claude", "codex", "antigravity")
 DEFAULT_INSTANCES = [*INSTANCES_REMOVED, "command-code"]
@@ -338,7 +339,7 @@ class FakeCommandmate:
 def prepare(
     worktree: Path,
     env: dict[str, str],
-    launcher: Path,
+    launcher: str | Path,
     *extra: str,
     worktree_id: str = "wt-1",
 ) -> subprocess.CompletedProcess[str]:
@@ -357,6 +358,29 @@ def prepare(
         text=True,
         env=env,
     )
+
+
+def check(
+    worktree: Path,
+    env: dict[str, str],
+    launcher: str | None,
+    *,
+    worktree_id: str = "wt-1",
+) -> subprocess.CompletedProcess[str]:
+    """Run check-issue-worktree.sh directly, with an optional launcher."""
+    argv = ["bash", str(CHECK_SCRIPT), str(worktree)]
+    if launcher is not None:
+        argv += ["--commandmate", launcher, "--worktree-id", worktree_id]
+    return subprocess.run(
+        argv, capture_output=True, text=True, env=env
+    )
+
+
+def spaced_launcher_dir(tmp_path: Path) -> Path:
+    """A directory whose name contains spaces, for a launcher path with spaces."""
+    directory = tmp_path / "bin with spaces"
+    directory.mkdir()
+    return directory
 
 
 def fake_for(tmp_path: Path, worktree: Path, **overrides: object) -> FakeCommandmate:
@@ -703,54 +727,90 @@ def test_cargo_config_installer_on_path_is_used(
     assert (worktree / ".cargo/config.toml").is_file()
 
 
-def test_launcher_path_with_spaces_is_one_command(
-    tmp_path: Path, env: dict[str, str], worktree: Path
-) -> None:
-    write_config(worktree, tmp_path)
-    write_skill(worktree)
-    spaced = tmp_path / "bin with spaces"
-    spaced.mkdir()
-    fake = FakeCommandmate(
-        spaced / "fake commandmate",
+def _spaced_launcher(tmp_path: Path, worktree: Path) -> FakeCommandmate:
+    """A fake launcher at an executable path whose directory contains spaces."""
+    return FakeCommandmate(
+        spaced_launcher_dir(tmp_path) / "fake commandmate",
         tmp_path / "state",
         tmp_path / "calls",
         worktrees={"wt-1": worktree},
-        instances={"wt-1": ["command-code"]},
-        cli_tool="command-code",
     )
 
-    result = prepare(worktree, env, fake.path)
 
-    assert result.returncode == 0, result.stderr
-    # The spaced path went to the launcher whole, and to check-issue-worktree.sh
-    # for its own `skill status` call.
-    assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
-    assert fake.calls().count(
-        "skill status cmate-worker-development --worktree wt-1"
-    ) >= 1
+def _command_with_args(tmp_path: Path, fake: FakeCommandmate) -> str:
+    """A `command <args>` line that splits to reach the fake python launcher.
 
-
-def test_launcher_command_with_arguments_still_splits(
-    tmp_path: Path, env: dict[str, str], worktree: Path
-) -> None:
-    write_config(worktree, tmp_path)
-    write_skill(worktree)
-    fake = fake_for(
-        tmp_path,
-        worktree,
-        instances={"wt-1": ["command-code"]},
-        cli_tool="command-code",
-    )
-    # A plain shell wrapper lets the "command and arguments" form reach the fake
-    # python launcher: `sh <wrapper>` splits to ["sh", wrapper].
-    wrapper = tmp_path / "wrapper.sh"
+    The contract's example is `node <checkout>/bin/commandmate.js`; `sh
+    <wrapper>` is the same "command and arguments" shape. A small shell wrapper
+    execs the fake so the split form exercises the script's split path.
+    """
+    wrapper = tmp_path / "launcher-wrapper.sh"
     wrapper.write_text(
         '#!/bin/sh\nexec "' + str(fake.path) + '" "$@"\n', encoding="utf-8"
     )
     wrapper.chmod(0o755)
-    launcher = f"sh {wrapper}"
+    return f"sh {wrapper}"
 
-    result = prepare(worktree, env, launcher)
+
+def test_prepare_spaced_launcher_path_runs_roster_through_check(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake = _spaced_launcher(tmp_path, worktree)
+
+    result = prepare(worktree, env, str(fake.path))
+
+    assert result.returncode == 0, result.stderr
+    calls = fake.calls()
+    # The spaced path was used whole for the roster read, the removals, and the
+    # final check's own `skill status`.
+    assert "instances wt-1 list --json" in calls
+    assert "instances wt-1 remove claude --kill" in calls
+    assert "instances wt-1 remove codex" in calls
+    assert "instances wt-1 remove antigravity" in calls
+    assert "skill status cmate-worker-development --worktree wt-1" in calls
+    # The run pinned to command-code and the final check passed.
+    assert "cliToolId=command-code" in result.stdout
+    assert "worker-skill" not in result.stdout.split()
+    assert "cargo-config" not in result.stdout.split()
+
+
+def test_prepare_command_with_args_launcher_still_splits(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake = fake_for(tmp_path, worktree)
+
+    result = prepare(worktree, env, _command_with_args(tmp_path, fake))
+
+    assert result.returncode == 0, result.stderr
+    assert "instances wt-1 list --json" in fake.calls()
+    assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
+
+
+def test_check_spaced_launcher_path_is_one_argument(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake = _spaced_launcher(tmp_path, worktree)
+
+    result = check(worktree, env, str(fake.path))
+
+    assert result.returncode == 0, result.stderr
+    assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
+
+
+def test_check_command_with_args_launcher_still_splits(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake = fake_for(tmp_path, worktree)
+
+    result = check(worktree, env, _command_with_args(tmp_path, fake))
 
     assert result.returncode == 0, result.stderr
     assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
