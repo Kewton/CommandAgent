@@ -291,11 +291,10 @@ fn in_own_process(test: &str, key: Option<&str>) {
     if child {
         return;
     }
-    let qualified = format!("request_pattern_endpoint::{test}");
     let home = tempfile::tempdir().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", qualified.as_str(), "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env_clear()
         .env("HOME", home.path())
         .env("ISSUE_1201_CHILD", "1")
@@ -740,11 +739,10 @@ fn in_own_process_with(test: &str, envs: &[(&str, &str)]) {
     if child() {
         return;
     }
-    let qualified = format!("request_pattern_endpoint::{test}");
     let home = tempfile::tempdir().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", qualified.as_str(), "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .env_clear()
         .env("HOME", home.path())
         .env("ISSUE_1201_CHILD", "1")

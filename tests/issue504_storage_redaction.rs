@@ -754,7 +754,7 @@ fn r23_workflow_node_event_scrubs_an_env_model_value() {
             "--exact",
             "--ignored",
             "--nocapture",
-            "issue504_storage_redaction::r23_workflow_node_event_scrubs_an_env_model_value_child",
+            "r23_workflow_node_event_scrubs_an_env_model_value_child",
         ])
         .env(E1_ENV, E1)
         .status()
@@ -1146,7 +1146,7 @@ fn r33_doctor_hides_env_value_in_resolution_error() {
             "--exact",
             "--ignored",
             "--nocapture",
-            "issue504_storage_redaction::r33_doctor_hides_env_value_in_resolution_error_child",
+            "r33_doctor_hides_env_value_in_resolution_error_child",
         ])
         .env(DOCTOR_SECRET_ENV, C1)
         .status()
@@ -1192,7 +1192,7 @@ fn r34_doctor_hides_env_value_in_a_successful_report() {
             "--exact",
             "--ignored",
             "--nocapture",
-            "issue504_storage_redaction::r34_doctor_hides_env_value_in_a_successful_report_child",
+            "r34_doctor_hides_env_value_in_a_successful_report_child",
         ])
         .env(E1_ENV, E1)
         .status()

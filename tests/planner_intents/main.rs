@@ -1,6 +1,3 @@
-#![recursion_limit = "256"]
-
-mod adjudication_compat;
 mod create_shadow_oracle;
 mod critic_shadow_conformance;
 mod data_manifest_knowledge;

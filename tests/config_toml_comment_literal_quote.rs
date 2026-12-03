@@ -20,7 +20,7 @@ use commandagent::config::{Config, NarrationMode};
 use commandagent::minimal_loop::request_pattern::{RequestPatternMode, settings};
 
 const CASE_ENV: &str = "COMMANDAGENT_ISSUE941_CHILD_CASE";
-const CHILD_TEST: &str = "config_toml_comment_literal_quote::child_case";
+const CHILD_TEST: &str = "child_case";
 const OK: &str = "ISSUE941_OK";
 const PRESET: &str = "routed";
 /// A parent preset name that must never reach a refused-form diagnostic.

@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 const CASE_ENV: &str = "COMMANDAGENT_ISSUE939_CHILD_CASE";
 const EFFORT_ENV: &str = "COMMANDAGENT_COMPATIBLE_REASONING_EFFORT";
-const CHILD_TEST: &str = "openrouter_provider_routing::child_case";
+const CHILD_TEST: &str = "child_case";
 const CORPUS: &str = "tests/corpus/apps/openrouter-provider-routing";
 const PRESET: &str = "routed";
 const MODELS: [&str; 3] = [

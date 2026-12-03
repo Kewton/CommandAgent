@@ -578,7 +578,7 @@ fn synthetic_cases_are_separate_and_name_existing_tests() {
     assert_eq!(cases["kind"], "synthetic");
     let sources = [
         "src/minimal_loop/loop_run/after_tool_completion/tests.rs",
-        "tests/artifact_flow/prompt_fix_early_completion.rs",
+        "tests/prompt_fix_early_completion.rs",
     ]
     .map(|path| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap());
     let cases = cases["cases"].as_array().unwrap();

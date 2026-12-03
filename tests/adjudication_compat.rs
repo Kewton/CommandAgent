@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use commandagent::eval_events::{latest_completion_snapshot, project_completion};
 use serde_json::{Value, json};
 

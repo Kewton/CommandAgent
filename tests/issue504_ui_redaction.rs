@@ -139,9 +139,8 @@ fn stop_events(root: &Path, stop_reason: &str) -> std::path::PathBuf {
 /// a later `mkdir` fails with EACCES (PR #551 CI). Running the history saves in
 /// a child process keeps that window away from every other test in this binary.
 fn run_isolated(child: &str) -> std::process::Output {
-    let qualified = format!("issue504_ui_redaction::{child}");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "--ignored", "--nocapture", qualified.as_str()])
+        .args(["--exact", "--ignored", "--nocapture", child])
         .output()
         .unwrap();
     assert!(

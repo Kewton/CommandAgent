@@ -1,15 +1,11 @@
 mod checked_mutation_response_flow;
 mod direct_common_system_guidance;
-mod direct_created_artifact_followthrough;
-mod edit_salvage_indentation;
 mod issue1013_output_goldens;
 mod issue504_gui_redaction;
 mod issue_interrupt_closes_provider_socket;
 mod missing_read_inspection;
 mod missing_read_limits;
 mod missing_read_recovery;
-mod prompt_fix_early_completion;
 mod read_history_contract;
 mod repair_start_write_guidance;
-mod requested_artifact_code_expressions;
 mod safety_parity_traceability;

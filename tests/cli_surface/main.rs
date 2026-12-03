@@ -1,11 +1,9 @@
 mod cli_artifacts;
 mod cli_pack;
 mod cli_parse;
-mod config_toml_comment_literal_quote;
 mod doctor_cli;
 mod eval_script_contract;
 mod headless_approval;
-mod headless_summary;
 mod issue218_220_cli_errors;
 mod issue230_cli_safety;
 mod issue514_doctor_network_docs;

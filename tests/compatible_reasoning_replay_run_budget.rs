@@ -31,7 +31,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 const CASE_ENV: &str = "COMMANDAGENT_ISSUE1124_CHILD_CASE";
-const CHILD_TEST: &str = "compatible_reasoning_replay_run_budget::child_case";
+const CHILD_TEST: &str = "child_case";
 const CORPUS: &str = "tests/corpus/apps/openrouter-reasoning-replay";
 const MODEL: &str = "m-1";
 const WALLET: &str = "w1124";

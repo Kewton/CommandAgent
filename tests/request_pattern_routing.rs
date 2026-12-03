@@ -694,8 +694,7 @@ fn registered_secrets_are_scrubbed_from_the_request_before_jev() {
 }
 
 const JEV_KEY_CHILD_ENV: &str = "COMMANDAGENT_ISSUE918_JEV_KEY_CHILD";
-const JEV_KEY_CHILD_TEST: &str =
-    "request_pattern_routing::jev_api_key_is_scrubbed_like_the_provider_keys";
+const JEV_KEY_CHILD_TEST: &str = "jev_api_key_is_scrubbed_like_the_provider_keys";
 const FAKE_JEV_KEY: &str = "fake-jev-key-918-Hq3Wn8Tz5Vb1Lc6R";
 const FAKE_OPENAI_KEY: &str = "fake-openai-key-918-Jx2Pd7Ys4Fm9Gk3N";
 

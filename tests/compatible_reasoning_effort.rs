@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 const ENV: &str = "COMMANDAGENT_COMPATIBLE_REASONING_EFFORT";
 const OPENAI_ENV: &str = "COMMANDAGENT_OPENAI_REASONING_EFFORT";
 const CASE_ENV: &str = "COMMANDAGENT_ISSUE931_CHILD_CASE";
-const CHILD_TEST: &str = "compatible_reasoning_effort::child_case";
+const CHILD_TEST: &str = "child_case";
 const CORPUS: &str = "tests/corpus/apps/compatible-reasoning-effort";
 const EXECUTOR_MODEL: &str = "executor-model-931";
 const PLANNER_MODEL: &str = "planner-model-931";

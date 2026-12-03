@@ -26,7 +26,7 @@ const KEYS: [&str; 3] = ["remaining_chars", "budget_chars", "context_budget"];
 /// outside the guarded child (the isolation guardrail requires a child).
 const CONFIG_CHILD_WORKSPACE: &str = "COMMANDAGENT_ISSUE1106_CONFIG_WORKSPACE";
 const CONFIG_MODEL_ENV: &str = "COMMANDAGENT_TEST_ISSUE1106_MODEL";
-const CONFIG_CHILD_TEST: &str = "compaction_over_budget_keys::config_expansion_child";
+const CONFIG_CHILD_TEST: &str = "config_expansion_child";
 const CONFIG_CHILD_OK: &str = "ISSUE1106_CONFIG_CHILD_OK";
 
 /// Install `catalog` as this thread's scope and return the one it replaced, so the test restores

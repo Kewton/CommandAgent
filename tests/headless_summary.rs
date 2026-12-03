@@ -23,7 +23,7 @@ fn omitted_flag_preserves_stdout_bytes() {
     assert!(output.status.success());
     assert_eq!(
         output.stdout,
-        include_bytes!("../fixtures/summary-json-omitted.stdout")
+        include_bytes!("fixtures/summary-json-omitted.stdout")
     );
 }
 
@@ -45,7 +45,7 @@ fn runs_summary_json_is_suppressed_without_run_or_pack() {
     assert!(output.status.success());
     assert_eq!(
         output.stdout,
-        include_bytes!("../fixtures/summary-json-omitted.stdout")
+        include_bytes!("fixtures/summary-json-omitted.stdout")
     );
     assert!(
         !String::from_utf8_lossy(&output.stdout).contains("commandagent.headless-summary/v1"),

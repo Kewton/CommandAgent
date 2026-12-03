@@ -457,7 +457,7 @@ fn synthetic_cases_are_separate_and_name_existing_tests() {
     let sources = [
         "src/tools/edit.rs",
         "src/tools/edit/anchor_salvage/tests.rs",
-        "tests/artifact_flow/edit_salvage_indentation.rs",
+        "tests/edit_salvage_indentation.rs",
     ]
     .map(|path| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap());
     for case in cases["cases"].as_array().unwrap() {

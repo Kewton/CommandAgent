@@ -70,7 +70,7 @@ const DECLARED: &[(&str, &str, usize)] = &[
         1,
     ),
     ("tests/gui_server.rs", "libc::kill(", 1),
-    ("tests/cli_surface/headless_summary.rs", "libc::kill(", 1),
+    ("tests/headless_summary.rs", "libc::kill(", 1),
     ("tests/profile_tool_commit.rs", "libc::kill(", 2),
     // `tests/gui_read_only_guard.rs` holds these as string literals only.
     ("tests/gui_read_only_guard.rs", "libc::kill(", 3),
@@ -83,11 +83,7 @@ const DECLARED: &[(&str, &str, usize)] = &[
     ("src/planner/pack/supply.rs", "remove_dir_all(", 2),
     ("src/tools/write.rs", "remove_dir_all(", 1),
     ("tests/gui_server.rs", "remove_dir_all(", 4),
-    (
-        "tests/bash_guard/issue505_write_toctou.rs",
-        "remove_dir_all(",
-        3,
-    ),
+    ("tests/issue505_write_toctou.rs", "remove_dir_all(", 3),
     // Shell recursive delete. `scripts/cmate-pm-watch.sh` also matches the
     // `rm -rf` inside its stop-pattern string and its own grep of that string.
     ("scripts/build-release.sh", "rm -rf", 3),
@@ -258,7 +254,7 @@ fn scan_tree() -> Vec<(String, String)> {
     }
     push_relative(root, &root.join("build.rs"), &mut corpus);
     // This file declares the tokens as string literals; it is not a site.
-    corpus.retain(|(path, _)| path != "tests/bash_guard/issue673_dangerous_command_inventory.rs");
+    corpus.retain(|(path, _)| path != "tests/issue673_dangerous_command_inventory.rs");
     corpus
 }
 
