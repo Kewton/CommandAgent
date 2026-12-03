@@ -781,8 +781,15 @@ fn run_session_planned(
                 duration_ms: provider_turn_elapsed.as_millis(),
             },
         );
+        // Issue #1192: the stream deadlines (idle / total) are decided in the
+        // stream_deadline leaf; the loop only wires the settlement in. With no
+        // stream deadline in force `timeout_cap_secs` is the chat cap and
+        // `fired` is absent, so the elapsed fallback, the timeout event, and the
+        // stop reason are exactly as before.
+        let settlement = chat_outcome.stream_settlement;
+        let fired = settlement.fired;
         let provider_turn_timed_out =
-            chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
+            chat_outcome.turn_timed_out(settlement.timeout_cap_secs, provider_turn_elapsed);
         // Issue #1156: a streamed turn whose deadline came after the first chunk
         // is terminal (never resent), but still a timeout to report once.
         let streamed_timeout = chat_outcome.deadline_after_first_chunk;
@@ -790,7 +797,7 @@ fn run_session_planned(
         if provider_turn_timed_out || streamed_timeout {
             provider_turn_timeouts += 1;
             let terminal = streamed_timeout || provider_turn_timeouts > 1;
-            emit_provider_turn_timeout(config, &options, provider_turn_timeouts, terminal);
+            emit_provider_turn_timeout(config, &options, provider_turn_timeouts, terminal, fired);
             if terminal {
                 return stop_for_provider_turn_timeout(
                     config,
@@ -803,10 +810,13 @@ fn run_session_planned(
                     provider_turn_timeouts,
                     provider_turn_elapsed,
                     streamed_timeout,
+                    fired,
                 );
             }
             pending_feedback = Some(super::feedback::provider_turn_timeout(
-                config.chat_timeout_secs,
+                fired
+                    .map(|fired| fired.secs)
+                    .unwrap_or(config.chat_timeout_secs),
             ));
             continue;
         } else if provider_turn_timeouts > 0 {
@@ -3416,27 +3426,40 @@ fn extract_elapsed_ms(message: &str) -> Option<u64> {
     })
 }
 
+/// Issue #1192: the seconds the timeout event and stop reason report. A call
+/// that ended on a stream deadline names that bound; otherwise it is the
+/// `chat_timeout_secs` cap.
+fn timeout_secs(config: &Config, fired: Option<crate::providers::stream_deadline::Fired>) -> u64 {
+    fired
+        .map(|fired| fired.secs)
+        .unwrap_or(config.chat_timeout_secs)
+}
+
 fn emit_provider_turn_timeout(
     config: &Config,
     options: &RunSessionOptions,
     attempt: usize,
     terminal: bool,
+    fired: Option<crate::providers::stream_deadline::Fired>,
 ) {
-    eval_events::emit(
-        config.eval_events_path.as_deref(),
-        json!({
-            "event": "provider_turn_timeout",
-            "classification": "provider_turn_timeout",
-            "attempt": attempt,
-            "retry_limit": 1,
-            "terminal": terminal,
-            "timeout_secs": config.chat_timeout_secs,
-            "next_action": if terminal { "terminal_handoff" } else { "retry_once" },
-            "session_scope": options.scope.as_str(),
-            "step_kind": options.step_kind.map(RunSessionStepKind::as_str).unwrap_or(""),
-            "phase_scope": options.phase_scope.as_deref().unwrap_or(""),
-        }),
-    );
+    let mut value = json!({
+        "event": "provider_turn_timeout",
+        "classification": "provider_turn_timeout",
+        "attempt": attempt,
+        "retry_limit": 1,
+        "terminal": terminal,
+        "timeout_secs": timeout_secs(config, fired),
+        "next_action": if terminal { "terminal_handoff" } else { "retry_once" },
+        "session_scope": options.scope.as_str(),
+        "step_kind": options.step_kind.map(RunSessionStepKind::as_str).unwrap_or(""),
+        "phase_scope": options.phase_scope.as_deref().unwrap_or(""),
+    });
+    // Additive only, and only when a stream deadline fired: an unset turn keeps
+    // the exact event shape it had.
+    if let Some(source) = fired.and_then(|fired| fired.timeout_source()) {
+        value["timeout_source"] = json!(source);
+    }
+    eval_events::emit(config.eval_events_path.as_deref(), value);
 }
 
 #[allow(clippy::too_many_arguments, reason = "stop fields mirror loop vars")]
@@ -3451,6 +3474,7 @@ fn stop_for_provider_turn_timeout(
     timeout_count: usize,
     elapsed: Duration,
     streamed_terminal: bool,
+    fired: Option<crate::providers::stream_deadline::Fired>,
 ) -> anyhow::Result<RunSessionOutcome> {
     let failure_kind = "provider_turn_timeout";
     let recovery_paths = save_provider_turn_timeout_handoff(
@@ -3459,8 +3483,10 @@ fn stop_for_provider_turn_timeout(
         options,
         changed_paths,
         streamed_terminal,
+        fired,
     );
     let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+    let timeout_secs = timeout_secs(config, fired);
     eval_events::emit(
         config.eval_events_path.as_deref(),
         json!({
@@ -3471,7 +3497,7 @@ fn stop_for_provider_turn_timeout(
             "tool_calls": tool_calls,
             "provider_turn_timeout_count": timeout_count,
             "provider_turn_elapsed_ms": elapsed_ms,
-            "provider_turn_timeout_secs": config.chat_timeout_secs,
+            "provider_turn_timeout_secs": timeout_secs,
             "last_blocking_reason": last_blocking_reason,
             "last_provider_error": failure_kind,
             "session_scope": options.scope.as_str(),
@@ -3496,7 +3522,7 @@ fn stop_for_provider_turn_timeout(
             } else {
                 "after one retry"
             },
-            config.chat_timeout_secs
+            timeout_secs
         ),
         recovery_paths.as_ref(),
     ))
@@ -3508,6 +3534,7 @@ fn save_provider_turn_timeout_handoff(
     options: &RunSessionOptions,
     changed_paths: &[String],
     streamed_terminal: bool,
+    fired: Option<crate::providers::stream_deadline::Fired>,
 ) -> Option<MinimalRecoveryPaths> {
     let failure_kind = "provider_turn_timeout";
     let profile = if config.profile.trim().is_empty() {
@@ -3526,15 +3553,14 @@ fn save_provider_turn_timeout_handoff(
     // Issue #1156: a streamed turn that ended after its first chunk is one
     // turn, not the twice-exceeded cap of the retry path, so its handoff says
     // what happened instead of claiming two attempts.
+    let fired_secs = timeout_secs(config, fired);
     let failure_evidence = if streamed_terminal {
         format!(
-            "provider_turn_timeout: provider exceeded configured wall-clock cap of {}s after partial output",
-            config.chat_timeout_secs
+            "provider_turn_timeout: provider exceeded configured wall-clock cap of {fired_secs}s after partial output"
         )
     } else {
         format!(
-            "provider_turn_timeout: provider exceeded configured wall-clock cap of {}s twice",
-            config.chat_timeout_secs
+            "provider_turn_timeout: provider exceeded configured wall-clock cap of {fired_secs}s twice"
         )
     };
     let handoff = crate::planner::repair::RecoveryHandoff {

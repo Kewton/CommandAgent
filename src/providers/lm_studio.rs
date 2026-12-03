@@ -62,6 +62,11 @@ pub struct LmStudioClient {
     retries: usize,
     /// The run's timeout, kept so a single-shot review can rebuild its client.
     timeout_secs: u64,
+    /// Issue #1192: the per-read bound of `stream_http`. It is `timeout_secs`
+    /// unless a stream deadline is configured, in which case it is the stream's
+    /// effective total so the SSE read timer cannot cut a producing stream before
+    /// the caller's wait loop does. Decided by the `stream_deadline` leaf.
+    stream_read_deadline_secs: u64,
     /// Issue #1123: set on a review's single-shot clone, so this client emits no
     /// eval event of its own during the review. The provider trace and the
     /// `provider_turn_duration` are not the client's and stay.
@@ -142,6 +147,18 @@ fn explicit_stream_opt_in(config: &Config) -> bool {
         || source.starts_with("preset:")
 }
 
+/// Issue #1192: the SSE client's per-read bound, from the resolved stream
+/// deadlines. The decision lives in the `stream_deadline` leaf; this is the
+/// wiring that reads the resolved values off the config.
+fn stream_read_deadline_secs(config: &Config) -> u64 {
+    let resolved = &config.field_sources.stream_timeouts;
+    super::stream_deadline::stream_read_deadline_secs(
+        config.chat_timeout_secs,
+        resolved.idle_secs(),
+        resolved.total_secs(),
+    )
+}
+
 pub(crate) fn process_api_token() -> Option<String> {
     crate::startup_credentials::var(LM_STUDIO_API_TOKEN_ENV)
         .ok()
@@ -195,7 +212,7 @@ impl LmStudioClient {
     pub(crate) fn from_env_for_role(config: &Config, role: ProviderRole) -> anyhow::Result<Self> {
         let reasoning_effort = CompatibleEffortSetting::from_process_env().for_client()?;
         let api_token = process_api_token();
-        Self::new(
+        let client = Self::new(
             config.lm_studio_host.clone(),
             api_token,
             config.chat_timeout_secs,
@@ -203,8 +220,9 @@ impl LmStudioClient {
             config.chat_retries,
             config.openai_api,
             config.eval_events_path.clone(),
-        )
-        .map(|client| client.with_reasoning_effort(reasoning_effort, role))
+        )?
+        .with_stream_read_deadline(stream_read_deadline_secs(config))?;
+        Ok(client.with_reasoning_effort(reasoning_effort, role))
     }
 
     pub(crate) fn from_openai_compatible_env(
@@ -232,6 +250,7 @@ impl LmStudioClient {
             config.openai_api,
             config.eval_events_path.clone(),
         )
+        .and_then(|client| client.with_stream_read_deadline(stream_read_deadline_secs(config)))
         .and_then(|client| {
             let mut client = client.with_reasoning_effort(reasoning_effort, role);
             client.openrouter_routing = ClientRouting::for_role(compatible, role);
@@ -269,6 +288,23 @@ impl LmStudioClient {
             self.max_predict = self.max_predict.min(ceiling);
         }
         self.run_budget = Some(handle.clone());
+        Ok(self)
+    }
+
+    /// Issue #1192: give the SSE client a read bound decided by the resolved
+    /// stream deadlines, so the transport's read timer cannot cut a producing
+    /// stream before the caller's own wait loop. The bind is only the wiring: the
+    /// effective seconds come from `stream_deadline::stream_read_deadline_secs`.
+    /// With no stream deadline set the value is `timeout_secs`, so the rebuilt
+    /// client is byte-identical to the one `new_inner` built.
+    pub fn with_stream_read_deadline(mut self, read_deadline_secs: u64) -> anyhow::Result<Self> {
+        if read_deadline_secs != self.stream_read_deadline_secs {
+            self.stream_http = super::streaming::http_client_stream_bounded(
+                self.timeout_secs,
+                read_deadline_secs,
+            )?;
+            self.stream_read_deadline_secs = read_deadline_secs;
+        }
         Ok(self)
     }
 
@@ -389,6 +425,9 @@ impl LmStudioClient {
             max_predict,
             retries,
             timeout_secs,
+            // The default client keeps the pre-#1192 read bound. The `from_*env`
+            // constructors override it from the resolved stream deadlines.
+            stream_read_deadline_secs: timeout_secs,
             evals_suppressed: false,
             api,
             eval_events_path,

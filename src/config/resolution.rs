@@ -13,8 +13,8 @@ use super::{
     ProviderCliOptions, ProviderSelection, SUPPORTED_PRESET_KEYS, Sourced, ToolProtocol,
     config_paths, parse_config_file_if_present, parse_footer_value, parse_narration_value,
     parse_ollama_think_value, parse_openai_api_value, parse_plan_preset_value,
-    parse_prompt_layout_value, parse_provider_value, parse_stream_value, parse_string_value,
-    parse_tool_protocol_value, parse_u64_value, parse_usize_value, sourced, validate_openai_model,
+    parse_prompt_layout_value, parse_provider_value, parse_string_value, parse_tool_protocol_value,
+    parse_u64_value, parse_usize_value, sourced, validate_openai_model,
 };
 use crate::cli::Cli;
 use std::path::Path;
@@ -300,6 +300,7 @@ pub(super) fn merge_inherited_preset(target: &mut PresetConfig, source: &PresetC
     merge_preset_field(&mut target.narration, &source.narration);
     merge_preset_field(&mut target.footer, &source.footer);
     merge_preset_field(&mut target.stream, &source.stream);
+    super::stream_timeouts::merge_inherited(target, source);
     merge_preset_field(&mut target.openrouter_provider, &source.openrouter_provider);
     merge_preset_field(
         &mut target.classifier_disable_thinking,
@@ -445,12 +446,9 @@ pub(super) fn parse_preset_key(
                 source,
             ))
         }
-        "stream" => {
-            preset.stream = Some(sourced(
-                parse_stream_value(path, line_no, &full_key, value)?,
-                source,
-            ))
-        }
+        key if super::stream_timeouts::is_preset_key(key) => super::stream_timeouts::parse_into(
+            preset, path, line_no, &full_key, key, value, source,
+        )?,
         "prompt_layout" => {
             preset.prompt_layout = Some(sourced(
                 parse_prompt_layout_value(path, line_no, &full_key, value)?,
