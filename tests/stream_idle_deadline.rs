@@ -491,6 +491,66 @@ fn a_pre_chunk_stream_failure_under_the_stream_total_is_not_a_timeout() {
 }
 
 // ---------------------------------------------------------------------------
+// Review finding 1: the SSE transport's per-read timer must not cut a producing
+// stream before the caller's own stream deadlines do.
+// ---------------------------------------------------------------------------
+
+/// Finding 1: chunks arrive every 2.4s — far slower than the 1s chat cap, well
+/// inside a 4s idle deadline and an 8s total. Before the fix the SSE client's
+/// read timer is the 1s chat cap, so the stream dies at ~1s with an HTTP read
+/// error (finish_reason=error, timed_out=false). With the read bound raised to
+/// the stream's effective total it completes.
+#[test]
+fn a_slow_producing_stream_is_not_cut_by_the_chat_read_timer() {
+    let fake = FakeSse::spawn(Script::Producing {
+        chunks: 3,
+        every: Duration::from_millis(2400),
+    });
+    let config = stream_config(&fake.base_url, 1, Some(4), Some(8));
+
+    let started = std::time::Instant::now();
+    let outcome = run_turn(&config);
+    let elapsed = started.elapsed();
+
+    assert!(
+        outcome.result.is_ok(),
+        "a stream slower than the chat cap but inside its own bounds must complete, got {:?}",
+        outcome.result.as_ref().err().map(ToString::to_string)
+    );
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "the turn must run well past the 1s chat cap: {elapsed:?}"
+    );
+    assert_eq!(fake.requests(), 1, "one send for one completed turn");
+}
+
+/// Finding 1 (unset control): with no stream deadline the SSE read timer is the
+/// `chat_timeout_secs` itself, so a 2.4s-gap stream still dies at ~1s with the
+/// pre-#1192 failure shape. This pins the unset behavior the fix must preserve.
+#[test]
+fn an_unset_stream_keeps_the_chat_read_timer() {
+    let fake = FakeSse::spawn(Script::Producing {
+        chunks: 3,
+        every: Duration::from_millis(2400),
+    });
+    let config = stream_config(&fake.base_url, 1, None, None);
+
+    let started = std::time::Instant::now();
+    let outcome = run_turn(&config);
+    let elapsed = started.elapsed();
+
+    assert!(
+        outcome.result.is_err(),
+        "with no stream deadline the 1s chat read timer still ends the stream"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the unset read timer stays the chat cap, not a stream total: {elapsed:?}"
+    );
+    assert_eq!(fake.requests(), 1, "a cut stream is not resent");
+}
+
+// ---------------------------------------------------------------------------
 // Review finding 4: a preset must reject zero, like the CLI flag.
 // ---------------------------------------------------------------------------
 

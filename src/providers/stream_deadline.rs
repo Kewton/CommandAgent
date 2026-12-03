@@ -195,6 +195,25 @@ impl Bounds {
     }
 }
 
+/// Issue #1192: the per-read HTTP bound of a streamed send.
+///
+/// The SSE transport's read timer must not cut a producing stream before the
+/// caller's own wait loop does. When no stream deadline is set it is the call's
+/// `chat_timeout_secs`, the pre-#1192 client exactly. When one is set it is the
+/// effective total (the explicit total, else `chat_timeout_secs`), so the timer
+/// only ends a stream that has been silent for the whole turn's own cap; the
+/// wait loop still ends it at the nearer of the idle deadline and the total.
+pub fn stream_read_deadline_secs(
+    chat_secs: u64,
+    idle_secs: Option<u64>,
+    total_secs: Option<u64>,
+) -> u64 {
+    if idle_secs.is_none() && total_secs.is_none() {
+        return chat_secs;
+    }
+    total_secs.unwrap_or(chat_secs)
+}
+
 /// The bounds of one provider call, from its streaming state and the resolved
 /// settings.
 ///
@@ -306,6 +325,23 @@ mod tests {
             bounds.kind_at(secs(400), Duration::ZERO),
             DeadlineKind::StreamTotal
         );
+    }
+
+    #[test]
+    fn the_stream_read_deadline_is_the_chat_cap_when_nothing_is_set() {
+        // The pre-#1192 client: identical bytes, test-visible through this value.
+        assert_eq!(stream_read_deadline_secs(1, None, None), 1);
+        assert_eq!(stream_read_deadline_secs(600, None, None), 600);
+    }
+
+    #[test]
+    fn a_stream_deadline_raises_the_read_bound_to_the_effective_total() {
+        // A stream whose chunks arrive every 2.4s must survive a 1s chat cap when
+        // the stream's own bounds are 4s idle and 8s total.
+        assert_eq!(stream_read_deadline_secs(1, Some(4), Some(8)), 8);
+        // An idle-only setting keeps `chat_timeout_secs` as the total.
+        assert_eq!(stream_read_deadline_secs(1, Some(4), None), 1);
+        assert_eq!(stream_read_deadline_secs(5, None, Some(30)), 30);
     }
 
     #[test]
