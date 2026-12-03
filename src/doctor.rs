@@ -78,6 +78,10 @@ pub struct DoctorReport {
     pub schema_version: &'static str,
     pub status: CheckStatus,
     pub checks: Vec<DoctorCheck>,
+    /// The default cap is shown in the human report without changing the pinned
+    /// pre-#1013 JSON, which the golden test compares whole.
+    #[serde(skip)]
+    pub step_wall_clock: Option<String>,
 }
 
 impl DoctorReport {
@@ -93,6 +97,7 @@ impl DoctorReport {
             schema_version: SCHEMA_VERSION,
             status,
             checks,
+            step_wall_clock: None,
         }
     }
 
@@ -124,6 +129,9 @@ impl DoctorReport {
             {
                 lines.push(format!("  Remediation: {remediation}"));
             }
+        }
+        if let Some(line) = &self.step_wall_clock {
+            lines.push(line.clone());
         }
         lines.join("\n")
     }
@@ -252,7 +260,21 @@ fn collect_report(
     ));
     checks.push(dotenv_check(root));
     scrub_checks(&mut checks, root, resolved);
-    DoctorReport::from_checks(checks)
+    let mut report = DoctorReport::from_checks(checks);
+    report.step_wall_clock = resolved.and_then(default_step_wall_clock_line);
+    report
+}
+
+/// The human report always shows the effective cap. When no layer declares it,
+/// the JSON would change the pre-#1013 golden, so the default is human-only.
+fn default_step_wall_clock_line(config: &Config) -> Option<String> {
+    let resolved = &config.field_sources.step_wall_clock_cap;
+    (resolved.source == "default").then(|| {
+        format!(
+            "Step wall-clock cap: {} ms per structured stage (source=default)",
+            resolved.cap.as_millis()
+        )
+    })
 }
 
 /// Scrub every diagnostic message and detail with the run and `${ENV}` staging

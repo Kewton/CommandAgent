@@ -652,23 +652,7 @@ fn run_session_planned(
             }
         }
         let now = Instant::now();
-        if let Some(bound) = step_wall_clock.verdict(now) {
-            let dominant = dominant_time_sink_text(&time_sinks);
-            let mut event = json!({
-                "event": "loop_stop",
-                "reason": "step_wall_clock_exhausted",
-                "elapsed_ms": step_wall_clock.elapsed(now).as_millis(),
-                "cap_ms": step_wall_clock.cap().as_millis(),
-                "dominant_time_sink": dominant,
-                "top_time_sinks": time_sinks,
-                "session_scope": options.scope.as_str(),
-                "step_kind": options.step_kind.map(RunSessionStepKind::as_str).unwrap_or(""),
-                "phase_scope": options.phase_scope.as_deref().unwrap_or(""),
-            });
-            step_wall_clock.extend_event(now, bound, &mut event);
-            eval_events::emit(config.eval_events_path.as_deref(), event);
-            bail!("step_wall_clock_exhausted: {dominant}");
-        }
+        step_wall_clock.stop_if_exhausted(now, config, &options, &time_sinks)?;
         if ui.interrupted() {
             bail!("interrupted by user");
         }
@@ -745,6 +729,8 @@ fn run_session_planned(
         budget_closing.note_request(&request_messages);
         let label = format!("{} {}", client.label(), config.model);
         let call_scope = provider_call_scope_for_options(&options, pending_feedback.as_deref());
+        let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
+        let provider_config = step_wall_clock.provider_config(config, Instant::now());
         let mut turn_events =
             eval_events::provider_turn::ExecutionTelemetry::new(config.eval_events_path.as_deref());
         let chat_outcome = {
@@ -753,7 +739,7 @@ fn run_session_planned(
             let mut outcome = budget_closing.chat_with_cancel_and_stream(
                 &mut watch,
                 shared,
-                config,
+                &provider_config,
                 provider_call::ProviderChatRequest {
                     scope: call_scope,
                     model: &config.model,
@@ -773,14 +759,19 @@ fn run_session_planned(
         };
         output_limit.settle();
         let provider_turn_elapsed = chat_outcome.elapsed;
-        record_time_sink(
-            &mut time_sinks,
-            TimeSink {
-                kind: "provider",
-                label: call_scope.as_str().to_string(),
-                duration_ms: provider_turn_elapsed.as_millis(),
-            },
-        );
+        let provider_sink = TimeSink {
+            kind: "provider",
+            label: call_scope.as_str().to_string(),
+            duration_ms: provider_turn_elapsed.as_millis(),
+        };
+        step_wall_clock.record_sink(provider_stage.as_deref(), provider_sink.clone());
+        record_time_sink(&mut time_sinks, provider_sink);
+        step_wall_clock.stop_if_structured_exhausted(
+            Instant::now(),
+            config,
+            &options,
+            &time_sinks,
+        )?;
         let provider_turn_timed_out =
             chat_outcome.turn_timed_out(config.chat_timeout_secs, provider_turn_elapsed);
         // Issue #1156: a streamed turn whose deadline came after the first chunk
@@ -1312,6 +1303,12 @@ fn run_session_planned(
                 pending_feedback = Some(feedback.to_string());
                 continue;
             }
+            step_wall_clock.stop_if_structured_exhausted(
+                Instant::now(),
+                config,
+                &options,
+                &time_sinks,
+            )?;
             return Ok(RunSessionOutcome {
                 final_text: reply.content,
                 stop_reason: RunStopReason::AssistantFinal,
@@ -1631,7 +1628,10 @@ fn run_session_planned(
                             options.dependency_setup_authority,
                             context.offline,
                             config.eval_events_path.as_deref(),
-                            || ui.interrupted(),
+                            || {
+                                ui.interrupted()
+                                    || step_wall_clock.structured_expired(Instant::now())
+                            },
                             || ui.force_interrupted(),
                         )
                     })
@@ -1641,11 +1641,17 @@ fn run_session_planned(
                         &call.name,
                         &call.arguments,
                         &context,
-                        || ui.interrupted(),
+                        || ui.interrupted() || step_wall_clock.structured_expired(Instant::now()),
                         || ui.force_interrupted(),
                     )
                 }
             };
+            step_wall_clock.stop_if_structured_exhausted(
+                Instant::now(),
+                config,
+                &options,
+                &time_sinks,
+            )?;
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
             let result = match result {
                 Ok(result) => {
@@ -1748,15 +1754,14 @@ fn run_session_planned(
                         None
                     };
                     if let Some(duration_ms) = duration_ms {
-                        record_time_sink(
-                            &mut time_sinks,
-                            TimeSink {
-                                kind: "command",
-                                label: extract_command_timeout_command(&err_text)
-                                    .unwrap_or_else(|| call.name.clone()),
-                                duration_ms: u128::from(duration_ms),
-                            },
-                        );
+                        let sink = TimeSink {
+                            kind: "command",
+                            label: extract_command_timeout_command(&err_text)
+                                .unwrap_or_else(|| call.name.clone()),
+                            duration_ms: u128::from(duration_ms),
+                        };
+                        step_wall_clock.record_sink(provider_stage.as_deref(), sink.clone());
+                        record_time_sink(&mut time_sinks, sink);
                     }
                     eval_events::emit(
                         config.eval_events_path.as_deref(),
@@ -1865,15 +1870,14 @@ fn run_session_planned(
             if call.name == "Bash"
                 && let Some(duration_ms) = extract_elapsed_ms(&result)
             {
-                record_time_sink(
-                    &mut time_sinks,
-                    TimeSink {
-                        kind: "command",
-                        label: recovered_bash_command(&call.name, &call.arguments)
-                            .unwrap_or_else(|| "Bash".to_string()),
-                        duration_ms: u128::from(duration_ms),
-                    },
-                );
+                let sink = TimeSink {
+                    kind: "command",
+                    label: recovered_bash_command(&call.name, &call.arguments)
+                        .unwrap_or_else(|| "Bash".to_string()),
+                    duration_ms: u128::from(duration_ms),
+                };
+                step_wall_clock.record_sink(provider_stage.as_deref(), sink.clone());
+                record_time_sink(&mut time_sinks, sink);
             }
             let execution_progress = (call.name == "Bash" && !bash_policy_substituted).then(|| {
                 execution_progress_tracker.observe_bash(
@@ -1984,6 +1988,12 @@ fn run_session_planned(
                 pending_feedback = Some(feedback.to_string());
                 continue;
             }
+            step_wall_clock.stop_if_structured_exhausted(
+                Instant::now(),
+                config,
+                &options,
+                &time_sinks,
+            )?;
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({
@@ -2120,6 +2130,12 @@ fn run_session_planned(
             )
             && !implementation_completion.stage_holds_tool_only_completion()
         {
+            step_wall_clock.stop_if_structured_exhausted(
+                Instant::now(),
+                config,
+                &options,
+                &time_sinks,
+            )?;
             eval_events::emit(
                 config.eval_events_path.as_deref(),
                 json!({

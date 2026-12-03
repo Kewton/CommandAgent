@@ -8,13 +8,24 @@ mod with_the_strict_isolation {
     use std::collections::BTreeSet;
     use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Output;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use commandagent::config::{
+        Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
+        PromptLayout, Provider, StepWallClockCap,
+    };
+    use commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui;
+    use commandagent::providers::client_from_config;
+    use commandagent::state::SessionSnapshot;
+    use commandagent::tools::os_sandbox::{
+        SandboxAvailability, SandboxMode, SandboxPolicy, install_for_test, reset_for_test,
+    };
     use commandagent::tools::profile_tools::directory_pin;
+    use commandagent::tui::NOOP_UI;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
 
@@ -176,11 +187,15 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         }
 
         fn write_tool(&self, tool: (&str, &str, &str), inputs: &[&str]) {
+            self.write_tool_with_script(tool, inputs, &tool_script());
+        }
+
+        fn write_tool_with_script(&self, tool: (&str, &str, &str), inputs: &[&str], body: &str) {
             let (tool_id, name, output) = tool;
             let directory = self.tools.join(tool_id);
             std::fs::create_dir_all(&directory).unwrap();
             let script = directory.join("tool.sh");
-            std::fs::write(&script, tool_script()).unwrap();
+            std::fs::write(&script, body).unwrap();
             let shell = std::fs::canonicalize("/bin/bash").unwrap();
             let schema = stage_schema(inputs);
             let descriptor = json!({
@@ -225,6 +240,24 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             self.write_tool(
                 (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
                 &[UPPER_OUTPUT, FIXED_INPUT],
+            );
+            self.write_tool(
+                (THIRD_TOOL_ID, THIRD_TOOL, THIRD_OUTPUT),
+                &[LOWER_OUTPUT, FIXED_INPUT],
+            );
+        }
+
+        /// The same walk, with the middle stage's own process busy for two
+        /// seconds in the shell. Its time is the stage's, but not a sink.
+        fn write_three_tools_with_slow_middle(&self) {
+            self.write_tool((UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT), &[FIXED_INPUT]);
+            self.write_tool_with_script(
+                (LOWER_TOOL_ID, LOWER_TOOL, LOWER_OUTPUT),
+                &[UPPER_OUTPUT, FIXED_INPUT],
+                &tool_script().replace(
+                    "status=passed;",
+                    "start=$SECONDS; while (( SECONDS - start < 6 )); do :; done\nstatus=passed;",
+                ),
             );
             self.write_tool(
                 (THIRD_TOOL_ID, THIRD_TOOL, THIRD_OUTPUT),
@@ -366,11 +399,13 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
 
     /// Runs the shipped binary with a clean environment. The cap and adapter
     /// registry go to the child only; this process's environment is untouched.
+    /// `cap_ms` is `None` when the test wants the environment explicitly unset.
     fn run_binary(
         fixture: &Fixture,
         url: &str,
         profile: &str,
-        cap_ms: &str,
+        cap_ms: Option<&str>,
+        extra: &[&str],
         extension_root: bool,
     ) -> Output {
         let home = fixture.evidence.join("home");
@@ -406,8 +441,16 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             .env("XDG_STATE_HOME", &state_home)
             .env("TMPDIR", fixture.evidence.join("tmp"))
             .env(REGISTRY_ENV, &fixture.registry)
-            .env(EVENTS_ENV, fixture.evidence.join("events.jsonl"))
-            .env(CAP_ENV, cap_ms);
+            .env(EVENTS_ENV, fixture.evidence.join("events.jsonl"));
+        match cap_ms {
+            Some(cap_ms) => {
+                command.env(CAP_ENV, cap_ms);
+            }
+            None => {
+                command.env_remove(CAP_ENV);
+            }
+        }
+        command.args(extra);
         std::fs::create_dir_all(fixture.evidence.join("tmp")).unwrap();
         if extension_root {
             command
@@ -421,6 +464,121 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
+    fn in_process_config(root: &Path, evidence: &Path, url: &str) -> Config {
+        Config {
+            workspace_root: root.to_path_buf(),
+            state_dir: evidence.join("state"),
+            eval_events_path: Some(evidence.join("events.jsonl")),
+            completion_contract_path: None,
+            yes: true,
+            offline: false,
+            context_budget: 100_000,
+            model: "m".to_string(),
+            provider: Provider::LmStudio,
+            tool_protocol: None,
+            openai_api: OpenAiApi::ChatCompletions,
+            prompt_layout: PromptLayout::Stable,
+            plan_preset: PlanPreset::None,
+            intent_override: None,
+            planner_model: "m".to_string(),
+            planner_provider: Provider::LmStudio,
+            planner_think: Some(OllamaThink::False),
+            classifier_model: "m".to_string(),
+            classifier_provider: Provider::LmStudio,
+            openai_compatible: None,
+            ollama_host: "http://localhost:11434".to_string(),
+            ollama_think: None,
+            lm_studio_host: url.to_string(),
+            num_predict: 100,
+            max_iterations: 8,
+            recovery_plan_auto_runs: 0,
+            chat_timeout_secs: 30,
+            chat_timeout_source: "override:test".to_string(),
+            field_sources: ConfigFieldSources::default(),
+            chat_retries: 1,
+            stream: false,
+            resume: None,
+            fresh_session: false,
+            no_footer: false,
+            narration: NarrationMode::Normal,
+            profile: PROFILE.to_string(),
+            profile_explicit: true,
+            profile_inference: None,
+            style: "default".to_string(),
+            action: Action::Repl,
+        }
+    }
+
+    const P2_CHILD_ENV: &str = "STAGE_WALL_CLOCK_P2_CHILD";
+
+    /// Not a test by itself: the parent starts this in a child process so the
+    /// environment (and the cap) is set without touching this process, while two
+    /// sessions over one ledger run in a single process.
+    #[test]
+    fn p2_child() {
+        let Some(_marker) = std::env::var_os(P2_CHILD_ENV) else {
+            return;
+        };
+        let root = PathBuf::from(std::env::var_os("P2_ROOT").expect("P2_ROOT"));
+        let evidence = PathBuf::from(std::env::var_os("P2_EVIDENCE").expect("P2_EVIDENCE"));
+        let extension = PathBuf::from(std::env::var_os("P2_EXTENSION").expect("P2_EXTENSION"));
+        let url = std::env::var("P2_URL").expect("P2_URL");
+        let url2 = std::env::var("P2_URL2").expect("P2_URL2");
+        commandagent::planner::extension_profiles::register(&extension).unwrap();
+        let tmp = evidence.join("sandbox/run");
+        std::fs::create_dir_all(&tmp).unwrap();
+        install_for_test(
+            SandboxMode::Auto,
+            SandboxPolicy::new(&root, &tmp),
+            SandboxAvailability::Available,
+        );
+        let events_path = evidence.join("events.jsonl");
+        let mut first = in_process_config(&root, &evidence, &url);
+        first.field_sources.step_wall_clock_cap = StepWallClockCap {
+            cap: Duration::from_secs(100_000),
+            source: "flag".to_string(),
+        };
+        {
+            let mut client = client_from_config(&first, false).unwrap();
+            let _ = run_session_with_outcome_with_ui(
+                client.as_mut(),
+                &mut SessionSnapshot::new(),
+                PROMPT,
+                &[],
+                &first,
+                &NOOP_UI,
+            );
+        }
+        let boundary = std::fs::read_to_string(&events_path)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        let second = in_process_config(&root, &evidence, &url2);
+        {
+            let mut client = client_from_config(&second, false).unwrap();
+            let _ = run_session_with_outcome_with_ui(
+                client.as_mut(),
+                &mut SessionSnapshot::new(),
+                PROMPT,
+                &[],
+                &second,
+                &NOOP_UI,
+            );
+        }
+        reset_for_test();
+        let events = std::fs::read_to_string(&events_path).unwrap_or_default();
+        let stop = events
+            .lines()
+            .skip(boundary)
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| {
+                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
+            })
+            .unwrap_or_else(|| panic!("no wall-clock stop in the second session"));
+        assert_eq!(stop["stage"], "middle", "{stop}");
+        assert_eq!(stop["bound"], "per_stage", "{stop}");
+    }
+
     /// The three stages, each under a 1200 ms per-stage allowance, whose total
     /// still passes it. The same run stopped on the single cap before #1195.
     #[test]
@@ -430,7 +588,7 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         fixture.write_three_tools();
         let responder: Responder = Arc::new(|index, body| {
             if index <= 3 {
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(900));
             }
             match index {
                 1 => tool_reply(UPPER_TOOL, "good", "initial"),
@@ -441,7 +599,7 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         });
         let http = FakeHttp::start(responder);
         let started = Instant::now();
-        let output = run_binary(&fixture, &http.url, PROFILE, "1200", true);
+        let output = run_binary(&fixture, &http.url, PROFILE, Some("2500"), &[], true);
         let elapsed = started.elapsed();
         http.finish();
         assert!(
@@ -450,7 +608,7 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             stderr(&output)
         );
         assert!(
-            elapsed > Duration::from_millis(1200),
+            elapsed > Duration::from_millis(2500),
             "the run has to outlast the single cap: {elapsed:?}"
         );
         for output in [UPPER_OUTPUT, LOWER_OUTPUT, THIRD_OUTPUT] {
@@ -479,7 +637,7 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             _ => text_reply("done"),
         });
         let http = FakeHttp::start(responder);
-        let output = run_binary(&fixture, &http.url, PROFILE, "300", true);
+        let output = run_binary(&fixture, &http.url, PROFILE, Some("300"), &[], true);
         http.finish();
         assert!(!output.status.success(), "the cap must stop the run");
         let error = stderr(&output);
@@ -507,7 +665,14 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         let fixture = Fixture::new(false);
         let responder: Responder = Arc::new(|_, _| text_reply("never asked"));
         let http = FakeHttp::start(responder);
-        let output = run_binary(&fixture, &http.url, "generic", "0", false);
+        let output = run_binary(
+            &fixture,
+            &http.url,
+            "generic",
+            None,
+            &["--step-wall-clock-cap-secs", "0"],
+            false,
+        );
         http.finish();
         assert!(
             !output.status.success(),
@@ -538,5 +703,152 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             "{stop}"
         );
         assert_eq!(stop["cap_ms"], 0, "{stop}");
+        assert_eq!(stop["event"], "loop_stop", "{stop}");
+        assert_eq!(stop["reason"], "step_wall_clock_exhausted", "{stop}");
+        assert_eq!(
+            stop["dominant_time_sink"], "no timed command/provider recorded",
+            "{stop}"
+        );
+        assert_eq!(stop["top_time_sinks"], json!([]), "{stop}");
+        assert_eq!(stop["session_scope"], "minimal-loop", "{stop}");
+        assert_eq!(stop["step_kind"], "", "{stop}");
+        assert_eq!(stop["phase_scope"], "", "{stop}");
+        assert!(stop["elapsed_ms"].is_number(), "{stop}");
+    }
+
+    /// P1: a final response that arrives past the stage allowance must not be a
+    /// success. The provider wait is cut by the remaining stage time and the
+    /// completion is checked again before it is returned.
+    #[test]
+    fn a_final_response_past_the_stage_cap_does_not_succeed() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(UPPER_TOOL, "good", "initial")
+            }
+            2 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(LOWER_TOOL, "good", &downstream_revision(body))
+            }
+            3 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(THIRD_TOOL, "good", &downstream_revision(body))
+            }
+            4 => {
+                std::thread::sleep(Duration::from_millis(3250));
+                text_reply("done")
+            }
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let output = run_binary(&fixture, &http.url, PROFILE, Some("2000"), &[], true);
+        http.finish();
+        let error = stderr(&output);
+        assert!(
+            !output.status.success(),
+            "a response past the cap must not succeed: {error}"
+        );
+        assert!(error.contains("step_wall_clock_exhausted"), "{error}");
+        let stop = fixture.wall_clock_stop();
+        assert_eq!(stop["bound"], "per_stage", "{stop}");
+    }
+
+    /// P2: a later session in the same process starts from the ledger. The upper
+    /// stage was sealed by the earlier session, so the middle timeout names
+    /// "middle" rather than the first declared stage.
+    #[test]
+    fn a_later_session_names_the_ledgers_stage() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        for directory in ["home", "state-home", "tmp"] {
+            std::fs::create_dir_all(fixture.evidence.join(directory)).unwrap();
+        }
+        let first: Responder = Arc::new(|index, _| match index {
+            1 => tool_reply(UPPER_TOOL, "good", "initial"),
+            _ => text_reply("stopping"),
+        });
+        let second: Responder = Arc::new(|index, _| match index {
+            1 => tool_reply(LOWER_TOOL, "good", "not-a-revision"),
+            2 => {
+                std::thread::sleep(Duration::from_millis(1200));
+                text_reply("done")
+            }
+            _ => text_reply("done"),
+        });
+        let first_http = FakeHttp::start(first);
+        let second_http = FakeHttp::start(second);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "with_the_strict_isolation::p2_child",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .env("HOME", fixture.evidence.join("home"))
+            .env("XDG_STATE_HOME", fixture.evidence.join("state-home"))
+            .env("TMPDIR", fixture.evidence.join("tmp"))
+            .env(REGISTRY_ENV, &fixture.registry)
+            .env(CAP_ENV, "500")
+            .env(P2_CHILD_ENV, "1")
+            .env("P2_ROOT", &fixture.root)
+            .env("P2_EVIDENCE", &fixture.evidence)
+            .env("P2_EXTENSION", &fixture.extension_root)
+            .env("P2_URL", &first_http.url)
+            .env("P2_URL2", &second_http.url)
+            .output()
+            .expect("run the P2 child");
+        first_http.finish();
+        second_http.finish();
+        assert!(
+            child.status.success(),
+            "child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    /// P4: a middle stage that spent its time in its own process is named by
+    /// that stage's provider, not by the earlier stage's longer provider.
+    #[test]
+    fn a_stage_stop_names_that_stages_sink() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools_with_slow_middle();
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(2000));
+                tool_reply(UPPER_TOOL, "good", "initial")
+            }
+            2 => {
+                std::thread::sleep(Duration::from_millis(50));
+                tool_reply(LOWER_TOOL, "good", &downstream_revision(body))
+            }
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let output = run_binary(&fixture, &http.url, PROFILE, Some("5000"), &[], true);
+        http.finish();
+        assert!(!output.status.success(), "the cap must stop the run");
+        let stop = fixture.wall_clock_stop();
+        assert_eq!(stop["stage"], "middle", "{stop}");
+        let dominant = stop["dominant_time_sink"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let millis = dominant
+            .split(" took ")
+            .nth(1)
+            .and_then(|rest| rest.split(" ms").next())
+            .and_then(|value| value.parse::<u128>().ok())
+            .unwrap_or_else(|| panic!("no duration: {stop}"));
+        assert!(millis < 1000, "the middle stage's own sink: {stop}");
     }
 }

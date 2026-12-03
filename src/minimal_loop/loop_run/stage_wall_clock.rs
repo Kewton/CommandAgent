@@ -1,20 +1,26 @@
 //! The step wall clock measured per structured stage (Issue #1195).
 //!
-//! A run with structured stages gets one cap per stage: the clock restarts when
-//! every target of a stage is sealed. A run without a stage keeps the single cap
-//! measured from the session start, and its event is unchanged. The whole run is
-//! also bounded by `cap * stage count`, so a boundary reset cannot make it
-//! unbounded. The default and the existing environment name are untouched.
+//! A run with structured stages gets one cap per stage: the clock follows the
+//! host ledger's snapshot at each batch, so a session that starts mid-run, a
+//! stage sealed out of order, and an upstream invalidation all move the current
+//! stage where the ledger moved it. The run is bounded by `cap * stage count`.
+//! A run without a stage keeps the single cap measured from the session start,
+//! read at the same moment as before, and its event is unchanged.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::context::RunSessionOptions;
+use super::context::{RunSessionOptions, RunSessionStepKind};
+use super::state::TimeSink;
 use crate::config::{Config, StepWallClockCap};
-use crate::planner::structured_stages::StageNote;
-use crate::planner::structured_stages::contract::StageRunFacts;
+use crate::planner::structured_stages::contract::{StageContract, StageRunFacts};
+use crate::planner::structured_stages::ledger::LedgerEntry;
+use crate::planner::structured_stages::session_policy::{StageBoundaryCopy, StageBoundaryTracker};
+use crate::planner::structured_stages::{StageNote, StageRun, stage_boundary_copy};
 
 /// Which bound ended the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +38,7 @@ impl ClockBound {
     }
 }
 
-/// One declared stage: its ID, its target IDs, and what this session sealed.
+/// One declared stage: its ID, its target IDs, and what the ledger seals now.
 #[derive(Debug, Clone)]
 struct ClockStage {
     id: String,
@@ -41,31 +47,43 @@ struct ClockStage {
     complete: bool,
 }
 
-/// The clock for one session. It reads the declared stage set once and advances
-/// on the stage progress the loop already receives.
+/// The ledger view this session reads, exactly as `fresh_per_stage` does.
+struct Sampler {
+    run: Arc<StageRun>,
+    tracker: StageBoundaryTracker,
+}
+
+/// The clock for one session. It reads the declared stage set and the ledger
+/// once, then advances on the stage progress the loop already receives.
 pub(crate) struct StageWallClock {
     cap: Duration,
     source: String,
     stages: Option<Vec<ClockStage>>,
+    sampler: Option<Sampler>,
     run_started: Instant,
     stage_started: Instant,
     current_stage: usize,
     exhausted: Option<ClockBound>,
     exhausted_stage: usize,
+    stage_sinks: BTreeMap<String, Vec<TimeSink>>,
 }
 
 impl StageWallClock {
     pub(crate) fn start(config: &Config, options: &RunSessionOptions, now: Instant) -> Self {
         let (cap, source) = effective_cap(config, options);
+        let (stages, sampler) = declared_stages(config);
+        let current_stage = stages.as_ref().map_or(0, |stages| first_open(stages));
         Self {
             cap,
             source,
-            stages: declared_stages(config),
+            stages,
+            sampler,
             run_started: now,
             stage_started: now,
-            current_stage: 0,
+            current_stage,
             exhausted: None,
             exhausted_stage: 0,
+            stage_sinks: BTreeMap::new(),
         }
     }
 
@@ -80,11 +98,13 @@ impl StageWallClock {
             cap,
             source: source.to_string(),
             stages,
+            sampler: None,
             run_started: now,
             stage_started: now,
             current_stage: 0,
             exhausted: None,
             exhausted_stage: 0,
+            stage_sinks: BTreeMap::new(),
         }
     }
 
@@ -105,62 +125,168 @@ impl StageWallClock {
         now.duration_since(self.stage_started)
     }
 
-    pub(crate) fn cap(&self) -> Duration {
-        self.cap
+    /// Ends the run with the wall-clock reason when the bound fired. The caller
+    /// is wiring: the judgment, the dominant sink, and the record are here.
+    pub(crate) fn stop_if_exhausted(
+        &self,
+        now: Instant,
+        config: &Config,
+        options: &RunSessionOptions,
+        time_sinks: &[TimeSink],
+    ) -> anyhow::Result<()> {
+        let Some(bound) = self.verdict(now) else {
+            return Ok(());
+        };
+        let dominant = self.dominant(bound, time_sinks);
+        let mut event = json!({
+            "event": "loop_stop",
+            "reason": "step_wall_clock_exhausted",
+            "elapsed_ms": self.elapsed(now).as_millis(),
+            "cap_ms": self.cap.as_millis(),
+            "dominant_time_sink": dominant,
+            "top_time_sinks": time_sinks,
+            "session_scope": options.scope.as_str(),
+            "step_kind": options.step_kind.map(RunSessionStepKind::as_str).unwrap_or(""),
+            "phase_scope": options.phase_scope.as_deref().unwrap_or(""),
+        });
+        self.extend_event(now, bound, &mut event);
+        crate::eval_events::emit(config.eval_events_path.as_deref(), event);
+        anyhow::bail!("step_wall_clock_exhausted: {dominant}")
     }
 
-    /// Takes in what the tool batch's stage calls did. A stage that just sealed
-    /// is a boundary: the next stage's clock starts there, unless this stage
-    /// already spent its allowance (or the run spent its whole bound), which is
-    /// remembered as the reason to stop.
-    pub(crate) fn observe_stage_notes(&mut self, notes: &[StageNote], now: Instant) {
-        let (newly_complete, count, next) = {
-            let Some(stages) = self.stages.as_mut() else {
-                return;
-            };
-            for note in notes.iter().filter(|note| note.progress) {
-                if let Some(stage) = stages
-                    .iter_mut()
-                    .find(|stage| stage.id == note.target.stage)
-                {
-                    stage.sealed.insert(note.target.target.clone());
-                }
-            }
-            let mut newly_complete = false;
-            for stage in stages.iter_mut() {
-                let complete = !stage.complete
-                    && !stage.targets.is_empty()
-                    && stage
-                        .targets
-                        .iter()
-                        .all(|target| stage.sealed.contains(target));
-                if complete {
-                    stage.complete = true;
-                    newly_complete = true;
-                }
-            }
-            let count = stages.len().max(1);
-            let next = stages
-                .iter()
-                .position(|stage| !stage.complete)
-                .unwrap_or(stages.len() - 1);
-            (newly_complete, count, next)
+    /// The same, only for a structured run. A run with no stage keeps the old
+    /// timing exactly: it is checked at the iteration top only.
+    pub(crate) fn stop_if_structured_exhausted(
+        &self,
+        now: Instant,
+        config: &Config,
+        options: &RunSessionOptions,
+        time_sinks: &[TimeSink],
+    ) -> anyhow::Result<()> {
+        if self.stages.is_none() {
+            return Ok(());
+        }
+        self.stop_if_exhausted(now, config, options, time_sinks)
+    }
+
+    /// The provider's own timeout, shortened to the stage's remaining time for a
+    /// structured run. A no-stage run gets the unchanged config.
+    pub(crate) fn provider_config<'a>(&self, config: &'a Config, now: Instant) -> Cow<'a, Config> {
+        if self.stages.is_none() {
+            return Cow::Borrowed(config);
+        }
+        let remaining = self
+            .cap
+            .saturating_sub(now.duration_since(self.stage_started));
+        let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+        let secs = secs.max(1).min(config.chat_timeout_secs);
+        if secs >= config.chat_timeout_secs {
+            return Cow::Borrowed(config);
+        }
+        let mut scoped = config.clone();
+        scoped.chat_timeout_secs = secs;
+        Cow::Owned(scoped)
+    }
+
+    /// Whether a structured run's stage is already over while a tool runs.
+    pub(crate) fn structured_expired(&self, now: Instant) -> bool {
+        self.stages.is_some() && self.verdict(now).is_some()
+    }
+
+    pub(crate) fn current_stage_id(&self) -> Option<&str> {
+        let stages = self.stages.as_ref()?;
+        stages
+            .get(self.current_stage)
+            .map(|stage| stage.id.as_str())
+    }
+
+    /// Keeps a sink with the stage it was spent in, for the per-stage stop.
+    pub(crate) fn record_sink(&mut self, stage: Option<&str>, sink: TimeSink) {
+        if self.stages.is_none() {
+            return;
+        }
+        let Some(stage) = stage else {
+            return;
         };
-        if !newly_complete {
+        let sinks = self.stage_sinks.entry(stage.to_string()).or_default();
+        super::record_time_sink(sinks, sink);
+    }
+
+    /// Takes in what the tool batch's stage calls did. The ledger snapshot is
+    /// the authority for which stages are sealed and which one is current; a
+    /// stage that just sealed is a boundary. A stage that finished past its
+    /// allowance (or the run past its product bound) is remembered as the
+    /// reason to stop.
+    pub(crate) fn observe_stage_notes(&mut self, notes: &[StageNote], now: Instant) {
+        if self.stages.is_none() {
+            return;
+        }
+        if let Some(sampler) = self.sampler.as_mut() {
+            for note in notes {
+                let _ = sampler.run.note_call(&note.target, note.progress);
+            }
+        }
+        let previous_complete = self
+            .stages
+            .as_ref()
+            .map(|stages| {
+                stages
+                    .iter()
+                    .filter(|stage| stage.complete)
+                    .map(|stage| stage.id.clone())
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let current_before = self.current_stage;
+        let copy = self
+            .sampler
+            .as_ref()
+            .and_then(|sampler| stage_boundary_copy(&sampler.run));
+        let boundary = match (copy.as_ref(), self.sampler.as_mut()) {
+            (Some(copy), Some(sampler)) => sampler.tracker.observe(copy).is_some(),
+            _ => false,
+        };
+        let (completed_now, current_after, count) = {
+            let stages = self.stages.as_mut().expect("checked above");
+            match copy.as_ref() {
+                Some(copy) => apply_copy(stages, copy),
+                None => {
+                    let _ = apply_notes(stages, notes);
+                }
+            }
+            let completed_now = stages
+                .iter()
+                .filter(|stage| stage.complete && !previous_complete.contains(&stage.id))
+                .map(|stage| stage.id.clone())
+                .collect::<Vec<_>>();
+            let current = first_open(stages);
+            (completed_now, current, stages.len().max(1))
+        };
+        self.current_stage = current_after;
+        if !boundary && completed_now.is_empty() {
             return;
         }
         if now.duration_since(self.stage_started) >= self.cap {
+            let failing = completed_now
+                .first()
+                .and_then(|id| {
+                    self.stages
+                        .as_ref()
+                        .and_then(|stages| stages.iter().position(|stage| &stage.id == id))
+                })
+                .unwrap_or(current_before);
             self.exhausted = Some(ClockBound::PerStage);
-            self.exhausted_stage = self.current_stage;
+            self.exhausted_stage = failing;
             return;
         }
         if now.duration_since(self.run_started) >= self.cap.saturating_mul(count as u32) {
             self.exhausted = Some(ClockBound::Run);
-            self.exhausted_stage = self.current_stage;
+            self.exhausted_stage = current_before;
             return;
         }
-        self.stage_started = now;
-        self.current_stage = next;
+        if boundary || !completed_now.is_empty() {
+            self.stage_started = now;
+        }
     }
 
     /// Adds the effective cap, its source, and the stage to a
@@ -170,11 +296,7 @@ impl StageWallClock {
         let Some(stages) = self.stages.as_ref() else {
             return;
         };
-        let stage_index = if self.exhausted.is_some() {
-            self.exhausted_stage
-        } else {
-            self.current_stage
-        };
+        let stage_index = self.stage_index();
         let stage = stages
             .get(stage_index)
             .map(|stage| stage.id.as_str())
@@ -195,38 +317,153 @@ impl StageWallClock {
         }
     }
 
+    fn stage_index(&self) -> usize {
+        if self.exhausted.is_some() {
+            self.exhausted_stage
+        } else {
+            self.current_stage
+        }
+    }
+
+    fn dominant(&self, bound: ClockBound, time_sinks: &[TimeSink]) -> String {
+        if bound == ClockBound::PerStage
+            && let Some(sinks) = self.stage_sinks_for()
+            && !sinks.is_empty()
+        {
+            return super::dominant_time_sink_text(sinks);
+        }
+        super::dominant_time_sink_text(time_sinks)
+    }
+
+    fn stage_sinks_for(&self) -> Option<&[TimeSink]> {
+        let stages = self.stages.as_ref()?;
+        let id = stages.get(self.stage_index())?.id.as_str();
+        self.stage_sinks.get(id).map(Vec::as_slice)
+    }
+
     fn stage_count(&self) -> usize {
         self.stages.as_ref().map_or(1, |stages| stages.len().max(1))
     }
 }
 
+fn first_open(stages: &[ClockStage]) -> usize {
+    stages
+        .iter()
+        .position(|stage| !stage.complete)
+        .unwrap_or(stages.len().saturating_sub(1))
+}
+
+fn apply_copy(stages: &mut [ClockStage], copy: &StageBoundaryCopy) {
+    for stage in stages.iter_mut() {
+        let Some(copied) = copy.stages.iter().find(|copied| copied.id == stage.id) else {
+            continue;
+        };
+        stage.sealed = copied
+            .targets
+            .iter()
+            .filter(|target| target.sealed)
+            .map(|target| target.target.clone())
+            .collect();
+        stage.complete =
+            !copied.targets.is_empty() && copied.targets.iter().all(|target| target.sealed);
+    }
+}
+
+/// The fallback when the ledger is not held yet: a sealed target is progress.
+fn apply_notes(stages: &mut [ClockStage], notes: &[StageNote]) -> bool {
+    let mut changed = false;
+    for note in notes.iter().filter(|note| note.progress) {
+        if let Some(stage) = stages
+            .iter_mut()
+            .find(|stage| stage.id == note.target.stage)
+            && !stage.complete
+        {
+            stage.sealed.insert(note.target.target.clone());
+            if !stage.targets.is_empty()
+                && stage
+                    .targets
+                    .iter()
+                    .all(|target| stage.sealed.contains(target))
+            {
+                stage.complete = true;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn effective_cap(config: &Config, options: &RunSessionOptions) -> (Duration, String) {
+    effective_cap_with(config, options, StepWallClockCap::from_environment())
+}
+
+/// CLI > environment > preset > default. The environment is read here, when the
+/// session starts, exactly where the pre-#1195 leaf read it, even when config
+/// resolution already recorded an environment value.
+fn effective_cap_with(
+    config: &Config,
+    options: &RunSessionOptions,
+    environment: Option<StepWallClockCap>,
+) -> (Duration, String) {
     if let Some(cap) = options.step_wall_clock_cap {
         return (cap, "override".to_string());
     }
     let resolved = &config.field_sources.step_wall_clock_cap;
-    if resolved.source != "default" {
+    if resolved.source == "flag" {
         return (resolved.cap, resolved.source.clone());
     }
-    StepWallClockCap::from_environment()
-        .map(|environment| (environment.cap, environment.source))
-        .unwrap_or_else(|| (resolved.cap, resolved.source.clone()))
+    if let Some(environment) = environment {
+        return (environment.cap, environment.source);
+    }
+    if resolved.source == "env" {
+        return (StepWallClockCap::default().cap, "default".to_string());
+    }
+    (resolved.cap, resolved.source.clone())
 }
 
 /// The declared stage set of this session, read once through the same admission
-/// the session uses. Its contract lists the stages and their targets; nothing is
-/// opened or written. A run whose profile may not hold stages is skipped.
-fn declared_stages(config: &Config) -> Option<Vec<ClockStage>> {
+/// the session uses, and the ledger sampler that keeps it current. Nothing is
+/// opened or written before the first stage call. A run whose profile may not
+/// hold stages is skipped.
+fn declared_stages(config: &Config) -> (Option<Vec<ClockStage>>, Option<Sampler>) {
     use crate::tools::profile_tools::selection;
-    let _may_hold = selection::selection_that_may_hold_stages(&config.profile)?;
-    let admitted =
+    let Some(_may_hold) = selection::selection_that_may_hold_stages(&config.profile) else {
+        return (None, None);
+    };
+    let Some(admitted) =
         crate::tools::profile_tools::admit_selected(&config.workspace_root, &config.profile, None)
-            .ok()??;
-    let run = admitted.stage_run()?;
-    let contract = run
-        .judge_run(StageRunFacts::of_session(config), &config.state_dir)
-        .ok()?;
-    let stages = contract
+            .ok()
+            .flatten()
+    else {
+        return (None, None);
+    };
+    let Some(run) = admitted.stage_run() else {
+        return (None, None);
+    };
+    let facts = StageRunFacts::of_session(config);
+    let Ok(contract) = run.judge_run(facts, &config.state_dir) else {
+        return (None, None);
+    };
+    if run
+        .bind_session(facts, &config.state_dir, LedgerEntry::of_config(config))
+        .is_err()
+    {
+        return (None, None);
+    }
+    let mut stages = clock_stages(&contract);
+    let initial = stage_boundary_copy(&run);
+    if let Some(copy) = initial.as_ref() {
+        apply_copy(&mut stages, copy);
+    }
+    let tracker = initial.as_ref().map_or_else(
+        StageBoundaryTracker::default,
+        StageBoundaryTracker::based_on,
+    );
+    (Some(stages), Some(Sampler { run, tracker }))
+}
+
+fn clock_stages(contract: &StageContract) -> Vec<ClockStage> {
+    contract
         .stages()
         .iter()
         .map(|stage| ClockStage {
@@ -239,17 +476,25 @@ fn declared_stages(config: &Config) -> Option<Vec<ClockStage>> {
             sealed: BTreeSet::new(),
             complete: false,
         })
-        .collect::<Vec<_>>();
-    (!stages.is_empty()).then_some(stages)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use super::{ClockBound, ClockStage, StageWallClock};
+    use super::{
+        ClockBound, ClockStage, StageWallClock, apply_copy, effective_cap_with, first_open,
+    };
+    use crate::config::StepWallClockCap;
+    use crate::minimal_loop::loop_run::RunSessionOptions;
     use crate::planner::structured_stages::StageNote;
     use crate::planner::structured_stages::contract::TargetKey;
+    use crate::planner::structured_stages::session_policy::{
+        StageBoundaryCopy, StageCopy, TargetCopy,
+    };
+    use crate::tools::profile_tools::effects::config_for_test;
 
     fn stage(id: &str, targets: &[&str]) -> ClockStage {
         ClockStage {
@@ -306,6 +551,7 @@ mod tests {
             start,
         );
         clock.observe_stage_notes(&[note("upper", "a")], start + Duration::from_millis(80));
+        assert_eq!(first_open(clock.stages.as_ref().unwrap()), 1);
         assert_eq!(clock.verdict(start + Duration::from_millis(160)), None);
         clock.observe_stage_notes(&[note("middle", "b")], start + Duration::from_millis(160));
         clock.observe_stage_notes(&[note("third", "c")], start + Duration::from_millis(240));
@@ -370,5 +616,127 @@ mod tests {
             clock.verdict(start + Duration::from_millis(350)),
             Some(ClockBound::Run)
         );
+    }
+
+    /// The environment is read when the session starts, not when the config was
+    /// resolved: a recorded `env` source with no environment now is the default.
+    #[test]
+    fn the_cap_environment_is_read_at_session_start() {
+        let mut config = config_for_test(Path::new("/nonexistent"));
+        config.field_sources.step_wall_clock_cap = StepWallClockCap {
+            cap: Duration::from_secs(1),
+            source: "env".to_string(),
+        };
+        let options = RunSessionOptions::default();
+        assert_eq!(
+            effective_cap_with(&config, &options, None).0,
+            Duration::from_secs(900)
+        );
+        let environment = StepWallClockCap {
+            cap: Duration::from_secs(2),
+            source: "env".to_string(),
+        };
+        assert_eq!(
+            effective_cap_with(&config, &options, Some(environment)).0,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            effective_cap_with(
+                &config,
+                &options,
+                Some(StepWallClockCap {
+                    cap: Duration::from_secs(3),
+                    source: "env".to_string(),
+                })
+            )
+            .1,
+            "env"
+        );
+    }
+
+    /// A flag outranks the environment, and the environment outranks a preset.
+    #[test]
+    fn a_flag_beats_the_environment_and_the_environment_beats_a_preset() {
+        let mut config = config_for_test(Path::new("/nonexistent"));
+        config.field_sources.step_wall_clock_cap = StepWallClockCap {
+            cap: Duration::from_secs(5),
+            source: "preset:slow".to_string(),
+        };
+        let environment = StepWallClockCap {
+            cap: Duration::from_secs(2),
+            source: "env".to_string(),
+        };
+        let options = RunSessionOptions {
+            step_wall_clock_cap: Some(Duration::from_secs(1)),
+            ..RunSessionOptions::default()
+        };
+        assert_eq!(
+            effective_cap_with(&config, &options, Some(environment.clone())).0,
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            effective_cap_with(&config, &RunSessionOptions::default(), Some(environment)).0,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            effective_cap_with(&config, &RunSessionOptions::default(), None).0,
+            Duration::from_secs(5)
+        );
+    }
+
+    fn target(name: &str, sealed: bool) -> TargetCopy {
+        TargetCopy {
+            target: name.to_string(),
+            tool: format!("{name}-tool"),
+            output_path: format!("out/{name}.json"),
+            sealed,
+            generation: 0,
+            revision: format!("rev-{name}"),
+            attempts_left: 1,
+            touched: false,
+            function: None,
+        }
+    }
+
+    fn boundary(stages: &[(&str, &str, bool)]) -> StageBoundaryCopy {
+        StageBoundaryCopy {
+            stages: stages
+                .iter()
+                .map(|(id, target_name, sealed)| StageCopy {
+                    id: (*id).to_string(),
+                    depends_on: Default::default(),
+                    targets: vec![target(target_name, *sealed)],
+                })
+                .collect(),
+            run_attempts_left: 1,
+        }
+    }
+
+    /// The ledger copy is the authority: an independent later stage sealed
+    /// first does not become the current stage, and an invalidation reopens it.
+    #[test]
+    fn the_ledger_copy_moves_the_current_stage_both_ways() {
+        let mut stages = three_stages();
+        apply_copy(
+            &mut stages,
+            &boundary(&[
+                ("upper", "a", false),
+                ("middle", "b", false),
+                ("third", "c", true),
+            ]),
+        );
+        assert_eq!(first_open(&stages), 0);
+        assert!(stages[2].complete);
+
+        apply_copy(
+            &mut stages,
+            &boundary(&[
+                ("upper", "a", true),
+                ("middle", "b", true),
+                ("third", "c", false),
+            ]),
+        );
+        assert_eq!(first_open(&stages), 2, "the invalidation reopens third");
+        assert!(!stages[2].complete);
     }
 }
