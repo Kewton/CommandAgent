@@ -23,6 +23,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `footer` | `--no-footer` または `--footer` > preset > トップレベルキー > `on` |
 | `stream` | `--stream` > preset > トップレベルキー > REPL ではオン、直接アクションではオフ |
 | `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
+| `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` 秒 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
 | `api` | `--api` > preset > `chat_completions`（OpenAI と LM Studio） |
 | `tool_protocol` | CLI > preset > プロバイダ能力の既定値 |
@@ -65,7 +66,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 
 ## Preset
 
-`--preset <name>` で preset を選択します。preset セクションでは、現在の 25 キーすべてを
+`--preset <name>` で preset を選択します。preset セクションでは、現在の 26 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -85,6 +86,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | planner provider |
 | `context_budget` | 非負のプラットフォームサイズ整数 | `65536` |
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
+| `step_wall_clock_cap_secs` | 非負の 64 bit 整数。structured stage ごとに適用 | `900`（15 分）。structured stage の無い run は step 全体で 1 つの上限 |
 | `num_predict` | 正の整数（`${ENV}` 展開可）。0・負数・整数でない値は構成エラー | `8192` |
 | `profile` | profile 文字列 | 推論後に `"generic"` |
 | `narration` | `"normal"` または `"quiet"` | `"normal"` |
@@ -395,7 +397,7 @@ OpenAI キーと任意の `LM_STUDIO_API_TOKEN` はプロセス環境だけか�
 | `XDG_STATE_HOME` | 既定の state directory が使うベースを変更します。 |
 | `HOME` | ユーザー設定パスと state directory fallback のホームを指定します。 |
 | `LC_ALL`、次に `LANG` | spinner が UTF-8 frame を使うか決めます。 |
-| `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | step の時間上限をミリ秒で指定する運用向け設定です。`RunSessionOptions` の指定が環境値より優先されます。値は trim して `u64` として解析し、未設定または解析不能なら既定の 15 分を使います。`0` も解析上は有効です。 |
+| `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | step の時間上限をミリ秒で指定する運用向け設定です。優先順位は `--step-wall-clock-cap-secs` > この環境変数 > preset の `step_wall_clock_cap_secs` > 既定の 15 分です。値は trim して `u64` として解析し、未設定または解析不能なら次の層へ進みます。`0` も解析上は有効です。structured stage のある run は上限を stage ごとに適用し、run 全体は 上限 × stage 数 で抑えます。structured stage の無い run は step 全体で 1 つの上限を使います。 |
 | `COMMANDAGENT_PACK_DIRECTORY` | 選択済み pack の directory を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |
 | `COMMANDAGENT_PACK_ID` | 選択済み pack の ID を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |
 | `COMMANDAGENT_PACK_VERSION` | 選択済み pack の version を内部で受け渡します。手で設定せず、`--pack` または preset で指定してください。 |

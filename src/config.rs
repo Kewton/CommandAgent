@@ -22,7 +22,7 @@ mod resolution;
 mod toml_comment;
 mod top_level_keys;
 mod validation;
-pub use preset_keys::SUPPORTED_PRESET_KEYS;
+pub use preset_keys::{SUPPORTED_PRESET_KEYS, StepWallClockCap};
 use resolution::{
     ProviderResolution, load_named_preset, merge_preset, preset_missing_keys, resolve_named_preset,
     resolve_providers,
@@ -443,6 +443,7 @@ pub struct ConfigFieldSources {
     pub classifier_provider: String,
     pub context_budget: String,
     pub chat_timeout_secs: String,
+    pub step_wall_clock_cap: StepWallClockCap,
     pub num_predict: String,
     pub prompt_layout: String,
     pub plan_preset: String,
@@ -466,6 +467,7 @@ impl Default for ConfigFieldSources {
             classifier_provider: "default".to_string(),
             context_budget: "default".to_string(),
             chat_timeout_secs: "default".to_string(),
+            step_wall_clock_cap: StepWallClockCap::default(),
             num_predict: "default".to_string(),
             prompt_layout: "default".to_string(),
             plan_preset: "default".to_string(),
@@ -509,6 +511,7 @@ struct PresetConfig {
     classifier_provider: Option<Sourced<ProviderSelection>>,
     context_budget: Option<Sourced<usize>>,
     chat_timeout_secs: Option<Sourced<u64>>,
+    step_wall_clock_cap_secs: Option<Sourced<u64>>,
     num_predict: Option<Sourced<usize>>,
     prompt_layout: Option<Sourced<PromptLayout>>,
     plan_preset: Option<Sourced<PlanPreset>>,
@@ -715,6 +718,7 @@ impl Config {
             ),
         };
         let num_predict = num_predict::resolve(&cli, &preset);
+        let step_wall_clock_cap = preset_keys::resolve_step_wall_clock_cap(&cli, &preset);
         let prompt_layout = cli
             .prompt_layout
             .map(|value| sourced(PromptLayout::from(value), "flag"))
@@ -822,6 +826,7 @@ impl Config {
             classifier_provider: classifier_provider.source.clone(),
             context_budget: context_budget.source.clone(),
             chat_timeout_secs: chat_timeout_source.clone(),
+            step_wall_clock_cap,
             num_predict: num_predict.source.clone(),
             prompt_layout: prompt_layout.source.clone(),
             plan_preset: plan_preset.source.clone(),

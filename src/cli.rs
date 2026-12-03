@@ -624,6 +624,13 @@ pub struct Cli {
     pub chat_timeout_secs: Option<u64>,
     #[arg(
         long,
+        hide = true,
+        help_heading = "Models and Providers",
+        help = "Set the per-stage wall-clock cap in seconds for a structured-stage run (default 900; a run without structured stages keeps one cap for the whole step)."
+    )]
+    pub step_wall_clock_cap_secs: Option<u64>,
+    #[arg(
+        long,
         default_value_t = 1,
         help_heading = "Models and Providers",
         help = "Set retries after the initial provider attempt."

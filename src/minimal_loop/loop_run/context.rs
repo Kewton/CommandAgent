@@ -233,16 +233,3 @@ pub(super) fn provider_call_scope_for_options(
         RunSessionScope::MinimalLoop | RunSessionScope::PlanRunStep => ProviderCallScope::Executor,
     }
 }
-
-pub(super) fn step_wall_clock_cap(options: &RunSessionOptions) -> Duration {
-    options
-        .step_wall_clock_cap
-        .or_else(step_wall_clock_cap_from_env)
-        .unwrap_or(DEFAULT_STEP_WALL_CLOCK_CAP)
-}
-
-fn step_wall_clock_cap_from_env() -> Option<Duration> {
-    let value = crate::env_compat::var("COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS").ok()?;
-    let millis = value.trim().parse::<u64>().ok()?;
-    Some(Duration::from_millis(millis))
-}

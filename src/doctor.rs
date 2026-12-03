@@ -416,6 +416,9 @@ fn add_resolved_configuration_checks(checks: &mut Vec<DoctorCheck>, config: &Con
             &config.field_sources.num_predict,
         ));
     }
+    if let Some(check) = step_wall_clock_cap_check(config) {
+        checks.push(check);
+    }
     add_setting_check(
         checks,
         "config.profile",
@@ -555,6 +558,30 @@ fn num_predict_check(num_predict: usize, source_detail: &str) -> DoctorCheck {
             "source_detail": source_detail,
         }),
     )
+}
+
+fn step_wall_clock_cap_check(config: &Config) -> Option<DoctorCheck> {
+    let resolved = &config.field_sources.step_wall_clock_cap;
+    if resolved.source == "default" {
+        return None;
+    }
+    let millis = resolved.cap.as_millis();
+    Some(DoctorCheck::new(
+        "config.step_wall_clock_cap",
+        "configuration",
+        "Step wall-clock cap",
+        CheckStatus::Pass,
+        format!(
+            "{millis} ms per structured stage (source={})",
+            resolved.source
+        ),
+        None,
+        json!({
+            "per_stage_cap_ms": millis,
+            "source": resolved.source,
+            "structured_run_cap": "per_stage_cap_ms x stage count",
+        }),
+    ))
 }
 
 fn ollama_think_check(

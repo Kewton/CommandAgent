@@ -20,6 +20,7 @@ classifier_model = "qwen3.6:27b-coding-nvfp4"
 classifier_provider = "ollama"
 context_budget = 65536
 chat_timeout_secs = 600
+step_wall_clock_cap_secs = 900
 profile = "generic"
 narration = "normal"
 footer = "on"

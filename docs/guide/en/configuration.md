@@ -23,6 +23,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `footer` | `--no-footer` or `--footer` > preset > top-level key > `on` |
 | `stream` | `--stream` > preset > top-level key > on for REPL, off for direct actions |
 | `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict` | CLI > preset > built-in/provider-dependent default |
+| `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` seconds |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
 | `api` | `--api` > preset > `chat_completions` (OpenAI and LM Studio) |
 | `tool_protocol` | CLI > preset > provider capability default |
@@ -67,7 +68,7 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 25 current
+Select a preset with `--preset <name>`. A preset section accepts all 26 current
 keys below. String/enumeration values must be double-quoted; numeric values are
 unquoted integers.
 
@@ -88,6 +89,7 @@ unquoted integers.
 | `classifier_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, or `"gemini"` | planner provider |
 | `context_budget` | non-negative platform-sized integer | `65536` |
 | `chat_timeout_secs` | non-negative 64-bit integer | provider-dependent `600` or `180` |
+| `step_wall_clock_cap_secs` | non-negative 64-bit integer, applied per structured stage | `900` (15 minutes); a run without structured stages keeps one cap for the whole step |
 | `num_predict` | positive integer (`${ENV}` expansion allowed); zero, a negative, or a non-integer is a configuration error | `8192` |
 | `profile` | profile string | inferred, then `"generic"` |
 | `narration` | `"normal"` or `"quiet"` | `"normal"` |
@@ -392,7 +394,7 @@ variables also affect normal user-visible behavior:
 | `XDG_STATE_HOME` | Changes the base used by the default state directory. |
 | `HOME` | Supplies user config paths and the fallback state-directory home. |
 | `LC_ALL`, then `LANG` | Determines whether the spinner uses UTF-8 frames. |
-| `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | Sets the operational per-step wall-clock cap in milliseconds. A `RunSessionOptions` value takes precedence over the environment. The value is trimmed and parsed as a `u64`; an unset or unparsable value uses the 15-minute default, and `0` is accepted by the parser. |
+| `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` / `ANVIL_STEP_WALL_CLOCK_CAP_MS` | Sets the operational per-stage wall-clock cap in milliseconds. Precedence is `--step-wall-clock-cap-secs` > this environment value > the preset `step_wall_clock_cap_secs` > the 15-minute default. The value is trimmed and parsed as a `u64`; an unset or unparsable value falls through, and `0` is accepted by the parser. A run with structured stages applies the cap per stage and bounds the whole run by the cap times the stage count; a run without structured stages keeps one cap for the whole step. |
 | `COMMANDAGENT_PACK_DIRECTORY` | Internal handoff for the selected pack directory. Configure it with `--pack` or a preset instead of setting it by hand. |
 | `COMMANDAGENT_PACK_ID` | Internal handoff for the selected pack ID. Configure it with `--pack` or a preset instead of setting it by hand. |
 | `COMMANDAGENT_PACK_VERSION` | Internal handoff for the selected pack version. Configure it with `--pack` or a preset instead of setting it by hand. |

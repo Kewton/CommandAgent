@@ -79,6 +79,7 @@ mod runtime_bash_effects;
 mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
+mod stage_wall_clock;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
 use short_circuit::{ShortCircuitContext, maybe_short_circuit_satisfied_step};
@@ -90,12 +91,12 @@ use super::repair_target::{
 use super::stagnation_carryover::{self, EscalationCarryoverHandle};
 use super::stagnation_escalation::{ReadOnlyToolRejectionContext, WriteRequiredState};
 use super::verifier_bootstrap;
+use context::provider_call_scope_for_options;
 pub(crate) use context::{
     ActionNoToolPolicy, CompletionContractPathMerge, CompletionContractVerification,
     ContractEnforcement, PromptArtifactExtraction, RunSessionOptions, RunSessionScope,
     RunSessionStepKind,
 };
-use context::{provider_call_scope_for_options, step_wall_clock_cap};
 pub use error::{RunSessionError, RunSessionErrorContext};
 use runtime_bash_effects::execute_split_runtime_bash;
 use state::*;
@@ -129,7 +130,6 @@ const ARTIFACT_RECOVERY_ATTEMPT_LIMIT: usize = 3;
 const VERIFY_REPAIR_NO_EDIT_LIMIT: usize = 1;
 const RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT: usize = 2;
 const MALFORMED_NATIVE_TOOL_RETRY_LIMIT: usize = 2;
-const DEFAULT_STEP_WALL_CLOCK_CAP: Duration = Duration::from_secs(15 * 60);
 const COMMAND_TIMEOUT_STRATEGY_FEEDBACK_AT: usize = 2;
 const COMMAND_TIMEOUT_LOOP_LIMIT: usize = 3;
 const EMPTY_RESPONSE_RECOVERY_EXTRA_ITERATIONS: usize = 3;
@@ -546,8 +546,8 @@ fn run_session_planned(
     let mut output_limit =
         output_limit_feedback::OutputLimitFeedback::new(config.eval_events_path.as_deref());
     let step_capability_gate = StepCapabilityGate::from_prompt(user_prompt, &options);
-    let step_started = Instant::now();
-    let step_wall_clock_cap = step_wall_clock_cap(&options);
+    let mut step_wall_clock =
+        stage_wall_clock::StageWallClock::start(config, &options, Instant::now());
     let mut time_sinks: Vec<TimeSink> = Vec::new();
     let iteration_limit = if contract_runtime_enabled && completion_contract.is_some() {
         config.max_iterations
@@ -651,22 +651,22 @@ fn run_session_planned(
                 pending_feedback = Some(feedback);
             }
         }
-        if step_started.elapsed() >= step_wall_clock_cap {
+        let now = Instant::now();
+        if let Some(bound) = step_wall_clock.verdict(now) {
             let dominant = dominant_time_sink_text(&time_sinks);
-            eval_events::emit(
-                config.eval_events_path.as_deref(),
-                json!({
-                    "event": "loop_stop",
-                    "reason": "step_wall_clock_exhausted",
-                    "elapsed_ms": step_started.elapsed().as_millis(),
-                    "cap_ms": step_wall_clock_cap.as_millis(),
-                    "dominant_time_sink": dominant,
-                    "top_time_sinks": time_sinks,
-                    "session_scope": options.scope.as_str(),
-                    "step_kind": options.step_kind.map(RunSessionStepKind::as_str).unwrap_or(""),
-                    "phase_scope": options.phase_scope.as_deref().unwrap_or(""),
-                }),
-            );
+            let mut event = json!({
+                "event": "loop_stop",
+                "reason": "step_wall_clock_exhausted",
+                "elapsed_ms": step_wall_clock.elapsed(now).as_millis(),
+                "cap_ms": step_wall_clock.cap().as_millis(),
+                "dominant_time_sink": dominant,
+                "top_time_sinks": time_sinks,
+                "session_scope": options.scope.as_str(),
+                "step_kind": options.step_kind.map(RunSessionStepKind::as_str).unwrap_or(""),
+                "phase_scope": options.phase_scope.as_deref().unwrap_or(""),
+            });
+            step_wall_clock.extend_event(now, bound, &mut event);
+            eval_events::emit(config.eval_events_path.as_deref(), event);
             bail!("step_wall_clock_exhausted: {dominant}");
         }
         if ui.interrupted() {
@@ -1664,6 +1664,7 @@ fn run_session_planned(
                         }),
                     );
                     let stage_notes = registry.take_stage_notes();
+                    step_wall_clock.observe_stage_notes(&stage_notes, Instant::now());
                     if stage_notes.iter().any(|note| !note.progress) {
                         batch_had_unread_stage_answer = true;
                     }

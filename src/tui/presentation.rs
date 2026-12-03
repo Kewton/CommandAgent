@@ -1653,6 +1653,7 @@ mod tests {
             classifier_provider: "default:planner".to_string(),
             context_budget: "flag".to_string(),
             chat_timeout_secs: "preset:local".to_string(),
+            step_wall_clock_cap: crate::config::StepWallClockCap::default(),
             num_predict: "flag".to_string(),
             prompt_layout: "default".to_string(),
             plan_preset: "default".to_string(),

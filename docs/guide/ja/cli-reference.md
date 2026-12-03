@@ -23,7 +23,9 @@
 
 Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリケーション固有の
 69 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
-公開ユーザーフラグではありません。
+公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
+[構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
+`step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
 
 ## フラグ一覧
 
