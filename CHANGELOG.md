@@ -8,6 +8,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-03
+
+### Added
+
+- Streamed turns can take an idle (inter-chunk) deadline and a separate
+  total deadline: hidden flags `--stream-idle-timeout-secs` and
+  `--stream-total-timeout-secs`, preset keys `stream_idle_timeout_secs` and
+  `stream_total_timeout_secs` (positive seconds only). When set, the SSE read
+  timer follows the effective total so a slow but live stream is not cut by
+  the chat cap, and a fired deadline is recorded in the existing
+  `timeout_source` field (`stream_idle` / `stream_total`). Non-streamed turns
+  keep the chat cap, the no-resend rule after the first chunk is unchanged,
+  and `--doctor` reports the effective values and their source. Unset, the
+  behavior and events are unchanged (#1192).
+
+### Changed
+
+- A `wrong_type` schema refusal now tells the model the expected and the
+  actual type. The model-facing refusal body is built in a fail-closed order:
+  the whole body is normalized and scrubbed with the send scope before it is
+  truncated, so a host word that collides with a registered secret value is
+  masked with it. Other refusals, the event reason, wire and session are
+  unchanged (#1222).
+- Development and CI: dev/test Cargo profiles tuned and `RUSTFLAGS` unified
+  (#1203); duplicate `scripts/ci.sh` runs removed from CI/acceptance and
+  non-Rust verify checks gated by changed paths (#1207); an opt-in `sccache`
+  procedure for Issue worktrees, with its measurement deferred to #1227
+  (#1205); Fast Track lane and rolling merge rules for parallel development
+  (#1209). No change to the shipped binary's behavior.
+
 ## [0.1.6] - 2026-12-02
 
 ### Added
