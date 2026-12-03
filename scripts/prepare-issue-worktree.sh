@@ -41,22 +41,29 @@ writes no file.
 
 <launcher> is resolved the same way as in check-issue-worktree.sh. If the whole
 value names an executable file it is one argument, so a path with spaces works
-as is. Otherwise it is split on whitespace into a command and its arguments,
-e.g. "node <checkout>/bin/commandmate.js". A value that names a file but is not
+as is; a bare file name without a slash is run as ./<name> from the current
+directory, so it does not need to be on PATH. Otherwise it is split on
+whitespace into a command and its arguments, e.g.
+"node <checkout>/bin/commandmate.js". A value that names a file but is not
 executable is not run as a path; it is split like any other command line, which
 usually fails with "permission denied" or "not found". A directory is split the
 same way. When a value is both an executable file and a command line, the file
 reading wins, so pass the `node <path>` form when you need the arguments.
 
+With --sync, sync runs first and then the ID-to-path binding is checked again
+before any instance is touched, because sync can drop a registration and hand
+the ID to another worktree.
+
 Exit codes:
   0  done
   2  usage or safety refusal: bad arguments, the primary base worktree or base
      ID, or a worktree ID that is unregistered or registered to another path
+     (before or after sync)
   1  another preparation step failed
-The cargo-config installer, each instance removal, the worker-skill,
-and the final check-issue-worktree.sh are run as they are: when one fails, that
-command's own non-zero exit status is returned unchanged. A failed sync is
-reported as 1.
+The cargo-config installer, each instance removal, the alias rewrite, the
+worker-skill, and the final check-issue-worktree.sh are run as they are: when
+one fails, that command's own non-zero exit status is returned unchanged. A
+failed sync is reported as 1.
 USAGE
   exit 2
 }
@@ -156,7 +163,12 @@ run_launcher() {
   # whitespace, e.g. `node <checkout>/bin/commandmate.js`. This rule matches
   # check-issue-worktree.sh; see the usage for the ambiguous case.
   if [ -f "$launcher" ] && [ -x "$launcher" ]; then
-    "$launcher" "$@"
+    # A bare file name (no slash) is not found on PATH from the current
+    # directory, so run it through an explicit ./-relative path.
+    case "$launcher" in
+      */*) "$launcher" "$@" ;;
+      *) "./$launcher" "$@" ;;
+    esac
     return
   fi
   local -a parsed
@@ -337,6 +349,27 @@ if [ "$want_sync" -eq 1 ]; then
     echo "sync failed: $launcher sync" >&2
     exit 1
   fi
+  # sync may drop a registration and hand the ID to another worktree, so the
+  # ID-to-path binding must hold again before any instance is touched.
+  echo "  re-checking id $worktree_id after sync"
+  identity_status=0
+  match=$(identity_match) || identity_status=$?
+  if [ "$identity_status" -eq 3 ]; then
+    echo "worktree id $worktree_id is no longer registered after sync;" \
+      "refusing to change any instance" >&2
+    exit 2
+  fi
+  if [ "$identity_status" -ne 0 ]; then
+    echo "cannot read the path registered for worktree id $worktree_id" \
+      "after sync; refusing to change any instance" >&2
+    exit 2
+  fi
+  if [ "$match" != "ok" ]; then
+    echo "worktree id $worktree_id is registered to a different path after" \
+      "sync; refusing to change any instance" >&2
+    exit 2
+  fi
+  echo "  $worktree_id -> $worktree"
 else
   echo "  skipped (not requested; sync resets the cliToolId pin)"
 fi

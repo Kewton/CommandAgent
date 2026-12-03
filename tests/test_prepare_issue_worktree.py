@@ -122,14 +122,19 @@ def env(tmp_path: Path) -> dict[str, str]:
     home = tmp_path / "home"
     home.mkdir()
     # Drop the host's CommandMate endpoint/db variables so a stray call cannot
-    # reach the real server or ~/.commandmate state.
+    # reach the real server or ~/.commandmate state, and its Git variables and
+    # config so a script or fixture started here sees an isolated Git too.
     environment = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(("CM_", "COMMANDMATE_"))
+        if not key.startswith(("CM_", "COMMANDMATE_", "GIT_"))
     }
     environment["HOME"] = str(home)
     environment.pop("CARGO_HOME", None)
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    environment["GIT_CONFIG_SYSTEM"] = os.devnull
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_TERMINAL_PROMPT"] = "0"
     environment["PATH"] = isolated_path(tmp_path / "bin")
     return environment
 
@@ -210,6 +215,7 @@ class FakeCommandmate:
         alias_fixes: bool = True,
         skill_installed: bool = True,
         sync_fails: bool = False,
+        sync_reassigns: dict[str, str | None] | None = None,
     ) -> None:
         self.path = path
         self.state_dir = state_dir
@@ -227,6 +233,10 @@ class FakeCommandmate:
                 "aliasFixes": alias_fixes,
                 "skillInstalled": skill_installed,
                 "syncFails": sync_fails,
+                # ID -> new path (a string) to re-point on sync, or None to drop
+                # the registration. Models CommandMate handing a dropped ID to
+                # another worktree, or removing it outright.
+                "syncReassigns": sync_reassigns or {},
             }
         )
         path.write_text(
@@ -250,8 +260,14 @@ class FakeCommandmate:
             "if argv[0] == 'sync':\n"
             "    if state['syncFails']:\n"
             "        sys.exit(1)\n"
-            "    for value in state['worktrees'].values():\n"
+            "    for worktree_id, value in state['worktrees'].items():\n"
             "        value['cliToolId'] = 'claude'\n"
+            "    for worktree_id, new_path in state['syncReassigns'].items():\n"
+            "        if new_path is None:\n"
+            "            state['worktrees'].pop(worktree_id, None)\n"
+            "            state['instances'].pop(worktree_id, None)\n"
+            "        else:\n"
+            "            state['worktrees'][worktree_id]['path'] = new_path\n"
             "    save()\n"
             "elif argv[0] == 'ls':\n"
             "    print(json.dumps(rows()))\n"
@@ -342,6 +358,7 @@ def prepare(
     launcher: str | Path,
     *extra: str,
     worktree_id: str = "wt-1",
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -357,6 +374,7 @@ def prepare(
         capture_output=True,
         text=True,
         env=env,
+        cwd=cwd,
     )
 
 
@@ -366,13 +384,14 @@ def check(
     launcher: str | None,
     *,
     worktree_id: str = "wt-1",
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run check-issue-worktree.sh directly, with an optional launcher."""
     argv = ["bash", str(CHECK_SCRIPT), str(worktree)]
     if launcher is not None:
         argv += ["--commandmate", launcher, "--worktree-id", worktree_id]
     return subprocess.run(
-        argv, capture_output=True, text=True, env=env
+        argv, capture_output=True, text=True, env=env, cwd=cwd
     )
 
 
@@ -811,6 +830,80 @@ def test_check_command_with_args_launcher_still_splits(
     fake = fake_for(tmp_path, worktree)
 
     result = check(worktree, env, _command_with_args(tmp_path, fake))
+
+    assert result.returncode == 0, result.stderr
+    assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
+
+
+def test_sync_that_reassigns_the_id_stops_before_removal(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    other = another_worktree(tmp_path, env, "CommandAgent-issue-1208-other")
+    # The post-sync check must see wt-1 now at a different path.
+    fake = fake_for(tmp_path, worktree, sync_reassigns={"wt-1": str(other)})
+
+    result = prepare(worktree, env, fake.path, "--sync")
+
+    assert result.returncode != 0
+    assert "different path after" in result.stderr
+    assert_no_instance_work(fake)
+
+
+def test_sync_that_drops_the_id_stops_before_removal(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    # sync drops wt-1 from the registry; CommandMate may hand it to another tree.
+    fake = fake_for(tmp_path, worktree, sync_reassigns={"wt-1": None})
+
+    result = prepare(worktree, env, fake.path, "--sync")
+
+    assert result.returncode != 0
+    assert "no longer registered after sync" in result.stderr
+    assert_no_instance_work(fake)
+
+
+def _bare_launcher(tmp_path: Path) -> tuple[FakeCommandmate, Path]:
+    """A fake launcher whose file name contains spaces (no slash in the name)."""
+    directory = spaced_launcher_dir(tmp_path)
+    fake = FakeCommandmate(
+        directory / "fake commandmate",
+        tmp_path / "state",
+        tmp_path / "calls",
+        worktrees={},
+    )
+    return fake, directory
+
+
+def test_prepare_bare_spaced_launcher_name_runs_from_its_directory(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake, directory = _bare_launcher(tmp_path)
+    fake.set_worktree("wt-1", worktree, instances=list(DEFAULT_INSTANCES), cli_tool="claude")
+
+    # Run from the launcher's own directory and pass only its file name, which
+    # contains spaces and is not on PATH.
+    result = prepare(worktree, env, fake.path.name, cwd=directory)
+
+    assert result.returncode == 0, result.stderr
+    assert "instances wt-1 remove claude --kill" in fake.calls()
+    assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
+
+
+def test_check_bare_spaced_launcher_name_runs_from_its_directory(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake, directory = _bare_launcher(tmp_path)
+    fake.set_worktree("wt-1", worktree, instances=list(DEFAULT_INSTANCES), cli_tool="claude")
+
+    result = check(worktree, env, fake.path.name, cwd=directory)
 
     assert result.returncode == 0, result.stderr
     assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
