@@ -954,3 +954,63 @@ before and after the probe, and `git status --porcelain src/lib.rs` is empty.
 No gate, `RUSTFLAGS`, `[lints.*]` level, test count, or assertion was changed or
 removed. The plain `cargo build` / `cargo test` path without `sccache` stays
 zero-config; only this note and the informational wrapper report mention it.
+
+## Integration Test Consolidation into Domain Binaries (Issue #1204)
+
+Every top-level `tests/*.rs` file is its own link invocation. This change groups
+the files that carry no per-file process state into five domain binaries under
+`tests/<group>/main.rs` (`mod <file>;`), so the same test cases link in five
+executables instead of 107.
+
+### What moved
+
+| group | files |
+| --- | ---: |
+| `tests/bash_guard` | 29 |
+| `tests/cli_surface` | 25 |
+| `tests/planner_intents` | 22 |
+| `tests/providers` | 16 |
+| `tests/artifact_flow` | 15 |
+| **consolidated total** | **107** |
+
+Top-level `tests/*.rs` went from 169 to 62, so the integration test executables
+(standalone files plus the five group `main.rs` targets) went from 169 to 67.
+The 62 retained files are the CI/docs-referenced targets, every file named in
+`tests/test_isolation_guardrails.rs` `LIMITS`, the two golden recorders that a
+corpus manifest names, `tests/budget_exhaustion_observation.rs` (a `src/` test
+includes its source by path), and six files kept standalone because they mutate
+process-wide state outside the guardrail's R1-R4 rules: `os_sandbox::install`,
+`extension_profiles::register`/`extension_descriptors`, and the
+`install_scope(Some(...))` run-scope registry. Those couplings surface as
+failures when merged (an installed Seatbelt profile denies another file's
+writes; a second extension root makes routing `Ambiguous`; a leaked run scope
+redacts the wrong values); keeping them standalone strengthens isolation rather
+than weakening it.
+
+### Zero test loss
+
+Measured on the same base commit and machine (macOS), before and after:
+
+| measure | before | after |
+| --- | ---: | ---: |
+| tests listed by `cargo test --all-targets -- --list` | 7,843 | 7,843 |
+| ignored tests (`--list --ignored`) | 68 | 68 |
+| `gui_server` tests (`--features gui --test gui_server -- --list`) | 87 | 87 |
+| unique leaf test names (binary/module prefix stripped) | 7,763 | 7,763 |
+| assert lines across the 107 moved files | 3,335 | 3,335 |
+
+The leaf-name set is byte-identical before and after, and every moved file is a
+`git diff -M` rename whose assert-line count is unchanged. Files that read their
+own source or a sibling test source by path had that path rewritten to the new
+location; self-spawned `#[ignore]` child tests had their `--exact` name qualified
+with the module prefix so they still run exactly one child.
+
+### Measurement limitations
+
+`with-cargo-slot` is not installed in this environment and the build uses a
+shared, pre-warmed `CARGO_TARGET_DIR`, so a 3× clean-build median comparison was
+not reproduced here. The exact, reproducible effect is the executable count
+(169 → 67); clean `--no-run` wall-clock and per-worktree `target/` size before
+and after are left to the PR measurement run on a clean machine. The gates were
+not weakened: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, and
+`cargo test --all-targets` cover the moved modules unchanged.
