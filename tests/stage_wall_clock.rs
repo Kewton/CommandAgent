@@ -1012,6 +1012,44 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         );
     }
 
+    /// P1: a later CLI process starts at the saved ledger's current stage. The
+    /// first process seals only "upper"; the second process must measure
+    /// "middle" as the current stage, not the first declared one.
+    #[test]
+    fn a_later_cli_process_starts_at_the_saved_stage() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        let first: Responder = Arc::new(|index, _| match index {
+            1 => tool_reply(UPPER_TOOL, "good", "initial"),
+            _ => text_reply("stopping"),
+        });
+        let first_http = FakeHttp::start(first);
+        let _ = run_binary(&fixture, &first_http.url, PROFILE, Some("500"), &[], true);
+        first_http.finish();
+        let second: Responder = Arc::new(|index, _| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(1200));
+                tool_reply(LOWER_TOOL, "good", "initial")
+            }
+            _ => text_reply("done"),
+        });
+        let second_http = FakeHttp::start(second);
+        let output = run_binary(&fixture, &second_http.url, PROFILE, Some("800"), &[], true);
+        second_http.finish();
+        assert!(!output.status.success(), "the cap must stop the second run");
+        let stop = fixture
+            .events()
+            .into_iter()
+            .rev()
+            .find(|event| {
+                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
+            })
+            .unwrap_or_else(|| panic!("no wall-clock stop"));
+        assert_eq!(stop["stage"], "middle", "{stop}");
+        assert_eq!(stop["stage_index"], 2, "{stop}");
+    }
+
     /// P2: a later, independent stage sealing first does not restart the
     /// current stage's clock; the current stage's allowance still stops the run.
     #[test]
