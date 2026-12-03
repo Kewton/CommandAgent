@@ -272,6 +272,11 @@ Approval is always written, never implied: the PM's dispatch brief says
      [--sync] [--dry-run]
    ```
 
+   `<launcher>` is either an executable path, which may contain spaces and is
+   used whole, or a command with arguments such as
+   `node <checkout>/bin/commandmate.js`; `check-issue-worktree.sh` takes the
+   same forms.
+
    Use it for a hand-created worktree too; the per-item fixes above still apply
    when it stops on a failing check.
 4a. **Pre-merge review (reviewer, PM-briefed).** Only Issues

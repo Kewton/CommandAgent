@@ -703,6 +703,59 @@ def test_cargo_config_installer_on_path_is_used(
     assert (worktree / ".cargo/config.toml").is_file()
 
 
+def test_launcher_path_with_spaces_is_one_command(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    spaced = tmp_path / "bin with spaces"
+    spaced.mkdir()
+    fake = FakeCommandmate(
+        spaced / "fake commandmate",
+        tmp_path / "state",
+        tmp_path / "calls",
+        worktrees={"wt-1": worktree},
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode == 0, result.stderr
+    # The spaced path went to the launcher whole, and to check-issue-worktree.sh
+    # for its own `skill status` call.
+    assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
+    assert fake.calls().count(
+        "skill status cmate-worker-development --worktree wt-1"
+    ) >= 1
+
+
+def test_launcher_command_with_arguments_still_splits(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+    # A plain shell wrapper lets the "command and arguments" form reach the fake
+    # python launcher: `sh <wrapper>` splits to ["sh", wrapper].
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(
+        '#!/bin/sh\nexec "' + str(fake.path) + '" "$@"\n', encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+    launcher = f"sh {wrapper}"
+
+    result = prepare(worktree, env, launcher)
+
+    assert result.returncode == 0, result.stderr
+    assert "skill status cmate-worker-development --worktree wt-1" in fake.calls()
+
+
 def test_check_failure_propagates_the_non_zero_status(
     tmp_path: Path, env: dict[str, str], worktree: Path
 ) -> None:

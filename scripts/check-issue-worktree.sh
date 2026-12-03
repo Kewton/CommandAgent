@@ -5,6 +5,9 @@ usage() {
   cat >&2 <<'USAGE'
 usage: check-issue-worktree.sh <worktree> [--commandmate <launcher> --worktree-id <id>]
 
+<launcher> is either an executable path, which may contain spaces and is used
+whole, or a command with arguments, e.g. "node <checkout>/bin/commandmate.js".
+
 Checks an Issue worktree before dispatch and prints one line per missing item:
   cargo-config  .cargo/config.toml has an absolute [build] target-dir whose last
                 element is the worktree directory name and which is outside the
@@ -188,7 +191,14 @@ check_worker_skill() {
   fi
   if [ -n "$launcher" ]; then
     local -a command
-    read -r -a command <<< "$launcher"
+    # A launcher that is itself an executable path (which may contain spaces) is
+    # one command; anything else keeps the "command and arguments" form, e.g.
+    # `node <checkout>/bin/commandmate.js`.
+    if [ -x "$launcher" ] && [ ! -d "$launcher" ]; then
+      command=("$launcher")
+    else
+      read -r -a command <<< "$launcher"
+    fi
     if ! "${command[@]}" skill status cmate-worker-development \
       --worktree "$worktree_id" >/dev/null 2>&1; then
       echo "launcher skill status failed: $launcher" >&2

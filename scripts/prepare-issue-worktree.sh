@@ -37,7 +37,8 @@ named commandagent-develop, or the ID commandagent-develop. It is idempotent
 without --sync; a second run on a prepared worktree changes nothing.
 
 --dry-run prints the ordered plan and changes nothing: it calls no launcher and
-writes no file. <launcher> may carry arguments, e.g.
+writes no file. <launcher> is either an executable path, which may contain
+spaces and is used whole, or a command with arguments, e.g.
 "node <checkout>/bin/commandmate.js".
 
 Exit codes:
@@ -143,6 +144,13 @@ resolve_installer() {
 }
 
 run_launcher() {
+  # A launcher that is itself an executable path (which may contain spaces) is
+  # one command; anything else keeps the "command and arguments" form, e.g.
+  # `node <checkout>/bin/commandmate.js`.
+  if [ -x "$launcher" ] && [ ! -d "$launcher" ]; then
+    "$launcher" "$@"
+    return
+  fi
   local -a parsed
   read -r -a parsed <<< "$launcher"
   "${parsed[@]}" "$@"
