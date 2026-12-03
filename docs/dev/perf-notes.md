@@ -779,3 +779,178 @@ the branch's PR CI finishes. Dropping the duplicate `bash scripts/ci.sh` removes
 the acceptance job's whole Rust build/test time (the 1098 s suite step) and the
 re-run removal removes the local interval delta measured above; the remaining
 acceptance job will be only `scrub changed files`.
+
+## sccache Compilation Cache for Issue Worktrees (Issue #1205)
+
+`sccache` is an opt-in local compilation cache for the parallel harness. A raw
+shared `target-dir` is forbidden because cargo uses equal unit hashes and can
+reuse another checkout's binary, but `sccache` keys each cached object/rlib on
+the exact compiler inputs (source, flags, rustc version, crate graph), so a
+cache shared across isolated worktrees cannot return another checkout's binary.
+It only avoids recompilation: every worktree keeps its own `target-dir`, and the
+cache lives separately under `/Volumes/SSD_NX/tmp/sccache` with a
+`SCCACHE_CACHE_SIZE` cap.
+
+The configuration contract, including the single definition of the opt-in and
+wrapper-free-generation conditions, is in `docs/dev/team-operations.md`
+section 3, "Machine resources -> optional `sccache` cache". This note does not
+restate those conditions. In short: the shared
+`/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml` template stays
+wrapper-free; the user's `install-worktree-config` adds
+`rustc-wrapper = "sccache"` to each worktree at creation only when it can
+work; `SCCACHE_DIR`/`SCCACHE_CACHE_SIZE` stay in the template's `[env]` table;
+`incremental = false` keeps builds cacheable; and `cargo-zigbuild` reads the
+same `[build]` wrapper.
+
+`scripts/check-issue-worktree.sh` reports the wrapper on stderr
+(`rustc-wrapper: <name> (found|not found)` or `rustc-wrapper: not configured`)
+and never fails when it is absent. A relative wrapper path is resolved from the
+worktree root, as Cargo resolves config-relative paths.
+`tests/test_check_issue_worktree.py` covers the absent, found, missing-binary,
+broken-config, broken-python, and worktree-root-relative cases (7 tests before
+this Issue, 15 after).
+
+### Measurement status: not measured (blocked by the opt-in decision)
+
+The required comparison is a fresh Issue worktree with warm `sccache` against
+one without, split into dependency crates and workspace crates, with
+`sccache --show-stats` hit rate. **This was not measured.**
+
+`command -v sccache` returns nothing on this machine, and the Issue's own
+acceptance criteria make installing `sccache` and adding `rustc-wrapper` /
+`SCCACHE_DIR` a user action that the worker must not perform. Without
+`sccache` installed there is no warm-cache arm and no `--show-stats` output, so
+a with/without median cannot be produced. The machine's 1-minute load average
+was also about 20 when this work ran, above the `< 20` gate #1203 used for its
+timing runs, so even a baseline-only sample would be noise.
+
+No number is invented here. Environment observed while writing this note: arm64
+macOS, 28 CPUs, `rustc 1.94.0`, `cargo 1.94.0`, `cargo-zigbuild` and `zig`
+present, `sccache` absent.
+
+### Measurement procedure (run after opt-in)
+
+This is a checklist of requirements, not an end-to-end script; run them
+yourself and keep the logs. Notation: `$WT`, `$CACHE`, `$TARGET`, and `$REC`
+are one repetition's new worktree, empty cache path, uncreated target dir, and
+new record dir; `$WARM` and `$MEASURED` are the two worktree roots, and
+`$WARM_TARGET` is a second new target dir for the warm-up.
+
+- **Run in a subshell with a clean environment.** Wrap the whole measurement in
+  a subshell and unset inherited selectors first.
+  ```bash
+  unset SCCACHE_SERVER_UDS SCCACHE_BASEDIRS
+  ```
+- **Use a measurement-only endpoint.** Pick a free port that is not the default
+  `4226` (or a measurement-only socket), and give the same endpoint to the
+  server, the wrapper, and `--show-stats`. `SCCACHE_DIR` is the on-disk store
+  and does not select the server.
+  ```bash
+  export SCCACHE_SERVER_PORT=4301
+  ```
+- **Use fresh paths and verify they are new.** Each repetition and campaign
+  gets a new worktree (`git worktree add` fails if the path exists), an empty
+  cache path, uncreated target dirs, and a new record dir.
+  ```bash
+  test ! -e "$CACHE" && test ! -e "$WARM_TARGET" && test ! -e "$TARGET" && test ! -e "$REC"
+  ```
+  ```bash
+  git worktree add --detach "$WT" "$BASE"
+  ```
+- **Compare on equal terms.** Pin the warm-up and both arms to the same commit.
+  Warm-up and the measured run use the same command
+  (`cargo test --all-targets --no-run`) and the same settings, each against a
+  different new target dir; do not share a target dir between them. Require
+  three valid repetitions per arm, and record the median of both the
+  slot-inclusive outer wall and the cargo build time.
+- **Start and stop only your measurement server.** Create a new record dir and
+  an empty cache dir, pass the SSD cache path and size explicitly, and confirm
+  that the running server uses them.
+  ```bash
+  mkdir -p "$REC" "$CACHE"
+  SCCACHE_DIR="$CACHE" SCCACHE_CACHE_SIZE=20G \
+    SCCACHE_LOG=debug SCCACHE_ERROR_LOG="$REC/server.log" \
+    sccache --start-server
+  ```
+  ```bash
+  sccache --show-stats   # Cache location must be $CACHE; Max cache size must be 20G
+  ```
+  If `Cache location` is not `$CACHE` or `Max cache size` is not the requested
+  cap, mark the repetition invalid and do not adopt its time or statistics.
+- **Warm up first, then set the boundary.** The warm-up fills the cache on its
+  own worktree with its own new target dir; its misses are not part of the
+  measured interval. After it succeeds, record the server-log byte offset and
+  take the "before" stats.
+  ```bash
+  RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run --target-dir "$WARM_TARGET"
+  ```
+  ```bash
+  wc -c < "$REC/server.log" > "$REC/server-log-offset.txt"
+  ```
+  ```bash
+  sccache --show-stats > "$REC/stats-before.txt"
+  ```
+- **Measure on the new worktree with the wrapper, keeping the timings apart.**
+  ```bash
+  RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run --target-dir "$TARGET"
+  ```
+  ```bash
+  date +%s > "$REC/wall-end.txt"
+  ```
+  Compare it with a `wall-start.txt` taken before the build; that outer wall
+  includes `with-cargo-slot` wait, while the cargo `Finished ... in Xs` line in
+  the build log is the build time without it.
+- **Arm A: no cache, explicit empty wrapper.** Set `RUSTC_WRAPPER=` explicitly
+  so a wrapper in the worktree config cannot take effect.
+  ```bash
+  RUSTC_WRAPPER= with-cargo-slot cargo test --all-targets --no-run --target-dir "$TARGET"
+  ```
+- **Save per-rep statistics and take the median per arm.**
+  ```bash
+  sccache --show-stats > "$REC/stats-after.txt"
+  ```
+  The measured hit/miss is the difference between `stats-after.txt` and
+  `stats-before.txt`; for per-crate detail, count the `server.log` records after
+  `server-log-offset.txt` (verify the fields against the installed sccache
+  version). Record the median of the per-rep walls per arm.
+- **Invalidate a failed repetition.** If the server start, worktree creation,
+  warm-up, or measured run fails, mark the repetition invalid, keep the logs,
+  and do not adopt its time or statistics.
+  ```bash
+  printf 'rep %s invalid\n' "$REP" >> "$REC/invalid.txt"
+  ```
+- **Normalization is off by default.** With `SCCACHE_BASEDIRS` unset, record the
+  absolute-path miss as observed. To test normalization, list each worktree's
+  absolute root joined with `:`.
+  ```bash
+  export SCCACHE_BASEDIRS="$WARM:$MEASURED"
+  ```
+- **`CARGO_INCREMENTAL`.** `sccache` does not cache incrementally compiled
+  crates, and an explicit `CARGO_INCREMENTAL=1` can make the current wrapper
+  fail. Keep `incremental = false` or `CARGO_INCREMENTAL=0` for every measured
+  build.
+
+To confirm the wrapper also works for the Linux cross-check, run
+`cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu` once and
+check that `sccache --show-stats` counts the new compilations (no wrapper
+conflict). That confirmation is also pending the user's opt-in.
+
+### Gates unchanged (honest-failure probe)
+
+A temporary probe added `pub fn issue1205_unused_probe() { let
+issue1205_unused = 1; }` to `src/lib.rs` and was removed before the commit.
+`cargo fmt --all -- --check` still passed with the probe in place, and each gate
+failed on the injected variable:
+
+| command | exit | reason |
+| --- | ---: | --- |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 | `error: unused variable: issue1205_unused` at `src/lib.rs:13:9` |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 | same compile error |
+| `bash scripts/ci.sh` | 101 | failed at the clippy step, after `cargo fmt` passed |
+
+`src/lib.rs` was restored byte-for-byte: its SHA-256 is
+`b34c91ec92005c2adb0e0d8907177c535f5c946c56353a5657363f3dc23cee42`, identical
+before and after the probe, and `git status --porcelain src/lib.rs` is empty.
+No gate, `RUSTFLAGS`, `[lints.*]` level, test count, or assertion was changed or
+removed. The plain `cargo build` / `cargo test` path without `sccache` stays
+zero-config; only this note and the informational wrapper report mention it.
