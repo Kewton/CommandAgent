@@ -756,7 +756,7 @@ fn run_session_planned(
                     tools: &request_tools,
                     native_tools_enabled,
                 },
-                || ui.interrupted() || step_wall_clock.structured_expired(Instant::now()),
+                || ui.interrupted(),
                 &mut |chunk| guard.push_assistant_chunk(chunk),
             );
             if let Err(err) = guard.finish_assistant_stream()

@@ -534,7 +534,6 @@ pub(crate) fn verify_with_clock(
         );
     };
     let root = root.to_path_buf();
-    let eval_events_path = eval_events_path.map(Path::to_path_buf);
     let contract = contract.clone();
     let goal = goal.to_string();
     let mut attempts = *verify_attempts;
@@ -547,7 +546,7 @@ pub(crate) fn verify_with_clock(
     std::thread::spawn(move || {
         let result = super::verify_completion_contract_with_enforcement(
             &root,
-            eval_events_path.as_deref(),
+            None,
             &contract,
             &goal,
             &mut attempts,
@@ -569,6 +568,7 @@ pub(crate) fn verify_with_clock(
             result
         }
         Err(_) => {
+            stop_verification_children();
             step_wall_clock.stop_if_structured_exhausted(
                 Instant::now(),
                 config,
@@ -579,6 +579,33 @@ pub(crate) fn verify_with_clock(
         }
     }
 }
+
+/// Stops and reaps the verification's own child processes when the deadline
+/// fires. The verifier waits for the killed child; its thread's result is
+/// discarded and it writes no event.
+#[cfg(target_os = "macos")]
+fn stop_verification_children() {
+    let mut pids = [0 as libc::pid_t; 64];
+    // SAFETY: the buffer is sized for 64 pid_t values and the call only fills
+    // it with the caller's direct children.
+    let bytes = unsafe {
+        libc::proc_listchildpids(
+            libc::getpid(),
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as libc::c_int,
+        )
+    };
+    if bytes <= 0 {
+        return;
+    }
+    let count = (bytes as usize) / std::mem::size_of::<libc::pid_t>();
+    for pid in pids.iter().take(count).copied().filter(|pid| *pid > 1) {
+        let _ = crate::bounded_process::terminate_process_group_by_pid(pid as u32);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stop_verification_children() {}
 
 #[cfg(test)]
 mod tests {

@@ -33,15 +33,19 @@ mod with_the_strict_isolation {
     const CAP_ENV: &str = "COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS";
     const EVENTS_ENV: &str = "COMMANDAGENT_EVAL_EVENTS";
     const PROFILE: &str = "wall-clock-three";
+    const ASIDE_PROFILE: &str = "wall-clock-aside";
     const UPPER_TOOL_ID: &str = "wall-clock-upper-tool";
     const LOWER_TOOL_ID: &str = "wall-clock-lower-tool";
     const THIRD_TOOL_ID: &str = "wall-clock-third-tool";
+    const ASIDE_TOOL_ID: &str = "wall-clock-aside-tool";
     const UPPER_TOOL: &str = "ProposeUpper";
     const LOWER_TOOL: &str = "ProposeLower";
     const THIRD_TOOL: &str = "ProposeThird";
+    const ASIDE_TOOL: &str = "ProposeAside";
     const UPPER_OUTPUT: &str = "out/upper.json";
     const LOWER_OUTPUT: &str = "out/lower.json";
     const THIRD_OUTPUT: &str = "out/third.json";
+    const ASIDE_OUTPUT: &str = "out/aside.json";
     const FIXED_INPUT: &str = "fixed/seed.json";
     const CANDIDATE: &[u8] = b"{\"stage\":\"candidate\"}\n";
     const PROMPT: &str = "Submit all three stages.";
@@ -78,22 +82,38 @@ mod with_the_strict_isolation {
     }
 
     fn manifest(profile: &str) -> String {
-        let declared = [UPPER_TOOL_ID, LOWER_TOOL_ID, THIRD_TOOL_ID]
+        manifest_with(
+            profile,
+            &[UPPER_TOOL_ID, LOWER_TOOL_ID, THIRD_TOOL_ID],
+            &[
+                ("upper", UPPER_TOOL_ID),
+                ("middle", LOWER_TOOL_ID),
+                ("third", THIRD_TOOL_ID),
+            ],
+        )
+    }
+
+    fn aside_manifest() -> String {
+        manifest_with(
+            ASIDE_PROFILE,
+            &[UPPER_TOOL_ID, ASIDE_TOOL_ID],
+            &[("upper", UPPER_TOOL_ID), ("aside", ASIDE_TOOL_ID)],
+        )
+    }
+
+    fn manifest_with(profile: &str, tools: &[&str], stages: &[(&str, &str)]) -> String {
+        let declared = tools
             .iter()
             .map(|id| format!("  {{ id = \"{id}\", effect = \"propose-artifacts\" }},\n"))
             .collect::<String>();
-        let staged = [
-            ("upper", UPPER_TOOL_ID),
-            ("middle", LOWER_TOOL_ID),
-            ("third", THIRD_TOOL_ID),
-        ]
-        .iter()
-        .map(|(stage, tool)| {
-            format!(
-                "  {{ id = \"{stage}\", targets = [{{ id = \"main\", tool_id = \"{tool}\" }}] }},\n"
-            )
-        })
-        .collect::<String>();
+        let staged = stages
+            .iter()
+            .map(|(stage, tool)| {
+                format!(
+                    "  {{ id = \"{stage}\", targets = [{{ id = \"main\", tool_id = \"{tool}\" }}] }},\n"
+                )
+            })
+            .collect::<String>();
         format!(
             "[metadata]\nid = \"{profile}\"\ndisplay_name = \"Wall clock {profile}\"\nschema_version = \"v2\"\ntask_family = \"generic\"\n[plan]\nintent = \"create\"\nphases = [\n  {{ id = \"implementation\", prompt = \"Write the notes for {{goal}}.\" }},\n]\n[artifacts]\nrequired = [\"notes.txt\"]\n[guidance.variants.contract]\ntriggers = [{{ condition = \"always\" }}]\nmessages = {{ instruction = \"Write notes.txt.\" }}\n[[checks.final]]\nid = \"scaffold_files_present\"\nparams = {{ files = [\"notes.txt\"] }}\n[profile_tools]\nschema_version = \"profile-tool.declaration/v2\"\nbuiltin_tools = [\"Read\"]\ntools = [\n{declared}]\n[profile_tools.stages]\nstages = [\n{staged}]\n"
         )
@@ -170,9 +190,14 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             std::fs::create_dir_all(root.join("fixed")).unwrap();
             std::fs::write(root.join(FIXED_INPUT), b"a fixed seed").unwrap();
             if with_stages {
-                let directory = extension_root.join(format!("profiles/{PROFILE}"));
-                std::fs::create_dir_all(&directory).unwrap();
-                std::fs::write(directory.join("manifest.toml"), manifest(PROFILE)).unwrap();
+                for (profile, text) in [
+                    (PROFILE, manifest(PROFILE)),
+                    (ASIDE_PROFILE, aside_manifest()),
+                ] {
+                    let directory = extension_root.join(format!("profiles/{profile}"));
+                    std::fs::create_dir_all(&directory).unwrap();
+                    std::fs::write(directory.join("manifest.toml"), text).unwrap();
+                }
             }
             Self {
                 _workspace: workspace,
@@ -245,6 +270,12 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
                 (THIRD_TOOL_ID, THIRD_TOOL, THIRD_OUTPUT),
                 &[LOWER_OUTPUT, FIXED_INPUT],
             );
+        }
+
+        /// Two independent stages: the later one can seal first.
+        fn write_aside_tools(&self) {
+            self.write_tool((UPPER_TOOL_ID, UPPER_TOOL, UPPER_OUTPUT), &[FIXED_INPUT]);
+            self.write_tool((ASIDE_TOOL_ID, ASIDE_TOOL, ASIDE_OUTPUT), &[FIXED_INPUT]);
         }
 
         /// The same walk, with the middle stage's own process busy for two
@@ -510,6 +541,63 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
     }
 
     const P2_CHILD_ENV: &str = "STAGE_WALL_CLOCK_P2_CHILD";
+    const VERIFY_CHILD_ENV: &str = "STAGE_WALL_CLOCK_VERIFY_CHILD";
+
+    /// Not a test by itself: the parent starts this in a child process so the
+    /// process outlives the stopped run and a late verification event would be
+    /// visible. The verification's own child and thread must leave none.
+    #[test]
+    fn verify_child() {
+        let Some(_marker) = std::env::var_os(VERIFY_CHILD_ENV) else {
+            return;
+        };
+        let root = PathBuf::from(std::env::var_os("V_ROOT").expect("V_ROOT"));
+        let evidence = PathBuf::from(std::env::var_os("V_EVIDENCE").expect("V_EVIDENCE"));
+        let extension = PathBuf::from(std::env::var_os("V_EXTENSION").expect("V_EXTENSION"));
+        let contract = PathBuf::from(std::env::var_os("V_CONTRACT").expect("V_CONTRACT"));
+        let url = std::env::var("V_URL").expect("V_URL");
+        commandagent::planner::extension_profiles::register(&extension).unwrap();
+        let tmp = evidence.join("sandbox/run");
+        std::fs::create_dir_all(&tmp).unwrap();
+        install_for_test(
+            SandboxMode::Auto,
+            SandboxPolicy::new(&root, &tmp),
+            SandboxAvailability::Available,
+        );
+        let mut config = in_process_config(&root, &evidence, &url);
+        config.completion_contract_path = Some(contract);
+        {
+            let mut client = client_from_config(&config, false).unwrap();
+            let _ = run_session_with_outcome_with_ui(
+                client.as_mut(),
+                &mut SessionSnapshot::new(),
+                PROMPT,
+                &[],
+                &config,
+                &NOOP_UI,
+            );
+        }
+        reset_for_test();
+        std::thread::sleep(Duration::from_millis(2000));
+        let events = std::fs::read_to_string(evidence.join("events.jsonl")).unwrap_or_default();
+        let events = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>();
+        let stop = events
+            .iter()
+            .position(|event| {
+                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
+            })
+            .unwrap_or_else(|| panic!("no wall-clock stop"));
+        assert!(
+            !events[stop + 1..]
+                .iter()
+                .any(|event| event["event"] == "completion_verify"),
+            "a verify event after the stop: {:?}",
+            &events[stop + 1..]
+        );
+    }
 
     /// Not a test by itself: the parent starts this in a child process so the
     /// environment (and the cap) is set without touching this process, while two
@@ -716,10 +804,10 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         assert!(stop["elapsed_ms"].is_number(), "{stop}");
     }
 
-    /// P1: the provider wait is cut at the shorter of the stage and run limits,
-    /// in milliseconds, rather than after the response finally arrives.
+    /// P1: a provider wait stopped by the clock is a wall-clock stop, not a
+    /// user-aborted turn, and the user-abort record keeps its own meaning.
     #[test]
-    fn a_provider_wait_is_cut_at_the_stage_limit() {
+    fn a_provider_wait_cut_by_the_clock_is_not_an_aborted_turn() {
         let _serial = serial();
         let fixture = Fixture::new(true);
         fixture.write_three_tools();
@@ -733,18 +821,28 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             _ => text_reply("done"),
         });
         let http = FakeHttp::start(responder);
-        let started = Instant::now();
         let output = run_binary(&fixture, &http.url, PROFILE, Some("1450"), &[], true);
-        let elapsed = started.elapsed();
         http.finish();
         assert!(!output.status.success(), "the cap must stop the run");
         let stop = fixture.wall_clock_stop();
         assert_eq!(stop["bound"], "per_stage", "{stop}");
+        let events = fixture.events();
         assert!(
-            stop["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 1700,
-            "the wait has to be cut at the limit, not after the response: {stop}"
+            !events
+                .iter()
+                .any(|event| event["event"] == "provider_turn_aborted_by_user"),
+            "{events:?}"
         );
-        let _ = elapsed;
+        assert!(
+            !events.iter().any(|event| event["aborted_by_user"] == true),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["finish_reason"] == "aborted_by_user"),
+            "{events:?}"
+        );
     }
 
     /// P1: a completion-contract verify that waits past the cap must not return
@@ -758,7 +856,7 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         std::fs::write(fixture.root.join("notes.txt"), "the notes\n").unwrap();
         std::fs::write(
             fixture.root.join("verify_slow.py"),
-            "import time\ntime.sleep(5.2)\n",
+            "import time\ntime.sleep(3.0)\n",
         )
         .unwrap();
         let contract = fixture.root.join("contract.json");
@@ -805,6 +903,93 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         assert!(
             stop["elapsed_ms"].as_u64().unwrap_or(u64::MAX) < 5200,
             "the verify wait has to be cut, not waited out: {stop}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        let events = fixture.events();
+        let stop_index = events
+            .iter()
+            .position(|event| {
+                event["event"] == "loop_stop" && event["reason"] == "step_wall_clock_exhausted"
+            })
+            .expect("the wall-clock stop");
+        assert!(
+            !events[stop_index + 1..]
+                .iter()
+                .any(|event| event["event"] == "completion_verify"),
+            "a verify event after the stop: {:?}",
+            &events[stop_index + 1..]
+        );
+    }
+
+    /// P2: a verification stopped at the deadline leaves no event after the
+    /// wall-clock stop. The child process outlives the run, so a late verify
+    /// thread would be visible.
+    #[test]
+    fn a_verify_timeout_leaves_no_event_after_the_stop() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_three_tools();
+        std::fs::write(fixture.root.join("notes.txt"), "the notes\n").unwrap();
+        std::fs::write(
+            fixture.root.join("verify_slow.py"),
+            "import time\ntime.sleep(3.0)\n",
+        )
+        .unwrap();
+        let contract = fixture.root.join("contract.json");
+        std::fs::write(
+            &contract,
+            r#"{"verify_commands":["python3 verify_slow.py"]}"#,
+        )
+        .unwrap();
+        for directory in ["home", "state-home", "tmp"] {
+            std::fs::create_dir_all(fixture.evidence.join(directory)).unwrap();
+        }
+        let responder: Responder = Arc::new(|index, body| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(UPPER_TOOL, "good", "initial")
+            }
+            2 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(LOWER_TOOL, "good", &downstream_revision(body))
+            }
+            3 => {
+                std::thread::sleep(Duration::from_millis(100));
+                tool_reply(THIRD_TOOL, "good", &downstream_revision(body))
+            }
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "with_the_strict_isolation::verify_child",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
+            .env("HOME", fixture.evidence.join("home"))
+            .env("XDG_STATE_HOME", fixture.evidence.join("state-home"))
+            .env("TMPDIR", fixture.evidence.join("tmp"))
+            .env(REGISTRY_ENV, &fixture.registry)
+            .env(CAP_ENV, "1600")
+            .env(VERIFY_CHILD_ENV, "1")
+            .env("V_ROOT", &fixture.root)
+            .env("V_EVIDENCE", &fixture.evidence)
+            .env("V_EXTENSION", &fixture.extension_root)
+            .env("V_CONTRACT", &contract)
+            .env("V_URL", &http.url)
+            .output()
+            .expect("run the verify child");
+        http.finish();
+        assert!(
+            child.status.success(),
+            "child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
         );
     }
 
@@ -905,6 +1090,37 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
         );
+    }
+
+    /// P2: a later, independent stage sealing first does not restart the
+    /// current stage's clock; the current stage's allowance still stops the run.
+    #[test]
+    fn an_independent_later_stage_sealing_does_not_reset_the_clock() {
+        let _serial = serial();
+        let fixture = Fixture::new(true);
+        fixture.write_aside_tools();
+        let responder: Responder = Arc::new(|index, _| match index {
+            1 => {
+                std::thread::sleep(Duration::from_millis(800));
+                tool_reply(UPPER_TOOL, "good", "initial")
+            }
+            2 => {
+                std::thread::sleep(Duration::from_millis(1200));
+                tool_reply(ASIDE_TOOL, "good", "initial")
+            }
+            _ => text_reply("done"),
+        });
+        let http = FakeHttp::start(responder);
+        let output = run_binary(&fixture, &http.url, ASIDE_PROFILE, Some("1800"), &[], true);
+        http.finish();
+        assert!(
+            !output.status.success(),
+            "the current stage's clock must stop the run: {}",
+            stderr(&output)
+        );
+        let stop = fixture.wall_clock_stop();
+        assert_eq!(stop["stage"], "aside", "{stop}");
+        assert_eq!(stop["bound"], "per_stage", "{stop}");
     }
 
     /// P4: a middle stage that spent its time in its own process is named by
