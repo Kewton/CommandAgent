@@ -14,6 +14,7 @@ pub mod parsing;
 pub mod profile_tool_schema;
 pub(crate) mod reasoning_replay;
 pub(crate) mod startup;
+pub(crate) mod stream_deadline;
 pub mod streaming;
 pub mod systemone;
 pub mod usage_observation;

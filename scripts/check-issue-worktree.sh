@@ -14,6 +14,10 @@ Checks an Issue worktree before dispatch and prints one line per missing item:
                 <id>" exits 0
   clean         git -C <worktree> status --porcelain is empty
 
+It also reports on stderr the optional [build] rustc-wrapper: whether one is
+configured and whether its command is found. A missing or unavailable wrapper
+is never a failure because the compilation cache (sccache) is opt-in.
+
 Exits 0 when all three pass and 1 when any is missing. It only reads: it never
 creates, installs, or repairs anything.
 USAGE
@@ -96,7 +100,7 @@ if os.path.exists(home_config):
 try:
     with open(config, "rb") as handle:
         document = tomllib.load(handle)
-except (OSError, tomllib.TOMLDecodeError) as error:
+except (OSError, ValueError) as error:
     fail("cannot read " + config + ": " + str(error))
 
 build = document.get("build")
@@ -125,6 +129,55 @@ for candidate in candidates:
     if inside(candidate, worktree) or inside(candidate, worktree_real):
         fail("target-dir points inside the worktree: " + candidate)
 PY
+}
+
+report_wrapper() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "rustc-wrapper: unknown (python3 unavailable)" >&2
+    return 0
+  fi
+  python3 - "$worktree" <<'PY' || true
+import os
+import shutil
+import sys
+import tomllib
+
+
+def report(message):
+    print("rustc-wrapper: " + message, file=sys.stderr)
+
+
+def wrapper_is_available(wrapper, worktree):
+    if os.sep in wrapper or (os.altsep and os.altsep in wrapper):
+        if os.path.isabs(wrapper):
+            candidate = wrapper
+        else:
+            # Cargo resolves config-relative paths from the worktree root
+            # (the parent of the .cargo directory), not from the process
+            # working directory or the .cargo directory itself.
+            candidate = os.path.join(worktree, wrapper)
+        return os.path.isfile(candidate) and os.access(candidate, os.X_OK)
+    return shutil.which(wrapper) is not None
+
+
+try:
+    worktree = os.path.abspath(sys.argv[1])
+    config = os.path.join(worktree, ".cargo", "config.toml")
+    with open(config, "rb") as handle:
+        document = tomllib.load(handle)
+    build = document.get("build")
+    wrapper = build.get("rustc-wrapper") if isinstance(build, dict) else None
+    if not isinstance(wrapper, str) or not wrapper:
+        report("not configured")
+    else:
+        state = "found" if wrapper_is_available(wrapper, worktree) else "not found"
+        report(wrapper + " (" + state + ")")
+except Exception:
+    # Reporting only: any failure here must not hide the three checks below.
+    report("unknown (could not read .cargo/config.toml)")
+raise SystemExit(0)
+PY
+  return 0
 }
 
 check_worker_skill() {
@@ -158,6 +211,8 @@ check_clean() {
   fi
   return 0
 }
+
+report_wrapper || true
 
 missing=0
 if ! check_cargo_config; then

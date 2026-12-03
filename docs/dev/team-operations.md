@@ -39,6 +39,21 @@ Lessons and procedures that every session must follow belong here.
   worker (2026-10-16; the model was replaced on 2026-11-18, 「Codexのモデルを
   gpt6.2-sol highに変えてください」, and was Codex `gpt-6.1-Sol` medium before).
   Antigravity is never used (harness section 1).
+- **Fallback worker: Claude Code in the same worktree** (2026-12-02). When
+  Command Code cannot carry an Issue, switch that Issue worktree to a Claude
+  Code worker and finish there, keeping the same worktree, branch, task
+  contract and uncommitted work. This is an exception to the Command Code
+  default, not a new lane; the objective triggers and the switch steps are in
+  section 2a and harness section 3d. Codex `gpt-6.2-sol` high (2026-11-18)
+  stays the heavier authorized fallback. Antigravity is never used.
+- **Fast Track keeps a per-merge CI floor** (2026-12-02). The Fast Track lane
+  may skip the reviewer's pre-dispatch investigation and batch the integrated
+  verification, but every merge still needs its own green GitHub CI on the
+  verified head. A Fast Track merge also needs its head based on the current
+  `develop` (the batched verify assumes prior merges are in its base); a
+  Standard Track merge keeps harness step 6 as written. Security,
+  schema/event, guardrail, and harness-path Issues stay on the Standard Track.
+  The lane is defined in harness section 3b.
 - **Claude Code sessions run Opus 5.5 with effort medium** (2026-11-18,
   「なるべく opus5.5 medium として」). This covers every Claude Code
   session in the team: the PM (`claude-2`), the development leader
@@ -88,6 +103,13 @@ Lessons and procedures that every session must follow belong here.
   Wait with `commandmate wait <worktree>` (returns when the worker goes idle),
   not with a loop on `git rev-parse HEAD`; a stop without a commit never moves
   HEAD (#972, 2026-11-02).
+- Merge rolls per Issue (harness section 3c). A verified, CI-green PR merges and
+  frees its worktree and slot without waiting for unrelated siblings in the same
+  Wave; only an explicit `depends on #N` edge holds a dependent. The PM keeps
+  approving PR creation and merging per Issue under harness steps 5 and 6, and
+  the leader reports each merge as it lands. Do not run `commandmate sync` while
+  a worker is running (the pin reset, Kewton/CommandMate#2917); defer it until
+  the active workers finish.
 - A Claude Code session cannot run `/compact` on itself. At Issue boundaries
   the PM sends `/compact` to `claude-3` (and `claude-4`) and checks the pane
   for "Compacted". Watchers also match "maximum context length" and
@@ -147,6 +169,43 @@ Lessons and procedures that every session must follow belong here.
     `command-code`. Before every dispatch or fix, confirm that the target
     instance is `command-code` and that its auto-yes is on.
 
+## 2a. Early escalation from Command Code
+
+Command Code (DeepSeek V4.1 Flash) is the default worker. A complex or very
+large Issue can make it loop, so the leader escalates early on an objective
+trigger instead of waiting for a whole session to burn. The triggers below are
+observable from the pane, the verify output and the diff; a hunch is not a
+trigger.
+
+Escalate to Claude Code in the same worktree (harness section 3d) when any of
+these holds:
+
+- Command Code itself is unavailable: credits or plan limits, a usage
+  restriction, an error that repeats after `continue` (for example a 500), the
+  CLI does not start, or no instance can be registered on the worktree.
+- Two consecutive verification rounds fail on the same defect, with the worker
+  reporting a fix each time and the same gate failing again.
+- 30 minutes pass with no forward progress toward a passing test or gate: no new
+  failing-to-passing test, no gate count moving, and the diff not shrinking
+  toward the acceptance criteria. Measure it from the last change the worker
+  made, not from dispatch.
+- The Issue's target file is larger than 3,000 lines and the change needs a
+  coordinated edit across modules or a state machine, which the worker keeps
+  re-reading without producing a coherent diff.
+- The worker reports a false result (claims green while a gate is red, or edits
+  outside its scope) or stalls (pane unchanged past `--stall-minutes`).
+
+Escalate to the heavier Codex `gpt-6.2-sol` high worker (section 1) instead,
+through the user, when the switched Claude Code worker also hits a trigger
+above, or when the Issue is complex enough that the user prefers it at the
+start.
+
+The switch keeps the same worktree, branch, task contract and uncommitted work
+(harness section 3d). The PM owns the ledger, so the leader reports the Issue,
+the time and the trigger to the PM, and the PM writes it. Escalation changes the
+worker, not the gates: the same verify gates and the same merge conditions
+apply, and authority in harness section 2 is unchanged.
+
 ## 3. Machine resources
 
 - Put bulky output (cargo target dirs, audit worktrees, mutation output, raw
@@ -184,6 +243,97 @@ Lessons and procedures that every session must follow belong here.
   - `cargo mutants` always with an explicit `--timeout` (about 2x baseline) and
     `--jobs 1`; a memory-stopped mutant counts as a timeout, not as caught.
     Harness section 3a covers isolation.
+  - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
+    `sccache` is not installed and not required: a plain `cargo build` or
+    `cargo test` in a checkout without it stays zero-config and unchanged. The
+    user, not the worker, installs it and edits the machine config; a worker
+    only documents and reports it. A `rustc-wrapper` that names a missing
+    command fails every cargo run, so the wrapper is never baked into the
+    shared `/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml` template; it is
+    generated into each worktree at creation, only while it can work.
+    - **Opt-in conditions (defined here only; `docs/dev/perf-notes.md` points
+      to this bullet and does not restate them).** A worktree gets
+      `rustc-wrapper = "sccache"` when `command -v sccache` succeeds at
+      creation **and** `SCCACHE_WRAPPER` is not `off`. It is generated
+      wrapper-free when `command -v sccache` fails **or** `SCCACHE_WRAPPER=off`.
+      The generator removes any existing `rustc-wrapper` line first, so a
+      re-run can neither leave nor re-add a stale wrapper.
+    - Install `sccache` (`cargo install sccache` or a package manager) and
+      confirm `command -v sccache` succeeds.
+    - The user adds per-worktree generation to their own
+      `/Volumes/SSD_NX/tmp/heavy-lock/install-worktree-config`; that file is
+      outside the repository and the worker does not edit it. After the
+      existing `target-dir` insertion, insert the key inside the same
+      `[build]` table — never a second `[build]` header, which is a TOML
+      duplicate-table error:
+
+      ```bash
+      # Removing first makes a re-run idempotent and lets the opt-out leave
+      # no stale key behind.
+      sed -i '' '/^rustc-wrapper = /d' "$W/.cargo/config.toml"
+      if [ "${SCCACHE_WRAPPER:-on}" != "off" ] && command -v sccache >/dev/null 2>&1; then
+        sed -i '' '/^target-dir = /a\
+      rustc-wrapper = "sccache"' "$W/.cargo/config.toml"
+      fi
+      ```
+    - Bound the shared cache on the SSD so it never fills the internal disk.
+      These values are harmless when `sccache` is absent, so they may stay in
+      the shared template's `[env]` table:
+
+      ```toml
+      [env]
+      SCCACHE_DIR = "/Volumes/SSD_NX/tmp/sccache"
+      SCCACHE_CACHE_SIZE = "20G"
+      ```
+
+      Cargo applies `[env]` only to processes it starts. A server started by
+      hand from a shell that lacks these variables (or one that was already
+      running) keeps its own cache location and size, so do not rely on
+      `[env]` alone for a manual start (see the start procedure below).
+    - `CARGO_INCREMENTAL` interaction: `sccache` does not cache incrementally
+      compiled crates, and an explicit `CARGO_INCREMENTAL=1` can make the
+      current `sccache` wrapper fail. Keep the shared config's
+      `incremental = false` (or export `CARGO_INCREMENTAL=0`) for every
+      cacheable build.
+    - `cargo-zigbuild` compatibility: `rustc-wrapper` lives in the same
+      `[build]` table, so
+      `cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu`
+      runs through the wrapper too. Run it once and confirm
+      `sccache --show-stats` counts the new compilations without a wrapper
+      conflict.
+    - Start the server with the cache settings in its own environment. When
+      starting it by hand, pass both variables and stop any server that is
+      already running first, because a running server keeps its original cache
+      location and size:
+
+      ```bash
+      sccache --stop-server 2>/dev/null || true
+      SCCACHE_DIR=/Volumes/SSD_NX/tmp/sccache \
+        SCCACHE_CACHE_SIZE=20G sccache --start-server
+      sccache --show-stats   # check Cache location and Max cache size
+      ```
+
+      Alternatively, do not pre-start the server and let the first cargo
+      invocation launch it through `rustc-wrapper`, where the `[env]` table
+      applies. A `SCCACHE_DIR` already exported in the parent shell overrides
+      the `[env]` value, so unset it or make it match. `sccache --show-stats`
+      must show `Cache location` under `/Volumes/SSD_NX/tmp/sccache` and
+      `Max cache size` at 20 GiB; otherwise the wrong server is running.
+    - Disable the wrapper on an existing worktree by regenerating its config
+      with the opt-out, which removes the key for this generation:
+      `SCCACHE_WRAPPER=off install-worktree-config <worktree>`. Then confirm
+      `scripts/check-issue-worktree.sh <worktree>` reports
+      `rustc-wrapper: not configured`. The opt-out is **per invocation**: a
+      later regeneration without `SCCACHE_WRAPPER=off` adds the wrapper again,
+      so pass it on every regeneration that should stay wrapper-free (or
+      export it for the whole session). Do not add a second `[build]` header
+      to remove it.
+    - `scripts/check-issue-worktree.sh <worktree>` reports the configured
+      wrapper on stderr: `<name> (found|not found)`. A bare command name is
+      resolved through `PATH`; a value that contains a path separator is
+      resolved relative to the worktree root (the parent of the `.cargo`
+      directory), as Cargo resolves config-relative paths. The report is
+      informational and never changes the check's exit code.
 - When testing a mutant in a copy of the tree, run cargo from inside the copy,
   never with `--manifest-path` from the worktree (#976, 2026-11-06).
 - Docker: remove each check image after its run and prune the build cache

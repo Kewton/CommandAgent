@@ -276,6 +276,24 @@ fn base_config(root: &Path, evidence: &Path, profile: &str, url: &str) -> Config
     }
 }
 
+fn descriptor_named(name: &str) -> Value {
+    let schema = schema();
+    json!({
+        "protocol": "profile-tool.descriptor/v1",
+        "tool_id": TOOL_ID,
+        "name": name,
+        "version": "1.0.0",
+        "description": "Submit one object for a synthetic fixture.",
+        "effect": "read",
+        "parameters": [],
+        "schema": schema,
+        "schema_sha256": sha256(serde_json::to_string(&schema).unwrap().as_bytes()),
+        "runtime": {"kind": "in_process", "id": RUNTIME},
+        "requires": [],
+        "limits": {"max_input_bytes": 1 << 20, "max_output_bytes": 4096},
+    })
+}
+
 struct Env {
     _workspace: tempfile::TempDir,
     _evidence: tempfile::TempDir,
@@ -295,21 +313,7 @@ impl Env {
         let evidence = tempfile::tempdir().unwrap();
         let operator = tempfile::tempdir().unwrap();
         let operator_path = std::fs::canonicalize(operator.path()).unwrap();
-        let schema = schema();
-        let descriptor = json!({
-            "protocol": "profile-tool.descriptor/v1",
-            "tool_id": TOOL_ID,
-            "name": TOOL,
-            "version": "1.0.0",
-            "description": "Submit one object for a synthetic fixture.",
-            "effect": "read",
-            "parameters": [],
-            "schema": schema,
-            "schema_sha256": sha256(serde_json::to_string(&schema).unwrap().as_bytes()),
-            "runtime": {"kind": "in_process", "id": RUNTIME},
-            "requires": [],
-            "limits": {"max_input_bytes": 1 << 20, "max_output_bytes": 4096},
-        });
+        let descriptor = descriptor_named(TOOL);
         let env = Self {
             root: std::fs::canonicalize(workspace.path()).unwrap(),
             evidence: std::fs::canonicalize(evidence.path()).unwrap(),
@@ -323,6 +327,14 @@ impl Env {
         env.write_descriptor(TOOL_ID, &descriptor);
         set_env(REGISTRY_ENV, env.operator.join("registry").to_str());
         env
+    }
+
+    /// A tool whose advertised name is the given identifier. The descriptor is
+    /// rewritten before the registry is read.
+    fn with_tool_name(mut self, name: &'static str) -> Self {
+        self.tool = name;
+        self.write_descriptor(TOOL_ID, &descriptor_named(name));
+        self
     }
 
     fn write_descriptor(&self, tool_id: &str, descriptor: &Value) {
@@ -372,16 +384,26 @@ fn run(env: &Env, raw: &str, secret: bool) -> Run {
 
 /// One refused call and then `done`. `credential` is registered before the run.
 fn run_registered(env: &Env, raw: &str, credential: Option<&str>) -> Run {
+    match credential {
+        Some(credential) => run_with_credentials(env, raw, &[credential]),
+        None => run_with_credentials(env, raw, &[]),
+    }
+}
+
+/// One refused call and then `done`, with every credential registered first.
+fn run_with_credentials(env: &Env, raw: &str, credentials: &[&str]) -> Run {
     let reader = Arc::new(RecordingReader::default());
     register_read_executor(RUNTIME, reader.clone());
     let http = FakeHttp::start(vec![tool_reply(env.tool, raw), text_reply("done")]);
     let mut config = env.config();
     config.lm_studio_host = http.url.clone();
-    if let Some(credential) = credential {
+    if !credentials.is_empty() {
         let mut catalog = SecretCatalog::new();
-        catalog
-            .register_credential("DUMMY_API_KEY", credential)
-            .unwrap();
+        for credential in credentials {
+            catalog
+                .register_credential("DUMMY_API_KEY", credential)
+                .unwrap();
+        }
         install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
     }
     let mut client = client_from_config(&config, false).unwrap();
@@ -432,6 +454,25 @@ fn shown(feedback: &str) -> Vec<(String, String)> {
             (code.to_string(), pointer.to_string())
         })
         .collect()
+}
+
+/// Plan C wrong_type output: nothing ran, the run went on, and the body stays
+/// within the snippet. The quoted JSON path keeps its spelling, so the history
+/// heuristic's second pass is not an identity here.
+fn assert_fail_closed_bounded(run: &Run, label: &str) -> String {
+    assert_eq!(
+        run.executed,
+        Vec::<Value>::new(),
+        "{label}: the executor ran"
+    );
+    assert_eq!(run.result.as_deref(), Ok("done"), "{label}");
+    let feedback = run.feedback();
+    assert!(
+        feedback.chars().count() <= SNIPPET_LIMIT,
+        "{label}: {} chars: {feedback}",
+        feedback.chars().count()
+    );
+    feedback
 }
 
 /// What every refusal keeps: nothing ran, the run went on, the history stayed bounded,
@@ -492,11 +533,18 @@ fn a_long_refusal_reaches_the_provider_with_its_stage_a_whole_violation_and_the_
         .map(|(code, pointer)| (code.to_string(), pointer.to_string())),
         "{feedback}"
     );
+    // The quoted JSON is either whole and parseable or absent.
+    if let Some(data) = feedback
+        .split_once(LOST)
+        .map(|(_, data)| data.trim())
+        .filter(|data| data.starts_with('{'))
+    {
+        let mut stream = serde_json::Deserializer::from_str(data).into_iter::<Value>();
+        assert!(matches!(stream.next(), Some(Ok(_))), "{feedback}");
+    }
     assert!(!feedback.contains("\"violations\""), "{feedback}");
-    assert!(
-        feedback.ends_with(LOST),
-        "the long JSON was expected to stay cut: {feedback}"
-    );
+    assert!(feedback.ends_with(LOST), "{feedback}");
+    assert!(feedback.chars().count() <= SNIPPET_LIMIT, "{feedback}");
     set_env(REGISTRY_ENV, None);
 }
 
@@ -594,21 +642,24 @@ fn a_refusal_of_exactly_the_snippet_limit_is_today_s_feedback_byte_for_byte() {
 
 const LAST_SENTENCE_TEXT: &str = "Retry with the same tool or another available tool using a valid JSON object that matches the tool schema.";
 
-/// Today's bytes, with the sentence between the refusal's own text and the fixed
-/// last sentence.
-fn today_with_sentence(tool: &str, violations: &[(&str, &str)]) -> String {
+/// Today's bytes, with the host type guidance and the sentence between the
+/// refusal's own text and the fixed last sentence (`guidance` is `None` for a
+/// refusal that names no measured type).
+fn today_with_sentence(tool: &str, violations: &[(&str, &str)], guidance: Option<&str>) -> String {
     let violations = violations
         .iter()
         .map(|(code, path)| json!({"code": code, "path": path}))
         .collect::<Vec<_>>();
     let data = json!({"stage": "received_native", "violations": violations});
+    let guidance = guidance.map_or_else(String::new, |guidance| format!("{guidance} "));
     format!(
-        "Tool call `{tool}` was rejected with a recoverable validation error: extension_tool_rejected: `{tool}`: profile_tool_refused: schema_violation: {data}. {SENTENCE} {LAST_SENTENCE_TEXT}"
+        "Tool call `{tool}` was rejected with a recoverable validation error: extension_tool_rejected: `{tool}`: profile_tool_refused: schema_violation: {data}. {guidance}{SENTENCE} {LAST_SENTENCE_TEXT}"
     )
 }
 
-/// A `wrong_type` refusal that still fits with the sentence reaches the model with
-/// the refusal's own data, the marker and the sentence, whole.
+/// A `wrong_type` refusal that still fits with the guidance and the sentence reaches
+/// the model with the refusal's own data, the expected and measured types, the
+/// marker and the sentence, whole.
 #[test]
 fn a_wrong_type_refusal_that_fits_with_the_sentence_keeps_its_data_and_gains_it() {
     let _guard = lock();
@@ -621,9 +672,17 @@ fn a_wrong_type_refusal_that_fits_with_the_sentence_keeps_its_data_and_gains_it(
             && feedback.contains("profile_tool_refused: schema_violation: "),
         "{feedback}"
     );
+    assert!(
+        feedback.contains("/mode: expected string, got integer."),
+        "{feedback}"
+    );
     assert_eq!(
         feedback,
-        today_with_sentence(TOOL, &[("wrong_type", "/mode")])
+        today_with_sentence(
+            TOOL,
+            &[("wrong_type", "/mode")],
+            Some("/mode: expected string, got integer.")
+        )
     );
     set_env(REGISTRY_ENV, None);
 }
@@ -679,6 +738,14 @@ fn a_wrong_type_refusal_too_long_with_the_sentence_keeps_every_shown_violation()
             "{feedback}"
         );
     }
+    // Plan C (4): the normal refusal keeps the guidance before the summary.
+    let guidance_at = feedback
+        .find("/targets/0: expected string, got integer.")
+        .expect("the guidance");
+    let summary_at = feedback
+        .find("schema_violation stage=")
+        .expect("the summary");
+    assert!(guidance_at < summary_at, "{feedback}");
     set_env(REGISTRY_ENV, None);
 }
 
@@ -706,41 +773,35 @@ fn a_refusal_one_character_over_the_limit_leads_with_the_summary() {
     set_env(REGISTRY_ENV, None);
 }
 
-/// Issue #1183 review: a registered value that is one of the fixed sentence's own
-/// words still leaves the sentence whole, while an input-derived path that holds
-/// the same value stays redacted in the same message. The sentence is host text, so
-/// it is rebuilt after the scrub from the typed refusal (Issue #1129's idea), never
-/// taken from what the scrub left.
+/// Issue #1222 plan C (fail-closed): a registered word in the fixed sentence is
+/// masked with it, while an input-derived path that held the same value is masked
+/// too. Nothing is held out of the scrub.
 #[test]
-fn a_registered_word_of_the_sentence_does_not_hide_it_and_the_path_stays_redacted() {
+fn a_registered_word_in_the_sentence_is_masked() {
     let _guard = lock();
     let env = Env::new();
     let run = run_registered(&env, r#"{"mode":1,"declares":1}"#, Some("declares"));
     reset_scopes_for_tests();
     let feedback = assert_bounded_refusal(&run, "declares");
-    // The sentence is host text: it reaches the model whole, word for word.
-    assert!(feedback.contains(SENTENCE), "{feedback}");
-    // The refusal's own data is readable, and the path that held the registered
-    // value is still redacted: only the sentence is held out of the scrub.
+    assert!(!feedback.contains("declares"), "{feedback}");
+    // The fixed text is masked with the value.
+    assert!(!feedback.contains(SENTENCE), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+    // The path that held the value is redacted; the no-collision guidance stays.
+    assert!(feedback.contains("unknown_key@/<redacted>"), "{feedback}");
+    assert!(feedback.contains("wrong_type@/mode"), "{feedback}");
     assert!(
-        feedback.contains(r#"{"code":"unknown_key","path":"/<redacted>"}"#),
+        feedback.contains("/mode: expected string, got integer."),
         "{feedback}"
     );
-    assert!(
-        feedback.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
-        "{feedback}"
-    );
-    // `declares` never appears outside the fixed sentence.
-    let outside = feedback.replace(SENTENCE, "");
-    assert!(!outside.contains("declares"), "{feedback}");
     set_env(REGISTRY_ENV, None);
 }
 
-/// Issue #1183 review: holding the fixed sentence out of the scrub opens no path for
-/// a secret. A value that is not one of the sentence's words is still redacted
-/// wherever it came from, inside a `wrong_type` refusal's path as in any other.
+/// Issue #1222 plan C: a registered value that is not one of the sentence's words
+/// is masked wherever it came from, inside a `wrong_type` refusal's path as in any
+/// other; the fixed sentence itself stays.
 #[test]
-fn the_held_out_sentence_does_not_let_a_registered_value_through() {
+fn a_registered_value_not_in_the_sentence_never_survives() {
     let _guard = lock();
     let env = Env::new();
     let run = run(&env, &json!({"mode": 1, DUMMY_SECRET: 1}).to_string(), true);
@@ -754,14 +815,225 @@ fn the_held_out_sentence_does_not_let_a_registered_value_through() {
             "`{fragment}` in the request"
         );
     }
+    assert!(feedback.contains("unknown_key@/<redacted>"), "{feedback}");
+    assert!(feedback.contains("wrong_type@/mode"), "{feedback}");
     assert!(
-        feedback.contains(r#"{"code":"unknown_key","path":"/<redacted>"}"#),
+        feedback.contains("/mode: expected string, got integer."),
         "{feedback}"
     );
+    set_env(REGISTRY_ENV, None);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1222: a `wrong_type` refusal names the expected and measured types.
+// ---------------------------------------------------------------------------
+
+/// The fixed clause the collision tests use.
+const TYPE_CLAUSE: &str = "expected string, got integer";
+
+/// Issue #1222: a long `wrong_type` refusal still keeps one path with its two type
+/// names inside the 500-character history snippet. `MANY`'s `/targets/0` is the
+/// only `wrong_type`, and the summary cannot show it, so the guidance must.
+#[test]
+fn a_long_wrong_type_refusal_keeps_one_path_and_its_types_within_the_snippet() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run(&env, MANY, false);
+    let feedback = assert_bounded_refusal(&run, "long, typed");
     assert!(
-        feedback.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
+        feedback.contains("/targets/0: expected string, got integer."),
         "{feedback}"
     );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: a registered value in fixed text is masked, as is the same value in a
+/// path.
+#[test]
+fn a_registered_word_in_the_guidance_is_masked() {
+    let _guard = lock();
+    let env = Env::new();
+    let raw = format!(r#"{{"mode":1,"{TYPE_CLAUSE}":1}}"#);
+    let run = run_registered(&env, &raw, Some(TYPE_CLAUSE));
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "typed clause");
+    assert!(!feedback.contains(TYPE_CLAUSE), "{feedback}");
+    // The fixed text is masked with the value.
+    assert!(feedback.contains("/mode: <redacted>."), "{feedback}");
+    // The input key that held the same value is redacted in the summary.
+    assert!(feedback.contains("unknown_key@/<redacted>"), "{feedback}");
+    // The fixed sentence carries no collision, so it stays.
+    assert!(feedback.contains(SENTENCE), "{feedback}");
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: neither a value in fixed text nor a value elsewhere survives in the
+/// request. The whole body is scrubbed.
+#[test]
+fn the_type_guidance_opens_no_path_for_a_registered_value() {
+    let _guard = lock();
+    let env = Env::new();
+    const SECOND: &str = "another-dummy-credential-1222-not-a-real-key";
+    let raw = format!(r#"{{"mode":1,"{TYPE_CLAUSE}":1,"{SECOND}":1}}"#);
+    let run = run_with_credentials(&env, &raw, &[TYPE_CLAUSE, SECOND]);
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "typed secrets");
+    assert!(!feedback.contains(TYPE_CLAUSE), "{feedback}");
+    assert!(!feedback.contains(SECOND), "{feedback}");
+    assert!(feedback.contains("/mode: <redacted>."), "{feedback}");
+    assert!(feedback.contains("unknown_key@/<redacted>"), "{feedback}");
+    let mut outside = run.requests[1].clone();
+    outside = outside.replace(SENTENCE, "");
+    for secret in [TYPE_CLAUSE, SECOND, &SECOND[..12]] {
+        assert!(!outside.contains(secret), "`{secret}`: {outside}");
+    }
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: a registered tool name is masked in the model-facing message. (The
+/// request's tool declaration keeps a protocol name; this checks the body.)
+#[test]
+fn a_registered_tool_name_is_masked() {
+    let _guard = lock();
+    let env = Env::new();
+    let run = run_registered(&env, r#"{"mode":1}"#, Some(TOOL));
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "tool name");
+    assert!(!feedback.contains(TOOL), "{feedback}");
+    assert!(feedback.contains("<redacted>"), "{feedback}");
+    assert!(
+        feedback.contains("/mode: expected string, got integer."),
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: a registered value is not sent in the refusal feedback.
+#[test]
+fn a_registered_value_across_text_is_not_sent() {
+    let _guard = lock();
+    let env = Env::new();
+    const SPANNING: &str = "mode: expected";
+    let run = run_registered(&env, r#"{"mode":1}"#, Some(SPANNING));
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "spanning boundary");
+    assert!(!feedback.contains(SPANNING), "{feedback}");
+    assert!(!run.requests[1].contains(SPANNING), "{}", run.requests[1]);
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: a path is scrubbed in its raw form before JSON escaping.
+#[test]
+fn a_path_with_a_json_escape_is_scrubbed_before_escaping() {
+    let _guard = lock();
+    let env = Env::new().with_tool_name("T");
+    const SECRET: &str = "abcd\"efgh";
+    let raw = r#"{"mode":1,"abcd\"efgh":1}"#;
+    let run = run_registered(&env, raw, Some(SECRET));
+    reset_scopes_for_tests();
+    let feedback = assert_fail_closed_bounded(&run, "escaped path");
+    assert!(!feedback.contains("abcd"), "{feedback}");
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: the same guarantee holds for array and nested paths.
+#[test]
+fn registered_values_in_array_and_nested_paths_are_not_sent() {
+    let _guard = lock();
+    let env = Env::new();
+    const ARRAY: &str = "0: expected";
+    const NESTED: &str = "retries: expected";
+    let raw = r#"{"mode":"fast","targets":[1],"limits":{"retries":"x"}}"#;
+    let run = run_with_credentials(&env, raw, &[ARRAY, NESTED]);
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "spanning nested");
+    for secret in [ARRAY, NESTED] {
+        assert!(!feedback.contains(secret), "`{secret}`: {feedback}");
+        assert!(
+            !run.requests[1].contains(secret),
+            "`{secret}`: {}",
+            run.requests[1]
+        );
+    }
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: a registered value is not sent in the refusal feedback.
+#[test]
+fn a_registered_value_after_the_guidance_path_is_not_sent() {
+    let _guard = lock();
+    let env = Env::new();
+    const SPANNING: &str = "mode: expected string, got integer. Send values";
+    let run = run_registered(&env, r#"{"mode":1}"#, Some(SPANNING));
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "spanning sentence");
+    assert!(!feedback.contains(SPANNING), "{feedback}");
+    assert!(!run.requests[1].contains(SPANNING), "{}", run.requests[1]);
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: the quoted JSON path keeps its spelling, and a registered value with a
+/// spaced path is not sent.
+#[test]
+fn a_registered_value_with_a_spaced_path_is_not_sent() {
+    let _guard = lock();
+    let env = Env::new().with_tool_name("T");
+    const SECRET: &str = "a b\"},{\"code";
+    let raw = r#"{"mode":1,"a  b":1}"#;
+    let run = run_registered(&env, raw, Some(SECRET));
+    reset_scopes_for_tests();
+    let feedback = assert_fail_closed_bounded(&run, "spaced path");
+    assert!(!feedback.contains(SECRET), "{feedback}");
+    assert!(!run.requests[1].contains(SECRET), "{}", run.requests[1]);
+    assert!(feedback.contains(r#""path":"/a  b""#), "{feedback}");
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: an input-derived path is not rewritten by display formatting.
+#[test]
+fn input_path_text_is_not_rewritten() {
+    let _guard = lock();
+    let env = Env::new();
+    let path_text: String = std::iter::once('\u{E101}')
+        .chain(std::iter::repeat_n('\u{E801}', 7))
+        .collect();
+    let raw = format!(r#"{{"mode":1,"{path_text}":1}}"#);
+    let run = run_registered(&env, &raw, None);
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "input path");
+    assert!(feedback.contains(&path_text), "{feedback:?}");
+    assert!(
+        feedback.contains("/mode: expected string, got integer."),
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Plan C: short, multibyte and marker-like registered values do not survive in
+/// the request's dynamic parts.
+#[test]
+fn short_and_multibyte_registered_values_never_survive() {
+    let _guard = lock();
+    let env = Env::new();
+    const SHORT: &str = "s3cr3t-8"; // exactly MIN_GENERIC_SECRET_LEN
+    const MULTIBYTE: &str = "日本語秘密値テスト";
+    const MARKER_LIKE: &str = "redacted-near-marker-1222";
+    let raw = format!(r#"{{"mode":1,"{SHORT}":1,"{MULTIBYTE}":1,"{MARKER_LIKE}":1}}"#);
+    let run = run_with_credentials(&env, &raw, &[SHORT, MULTIBYTE, MARKER_LIKE]);
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "secret shapes");
+    let host = "/mode: expected string, got integer.";
+    assert!(feedback.contains(host), "{feedback}");
+    let mut outside = run.requests[1].clone();
+    outside = outside.replace(host, "");
+    outside = outside.replace(SENTENCE, "");
+    for secret in [SHORT, MULTIBYTE, MARKER_LIKE] {
+        assert!(!outside.contains(secret), "`{secret}`: {outside}");
+    }
+    let feedback_outside = feedback.replace(host, "").replace(SENTENCE, "");
+    assert!(!feedback_outside.contains(SHORT), "{feedback}");
+    assert!(!feedback.contains(MULTIBYTE), "{feedback}");
+    assert!(!feedback.contains(MARKER_LIKE), "{feedback}");
     set_env(REGISTRY_ENV, None);
 }
 
@@ -925,7 +1197,7 @@ fn control_whitespace_and_invisible_characters_never_reach_the_summary() {
 }
 
 #[test]
-fn a_secret_in_a_key_is_scrubbed_before_the_pointer_is_cut() {
+fn a_registered_value_in_a_key_is_scrubbed() {
     let _guard = lock();
     let env = Env::new();
     // The cut lands inside the secret: a cut before the scrub would leave its head.
@@ -1131,6 +1403,32 @@ printf '%s' "{{\"protocol\":\"profile-tool.result/v1\",\"request_id\":\"$rid\",\
         // Nothing ran, so nothing was said.
         assert_eq!(rejected[0]["diagnostics"], json!([]), "{events:?}");
         assert_eq!(rejected[0]["stderr_tail"], "", "{events:?}");
+        set_env(REGISTRY_ENV, None);
+    }
+
+    /// Issue #1222: the event's reason is the rendered refusal exactly; the type
+    /// guidance lives outside that JSON, so the event keeps today's bytes.
+    #[test]
+    fn a_short_wrong_type_reason_is_the_rendered_refusal_exactly() {
+        let _guard = super::lock();
+        let env = process_env();
+        let refused = run(&env, r#"{"mode":1}"#, false);
+        super::assert_bounded_refusal(&refused, "process wrong type");
+        let events = env.events();
+        let rejected = events
+            .iter()
+            .find(|event| event["event"] == "profile_tool_effect_rejected")
+            .unwrap_or_else(|| panic!("no rejection: {events:?}"));
+        let expected = json!({
+            "stage": "received_native",
+            "violations": [{"code": "wrong_type", "path": "/mode"}],
+        })
+        .to_string();
+        assert_eq!(rejected["reason"], expected, "{events:?}");
+        let reason = rejected["reason"].as_str().unwrap();
+        assert!(!reason.contains("expected"), "{reason}");
+        assert!(!reason.contains("got"), "{reason}");
+        assert_eq!(rejected["kind"], "schema_violation", "{events:?}");
         set_env(REGISTRY_ENV, None);
     }
 }

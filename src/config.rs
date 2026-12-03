@@ -19,6 +19,7 @@ mod num_predict;
 pub mod openrouter_routing;
 mod preset_keys;
 mod resolution;
+pub(crate) mod stream_timeouts;
 mod toml_comment;
 mod top_level_keys;
 mod validation;
@@ -450,6 +451,10 @@ pub struct ConfigFieldSources {
     pub narration: String,
     pub footer: String,
     pub stream: String,
+    /// Issue #1192: the resolved idle deadline and total cap of a streamed turn,
+    /// with their sources. `Default` (nothing set) keeps every streamed and
+    /// non-streamed turn byte-identical to before.
+    pub stream_timeouts: stream_timeouts::Resolved,
     pub compatible_reasoning_replay: compatible_reasoning_replay::Resolved,
     pub(crate) run_budget: crate::structured_budget::transport::RunBudgetSlot,
 }
@@ -473,6 +478,7 @@ impl Default for ConfigFieldSources {
             narration: "default".to_string(),
             footer: "default".to_string(),
             stream: "default".to_string(),
+            stream_timeouts: stream_timeouts::Resolved::default(),
             compatible_reasoning_replay: compatible_reasoning_replay::Resolved::default(),
             run_budget: None,
         }
@@ -516,6 +522,8 @@ struct PresetConfig {
     narration: Option<Sourced<NarrationMode>>,
     footer: Option<Sourced<FooterMode>>,
     stream: Option<Sourced<bool>>,
+    stream_idle_timeout_secs: Option<Sourced<u64>>,
+    stream_total_timeout_secs: Option<Sourced<u64>>,
     openrouter_provider: Option<Sourced<openrouter_routing::OpenRouterProviderRouting>>,
     classifier_disable_thinking: Option<Sourced<bool>>,
     compatible_reasoning_replay: Option<Sourced<bool>>,
@@ -812,6 +820,7 @@ impl Config {
             );
         }
         let replay = compatible_reasoning_replay::resolve(&preset, openai_compatible.is_some())?;
+        let stream_timeouts = stream_timeouts::resolve(&cli, preset.as_ref());
         let field_sources = ConfigFieldSources {
             model: model.source.clone(),
             provider: provider.source.clone(),
@@ -829,6 +838,7 @@ impl Config {
             narration: narration.source.clone(),
             footer: footer.source.clone(),
             stream: stream.source.clone(),
+            stream_timeouts,
             compatible_reasoning_replay: replay,
             run_budget: None,
         };

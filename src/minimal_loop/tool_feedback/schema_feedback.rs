@@ -14,14 +14,29 @@
 //! keeps today's bytes. The sentence is the token the snippet's whole-token cut
 //! drops when it must, so the summary, the stage and the counts always survive.
 //! The stored refusal, its diagnostic and the data after the marker are unchanged.
+//!
+//! Issue #1222 plan C (fail-closed): a `wrong_type` refusal also names, for each
+//! violation it can, the path with `<path>: expected <type>, got <type>`. Paths are
+//! only the safe forms (`path_truncated` is `<redacted>`); the whole body is
+//! normalized, heuristically reduced, scrubbed once with the send scope passed from
+//! the provider call, then cut. Nothing is held out of the scrub, so a registered
+//! value that collides with a fixed word masks that word too; no secret is ever
+//! kept. A refusal without `wrong_type` keeps today's bytes, and the event's reason
+//! (the refusal JSON) is unchanged.
 
-use crate::state::RefusalDiagnostic;
+use crate::state::{RefusalDiagnostic, RefusalViolation};
 use crate::tools::profile_tools::ToolRefusalError;
 use crate::tools::profile_tools::schema::MAX_DIAGNOSTICS;
 
 const MARKER: &str = "profile_tool_refused: schema_violation: ";
 const MAX_SHOWN: usize = 3;
 const MAX_POINTER_CHARS: usize = 64;
+/// Issue #1222: the type names a `wrong_type` refusal names are host text. The
+/// first pair is always kept; up to [`MAX_TYPE_PAIRS`] pairs are shown while they
+/// fit [`MAX_TYPE_GUIDANCE_CHARS`], so a long refusal still keeps one pair within
+/// the history bound.
+const MAX_TYPE_PAIRS: usize = 3;
+const MAX_TYPE_GUIDANCE_CHARS: usize = 120;
 const CUT: &str = "...";
 const REPLACEMENT: char = '?';
 const OTHER: &str = "other";
@@ -116,12 +131,288 @@ pub(crate) fn names_wrong_type(diagnostic: &RefusalDiagnostic) -> bool {
         .any(|violation| violation.code == "wrong_type")
 }
 
-/// Issue #1183 review: rebuild a `wrong_type` refusal at send time from the host's
-/// typed data, with [`WRONG_TYPE_SENTENCE`] kept whole across the scrub. It is the
-/// same idea as Issue #1129: the sentence is text the product owns, not the model's,
-/// so a registered value that equals one of its words cannot mask it, while every
-/// other part — the tool name, the refusal JSON and its paths — is scrubbed as it is
-/// today. `None` for a refusal without `wrong_type`, so today's path is untouched.
+/// The safe form of a violation's path. The passed send scope scrubs the raw
+/// path before any escaping or display formatting; a truncated or over-bound path
+/// is `<redacted>`.
+fn safe_path_text(violation: &RefusalViolation, scrub: &dyn Fn(&str) -> String) -> String {
+    let scrubbed = crate::tools::profile_tools::schema::validate::safe_path(violation, scrub);
+    if scrub(&scrubbed) != scrubbed {
+        return crate::tools::profile_tools::schema::validate::REDACTED_PATH.to_string();
+    }
+    scrubbed
+}
+
+/// A single-token display of the safe path. The path is scrubbed first, then a
+/// control, whitespace or invisible character becomes `?`.
+fn safe_display_path(violation: &RefusalViolation, scrub: &dyn Fn(&str) -> String) -> String {
+    let path = safe_path_text(violation, scrub);
+    path.chars()
+        .map(|c| if shown_as_is(c) { c } else { REPLACEMENT })
+        .collect()
+}
+
+/// The refusal JSON with safe paths only, before the whole-body scrub.
+fn safe_refusal_json(diagnostic: &RefusalDiagnostic, scrub: &dyn Fn(&str) -> String) -> String {
+    let violations = diagnostic
+        .violations
+        .iter()
+        .map(|violation| {
+            let path = safe_path_text(violation, scrub);
+            match violation.detail() {
+                Some(detail) => serde_json::json!({
+                    "path": path,
+                    "code": violation.code,
+                    "detail": detail.phrase(),
+                    "size": detail.data(),
+                }),
+                None => serde_json::json!({"path": path, "code": violation.code}),
+            }
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({"stage": diagnostic.stage, "violations": violations}).to_string()
+}
+
+/// The short summary with safe paths only.
+fn safe_summary(diagnostic: &RefusalDiagnostic, scrub: &dyn Fn(&str) -> String) -> Option<String> {
+    if diagnostic.violations.is_empty() {
+        return None;
+    }
+    let shown = diagnostic
+        .violations
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|violation| {
+            let shown = format!(
+                "{}@{}",
+                fixed(&violation.code, CODES),
+                safe_display_path(violation, scrub)
+            );
+            match violation.detail() {
+                Some(detail) => format!("{shown} ({})", detail.phrase()),
+                None => shown,
+            }
+        })
+        .collect::<Vec<_>>();
+    let more = if diagnostic.violations.len() >= MAX_DIAGNOSTICS {
+        "+"
+    } else {
+        ""
+    };
+    Some(format!(
+        "schema_violation stage={} violations={}{more} shown={} omitted={}{more}: {}",
+        fixed(&diagnostic.stage, STAGES),
+        diagnostic.violations.len(),
+        shown.len(),
+        diagnostic.violations.len() - shown.len(),
+        shown.join(" ")
+    ))
+}
+
+/// The type guidance with safe paths only. The first pair is always kept; later
+/// pairs are added while they fit the guidance budget and pair count.
+fn safe_guidance(diagnostic: &RefusalDiagnostic, scrub: &dyn Fn(&str) -> String) -> String {
+    let mut parts = Vec::new();
+    let mut used = 0usize;
+    for violation in &diagnostic.violations {
+        if violation.code != "wrong_type" {
+            continue;
+        }
+        let Some(types) = violation.types else {
+            continue;
+        };
+        let pair = format!(
+            "{}: expected {}, got {}.",
+            safe_display_path(violation, scrub),
+            types.expected.label(),
+            types.got.label()
+        );
+        let length = pair.chars().count();
+        if parts.is_empty() {
+            used = length;
+            parts.push(pair);
+        } else if parts.len() < MAX_TYPE_PAIRS && used + 1 + length <= MAX_TYPE_GUIDANCE_CHARS {
+            used += 1 + length;
+            parts.push(pair);
+        } else {
+            break;
+        }
+    }
+    parts.join(" ")
+}
+
+/// The history rule's whitespace normalization: every run becomes one space and
+/// the ends are trimmed.
+fn normalize_whitespace(body: &str) -> String {
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The host text with its whitespace normalized and the legacy heuristics applied.
+fn prepare_host(host: &str) -> String {
+    crate::eval_events::scrub_legacy_heuristics(&normalize_whitespace(host))
+}
+
+#[derive(Clone, Copy)]
+enum Measure {
+    Chars,
+    Bytes,
+}
+
+const SNIPPET_LIMIT_CHARS: usize = 500;
+const STAGE_LIMIT_BYTES: usize = 5_120;
+
+/// The history limit the tool name gets. The existing history function is used
+/// on a probe to detect the policy; the final cut is ours.
+fn history_limit(name: &str) -> (Measure, usize) {
+    let probe = "a ".repeat(3_000);
+    let cut = crate::state::tool_history::history_content(Some(name), &probe);
+    if cut.len() > 2_000 {
+        (Measure::Bytes, STAGE_LIMIT_BYTES)
+    } else {
+        (Measure::Chars, SNIPPET_LIMIT_CHARS)
+    }
+}
+
+fn within_limit(text: &str, measure: Measure, limit: usize) -> bool {
+    match measure {
+        Measure::Chars => text.chars().count() <= limit,
+        Measure::Bytes => text.len() <= limit,
+    }
+}
+
+/// The first `remaining` units of `text`, ending on a UTF-8 boundary.
+fn truncate_remaining(text: &str, remaining: usize, measure: Measure) -> String {
+    match measure {
+        Measure::Chars => text.chars().take(remaining).collect(),
+        Measure::Bytes => {
+            let mut end = remaining.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_string()
+        }
+    }
+}
+
+/// The plain forward cut: a UTF-8 prefix of `text` within the history limit.
+fn truncate_scrubbed(text: &str, measure: Measure, limit: usize) -> String {
+    if within_limit(text, measure, limit) {
+        return text.to_string();
+    }
+    truncate_remaining(text, limit, measure)
+}
+
+/// A fixed refusal with no input-derived text, used when the scrub result is not
+/// stable.
+const SAFE_REFUSAL: &str = "The tool call was rejected because its arguments did not match the tool schema. Retry with a valid JSON object that matches the schema.";
+
+/// Scrub the fixed refusal and verify the result with the same scrub. If the
+/// result is not stable within the bounded retries, close with an empty body.
+fn fixed_refusal(scrub: &dyn Fn(&str) -> String) -> String {
+    let mut current = scrub(SAFE_REFUSAL);
+    for _ in 0..8 {
+        let next = scrub(&current);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    String::new()
+}
+
+/// A prepared body: the scrubbed text, the scrubbed host ranges around the quoted
+/// JSON, and whether the JSON boundary survived as a separate range.
+struct Prepared {
+    text: String,
+    prefix: String,
+    suffix: String,
+    json_present: bool,
+}
+
+impl Prepared {
+    fn json_end(&self) -> usize {
+        self.text.len().saturating_sub(self.suffix.len())
+    }
+
+    fn json_region(&self) -> Option<&str> {
+        if !self.json_present || self.prefix.len() > self.json_end() {
+            return None;
+        }
+        Some(&self.text[self.prefix.len()..self.json_end()])
+    }
+
+    fn json_valid(&self) -> bool {
+        self.json_region()
+            .is_none_or(|region| serde_json::from_str::<serde_json::Value>(region).is_ok())
+    }
+}
+
+fn fallback_prepared(scrub: &dyn Fn(&str) -> String) -> Prepared {
+    Prepared {
+        text: fixed_refusal(scrub),
+        prefix: String::new(),
+        suffix: String::new(),
+        json_present: false,
+    }
+}
+
+/// Assemble the host before and after the quoted JSON, scrub the whole body once
+/// with the send scope, and verify the result with the same scrub. The JSON is
+/// inserted structurally, never by replacing a token in the host text.
+fn prepare_parts(
+    before: &str,
+    json: &str,
+    after: &str,
+    scrub: &dyn Fn(&str) -> String,
+) -> Prepared {
+    let before = prepare_host(before);
+    let after = prepare_host(after);
+    let prefix = format!("{before} ");
+    let text = scrub(&format!("{prefix}{json}{after}"));
+    if scrub(&text) != text {
+        return fallback_prepared(scrub);
+    }
+    let prefix_scrubbed = scrub(&prefix);
+    let suffix_scrubbed = scrub(&after);
+    if text.starts_with(&prefix_scrubbed) && text.ends_with(&suffix_scrubbed) {
+        Prepared {
+            text,
+            prefix: prefix_scrubbed,
+            suffix: suffix_scrubbed,
+            json_present: true,
+        }
+    } else {
+        fallback_prepared(scrub)
+    }
+}
+
+/// The history bound with the quoted JSON kept whole or omitted. A JSON that
+/// would be cut, or that is not valid after the scrub, is omitted together with
+/// the text after it.
+fn bound_with_json(prepared: &Prepared, measure: Measure, limit: usize) -> String {
+    if !prepared.json_present {
+        return prepared.text.clone();
+    }
+    if !prepared.json_valid() {
+        return truncate_scrubbed(prepared.prefix.trim_end(), measure, limit);
+    }
+    let head = &prepared.text[..prepared.json_end()];
+    if !within_limit(head, measure, limit) {
+        return truncate_scrubbed(prepared.prefix.trim_end(), measure, limit);
+    }
+    let remaining = match measure {
+        Measure::Chars => limit - head.chars().count(),
+        Measure::Bytes => limit - head.len(),
+    };
+    let tail = truncate_remaining(&prepared.suffix, remaining, measure);
+    format!("{head}{tail}")
+}
+
+/// Issue #1183 review / Issue #1222 plan C: rebuild a `wrong_type` refusal at send
+/// time, fail-closed. Every raw path is scrubbed with the passed send scope before
+/// escaping; the host text is normalized and reduced; the JSON is inserted
+/// structurally; the whole body is scrubbed once more and verified; the quoted
+/// JSON is sent whole or omitted; the result is cut to a plain prefix. `None` for
+/// a refusal without `wrong_type`.
 pub(crate) fn rebuilt_wrong_type(
     diagnostic: &RefusalDiagnostic,
     name: &str,
@@ -130,44 +421,40 @@ pub(crate) fn rebuilt_wrong_type(
     if !names_wrong_type(diagnostic) {
         return None;
     }
-    // The same JSON the host rendered at build time, with its paths scrubbed and its
-    // typed sizes put back; the marker and the data after it are unchanged.
-    let data = crate::tools::profile_tools::schema::validate::render_scrubbed(diagnostic, scrub);
-    let error = anyhow::Error::new(ToolRefusalError::new(
-        format!("extension_tool_rejected: `{name}`: {MARKER}{data}"),
-        Some(diagnostic.clone()),
-    ));
-    // `schema_violation` picks the same shape and place the build time did: the
-    // sentence after the refusal's own text when it fits, else right after the
-    // summary, so a cut can never push out the stage, the counts or a shown violation.
-    let feedback = schema_violation(name, &error)?;
-    Some(bound_keeping_host_sentence(name, diagnostic, &feedback))
+    let json = safe_refusal_json(diagnostic, scrub);
+    let guidance = safe_guidance(diagnostic, scrub);
+    let summary = safe_summary(diagnostic, scrub).unwrap_or_default();
+    let lead = if guidance.is_empty() {
+        String::new()
+    } else {
+        format!("{guidance} ")
+    };
+    let refusal_prefix = format!("extension_tool_rejected: `{name}`: {}", MARKER.trim_end());
+    let (measure, limit) = history_limit(name);
+
+    let before = format!("{LEAD}{name}{AFTER_NAME}{refusal_prefix}");
+    let after = format!(". {lead}{WRONG_TYPE_SENTENCE} {LAST_SENTENCE}");
+    let fit = prepare_parts(&before, &json, &after, scrub);
+    if within_limit(&fit.text, measure, limit) && fit.json_valid() {
+        return Some(fit.text);
+    }
+
+    let before =
+        format!("{LEAD}{name}{AFTER_NAME}{lead}{summary} {WRONG_TYPE_SENTENCE} {refusal_prefix}");
+    let after = format!(". {LAST_SENTENCE}");
+    let cut = prepare_parts(&before, &json, &after, scrub);
+    Some(bound_with_json(&cut, measure, limit))
 }
 
-/// The history bound, with a `wrong_type` refusal's [`WRONG_TYPE_SENTENCE`] held
-/// out of the scrub. The sentence is text the product owns, so a registered value
-/// that equals one of its words must not mask it; every other character — the tool
-/// name, the refusal's own text, the paths — is scrubbed and bounded by the same
-/// history policy as before (Issue #1183 review).
+/// The history bound for the size-less, non-`wrong_type` path (the one
+/// `provider_call` still calls). A `wrong_type` refusal is rebuilt whole by
+/// [`rebuilt_wrong_type`], which scrubs and bounds the complete body itself.
 pub(crate) fn bound_keeping_host_sentence(
     name: &str,
-    diagnostic: &RefusalDiagnostic,
+    _diagnostic: &RefusalDiagnostic,
     feedback: &str,
 ) -> String {
-    if !names_wrong_type(diagnostic) || !feedback.contains(WRONG_TYPE_SENTENCE) {
-        return crate::state::tool_history::history_content(Some(name), feedback);
-    }
-    let placeholder = sentence_placeholder();
-    let held = feedback.replace(WRONG_TYPE_SENTENCE, &placeholder);
-    let bounded = crate::state::tool_history::history_content(Some(name), &held);
-    bounded.replace(&placeholder, WRONG_TYPE_SENTENCE)
-}
-
-/// A private-use character repeated to the sentence's length: never whitespace, so
-/// the whole-token cut keeps or drops it as one token and can never split it, and
-/// never a word a registered value would be, so the scrub leaves it to be put back.
-fn sentence_placeholder() -> String {
-    std::iter::repeat_n('\u{E000}', WRONG_TYPE_SENTENCE.chars().count()).collect()
+    crate::state::tool_history::history_content(Some(name), feedback)
 }
 
 /// The short summary of a typed refusal: fixed codes and stages, the counts, and
@@ -281,15 +568,22 @@ fn fixed(value: &str, known: &[&'static str]) -> &'static str {
 /// characters `shown_as_is` lists (format characters, bidirectional controls,
 /// tag characters and variation selectors).
 fn pointer(path: &str) -> String {
+    pointer_within(path, MAX_POINTER_CHARS)
+}
+
+/// A scrubbed, bounded pointer. The path is scrubbed whole before the cut, so no
+/// fragment of a registered value survives; a control, whitespace or invisible
+/// character becomes `?`, so the result is one token.
+fn pointer_within(path: &str, limit: usize) -> String {
     let scrubbed = crate::eval_events::scrub_sensitive_text(path);
     let clean = scrubbed
         .chars()
         .map(|c| if shown_as_is(c) { c } else { REPLACEMENT })
         .collect::<String>();
-    if clean.chars().count() <= MAX_POINTER_CHARS {
+    if clean.chars().count() <= limit {
         return clean;
     }
-    let keep = MAX_POINTER_CHARS - CUT.len();
+    let keep = limit.saturating_sub(CUT.len());
     format!("{}{CUT}", clean.chars().take(keep).collect::<String>())
 }
 
@@ -315,10 +609,13 @@ fn shown_as_is(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, WRONG_TYPE_SENTENCE,
-        bound_keeping_host_sentence, rebuilt_wrong_type, schema_violation, summary, summary_of,
+        AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, Measure, SNIPPET_LIMIT_CHARS,
+        STAGE_LIMIT_BYTES, WRONG_TYPE_SENTENCE, bound_keeping_host_sentence, fixed_refusal,
+        history_limit, rebuilt_wrong_type, safe_refusal_json, safe_summary, schema_violation,
+        summary, summary_of, truncate_scrubbed,
     };
     use crate::state::{MeasuredSize, RefusalDiagnostic, RefusalViolation};
+    use crate::tools::profile_tools::schema::validate::{JsonType, TypeMismatch};
     use crate::tools::profile_tools::schema::{MAX_DIAGNOSTICS, SizeDetail};
 
     fn refusal(data: &str) -> String {
@@ -538,6 +835,425 @@ mod tests {
         )
     }
 
+    fn typed_violations(items: &[(&str, &str, (JsonType, JsonType))]) -> RefusalDiagnostic {
+        RefusalDiagnostic::new(
+            "received_native",
+            items
+                .iter()
+                .map(|(code, path, (expected, got))| {
+                    RefusalViolation::with_types(
+                        code,
+                        (*path).to_string(),
+                        None,
+                        false,
+                        Some(TypeMismatch {
+                            expected: *expected,
+                            got: *got,
+                        }),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Issue #1222 plan C: with no scrub applied, the safe-path JSON and summary
+    /// are the same as the host renderers write. Only the whole-body scrub changes
+    /// the sent bytes.
+    #[test]
+    fn the_safe_builders_render_todays_json_and_summary() {
+        let diagnostic = RefusalDiagnostic::new(
+            "received_native",
+            vec![
+                RefusalViolation::new(
+                    "too_many_elements",
+                    "/".to_string(),
+                    Some(MeasuredSize::from_detail(SizeDetail::floor(
+                        513, 512, "elements",
+                    ))),
+                ),
+                RefusalViolation::new("wrong_type", "/mode".to_string(), None),
+            ],
+        );
+        let scrub = |text: &str| text.to_string();
+        assert_eq!(
+            safe_refusal_json(&diagnostic, &scrub),
+            crate::tools::profile_tools::schema::validate::render_scrubbed(&diagnostic, &scrub)
+        );
+        assert_eq!(
+            safe_summary(&diagnostic, &scrub).unwrap(),
+            summary_of(&diagnostic).unwrap()
+        );
+    }
+
+    /// Issue #1222: a typed `wrong_type` rebuild names the path, the expected type
+    /// and the measured type, outside the refusal JSON. An untyped diagnostic keeps
+    /// today's bytes, so no pair is invented.
+    #[test]
+    fn a_typed_wrong_type_rebuild_names_the_expected_and_got_types() {
+        let diagnostic =
+            typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(
+            rebuilt.contains("/mode: expected string, got integer."),
+            "{rebuilt}"
+        );
+        assert!(rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
+        // The pair is outside the refusal JSON, so the data keeps its bytes.
+        assert!(
+            rebuilt.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
+            "{rebuilt}"
+        );
+
+        let untyped = rebuilt_wrong_type(&violations(&[("wrong_type", "/mode")]), "T", &scrub)
+            .expect("a rebuild");
+        assert!(!untyped.contains("expected"), "{untyped}");
+    }
+
+    /// Plan C: a registered value is not sent in the refusal feedback; the fixed
+    /// words the scrub does not consume still reach the model.
+    #[test]
+    fn a_registered_value_across_the_pair_is_scrubbed() {
+        let secret = "mode: expected";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", secret)
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, None, None);
+        let scrub = |text: &str| crate::sensitive_data::scrub_active(text);
+        let diagnostic =
+            typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        crate::sensitive_data::set_current(None);
+        assert!(!rebuilt.contains(secret), "{rebuilt}");
+        assert!(rebuilt.contains("got integer."), "{rebuilt}");
+    }
+
+    /// Plan C: a path is scrubbed in its raw form before JSON escaping, so a value
+    /// with an escaped character does not reach the body.
+    #[test]
+    fn a_path_is_scrubbed_before_json_escaping() {
+        const SECRET: &str = "abcd\"efgh";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECRET)
+            .unwrap();
+        let scrub = |text: &str| catalog.scrub(text);
+        crate::sensitive_data::set_current(None);
+        let diagnostic = typed_violations(&[(
+            "wrong_type",
+            "/abcd\"efgh",
+            (JsonType::Object, JsonType::String),
+        )]);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(!rebuilt.contains("abcd"), "{rebuilt}");
+    }
+
+    /// Plan C: a path that is not stable under the scrub becomes the fixed
+    /// redaction.
+    #[test]
+    fn an_unstable_path_becomes_the_fixed_redaction() {
+        const FIRST: &str = "ABCDEFGH";
+        const SECOND: &str = "ed>expected";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register_credential("DUMMY_API_KEY", FIRST).unwrap();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECOND)
+            .unwrap();
+        let scrub = |text: &str| catalog.scrub(text);
+        crate::sensitive_data::set_current(None);
+        let diagnostic = typed_violations(&[(
+            "wrong_type",
+            &format!("/{FIRST}expected"),
+            (JsonType::Object, JsonType::String),
+        )]);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(!rebuilt.contains(FIRST), "{rebuilt}");
+        assert!(!rebuilt.contains(SECOND), "{rebuilt}");
+        assert!(rebuilt.contains(r#""path":"<redacted>""#), "{rebuilt}");
+        assert!(!rebuilt.contains("<redact<redacted>"), "{rebuilt}");
+    }
+
+    /// Plan C: a fixed refusal that does not stabilize within the retries closes
+    /// with an empty body rather than an unverified one.
+    #[test]
+    fn an_unstable_fixed_refusal_closes_safe() {
+        let scrub = |text: &str| format!("{text}x");
+        assert!(fixed_refusal(&scrub).is_empty());
+    }
+
+    /// Plan C: the scrub runs on the finished representation, so the refusal body
+    /// carries no registered value.
+    #[test]
+    fn a_registered_value_created_by_normalization_is_scrubbed() {
+        const SECRET: &str =
+            "received native\",\"violations\":[{\"code\":\"wrong_type\",\"path\":\"/mode";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECRET)
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, None, None);
+        let diagnostic = RefusalDiagnostic::new(
+            "received  native",
+            vec![RefusalViolation::with_types(
+                "wrong_type",
+                "/mode".to_string(),
+                None,
+                false,
+                Some(TypeMismatch {
+                    expected: JsonType::String,
+                    got: JsonType::Integer,
+                }),
+            )],
+        );
+        let scrub = |text: &str| crate::sensitive_data::scrub_active(text);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        crate::sensitive_data::set_current(None);
+        assert!(!rebuilt.contains(SECRET), "{rebuilt}");
+    }
+
+    /// Plan C: the cut runs after the scrub, so no registered value survives it.
+    #[test]
+    fn the_cut_leaves_no_registered_value() {
+        let registered = "Send values";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", registered)
+            .unwrap();
+        let scrub = |text: &str| catalog.scrub(text);
+        crate::sensitive_data::set_current(None);
+        let diagnostic = violations(&[
+            ("wrong_type", &format!("/{}", "k".repeat(120))),
+            ("wrong_type", &format!("/{}", "l".repeat(120))),
+            ("wrong_type", &format!("/{}", "m".repeat(120))),
+            ("wrong_type", &format!("/{}", "n".repeat(120))),
+            ("wrong_type", &format!("/{}", "o".repeat(120))),
+            ("wrong_type", &format!("/{}", "p".repeat(120))),
+            ("wrong_type", &format!("/{}", "q".repeat(120))),
+            ("wrong_type", &format!("/{}", "r".repeat(120))),
+        ]);
+        let summary = safe_summary(&diagnostic, &scrub).unwrap();
+        // `LEAD + name + AFTER_NAME + summary + " "` puts the sentence at 496.
+        let fixed = LEAD.chars().count() + AFTER_NAME.chars().count() + summary.chars().count() + 1;
+        let name = "N".repeat(496usize.saturating_sub(fixed));
+        let rebuilt = rebuilt_wrong_type(&diagnostic, &name, &scrub).expect("a rebuild");
+        assert!(rebuilt.chars().count() <= 500, "{rebuilt}");
+        assert!(!rebuilt.contains("Send"), "{rebuilt}");
+        assert!(!rebuilt.contains(registered), "{rebuilt}");
+    }
+
+    /// Plan C (b): the send scope passed from the provider call is the one that
+    /// scrubs, even when `current()` is unset or holds a different catalog.
+    #[test]
+    fn the_passed_scrub_is_used_without_a_current_scope() {
+        const SECRET: &str = "mode: expected";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECRET)
+            .unwrap();
+        let scrub = |text: &str| catalog.scrub(text);
+        crate::sensitive_data::set_current(None);
+        let diagnostic =
+            typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(!rebuilt.contains(SECRET), "{rebuilt}");
+    }
+
+    #[test]
+    fn the_passed_scrub_wins_over_a_different_current_scope() {
+        const SECRET: &str = "mode: expected";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECRET)
+            .unwrap();
+        let scrub = |text: &str| catalog.scrub(text);
+        let mut other = crate::sensitive_data::SecretCatalog::new();
+        other
+            .register_credential("DUMMY_API_KEY", "another-secret-value")
+            .unwrap();
+        crate::sensitive_data::set_current(Some(
+            crate::sensitive_data::RedactionContext::from_catalog(other),
+        ));
+        let diagnostic =
+            typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        crate::sensitive_data::set_current(None);
+        assert!(!rebuilt.contains(SECRET), "{rebuilt}");
+    }
+
+    #[test]
+    fn the_passed_scrub_is_used_on_another_thread() {
+        const SECRET: &str = "mode: expected";
+        let rebuilt = std::thread::spawn(|| {
+            crate::sensitive_data::set_current(None);
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog
+                .register_credential("DUMMY_API_KEY", SECRET)
+                .unwrap();
+            let scrub = |text: &str| catalog.scrub(text);
+            let diagnostic =
+                typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
+            rebuilt_wrong_type(&diagnostic, "T", &scrub)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(!rebuilt.contains(SECRET), "{rebuilt}");
+    }
+
+    /// Plan C (c): the summary path goes through `safe_path`, so a path the
+    /// validator cut at 128 bytes is the fixed `<redacted>`, not its prefix.
+    #[test]
+    fn the_summary_path_is_the_safe_truncated_form() {
+        let long = format!("/{}", "k".repeat(200));
+        let types = Some(TypeMismatch {
+            expected: JsonType::Object,
+            got: JsonType::String,
+        });
+        let mut items = vec![RefusalViolation::with_types(
+            "wrong_type",
+            long.clone(),
+            None,
+            true,
+            types,
+        )];
+        for index in 0..7 {
+            items.push(RefusalViolation::with_types(
+                "wrong_type",
+                format!("/{}{index}", "k".repeat(200)),
+                None,
+                false,
+                types,
+            ));
+        }
+        let diagnostic = RefusalDiagnostic::new("received_native", items);
+        crate::sensitive_data::set_current(None);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt = rebuilt_wrong_type(&diagnostic, &"N".repeat(200), &scrub).expect("a rebuild");
+        assert!(rebuilt.contains("wrong_type@<redacted>"), "{rebuilt}");
+        assert!(!rebuilt.contains(&long), "{rebuilt}");
+    }
+
+    /// Plan C: if the scrub result is not stable under the same scrub, the fixed
+    /// refusal is used.
+    #[test]
+    fn a_new_match_falls_back_to_the_fixed_refusal() {
+        const FIRST: &str = "Send values";
+        const SECOND: &str = "ed> in the";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register_credential("DUMMY_API_KEY", FIRST).unwrap();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECOND)
+            .unwrap();
+        let scrub = |text: &str| catalog.scrub(text);
+        crate::sensitive_data::set_current(None);
+        let diagnostic =
+            typed_violations(&[("wrong_type", "/mode", (JsonType::Object, JsonType::String))]);
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(!rebuilt.contains(FIRST), "{rebuilt}");
+        assert!(!rebuilt.contains(SECOND), "{rebuilt}");
+        assert!(
+            rebuilt.contains("did not match the tool schema"),
+            "{rebuilt}"
+        );
+        assert_eq!(scrub(&rebuilt), rebuilt, "{rebuilt}");
+    }
+
+    /// Plan C (2): the cut is a plain UTF-8 prefix of the scrubbed body at the
+    /// existing limits, with no re-formatting.
+    #[test]
+    fn the_cut_is_a_plain_prefix_at_the_history_limits() {
+        let body = "a ".repeat(4_000);
+        let normal = truncate_scrubbed(&body, Measure::Chars, SNIPPET_LIMIT_CHARS);
+        assert!(body.starts_with(&normal));
+        assert_eq!(normal.chars().count(), SNIPPET_LIMIT_CHARS);
+        let stage = truncate_scrubbed(&body, Measure::Bytes, STAGE_LIMIT_BYTES);
+        assert!(body.starts_with(&stage));
+        assert_eq!(stage.len(), STAGE_LIMIT_BYTES);
+
+        let multibyte = "日".repeat(2_000);
+        let stage = truncate_scrubbed(&multibyte, Measure::Bytes, STAGE_LIMIT_BYTES);
+        assert!(multibyte.starts_with(&stage));
+        assert!(stage.len() <= STAGE_LIMIT_BYTES);
+        assert_eq!(&stage, &multibyte[..stage.len()]);
+    }
+
+    /// Plan C (2): a stage tool keeps its 5,120-byte history limit.
+    #[test]
+    fn the_stage_tool_uses_the_stage_history_limit() {
+        let names =
+            std::sync::Arc::new(std::collections::BTreeSet::from(["StageTool".to_string()]));
+        let _guard = crate::state::tool_history::stage::enter_stage_names(names);
+        let (measure, limit) = history_limit("StageTool");
+        assert!(matches!(measure, Measure::Bytes));
+        assert_eq!(limit, STAGE_LIMIT_BYTES);
+        let (measure, limit) = history_limit("OtherTool");
+        assert!(matches!(measure, Measure::Chars));
+        assert_eq!(limit, SNIPPET_LIMIT_CHARS);
+    }
+
+    /// Plan C (3): the whitespace normalization and heuristics run on the host
+    /// text, not on the quoted JSON, so the path's spelling is kept.
+    #[test]
+    fn the_quoted_json_path_keeps_its_whitespace() {
+        crate::sensitive_data::set_current(None);
+        let diagnostic =
+            typed_violations(&[("wrong_type", "/a  b", (JsonType::Object, JsonType::String))]);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(rebuilt.contains(r#""path":"/a  b""#), "{rebuilt}");
+    }
+
+    /// Issue #1222: short pairs are all named while they fit the guidance budget.
+    #[test]
+    fn several_short_type_pairs_are_all_named() {
+        let diagnostic = typed_violations(&[
+            ("wrong_type", "/a", (JsonType::Object, JsonType::String)),
+            ("wrong_type", "/b", (JsonType::Array, JsonType::Object)),
+            ("wrong_type", "/c", (JsonType::Integer, JsonType::Number)),
+        ]);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        for pair in [
+            "/a: expected object, got string.",
+            "/b: expected array, got object.",
+            "/c: expected integer, got number.",
+        ] {
+            assert!(rebuilt.contains(pair), "{pair}: {rebuilt}");
+        }
+    }
+
+    /// Issue #1222 plan C: a type pair's path is the safe form and the whole-body
+    /// scrub masks a secret in it. A path over the validator's bound is `<redacted>`,
+    /// and the display is not cut before the scrub.
+    #[test]
+    fn a_typed_rebuild_uses_the_safe_pair_path() {
+        let path = format!("/{}", "k".repeat(200));
+        let diagnostic =
+            typed_violations(&[("wrong_type", &path, (JsonType::Object, JsonType::String))]);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(
+            rebuilt.contains("<redacted>: expected object, got string."),
+            "{rebuilt}"
+        );
+        assert!(!rebuilt.contains(&"k".repeat(200)), "{rebuilt}");
+
+        let secret = "secret-type-path";
+        let diagnostic = typed_violations(&[(
+            "wrong_type",
+            &format!("/{secret}"),
+            (JsonType::Object, JsonType::String),
+        )]);
+        let scrub = |text: &str| text.replace(secret, "<redacted>");
+        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(!rebuilt.contains(secret), "{rebuilt}");
+        assert!(
+            rebuilt.contains("/<redacted>: expected object, got string."),
+            "{rebuilt}"
+        );
+    }
+
     /// Issue #1183: a `wrong_type` refusal the snippet keeps whole gains the fixed
     /// sentence between its own text and the fixed last sentence, so the refusal's
     /// marker and data reach the model unchanged.
@@ -667,38 +1383,31 @@ mod tests {
         }
     }
 
-    /// Issue #1183 review: the held-out sentence is put back whole, and every other
-    /// character is still scrubbed and bounded by the same history policy.
+    /// Issue #1222 plan C (fail-closed): a registered value equal to a word in the
+    /// fixed sentence masks that word with it. No secret survives, including in a
+    /// path.
     #[test]
-    fn the_held_out_sentence_is_whole_and_the_rest_is_scrubbed_and_bounded() {
+    fn a_registered_word_in_the_sentence_is_masked_with_it() {
         let registered = "declares";
         let scrub = |text: &str| text.replace(registered, "<redacted>");
         let diagnostic = violations(&[("wrong_type", "/mode")]);
         let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
-        assert!(rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
-        assert!(
-            !rebuilt
-                .replace(WRONG_TYPE_SENTENCE, "")
-                .contains(registered),
-            "{rebuilt}"
-        );
+        assert!(!rebuilt.contains(registered), "{rebuilt}");
+        assert!(!rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
         assert!(
             rebuilt.contains(r#"{"code":"wrong_type","path":"/mode"}"#),
             "{rebuilt}"
         );
 
-        // The sentence's words are the only ones held out: a registered value in a path
-        // is still redacted after the scrub, whatever the sentence says.
         let held = violations(&[("wrong_type", "/declares")]);
         let rebuilt = rebuilt_wrong_type(&held, "T", &scrub).expect("a rebuild");
-        assert!(rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
+        assert!(!rebuilt.contains(registered), "{rebuilt}");
         assert!(
             rebuilt.contains(r#"{"code":"wrong_type","path":"/<redacted>"}"#),
             "{rebuilt}"
         );
 
-        // A refusal without the sentence is today's history exactly: no placeholder,
-        // no change, whatever the scrub would do to it.
+        // A refusal without the sentence is today's history exactly.
         let plain = violations(&[("enum_mismatch", "/mode")]);
         let today =
             format!("{LEAD}T{AFTER_NAME}extension_tool_rejected: `T`: {plain}. {LAST_SENTENCE}");
@@ -708,10 +1417,10 @@ mod tests {
         );
     }
 
-    /// Issue #1183 review: a cut that reaches the held-out sentence drops it whole,
-    /// and the summary stays because the placeholder has the sentence's length.
+    /// Issue #1183 review: a cut that reaches the sentence drops it whole, and the
+    /// summary stays.
     #[test]
-    fn a_cut_drops_the_held_out_sentence_whole_and_keeps_the_summary() {
+    fn a_cut_drops_the_sentence_and_keeps_the_summary() {
         let name = "SubmitFeedbackForTheSyntheticFixtureOfIssue1183";
         let long = violations(&[
             ("wrong_type", &format!("/{}", "k".repeat(120))),
@@ -735,7 +1444,7 @@ mod tests {
         assert!(!rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
         assert!(
             !rebuilt.contains('\u{E000}'),
-            "the placeholder leaked: {rebuilt}"
+            "an internal character leaked: {rebuilt}"
         );
     }
 }

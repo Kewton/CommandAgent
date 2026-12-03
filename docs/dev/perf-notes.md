@@ -445,3 +445,512 @@ opt-in. `musubi-ca-pack`'s `arguments_sha256` audit needs Issue #1182 in place
 first: a boundary reset drops earlier stages' `tool_calls` from the active
 session. If re-reads erode the gain, the follow-up is a richer host-side handoff,
 not LLM summarization.
+
+## Cargo Dev/Test Profile and Verify Cache Measurement (Issue #1203)
+
+`Cargo.toml` now sets `[profile.dev] debug = "line-tables-only"` and
+`[profile.dev.package."*"] debug = false`. The `test` profile inherits `dev`, so
+test binaries keep file:line backtraces while third-party crates carry no debug
+info. `[profile.release]` is untouched, and no gate command, `RUSTFLAGS`, or
+`[lints.*]` setting changed.
+
+### Measurement environment
+
+- Same machine for every run (arm64 macOS, 28 CPUs). The load-controlled main
+  table used HEAD `a8f2c282bf14acf7be625b1e0a456c8935c46474` for both arms, with
+  only the working-tree `Cargo.toml` differing. The slotless reference was
+  measured at HEAD `0e97465c1be3e3431a4123cdec7862b48e762155`.
+- Toolchain: `rustc 1.94.0`, `cargo 1.94.0`.
+- Dedicated worktree target dir from `.cargo/config.toml`
+  (`target-dir = .../cargo-target/<worktree>`, `jobs = 8`,
+  `incremental = false`, `rustflags = ["-D", "warnings"]`).
+- `with-cargo-slot` is configured as the test-binary runner. The timing command
+  is `cargo test --all-targets --no-run` (compile only), which executes no test
+  binary; each build was also wrapped by the `with-cargo-slot` slot holder.
+- `load15` (`sysctl -n vm.loadavg`, third field) gates every repetition: a run
+  starts only after `start < 20`, and a repetition is discarded and retried if
+  its clean-end or end `load15` reaches 20 or any build fails. Discarded
+  attempts occurred both before the first accepted run and between accepted
+  runs: baseline attempt 1 (end 34.93) before its first accepted run, and after
+  attempts 1-4 before its first accepted run plus 6-7 and 9-10 between accepted
+  runs (all clean-end or end >= 20). The accepted runs are:
+
+| arm | run | start | clean-end | end | clean wall | touch wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| before | 1 | 19.51 | 18.72 | 17.46 | 85.74 s | 60.18 s |
+| before | 2 | 17.46 | 16.56 | 16.92 | 130.29 s | 66.29 s |
+| before | 3 | 16.92 | 16.01 | 16.72 | 64.22 s | 56.98 s |
+| after | 1 | 19.52 | 18.82 | 19.52 | 57.29 s | 51.22 s |
+| after | 2 | 19.95 | 19.42 | 19.34 | 58.35 s | 51.11 s |
+| after | 3 | 19.77 | 18.57 | 15.92 | 55.21 s | 88.30 s |
+
+`load15` is a 15-minute average, so a short CPU burst from another worktree can
+still inflate a run that starts and ends below 20 (the before clean runs span
+64.22-130.29 s). The wall values are the whole command under the slot wrapper,
+so they include slot acquisition; for the two slow baseline clean runs the
+outer 85.74 s and 130.29 s correspond to Cargo's own 68 s and 90 s, so the
+-33.2% clean wall delta should be read as an upper bound. The RSS and
+target-size deltas are the stable effects.
+
+### Before/after (median of 3 accepted runs, under `with-cargo-slot`)
+
+| metric | before | after | delta |
+| --- | ---: | ---: | ---: |
+| clean `cargo test --all-targets --no-run` wall | 85.74 s | 57.29 s | -33.2% |
+| clean build peak RSS (largest process) | 6.15 GiB | 5.59 GiB | -9.0% |
+| touch-one-source incremental wall | 60.18 s | 51.22 s | -14.9% |
+| incremental peak RSS | 6.16 GiB | 5.54 GiB | -10.0% |
+| target dir size, clean build | 6.862 GiB | 5.705 GiB | -16.9% |
+| target dir size, after touch | 6.908 GiB | 5.753 GiB | -16.7% |
+
+The main table's incremental wall gain (-14.9%) is larger than the slotless
+reference's (-2.4%): the touch rebuild is load-sensitive, and the valid
+slotless pair shows no established gain, so the incremental improvement is not
+claimed as robust.
+
+The same comparison without the slot wrapper (back-to-back, separate window)
+reproduced the size and memory changes: clean 72.91 s -> 63.30 s (-13.2%),
+clean peak RSS 6.14 -> 5.56 GiB (-9.3%), incremental 68.64 s -> 66.99 s
+(-2.4%, within noise), target dir 6.862 -> 5.706 GiB (-16.8%). `peak RSS` is
+`/usr/bin/time -l`'s maximum resident set size (the largest single process in
+the build tree). Raw per-run samples are under the gitignored
+`target/perf-measure/`.
+
+### Backtrace line numbers preserved
+
+With the new profile, a temporary probe test that panicked reported:
+
+```text
+thread '__issue1203_backtrace_probe::__issue1203_probe_panics' panicked at src/lib.rs:2353:9:
+issue1203 backtrace probe
+stack backtrace:
+   2: __issue1203_probe_panics
+             at ./src/lib.rs:2353:9
+   3: {closure#0}
+             at ./src/lib.rs:2352:34
+```
+
+`line-tables-only` keeps file:line frames; only full local-variable DWARF is
+dropped for the crate, and dependency crates get none. The probe was reverted.
+
+### Verify cache / RUSTFLAGS transition
+
+This worktree's `.cargo/config.toml` already sets
+`rustflags = ["-D","warnings"]`, so the verify gates' `RUSTFLAGS='-D warnings'`
+is fingerprint-equivalent. All probes used
+`CARGO_LOG=cargo::core::compiler::fingerprint=info`.
+
+- After a normal `cargo test --lib --no-run`, re-running the same command with
+  the environment changed (`rustflags_probe.sh:25-41`):
+  `RUSTFLAGS='-D warnings' cargo test --lib --no-run` took 0.17 s, with 0 dirty
+  units and 0 `rustflags` mentions.
+- With the all-target and clippy artifacts already warm first (the worker's
+  normal `cargo test --all-targets --no-run` and
+  `cargo clippy --all-targets -- -D warnings` were run without the env var),
+  then only the environment changed (`rustflags_probe2.sh:27-45`):
+  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run` took 0.67 s and
+  `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` took
+  0.52 s, each with 0 dirty units and 0 `rustflags` mentions.
+- A separate trial that warmed only `cargo test --lib --no-run` before
+  `RUSTFLAGS='-D warnings' cargo test --all-targets --no-run` took 74.00 s and
+  marked 173 units dirty: 1 `FsStatusOutdated(StaleDependency { ... })` and 172
+  `FsStatusOutdated(StaleDepFingerprint { ... })`, all from the deliberate
+  `touch src/lib.rs` mtime. The 346 matching log lines are the 173
+  `fingerprint dirty for ...` notifications plus the 173 `dirty: ...` reason
+  lines. There were 0 `rustflags` mentions.
+
+No RUSTFLAGS-mismatch recompile occurs in this worktree, so nothing was changed
+for this point: per the issue, RUSTFLAGS unification is left to a separate
+issue. The reliance on an untracked local `.cargo/config.toml` remains the risk
+that issue should remove.
+
+### Honest-failure equivalence
+
+A temporary `pub fn issue1203_unused_probe() { let issue1203_unused = 1; }` was
+added to `src/lib.rs` and then reverted. With `-D warnings` unchanged, each
+gate still fails with `error: unused variable: issue1203_unused`:
+
+| command | exit |
+| --- | ---: |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 |
+| `bash scripts/ci.sh` | 101 |
+
+No gate, lint level, warning, test count, or assertion was changed.
+
+## CI/Acceptance Dedup and `scripts/ci.sh` Re-run Removal (Issue #1207)
+
+`acceptance.yml` no longer runs `bash scripts/ci.sh` a second time; it keeps only
+the `scrub changed files` step, and the job id and name stay `acceptance` because
+`main` branch protection requires that context. `scripts/ci.sh` no longer re-runs
+`corpus_regression`, `generality_guardrails`, and `conformance` after
+`cargo test --all-targets`; instead it reads that run's log and fails unless all
+three targets have a `Running tests/<target>.rs` line whose `test result:` line
+is `ok` with at least one pass and no failures. `.commandmate/verify.yaml` is
+unchanged: its non-Rust gates are not path-gated (a v1 verify has no path
+condition, so gating them would pass with nothing run), and `npm ci` is left for
+a separate Issue.
+
+### What was measured and how
+
+- Same machine (arm64 macOS, 28 CPUs), same toolchain (`rustc 1.94.0`, `cargo
+  1.94.0`), same commit (`c411dbea`), dedicated worktree target dir from
+  `.cargo/config.toml`, and every cargo invocation under `with-cargo-slot`.
+- `load1` gates each repetition. `sysctl -n vm.loadavg` prints
+  `{ load1 load5 load15 }` on macOS, so the harness read field 2, which is the
+  1-minute average, and a run is accepted only when `load1 < 20` at both ends.
+  (The earlier revision of this note mislabelled that field `load15`; the
+  threshold and the accepted samples are unchanged, only the name was wrong.)
+- The local change is confined to the region between `cargo test --all-targets`
+  and the next step, so both arms were measured on that region alone (3 accepted
+  runs each), not on a full `bash scripts/ci.sh` that would repeat ~12 minutes of
+  identical work per run. `before` runs the three duplicate invocations under
+  the slot. `after` runs only the checker against a saved log: it does **not**
+  include `mktemp` and the `tee` that `scripts/ci.sh` uses to capture the log, so
+  the after figure is a lower bound on that step's cost.
+- The table below is one 3-run set from a **single** script,
+  `target/perf-measure/measure-both-arms-final.py`, which times both arms in the
+  same process with the current committed checker. Rows are
+  `target/perf-measure/delta-final.log` line 1/3/5 (before) and line 2/4/6
+  (after). This supersedes two earlier figures that the note had mixed: the
+  `0.285 s` after-value was the `7c518f6f` checker measured through a different
+  (`bash` + `mktemp`) wrapper, and the `0.032 s` after rows that once sat beside
+  the `delta-both-arms.log` before rows came from a separate
+  `measure-after-gated.py` that timed only the after arm. Only `delta-final.log`
+  is used here.
+- One `after` attempt in an earlier set was discarded because the machine's
+  heavy-lock RSS cap (12288 MB) stopped a cargo process tree at 12295 MB; none of
+  the runs below was stopped or retried.
+- Full `bash scripts/ci.sh` runs for this Issue passed 4 times and failed twice,
+  always on the same unrelated test,
+  `profile_tool_commit::strict::the_launch_watch_sees_a_tool_that_really_starts`
+  (`seen_in_time` was false; the panicked assertion prints
+  `tests/profile_tool_commit.rs:3469`). One failure was at `load1` around 30 and
+  the other at 5.66, so this is not only load. The test passed 5/5 in isolation
+  (`--exact`), passed twice when its whole test binary ran alone (41/41), and
+  `RUSTFLAGS='-D warnings' cargo test --all-targets` passed with 200 result
+  blocks and 0 failed. This branch changes no `src/` or `tests/` file, so the
+  flake is in a parallel-run timing assertion this Issue does not touch; it is
+  recorded here rather than hidden.
+
+| arm | run | start load1 | end load1 | wall |
+| --- | ---: | ---: | ---: | ---: |
+| before (3 duplicate cargo test runs) | 1 | 6.65 | 6.33 | 27.049 s |
+| before | 2 | 6.33 | 5.77 | 27.030 s |
+| before | 3 | 5.77 | 6.17 | 27.035 s |
+| after (current checker on a saved log) | 1 | 6.33 | 6.33 | 0.032 s |
+| after | 2 | 5.77 | 5.77 | 0.032 s |
+| after | 3 | 6.17 | 6.17 | 0.032 s |
+
+Median: `27.035 s` before, `0.032 s` after, from one script and one accepted
+set. This is the **local interval delta** — the removed three cargo test
+invocations versus the log check — not a full `scripts/ci.sh` or GitHub
+wall-clock comparison. GitHub's saving is stated separately below and is not yet
+measured. Raw samples and the extracted checker are under the gitignored
+`target/perf-measure/`.
+
+### Test coverage is unchanged
+
+The all-targets section of each `before` run has the same 171 result blocks as the
+direct `after` run, compared per target on `(result, passed, failed, ignored,
+measured, filtered out)`; only the durations differ. In every `before` run the
+three appended re-runs duplicate a result that the all-targets pass already
+contained, with the same counts:
+
+| target | all-targets result | appended re-run result |
+| --- | --- | --- |
+| `corpus_regression` | `ok. 8 passed; 0 failed; 0 ignored` | `ok. 8 passed; 0 failed; 0 ignored` |
+| `generality_guardrails` | `ok. 10 passed; 0 failed; 0 ignored` | `ok. 10 passed; 0 failed; 0 ignored` |
+| `conformance` | `ok. 18 passed; 0 failed; 1 ignored` | `ok. 18 passed; 0 failed; 1 ignored` |
+
+So the removed lines added no test execution, and the log check keeps the same
+guarantee at no cost. No test, assertion, `#[ignore]`, or lint level changed.
+
+### The log check fails closed
+
+Every block cargo starts closes the previous one, whatever the source's
+directory: a `Running ` line at any indentation (any source path) or a
+`Doc-tests ` line. On the real log this yields the same 171 boundaries as
+before. Some lib-test blocks interleave child-process output, so 5 of the 171
+blocks carry more than one `test result:` line (for example `unittests
+src/lib.rs` has 14). The checker therefore pairs the block's `running N tests`
+line with the block's **last** `test result:` line and requires
+`passed + failed + ignored + measured + filtered out == N` with `failed == 0`; a
+missing `running N tests` line, a missing result, a non-`ok` result, or a count
+that does not add up to N fails.
+
+A target is identified by its exact source path and by the executable cargo
+prints. The match is `^\s*Running tests/<target>\.rs \((.+)\)\s*$`, a full-line
+match with the literal ` (` that follows the source; the parenthesized path is
+taken greedily to the line's last `)`, so a parent directory whose name contains
+parentheses is read whole. The executable's basename with a trailing `-<hash>`
+removed must equal the target name. A prefix match would also accept a different
+target whose source starts with the required name, and a source-only match would
+accept a block whose binary is another target. The extracted checker was run
+against the real log and against mutations:
+
+| input | exit | message |
+| --- | ---: | --- |
+| real all-targets log | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
+| `conformance` `Running` line removed | 1 | `conformance: no Running tests/conformance.rs line in the --all-targets log` |
+| `conformance` result changed to `FAILED. ... 2 failed` | 1 | `conformance: declared 19 tests, summary ... 2 failed ... (total 21)` |
+| only `conformance`'s own result line deleted (its next block is `corpus_regression`) | 1 | `conformance: no test result line before the next target` |
+| `conformance` last in the log and its result deleted (no following `Running`) | 1 | `conformance: no test result line before the next target` |
+| a decoy `ok. 1 passed` inserted inside `conformance`'s block **and** its own result deleted | 1 | `conformance: declared 19 tests, summary test result: ok. 1 passed; ... (total 1)` |
+| `conformance`'s block replaced by `Running tests/conformance.rs-smoke.rs (.../deps/conformance_smoke-deadbeef00)` | 1 | `conformance: no Running tests/conformance.rs line in the --all-targets log` |
+| same source `tests/conformance.rs`, executable changed to `.../deps/conformance_smoke-deadbeef00` | 1 | `conformance: Running line names executable conformance_smoke-deadbeef00` |
+| `conformance`'s own result deleted, next block is `Running checks/smoke.rs (...)` reporting `19 passed` | 1 | `conformance: no test result line before the next target` |
+| `conformance`'s own result deleted, next block is `Doc-tests commandagent` reporting `19 passed` | 1 | `conformance: no test result line before the next target` |
+| valid log whose `conformance` executable sits under a directory named `(parent) dir` | 0 | `all-targets log ran and passed: corpus_regression, generality_guardrails, conformance` |
+
+The fourth row was the first miss: the earlier revision read the first
+`test result:` anywhere after the `Running` line, so deleting only
+`conformance`'s result made it read `corpus_regression`'s result and report
+success. The sixth row was the second (`31dd309d`): bounding the search to the
+block was not enough when the block already held another successful result, so
+`31dd309d` still passed this input (exit 0) and the count pairing above is what
+now rejects it. The seventh and eighth rows were the third (`c4590df6`): a
+prefix-only source match accepted `tests/conformance.rs-smoke.rs`, and neither a
+source check nor a binary check alone caught a same-source line naming another
+binary; both exited 0 on `c4590df6` and exit 1 now. The ninth and tenth rows were
+the fourth (`ddadea7a`): boundaries limited to `unittests`/`tests/`/`benches/`
+left the block open past a `checks/smoke.rs` or a `Doc-tests` block, so a
+matching `19 passed` there was borrowed and the deleted result still reported
+success (exit 0); both exit 1 now. The eleventh row was also `ddadea7a`: the
+executable was captured with `([^()]+)`, so a parent directory containing
+parentheses made a valid log fail (exit 1); it passes now.
+
+**Limit.** The check is a consistency check on the log text, not a proof of the
+test outcome. A log that forges the required block's source, executable, and a
+matching `ok` summary would pass (verified: exit 0), so a *crafted* log is not
+distinguishable from a real one. That is acceptable as a coverage guard because
+the actual verdict is cargo's exit code: `scripts/ci.sh` runs
+`cargo test --all-targets` under `set -o pipefail`, so a real test failure exits
+non-zero and aborts the script before this checker runs (verified: a failing
+command in the same `cargo ... | tee` pipeline exits 1). The checker's job is
+only to catch a target that silently stopped running, and it fails closed for
+that.
+
+### Honest-failure equivalence
+
+A temporary
+`mod __issue1207_unused_probe { fn probe_gate() { let issue1207_unused = 1; } }`
+was added to `src/lib.rs` (formatted, so `cargo fmt --check` still passed) and
+then reverted byte-for-byte (sha256 `9256a368...`). With `-D warnings` unchanged,
+each gate still fails with `error: unused variable: issue1207_unused`:
+
+| command | exit |
+| --- | ---: |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 |
+| `bash scripts/ci.sh` | 101 |
+
+### GitHub runner minutes
+
+Baseline read with `gh run view --json jobs` and taken as `completedAt` minus
+`startedAt`. Comparison run: `c411dbea`, attempt 1 of both workflows, on a
+`develop` push (`CI` run `46903618578`, `acceptance` run `46903618311`):
+
+| workflow | job | started | completed | wall |
+| --- | --- | --- | --- | ---: |
+| CI | CommandAgent Test and Guardrails | 14:31:42 | 14:46:46 | 904 s |
+| acceptance | acceptance | 14:31:42 | 14:50:49 | 1147 s |
+
+Inside the acceptance job, `Repository acceptance suite` (the duplicate
+`bash scripts/ci.sh`) ran 14:32:21 to 14:50:39, or **1098 s** of the 1147 s job;
+`scrub changed files` is the only remaining work.
+
+These values differ from the figures quoted in the Issue body
+(`guardrails 20m52s`, `acceptance 15m24s`). That summary was not this run: the
+numbers above are the attempt-1 job clocks for `c411dbea`, and they are what this
+Issue's before/after comparison uses.
+
+`e418ce21` is the **immediately following** merge on the first-parent line, not
+an older commit: the first-parent order is `898bce4a` → `c411dbea` →
+`e418ce21`, and `e418ce21^1` is `c411dbea`. Its runs were read only to check that
+the pattern holds and are not the baseline: on `e418ce21`, `CI` run
+`46904155398` took 926 s and `acceptance` run `46904155629` took 1142 s, with
+`Repository acceptance suite` 14:34:58 to 14:53:17 (1099 s). That the acceptance
+job is the same size on the next commit supports the ~18-minute baseline.
+
+The after numbers are **not measured yet**. The GitHub CI and acceptance times
+for this branch, and the test total from `ci.yml`'s log, are to be recorded once
+the branch's PR CI finishes. Dropping the duplicate `bash scripts/ci.sh` removes
+the acceptance job's whole Rust build/test time (the 1098 s suite step) and the
+re-run removal removes the local interval delta measured above; the remaining
+acceptance job will be only `scrub changed files`.
+
+## sccache Compilation Cache for Issue Worktrees (Issue #1205)
+
+`sccache` is an opt-in local compilation cache for the parallel harness. A raw
+shared `target-dir` is forbidden because cargo uses equal unit hashes and can
+reuse another checkout's binary, but `sccache` keys each cached object/rlib on
+the exact compiler inputs (source, flags, rustc version, crate graph), so a
+cache shared across isolated worktrees cannot return another checkout's binary.
+It only avoids recompilation: every worktree keeps its own `target-dir`, and the
+cache lives separately under `/Volumes/SSD_NX/tmp/sccache` with a
+`SCCACHE_CACHE_SIZE` cap.
+
+The configuration contract, including the single definition of the opt-in and
+wrapper-free-generation conditions, is in `docs/dev/team-operations.md`
+section 3, "Machine resources -> optional `sccache` cache". This note does not
+restate those conditions. In short: the shared
+`/Volumes/SSD_NX/tmp/heavy-lock/cargo-config.toml` template stays
+wrapper-free; the user's `install-worktree-config` adds
+`rustc-wrapper = "sccache"` to each worktree at creation only when it can
+work; `SCCACHE_DIR`/`SCCACHE_CACHE_SIZE` stay in the template's `[env]` table;
+`incremental = false` keeps builds cacheable; and `cargo-zigbuild` reads the
+same `[build]` wrapper.
+
+`scripts/check-issue-worktree.sh` reports the wrapper on stderr
+(`rustc-wrapper: <name> (found|not found)` or `rustc-wrapper: not configured`)
+and never fails when it is absent. A relative wrapper path is resolved from the
+worktree root, as Cargo resolves config-relative paths.
+`tests/test_check_issue_worktree.py` covers the absent, found, missing-binary,
+broken-config, broken-python, and worktree-root-relative cases (7 tests before
+this Issue, 15 after).
+
+### Measurement status: not measured (blocked by the opt-in decision)
+
+The required comparison is a fresh Issue worktree with warm `sccache` against
+one without, split into dependency crates and workspace crates, with
+`sccache --show-stats` hit rate. **This was not measured.**
+
+`command -v sccache` returns nothing on this machine, and the Issue's own
+acceptance criteria make installing `sccache` and adding `rustc-wrapper` /
+`SCCACHE_DIR` a user action that the worker must not perform. Without
+`sccache` installed there is no warm-cache arm and no `--show-stats` output, so
+a with/without median cannot be produced. The machine's 1-minute load average
+was also about 20 when this work ran, above the `< 20` gate #1203 used for its
+timing runs, so even a baseline-only sample would be noise.
+
+No number is invented here. Environment observed while writing this note: arm64
+macOS, 28 CPUs, `rustc 1.94.0`, `cargo 1.94.0`, `cargo-zigbuild` and `zig`
+present, `sccache` absent.
+
+### Measurement procedure (run after opt-in)
+
+This is a checklist of requirements, not an end-to-end script; run them
+yourself and keep the logs. Notation: `$WT`, `$CACHE`, `$TARGET`, and `$REC`
+are one repetition's new worktree, empty cache path, uncreated target dir, and
+new record dir; `$WARM` and `$MEASURED` are the two worktree roots, and
+`$WARM_TARGET` is a second new target dir for the warm-up.
+
+- **Run in a subshell with a clean environment.** Wrap the whole measurement in
+  a subshell and unset inherited selectors first.
+  ```bash
+  unset SCCACHE_SERVER_UDS SCCACHE_BASEDIRS
+  ```
+- **Use a measurement-only endpoint.** Pick a free port that is not the default
+  `4226` (or a measurement-only socket), and give the same endpoint to the
+  server, the wrapper, and `--show-stats`. `SCCACHE_DIR` is the on-disk store
+  and does not select the server.
+  ```bash
+  export SCCACHE_SERVER_PORT=4301
+  ```
+- **Use fresh paths and verify they are new.** Each repetition and campaign
+  gets a new worktree (`git worktree add` fails if the path exists), an empty
+  cache path, uncreated target dirs, and a new record dir.
+  ```bash
+  test ! -e "$CACHE" && test ! -e "$WARM_TARGET" && test ! -e "$TARGET" && test ! -e "$REC"
+  ```
+  ```bash
+  git worktree add --detach "$WT" "$BASE"
+  ```
+- **Compare on equal terms.** Pin the warm-up and both arms to the same commit.
+  Warm-up and the measured run use the same command
+  (`cargo test --all-targets --no-run`) and the same settings, each against a
+  different new target dir; do not share a target dir between them. Require
+  three valid repetitions per arm, and record the median of both the
+  slot-inclusive outer wall and the cargo build time.
+- **Start and stop only your measurement server.** Create a new record dir and
+  an empty cache dir, pass the SSD cache path and size explicitly, and confirm
+  that the running server uses them.
+  ```bash
+  mkdir -p "$REC" "$CACHE"
+  SCCACHE_DIR="$CACHE" SCCACHE_CACHE_SIZE=20G \
+    SCCACHE_LOG=debug SCCACHE_ERROR_LOG="$REC/server.log" \
+    sccache --start-server
+  ```
+  ```bash
+  sccache --show-stats   # Cache location must be $CACHE; Max cache size must be 20G
+  ```
+  If `Cache location` is not `$CACHE` or `Max cache size` is not the requested
+  cap, mark the repetition invalid and do not adopt its time or statistics.
+- **Warm up first, then set the boundary.** The warm-up fills the cache on its
+  own worktree with its own new target dir; its misses are not part of the
+  measured interval. After it succeeds, record the server-log byte offset and
+  take the "before" stats.
+  ```bash
+  RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run --target-dir "$WARM_TARGET"
+  ```
+  ```bash
+  wc -c < "$REC/server.log" > "$REC/server-log-offset.txt"
+  ```
+  ```bash
+  sccache --show-stats > "$REC/stats-before.txt"
+  ```
+- **Measure on the new worktree with the wrapper, keeping the timings apart.**
+  ```bash
+  RUSTC_WRAPPER=sccache with-cargo-slot cargo test --all-targets --no-run --target-dir "$TARGET"
+  ```
+  ```bash
+  date +%s > "$REC/wall-end.txt"
+  ```
+  Compare it with a `wall-start.txt` taken before the build; that outer wall
+  includes `with-cargo-slot` wait, while the cargo `Finished ... in Xs` line in
+  the build log is the build time without it.
+- **Arm A: no cache, explicit empty wrapper.** Set `RUSTC_WRAPPER=` explicitly
+  so a wrapper in the worktree config cannot take effect.
+  ```bash
+  RUSTC_WRAPPER= with-cargo-slot cargo test --all-targets --no-run --target-dir "$TARGET"
+  ```
+- **Save per-rep statistics and take the median per arm.**
+  ```bash
+  sccache --show-stats > "$REC/stats-after.txt"
+  ```
+  The measured hit/miss is the difference between `stats-after.txt` and
+  `stats-before.txt`; for per-crate detail, count the `server.log` records after
+  `server-log-offset.txt` (verify the fields against the installed sccache
+  version). Record the median of the per-rep walls per arm.
+- **Invalidate a failed repetition.** If the server start, worktree creation,
+  warm-up, or measured run fails, mark the repetition invalid, keep the logs,
+  and do not adopt its time or statistics.
+  ```bash
+  printf 'rep %s invalid\n' "$REP" >> "$REC/invalid.txt"
+  ```
+- **Normalization is off by default.** With `SCCACHE_BASEDIRS` unset, record the
+  absolute-path miss as observed. To test normalization, list each worktree's
+  absolute root joined with `:`.
+  ```bash
+  export SCCACHE_BASEDIRS="$WARM:$MEASURED"
+  ```
+- **`CARGO_INCREMENTAL`.** `sccache` does not cache incrementally compiled
+  crates, and an explicit `CARGO_INCREMENTAL=1` can make the current wrapper
+  fail. Keep `incremental = false` or `CARGO_INCREMENTAL=0` for every measured
+  build.
+
+To confirm the wrapper also works for the Linux cross-check, run
+`cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu` once and
+check that `sccache --show-stats` counts the new compilations (no wrapper
+conflict). That confirmation is also pending the user's opt-in.
+
+### Gates unchanged (honest-failure probe)
+
+A temporary probe added `pub fn issue1205_unused_probe() { let
+issue1205_unused = 1; }` to `src/lib.rs` and was removed before the commit.
+`cargo fmt --all -- --check` still passed with the probe in place, and each gate
+failed on the injected variable:
+
+| command | exit | reason |
+| --- | ---: | --- |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | 101 | `error: unused variable: issue1205_unused` at `src/lib.rs:13:9` |
+| `RUSTFLAGS='-D warnings' cargo test --all-targets` | 101 | same compile error |
+| `bash scripts/ci.sh` | 101 | failed at the clippy step, after `cargo fmt` passed |
+
+`src/lib.rs` was restored byte-for-byte: its SHA-256 is
+`b34c91ec92005c2adb0e0d8907177c535f5c946c56353a5657363f3dc23cee42`, identical
+before and after the probe, and `git status --porcelain src/lib.rs` is empty.
+No gate, `RUSTFLAGS`, `[lints.*]` level, test count, or assertion was changed or
+removed. The plain `cargo build` / `cargo test` path without `sccache` stays
+zero-config; only this note and the informational wrapper report mention it.

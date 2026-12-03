@@ -83,18 +83,25 @@ pub fn single_shot_http_client(timeout_secs: u64) -> reqwest::Result<reqwest::Cl
         .build()
 }
 
-/// The client a Chat Completions SSE send uses (Issue #1142): it follows no
-/// redirect, so a 307/308 is a terminal status and the request is never
-/// re-sent to another URL; it has no retry policy of its own, so reqwest never
-/// sends a second copy behind the application's back (a send before the first
-/// chunk is retried only by `lm_studio`, within `retries`); and it pools
-/// nothing, as every provider call here. Every other client this module builds
-/// stays as it is.
-pub fn http_client_stream(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
+/// Issue #1192: the SSE client with a per-read bound that may differ from the
+/// call's configured cap.
+///
+/// A `.timeout()` here would time the whole body, so a stream that keeps
+/// producing would be cut at `timeout_secs` even when the caller raised the
+/// stream's own bounds. `read_deadline_secs` is the per-read bound (it resets on
+/// every byte), so a producing stream survives while a silent one still ends;
+/// the caller's wait loop remains the whole-turn bound. The caller passes
+/// `timeout_secs` for both when no stream deadline is set, which is exactly the
+/// pre-#1192 client.
+pub fn http_client_stream_bounded(
+    timeout_secs: u64,
+    read_deadline_secs: u64,
+) -> reqwest::Result<reqwest::Client> {
     let timeout = Duration::from_secs(timeout_secs);
+    let read_deadline = Duration::from_secs(read_deadline_secs);
     reqwest::Client::builder()
         .connect_timeout(timeout)
-        .timeout(timeout)
+        .read_timeout(read_deadline)
         .redirect(reqwest::redirect::Policy::none())
         // reqwest's default policy retransmits a request whose protocol NACK
         // arrives, up to twice, without the provider call's own accounting. A
@@ -102,6 +109,23 @@ pub fn http_client_stream(timeout_secs: u64) -> reqwest::Result<reqwest::Client>
         .retry(reqwest::retry::never())
         .pool_max_idle_per_host(0)
         .build()
+}
+
+/// The client a Chat Completions SSE send uses (Issue #1142): it follows no
+/// redirect, so a 307/308 is a terminal status and the request is never
+/// re-sent to another URL; it has no retry policy of its own, so reqwest never
+/// sends a second copy behind the application's back (a send before the first
+/// chunk is retried only by `lm_studio`, within `retries`); and it pools
+/// nothing, as every provider call here. Every other client this module builds
+/// stays as it is.
+///
+/// Issue #1192: the read bound is per read (a stall between reads), not the
+/// whole request. A `.timeout()` here times the body too, so it would cut a
+/// stream that is still producing tokens at the old `chat_timeout_secs` even
+/// after the caller raised the stream's total cap. With no stream deadline set
+/// the read bound is `timeout_secs` itself, the pre-#1192 client exactly.
+pub fn http_client_stream(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
+    http_client_stream_bounded(timeout_secs, timeout_secs)
 }
 
 /// One provider call's current-thread runtime. Each wait races the request or
