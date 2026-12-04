@@ -20,6 +20,12 @@
 //!   through `hanging_fake::` is the only accepted spelling anywhere else.
 //!
 //! Only the helper itself, and this guard, are exempt.
+//!
+//! This file reads its own source by repository-relative path, which is the
+//! #1204 (`docs/dev/perf-notes.md`) criterion for a top-level `tests/*.rs`
+//! test that stays standalone instead of joining a `tests/<group>/` binary:
+//! a rename would make the scan read nothing, and a guard that reads nothing
+//! passes. Keep it at the top level.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
