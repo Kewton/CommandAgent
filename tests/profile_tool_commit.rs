@@ -1662,24 +1662,225 @@ fn set_mode(path: &Path, mode: u32) {
     }
 }
 
-/// What is running now, by its full command line.
-fn running_command_lines() -> Vec<String> {
-    if Path::new("/proc/self/cmdline").exists() {
-        return std::fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
-            .collect();
+/// One row of the operating system's process table.
+struct ProcessRow {
+    pid: i32,
+    parent: i32,
+    alive: bool,
+    /// The process's argv joined by single spaces: the same text `ps -axo command` prints.
+    command: String,
+}
+
+/// A snapshot of the process table, read in this process with no `fork`.
+///
+/// The tool this watches lives at most its own clock (`timeout_ms`, 30 s in the witness test).
+/// A forked `/bin/ps` sample can be starved of CPU for longer than that: one sample was measured
+/// taking 30.5 s on a loaded machine, and because its single read of the table happened before
+/// the tool existed, the tool's whole life went unseen. Reading the kernel tables directly costs
+/// a few milliseconds for the entire table even under that load. These are the tables `ps`
+/// renders, so "the operating system shows the tool running" is still what the watch checks;
+/// only the reader changed.
+fn process_snapshot() -> Result<Vec<ProcessRow>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        process_snapshot_linux()
     }
-    let listing = std::process::Command::new("/bin/ps")
-        .args(["-axo", "command"])
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&listing.stdout)
-        .lines()
-        .map(str::to_string)
-        .collect()
+    #[cfg(target_os = "macos")]
+    {
+        process_snapshot_macos()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Err("no process table reader on this platform".to_string())
+    }
+}
+
+/// `/proc`: each process's state, parent, and cmdline, with no fork.
+#[cfg(target_os = "linux")]
+fn process_snapshot_linux() -> Result<Vec<ProcessRow>, String> {
+    let mut rows = Vec::new();
+    let listing = std::fs::read_dir("/proc").map_err(|error| format!("/proc: {error}"))?;
+    for entry in listing.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let mut fields = stat
+            .rsplit_once(") ")
+            .map(|(_, rest)| rest.split_whitespace())
+            .ok_or_else(|| format!("not a stat line: {stat}"))?;
+        let state = fields.next().unwrap_or_default().to_string();
+        let parent = fields
+            .next()
+            .and_then(|field| field.parse().ok())
+            .ok_or_else(|| format!("not a stat line: {stat}"))?;
+        let command = std::fs::read(entry.path().join("cmdline"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
+            .unwrap_or_default();
+        rows.push(ProcessRow {
+            pid,
+            parent,
+            alive: state != "Z",
+            command: command.trim_end().to_string(),
+        });
+    }
+    if !rows
+        .iter()
+        .any(|row| row.pid == std::process::id().cast_signed())
+    {
+        return Err("the list did not hold this process".to_string());
+    }
+    Ok(rows)
+}
+
+/// `libproc` + `KERN_PROCARGS2`: each live process's parent and argv, with no fork. This is the
+/// table `/bin/ps` reads. A process whose arguments the kernel will not return (another user's,
+/// or one that ended) is kept with an empty command, since only its argv is unknown.
+#[cfg(target_os = "macos")]
+fn process_snapshot_macos() -> Result<Vec<ProcessRow>, String> {
+    use std::mem::size_of;
+    // SAFETY: a null buffer asks only for the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let capacity = usize::try_from(count).map_err(|_| "no process list".to_string())? + 64;
+    let mut pids = vec![0i32; capacity];
+    let bytes = i32::try_from(capacity * size_of::<i32>())
+        .map_err(|_| "the process list is too large".to_string())?;
+    // SAFETY: `pids` holds `bytes` bytes and outlives the call.
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    let listed = usize::try_from(listed).map_err(|_| "no process list".to_string())?;
+    const ZOMBIE: u32 = 5;
+    let mut area = vec![0u8; arguments_limit()];
+    let mut rows = Vec::with_capacity(listed);
+    for pid in pids.iter().take(listed).copied().filter(|pid| *pid > 0) {
+        // SAFETY: an all-zero `proc_bsdinfo` is a valid value of this plain struct.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = i32::try_from(size_of::<libc::proc_bsdinfo>())
+            .map_err(|_| "proc_bsdinfo is too large".to_string())?;
+        // SAFETY: `info` is writable for `size` bytes and outlives the call.
+        let read = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        if read != size || info.pbi_status == ZOMBIE {
+            continue;
+        }
+        rows.push(ProcessRow {
+            pid,
+            parent: i32::try_from(info.pbi_ppid).unwrap_or(-1),
+            alive: true,
+            command: command_line(pid, &mut area).unwrap_or_default(),
+        });
+    }
+    if !rows
+        .iter()
+        .any(|row| row.pid == std::process::id().cast_signed())
+    {
+        return Err("the list did not hold this process".to_string());
+    }
+    Ok(rows)
+}
+
+/// The largest arguments area the kernel returns for one process (`KERN_ARGMAX`).
+#[cfg(target_os = "macos")]
+fn arguments_limit() -> usize {
+    use std::mem::size_of;
+    let mut argmax: libc::c_int = 0;
+    let mut size = size_of::<libc::c_int>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: `mib` names the integer sysctl reads into `argmax`, writable for `size` bytes.
+    let answer = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&raw mut argmax).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if answer == 0 && argmax > 0 {
+        argmax as usize
+    } else {
+        1 << 20
+    }
+}
+
+/// One process's argv joined by single spaces, from `KERN_PROCARGS2`, using `area` as scratch.
+/// `None` when the kernel will not return them (another user's process, or one that ended).
+///
+/// The area begins with `argc` (one `int`), then the executable path and NUL padding, then
+/// exactly `argc` NUL-terminated strings: argv[0] first.
+#[cfg(target_os = "macos")]
+fn command_line(pid: i32, area: &mut [u8]) -> Option<String> {
+    use std::mem::size_of;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size = area.len();
+    // SAFETY: `area` is writable for `size` bytes and outlives the call.
+    let answer = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            area.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if answer != 0 || size < size_of::<libc::c_int>() {
+        return None;
+    }
+    let area = &area[..size];
+    let argc = i32::from_ne_bytes(area[..size_of::<libc::c_int>()].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut rest = &area[size_of::<libc::c_int>()..];
+    /// Takes the next NUL-terminated string from `rest`, advancing past its NUL.
+    fn take<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        let (head, tail) = rest.split_at(end);
+        *rest = &tail[1..];
+        Some(head)
+    }
+    take(&mut rest)?; // the executable path
+    while rest.first() == Some(&0) {
+        rest = &rest[1..];
+    }
+    let mut parts = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        match take(&mut rest) {
+            Some(part) => parts.push(String::from_utf8_lossy(part).into_owned()),
+            None => break,
+        }
+    }
+    Some(parts.join(" "))
+}
+
+/// Every process below `top`, by its parent chain.
+fn below(rows: &[ProcessRow], top: i32) -> Vec<i32> {
+    let mut found = vec![top];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        next += 1;
+        found.extend(
+            rows.iter()
+                .filter(|row| row.parent == parent && !found.contains(&row.pid))
+                .map(|row| row.pid)
+                .collect::<Vec<_>>(),
+        );
+    }
+    found.remove(0);
+    found
+}
+
+/// Every running process's command line, or nothing when the table could not be read. Callers
+/// that only poll for a process cannot tell "not there yet" from "the read failed"; the launch
+/// watch reads the table itself so that a failure is counted, not mistaken for a miss.
+fn running_command_lines() -> Vec<String> {
+    process_snapshot()
+        .map(|rows| rows.into_iter().map(|row| row.command).collect())
+        .unwrap_or_default()
 }
 
 /// Watches for an operator's tool by its own script's path, from outside any policy. The
@@ -1689,8 +1890,13 @@ fn running_command_lines() -> Vec<String> {
 /// This samples the process list about every 20 ms, so it is no count of starts. A process
 /// that ends between two samples is not seen, and no sample follows the stop. A zero here
 /// means this staying fake was never seen, and says nothing about a short-lived tool.
+///
+/// A sample whose read of the process table failed is counted apart from a miss, so the zero a
+/// refusal test asks for can never be produced by a failed read. [`Self::finish`] requires that
+/// count to be zero.
 struct LaunchWatch {
     seen: Arc<AtomicUsize>,
+    failed: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1700,16 +1906,22 @@ impl LaunchWatch {
         let script = env.tools.join(CONFIG_TOOL_ID).join("tool.sh");
         let script = script.to_str().unwrap().to_string();
         let seen = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (seen, stop) = (seen.clone(), stop.clone());
+            let (seen, failed, stop, script) =
+                (seen.clone(), failed.clone(), stop.clone(), script.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    if running_command_lines()
-                        .iter()
-                        .any(|line| line.contains(&script))
-                    {
-                        seen.fetch_add(1, Ordering::SeqCst);
+                    match process_snapshot() {
+                        Ok(rows) => {
+                            if rows.iter().any(|row| row.command.contains(&script)) {
+                                seen.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(_) => {
+                            failed.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -1717,14 +1929,27 @@ impl LaunchWatch {
         };
         Self {
             seen,
+            failed,
             stop,
             thread: Some(thread),
         }
     }
 
+    /// Stops sampling and answers how many samples saw the tool. A sample that was already
+    /// reading the process list when the loop was told to stop still runs to its end here, and
+    /// its answer counts: this joins the thread rather than discarding the read in flight.
+    ///
+    /// It also requires that no sample failed to read the table. Without that, a failed read
+    /// would look exactly like a miss and a refusal test's `seen == 0` would pass on evidence it
+    /// never gathered. A failed read panics here, in both the refusal and the witness test.
     fn finish(mut self) -> usize {
         self.stop.store(true, Ordering::SeqCst);
         self.thread.take().unwrap().join().unwrap();
+        let failed = self.failed.load(Ordering::SeqCst);
+        assert_eq!(
+            failed, 0,
+            "the process table could not be read {failed} times, so a seen count proves nothing"
+        );
         self.seen.load(Ordering::SeqCst)
     }
 }
@@ -3192,128 +3417,41 @@ mod strict {
     }
 
     /// How long a start may take to be seen, and how long stopping may take.
-    const SEEN_WITHIN: Duration = Duration::from_secs(10);
+    ///
+    /// The wait returns the moment a sample sees the tool, so a normal run pays none of this: on
+    /// an idle host the tool is seen about 2 s after the spawn.
+    ///
+    /// `SEEN_WITHIN` is a safety valve, not the expected wait. A miss is not concluded on it
+    /// alone: the wait also ends as soon as the run itself has exited, and a run holding a
+    /// staying tool cannot exit early, because the tool's own clock (`timeout_ms`, 30 s here)
+    /// outlasts the run. So a running tool always gets its whole 30 s live window, on any host.
+    /// The cap is twice that window, and is reached only if a run neither sees the tool nor ends.
+    ///
+    /// The value is not a load bound on the observation. The observation reads the kernel's own
+    /// process and argument tables in this process (`process_snapshot`), with no `fork`. Read
+    /// that way the whole table cost 6–21 ms over about 1,050 processes on an idle host. The
+    /// earlier reader forked `/bin/ps`; under load a single fork of it was measured taking 30.5 s,
+    /// longer than the tool's 30 s life, so its one read could land before the tool existed.
+    /// Extending the wait would not have helped, because the fork — not the wait — was what
+    /// stalled. So the 60 s constant is only a valve: how long the observation really takes is
+    /// set by the tool's own 30 s life, not by this number.
+    const SEEN_WITHIN: Duration = Duration::from_secs(60);
     const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
     impl super::LaunchWatch {
-        /// Whether a sample has seen the tool yet, returning as soon as one has. The same samples
-        /// as [`Self::finish`] counts: this only stops waiting for the run to end.
-        fn seen_within(&self, limit: Duration) -> bool {
+        /// Waits until a sample has seen the tool, the run has ended, or `limit` passes. The
+        /// caller joins the watch with [`Self::finish`] before stopping the run, so a sample that
+        /// read the process list while the tool was still alive is counted even if it had not
+        /// reported by the end of the wait.
+        fn wait_for_seen(&self, run: &mut StayingRun, limit: Duration) {
             let deadline = Instant::now() + limit;
-            while self.seen.load(Ordering::SeqCst) == 0 {
-                if Instant::now() >= deadline {
-                    return false;
-                }
+            while self.seen.load(Ordering::SeqCst) == 0
+                && !run.has_ended()
+                && Instant::now() < deadline
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            true
         }
-    }
-
-    /// One row of the process list.
-    struct ProcessRow {
-        pid: i32,
-        parent: i32,
-        alive: bool,
-        command: String,
-    }
-
-    /// The whole process list from `/proc`, or why it could not be read. A process that ends
-    /// while the list is read is left out, as `ps` leaves it out.
-    #[cfg(target_os = "linux")]
-    fn process_rows() -> Result<Vec<ProcessRow>, String> {
-        let mut rows = Vec::new();
-        let listing = std::fs::read_dir("/proc").map_err(|error| format!("/proc: {error}"))?;
-        for entry in listing.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let mut fields = stat
-                .rsplit_once(") ")
-                .map(|(_, rest)| rest.split_whitespace())
-                .ok_or_else(|| format!("not a stat line: {stat}"))?;
-            let state = fields.next().unwrap_or_default().to_string();
-            let parent = fields
-                .next()
-                .and_then(|field| field.parse().ok())
-                .ok_or_else(|| format!("not a stat line: {stat}"))?;
-            let command = std::fs::read(entry.path().join("cmdline"))
-                .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', " "))
-                .unwrap_or_default();
-            rows.push(ProcessRow {
-                pid,
-                parent,
-                alive: state != "Z",
-                command: command.trim_end().to_string(),
-            });
-        }
-        if !rows
-            .iter()
-            .any(|row| row.pid == std::process::id().cast_signed())
-        {
-            return Err("the list did not hold this process".to_string());
-        }
-        Ok(rows)
-    }
-
-    /// The whole process list, or why it could not be read. An answer that does not list this
-    /// process says nothing, so it is no proof that another process is gone.
-    #[cfg(target_os = "macos")]
-    fn process_rows() -> Result<Vec<ProcessRow>, String> {
-        let listing = std::process::Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,stat=,command="])
-            .env_clear()
-            .output()
-            .map_err(|error| format!("ps did not run: {error}"))?;
-        if !listing.status.success() {
-            return Err(format!("ps ended with {}", listing.status));
-        }
-        let rows = String::from_utf8_lossy(&listing.stdout)
-            .lines()
-            .map(|line| {
-                let mut fields = line.split_whitespace();
-                let mut number = || fields.next()?.parse().ok();
-                let (Some(pid), Some(parent)) = (number(), number()) else {
-                    return Err(format!("not a row of ps: {line}"));
-                };
-                let stat = fields
-                    .next()
-                    .ok_or_else(|| format!("not a row of ps: {line}"))?;
-                Ok(ProcessRow {
-                    pid,
-                    parent,
-                    alive: !stat.starts_with('Z'),
-                    command: fields.collect::<Vec<_>>().join(" "),
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        if !rows
-            .iter()
-            .any(|row| row.pid == std::process::id().cast_signed())
-        {
-            return Err("ps did not list this process".to_string());
-        }
-        Ok(rows)
-    }
-
-    /// Every process below `top`.
-    fn below(rows: &[ProcessRow], top: i32) -> Vec<i32> {
-        let mut found = vec![top];
-        let mut next = 0;
-        while let Some(&parent) = found.get(next) {
-            next += 1;
-            found.extend(
-                rows.iter()
-                    .filter(|row| row.parent == parent && !found.contains(&row.pid))
-                    .map(|row| row.pid)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        found.remove(0);
-        found
     }
 
     /// The binary, running a tool that stays, with both of its streams read as they come. It is
@@ -3321,8 +3459,21 @@ mod strict {
     struct StayingRun {
         child: Option<std::process::Child>,
         script: String,
+        stopped: bool,
         stdout: std::sync::mpsc::Receiver<Vec<u8>>,
         stderr: std::sync::mpsc::Receiver<Vec<u8>>,
+    }
+
+    /// Kills each pid above 1 in `pids`: this test's own tool and the pids below the binary,
+    /// read from the process table by `stop`. Every pid comes from the table, is above 1, and is
+    /// signalled by number only, with no process group and no `-1`.
+    fn kill_tool(pids: &[i32]) {
+        for pid in pids.iter().copied().filter(|pid| *pid > 1) {
+            // SAFETY: `pid` was read from the table as this test's own tool, by the script path
+            // no other process runs. It is above 1 and signalled by number only, and this takes
+            // no pointer.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
 
     impl StayingRun {
@@ -3339,8 +3490,27 @@ mod strict {
             Self {
                 child: Some(child),
                 script,
+                stopped: false,
                 stdout,
                 stderr,
+            }
+        }
+
+        /// Whether the binary has exited by itself. It is reaped here if so, so `stop` has no
+        /// binary left to signal. A run that is still up, with a staying tool below it, cannot
+        /// answer yes: the tool's clock keeps the binary waiting. Reaping the binary does not
+        /// mean its tool is gone — that tool is reparented — so `stop` still checks for it.
+        fn has_ended(&mut self) -> bool {
+            let Some(child) = self.child.as_mut() else {
+                return true;
+            };
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.child = None;
+                    true
+                }
+                Ok(None) => false,
+                Err(_) => true,
             }
         }
 
@@ -3348,34 +3518,41 @@ mod strict {
         /// binary is held first and reaped last: while it is held it starts nothing new and reaps
         /// nothing, so a child it read here keeps its pid until that pid has been signalled. The
         /// binary is killed and reaped even when the list could not be read.
+        ///
+        /// Reaping the binary is not the end of the check. When only the binary ends and its tool
+        /// stays, that tool is reparented, so the parent chain no longer reaches it; `has_ended`
+        /// may also have reaped the binary before this ran. The tool is still this test's, and its
+        /// command holds this test's own script path, so it is stopped by that path on every path
+        /// here. Success therefore means no process running this script is left, however the
+        /// binary ended.
         fn stop(&mut self) -> Result<String, String> {
-            let Some(mut child) = self.child.take() else {
-                return Err("already stopped".to_string());
-            };
             let deadline = Instant::now() + STOPPED_WITHIN;
-            let top = child.id().cast_signed();
-            // SAFETY: `top` is this test's own unreaped child, and this takes no pointer.
-            unsafe { libc::kill(top, libc::SIGSTOP) };
-            let tree = process_rows().map(|rows| below(&rows, top));
-            for pid in tree.iter().flatten().copied().filter(|pid| *pid > 1) {
-                // SAFETY: `pid` was read below this test's child, which is held and unreaped
-                // here. It is above 1 and signalled by number only, and this takes no pointer.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
-            let _ = child.kill();
-            while child
-                .try_wait()
-                .map_err(|error| error.to_string())?
-                .is_none()
-            {
-                if Instant::now() >= deadline {
-                    return Err("the binary was not reaped in time".to_string());
+            let tree = match self.child.take() {
+                Some(mut child) => {
+                    let top = child.id().cast_signed();
+                    // SAFETY: `top` is this test's own unreaped child, and this takes no pointer.
+                    unsafe { libc::kill(top, libc::SIGSTOP) };
+                    let tree = super::process_snapshot().map(|rows| super::below(&rows, top));
+                    if let Ok(pids) = &tree {
+                        kill_tool(pids);
+                    }
+                    let _ = child.kill();
+                    while child
+                        .try_wait()
+                        .map_err(|error| error.to_string())?
+                        .is_none()
+                    {
+                        if Instant::now() >= deadline {
+                            return Err("the binary was not reaped in time".to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    tree?
                 }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let tree = tree?;
+                None => Vec::new(),
+            };
             loop {
-                let rows = process_rows()?;
+                let rows = super::process_snapshot()?;
                 let left = rows
                     .iter()
                     .filter(|row| {
@@ -3386,13 +3563,21 @@ mod strict {
                 if left.is_empty() {
                     break;
                 }
+                kill_tool(&left);
                 if Instant::now() >= deadline {
                     return Err(format!("still running: {left:?}"));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.stopped = true;
+            self.finish_streams(deadline)
+        }
+
+        /// Reads both streams to their end by `deadline`, and answers with stderr. Called once the
+        /// binary is reaped and nothing running this script is left, so only its output remains.
+        fn finish_streams(&self, deadline: Instant) -> Result<String, String> {
             let closed = "a stream of the binary did not close in time";
+            let remaining = deadline.saturating_duration_since(Instant::now());
             self.stdout
                 .recv_timeout(remaining)
                 .map_err(|_| closed.to_string())?;
@@ -3407,7 +3592,7 @@ mod strict {
 
     impl Drop for StayingRun {
         fn drop(&mut self) {
-            if self.child.is_some()
+            if !self.stopped
                 && let Err(reason) = self.stop()
             {
                 eprintln!("the staying run was not stopped: {reason}");
@@ -3428,8 +3613,11 @@ mod strict {
     }
 
     /// The witness for the zero in the refusal tests: the same watch sees the tool when it
-    /// really starts, in the binary too. The watch starts first, and the tool's clock outlasts
-    /// the limit here, so only a tool that never ran can go unseen.
+    /// really starts, in the binary too. The watch starts first, and the tool stays for its whole
+    /// 30 s clock, so it is running across many 20 ms samples: only a tool that never ran can go
+    /// unseen. The wait also ends as soon as the run exits, so a seen tool is always seen within
+    /// the tool's own 30 s live window, well inside the 60 s `SEEN_WITHIN` valve. The watch is
+    /// joined while the run is still alive, so a sample in flight when the wait ends still counts.
     #[test]
     fn the_launch_watch_sees_a_tool_that_really_starts() {
         let _guard = lock();
@@ -3460,13 +3648,62 @@ mod strict {
                 "Submit the object.",
             ]);
         let mut run = StayingRun::spawn(command, script.to_str().unwrap().to_string());
-        let seen_in_time = watch.seen_within(SEEN_WITHIN);
-        let stopped = run.stop();
+        watch.wait_for_seen(&mut run, SEEN_WITHIN);
         let seen = watch.finish();
+        let stopped = run.stop();
         set_env(REGISTRY_ENV, None);
         let stderr = stopped.unwrap_or_else(|reason| panic!("not stopped: {reason}"));
         http.finish();
-        assert!(seen_in_time && seen > 0, "{stderr}");
+        assert!(seen > 0, "{stderr}");
+    }
+
+    /// A run whose parent ends first still has its tool stopped, and is not reported stopped
+    /// while that tool lives. The parent here starts the script and exits at once; the script
+    /// closes both streams and then sleeps five seconds, so it stays alive without using CPU and
+    /// ends on its own only well after the stop. With the streams already closed, a `stop` that
+    /// only drained them would answer success while the tool was still running, which is the hole
+    /// this checks.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_run_whose_parent_ends_first_still_stops_its_tool() {
+        let _guard = lock();
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tool.sh");
+        std::fs::write(&script, "exec 1>/dev/null 2>/dev/null\nsleep 5\n").unwrap();
+        let script = script.to_str().unwrap().to_string();
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "exec /bin/bash \"$0\" & exit 0", &script]);
+        let mut run = StayingRun::spawn(command, script.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !run.has_ended() {
+            assert!(Instant::now() < deadline, "the parent did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let runs_script = |rows: &[super::ProcessRow]| {
+            rows.iter()
+                .filter(|row| row.alive && row.command.contains(&script))
+                .map(|row| row.pid)
+                .collect::<Vec<_>>()
+        };
+        loop {
+            let left = runs_script(&super::process_snapshot().unwrap());
+            if !left.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let before = runs_script(&super::process_snapshot().unwrap());
+        assert!(
+            !before.is_empty(),
+            "the tool was not running before the stop"
+        );
+        let stopped = run.stop();
+        stopped.unwrap_or_else(|reason| panic!("not stopped: {reason}"));
+        let after = runs_script(&super::process_snapshot().unwrap());
+        assert!(
+            after.is_empty(),
+            "a stop that answered success left the tool running: {after:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]

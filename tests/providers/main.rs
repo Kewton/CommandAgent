@@ -1,0 +1,8 @@
+mod compaction_reasoning_replay;
+mod compatible_cached_input_usage;
+mod compatible_reasoning_replay_preset;
+mod native_tool_prompt_contract;
+mod nextjs_domain_knowledge;
+mod openai_compatible_provider;
+mod provider_finish_reason;
+mod stream_idle_deadline;
