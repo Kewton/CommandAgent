@@ -117,7 +117,17 @@ pub struct RunSessionOutcome {
 const ARTIFACT_NON_EDIT_STAGNATION_THRESHOLD: usize = 3;
 const ARTIFACT_RECOVERY_ATTEMPT_LIMIT: usize = 3;
 const VERIFY_REPAIR_NO_EDIT_LIMIT: usize = 1;
-const RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT: usize = 2;
+/// Issue #1236: the same-streak stop, now overridable (default 3, which is the
+/// historical behaviour of stopping on the third occurrence).
+fn recoverable_tool_error_repeat_limit() -> usize {
+    crate::config::recoverable_tool_error_repeat_limit()
+}
+
+/// Issue #1236: a workspace-escape refusal the loop may return to the model. The
+/// call still failed and nothing was read or written; only the abort changes.
+fn recoverable_workspace_escape(err: &anyhow::Error) -> bool {
+    crate::tools::path_guard::recoverable_workspace_path_rejection(err)
+}
 const MALFORMED_NATIVE_TOOL_RETRY_LIMIT: usize = 2;
 const COMMAND_TIMEOUT_STRATEGY_FEEDBACK_AT: usize = 2;
 const COMMAND_TIMEOUT_LOOP_LIMIT: usize = 3;
@@ -1394,7 +1404,7 @@ fn run_session_planned(
                         "repeat_count": repeats,
                     }),
                 );
-                if repeats > RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT {
+                if repeats >= recoverable_tool_error_repeat_limit() {
                     bail!("inspect mutation tool request repeated: {reason}");
                 }
                 crate::tools::profile_tools::schema::invocation::discard_receipt(&call.name);
@@ -1520,8 +1530,13 @@ fn run_session_planned(
                             "repeat_count": repeats,
                         }),
                     );
+                    // Issue #1236: substitute on the last chance before the stop.
+                    // With the default limit of 3 this is the second refusal, as
+                    // before; a limit of 1 stops with no substitution at all.
+                    let repeat_limit = recoverable_tool_error_repeat_limit();
                     if decision.policy_error_kind == "verify_command_policy_error"
-                        && repeats >= RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT
+                        && repeat_limit > 1
+                        && repeats >= repeat_limit - 1
                         && let Some(substitute) =
                             deterministic_verify_substitute(&config.workspace_root, &required_paths)
                     {
@@ -1563,7 +1578,7 @@ fn run_session_planned(
                                 "repeat_count": repeats,
                             }),
                         );
-                        if repeats > RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT {
+                        if repeats >= repeat_limit {
                             eval_events::emit(
                                 config.eval_events_path.as_deref(),
                                 json!({
@@ -1734,7 +1749,7 @@ fn run_session_planned(
                     }
                     result
                 }
-                Err(err) if recoverable_tool_error(&err) => {
+                Err(err) if recoverable_tool_error(&err) || recoverable_workspace_escape(&err) => {
                     typed_refusal = err
                         .downcast_ref::<crate::tools::profile_tools::ToolRefusalError>()
                         .and_then(|refusal| refusal.diagnostic.clone());
@@ -1832,13 +1847,27 @@ fn run_session_planned(
                             continue;
                         }
                     }
-                    let recoverable_repeat_limit = if edit_anchor_recovery.is_some() {
-                        RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT
-                            .max(EDIT_ANCHOR_FULL_FILE_WRITE_THRESHOLD)
+                    // `N` counts occurrences, so the step stops when the same error
+                    // is reached on its Nth occurrence. The edit-anchor path keeps
+                    // its own hand-off threshold, one occurrence later.
+                    let repeat_limit = recoverable_tool_error_repeat_limit();
+                    let stop_repeats = if edit_anchor_recovery.is_some() {
+                        repeat_limit.max(EDIT_ANCHOR_FULL_FILE_WRITE_THRESHOLD + 1)
                     } else {
-                        RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT
+                        repeat_limit
                     };
-                    if repeats > recoverable_repeat_limit {
+                    // Issue #1236: an escape refusal is bounded by *either* the
+                    // identical-message streak or the run total, so neither a verbatim
+                    // replay nor a renamed path can extend the run's allowance. The
+                    // refusal itself still happened and nothing was written.
+                    let workspace_escape = recoverable_workspace_escape(&err);
+                    let stop_reached = repeats >= stop_repeats
+                        || (workspace_escape
+                            && recoverable_tool_error_state
+                                .workspace_path_rejection_limit_reached());
+                    if stop_reached {
+                        // The event keeps its existing shape: the reason and fields
+                        // are unchanged, so no recorded fixture moves.
                         eval_events::emit(
                             config.eval_events_path.as_deref(),
                             json!({
@@ -4382,6 +4411,7 @@ mod tests {
     include!("loop_run/repair_pressure_tests.rs");
     include!("loop_run/issue420_tests.rs");
     include!("loop_run/issue440_tests.rs");
+    include!("loop_run/issue1236_recoverable_path_tests.rs");
 
     #[test]
     fn command_timeout_repetition_uses_similarity_and_guides_strategy_change() {
