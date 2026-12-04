@@ -15,6 +15,30 @@ use super::{PresetConfig, parse_u64_value, sourced};
 /// The cap assumed when no flag, environment value, or preset declares one.
 pub const DEFAULT_STEP_WALL_CLOCK_CAP_SECS: u64 = 15 * 60;
 
+/// Issue #1236: how many times the same recoverable tool error may occur before a
+/// step stops. `N` means "stop on the Nth occurrence", so 3 keeps the historical
+/// behaviour of stopping on the third. Kept out of `Config` so every existing
+/// struct literal keeps compiling; the loop is the value's only reader.
+pub const DEFAULT_RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT: usize = 3;
+
+thread_local! {
+    static RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(DEFAULT_RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT) };
+}
+
+/// The effective repeat limit for this process and thread.
+pub fn recoverable_tool_error_repeat_limit() -> usize {
+    RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT.with(std::cell::Cell::get)
+}
+
+/// Install the accepted run's limit. `None` keeps the default.
+pub fn install_recoverable_tool_error_repeat_limit(limit: Option<usize>) {
+    let value = limit
+        .unwrap_or(DEFAULT_RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT)
+        .max(1);
+    RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT.with(|cell| cell.set(value));
+}
+
 /// The existing environment name, in milliseconds. It stays supported.
 pub const STEP_WALL_CLOCK_CAP_ENV: &str = "COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS";
 
