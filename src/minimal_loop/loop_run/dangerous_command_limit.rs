@@ -1,4 +1,9 @@
+use std::path::Path;
+
 use anyhow::Error;
+use serde_json::json;
+
+use crate::eval_events;
 
 /// Issue #1238: a fixed per-run cap on structural `dangerous command blocked`
 /// refusals. The cap is not configurable and is not reset by any other tool
@@ -32,6 +37,82 @@ impl DangerousCommandRunLimit {
     pub(super) fn limit_reached(&self) -> bool {
         self.total >= DANGEROUS_COMMAND_RUN_LIMIT
     }
+}
+
+/// Which of the two limits ended the run, recorded next to the unchanged
+/// `repeat_count`. It never adds meaning to an existing field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopKind {
+    /// The identical-message streak reached the reused repeat limit.
+    Repeat,
+    /// The run-wide cumulative cap was reached across distinct spellings.
+    RunTotal,
+}
+
+impl StopKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            StopKind::Repeat => "repeat",
+            StopKind::RunTotal => "run_total",
+        }
+    }
+}
+
+/// Issue #1238: decide and record one dangerous-command refusal.
+///
+/// The existing `repeat_count` keeps its old meaning: on `tool_validation_error`
+/// it is the consecutive-message count, and on `loop_stop` it is the same count
+/// excluding the occurrence that ended the run. The new fields carry the run
+/// total, its fixed cap, and which limit fired, so the cumulative policy is
+/// visible without redefining an old field.
+pub(super) fn record_refusal(
+    run_limit: &mut DangerousCommandRunLimit,
+    recoverable: &mut super::recoverable_tool_errors::RecoverableToolErrorState,
+    tool: &str,
+    error: &Error,
+    repeat_limit: usize,
+    events_path: Option<&Path>,
+) -> bool {
+    let total = run_limit.record();
+    // The identical-message streak is reused as before; the run total is what a
+    // success cannot reset.
+    let repeats = recoverable.record(tool, error);
+    eval_events::emit(
+        events_path,
+        json!({
+            "event": "tool_validation_error",
+            "name": tool,
+            "error_kind": "dangerous_command",
+            "missing_arg": null,
+            "repeat_count": repeats,
+            "dangerous_command_run_total": total,
+            "dangerous_command_run_limit": DANGEROUS_COMMAND_RUN_LIMIT,
+        }),
+    );
+    let stop_kind = if repeats >= repeat_limit {
+        Some(StopKind::Repeat)
+    } else if run_limit.limit_reached() {
+        Some(StopKind::RunTotal)
+    } else {
+        None
+    };
+    let Some(stop_kind) = stop_kind else {
+        return false;
+    };
+    eval_events::emit(
+        events_path,
+        json!({
+            "event": "loop_stop",
+            "reason": "recoverable_tool_error_repeated",
+            "name": tool,
+            "error_kind": "dangerous_command",
+            "repeat_count": repeats - 1,
+            "dangerous_command_run_total": total,
+            "dangerous_command_run_limit": DANGEROUS_COMMAND_RUN_LIMIT,
+            "dangerous_command_stop_kind": stop_kind.as_str(),
+        }),
+    );
+    true
 }
 
 /// Issue #1238: whether this error is the `Bash` tool's own dangerous-command

@@ -424,12 +424,14 @@ fn existing_gates_still_block_after_a_new_file() {
             refused.clone(),
             refused.clone(),
             refused,
+            final_text("unused"),
         ],
         8,
         |run| {
             let err = run.result.as_ref().unwrap_err();
             assert!(err.contains("recoverable tool error repeated"), "{err}");
             assert_eq!(run.after_tool_stops(), 0);
+            assert_eq!(run.remaining_replies, 1, "the final is never requested");
             // The refused command never ran: the created file is intact.
             assert_eq!(run.read("hello.py").as_deref(), Some(SCRIPT));
         },

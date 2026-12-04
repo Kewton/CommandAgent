@@ -1754,41 +1754,20 @@ fn run_session_planned(
                     }
                     result
                 }
-                // Issue #1238: the `Bash` structural refusal is recoverable while
-                // under a fixed per-run cap. It is matched by type, never by a
-                // substring of model text, so a quoted phrase stays a hard error.
                 Err(err) if dangerous_command_limit::is_dangerous_block(&call.name, &err) => {
                     batch_had_recoverable_tool_error = true;
                     post_write_completion_tracker.note_recoverable_tool_error(&call.name);
                     budget_observation.note_tool_error(&call.name);
                     budget_closing.note_tool_error(&call.name, &call.arguments, &err);
-                    let total = dangerous_command_run.record();
-                    // The identical-message streak is reused as before; the run
-                    // total is what a success cannot reset.
-                    let repeats = recoverable_tool_error_state.record(&call.name, &err);
-                    eval_events::emit(
+                    let stop = dangerous_command_limit::record_refusal(
+                        &mut dangerous_command_run,
+                        &mut recoverable_tool_error_state,
+                        &call.name,
+                        &err,
+                        recoverable_tool_error_repeat_limit(),
                         config.eval_events_path.as_deref(),
-                        json!({
-                            "event": "tool_validation_error",
-                            "name": call.name.as_str(),
-                            "error_kind": "dangerous_command",
-                            "missing_arg": Value::Null,
-                            "repeat_count": total,
-                        }),
                     );
-                    if repeats >= recoverable_tool_error_repeat_limit()
-                        || dangerous_command_run.limit_reached()
-                    {
-                        eval_events::emit(
-                            config.eval_events_path.as_deref(),
-                            json!({
-                                "event": "loop_stop",
-                                "reason": "recoverable_tool_error_repeated",
-                                "name": call.name.as_str(),
-                                "error_kind": "dangerous_command",
-                                "repeat_count": total - 1,
-                            }),
-                        );
+                    if stop {
                         bail!("recoverable tool error repeated: dangerous_command");
                     }
                     dangerous_command_limit::refusal_feedback(&call.name)

@@ -172,7 +172,21 @@ mod issue1238 {
         assert_eq!(stops[0]["error_kind"], "dangerous_command");
         // Three refusals are counted, and the success in between did not reset it.
         assert_eq!(tool_errors(&all, "Bash").len(), 3, "{all:?}");
-        assert_eq!(stops[0]["repeat_count"], 2, "{all:?}");
+        // `repeat_count` keeps its old meaning: the identical-message streak. A
+        // successful Read between the refusals resets it, so the accepted
+        // refusal is the first of its own streak, and the stop reports it
+        // excluding the occurrence that ended the run.
+        assert_eq!(tool_errors(&all, "Bash")[2]["repeat_count"], 1, "{all:?}");
+        assert_eq!(stops[0]["repeat_count"], 0, "{all:?}");
+        // The fixed per-run cap is what ended the run, recorded separately. The
+        // three spellings differ, so the identical-message streak never reached
+        // its own limit and the run total is the limit that fired.
+        assert_eq!(stops[0]["dangerous_command_run_total"], 3, "{all:?}");
+        assert_eq!(stops[0]["dangerous_command_run_limit"], 3, "{all:?}");
+        assert_eq!(
+            stops[0]["dangerous_command_stop_kind"], "run_total",
+            "{all:?}"
+        );
     }
 
     /// Acceptance: the same command repeated also stops on the repeat limit.
