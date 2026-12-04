@@ -244,6 +244,52 @@ Approval is always written, never implied: the PM's dispatch brief says
    in the same worktree without a new worktree or branch (section 3d).
    The leader supervises Waves, resumes partial runs with `--resume`, and
    reports each Wave to the PM.
+
+   **One-command preparation.** `scripts/prepare-issue-worktree.sh` does the
+   steps above in this fixed order. It first refuses the primary base worktree
+   and base ID (`commandagent-develop`), then requires the launcher's
+   `ls --json` to register `<id>` at the worktree's own path and refuses before
+   any change when the ID names another path or no worktree. It then installs
+   the cargo config when it is missing (refusing if `~/.cargo/config.toml`
+   exists), optionally runs `commandmate sync`, removes `claude`, `codex` and
+   `antigravity` and requires `cliToolId == command-code` (rewriting the alias
+   when the pin sticks), installs `cmate-worker-development` without `--git`,
+   then runs `scripts/check-issue-worktree.sh` as the last step and exits with
+   its status. It is idempotent without `--sync`; a run with `--sync` always
+   runs sync.
+
+   `--sync` is opt-in and needs the user's yes for that run (an approved
+   dispatch counts; section 2 and `CLAUDE.md`), and it is worth saying aloud
+   before running it: `commandmate sync` affects **every** registered
+   repository, not only this worktree, and resets every worktree's pin
+   (Kewton/CommandMate#2917), so do not run it while workers are active.
+   `--dry-run` prints the ordered plan without calling the launcher or writing
+   a file:
+
+   ```bash
+   scripts/prepare-issue-worktree.sh <worktree> --worktree-id <id> \
+     --commandmate "<launcher>" --config-installer <install-worktree-config> \
+     [--sync] [--dry-run]
+   ```
+
+   `<launcher>` is resolved the same way in both scripts. If the whole value
+   names an executable file it is one argument, so a path that contains spaces
+   works as is; a bare file name without a slash is run as `./<name>` from the
+   current directory, so it need not be on `PATH`. Otherwise the value is split
+   on whitespace into a command and its arguments, so
+   `node <checkout>/bin/commandmate.js` still works. A value that names a file
+   but is not executable, or names a directory, is split like any other command
+   line and normally fails; when a value is both an executable file and a
+   command line, the file reading wins, so use the `node <path>` form when you
+   need arguments.
+
+   With `--sync` the script re-checks that the ID is still registered at this
+   worktree's path after sync, because sync can drop a registration and hand the
+   ID to another worktree; on a mismatch or a lost registration it stops before
+   touching any instance.
+
+   Use it for a hand-created worktree too; the per-item fixes above still apply
+   when it stops on a failing check.
 4a. **Pre-merge review (reviewer, PM-briefed).** Only Issues
    that protect secrets or change a security boundary get an independent
    review; other Issues go to PR creation (step 5) on the runner verdict and

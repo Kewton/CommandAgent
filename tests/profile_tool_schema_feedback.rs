@@ -37,6 +37,11 @@ const PROCESS_PROFILE: &str = "schema-feedback-process";
 const PROCESS_TOOL_ID: &str = "feedback-propose";
 #[cfg(target_os = "macos")]
 const PROCESS_TOOL: &str = "ProposeFeedback";
+/// Issue #1234: a tool whose schema mirrors the nested-array `anyOf` that stopped
+/// the real evaluation at `/payload/requirements/*/verification/checks`.
+const UNION_PROFILE: &str = "schema-feedback-union";
+const UNION_TOOL_ID: &str = "feedback-union";
+const UNION_TOOL: &str = "SubmitUnionFeedback";
 const DUMMY_SECRET: &str = "fake-dummy-credential-997-not-a-real-key";
 const SNIPPET_LIMIT: usize = 500;
 /// Issue #1183: the one fixed sentence a `wrong_type` refusal adds, in the bytes
@@ -218,6 +223,7 @@ fn extension() {
         for (profile, tool_id, effect) in [
             (PROFILE, TOOL_ID, "read"),
             (PROCESS_PROFILE, PROCESS_TOOL_ID, "propose-artifacts"),
+            (UNION_PROFILE, UNION_TOOL_ID, "read"),
         ] {
             let directory = root.join(format!("profiles/{profile}"));
             std::fs::create_dir_all(&directory).unwrap();
@@ -294,6 +300,79 @@ fn descriptor_named(name: &str) -> Value {
     })
 }
 
+/// Issue #1234: `payload.requirements[]` is an array of objects whose
+/// `verification.checks` is an `anyOf`. This mirrors the schema that stopped the
+/// real evaluation, so a refused element reaches the model with its path and the
+/// variants the union allows.
+fn union_schema() -> Value {
+    json!({
+        "protocol": "profile-tool.schema/v1",
+        "root": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["payload"],
+            "properties": {
+                "payload": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["requirements"],
+                    "properties": {
+                        "requirements": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["verification"],
+                                "properties": {
+                                    "verification": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": ["checks"],
+                                        "properties": {
+                                            "checks": {"anyOf": [
+                                                {"type": "object", "additionalProperties": false,
+                                                 "required": ["kind", "run"],
+                                                 "properties": {
+                                                     "kind": {"type": "string", "enum": ["command"]},
+                                                     "run": {"type": "string"},
+                                                 }},
+                                                {"type": "object", "additionalProperties": false,
+                                                 "required": ["kind", "expect"],
+                                                 "properties": {
+                                                     "kind": {"type": "string", "enum": ["assert"]},
+                                                     "expect": {"type": "string"},
+                                                 }},
+                                            ]},
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    })
+}
+
+fn union_descriptor() -> Value {
+    let schema = union_schema();
+    json!({
+        "protocol": "profile-tool.descriptor/v1",
+        "tool_id": UNION_TOOL_ID,
+        "name": UNION_TOOL,
+        "version": "1.0.0",
+        "description": "Submit one nested union object for a synthetic fixture.",
+        "effect": "read",
+        "parameters": [],
+        "schema": schema,
+        "schema_sha256": sha256(serde_json::to_string(&schema).unwrap().as_bytes()),
+        "runtime": {"kind": "in_process", "id": RUNTIME},
+        "requires": [],
+        "limits": {"max_input_bytes": 1 << 20, "max_output_bytes": 4096},
+    })
+}
+
 struct Env {
     _workspace: tempfile::TempDir,
     _evidence: tempfile::TempDir,
@@ -335,6 +414,29 @@ impl Env {
         self.tool = name;
         self.write_descriptor(TOOL_ID, &descriptor_named(name));
         self
+    }
+
+    /// Issue #1234: a tool whose nested-array `anyOf` mirrors the schema that
+    /// stopped the real evaluation.
+    fn union() -> Self {
+        extension();
+        let workspace = tempfile::tempdir().unwrap();
+        let evidence = tempfile::tempdir().unwrap();
+        let operator = tempfile::tempdir().unwrap();
+        let operator_path = std::fs::canonicalize(operator.path()).unwrap();
+        let env = Self {
+            root: std::fs::canonicalize(workspace.path()).unwrap(),
+            evidence: std::fs::canonicalize(evidence.path()).unwrap(),
+            operator: operator_path,
+            _workspace: workspace,
+            _evidence: evidence,
+            _operator: operator,
+            profile: UNION_PROFILE,
+            tool: UNION_TOOL,
+        };
+        env.write_descriptor(UNION_TOOL_ID, &union_descriptor());
+        set_env(REGISTRY_ENV, env.operator.join("registry").to_str());
+        env
     }
 
     fn write_descriptor(&self, tool_id: &str, descriptor: &Value) {
@@ -1271,6 +1373,125 @@ fn the_refusal_and_its_events_are_unchanged() {
             "transport": "profile_tool",
         }),
     );
+    set_env(REGISTRY_ENV, None);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1234: a `union_no_match` names the allowed variants in memory.
+// ---------------------------------------------------------------------------
+
+/// A refused call at `/payload/requirements/<index>/verification/checks` for each
+/// index in `bad`, among `count` requirements. A bad element's `checks` is an array,
+/// which matches neither object branch, so the nested `anyOf` refuses it; every other
+/// element's `checks` is a valid object. Indices 0..count are present, so a path
+/// names its true index.
+fn union_payload(count: usize, bad: &[usize]) -> String {
+    let requirements = (0..count)
+        .map(|index| {
+            let checks = if bad.contains(&index) {
+                json!([{"kind": "command", "run": "ok"}])
+            } else {
+                json!({"kind": "command", "run": "ok"})
+            };
+            json!({"verification": {"checks": checks}})
+        })
+        .collect::<Vec<_>>();
+    json!({"payload": {"requirements": requirements}}).to_string()
+}
+
+/// One refused element: the 500-character snippet keeps the path and the
+/// variants the union allows.
+#[test]
+fn a_single_nested_union_refusal_keeps_its_path_and_variants_within_the_snippet() {
+    let _guard = lock();
+    let env = Env::union();
+    let run = run(&env, &union_payload(9, &[8]), false);
+    let feedback = assert_bounded_refusal(&run, "union single");
+    assert!(
+        feedback.contains("/payload/requirements/8/verification/checks"),
+        "{feedback}"
+    );
+    // The discriminated variants are schema vocabulary, named outside the JSON.
+    assert!(feedback.contains("kind=command (req: run)"), "{feedback}");
+    assert!(feedback.contains("kind=assert (req: expect)"), "{feedback}");
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Several refused elements: the hint leads with the first path and its variants,
+/// which stay inside the bounded snippet, and the run goes on.
+#[test]
+fn a_multi_element_union_refusal_keeps_the_first_path_and_variants() {
+    let _guard = lock();
+    let env = Env::union();
+    let run = run(&env, &union_payload(7, &[3, 6]), false);
+    let feedback = assert_bounded_refusal(&run, "union multi");
+    assert!(
+        feedback.chars().count() <= SNIPPET_LIMIT,
+        "{}: {feedback}",
+        feedback.chars().count()
+    );
+    // The earlier index leads the hint; both are violations in the summary.
+    assert!(
+        feedback.contains("/payload/requirements/3/verification/checks"),
+        "{feedback}"
+    );
+    assert!(feedback.contains("kind=command (req: run)"), "{feedback}");
+    assert!(
+        feedback.contains("violations=2 shown=2 omitted=0:"),
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1234 (fail-closed): a registered value equal to schema vocabulary is
+/// masked, and the run still goes on without sending the value.
+#[test]
+fn a_registered_value_in_union_vocabulary_is_not_sent() {
+    let _guard = lock();
+    let env = Env::union();
+    const SECRET: &str = "kind=command";
+    let run = run_registered(&env, &union_payload(9, &[8]), Some(SECRET));
+    reset_scopes_for_tests();
+    let feedback = assert_bounded_refusal(&run, "union secret");
+    assert!(!feedback.contains(SECRET), "{feedback}");
+    assert!(!feedback.contains("kind=command"), "{feedback}");
+    assert!(!run.requests[1].contains(SECRET), "{}", run.requests[1]);
+    // The path and the other variant still reach the model.
+    assert!(
+        feedback.contains("/payload/requirements/8/verification/checks"),
+        "{feedback}"
+    );
+    assert!(feedback.contains("kind=assert (req: expect)"), "{feedback}");
+    set_env(REGISTRY_ENV, None);
+}
+
+/// Issue #1234: `union_no_match`'s internal variants never reach the event's
+/// reason, the saved session, or another refusal's bytes.
+#[test]
+fn the_union_variants_never_reach_the_event_reason_or_session() {
+    let _guard = lock();
+    let env = Env::union();
+    let run = run(&env, &union_payload(9, &[8]), false);
+    assert_bounded_refusal(&run, "union events");
+    let events = env.events();
+    let rejected = events
+        .iter()
+        .find(|event| event["event"] == "extension_tool_rejected")
+        .expect("a rejection");
+    let expected = format!(
+        "profile_tool_refused: schema_violation: {}",
+        json!({
+            "stage": "received_native",
+            "violations": [{
+                "code": "union_no_match",
+                "path": "/payload/requirements/8/verification/checks",
+            }],
+        })
+    );
+    assert_eq!(rejected["reason"], expected, "{events:?}");
+    let reason = rejected["reason"].as_str().unwrap();
+    assert!(!reason.contains("kind=command"), "{reason}");
+    assert!(!reason.contains("req:"), "{reason}");
     set_env(REGISTRY_ENV, None);
 }
 

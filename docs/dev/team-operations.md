@@ -221,10 +221,29 @@ apply, and authority in harness section 2 is unchanged.
     `/Volumes/SSD_NX/tmp/heavy-lock/install-worktree-config <worktree>` before
     dispatch; each worktree gets its own target dir under
     `/Volumes/SSD_NX/tmp/cargo-target/`, deleted at cleanup.
-  - Before dispatch, run `scripts/check-issue-worktree.sh <worktree>` on the
-    worktree. Add `--commandmate <launcher> --worktree-id <id>` to also ask the
-    launcher for the worker skill. It applies to every Issue worktree,
-    including one created by hand without `--prepare-worktrees`. It prints one
+  - Before dispatch, run `scripts/prepare-issue-worktree.sh <worktree>
+    --worktree-id <id> --commandmate "<launcher>" --config-installer
+    <install-worktree-config>` to do the steps below in order (the worktree ID
+    and path check, cargo config, optional `--sync`, the Command Code pin, the
+    worker skill, then the check). It refuses the primary base worktree and a
+    worktree ID registered to another path, so a swapped ID or path changes
+    nothing. It is idempotent without `--sync`; a run with `--sync` always runs
+    sync. `--sync` needs the user's yes for that run (an approved dispatch
+    counts, harness section 2 and `CLAUDE.md`) because `commandmate sync`
+    affects every registered repository and resets every worktree's pin, so do
+    not run it while workers are active. `--dry-run` prints the plan without
+    changing anything. When it stops, fix the named item with
+    `scripts/check-issue-worktree.sh <worktree>` as described next and rerun.
+  - Running `scripts/check-issue-worktree.sh <worktree>` alone is read-only.
+    Add `--commandmate <launcher> --worktree-id <id>` to also ask the
+    launcher for the worker skill. `<launcher>` follows the same rule as
+    `prepare-issue-worktree.sh`: an executable file named by the whole value
+    (spaces allowed, and a bare name is run as `./<name>`) is one argument, and
+    anything else splits on whitespace as a command plus arguments
+    (`node <checkout>/bin/commandmate.js`). The prepare script also re-checks the
+    ID-to-path binding after `--sync`. It applies
+    to every Issue worktree, including one created by hand without
+    `--prepare-worktrees`. It prints one
     line per missing item and exits non-zero:
     - `cargo-config`: install it with `install-worktree-config <worktree>`, then
       confirm `<worktree>/.cargo/config.toml` exists and
@@ -380,3 +399,62 @@ pack use.
   face-value credits to 1.5x the reference arm, without dividing by 3.
 - TypeSafe Jev may classify request text (never code or file contents); the
   key is `JEV_API_KEY` in `.env` and is never printed (2026-10-30).
+<!-- commandmate-promote:begin op=b0f8f6d1-f26e-41ac-935e-1386ae4cc8d0 sha256=8e720e45b53b00e228fb44647aafddf254ee0ce8339e169ee34761498064876a -->
+<!-- commandmate-promote:op=b0f8f6d1-f26e-41ac-935e-1386ae4cc8d0; item=1160ce08-f19f-4997-8196-113bf0c05aea -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 1160ce08-f19f-4997-8196-113bf0c05aea v1・ブランチ: develop・差分の作成: 2026-12-02T15:27:22.213Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-02T15:25:48.416Z）
+
+決定（Agent の記録）:
+```
+codex が使用量の上限に当たったら、Rust のレビューは Claude（claude-5、judge ではない）が行う。Antigravity への依頼はユーザー経由
+```
+<!-- commandmate-promote:end op=b0f8f6d1-f26e-41ac-935e-1386ae4cc8d0 -->
+<!-- commandmate-promote:begin op=08cdde2a-9338-487d-a7df-56c0c531afdc sha256=86e760bb83869b5f18d893edefa2325227c93c19edbea186f5a2921ba80448f1 -->
+<!-- commandmate-promote:op=08cdde2a-9338-487d-a7df-56c0c531afdc; item=5f043ce9-8edf-45c8-97c3-95a8c06ca189 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 5f043ce9-8edf-45c8-97c3-95a8c06ca189 v1・ブランチ: develop・差分の作成: 2026-12-02T15:27:27.399Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-02T00:29:47.509Z）
+
+決定（Agent の記録）:
+```
+worker の Command Code が使えなくなったとき（上限・利用制限・繰り返すエラー）は、同じ worktree で worker を Claude Code に切り替えて続ける。契約・scope・verify・stop pattern は同じ
+```
+
+人が画面で確かめた引用（2026-12-02T15:27:27.296Z）:
+```
+Command Codeが利用出来なくなった場合はClaude Codeを使用するようにして下さい
+```
+<!-- commandmate-promote:end op=08cdde2a-9338-487d-a7df-56c0c531afdc -->
+<!-- commandmate-promote:begin op=dd81fc2c-eb96-4f47-91c9-fdc14a937574 sha256=1b636e833bf1917930c19c9eb94a7e22af8f826523f65bcbc64ce7a6b625e81f -->
+<!-- commandmate-promote:op=dd81fc2c-eb96-4f47-91c9-fdc14a937574; item=dd64796d-e66c-4435-9d6e-7e018d5115e8 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: dd64796d-e66c-4435-9d6e-7e018d5115e8 v1・ブランチ: develop・差分の作成: 2026-12-02T15:27:37.146Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-11-30T12:58:53.359Z）
+
+決定（Agent の記録）:
+```
+スループットの標準：文書の Issue のレビューは judge、Rust は codex（milestone 判定では文書も codex が見る）。危ない Rust の Issue は着手前に Antigravity（ユーザーが送る）で落とし穴を洗い出す
+```
+
+人が画面で確かめた引用（2026-12-02T15:27:37.058Z）:
+```
+1〜5 おすすめで
+```
+<!-- commandmate-promote:end op=dd81fc2c-eb96-4f47-91c9-fdc14a937574 -->
+<!-- commandmate-promote:begin op=bbd3c83c-a96c-4ecb-bae8-9ffb08eaffe8 sha256=b0a0cdef2e8b47523258cf3ffaea055c2adfe8268799ae47c6f245eb53fe1945 -->
+<!-- commandmate-promote:op=bbd3c83c-a96c-4ecb-bae8-9ffb08eaffe8; item=3ecbde1c-b48e-4a3e-9d3b-bb7d4be4ba03 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 3ecbde1c-b48e-4a3e-9d3b-bb7d4be4ba03 v1・ブランチ: develop・差分の作成: 2026-12-02T15:27:49.301Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-11-28T04:03:49.060Z）
+
+決定（Agent の記録）:
+```
+When codex stops on the OpenAI filter during a review: resend the same brief once; if it stops again, route the same brief to judge claude-4
+```
+
+人が画面で確かめた引用（2026-12-02T15:27:49.215Z）:
+```
+codex に 1 回だけ送り直し、だめなら judge（推奨）
+```
+<!-- commandmate-promote:end op=bbd3c83c-a96c-4ecb-bae8-9ffb08eaffe8 -->

@@ -622,6 +622,18 @@ pub struct Cli {
         help = "Set connect and whole-request timeouts for provider calls."
     )]
     pub chat_timeout_secs: Option<u64>,
+    // Issue #1236: kept out of the public flag count (like `--completion-contract-json`)
+    // so the advertised application-flag total and its bilingual references stay
+    // unchanged. `N` means "stop the step on the Nth occurrence of the same
+    // recoverable tool error"; the default is 3.
+    #[arg(
+        long,
+        hide = true,
+        value_parser = parse_positive_usize,
+        help_heading = "Planning and Verification",
+        help = "Stop a minimal-loop step on this occurrence of the same recoverable tool error."
+    )]
+    pub recoverable_tool_error_repeat_limit: Option<usize>,
     // Issue #1192: kept out of the public flag count (like `--completion-contract-json`)
     // so the advertised application-flag total, documented in the guide index, is
     // unchanged. The flags are real and documented in the CLI reference; they are
@@ -642,6 +654,13 @@ pub struct Cli {
         help = "Set the total wall-clock cap for streamed provider turns. Unset keeps `chat_timeout_secs` as the total even when the idle deadline is set."
     )]
     pub stream_total_timeout_secs: Option<u64>,
+    #[arg(
+        long,
+        hide = true,
+        help_heading = "Models and Providers",
+        help = "Set the per-stage wall-clock cap in seconds for a structured-stage run (default 900; a run without structured stages keeps one cap for the whole step)."
+    )]
+    pub step_wall_clock_cap_secs: Option<u64>,
     #[arg(
         long,
         default_value_t = 1,

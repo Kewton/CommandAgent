@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+#[cfg(test)]
+#[path = "../tests/support/hanging_fake.rs"]
+pub(crate) mod hanging_fake;
+
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_TIMEOUT_KILL_GRACE: Duration = Duration::from_millis(50);
 pub const USER_INTERRUPT_KILL_GRACE: Duration = Duration::from_secs(5);
@@ -1010,7 +1014,10 @@ mod tests {
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg("trap '' TERM; printf 'ready\\n'; while :; do :; done")
+            .arg(format!(
+                "trap '' TERM; printf 'ready\\n'; {}",
+                hanging_fake::spin()
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

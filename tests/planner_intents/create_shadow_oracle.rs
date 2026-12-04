@@ -7,13 +7,13 @@ use commandagent::verification_spec::{
 };
 use serde_json::{Value, json};
 
-const NEXTJS: &str = include_str!("fixtures/verification_spec_v0/create-nextjs-shadow.json");
+const NEXTJS: &str = include_str!("../fixtures/verification_spec_v0/create-nextjs-shadow.json");
 const NEXTJS_COVERAGE: &str =
-    include_str!("fixtures/verification_spec_v0/create-nextjs-shadow-coverage.json");
+    include_str!("../fixtures/verification_spec_v0/create-nextjs-shadow-coverage.json");
 const PYTHON_CLI: &str =
-    include_str!("fixtures/verification_spec_v0/create-python-cli-shadow.json");
+    include_str!("../fixtures/verification_spec_v0/create-python-cli-shadow.json");
 const PYTHON_CLI_COVERAGE: &str =
-    include_str!("fixtures/verification_spec_v0/create-python-cli-shadow-coverage.json");
+    include_str!("../fixtures/verification_spec_v0/create-python-cli-shadow-coverage.json");
 
 #[test]
 fn nextjs_gold_matrix_covers_copy_style_interaction_and_port_path() {

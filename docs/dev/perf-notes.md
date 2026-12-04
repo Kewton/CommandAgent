@@ -954,3 +954,115 @@ before and after the probe, and `git status --porcelain src/lib.rs` is empty.
 No gate, `RUSTFLAGS`, `[lints.*]` level, test count, or assertion was changed or
 removed. The plain `cargo build` / `cargo test` path without `sccache` stays
 zero-config; only this note and the informational wrapper report mention it.
+
+## Integration Test Consolidation into Domain Binaries (Issue #1204)
+
+Every top-level `tests/*.rs` file is its own link invocation. This change groups
+86 files that carry no per-file process state into five domain binaries under
+`tests/<group>/main.rs` (`mod <file>;`), so the same test cases link in five
+executables instead of 86. Every moved file is a `git mv` pure rename: the only
+content change is one more `../` on `include_str!`/`include_bytes!` paths whose
+target stayed put relative to the repository root (100% similarity on the rest,
+87-99% on those include-only files).
+
+### What moved
+
+| group | files |
+| --- | ---: |
+| `tests/bash_guard` | 25 |
+| `tests/cli_surface` | 23 |
+| `tests/planner_intents` | 20 |
+| `tests/providers` | 8 |
+| `tests/artifact_flow` | 10 |
+| **consolidated total** | **86** |
+
+Top-level `tests/*.rs` is 84 at this head (169 at the `da2a8a29` base; develop
+`d2d536fe` adds `tests/stage_wall_clock.rs`), so the integration test binaries
+excluding the feature-gated `gui_server` are 88 at this head versus 168 at the
+base (top-level targets plus the five group `main.rs` targets).
+
+The 84 retained top-level files are the CI/docs-referenced targets, every file named in
+`tests/test_isolation_guardrails.rs` `LIMITS`, the two golden recorders a corpus
+manifest names, `tests/budget_exhaustion_observation.rs` (a `src/` test includes
+its source by path), nine files with process-wide state outside the guardrail's
+R1-R4 rules (`os_sandbox::install`, `extension_profiles::register`/
+`extension_descriptors`, and the `install_scope(Some(...))` run-scope registry;
+`tests/issue117_extension_profiles.rs`, `tests/openrouter_reasoning_replay.rs`,
+and `tests/issue504_gui_redaction.rs` stay standalone for that reason),
+and the files a pure rename could not absorb. The last group is files that read
+their own source by repository-relative path (including the `issue673` token
+inventory that scans them, and the files it names), self-spawned `#[ignore]`
+children that select themselves by bare `--exact` name, and `adjudication_compat`
+with its crate-root-only `#![recursion_limit]`. Merging those unchanged would
+break a path or name or silently run zero children, so they stay standalone;
+isolation is strengthened, not weakened.
+
+### Zero test loss
+
+Measured on the same machine (macOS) on `da2a8a29` (before) and the pre-develop
+consolidation tip `a5c7e39c` (after):
+
+| measure | before `da2a8a29` | after `a5c7e39c` |
+| --- | ---: | ---: |
+| tests listed by `cargo test --all-targets -- --list` | 7,843 | 7,843 |
+| ignored tests (`--list --ignored`) | 68 | 68 |
+| `gui_server` tests (`--features gui --test gui_server -- --list`) | 87 | 87 |
+| unique leaf test names (binary/module prefix stripped) | 7,763 | 7,763 |
+| `#[test]` per moved file (86 files) | unchanged | unchanged |
+| assert lines across the 86 moved files | 2,292 | 2,292 |
+
+The leaf-name set is byte-identical before and after; every moved file is a
+`git mv` rename whose `#[test]` count and assert-line count are unchanged.
+
+At the current head (develop `d2d536fe` merged, the process-wide-state files kept
+standalone): 84 top-level `tests/*.rs`, 88 gui-excluded integration
+binaries, 7,873 test names, 68 ignored, 2,009 `#[test]`, and 8,860 assert lines —
+identical to `d2d536fe`.
+
+### Measured before/after (`with-cargo-slot`)
+
+Measured on the same machine through the machine's `with-cargo-slot` runner
+(under the heavy-lock cargo slots), with `jobs = 8`, `incremental = false`, and
+`rustflags = ["-D", "warnings"]`. Before is `da2a8a29`; after is `a5c7e39c`, the
+pre-develop consolidation tip (89 consolidated files, 84 gui-excluded binaries).
+The structural counts earlier in this section are current-head values; only this
+timing table is the `da2a8a29` ↔ `a5c7e39c` measurement. Each repetition used a fresh, dedicated target directory
+under this worktree's `target/` (one per clean run, so "clean" means no
+artifacts at all, dependencies included), created with `git archive` for the
+before tree. The load gate (`verify.lock` absent and load15 < 20) ran before
+every sub-run. Three repetitions per tree; the table gives medians. The only
+non-zero slot wait was before/repetition 2 (181 s), and it is subtracted from
+that repetition's reported clean time.
+
+| measure (median of 3) | before `da2a8a29` | after `a5c7e39c` |
+| --- | ---: | ---: |
+| integration test executables (`--all-targets`, no gui) | 168 | 84 |
+| clean `cargo test --all-targets --no-run` | 63 s | 58 s |
+| incremental `--no-run` | 1 s | 1 s |
+| full `cargo test --all-targets` execution | 826 s | 685 s |
+| target directory size | 5,979 MB | 4,469 MB |
+
+Per-repetition wall clocks (clean / incremental / execution, seconds):
+
+| tree | r1 | r2 | r3 |
+| --- | --- | --- | --- |
+| before | 63 / 1 / 930 | 61 (242 wall) / 1 / 817 | 65 / 2 / 826 |
+| after | 60 / 2 / 676 | 56 / 1 / 685 | 58 / 1 / 709 |
+
+Including the feature-gated `gui_server` target, the executable count was
+169 → 85 in that measurement. The clean time is dominated by compiling the ~165 dependency crates
+plus the library, which is why halving the test binaries moves it by only ~8%;
+the execution time and the per-checkout target size drop by ~17% and ~25%.
+
+### Gate probe
+
+A temporary, uncommitted probe added `let issue1204_unused = 1;` as the first
+statement of `pub fn run` in `src/lib.rs`. With the probe in place,
+`cargo fmt --all -- --check` still passed, and each of
+`RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings`,
+`RUSTFLAGS='-D warnings' cargo test --all-targets`, and `bash scripts/ci.sh`
+exited 101 with `error: unused variable: issue1204_unused`. `src/lib.rs` was
+restored byte-for-byte (SHA-256
+`b34c91ec92005c2adb0e0d8907177c535f5c946c56353a5657363f3dc23cee42`, identical
+before and after) and `git status --porcelain src/lib.rs` is empty. No probe
+change was committed.

@@ -5,6 +5,11 @@ use serde_json::Value;
 
 use crate::tools::registry::tool_error_kind;
 
+/// Issue #1236: refusals of a path outside the workspace are counted for the whole
+/// run, not just consecutively, because a model can reword the path to escape the
+/// per-error streak. The refusal itself is unchanged; only the stop is bounded.
+pub(super) const WORKSPACE_PATH_REJECTION_RUN_LIMIT: usize = 5;
+
 #[derive(Debug, Default)]
 pub(super) struct RecoverableToolErrorState {
     key: Option<String>,
@@ -12,6 +17,9 @@ pub(super) struct RecoverableToolErrorState {
     // This state lives for one run_session, like the existing repeat limit.
     // Unrelated successes and different paths cannot erase unresolved misses.
     missing_reads: BTreeMap<PathBuf, usize>,
+    // Issue #1236: cumulative, never reset by a success, so renaming the path
+    // cannot extend the run's allowance to escape the workspace.
+    workspace_path_rejections: usize,
 }
 
 impl RecoverableToolErrorState {
@@ -23,6 +31,11 @@ impl RecoverableToolErrorState {
         }
         if crate::tools::placeholder_path::is_placeholder_rejection(tool_name, err) {
             return 0;
+        }
+        if self.is_recoverable_workspace_path_rejection(err) {
+            // Counted for the whole run, so renaming the path cannot buy another
+            // allowance, and the identical-message streak below still applies.
+            self.workspace_path_rejections += 1;
         }
         let kind = tool_error_kind(err);
         let key = if let Some(access) = crate::tools::hidden_path::access_from_error(err) {
@@ -42,6 +55,24 @@ impl RecoverableToolErrorState {
             self.repeats = 1;
         }
         self.repeats
+    }
+
+    /// Issue #1236: whether this error is a workspace-escape refusal the loop may
+    /// hand back to the model. The refusal still happened and nothing was written.
+    pub(super) fn is_recoverable_workspace_path_rejection(&self, err: &anyhow::Error) -> bool {
+        crate::tools::path_guard::recoverable_workspace_path_rejection(err)
+    }
+
+    /// Issue #1236: how many workspace-escape refusals this run has accumulated.
+    #[cfg(test)]
+    pub(super) fn workspace_path_rejections(&self) -> usize {
+        self.workspace_path_rejections
+    }
+
+    /// Issue #1236: whether the run's cumulative escape allowance is used up. The
+    /// declared count is the allowance, so the refusal after it ends the step.
+    pub(super) fn workspace_path_rejection_limit_reached(&self) -> bool {
+        self.workspace_path_rejections > WORKSPACE_PATH_REJECTION_RUN_LIMIT
     }
 
     pub(super) fn reset(&mut self) {
@@ -123,5 +154,81 @@ mod tests {
             .execute("Read", &json!({"path":"a"}), &context)
             .unwrap_err();
         assert_eq!(state.record("Read", &missing), 1);
+    }
+
+    /// Issue #1236: an escape refusal accumulates for the whole run, so a
+    /// different path on every attempt cannot reset the count.
+    #[test]
+    fn workspace_path_rejections_accumulate_across_different_paths_and_successes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "ok").unwrap();
+        let context = ToolContext {
+            root: root.path().into(),
+            mode: ExecutionMode::Act,
+            auto_approve: true,
+            interactive_approval: false,
+            offline: false,
+            workspace_policy: WorkspacePolicy::NormalTask,
+            eval_events_path: None,
+            expected_paths: vec![],
+            protected_paths: vec![],
+        };
+        let registry = ToolRegistry::default();
+        let mut state = RecoverableToolErrorState::default();
+        for (index, path) in ["/tmp_check.py", "/tmp_other.py", "../escape.txt"]
+            .iter()
+            .enumerate()
+        {
+            let err = registry
+                .execute("Write", &json!({"path":path, "content":"no"}), &context)
+                .unwrap_err();
+            assert!(
+                state.is_recoverable_workspace_path_rejection(&err),
+                "{err:#}"
+            );
+            state.record("Write", &err);
+            assert_eq!(state.workspace_path_rejections(), index + 1);
+            // A success and the per-error streak reset do not touch the run total.
+            registry
+                .execute("Read", &json!({"path":"a.txt"}), &context)
+                .unwrap();
+            state.reset();
+            assert_eq!(state.workspace_path_rejections(), index + 1);
+        }
+        assert!(!state.workspace_path_rejection_limit_reached());
+        for _ in 0..WORKSPACE_PATH_REJECTION_RUN_LIMIT {
+            let err = anyhow::anyhow!("path escapes workspace; use workspace-relative paths");
+            state.record("Write", &err);
+        }
+        assert!(state.workspace_path_rejection_limit_reached());
+    }
+
+    /// Issue #1236: the symlink and NUL-byte refusals keep the safety side and are
+    /// never counted as recoverable, even though they share the confinement kind.
+    #[test]
+    fn symlink_and_nul_refusals_stay_hard_errors() {
+        let mut state = RecoverableToolErrorState::default();
+        for message in [
+            "symlink_write_blocked: refusing to write through f.txt",
+            "path contains NUL byte; use workspace-relative paths",
+            "path escapes workspace through existing component /w/link; use workspace-relative paths",
+        ] {
+            let err = anyhow::anyhow!("{message}");
+            assert!(
+                !state.is_recoverable_workspace_path_rejection(&err),
+                "{message}"
+            );
+            state.record("Write", &err);
+            assert_eq!(state.workspace_path_rejections(), 0, "{message}");
+        }
+    }
+
+    #[test]
+    fn the_default_stops_on_the_third_occurrence() {
+        assert_eq!(
+            crate::config::DEFAULT_RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT,
+            3,
+        );
+        assert_eq!(WORKSPACE_PATH_REJECTION_RUN_LIMIT, 5);
     }
 }

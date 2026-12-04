@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+#[path = "support/hanging_fake.rs"]
+mod hanging_fake;
+
 use commandagent::config::{Action, Config, PromptLayout, Provider};
 use commandagent::planner::step_plan::{PlanStep, StepPlan};
 use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan, render_ultra_plan};
@@ -76,8 +79,10 @@ const SECRET: &str = "Zq7synthREG955 first half\nsecond half Wx4synthREG955";
 /// (`checks`, one JSON line), the exit code (`exit`), and an optional
 /// `mode`: `nonce` or `digest` misbind the result, `hang` spins until the
 /// operator timeout, `tamper` changes a pinned tooling member mid-run.
-const ADAPTER_BODY: &str = r#"IFS= read -r envelope || :
-field() { value=${envelope#*\"$1\":\"}; printf '%s' "${value%%\"*}"; }
+fn adapter_body() -> String {
+    format!(
+        r#"IFS= read -r envelope || :
+field() {{ value=${{envelope#*\"$1\":\"}}; printf '%s' "${{value%%\"*}}"; }}
 request_id=$(field request_id)
 nonce=$(field nonce)
 workspace=$(field workspace)
@@ -86,7 +91,7 @@ sha=$(field sha256)
 printf '%s\n' "$request_id" >> "$1/calls"
 line=
 IFS= read -r line < "$workspace/$path" || :
-key=${line#state: }
+key=${{line#state: }}
 dir="$1/scenarios/$key"
 mode=normal
 code=1
@@ -97,12 +102,15 @@ if [ -f "$dir/checks" ]; then IFS= read -r checks < "$dir/checks" || :; fi
 case $mode in
   nonce) nonce=00000000-0000-7000-8000-000000000000 ;;
   digest) sha=0000000000000000000000000000000000000000000000000000000000000000 ;;
-  hang) while :; do :; done ;;
+  hang) {hang} ;;
   tamper) printf 'x' >> "$COMMANDAGENT_ADAPTER_TOOL_ROOT/aux.txt" ;;
 esac
-printf '{"protocol":"artifact-contract.result/v1","request_id":"%s","nonce":"%s","input_digests":[{"input_id":"terms","sha256":"%s"}],"checks":%s}\n' "$request_id" "$nonce" "$sha" "$checks"
+printf '{{"protocol":"artifact-contract.result/v1","request_id":"%s","nonce":"%s","input_digests":[{{"input_id":"terms","sha256":"%s"}}],"checks":%s}}\n' "$request_id" "$nonce" "$sha" "$checks"
 exit "$code"
-"#;
+"#,
+        hang = hanging_fake::spin()
+    )
+}
 
 struct Fixture {
     root: PathBuf,
@@ -124,7 +132,7 @@ fn fixture() -> &'static Fixture {
         for adapter in [GATE_A, GATE_B, GATE_T] {
             let tooling = root.join(format!("tooling-{adapter}"));
             std::fs::create_dir_all(&tooling).unwrap();
-            std::fs::write(tooling.join("gate.sh"), ADAPTER_BODY).unwrap();
+            std::fs::write(tooling.join("gate.sh"), adapter_body()).unwrap();
             std::fs::write(tooling.join("aux.txt"), "pinned\n").unwrap();
             let descriptor = json!({
                 "protocol": "artifact-contract.adapter/v1",

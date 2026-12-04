@@ -8,6 +8,58 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-04
+
+### Added
+
+- The step wall-clock cap is now applied per structured stage, at stage
+  boundaries and at every success exit, so one long stage cannot use up the
+  whole run. A resumed run restarts the stage clock from the saved ledger.
+  The cap can be set with the hidden `--step-wall-clock-cap-secs`, the
+  `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` environment variable or the preset key
+  `step_wall_clock_cap_secs` (default 900 s). Runs without structured stages
+  keep one cap for the whole step and behave as before. Cutting a provider,
+  verification or tool wait in the middle of a stage is left to #1226
+  (#1195).
+- Hidden flag `--recoverable-tool-error-repeat-limit N` (default 3) sets after
+  how many identical recoverable tool errors the run stops; `1` keeps the old
+  stop-on-first behavior (#1236).
+
+### Changed
+
+- Path errors the model can fix no longer end the run on their first
+  occurrence. `Read`, `Edit`, `Glob` and the `Bash` `cwd` argument on a path
+  that does not exist, or on a path outside the workspace, now return a tool
+  error with a hint and the loop continues. Paths outside the workspace are
+  still blocked before anything is read or written. The run stops with
+  `loop_stop(reason="recoverable_tool_error_repeated")` on the third identical
+  error, or after 5 refusals of paths outside the workspace in a run session.
+  Symlink writes, NUL bytes in a path and dangerous commands stay hard errors.
+  Events are only added; `--doctor --json` output is unchanged at defaults
+  (#1236).
+- A `union_no_match` schema refusal now tells the model which variants and
+  required keys the schema allows. The hint uses schema words only, is
+  bounded and truncated, and goes through the same fail-closed scrub as
+  `wrong_type`. The event reason, the session wire form and other refusals
+  are unchanged (#1234).
+- Development and tests:
+  - 86 integration test files grouped into five domain test binaries, with
+    no test lost (#1204).
+  - The flaky launch-watch test in `profile_tool_commit` fixed (#1186).
+  - Hanging test fakes bounded so they cannot outlive a killed test run
+    (#1232).
+  - A single-command Issue worktree bootstrap script (#1208).
+  No change to the shipped binary's behavior from these.
+
+### Fixed
+
+- `artifact_follow_through` no longer treats physics units, math expressions,
+  fenced or quoted paths, or paths only mentioned in prose as required
+  artifacts. A path is required when an explicit `Required final artifacts`
+  block lists it, when it comes with a create or output instruction, or when
+  it is listed under a heading that is such an instruction. Generic noun
+  headings such as `Relevant files:` do not start a required list (#1237).
+
 ## [0.1.7] - 2026-12-03
 
 ### Added

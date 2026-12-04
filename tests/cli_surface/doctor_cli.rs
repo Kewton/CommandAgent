@@ -263,7 +263,7 @@ fn doctor_lists_external_draft_profile_hash_and_cli_requires_its_extension_root(
     std::fs::write(
         profile_dir.join("manifest.toml"),
         include_str!(
-            "corpus/apps/issue117-draft-profile/extension-root/profiles/static-site/manifest.toml"
+            "../corpus/apps/issue117-draft-profile/extension-root/profiles/static-site/manifest.toml"
         ),
     )
     .unwrap();

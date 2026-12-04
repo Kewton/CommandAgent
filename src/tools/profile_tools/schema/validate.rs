@@ -63,6 +63,127 @@ pub(crate) struct TypeMismatch {
     pub(crate) got: JsonType,
 }
 
+/// The variants an `anyOf` allows, summarised from the compiled schema for a
+/// `union_no_match` violation (Issue #1234). Every word it holds is schema
+/// definition vocabulary — a declared key, a declared single-value `enum`, or a
+/// closed JSON type name — never an argument value. It lives in memory only and
+/// is never written to the refusal JSON, the wire, or the saved session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnionVariants {
+    pub(crate) branches: Vec<UnionBranch>,
+}
+
+/// One allowed variant of an `anyOf`, as the schema declares it (Issue #1234).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnionBranch {
+    /// An `object` whose first ascending declared discriminator (a required key
+    /// with a single-value `enum`) fixes one value. `required` holds the other
+    /// required keys, in declaration order.
+    Discriminated {
+        key: String,
+        value: String,
+        required: Vec<String>,
+    },
+    /// An `object` with required keys and no fixed discriminator value.
+    Required { keys: Vec<String> },
+    /// An `object` with no required keys: its declared keys, or none.
+    Keys { keys: Vec<String> },
+    /// A `scalar` or `array`, named by a closed type (`string`, `array<object>`).
+    Type(String),
+    /// A nested `anyOf` deeper than the one expansion the summary makes.
+    NestedUnion,
+    /// A nested `anyOf` expanded one level (depth = 1).
+    Union { branches: Vec<UnionBranch> },
+}
+
+/// The allowed variants of this `anyOf`. A branch that is itself an `anyOf` is
+/// expanded one level; a deeper one becomes [`UnionBranch::NestedUnion`].
+fn union_variants(branches: &[Node]) -> UnionVariants {
+    UnionVariants {
+        branches: branches
+            .iter()
+            .map(|branch| union_branch(branch, 0))
+            .collect(),
+    }
+}
+
+fn union_branch(node: &Node, depth: usize) -> UnionBranch {
+    match node {
+        Node::AnyOf(branches) if depth == 0 => UnionBranch::Union {
+            branches: branches
+                .iter()
+                .map(|branch| union_branch(branch, 1))
+                .collect(),
+        },
+        Node::AnyOf(_) => UnionBranch::NestedUnion,
+        Node::Object {
+            properties,
+            required,
+        } => {
+            if let Some((key, value)) = discriminator(properties, required) {
+                UnionBranch::Discriminated {
+                    required: required
+                        .iter()
+                        .filter(|name| **name != key)
+                        .cloned()
+                        .collect(),
+                    key,
+                    value,
+                }
+            } else if !required.is_empty() {
+                UnionBranch::Required {
+                    keys: required.clone(),
+                }
+            } else {
+                UnionBranch::Keys {
+                    keys: properties.keys().cloned().collect(),
+                }
+            }
+        }
+        Node::Array { items, .. } => UnionBranch::Type(format!("array<{}>", type_name(items))),
+        Node::Scalar { kind, .. } => UnionBranch::Type(scalar_type(*kind).label().to_string()),
+    }
+}
+
+/// The first declared property, in ascending name order, that is required and
+/// holds exactly one `enum` value. One value is how this subset fixes a
+/// discriminator (there is no `const`).
+fn discriminator(
+    properties: &std::collections::BTreeMap<String, Node>,
+    required: &[String],
+) -> Option<(String, String)> {
+    properties.iter().find_map(|(name, node)| {
+        let Node::Scalar {
+            enum_values: Some(values),
+            ..
+        } = node
+        else {
+            return None;
+        };
+        if !required.contains(name) {
+            return None;
+        }
+        let [value] = values.as_slice() else {
+            return None;
+        };
+        let value = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        Some((name.clone(), value))
+    })
+}
+
+/// The closed type name of a node, for an `array<...>` summary.
+fn type_name(node: &Node) -> &'static str {
+    match node {
+        Node::Object { .. } => "object",
+        Node::Array { .. } => "array",
+        Node::AnyOf(_) => "union",
+        Node::Scalar { kind, .. } => scalar_type(*kind).label(),
+    }
+}
+
 /// One reason an argument was refused. A path can hold a key the model sent, so
 /// it is bounded data and is never read as an instruction. A size refusal also
 /// carries the limit and the measured value (Issue #1087). A `wrong_type`
@@ -74,6 +195,9 @@ pub(crate) struct Violation {
     pub(crate) detail: Option<SizeDetail>,
     /// The expected and measured types, for a `wrong_type` violation only.
     pub(crate) types: Option<TypeMismatch>,
+    /// The allowed variants, for a `union_no_match` violation only (Issue #1234).
+    /// Memory only: never the refusal JSON, the wire, or the saved session.
+    pub(crate) union: Option<UnionVariants>,
     /// The path was longer than the bound, so only its prefix is kept and the
     /// rest is no longer known (Issue #1129 review).
     pub(crate) path_truncated: bool,
@@ -86,6 +210,7 @@ impl Violation {
             code,
             detail: None,
             types: None,
+            union: None,
             path_truncated: false,
         }
     }
@@ -96,6 +221,7 @@ impl Violation {
             code,
             detail: Some(detail),
             types: None,
+            union: None,
             path_truncated: false,
         }
     }
@@ -206,7 +332,7 @@ fn walk(node: &Node, value: &Value, path: &str, out: &mut Vec<Violation>) {
                 trial.is_empty()
             });
             if !matched {
-                push(out, path, "union_no_match");
+                push_union(out, path, union_variants(branches));
             }
         }
         Node::Scalar {
@@ -295,14 +421,22 @@ fn push_wrong_type(out: &mut Vec<Violation>, path: &str, expected: JsonType, got
     );
 }
 
-fn push_with(
-    out: &mut Vec<Violation>,
+/// A `union_no_match` violation also carries the allowed variants, from the
+/// compiled schema alone, so the feedback can name them (Issue #1234).
+fn push_union(out: &mut Vec<Violation>, path: &str, union: UnionVariants) {
+    if let Some(violation) = push_with(out, path, "union_no_match", None) {
+        violation.union = Some(union);
+    }
+}
+
+fn push_with<'a>(
+    out: &'a mut Vec<Violation>,
     path: &str,
     code: &'static str,
     types: Option<TypeMismatch>,
-) {
+) -> Option<&'a mut Violation> {
     if out.len() >= MAX_DIAGNOSTICS {
-        return;
+        return None;
     }
     let path = if path.is_empty() { "/" } else { path };
     // The path holds keys the model sent. Scrub the whole value before the bound,
@@ -316,6 +450,7 @@ fn push_with(
     // the prefix (Issue #1129 review).
     violation.path_truncated = scrubbed.len() > MAX_PATH_BYTES;
     out.push(violation);
+    out.last_mut()
 }
 
 fn truncate(path: &str) -> &str {
@@ -336,6 +471,15 @@ pub(crate) fn diagnostic(stage: &str, violations: &[Violation]) -> RefusalDiagno
         violations
             .iter()
             .map(|violation| {
+                if violation.union.is_some() {
+                    return RefusalViolation::with_union(
+                        violation.code,
+                        violation.path.clone(),
+                        violation.detail.map(MeasuredSize::from_detail),
+                        violation.path_truncated,
+                        violation.union.clone(),
+                    );
+                }
                 RefusalViolation::with_types(
                     violation.code,
                     violation.path.clone(),
@@ -476,13 +620,15 @@ pub(crate) fn sanitized(
             .violations
             .iter()
             .map(|violation| {
-                RefusalViolation::with_types(
+                let mut copy = RefusalViolation::with_types(
                     &violation.code,
                     safe_path(violation, scrub_path),
                     violation.size,
                     false,
                     violation.types,
-                )
+                );
+                copy.union = violation.union.clone();
+                copy
             })
             .collect(),
     )
@@ -836,5 +982,135 @@ mod tests {
             json!({"path": "/mode", "code": "enum_mismatch"})
         );
         assert!(rendered["violations"][0].get("detail").is_none());
+    }
+
+    /// Issue #1234: a `union_no_match` names each path's allowed variants from the
+    /// schema alone. A discriminated object, a plain required object, a typeless
+    /// `anyOf` and a nested `anyOf` are all summarised, and every refusal JSON and
+    /// wire keeps today's bytes.
+    #[test]
+    fn a_union_no_match_carries_the_allowed_variants_in_memory_only() {
+        use super::UnionBranch;
+
+        let schema = schema(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "target": {"anyOf": [
+                    {"type": "object", "additionalProperties": false,
+                     "required": ["kind", "host"],
+                     "properties": {
+                         "kind": {"type": "string", "enum": ["ssh"]},
+                         "host": {"type": "string"},
+                     }},
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "object", "additionalProperties": false,
+                     "properties": {}}},
+                ]},
+                "plain": {"anyOf": [
+                    {"type": "object", "additionalProperties": false,
+                     "required": ["a", "c"], "properties": {"a": {"type": "string"}, "c": {"type": "string"}}},
+                    {"type": "object", "additionalProperties": false,
+                     "properties": {"b": {"type": "string"}}},
+                ]},
+                "nested": {"anyOf": [
+                    {"anyOf": [{"type": "integer"}, {"type": "object", "additionalProperties": false, "properties": {}}]},
+                ]},
+            },
+        }));
+        let refused = |value: Value, path: &str| {
+            validate(&schema, &value)
+                .unwrap_err()
+                .into_iter()
+                .find(|violation| violation.code == "union_no_match" && violation.path == path)
+                .unwrap_or_else(|| panic!("a union_no_match at {path}"))
+        };
+
+        let discriminated = refused(json!({"target": 1, "plain": 1, "nested": 1}), "/target");
+        assert_eq!(discriminated.path, "/target");
+        let union = discriminated.union.clone().expect("variants");
+        assert_eq!(
+            union.branches,
+            vec![
+                UnionBranch::Discriminated {
+                    key: "kind".to_string(),
+                    value: "ssh".to_string(),
+                    required: vec!["host".to_string()],
+                },
+                UnionBranch::Type("string".to_string()),
+                UnionBranch::Type("array<object>".to_string()),
+            ]
+        );
+
+        let plain = refused(json!({"target": "h", "plain": 1, "nested": 1}), "/plain");
+        assert_eq!(
+            plain.union.unwrap().branches,
+            vec![
+                UnionBranch::Required {
+                    keys: vec!["a".to_string(), "c".to_string()],
+                },
+                UnionBranch::Keys {
+                    keys: vec!["b".to_string()],
+                },
+            ]
+        );
+
+        let nested = refused(
+            json!({"target": "h", "plain": {"a": "x", "c": "y"}, "nested": true}),
+            "/nested",
+        );
+        assert_eq!(
+            nested.union.unwrap().branches,
+            vec![UnionBranch::Union {
+                branches: vec![
+                    UnionBranch::Type("integer".to_string()),
+                    UnionBranch::Keys { keys: Vec::new() },
+                ],
+            }]
+        );
+
+        // The refusal JSON and the wire keep today's bytes: the variants are memory only.
+        let rendered = diagnostic("received_native", std::slice::from_ref(&discriminated)).render();
+        assert_eq!(
+            rendered,
+            r#"{"stage":"received_native","violations":[{"code":"union_no_match","path":"/target"}]}"#
+        );
+        assert!(!rendered.contains("ssh") && !rendered.contains("kind"));
+        let diagnostic = diagnostic("received_native", &[discriminated]);
+        let wire = serde_json::to_string(&diagnostic.violations[0]).unwrap();
+        assert_eq!(wire, r#"["union_no_match","/target",null,false]"#);
+        assert!(diagnostic.violations[0].union.is_some());
+    }
+
+    /// Issue #1234: a nested `anyOf` deeper than one expansion becomes
+    /// `nested_union`, so the summary stops rather than recursing without a bound.
+    #[test]
+    fn a_deeply_nested_any_of_stops_at_one_expansion() {
+        use super::{UnionBranch, union_branch};
+
+        let schema = schema(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "deep": {"anyOf": [
+                    {"anyOf": [
+                        {"anyOf": [{"type": "string"}]},
+                    ]},
+                ]},
+            },
+        }));
+        let root = schema.root();
+        let super::super::admission::Node::Object { properties, .. } = root else {
+            panic!("the root is an object");
+        };
+        let Some(super::super::admission::Node::AnyOf(branches)) = properties.get("deep") else {
+            panic!("deep is an anyOf");
+        };
+        assert_eq!(
+            union_branch(&branches[0], 0),
+            UnionBranch::Union {
+                branches: vec![UnionBranch::NestedUnion],
+            }
+        );
     }
 }

@@ -16,9 +16,11 @@ use serde_json::{Value, json};
 
 const MAX_BYTES: usize = 24_000;
 const NOTICE: &str = "[commandagent: read result truncated in history at 24000 bytes]";
-const NOTES_TS: &str = include_str!("corpus/apps/read-history-detail/fixtures/notes.ts");
-const GAME_LOGIC_TS: &str = include_str!("corpus/apps/read-history-detail/fixtures/game-logic.ts");
-const REQUESTS_JSON: &str = include_str!("corpus/apps/read-history-detail/fixtures/requests.json");
+const NOTES_TS: &str = include_str!("../corpus/apps/read-history-detail/fixtures/notes.ts");
+const GAME_LOGIC_TS: &str =
+    include_str!("../corpus/apps/read-history-detail/fixtures/game-logic.ts");
+const REQUESTS_JSON: &str =
+    include_str!("../corpus/apps/read-history-detail/fixtures/requests.json");
 
 /// Clears the thread-local redaction scope even when an assertion fails.
 struct ScopeGuard;

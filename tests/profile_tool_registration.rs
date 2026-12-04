@@ -1463,7 +1463,10 @@ fn a_declaration_cannot_widen_the_existing_tool_rules() {
     );
     assert!(!root.join("bash-ran").exists());
 
-    // Leaving the workspace stays the fatal error it already is.
+    // Leaving the workspace is still refused: nothing is written outside, and the
+    // declaration cannot widen that rule. Issue #1236 changed only the aftermath -
+    // the refusal goes back to the model and the run continues, so the step can
+    // put the file inside the workspace instead of the run dying on turn one.
     let holder = tempfile::tempdir().unwrap();
     let nested = std::fs::canonicalize(holder.path()).unwrap().join("ws");
     std::fs::create_dir(&nested).unwrap();
@@ -1472,11 +1475,116 @@ fn a_declaration_cannot_widen_the_existing_tool_rules() {
             "Write",
             json!({"path": "../outside.txt", "content": "no"}),
         )]),
-        final_text("never"),
+        reply(vec![(
+            "Write",
+            json!({"path": "inside.txt", "content": "ok"}),
+        )]),
+        final_text("done"),
     ]);
-    let error = run(&nested, "tool-keeps-write", &mut escaping).unwrap_err();
-    assert!(error.contains("path may not contain .."), "{error}");
+    let final_text = run(&nested, "tool-keeps-write", &mut escaping).unwrap();
+    assert_eq!(final_text, "done");
     assert!(!holder.path().join("outside.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(nested.join("inside.txt")).unwrap(),
+        "ok"
+    );
+    let recorded = events(&nested);
+    let refused = events_named(&recorded, "tool_validation_error");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["error_kind"], "path_confinement_error");
+    assert_eq!(refused[0]["repeat_count"], 1);
+    let requests = escaping.requests.lock().unwrap();
+    let feedback = requests[1]["messages"].as_str().unwrap();
+    assert!(feedback.contains("path may not contain .."), "{feedback}");
+    drop(requests);
+    clear_selection();
+}
+
+/// Issue #1236 condition 3: the run does not continue for ever. The limit stops the
+/// step with `recoverable_tool_error_repeated`, and nothing is ever created outside.
+#[test]
+fn a_repeated_escape_write_stops_at_the_run_limit_and_writes_nothing_outside() {
+    let _guard = lock();
+    clear_selection();
+    extension();
+    // The same spelling repeated: the identical-error limit (third occurrence)
+    // ends the step before the run total can.
+    let holder = tempfile::tempdir().unwrap();
+    let nested = std::fs::canonicalize(holder.path()).unwrap().join("ws");
+    std::fs::create_dir(&nested).unwrap();
+    let mut replies = vec![
+        reply(vec![(
+            "Write",
+            json!({"path": "../outside.txt", "content": "no"}),
+        )]);
+        8
+    ];
+    replies.push(final_text("unreachable"));
+    let mut escaping = ScriptedClient::new(replies);
+    let error = run(&nested, "tool-keeps-write", &mut escaping).unwrap_err();
+
+    assert!(error.contains("recoverable tool error repeated"), "{error}");
+    assert!(!holder.path().join("outside.txt").exists());
+    // Nothing escaped into the parent; the workspace holds only the run's own
+    // events file, never the refused `Write` target.
+    let escaped: Vec<_> = std::fs::read_dir(holder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(escaped, vec![std::ffi::OsString::from("ws")], "{escaped:?}");
+    let mut left = std::fs::read_dir(&nested)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    left.sort();
+    assert_eq!(left, vec!["events.jsonl".to_string()], "{left:?}");
+    let recorded = events(&nested);
+    let stops = events_named(&recorded, "loop_stop");
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["reason"], "recoverable_tool_error_repeated");
+    assert_eq!(stops[0]["error_kind"], "path_confinement_error");
+    // The identical-error limit is 3, so the third refusal ends the step.
+    let refused = events_named(&recorded, "tool_validation_error");
+    assert_eq!(refused.len(), 3, "{refused:?}");
+
+    // A different spelling on every turn cannot reset that streak. The two shapes
+    // below produce different refusal texts ("path escapes workspace" and "path may
+    // not contain .."), so the identical-error limit never fires and the run's
+    // cumulative escape allowance (5) is what ends the step.
+    let holder = tempfile::tempdir().unwrap();
+    let nested = std::fs::canonicalize(holder.path()).unwrap().join("ws");
+    std::fs::create_dir(&nested).unwrap();
+    let mut replies = (0..8)
+        .map(|index| {
+            let path = if index % 2 == 0 {
+                format!("/tmp_check_{index}.py")
+            } else {
+                format!("nested/../../escape_{index}.txt")
+            };
+            reply(vec![("Write", json!({"path": path, "content": "no"}))])
+        })
+        .collect::<Vec<_>>();
+    replies.push(final_text("unreachable"));
+    let mut renamed = ScriptedClient::new(replies);
+    let error = run(&nested, "tool-keeps-write", &mut renamed).unwrap_err();
+
+    assert!(error.contains("recoverable tool error repeated"), "{error}");
+    let escaped: Vec<_> = std::fs::read_dir(holder.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(escaped, vec![std::ffi::OsString::from("ws")], "{escaped:?}");
+    let recorded = events(&nested);
+    let stops = events_named(&recorded, "loop_stop");
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0]["reason"], "recoverable_tool_error_repeated");
+    // Five refusals are allowed for the run; the sixth is the one that stops it.
+    let refused = events_named(&recorded, "tool_validation_error");
+    assert_eq!(refused.len(), 6, "{refused:?}");
+    for entry in std::fs::read_dir(&nested).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert_eq!(name, std::ffi::OsString::from("events.jsonl"), "{name:?}");
+    }
     clear_selection();
 }
 
