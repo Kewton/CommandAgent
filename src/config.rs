@@ -540,12 +540,6 @@ struct PresetConfig {
 #[derive(Debug, Clone, Default)]
 struct ConfigFile {
     presets: HashMap<String, PresetConfig>,
-    extension_root: Option<Sourced<String>>,
-    narration: Option<Sourced<NarrationMode>>,
-    footer: Option<Sourced<FooterMode>>,
-    stream: Option<Sourced<bool>>,
-    prompt_layout: Option<Sourced<PromptLayout>>,
-    plan_preset: Option<Sourced<PlanPreset>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -667,10 +661,10 @@ impl Config {
         validation::validate_config_files(&workspace_root)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
         let preset = load_named_preset(&workspace_root, cli.preset.as_deref())?;
-        let extension_root = cli
-            .extension_root
-            .clone()
-            .or(configured_extension_root(&workspace_root)?);
+        let extension_root = match cli.extension_root.clone() {
+            Some(root) => Some(root),
+            None => configured_extension_root(&workspace_root)?,
+        };
         if let Some(extension_root) = extension_root.as_deref() {
             crate::planner::extension_profiles::register(extension_root).with_context(|| {
                 format!(
@@ -732,72 +726,90 @@ impl Config {
         };
         let num_predict = num_predict::resolve(&cli, &preset);
         let step_wall_clock_cap = preset_keys::resolve_step_wall_clock_cap(&cli, &preset);
-        let prompt_layout = cli
-            .prompt_layout
-            .map(|value| sourced(PromptLayout::from(value), "flag"))
-            .or_else(|| {
-                preset
-                    .as_ref()
-                    .and_then(|preset| preset.prompt_layout.clone())
-            })
-            .or_else(|| config_file_prompt_layout(&workspace_root))
-            .unwrap_or_else(|| sourced(PromptLayout::Legacy, "default"));
-        let plan_preset = cli
-            .plan_preset
-            .map(|value| sourced(PlanPreset::from(value), "flag"))
-            .or_else(|| {
-                preset
-                    .as_ref()
-                    .and_then(|preset| preset.plan_preset.clone())
-            })
-            .or_else(|| config_file_plan_preset(&workspace_root))
-            .or_else(|| {
-                let declared_profile = cli.profile.as_deref().or_else(|| {
+        let prompt_layout = resolve_from_config_file(
+            cli.prompt_layout
+                .map(|value| sourced(PromptLayout::from(value), "flag"))
+                .or_else(|| {
                     preset
                         .as_ref()
-                        .and_then(|preset| preset.profile.as_ref())
-                        .map(|profile| profile.value.as_str())
-                });
-                resolve_profile_runtime(declared_profile.unwrap_or("generic"))
-                    .default_plan_preset(cli.intent.map(IntentId::from))
-                    .map(|(preset, source)| sourced(preset, source))
-            })
-            .unwrap_or_else(|| default_plan_preset_for_planner(&planner_model.value));
+                        .and_then(|preset| preset.prompt_layout.clone())
+                }),
+            &workspace_root,
+            "prompt_layout",
+            parse_prompt_layout_value,
+            legacy_config_file_prompt_layout,
+        )?
+        .unwrap_or_else(|| sourced(PromptLayout::Legacy, "default"));
+        let plan_preset = resolve_from_config_file(
+            cli.plan_preset
+                .map(|value| sourced(PlanPreset::from(value), "flag"))
+                .or_else(|| {
+                    preset
+                        .as_ref()
+                        .and_then(|preset| preset.plan_preset.clone())
+                }),
+            &workspace_root,
+            "plan_preset",
+            parse_plan_preset_value,
+            legacy_config_file_plan_preset,
+        )?
+        .or_else(|| {
+            let declared_profile = cli.profile.as_deref().or_else(|| {
+                preset
+                    .as_ref()
+                    .and_then(|preset| preset.profile.as_ref())
+                    .map(|profile| profile.value.as_str())
+            });
+            resolve_profile_runtime(declared_profile.unwrap_or("generic"))
+                .default_plan_preset(cli.intent.map(IntentId::from))
+                .map(|(preset, source)| sourced(preset, source))
+        })
+        .unwrap_or_else(|| default_plan_preset_for_planner(&planner_model.value));
         let state_dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
         let action = action_from_cli(&cli)?;
         let eval_events_path = crate::eval_events::path_from_env_or_default(&workspace_root);
-        let narration = if cli.quiet {
-            sourced(NarrationMode::Quiet, "flag")
-        } else {
-            preset
-                .as_ref()
-                .and_then(|preset| preset.narration.clone())
-                .or_else(|| config_file_narration(&workspace_root))
-                .unwrap_or_else(|| sourced(NarrationMode::Normal, "default"))
-        };
-        let footer = if cli.no_footer {
-            sourced(FooterMode::Off, "flag")
-        } else if let Some(footer) = cli.footer {
-            sourced(FooterMode::from(footer), "flag")
-        } else {
-            preset
-                .as_ref()
-                .and_then(|preset| preset.footer.clone())
-                .or_else(|| config_file_footer(&workspace_root))
-                .unwrap_or_else(|| sourced(FooterMode::On, "default"))
-        };
-        let stream = cli
-            .stream
-            .map(|value| sourced(stream_arg_enabled(value), "flag"))
-            .or_else(|| preset.as_ref().and_then(|preset| preset.stream.clone()))
-            .or_else(|| config_file_stream(&workspace_root))
-            .unwrap_or_else(|| {
-                if matches!(action, Action::Repl) {
-                    sourced(true, "default:repl")
-                } else {
-                    sourced(false, "default:non_interactive")
-                }
-            });
+        let narration = resolve_from_config_file(
+            if cli.quiet {
+                Some(sourced(NarrationMode::Quiet, "flag"))
+            } else {
+                preset.as_ref().and_then(|preset| preset.narration.clone())
+            },
+            &workspace_root,
+            "narration",
+            parse_narration_value,
+            legacy_config_file_narration,
+        )?
+        .unwrap_or_else(|| sourced(NarrationMode::Normal, "default"));
+        let footer = resolve_from_config_file(
+            if cli.no_footer {
+                Some(sourced(FooterMode::Off, "flag"))
+            } else if let Some(footer) = cli.footer {
+                Some(sourced(FooterMode::from(footer), "flag"))
+            } else {
+                preset.as_ref().and_then(|preset| preset.footer.clone())
+            },
+            &workspace_root,
+            "footer",
+            parse_footer_value,
+            legacy_config_file_footer,
+        )?
+        .unwrap_or_else(|| sourced(FooterMode::On, "default"));
+        let stream = resolve_from_config_file(
+            cli.stream
+                .map(|value| sourced(stream_arg_enabled(value), "flag"))
+                .or_else(|| preset.as_ref().and_then(|preset| preset.stream.clone())),
+            &workspace_root,
+            "stream",
+            parse_stream_value,
+            legacy_config_file_stream,
+        )?
+        .unwrap_or_else(|| {
+            if matches!(action, Action::Repl) {
+                sourced(true, "default:repl")
+            } else {
+                sourced(false, "default:non_interactive")
+            }
+        });
         let profile_from_preset = preset.as_ref().and_then(|preset| preset.profile.clone());
         let profile_explicit = cli.profile.is_some() || profile_from_preset.is_some();
         let profile_inference = if profile_explicit {
@@ -1010,59 +1022,67 @@ fn planner_model_tier(model: &str) -> PlannerModelTier {
         .unwrap_or(PlannerModelTier::Other)
 }
 
-fn config_file_narration(root: &Path) -> Option<Sourced<NarrationMode>> {
+fn read_top_level_key<T>(
+    root: &Path,
+    target_key: &str,
+    parse: impl Fn(&Path, usize, &str, &str) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<Sourced<T>>> {
     for path in config_paths(root) {
-        if let Ok(Some(file)) = parse_config_file_if_present(&path, None)
-            && let Some(narration) = file.narration
-        {
-            return Some(narration);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        if let Err(error) = text.parse::<toml::Table>() {
+            bail!(
+                "{}",
+                validation::invalid_toml_location(&path, &text, &error)
+            );
+        }
+        for (index, raw_line) in text.lines().enumerate() {
+            let line_no = index + 1;
+            toml_comment::reject_uninterpretable(&path, line_no, raw_line)?;
+            let line = strip_toml_comment(raw_line).trim();
+            if line.starts_with('[') {
+                break;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() == target_key {
+                let parsed = parse(&path, line_no, target_key, value.trim())?;
+                return Ok(Some(sourced(parsed, config_file_source(&path))));
+            }
         }
     }
-    legacy_config_file_narration(root)
+    Ok(None)
 }
 
-fn config_file_footer(root: &Path) -> Option<Sourced<FooterMode>> {
-    for path in config_paths(root) {
-        if let Ok(Some(file)) = parse_config_file_if_present(&path, None)
-            && let Some(footer) = file.footer
-        {
-            return Some(footer);
-        }
+fn config_file_field<T>(
+    root: &Path,
+    key: &str,
+    parse: impl Fn(&Path, usize, &str, &str) -> anyhow::Result<T>,
+    legacy: impl Fn(&Path) -> Option<Sourced<T>>,
+) -> anyhow::Result<Option<Sourced<T>>> {
+    match read_top_level_key(root, key, parse)? {
+        Some(value) => Ok(Some(value)),
+        None => Ok(legacy(root)),
     }
-    legacy_config_file_footer(root)
 }
 
-fn config_file_stream(root: &Path) -> Option<Sourced<bool>> {
-    for path in config_paths(root) {
-        if let Ok(Some(file)) = parse_config_file_if_present(&path, None)
-            && let Some(stream) = file.stream
-        {
-            return Some(stream);
-        }
+fn resolve_from_config_file<T>(
+    primary: Option<Sourced<T>>,
+    root: &Path,
+    key: &str,
+    parse: impl Fn(&Path, usize, &str, &str) -> anyhow::Result<T>,
+    legacy: impl Fn(&Path) -> Option<Sourced<T>>,
+) -> anyhow::Result<Option<Sourced<T>>> {
+    match primary {
+        Some(value) => Ok(Some(value)),
+        None => config_file_field(root, key, parse, legacy),
     }
-    legacy_config_file_stream(root)
-}
-
-fn config_file_prompt_layout(root: &Path) -> Option<Sourced<PromptLayout>> {
-    for path in config_paths(root) {
-        if let Ok(Some(file)) = parse_config_file_if_present(&path, None)
-            && let Some(prompt_layout) = file.prompt_layout
-        {
-            return Some(prompt_layout);
-        }
-    }
-    legacy_config_file_prompt_layout(root)
-}
-
-fn config_file_plan_preset(root: &Path) -> Option<Sourced<PlanPreset>> {
-    for path in config_paths(root) {
-        if let Ok(Some(file)) = parse_config_file_if_present(&path, None)
-            && let Some(plan_preset) = file.plan_preset
-        {
-            return Some(plan_preset);
-        }
-    }
-    legacy_config_file_plan_preset(root)
 }
 
 fn legacy_config_file_narration(root: &Path) -> Option<Sourced<NarrationMode>> {
@@ -1249,7 +1269,7 @@ fn parse_config_file(
         let key = key.trim();
         let value = value.trim();
         match &section {
-            ConfigSection::Top => parse_top_level_key(path, line_no, key, value, &mut file)?,
+            ConfigSection::Top => parse_top_level_key(path, line_no, key, value)?,
             ConfigSection::Preset(name) => {
                 let source = format!("preset:{name}");
                 let preset = file.presets.entry(name.clone()).or_default();
@@ -1277,59 +1297,17 @@ enum ConfigSection {
     Other,
 }
 
-fn parse_top_level_key(
-    path: &Path,
-    line_no: usize,
-    key: &str,
-    value: &str,
-    file: &mut ConfigFile,
-) -> anyhow::Result<()> {
+fn parse_top_level_key(path: &Path, line_no: usize, key: &str, value: &str) -> anyhow::Result<()> {
     if !SUPPORTED_TOP_LEVEL_KEYS.contains(&key) {
         bail!("{}:{} unknown config key '{key}'", path.display(), line_no);
     }
     match key {
-        "extension_root" => {
-            file.extension_root = Some(sourced(
-                parse_string_value(path, line_no, key, value)?,
-                config_file_source(path),
-            ));
-            Ok(())
-        }
-        "narration" => {
-            file.narration = Some(sourced(
-                parse_narration_value(path, line_no, key, value)?,
-                config_file_source(path),
-            ));
-            Ok(())
-        }
-        "footer" => {
-            file.footer = Some(sourced(
-                parse_footer_value(path, line_no, key, value)?,
-                config_file_source(path),
-            ));
-            Ok(())
-        }
-        "stream" => {
-            file.stream = Some(sourced(
-                parse_stream_value(path, line_no, key, value)?,
-                config_file_source(path),
-            ));
-            Ok(())
-        }
-        "prompt_layout" => {
-            file.prompt_layout = Some(sourced(
-                parse_prompt_layout_value(path, line_no, key, value)?,
-                config_file_source(path),
-            ));
-            Ok(())
-        }
-        "plan_preset" => {
-            file.plan_preset = Some(sourced(
-                parse_plan_preset_value(path, line_no, key, value)?,
-                config_file_source(path),
-            ));
-            Ok(())
-        }
+        "extension_root" => parse_string_value(path, line_no, key, value).map(drop),
+        "narration" => parse_narration_value(path, line_no, key, value).map(drop),
+        "footer" => parse_footer_value(path, line_no, key, value).map(drop),
+        "stream" => parse_stream_value(path, line_no, key, value).map(drop),
+        "prompt_layout" => parse_prompt_layout_value(path, line_no, key, value).map(drop),
+        "plan_preset" => parse_plan_preset_value(path, line_no, key, value).map(drop),
         _ => crate::minimal_loop::request_pattern::check_config_value(path, line_no, key, value),
     }
 }
@@ -1366,19 +1344,15 @@ pub(crate) fn preset_names(root: &Path) -> Vec<String> {
 }
 
 pub(crate) fn configured_extension_root(root: &Path) -> anyhow::Result<Option<PathBuf>> {
-    for path in config_paths(root) {
-        if let Ok(Some(file)) = parse_config_file_if_present(&path, None)
-            && let Some(value) = file.extension_root
-        {
-            let configured = PathBuf::from(value.value);
-            return Ok(Some(if configured.is_absolute() {
-                configured
-            } else {
-                root.join(configured)
-            }));
-        }
-    }
-    Ok(None)
+    let Some(value) = read_top_level_key(root, "extension_root", parse_string_value)? else {
+        return Ok(None);
+    };
+    let configured = PathBuf::from(value.value);
+    Ok(Some(if configured.is_absolute() {
+        configured
+    } else {
+        root.join(configured)
+    }))
 }
 
 pub(crate) use toml_comment::strip_toml_comment;
@@ -2420,6 +2394,16 @@ tool_protocol = "native"
         let config =
             Config::from_cli(Cli::parse_from(["commandagent", "--cwd", &cwd, "--quiet"])).unwrap();
         assert_eq!(config.narration, NarrationMode::Quiet);
+    }
+
+    fn config_file_footer(root: &Path) -> Option<Sourced<FooterMode>> {
+        config_file_field(
+            root,
+            "footer",
+            parse_footer_value,
+            legacy_config_file_footer,
+        )
+        .unwrap()
     }
 
     #[test]
