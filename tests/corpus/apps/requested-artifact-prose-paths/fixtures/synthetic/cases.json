@@ -88,6 +88,24 @@
       "source_of_inference": "free_text_backticks",
       "expected": "carry-over stops at a non-list line",
       "test": "colon_list_carry_over_stops_at_a_non_list_line"
+    },
+    {
+      "id": "generic-noun-headings-do-not-carry",
+      "source_of_inference": "free_text_backticks",
+      "expected": "headings made of generic nouns (Relevant files:, 関連ファイル：, Error output:) do not start a carry-over (B2)",
+      "test": "generic_noun_headings_do_not_start_a_carry_over"
+    },
+    {
+      "id": "generic-noun-heading-with-a-verb-carries",
+      "source_of_inference": "free_text_backticks",
+      "expected": "the same generic nouns carry when the heading states a create/output verb",
+      "test": "generic_noun_heading_still_carries_when_the_line_instructs"
+    },
+    {
+      "id": "unambiguous-deliverable-carries-alone",
+      "source_of_inference": "free_text_backticks",
+      "expected": "Deliverables: / 成果物： / 提出物： carry without a verb",
+      "test": "unambiguous_deliverable_heading_carries_without_a_verb"
     }
   ]
 }

@@ -36,5 +36,8 @@ fixtures/synthetic/cases.json = [
   "\"id\": \"required-block-after-single-line-fence\"",
   "\"id\": \"colon-list-carries-the-instruction\"",
   "\"id\": \"colon-list-carry-over-stops\"",
-  "\"id\": \"colon-list-carry-over-stops-at-non-list\""
+  "\"id\": \"colon-list-carry-over-stops-at-non-list\"",
+  "\"id\": \"generic-noun-headings-do-not-carry\"",
+  "\"id\": \"generic-noun-heading-with-a-verb-carries\"",
+  "\"id\": \"unambiguous-deliverable-carries-alone\""
 ]

@@ -113,37 +113,98 @@ fn is_fence_line(trimmed: &str) -> bool {
 }
 
 /// Whether the trimmed line introduces a list that continues a create/output
-/// request: it ends with `:` / `：` and either states an instruction or names
-/// the deliverables (`Deliverables:`, `Outputs:`, `成果物：`).
+/// request: it ends with `:` / `：` and ranks its heading by how clearly it
+/// asks for an artifact.
+///
+/// - An unambiguous deliverable word (`Deliverables:`, `成果物：`) carries on
+///   its own.
+/// - A generic heading (`Relevant files:`, `関連ファイル：`, `Error output:`)
+///   carries only when the heading also states a create/output verb. The
+///   heading noun is dropped first, so `output` read as a noun in
+///   `Error output:` is not mistaken for the verb (B2).
+/// - Any other heading carries only when it states such a verb.
 fn is_colon_instruction_line(trimmed: &str) -> bool {
-    if !(trimmed.ends_with(':') || trimmed.ends_with('：')) {
+    let Some(head) = trimmed
+        .strip_suffix(':')
+        .or_else(|| trimmed.strip_suffix('：'))
+    else {
         return false;
-    }
-    if line_states_create_or_output_instruction(trimmed) {
+    };
+    if mentions_unambiguous_deliverable(head) {
         return true;
     }
-    const EN_DELIVERABLE_NOUNS: &[&str] = &[
-        "deliverable",
-        "deliverables",
-        "output",
-        "outputs",
-        "file",
-        "files",
-        "artifact",
-        "artifacts",
-        "result",
-        "results",
-    ];
-    const JA_DELIVERABLE_NOUNS: &[&str] = &["成果物", "ファイル", "出力物", "提出物", "生成物"];
-    let lower = trimmed.to_ascii_lowercase();
-    let english = lower
+    if mentions_generic_noun(head) {
+        let without_heading_noun = strip_generic_nouns(head);
+        return line_states_create_or_output_instruction(&without_heading_noun);
+    }
+    line_states_create_or_output_instruction(trimmed)
+}
+
+/// Words whose only reading is a deliverable: these start a carry-over alone.
+const EN_UNAMBIGUOUS_DELIVERABLES: &[&str] = &["deliverable", "deliverables"];
+const JA_UNAMBIGUOUS_DELIVERABLES: &[&str] = &["成果物", "提出物", "生成物", "出力物"];
+
+/// Words that name artifacts generically. A heading made only of these (plus
+/// prose) is ambiguous, so it starts a carry-over only with a verb.
+const EN_GENERIC_NOUNS: &[&str] = &[
+    "file",
+    "files",
+    "output",
+    "outputs",
+    "result",
+    "results",
+    "artifact",
+    "artifacts",
+];
+const JA_GENERIC_NOUNS: &[&str] = &["ファイル"];
+
+fn mentions_unambiguous_deliverable(head: &str) -> bool {
+    let lower = head.to_ascii_lowercase();
+    lower
         .split(|ch: char| !ch.is_ascii_alphabetic())
         .filter(|word| !word.is_empty())
-        .any(|word| EN_DELIVERABLE_NOUNS.contains(&word));
-    english
-        || JA_DELIVERABLE_NOUNS
+        .any(|word| EN_UNAMBIGUOUS_DELIVERABLES.contains(&word))
+        || JA_UNAMBIGUOUS_DELIVERABLES
             .iter()
-            .any(|noun| trimmed.contains(noun))
+            .any(|noun| head.contains(noun))
+}
+
+fn mentions_generic_noun(head: &str) -> bool {
+    let lower = head.to_ascii_lowercase();
+    lower
+        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .any(|word| EN_GENERIC_NOUNS.contains(&word))
+        || JA_GENERIC_NOUNS.iter().any(|noun| head.contains(noun))
+}
+
+/// Remove the generic heading nouns so a noun such as `output` in
+/// `Error output:` cannot be read as the instruction verb.
+fn strip_generic_nouns(head: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for ch in head.chars() {
+        if ch.is_ascii_alphabetic() {
+            word.push(ch);
+            continue;
+        }
+        if !word.is_empty() {
+            if !EN_GENERIC_NOUNS.contains(&word.to_ascii_lowercase().as_str()) {
+                out.push_str(&word);
+            } else {
+                out.push(' ');
+            }
+            word.clear();
+        }
+        out.push(ch);
+    }
+    if !word.is_empty() && !EN_GENERIC_NOUNS.contains(&word.to_ascii_lowercase().as_str()) {
+        out.push_str(&word);
+    }
+    for noun in JA_GENERIC_NOUNS {
+        out = out.replace(noun, " ");
+    }
+    out
 }
 
 fn requested_artifact_path_allowed(root: &Path, raw: &str) -> bool {

@@ -455,6 +455,78 @@ This prose mentions `docs/requirements.txt` for background.";
 }
 
 #[test]
+fn generic_noun_headings_do_not_start_a_carry_over() {
+    // A bug report's non-instruction headings must not turn their lists into
+    // obligations (B2). None of these headings states a create/output verb.
+    let dir = tempfile::tempdir().unwrap();
+    for prompt in [
+        "Relevant files:\n- `docs/a.md`",
+        "関連ファイル：\n- `docs/a.md`",
+        "Files changed:\n- `src/x.rs`",
+        "Files involved:\n- `docs/a.md`",
+        "See the following files:\n- `docs/a.md`",
+        "Error output:\n- `docs/a.md`",
+        "Test results:\n- `docs/a.md`",
+        "The bug appears in these files:\n- `docs/requirements.txt`",
+        "Artifacts:\n- `docs/a.md`",
+        "Results:\n- `docs/a.md`",
+    ] {
+        assert!(
+            extract_requested_artifact_paths(dir.path(), prompt).is_empty(),
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn generic_noun_heading_still_carries_when_the_line_instructs() {
+    // The same nouns carry the instruction when the heading itself states a
+    // create/output verb.
+    let dir = tempfile::tempdir().unwrap();
+    for (prompt, expected) in [
+        (
+            "Create these files:\n- `docs/a.md`\n- `docs/b.md`",
+            vec!["docs/a.md", "docs/b.md"],
+        ),
+        (
+            "Write the outputs:\n- `out/report.json`",
+            vec!["out/report.json"],
+        ),
+        (
+            "関連ファイルを作成してください：\n- `docs/a.md`",
+            vec!["docs/a.md"],
+        ),
+    ] {
+        let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+        assert_eq!(
+            extract_requested_artifact_paths(dir.path(), prompt),
+            expected,
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn unambiguous_deliverable_heading_carries_without_a_verb() {
+    let dir = tempfile::tempdir().unwrap();
+    for (prompt, expected) in [
+        (
+            "Deliverables:\n- `out/report.json`",
+            vec!["out/report.json"],
+        ),
+        ("成果物：\n- `out/report.json`", vec!["out/report.json"]),
+        ("提出物：\n- `out/report.json`", vec!["out/report.json"]),
+    ] {
+        let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+        assert_eq!(
+            extract_requested_artifact_paths(dir.path(), prompt),
+            expected,
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
 fn explicit_english_and_japanese_instructions_stay_obligations() {
     let dir = tempfile::tempdir().unwrap();
     for (prompt, expected) in [
