@@ -958,9 +958,9 @@ zero-config; only this note and the informational wrapper report mention it.
 ## Integration Test Consolidation into Domain Binaries (Issue #1204)
 
 Every top-level `tests/*.rs` file is its own link invocation. This change groups
-87 files that carry no per-file process state into five domain binaries under
+86 files that carry no per-file process state into five domain binaries under
 `tests/<group>/main.rs` (`mod <file>;`), so the same test cases link in five
-executables instead of 87. Every moved file is a `git mv` pure rename: the only
+executables instead of 86. Every moved file is a `git mv` pure rename: the only
 content change is one more `../` on `include_str!`/`include_bytes!` paths whose
 target stayed put relative to the repository root (100% similarity on the rest,
 87-99% on those include-only files).
@@ -971,24 +971,24 @@ target stayed put relative to the repository root (100% similarity on the rest,
 | --- | ---: |
 | `tests/bash_guard` | 25 |
 | `tests/cli_surface` | 23 |
-| `tests/planner_intents` | 21 |
+| `tests/planner_intents` | 20 |
 | `tests/providers` | 8 |
 | `tests/artifact_flow` | 10 |
-| **consolidated total** | **87** |
+| **consolidated total** | **86** |
 
-Top-level `tests/*.rs` is 83 at this head (169 at the `da2a8a29` base; develop
+Top-level `tests/*.rs` is 84 at this head (169 at the `da2a8a29` base; develop
 `d2d536fe` adds `tests/stage_wall_clock.rs`), so the integration test binaries
-excluding the feature-gated `gui_server` are 87 at this head versus 168 at the
+excluding the feature-gated `gui_server` are 88 at this head versus 168 at the
 base (top-level targets plus the five group `main.rs` targets).
 
-The 83 retained top-level files are the CI/docs-referenced targets, every file named in
+The 84 retained top-level files are the CI/docs-referenced targets, every file named in
 `tests/test_isolation_guardrails.rs` `LIMITS`, the two golden recorders a corpus
 manifest names, `tests/budget_exhaustion_observation.rs` (a `src/` test includes
-its source by path), eight files with process-wide state outside the guardrail's
+its source by path), nine files with process-wide state outside the guardrail's
 R1-R4 rules (`os_sandbox::install`, `extension_profiles::register`/
 `extension_descriptors`, and the `install_scope(Some(...))` run-scope registry;
-`tests/openrouter_reasoning_replay.rs` and `tests/issue504_gui_redaction.rs`
-stay standalone for that reason),
+`tests/issue117_extension_profiles.rs`, `tests/openrouter_reasoning_replay.rs`,
+and `tests/issue504_gui_redaction.rs` stay standalone for that reason),
 and the files a pure rename could not absorb. The last group is files that read
 their own source by repository-relative path (including the `issue673` token
 inventory that scans them, and the files it names), self-spawned `#[ignore]`
@@ -1008,14 +1008,14 @@ consolidation tip `a5c7e39c` (after):
 | ignored tests (`--list --ignored`) | 68 | 68 |
 | `gui_server` tests (`--features gui --test gui_server -- --list`) | 87 | 87 |
 | unique leaf test names (binary/module prefix stripped) | 7,763 | 7,763 |
-| `#[test]` per moved file (87 files) | unchanged | unchanged |
-| assert lines across the 87 moved files | 2,320 | 2,320 |
+| `#[test]` per moved file (86 files) | unchanged | unchanged |
+| assert lines across the 86 moved files | 2,292 | 2,292 |
 
 The leaf-name set is byte-identical before and after; every moved file is a
 `git mv` rename whose `#[test]` count and assert-line count are unchanged.
 
-At the current head (develop `d2d536fe` merged, the two `install_scope(Some(...))`
-files kept standalone): 83 top-level `tests/*.rs`, 87 gui-excluded integration
+At the current head (develop `d2d536fe` merged, the process-wide-state files kept
+standalone): 84 top-level `tests/*.rs`, 88 gui-excluded integration
 binaries, 7,873 test names, 68 ignored, 2,009 `#[test]`, and 8,860 assert lines —
 identical to `d2d536fe`.
 

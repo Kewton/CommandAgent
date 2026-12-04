@@ -8,7 +8,6 @@ mod ingest_profile_conformance;
 mod ingest_snapshot_material;
 mod investigate_shadow_conformance;
 mod investigation_intent_conformance;
-mod issue117_extension_profiles;
 mod issue247_248_manifest_cli;
 mod issue252_extension_inventory;
 mod issue420_scaffold_contract;

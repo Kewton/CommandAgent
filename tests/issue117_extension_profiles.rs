@@ -71,7 +71,7 @@ fn external_profiles_are_first_class_drafts_in_runtime_gate_and_sheet() {
     assert_eq!(manifest.warnings.len(), 1);
     assert_eq!(
         manifest.hash().unwrap(),
-        include_str!("../golden/issue117_static_site_manifest.sha256").trim()
+        include_str!("golden/issue117_static_site_manifest.sha256").trim()
     );
 
     let descriptors = commandagent::planner::extension_profiles::extension_descriptors(&root)
