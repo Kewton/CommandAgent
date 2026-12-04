@@ -1,0 +1,43 @@
+case_id = "requested-artifact-prose-paths"
+source = "Issue #1237: free-text backticks in a prompt promoted slash-separated physics units (`erg/AA/s/kpc^2`, `10+3J/m/s/kpc2`, `m/s/s`) and incidental prose path mentions (`docs/requirements.txt`) to required artifact paths; only free-text inference is narrowed, explicit declarations, existing-file instructions, and path safety stay as they were"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["step_obligation_scope", "prompt_extracted_paths"]
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/synthetic/cases.json = [
+  "\"kind\": \"synthetic\"",
+  "\"id\": \"physics-units-and-expressions\"",
+  "\"id\": \"physics-units-beside-an-instruction\"",
+  "\"id\": \"prose-mentions-without-instruction\"",
+  "\"id\": \"fenced-and-quoted-paths\"",
+  "\"id\": \"explicit-english-and-japanese\"",
+  "\"id\": \"existing-file-modification\"",
+  "\"id\": \"prose-prompt-yields-no-required-paths\"",
+  "\"id\": \"required-block-after-closed-fence\"",
+  "\"id\": \"required-block-after-unclosed-fence\"",
+  "\"id\": \"required-block-after-single-line-fence\"",
+  "\"id\": \"colon-list-carries-the-instruction\"",
+  "\"id\": \"colon-list-carry-over-stops\"",
+  "\"id\": \"colon-list-carry-over-stops-at-non-list\"",
+  "\"id\": \"generic-noun-headings-do-not-carry\"",
+  "\"id\": \"generic-noun-heading-with-a-verb-carries\"",
+  "\"id\": \"unambiguous-deliverable-carries-alone\""
+]
