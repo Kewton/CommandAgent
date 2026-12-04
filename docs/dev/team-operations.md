@@ -262,6 +262,16 @@ apply, and authority in harness section 2 is unchanged.
   - `cargo mutants` always with an explicit `--timeout` (about 2x baseline) and
     `--jobs 1`; a memory-stopped mutant counts as a timeout, not as caught.
     Harness section 3a covers isolation.
+  - Rust tests run through `cargo nextest run --all-targets` (plus
+    `cargo test --doc`, which nextest does not run) in CI and in the
+    `test-all-targets` verify gate. The settings are in `.config/nextest.toml`:
+    every profile has `retries = 0`, and a per-test `slow-timeout` bound stops a
+    hung test. A worker still wraps a heavy `cargo nextest run` in
+    `with-cargo-slot` like any other cargo run, so the cargo slots and the
+    12 GB stop apply to it; the `tests/stage_wall_clock.rs` cases are serialized
+    by a one-thread test group in that file, because they measure a real
+    wall-clock cap and no longer share a process-level mutex. Plain
+    `cargo test --all-targets` still passes for a checkout without the tool.
   - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
     `sccache` is not installed and not required: a plain `cargo build` or
     `cargo test` in a checkout without it stays zero-config and unchanged. The
