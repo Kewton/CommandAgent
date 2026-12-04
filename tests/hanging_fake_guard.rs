@@ -142,6 +142,74 @@ fn an_orphaned_hanging_fake_ends_by_itself_within_the_bound() {
     }
 }
 
+/// Criterion 1 for the one fake the CPU bound cannot cap: the heartbeat sleeps
+/// between writes, so `ulimit -t` would need tens of minutes to end it. Its
+/// own write count must end it in real time instead.
+#[cfg(unix)]
+#[test]
+fn a_sleeping_heartbeat_ends_in_real_time_not_on_the_cpu_clock() {
+    use std::process::{Command, Stdio};
+
+    // Twenty writes 0.05 s apart are about one second of wall clock. At this
+    // loop's near-zero CPU rate the 60 CPU-second bound would need ~50 minutes,
+    // so ending inside the deadline below can only come from the write count.
+    const WRITES: u32 = 20;
+    const INTERVAL: &str = "0.05";
+    const CPU_SECONDS: u64 = 60;
+
+    let dir = tempfile::tempdir().unwrap();
+    let beat = dir.path().join("beat");
+    let beat_text = beat.display().to_string();
+    let pid_file = dir.path().join("fake.pid");
+    let script = format!(
+        "{}printf '%s\\n' $! > '{}'; wait",
+        hanging_fake::heartbeat_for(&beat_text, WRITES, INTERVAL, CPU_SECONDS),
+        pid_file.display()
+    );
+    let mut parent = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let fake = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the parent never published the heartbeat's pid"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // The parent dies without reaping the heartbeat, so the count alone must end
+    // it. The deadline is far below the ~50 minutes the CPU bound would take.
+    parent.kill().unwrap();
+    let _ = parent.wait();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while alive(fake) {
+        assert!(
+            Instant::now() < deadline,
+            "the orphaned heartbeat {fake} outlived its {WRITES}-write bound; \
+             the CPU clock alone cannot end a sleeping loop in real time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        std::fs::metadata(&beat).map(|m| m.len()).unwrap_or(0),
+        u64::from(WRITES),
+        "the heartbeat must stop at exactly its write count, not before or after"
+    );
+}
+
 /// Whether `pid` is still listed, read from `ps` so this test needs no signal
 /// call of its own. An orphan is re-parented to init, which reaps it, so a
 /// dead fake stops being listed.

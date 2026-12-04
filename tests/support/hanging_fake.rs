@@ -30,6 +30,17 @@
 /// orphaned fake at one minute of CPU instead of an unbounded spin.
 pub const HANGING_FAKE_SECONDS: u64 = 60;
 
+/// Writes an orphaned heartbeat makes before it ends on its own.
+///
+/// The heartbeat sleeps between writes, so it burns almost no CPU: the CPU
+/// bound alone would not end it for tens of minutes. This count gives it a
+/// real-time bound of about [`HANGING_FAKE_SECONDS`] seconds
+/// (1,200 × 0.05 s ≈ 60 s) without depending on the CPU clock at all.
+pub const HEARTBEAT_WRITES: u32 = 1_200;
+
+/// Seconds the heartbeat sleeps between writes.
+const HEARTBEAT_INTERVAL: &str = "0.05";
+
 /// Lower this process's CPU limit at the shared bound, for a command prefix.
 pub fn bound() -> String {
     bound_for(HANGING_FAKE_SECONDS)
@@ -77,10 +88,31 @@ pub fn wait_until(condition: &str) -> String {
 
 /// A background child in the same process group that keeps writing `x` to
 /// `target`, ended by the shared bound.
+///
+/// Two bounds apply, so it ends in both real time and CPU time: it stops after
+/// [`HEARTBEAT_WRITES`] writes (about [`HANGING_FAKE_SECONDS`] seconds of wall
+/// clock at [`HEARTBEAT_INTERVAL`] between writes), which is a bound the CPU
+/// clock cannot give it because the loop sleeps; the `ulimit -t` prefix stays
+/// so a host that runs the loop hot still ends it.
 pub fn heartbeat(target: &str) -> String {
     format!(
-        "( {}while :; do printf x >> \"{target}\"; /bin/sleep 0.05; done ) &",
-        bound()
+        "( {bound}i=0; while [ \"$i\" -lt {count} ]; do printf x >> \"{target}\"; \
+         /bin/sleep {interval}; i=$((i+1)); done ) &",
+        bound = bound(),
+        count = HEARTBEAT_WRITES,
+        interval = HEARTBEAT_INTERVAL,
+    )
+}
+
+/// [`heartbeat`] at explicit bounds, for the helper's own test: `count` writes
+/// `interval` seconds apart, under a CPU bound of `cpu_seconds`.
+pub fn heartbeat_for(target: &str, count: u32, interval: &str, cpu_seconds: u64) -> String {
+    format!(
+        "( {bound}i=0; while [ \"$i\" -lt {count} ]; do printf x >> \"{target}\"; \
+         /bin/sleep {interval}; i=$((i+1)); done ) &",
+        bound = bound_for(cpu_seconds),
+        count = count,
+        interval = interval,
     )
 }
 
