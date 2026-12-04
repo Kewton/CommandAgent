@@ -16,6 +16,9 @@ use commandagent::tools::registry::ToolSpec;
 use commandagent::tui::status::UiStatus;
 use commandagent::tui::{InteractionUi, UiGuard};
 
+#[path = "hanging_fake.rs"]
+mod hanging_fake;
+
 /// A one-shot signal shared across threads.
 pub struct Gate {
     raised: Mutex<bool>,
@@ -188,8 +191,9 @@ pub fn shell_child_marker() -> String {
 
 pub fn shell_interrupt_command() -> String {
     format!(
-        "trap '' TERM; echo ready > {SHELL_READY_MARKER}; : {}; while :; do :; done",
-        shell_child_marker()
+        "trap '' TERM; echo ready > {SHELL_READY_MARKER}; : {}; {}",
+        shell_child_marker(),
+        hanging_fake::spin()
     )
 }
 

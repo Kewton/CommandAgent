@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+#[path = "support/hanging_fake.rs"]
+mod hanging_fake;
+
 use commandagent::config::{Action, Config, Provider};
 use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan, render_ultra_plan};
 use commandagent::providers::{AssistantReply, ChatClient};
@@ -39,8 +42,10 @@ const REPAIR_MAX_ATTEMPTS: u64 = 2;
 /// `notrun` report those required-row states; `crash` exits 3 with no
 /// envelope; `hang` spins until the operator timeout; anything else fails.
 /// Every start appends the request ID to the operator's observation file.
-const ADAPTER_BODY: &str = r#"IFS= read -r envelope || :
-field() { value=${envelope#*\"$1\":\"}; printf '%s' "${value%%\"*}"; }
+fn adapter_body() -> String {
+    format!(
+        r#"IFS= read -r envelope || :
+field() {{ value=${{envelope#*\"$1\":\"}}; printf '%s' "${{value%%\"*}}"; }}
 request_id=$(field request_id)
 nonce=$(field nonce)
 workspace=$(field workspace)
@@ -49,7 +54,7 @@ sha=$(field sha256)
 raw=$path; path=""
 while :; do
   case $raw in
-    *'\\'*) path="$path${raw%%\\\\*}\\"; raw=${raw#*\\\\} ;;
+    *'\\'*) path="$path${{raw%%\\\\*}}\\"; raw=${{raw#*\\\\}} ;;
     *) path="$path$raw"; break ;;
   esac
 done
@@ -61,7 +66,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     *state*unresolved*) verdict=unresolved ;;
     *state*notrun*) verdict=not_run ;;
     *state*crash*) exit 3 ;;
-    *state*hang*) while :; do :; done ;;
+    *state*hang*) {hang} ;;
   esac
 done < "$workspace/$path"
 case $verdict in
@@ -70,9 +75,12 @@ case $verdict in
   not_run) counts='"executed":0,"passed":0,"failed":0,"unresolved":0'; code=1 ;;
   *) counts='"executed":1,"passed":0,"failed":1,"unresolved":0'; code=1 ;;
 esac
-printf '{"protocol":"artifact-contract.result/v1","request_id":"%s","nonce":"%s","input_digests":[{"input_id":"terms","sha256":"%s"}],"checks":[{"check_id":"terms/state","target_id":null,"status":"%s","counts":{"expected":1,%s}}]}\n' "$request_id" "$nonce" "$sha" "$verdict" "$counts"
+printf '{{"protocol":"artifact-contract.result/v1","request_id":"%s","nonce":"%s","input_digests":[{{"input_id":"terms","sha256":"%s"}}],"checks":[{{"check_id":"terms/state","target_id":null,"status":"%s","counts":{{"expected":1,%s}}}}]}}\n' "$request_id" "$nonce" "$sha" "$verdict" "$counts"
 exit "$code"
-"#;
+"#,
+        hang = hanging_fake::spin()
+    )
+}
 
 struct Fixture {
     observe: PathBuf,
@@ -91,7 +99,7 @@ fn fixture() -> &'static Fixture {
         for dir in [&tooling, &config.join("adapters"), &observe] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(tooling.join("gate.sh"), ADAPTER_BODY).unwrap();
+        std::fs::write(tooling.join("gate.sh"), adapter_body()).unwrap();
         let descriptor = json!({
             "protocol": "artifact-contract.adapter/v1",
             "adapter_id": ADAPTER,
