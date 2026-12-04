@@ -1,0 +1,10 @@
+{
+  "issue": "#1237",
+  "owner": "minimal_loop requested artifact extraction from free text",
+  "capture": "Synthetic only. fixtures/synthetic/cases.json is hand-authored extraction cases for the two false-positive classes the issue reports: slash-separated physics units and math expressions (`erg/AA/s/kpc^2`, `10+3J/m/s/kpc2`, `m/s/s`) and incidental prose path mentions with no create/output instruction (`docs/requirements.txt`). It also pins the regressions that must stay obligations: the `Required final artifacts` block, explicit English/Japanese create instructions, and already-existing files named for modification.",
+  "derived_fixture": "fixtures/synthetic/cases.json is synthetic. Each case names the test that runs it in src/minimal_loop/loop_run/requested_artifacts/tests.rs and tests/requested_artifact_code_expressions.rs reads it to check the named test exists.",
+  "regenerate_digests": "shasum -a 256 fixtures/synthetic/*",
+  "fixture_sha256": {
+    "synthetic/cases.json": "ed5564e87352c16d067185a04fe78e5ee6d52555378918250f9039c5b8f19e8f"
+  }
+}

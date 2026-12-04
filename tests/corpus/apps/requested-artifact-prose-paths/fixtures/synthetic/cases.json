@@ -1,0 +1,57 @@
+{
+  "kind": "synthetic",
+  "issue": "#1237",
+  "note": "Hand-authored extraction cases for Issue #1237. Each case names the test that runs it in src/minimal_loop/loop_run/requested_artifacts/tests.rs.",
+  "cases": [
+    {
+      "id": "physics-units-and-expressions",
+      "source_of_inference": "free_text_backticks",
+      "spans": ["erg/AA/s/kpc^2", "10+3J/m/s/kpc2", "m/s/s", "km/h", "kg/m/s"],
+      "expected_paths": [],
+      "test": "physics_units_and_math_expressions_extract_no_artifacts"
+    },
+    {
+      "id": "physics-units-beside-an-instruction",
+      "source_of_inference": "free_text_backticks",
+      "spans": ["erg/AA/s/kpc^2", "10+3J/m/s/kpc2", "m/s/s", "km/h", "kg/m/s"],
+      "expected_paths": [],
+      "rule": "a unit or math expression is never promoted, even on a line that also instructs",
+      "test": "physics_units_stay_excluded_beside_an_explicit_instruction"
+    },
+    {
+      "id": "prose-mentions-without-instruction",
+      "source_of_inference": "free_text_backticks",
+      "spans": ["docs/requirements.txt", "legacy/setup.cfg"],
+      "expected_paths": [],
+      "rule": "a missing path is an obligation only on a line with a create/write/edit instruction",
+      "test": "prose_mentions_without_an_instruction_are_not_obligations"
+    },
+    {
+      "id": "fenced-and-quoted-paths",
+      "source_of_inference": "free_text_backticks",
+      "spans": ["out/fenced.md", "out/quoted.md", "out/log.txt"],
+      "expected_paths": [],
+      "rule": "code fences and Markdown quote lines are not inferred at all",
+      "test": "fenced_and_quoted_paths_are_not_obligations"
+    },
+    {
+      "id": "explicit-english-and-japanese",
+      "source_of_inference": "free_text_backticks",
+      "expected": "each explicit create/output instruction stays an obligation",
+      "test": "explicit_english_and_japanese_instructions_stay_obligations"
+    },
+    {
+      "id": "existing-file-modification",
+      "source_of_inference": "free_text_backticks",
+      "spans": ["dates.py", "tests/test_dates.py"],
+      "expected": "existing files are obligations whether or not the line instructs",
+      "test": "existing_files_stay_obligations_even_without_an_instruction"
+    },
+    {
+      "id": "prose-prompt-yields-no-required-paths",
+      "source_of_inference": "free_text_backticks",
+      "expected": "free text adds no required paths to effective_required_paths",
+      "test": "prose_prompt_yields_no_required_paths_from_free_text"
+    }
+  ]
+}
