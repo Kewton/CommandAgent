@@ -661,10 +661,11 @@ impl Config {
         validation::validate_config_files(&workspace_root)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
         let preset = load_named_preset(&workspace_root, cli.preset.as_deref())?;
-        let extension_root = match cli.extension_root.clone() {
-            Some(root) => Some(root),
-            None => configured_extension_root(&workspace_root)?,
-        };
+        // Issue #1219: evaluate the config `extension_root` even when a CLI flag
+        // overrides it. `Option::or` evaluated both arguments on develop, so the
+        // overridden value's `${ENV}` expansions stayed in the redaction set.
+        let configured_root = configured_extension_root(&workspace_root)?;
+        let extension_root = cli.extension_root.clone().or(configured_root);
         if let Some(extension_root) = extension_root.as_deref() {
             crate::planner::extension_profiles::register(extension_root).with_context(|| {
                 format!(
@@ -1041,6 +1042,11 @@ fn read_top_level_key<T>(
                 validation::invalid_toml_location(&path, &text, &error)
             );
         }
+        // Issue #1219: develop parsed every top-level key of a file it opened,
+        // so each key's `${ENV}` expansion was registered for redaction even
+        // when another key was the one being read. Validate the whole file the
+        // same way, but let the first layer that sets `target_key` decide.
+        let mut found: Option<Sourced<T>> = None;
         for (index, raw_line) in text.lines().enumerate() {
             let line_no = index + 1;
             toml_comment::reject_uninterpretable(&path, line_no, raw_line)?;
@@ -1051,10 +1057,19 @@ fn read_top_level_key<T>(
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            if key.trim() == target_key {
-                let parsed = parse(&path, line_no, target_key, value.trim())?;
-                return Ok(Some(sourced(parsed, config_file_source(&path))));
+            let key = key.trim();
+            let value = value.trim();
+            if key == target_key {
+                found = Some(sourced(
+                    parse(&path, line_no, key, value)?,
+                    config_file_source(&path),
+                ));
+                continue;
             }
+            let _ = parse_top_level_key(&path, line_no, key, value);
+        }
+        if found.is_some() {
+            return Ok(found);
         }
     }
     Ok(None)

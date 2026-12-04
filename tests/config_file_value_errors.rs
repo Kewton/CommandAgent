@@ -594,54 +594,46 @@ fn strip_workspace_path(body: &str) -> String {
 }
 
 #[test]
-fn unused_lower_layer_env_does_not_redact_provider_request_body() {
+fn cli_overridden_extension_root_is_still_registered_for_redaction() {
     let prompt_arg = format!("echo {LOWER_SECRET_VALUE}");
     let env = [(LOWER_SECRET_ENV, LOWER_SECRET_VALUE)];
-    let run = |files: &[(&str, &str)], extra_args: &[&str]| {
-        run_and_capture_provider_body(files, extra_args, &prompt_arg, &env)
-    };
+    let redacted = commandagent::sensitive_data::REDACTED;
 
-    let upper_all = "\
-extension_root = \"ext\"
-narration = \"quiet\"
-footer = \"off\"
-stream = \"off\"
-prompt_layout = \"stable\"
-plan_preset = \"none\"
-";
-    let baseline_body = run(&[("work/.commandagent/config.toml", upper_all)], &[]);
+    // (b) Develop evaluated `configured_extension_root` before `Option::or`
+    // chose the CLI flag, so a config `extension_root = "${ENV}"` that the flag
+    // overrode still registered that expansion for redaction.
+    let cli_override_body = run_and_capture_provider_body(
+        &[(
+            "work/.commandagent/config.toml",
+            &format!(
+                "extension_root = \"${{{LOWER_SECRET_ENV}}}\"\n\
+                 narration = \"quiet\"\n\
+                 footer = \"off\"\n\
+                 stream = \"off\"\n\
+                 prompt_layout = \"stable\"\n\
+                 plan_preset = \"none\"\n"
+            ),
+        )],
+        &["--extension-root", "ext-cli"],
+        &prompt_arg,
+        &env,
+    );
     assert!(
-        baseline_body.contains(LOWER_SECRET_VALUE),
-        "baseline body should contain synthetic text unredacted: {baseline_body}"
+        !cli_override_body.contains(LOWER_SECRET_VALUE) && cli_override_body.contains(redacted),
+        "a CLI-overridden extension_root must still be redacted:\n{cli_override_body}"
     );
-    assert!(
-        !baseline_body.contains("[REDACTED"),
-        "baseline body must not be redacted: {baseline_body}"
-    );
+}
 
-    // Unused lower layers with `${ENV}` must produce the exact same body.
-    let lower_env_file = format!(
-        "extension_root = \"${{{LOWER_SECRET_ENV}}}\"\n\
-         narration = \"${{{LOWER_SECRET_ENV}}}\"\n\
-         footer = \"${{{LOWER_SECRET_ENV}}}\"\n\
-         stream = \"${{{LOWER_SECRET_ENV}}}\"\n\
-         prompt_layout = \"${{{LOWER_SECRET_ENV}}}\"\n\
-         plan_preset = \"${{{LOWER_SECRET_ENV}}}\"\n"
-    );
-    let layered_body = run(
-        &[
-            ("work/.commandagent/config.toml", upper_all),
-            ("home/.commandagent/config.toml", &lower_env_file),
-            ("home/.anvil/config.toml", &lower_env_file),
-        ],
-        &[],
-    );
-    assert_eq!(layered_body, baseline_body);
+#[test]
+fn key_read_from_a_lower_file_registers_that_files_other_expansions() {
+    let prompt_arg = format!("echo {LOWER_SECRET_VALUE}");
+    let env = [(LOWER_SECRET_ENV, LOWER_SECRET_VALUE)];
+    let redacted = commandagent::sensitive_data::REDACTED;
 
-    // Partial upper layer (`extension_root` set, `footer` omitted): reading
-    // `footer = "off"` from `home` must not expand `home`'s unused
-    // `extension_root = "${ENV}"`.
-    let partial_upper_body = run(
+    // (a) Workspace sets `extension_root`, `home` supplies `footer`. Develop
+    // parsed the whole `home` file for `footer`, so `home`'s unused
+    // `extension_root = "${ENV}"` was registered too.
+    let home_body = run_and_capture_provider_body(
         &[
             (
                 "work/.commandagent/config.toml",
@@ -653,26 +645,61 @@ plan_preset = \"none\"
             ),
         ],
         &[],
+        &prompt_arg,
+        &env,
     );
-    assert_eq!(partial_upper_body, baseline_body);
+    assert!(
+        !home_body.contains(LOWER_SECRET_VALUE) && home_body.contains(redacted),
+        "a key read from a file must register that file's other expansions:\n{home_body}"
+    );
+}
 
-    // CLI `--extension-root` overrides `work`'s `extension_root = "${ENV}"`,
-    // so the overridden `${ENV}` is not expanded or redacted either.
-    let cli_override_body = run(
-        &[(
-            "work/.commandagent/config.toml",
-            &format!(
-                "extension_root = \"${{{LOWER_SECRET_ENV}}}\"\n\
-                     narration = \"quiet\"\n\
-                     footer = \"off\"\n\
-                     stream = \"off\"\n\
-                     prompt_layout = \"stable\"\n\
-                     plan_preset = \"none\"\n"
-            ),
-        )],
-        &["--extension-root", "ext-cli"],
+#[test]
+fn layer_no_reader_opens_is_not_registered_for_redaction() {
+    let prompt_arg = format!("echo {LOWER_SECRET_VALUE}");
+    let env = [(LOWER_SECRET_ENV, LOWER_SECRET_VALUE)];
+
+    let upper_all = "\
+extension_root = \"ext\"
+narration = \"quiet\"
+footer = \"off\"
+stream = \"off\"
+prompt_layout = \"stable\"
+plan_preset = \"none\"
+";
+    let lower_env_file = format!(
+        "extension_root = \"${{{LOWER_SECRET_ENV}}}\"\n\
+         narration = \"${{{LOWER_SECRET_ENV}}}\"\n\
+         footer = \"${{{LOWER_SECRET_ENV}}}\"\n\
+         stream = \"${{{LOWER_SECRET_ENV}}}\"\n\
+         prompt_layout = \"${{{LOWER_SECRET_ENV}}}\"\n\
+         plan_preset = \"${{{LOWER_SECRET_ENV}}}\"\n"
     );
-    assert_eq!(cli_override_body, baseline_body);
+
+    let baseline = run_and_capture_provider_body(
+        &[("work/.commandagent/config.toml", upper_all)],
+        &[],
+        &prompt_arg,
+        &env,
+    );
+    assert!(
+        baseline.contains(LOWER_SECRET_VALUE),
+        "baseline body should contain synthetic text unredacted: {baseline}"
+    );
+
+    // Develop never opened `home`, so its `${ENV}` values were never registered
+    // and the body is byte-identical to the single-layer baseline.
+    let layered = run_and_capture_provider_body(
+        &[
+            ("work/.commandagent/config.toml", upper_all),
+            ("home/.commandagent/config.toml", &lower_env_file),
+            ("home/.anvil/config.toml", &lower_env_file),
+        ],
+        &[],
+        &prompt_arg,
+        &env,
+    );
+    assert_eq!(layered, baseline);
 }
 
 #[test]
