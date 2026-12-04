@@ -8,7 +8,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::tools::profile_tools::schema::SizeDetail;
-use crate::tools::profile_tools::schema::validate::TypeMismatch;
+use crate::tools::profile_tools::schema::validate::{TypeMismatch, UnionVariants};
 
 pub(crate) mod tool_history;
 
@@ -105,6 +105,10 @@ pub struct RefusalViolation {
     pub(crate) size: Option<MeasuredSize>,
     /// The closed type names a `wrong_type` violation measured, never a value.
     pub(crate) types: Option<TypeMismatch>,
+    /// The allowed variants a `union_no_match` violation measured from the
+    /// compiled schema (Issue #1234): memory only, never the wire or the saved
+    /// session, and never the refusal JSON or the event's reason.
+    pub(crate) union: Option<UnionVariants>,
     /// The path was cut at the path bound when this refusal was made, so the full
     /// text it came from is no longer known (Issue #1129 review). The send-time
     /// assembly treats it as unverifiable.
@@ -131,6 +135,26 @@ impl RefusalViolation {
             path,
             size,
             types,
+            union: None,
+            path_truncated,
+        }
+    }
+
+    /// A violation that also carries the allowed variants a `union_no_match`
+    /// check read from the compiled schema (Issue #1234), memory only.
+    pub(crate) fn with_union(
+        code: &str,
+        path: String,
+        size: Option<MeasuredSize>,
+        path_truncated: bool,
+        union: Option<UnionVariants>,
+    ) -> Self {
+        Self {
+            code: code.to_string(),
+            path,
+            size,
+            types: None,
+            union,
             path_truncated,
         }
     }
@@ -225,6 +249,7 @@ impl From<RefusalViolationWire> for RefusalViolation {
                 path,
                 size,
                 types: None,
+                union: None,
                 path_truncated,
             },
             RefusalViolationWire::Legacy((code, path, size)) => Self {
@@ -232,6 +257,7 @@ impl From<RefusalViolationWire> for RefusalViolation {
                 path,
                 size,
                 types: None,
+                union: None,
                 path_truncated: true,
             },
         }
@@ -707,6 +733,49 @@ mod tests {
 
         // The in-memory violation keeps them, so the send-time rebuild can read them.
         assert_eq!(violation.types, types);
+    }
+
+    /// Issue #1234: the allowed variants live in memory only. The rendered refusal,
+    /// the four-element wire and the legacy three-element wire carry none, and both
+    /// wire forms load without them.
+    #[test]
+    fn a_union_violation_keeps_its_variants_in_memory_but_never_on_the_wire() {
+        use crate::tools::profile_tools::schema::validate::{UnionBranch, UnionVariants};
+
+        let union = Some(UnionVariants {
+            branches: vec![UnionBranch::Discriminated {
+                key: "kind".to_string(),
+                value: "command".to_string(),
+                required: vec!["run".to_string()],
+            }],
+        });
+        let violation = RefusalViolation::with_union(
+            "union_no_match",
+            "/target".to_string(),
+            None,
+            false,
+            union.clone(),
+        );
+        let diagnostic = RefusalDiagnostic::new("received_native", vec![violation.clone()]);
+        assert_eq!(
+            diagnostic.render(),
+            r#"{"stage":"received_native","violations":[{"code":"union_no_match","path":"/target"}]}"#
+        );
+
+        let wire = serde_json::to_string(&violation).unwrap();
+        assert_eq!(wire, r#"["union_no_match","/target",null,false]"#);
+        assert!(
+            serde_json::from_str::<RefusalViolation>(&wire)
+                .unwrap()
+                .union
+                .is_none()
+        );
+
+        let legacy: RefusalViolation =
+            serde_json::from_str(r#"["union_no_match","/target",null]"#).unwrap();
+        assert!(legacy.union.is_none());
+
+        assert_eq!(violation.union, union);
     }
 
     #[test]

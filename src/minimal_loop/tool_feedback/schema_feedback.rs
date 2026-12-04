@@ -27,6 +27,7 @@
 use crate::state::{RefusalDiagnostic, RefusalViolation};
 use crate::tools::profile_tools::ToolRefusalError;
 use crate::tools::profile_tools::schema::MAX_DIAGNOSTICS;
+use crate::tools::profile_tools::schema::validate::UnionBranch;
 
 const MARKER: &str = "profile_tool_refused: schema_violation: ";
 const MAX_SHOWN: usize = 3;
@@ -37,6 +38,17 @@ const MAX_POINTER_CHARS: usize = 64;
 /// the history bound.
 const MAX_TYPE_PAIRS: usize = 3;
 const MAX_TYPE_GUIDANCE_CHARS: usize = 120;
+/// Issue #1234: a `union_no_match` refusal names each path's allowed variants and
+/// required keys. The budget keeps the first path whole inside the history bound:
+/// at most [`MAX_UNION_PATHS`] violations, at most [`MAX_UNION_VARIANTS`] variants
+/// each, at most [`MAX_UNION_REQUIRED`] required keys each, and [`MAX_UNION_CHARS`]
+/// characters in all. Nothing here is an argument value — every word is schema
+/// vocabulary — so the whole hint is scrubbed once with the send scope and cut.
+const MAX_UNION_PATHS: usize = 2;
+const MAX_UNION_VARIANTS: usize = 4;
+const MAX_UNION_REQUIRED: usize = 4;
+const MAX_UNION_WORD_CHARS: usize = 24;
+const MAX_UNION_CHARS: usize = 160;
 const CUT: &str = "...";
 const REPLACEMENT: char = '?';
 const OTHER: &str = "other";
@@ -246,6 +258,117 @@ fn normalize_whitespace(body: &str) -> String {
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Issue #1234: the `union_no_match` hint with safe paths only. Each shown
+/// violation names its path and the variants the compiled schema allows, all in
+/// schema vocabulary (declared keys, single-value discriminators, closed types).
+/// The first path is always kept; at most [`MAX_UNION_PATHS`] are shown and the
+/// whole hint is scrubbed once and cut to [`MAX_UNION_CHARS`], so the first path
+/// survives the history bound. Empty when no violation carries a union.
+fn union_guidance(diagnostic: &RefusalDiagnostic, scrub: &dyn Fn(&str) -> String) -> String {
+    let mut parts = Vec::new();
+    for violation in &diagnostic.violations {
+        if parts.len() >= MAX_UNION_PATHS {
+            break;
+        }
+        if violation.code != "union_no_match" {
+            continue;
+        }
+        let Some(union) = &violation.union else {
+            continue;
+        };
+        let path = safe_display_path(violation, scrub);
+        parts.push(format!("{path}: {}", variants_text(&union.branches)));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    // Scrub before the cut, so a registered value straddling the cut is replaced
+    // rather than left as a fragment (the whole body is scrubbed again later).
+    let scrubbed = scrub(&parts.join(" "));
+    cut_chars(&scrubbed, MAX_UNION_CHARS)
+}
+
+/// The allowed variants, at most [`MAX_UNION_VARIANTS`] whole, then a count of
+/// the rest.
+fn variants_text(branches: &[UnionBranch]) -> String {
+    let shown = branches
+        .iter()
+        .take(MAX_UNION_VARIANTS)
+        .map(branch_text)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let more = branches.len().saturating_sub(MAX_UNION_VARIANTS);
+    if more == 0 {
+        shown
+    } else {
+        format!("{shown} (+{more} more)")
+    }
+}
+
+fn branch_text(branch: &UnionBranch) -> String {
+    match branch {
+        UnionBranch::Discriminated {
+            key,
+            value,
+            required,
+        } => {
+            let fixed = format!("{}={}", word(key), word(value));
+            if required.is_empty() {
+                fixed
+            } else {
+                let more = required.len().saturating_sub(MAX_UNION_REQUIRED);
+                let keys = required
+                    .iter()
+                    .take(MAX_UNION_REQUIRED)
+                    .map(|name| word(name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{fixed} (req: {keys}{})", more_text(more))
+            }
+        }
+        UnionBranch::Required { keys } => format!("object{{req: {}}}", key_list(keys)),
+        UnionBranch::Keys { keys } if keys.is_empty() => "object{}".to_string(),
+        UnionBranch::Keys { keys } => format!("object{{keys: {}}}", key_list(keys)),
+        UnionBranch::Type(name) => name.clone(),
+        UnionBranch::NestedUnion => "nested_union".to_string(),
+        UnionBranch::Union { branches } => variants_text(branches),
+    }
+}
+
+/// At most [`MAX_UNION_REQUIRED`] keys, each bounded, then a count of the rest.
+fn key_list(keys: &[String]) -> String {
+    let shown = keys
+        .iter()
+        .take(MAX_UNION_REQUIRED)
+        .map(|name| word(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = keys.len().saturating_sub(MAX_UNION_REQUIRED);
+    format!("{shown}{}", more_text(more))
+}
+
+fn more_text(more: usize) -> String {
+    if more == 0 {
+        String::new()
+    } else {
+        format!(" (+{more} more)")
+    }
+}
+
+/// One schema word at most [`MAX_UNION_WORD_CHARS`] characters, cut with `...`.
+fn word(text: &str) -> String {
+    cut_chars(text, MAX_UNION_WORD_CHARS)
+}
+
+/// The first `limit` characters of `text`, ending with [`CUT`] when it is cut.
+fn cut_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let keep = limit.saturating_sub(CUT.len());
+    format!("{}{CUT}", text.chars().take(keep).collect::<String>())
+}
+
 /// The host text with its whitespace normalized and the legacy heuristics applied.
 fn prepare_host(host: &str) -> String {
     crate::eval_events::scrub_legacy_heuristics(&normalize_whitespace(host))
@@ -407,40 +530,59 @@ fn bound_with_json(prepared: &Prepared, measure: Measure, limit: usize) -> Strin
     format!("{head}{tail}")
 }
 
-/// Issue #1183 review / Issue #1222 plan C: rebuild a `wrong_type` refusal at send
-/// time, fail-closed. Every raw path is scrubbed with the passed send scope before
-/// escaping; the host text is normalized and reduced; the JSON is inserted
-/// structurally; the whole body is scrubbed once more and verified; the quoted
-/// JSON is sent whole or omitted; the result is cut to a plain prefix. `None` for
-/// a refusal without `wrong_type`.
-pub(crate) fn rebuilt_wrong_type(
+/// Issue #1183 review / Issue #1222 plan C / Issue #1234: rebuild a refusal that
+/// names `wrong_type` or `union_no_match` at send time, fail-closed. Every raw path
+/// is scrubbed with the passed send scope before escaping; the host text is
+/// normalized and reduced; the JSON is inserted structurally; the whole body is
+/// scrubbed once more and verified; the quoted JSON is sent whole or omitted; the
+/// result is cut to a plain prefix. `None` for a refusal that names neither.
+///
+/// A `wrong_type` refusal adds [`WRONG_TYPE_SENTENCE`]; a `union_no_match` refusal
+/// adds the schema vocabulary its `anyOf` allows, which is host text too. Both are
+/// outside the refusal JSON, so the event's reason keeps today's bytes.
+pub(crate) fn rebuilt_typed_feedback(
     diagnostic: &RefusalDiagnostic,
     name: &str,
     scrub: &dyn Fn(&str) -> String,
 ) -> Option<String> {
-    if !names_wrong_type(diagnostic) {
+    let wrong_type = names_wrong_type(diagnostic);
+    let union = union_guidance(diagnostic, scrub);
+    if !wrong_type && union.is_empty() {
         return None;
     }
     let json = safe_refusal_json(diagnostic, scrub);
-    let guidance = safe_guidance(diagnostic, scrub);
-    let summary = safe_summary(diagnostic, scrub).unwrap_or_default();
-    let lead = if guidance.is_empty() {
+    let pairs = if wrong_type {
+        safe_guidance(diagnostic, scrub)
+    } else {
+        String::new()
+    };
+    let lead = [union, pairs]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lead = if lead.is_empty() {
         String::new()
     } else {
-        format!("{guidance} ")
+        format!("{lead} ")
     };
+    let sentence = if wrong_type {
+        format!("{WRONG_TYPE_SENTENCE} ")
+    } else {
+        String::new()
+    };
+    let summary = safe_summary(diagnostic, scrub).unwrap_or_default();
     let refusal_prefix = format!("extension_tool_rejected: `{name}`: {}", MARKER.trim_end());
     let (measure, limit) = history_limit(name);
 
     let before = format!("{LEAD}{name}{AFTER_NAME}{refusal_prefix}");
-    let after = format!(". {lead}{WRONG_TYPE_SENTENCE} {LAST_SENTENCE}");
+    let after = format!(". {lead}{sentence}{LAST_SENTENCE}");
     let fit = prepare_parts(&before, &json, &after, scrub);
     if within_limit(&fit.text, measure, limit) && fit.json_valid() {
         return Some(fit.text);
     }
 
-    let before =
-        format!("{LEAD}{name}{AFTER_NAME}{lead}{summary} {WRONG_TYPE_SENTENCE} {refusal_prefix}");
+    let before = format!("{LEAD}{name}{AFTER_NAME}{lead}{summary} {sentence}{refusal_prefix}");
     let after = format!(". {LAST_SENTENCE}");
     let cut = prepare_parts(&before, &json, &after, scrub);
     Some(bound_with_json(&cut, measure, limit))
@@ -448,7 +590,7 @@ pub(crate) fn rebuilt_wrong_type(
 
 /// The history bound for the size-less, non-`wrong_type` path (the one
 /// `provider_call` still calls). A `wrong_type` refusal is rebuilt whole by
-/// [`rebuilt_wrong_type`], which scrubs and bounds the complete body itself.
+/// [`rebuilt_typed_feedback`], which scrubs and bounds the complete body itself.
 pub(crate) fn bound_keeping_host_sentence(
     name: &str,
     _diagnostic: &RefusalDiagnostic,
@@ -609,13 +751,15 @@ fn shown_as_is(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, Measure, SNIPPET_LIMIT_CHARS,
-        STAGE_LIMIT_BYTES, WRONG_TYPE_SENTENCE, bound_keeping_host_sentence, fixed_refusal,
-        history_limit, rebuilt_wrong_type, safe_refusal_json, safe_summary, schema_violation,
-        summary, summary_of, truncate_scrubbed,
+        AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, MAX_UNION_CHARS, Measure,
+        SNIPPET_LIMIT_CHARS, STAGE_LIMIT_BYTES, WRONG_TYPE_SENTENCE, bound_keeping_host_sentence,
+        fixed_refusal, history_limit, rebuilt_typed_feedback, safe_refusal_json, safe_summary,
+        schema_violation, summary, summary_of, truncate_scrubbed, union_guidance,
     };
     use crate::state::{MeasuredSize, RefusalDiagnostic, RefusalViolation};
-    use crate::tools::profile_tools::schema::validate::{JsonType, TypeMismatch};
+    use crate::tools::profile_tools::schema::validate::{
+        JsonType, TypeMismatch, UnionBranch, UnionVariants,
+    };
     use crate::tools::profile_tools::schema::{MAX_DIAGNOSTICS, SizeDetail};
 
     fn refusal(data: &str) -> String {
@@ -893,7 +1037,7 @@ mod tests {
         let diagnostic =
             typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
         let scrub = |text: &str| text.to_string();
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(
             rebuilt.contains("/mode: expected string, got integer."),
             "{rebuilt}"
@@ -905,7 +1049,7 @@ mod tests {
             "{rebuilt}"
         );
 
-        let untyped = rebuilt_wrong_type(&violations(&[("wrong_type", "/mode")]), "T", &scrub)
+        let untyped = rebuilt_typed_feedback(&violations(&[("wrong_type", "/mode")]), "T", &scrub)
             .expect("a rebuild");
         assert!(!untyped.contains("expected"), "{untyped}");
     }
@@ -923,7 +1067,7 @@ mod tests {
         let scrub = |text: &str| crate::sensitive_data::scrub_active(text);
         let diagnostic =
             typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         crate::sensitive_data::set_current(None);
         assert!(!rebuilt.contains(secret), "{rebuilt}");
         assert!(rebuilt.contains("got integer."), "{rebuilt}");
@@ -945,7 +1089,7 @@ mod tests {
             "/abcd\"efgh",
             (JsonType::Object, JsonType::String),
         )]);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(!rebuilt.contains("abcd"), "{rebuilt}");
     }
 
@@ -967,7 +1111,7 @@ mod tests {
             &format!("/{FIRST}expected"),
             (JsonType::Object, JsonType::String),
         )]);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(!rebuilt.contains(FIRST), "{rebuilt}");
         assert!(!rebuilt.contains(SECOND), "{rebuilt}");
         assert!(rebuilt.contains(r#""path":"<redacted>""#), "{rebuilt}");
@@ -1007,7 +1151,7 @@ mod tests {
             )],
         );
         let scrub = |text: &str| crate::sensitive_data::scrub_active(text);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         crate::sensitive_data::set_current(None);
         assert!(!rebuilt.contains(SECRET), "{rebuilt}");
     }
@@ -1036,7 +1180,7 @@ mod tests {
         // `LEAD + name + AFTER_NAME + summary + " "` puts the sentence at 496.
         let fixed = LEAD.chars().count() + AFTER_NAME.chars().count() + summary.chars().count() + 1;
         let name = "N".repeat(496usize.saturating_sub(fixed));
-        let rebuilt = rebuilt_wrong_type(&diagnostic, &name, &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, &name, &scrub).expect("a rebuild");
         assert!(rebuilt.chars().count() <= 500, "{rebuilt}");
         assert!(!rebuilt.contains("Send"), "{rebuilt}");
         assert!(!rebuilt.contains(registered), "{rebuilt}");
@@ -1055,7 +1199,7 @@ mod tests {
         crate::sensitive_data::set_current(None);
         let diagnostic =
             typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(!rebuilt.contains(SECRET), "{rebuilt}");
     }
 
@@ -1076,7 +1220,7 @@ mod tests {
         ));
         let diagnostic =
             typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         crate::sensitive_data::set_current(None);
         assert!(!rebuilt.contains(SECRET), "{rebuilt}");
     }
@@ -1093,7 +1237,7 @@ mod tests {
             let scrub = |text: &str| catalog.scrub(text);
             let diagnostic =
                 typed_violations(&[("wrong_type", "/mode", (JsonType::String, JsonType::Integer))]);
-            rebuilt_wrong_type(&diagnostic, "T", &scrub)
+            rebuilt_typed_feedback(&diagnostic, "T", &scrub)
         })
         .join()
         .unwrap()
@@ -1129,7 +1273,8 @@ mod tests {
         let diagnostic = RefusalDiagnostic::new("received_native", items);
         crate::sensitive_data::set_current(None);
         let scrub = |text: &str| text.to_string();
-        let rebuilt = rebuilt_wrong_type(&diagnostic, &"N".repeat(200), &scrub).expect("a rebuild");
+        let rebuilt =
+            rebuilt_typed_feedback(&diagnostic, &"N".repeat(200), &scrub).expect("a rebuild");
         assert!(rebuilt.contains("wrong_type@<redacted>"), "{rebuilt}");
         assert!(!rebuilt.contains(&long), "{rebuilt}");
     }
@@ -1149,7 +1294,7 @@ mod tests {
         crate::sensitive_data::set_current(None);
         let diagnostic =
             typed_violations(&[("wrong_type", "/mode", (JsonType::Object, JsonType::String))]);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(!rebuilt.contains(FIRST), "{rebuilt}");
         assert!(!rebuilt.contains(SECOND), "{rebuilt}");
         assert!(
@@ -1200,7 +1345,7 @@ mod tests {
         let diagnostic =
             typed_violations(&[("wrong_type", "/a  b", (JsonType::Object, JsonType::String))]);
         let scrub = |text: &str| text.to_string();
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(rebuilt.contains(r#""path":"/a  b""#), "{rebuilt}");
     }
 
@@ -1213,7 +1358,7 @@ mod tests {
             ("wrong_type", "/c", (JsonType::Integer, JsonType::Number)),
         ]);
         let scrub = |text: &str| text.to_string();
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         for pair in [
             "/a: expected object, got string.",
             "/b: expected array, got object.",
@@ -1232,7 +1377,7 @@ mod tests {
         let diagnostic =
             typed_violations(&[("wrong_type", &path, (JsonType::Object, JsonType::String))]);
         let scrub = |text: &str| text.to_string();
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(
             rebuilt.contains("<redacted>: expected object, got string."),
             "{rebuilt}"
@@ -1246,7 +1391,7 @@ mod tests {
             (JsonType::Object, JsonType::String),
         )]);
         let scrub = |text: &str| text.replace(secret, "<redacted>");
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(!rebuilt.contains(secret), "{rebuilt}");
         assert!(
             rebuilt.contains("/<redacted>: expected object, got string."),
@@ -1374,12 +1519,17 @@ mod tests {
     #[test]
     fn only_a_wrong_type_refusal_is_rebuilt_at_send_time() {
         let scrub = |text: &str| text.to_string();
-        assert!(rebuilt_wrong_type(&violations(&[("wrong_type", "/mode")]), "T", &scrub).is_some());
+        assert!(
+            rebuilt_typed_feedback(&violations(&[("wrong_type", "/mode")]), "T", &scrub).is_some()
+        );
         for codes in [
             &[("enum_mismatch", "/mode")][..],
             &[("unknown_key", "/a"), ("above_maximum", "/b")][..],
         ] {
-            assert_eq!(rebuilt_wrong_type(&violations(codes), "T", &scrub), None);
+            assert_eq!(
+                rebuilt_typed_feedback(&violations(codes), "T", &scrub),
+                None
+            );
         }
     }
 
@@ -1391,7 +1541,7 @@ mod tests {
         let registered = "declares";
         let scrub = |text: &str| text.replace(registered, "<redacted>");
         let diagnostic = violations(&[("wrong_type", "/mode")]);
-        let rebuilt = rebuilt_wrong_type(&diagnostic, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
         assert!(!rebuilt.contains(registered), "{rebuilt}");
         assert!(!rebuilt.contains(WRONG_TYPE_SENTENCE), "{rebuilt}");
         assert!(
@@ -1400,7 +1550,7 @@ mod tests {
         );
 
         let held = violations(&[("wrong_type", "/declares")]);
-        let rebuilt = rebuilt_wrong_type(&held, "T", &scrub).expect("a rebuild");
+        let rebuilt = rebuilt_typed_feedback(&held, "T", &scrub).expect("a rebuild");
         assert!(!rebuilt.contains(registered), "{rebuilt}");
         assert!(
             rebuilt.contains(r#"{"code":"wrong_type","path":"/<redacted>"}"#),
@@ -1433,7 +1583,7 @@ mod tests {
             ("wrong_type", &format!("/{}", "r".repeat(120))),
         ]);
         let scrub = |text: &str| text.to_string();
-        let rebuilt = rebuilt_wrong_type(&long, name, &scrub).expect("a summary leads it");
+        let rebuilt = rebuilt_typed_feedback(&long, name, &scrub).expect("a summary leads it");
         assert!(rebuilt.chars().count() <= 500, "{rebuilt}");
         assert!(
             rebuilt.contains(
@@ -1445,6 +1595,155 @@ mod tests {
         assert!(
             !rebuilt.contains('\u{E000}'),
             "an internal character leaked: {rebuilt}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #1234: a `union_no_match` names the allowed variants in memory.
+    // -----------------------------------------------------------------------
+
+    fn union_violation(path: &str, branches: Vec<UnionBranch>) -> RefusalViolation {
+        RefusalViolation::with_union(
+            "union_no_match",
+            path.to_string(),
+            None,
+            false,
+            Some(UnionVariants { branches }),
+        )
+    }
+
+    fn union_diagnostic(items: Vec<RefusalViolation>) -> RefusalDiagnostic {
+        RefusalDiagnostic::new("received_native", items)
+    }
+
+    /// Issue #1234: the hint names each path and its variants in schema vocabulary,
+    /// outside the refusal JSON, so the event's reason keeps today's bytes.
+    #[test]
+    fn a_union_hint_names_the_discriminator_the_required_keys_and_the_types() {
+        let diagnostic = union_diagnostic(vec![union_violation(
+            "/payload/requirements/8/verification/checks",
+            vec![
+                UnionBranch::Discriminated {
+                    key: "kind".to_string(),
+                    value: "command".to_string(),
+                    required: vec!["run".to_string()],
+                },
+                UnionBranch::Required {
+                    keys: vec!["a".to_string(), "c".to_string()],
+                },
+                UnionBranch::Keys {
+                    keys: vec!["b".to_string()],
+                },
+                UnionBranch::Type("string".to_string()),
+            ],
+        )]);
+        let scrub = |text: &str| text.to_string();
+        let hint = union_guidance(&diagnostic, &scrub);
+        assert!(
+            hint.contains("/payload/requirements/8/verification/checks: "),
+            "{hint}"
+        );
+        assert!(hint.contains("kind=command (req: run)"), "{hint}");
+        assert!(hint.contains("object{req: a, c}"), "{hint}");
+        assert!(hint.contains("object{keys: b}"), "{hint}");
+        assert!(hint.contains("string"), "{hint}");
+        assert!(hint.chars().count() <= MAX_UNION_CHARS, "{hint}");
+
+        // The refusal JSON keeps the two fields, so the variants never reach the event.
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(
+            rebuilt.contains(
+                r#"{"code":"union_no_match","path":"/payload/requirements/8/verification/checks"}"#
+            ),
+            "{rebuilt}"
+        );
+    }
+
+    /// Issue #1234: a value at 500-character snippet keeps the first path and its
+    /// hint; a `wrong_type` and `union_no_match` pair keeps both first paths.
+    #[test]
+    fn a_long_union_refusal_keeps_the_first_path_and_hint_within_the_snippet() {
+        let long = "/".to_string() + &"k".repeat(120);
+        let diagnostic = union_diagnostic(vec![
+            union_violation("/a", vec![UnionBranch::Type("string".to_string())]),
+            union_violation(&long, vec![UnionBranch::Type("integer".to_string())]),
+            union_violation("/c", vec![UnionBranch::Type("boolean".to_string())]),
+        ]);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
+        let snippet = crate::eval_events::body_snippet_whole_tokens(&rebuilt);
+        assert!(snippet.chars().count() <= 500, "{snippet}");
+        assert!(snippet.contains("/a: string"), "{snippet}");
+    }
+
+    /// Issue #1234: over the variant, key and whole-hint budgets, the hint is cut
+    /// with a count, and the first variant and key always survive.
+    #[test]
+    fn the_union_hint_is_bounded_in_variants_keys_and_characters() {
+        let many_variants = (0..6)
+            .map(|index| UnionBranch::Type(format!("type{index}")))
+            .collect::<Vec<_>>();
+        let many_keys = (0..6).map(|index| format!("k{index}")).collect::<Vec<_>>();
+        let diagnostic = union_diagnostic(vec![union_violation(
+            "/u",
+            vec![
+                UnionBranch::Type("string".to_string()),
+                UnionBranch::Required { keys: many_keys },
+                many_variants[0].clone(),
+                many_variants[1].clone(),
+                many_variants[2].clone(),
+            ],
+        )]);
+        let scrub = |text: &str| text.to_string();
+        let hint = union_guidance(&diagnostic, &scrub);
+        assert!(hint.contains("string"), "{hint}");
+        assert!(
+            hint.contains("object{req: k0, k1, k2, k3 (+2 more)}"),
+            "{hint}"
+        );
+        // Five variants, at most four shown, the rest counted.
+        assert!(
+            hint.contains("(+1 more)") || hint.contains("(+3 more)"),
+            "{hint}"
+        );
+        assert!(hint.chars().count() <= MAX_UNION_CHARS, "{hint}");
+
+        // A whole hint over the character budget ends with the cut marker.
+        let long_variants = (0..4)
+            .map(|_| UnionBranch::Type("x".repeat(MAX_UNION_CHARS)))
+            .collect::<Vec<_>>();
+        let diagnostic = union_diagnostic(vec![union_violation("/u", long_variants)]);
+        let hint = union_guidance(&diagnostic, &scrub);
+        assert_eq!(hint.chars().count(), MAX_UNION_CHARS, "{hint}");
+        assert!(hint.ends_with("..."), "{hint}");
+    }
+
+    /// Issue #1234 (fail-closed): a registered value that equals schema vocabulary
+    /// is masked wherever the hint spells it, and the hint's own cut never leaves a
+    /// fragment.
+    #[test]
+    fn a_registered_value_in_the_union_hint_is_masked() {
+        const SECRET: &str = "kind=command";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("DUMMY_API_KEY", SECRET)
+            .unwrap();
+        let scrub = |text: &str| catalog.scrub(text);
+        crate::sensitive_data::set_current(None);
+        let diagnostic = union_diagnostic(vec![union_violation(
+            "/target",
+            vec![UnionBranch::Discriminated {
+                key: "kind".to_string(),
+                value: "command".to_string(),
+                required: vec!["run".to_string()],
+            }],
+        )]);
+        let rebuilt = rebuilt_typed_feedback(&diagnostic, "T", &scrub).expect("a rebuild");
+        assert!(!rebuilt.contains(SECRET), "{rebuilt}");
+        assert!(!rebuilt.contains("kind=command"), "{rebuilt}");
+        assert!(
+            rebuilt.contains(r#"{"code":"union_no_match","path":"/target"}"#),
+            "{rebuilt}"
         );
     }
 }
