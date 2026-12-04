@@ -95,6 +95,9 @@ const RESERVED_WORDS_PROMPT: &str = "Check fake-dummy-credential-974-not-a-real-
 #[path = "support/outer_seccomp.rs"]
 mod outer_seccomp;
 
+#[path = "support/hanging_fake.rs"]
+mod hanging_fake;
+
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn lock() -> MutexGuard<'static, ()> {
@@ -1957,7 +1960,7 @@ impl LaunchWatch {
 /// A tool that stays until its clock ends, so a start of it cannot be missed.
 fn staying_fake() -> Fake {
     Fake {
-        head: "while :; do :; done".to_string(),
+        head: hanging_fake::spin(),
         ..Fake::default()
     }
 }
@@ -2725,8 +2728,8 @@ mod strict {
         INDEX_OUTPUT, INDEX_PROFILE, INDEX_TOOL, INDEX_TOOL_ID, NOOP_UI, OTHER_ENTRIES, OUTPUT,
         Ordering, PACK_HOST, PLAN_GOAL, REGISTRY_ENV, Responder, SESSION_ENTRIES, SessionSnapshot,
         VALID, Value, admit_selected, base_config, binary_command, binary_refused, call,
-        client_from_config, config_schema, generate_step_plan, index_schema, json, lock,
-        pack_selection_env, pinned_shell, render_ultra_plan, run_entry,
+        client_from_config, config_schema, generate_step_plan, hanging_fake, index_schema, json,
+        lock, pack_selection_env, pinned_shell, render_ultra_plan, run_entry,
         run_session_with_outcome_with_ui, run_with, set_env, sha256, step_plan, step_plan_reply,
         strict_available, test_child, text_reply, tool_reply, ultra_plan, write_plans,
     };
@@ -3305,8 +3308,8 @@ mod strict {
             return;
         }
         for (label, tail) in [
-            ("stdout", "while :; do printf 'xxxxxxxxxxxxxxxx'; done"),
-            ("stderr", "while :; do printf 'xxxxxxxxxxxxxxxx' >&2; done"),
+            ("stdout", hanging_fake::flood("xxxxxxxxxxxxxxxx")),
+            ("stderr", hanging_fake::flood_err("xxxxxxxxxxxxxxxx")),
         ] {
             let env = Env::new();
             env.with_old_bytes();
@@ -3331,7 +3334,7 @@ mod strict {
         if !strict_ready() {
             return;
         }
-        let spin = "while :; do :; done";
+        let spin = hanging_fake::spin();
         let env = Env::new();
         env.with_old_bytes();
         env.write_changed(&fake_with(|f| f.head = spin.to_string()), &|descriptor| {
@@ -3370,7 +3373,11 @@ mod strict {
         );
         // The script starts by reading a line: replace it with a spin, still pinned.
         let directory = env.tools.join(super::CONFIG_TOOL_ID);
-        std::fs::write(directory.join("tool.sh"), "while :; do :; done\n").unwrap();
+        std::fs::write(
+            directory.join("tool.sh"),
+            format!("{}\n", hanging_fake::spin()),
+        )
+        .unwrap();
         repin(&env);
         let started = Instant::now();
         let (_, result) = run_with(&env.config("http://unused"), call(VALID));
@@ -3400,12 +3407,12 @@ mod strict {
             return;
         }
         for (label, head) in [
-            ("a same-group child", "( while :; do :; done ) &"),
-            ("a subshell", "( : )"),
+            ("a same-group child", hanging_fake::same_group_child()),
+            ("a subshell", "( : )".to_string()),
         ] {
             let env = Env::new();
             env.with_old_bytes();
-            env.write_tool(&fake_with(|f| f.head = head.to_string()));
+            env.write_tool(&fake_with(|f| f.head = head));
             let (_, result) = run_with(&env.config("http://unused"), call(VALID));
             assert!(result.is_err(), "{label}: {result:?}");
             let error = result.unwrap_err();
@@ -4006,7 +4013,7 @@ done"#;
                 "a clock",
                 fake_with(|f| {
                     f.diagnostics = NOISE.to_string();
-                    f.tail = format!("{STDERR_NOISE}\nwhile :; do :; done");
+                    f.tail = format!("{STDERR_NOISE}\n{}", hanging_fake::spin());
                 }),
                 500,
             ),
@@ -4087,7 +4094,7 @@ done"#;
         let env = Env::new();
         env.with_old_bytes();
         env.write_tool(&fake_with(|f| {
-            f.head = "until [[ -e $PWD/changed ]]; do :; done".to_string();
+            f.head = hanging_fake::wait_until("[ -e $PWD/changed ]");
         }));
         let directory = env.tools.join(super::CONFIG_TOOL_ID);
         let script = directory.join("tool.sh").display().to_string();
@@ -4122,7 +4129,7 @@ done"#;
         let env = Env::new();
         env.with_old_bytes();
         env.write_tool(&fake_with(|f| {
-            f.head = "until (( SECONDS >= 3 )); do :; done".to_string();
+            f.head = hanging_fake::wait_until("(( SECONDS >= 3 ))");
         }));
         let contract = env.evidence.join("contract.json");
         std::fs::write(
@@ -4213,7 +4220,7 @@ done"#;
         }
         let env = Env::new();
         env.with_old_bytes();
-        env.write_tool(&fake_with(|f| f.head = "while :; do :; done".to_string()));
+        env.write_tool(&fake_with(|f| f.head = hanging_fake::spin()));
         // Fires only once the fixed script is really running, by its unique path.
         let script = env.tools.join(super::CONFIG_TOOL_ID).join("tool.sh");
         let started = Instant::now();
@@ -4358,7 +4365,7 @@ done"#;
         }
         let env = Env::new();
         env.with_old_bytes();
-        env.write_tool(&fake_with(|f| f.head = "while :; do :; done".to_string()));
+        env.write_tool(&fake_with(|f| f.head = hanging_fake::spin()));
         let admitted = admit_selected(&env.root, CONFIG_PROFILE, None)
             .unwrap()
             .unwrap();

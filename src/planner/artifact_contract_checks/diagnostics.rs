@@ -238,6 +238,7 @@ mod tests {
     use super::{
         MAX_OWNERSHIP_BYTES, Ownership, accepted, event_value, group, member_overhead, safe_text,
     };
+    use crate::bounded_process::hanging_fake;
     use crate::verification::report::artifact_diagnostics::{
         ArtifactDiagnostic, MAX_BYTES, MAX_DIAGNOSTICS,
     };
@@ -950,8 +951,9 @@ mod tests {
             std::fs::create_dir_all(path).unwrap();
         }
         let script = format!(
-            "printf '%s\\n' '{}'\nwhile :; do :; done\n",
-            r#"{"protocol":"artifact-contract.result/v1","request_id":"req-1","nonce":"n","input_digests":[],"checks":[{"check_id":"rows/beta","target_id":null,"status":"failed","counts":{"expected":1,"executed":1,"passed":0,"failed":1,"unresolved":0},"diagnostics":[{"code":"CANCEL-CANARY","message":"never carried"}]}]}"#
+            "printf '%s\\n' '{}'\n{}\n",
+            r#"{"protocol":"artifact-contract.result/v1","request_id":"req-1","nonce":"n","input_digests":[],"checks":[{"check_id":"rows/beta","target_id":null,"status":"failed","counts":{"expected":1,"executed":1,"passed":0,"failed":1,"unresolved":0},"diagnostics":[{"code":"CANCEL-CANARY","message":"never carried"}]}]}"#,
+            hanging_fake::spin()
         );
         std::fs::write(tooling.join("gate.sh"), &script).unwrap();
         let shell = std::fs::canonicalize("/bin/sh").unwrap();

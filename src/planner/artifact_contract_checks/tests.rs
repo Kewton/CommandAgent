@@ -20,6 +20,7 @@ use super::protocol::{
     counts_agree, parse_request, parse_result, validate_result,
 };
 use super::{Receipt, admit, run_check};
+use crate::bounded_process::hanging_fake;
 use crate::planner::capability_catalog::artifact::ArtifactContractCheck;
 
 const SHARED_PRELUDE: &str = r#"IFS= read -r envelope || :
@@ -40,7 +41,9 @@ while :; do
 done
 "#;
 
-const LEDGER_BODY: &str = r#"mode=$1
+fn ledger_body() -> String {
+    format!(
+        r#"mode=$1
 rows_file=$2
 code=$3
 observe=$4
@@ -55,17 +58,22 @@ case $mode in
   relink_same) /bin/rm -f "$workspace/$last_path"; /bin/ln -s "$observe/same-decl.txt" "$workspace/$last_path" ;;
   relink_dir) /bin/mv "$workspace/input" "$observe/moved-input"; /bin/ln -s "$observe/moved-input" "$workspace/input" ;;
   sleep) /bin/sleep 30 ;;
-  grandchild) ( while :; do printf x >> "$observe/beat"; /bin/sleep 0.05; done ) & /bin/sleep 30 ;;
-  flood) while :; do printf '%s' 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done ;;
+  grandchild) {heartbeat} /bin/sleep 30 ;;
+  flood) {flood} ;;
   garbage) printf 'PASS all checks\n'; exit "$code" ;;
   stale_nonce) nonce=0190aaaa-0000-7000-8000-000000000000 ;;
   stale_request) request_id=previous-request ;;
-  stale_digest) digests="{\"input_id\":\"spec\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},{\"input_id\":\"decl\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}" ;;
+  stale_digest) digests="{{\"input_id\":\"spec\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}},{{\"input_id\":\"decl\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}" ;;
   *) ;;
 esac
-printf '{"protocol":"artifact-contract.result/v1","request_id":"%s","nonce":"%s","input_digests":[%s],"checks":%s}\n' "$request_id" "$nonce" "$digests" "$rows"
+printf '{{"protocol":"artifact-contract.result/v1","request_id":"%s","nonce":"%s","input_digests":[%s],"checks":%s}}\n' "$request_id" "$nonce" "$digests" "$rows"
 exit "$code"
-"#;
+"#,
+        heartbeat = hanging_fake::heartbeat("$observe/beat"),
+        flood =
+            hanging_fake::flood("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    )
+}
 
 const TALLY_BODY: &str = r#"expected=$1
 count=0
@@ -113,7 +121,7 @@ impl Harness {
         fs::create_dir_all(config.join("adapters")).unwrap();
         fs::write(
             tooling.join("ledger.sh"),
-            format!("{SHARED_PRELUDE}{LEDGER_BODY}"),
+            format!("{SHARED_PRELUDE}{}", ledger_body()),
         )
         .unwrap();
         fs::write(
