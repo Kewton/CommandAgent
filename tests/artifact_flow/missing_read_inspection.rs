@@ -14,7 +14,7 @@ use commandagent::tools::registry::ToolSpec;
 use serde_json::{Value, json};
 
 const TARGET: &str = "src/lib/persistence.cjs";
-const SOURCE: &str = include_str!("corpus/apps/missing-read-correction/implementation.cjs");
+const SOURCE: &str = include_str!("../corpus/apps/missing-read-correction/implementation.cjs");
 
 #[derive(Clone)]
 struct InspectionReplay {
@@ -108,7 +108,7 @@ impl ChatClient for InspectionReplay {
 fn run_inspection(attempt_write: bool, implementation: &'static str) {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("ready.txt"), "original input").unwrap();
-    let verifier = include_str!("corpus/apps/missing-read-correction/verify.cjs");
+    let verifier = include_str!("../corpus/apps/missing-read-correction/verify.cjs");
     std::fs::write(root.path().join("verify.cjs"), verifier).unwrap();
     let contract = root.path().join("completion-contract.json");
     let original = serde_json::to_vec(&json!({"required_paths":[TARGET, "verify.cjs"], "verify_commands":["node verify.cjs"], "protected_paths":["verify.cjs"], "verify_repair_cap":1})).unwrap();

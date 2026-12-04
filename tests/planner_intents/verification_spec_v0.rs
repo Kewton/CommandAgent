@@ -5,14 +5,14 @@ use commandagent::verification_spec::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-const CREATE: &str = include_str!("fixtures/verification_spec_v0/create.json");
-const FIX: &str = include_str!("fixtures/verification_spec_v0/fix.json");
-const INVESTIGATE: &str = include_str!("fixtures/verification_spec_v0/investigate.json");
-const UNKNOWN: &str = include_str!("fixtures/verification_spec_v0/unknown.json");
+const CREATE: &str = include_str!("../fixtures/verification_spec_v0/create.json");
+const FIX: &str = include_str!("../fixtures/verification_spec_v0/fix.json");
+const INVESTIGATE: &str = include_str!("../fixtures/verification_spec_v0/investigate.json");
+const UNKNOWN: &str = include_str!("../fixtures/verification_spec_v0/unknown.json");
 const SHADOW_PROVIDER_UNAVAILABLE: &str =
-    include_str!("fixtures/verification_spec_v0/shadow-provider-unavailable.json");
-const SCHEMA: &str = include_str!("../eval/goal_verify/v0/verification-spec.schema.json");
-const PROMPT: &str = include_str!("../eval/goal_verify/v0/verification-spec.prompt.txt");
+    include_str!("../fixtures/verification_spec_v0/shadow-provider-unavailable.json");
+const SCHEMA: &str = include_str!("../../eval/goal_verify/v0/verification-spec.schema.json");
+const PROMPT: &str = include_str!("../../eval/goal_verify/v0/verification-spec.prompt.txt");
 
 #[test]
 fn create_golden_preserves_original_goal_and_tracks_provider_provenance() {

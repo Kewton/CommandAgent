@@ -30,7 +30,7 @@ use commandagent::minimal_loop::interaction_probe::{
 use tempfile::TempDir;
 
 const FAKE_COMMIT_PLAYWRIGHT: &str =
-    include_str!("corpus/apps/editor-save-committed-readback/fixtures/fake-playwright.cjs");
+    include_str!("../corpus/apps/editor-save-committed-readback/fixtures/fake-playwright.cjs");
 
 const NOTES_PAGE: &str = r#""use client";
 import { useEffect, useState } from "react";

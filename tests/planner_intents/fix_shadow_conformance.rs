@@ -10,7 +10,7 @@ use commandagent::verification_spec::{VerificationIntent, parse_provider_spec};
 use serde_json::{Value, json};
 
 const GOAL: &str = "Fix the parser crash reproduced by cargo test parser.";
-const FIX_SHADOW: &str = include_str!("fixtures/verification_spec_v0/fix-shadow-full.json");
+const FIX_SHADOW: &str = include_str!("../fixtures/verification_spec_v0/fix-shadow-full.json");
 
 fn observation(
     requirement: &str,
