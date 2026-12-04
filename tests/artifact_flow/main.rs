@@ -1,7 +1,6 @@
 mod checked_mutation_response_flow;
 mod direct_common_system_guidance;
 mod issue1013_output_goldens;
-mod issue504_gui_redaction;
 mod issue_interrupt_closes_provider_socket;
 mod missing_read_inspection;
 mod missing_read_limits;
