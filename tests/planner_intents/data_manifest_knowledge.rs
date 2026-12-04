@@ -62,7 +62,7 @@ template_owned.path_contains={}\n",
 
     assert_eq!(
         actual,
-        include_str!("golden/data_manifest_v1_knowledge.txt")
+        include_str!("../golden/data_manifest_v1_knowledge.txt")
     );
 }
 

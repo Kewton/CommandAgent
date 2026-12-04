@@ -3,8 +3,9 @@ use commandagent::planner::verify::{
     validate_verify_command,
 };
 
-const RUN6_REJECTION: &str =
-    include_str!("corpus/apps/test0716_data7b_quoted_lint/fixtures/run6-runtime-rejection.jsonl");
+const RUN6_REJECTION: &str = include_str!(
+    "../corpus/apps/test0716_data7b_quoted_lint/fixtures/run6-runtime-rejection.jsonl"
+);
 
 #[test]
 fn measured_run6_quoted_python_payload_passes_the_shared_verify_boundary() {

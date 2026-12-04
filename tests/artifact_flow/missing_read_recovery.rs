@@ -11,7 +11,7 @@ use commandagent::tools::registry::ToolSpec;
 use serde_json::{Value, json};
 
 const TARGET: &str = "src/lib/persistence.cjs";
-const SOURCE: &str = include_str!("corpus/apps/missing-read-correction/implementation.cjs");
+const SOURCE: &str = include_str!("../corpus/apps/missing-read-correction/implementation.cjs");
 
 #[derive(Clone)]
 struct CorrectMissingRead {
@@ -74,7 +74,7 @@ fn missing_read_recovers_via_write_and_registered_verification() {
     let contract = root.path().join("completion-contract.json");
     std::fs::write(
         root.path().join("verify.cjs"),
-        include_str!("corpus/apps/missing-read-correction/verify.cjs"),
+        include_str!("../corpus/apps/missing-read-correction/verify.cjs"),
     )
     .unwrap();
     let contract_bytes = serde_json::to_vec(&json!({
