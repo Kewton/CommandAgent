@@ -35,7 +35,7 @@ fn manifest_v1_root_sections_match_golden() {
     let actual = format!("{}\n", MANIFEST_V1_SECTIONS.join("\n"));
     assert_eq!(
         actual,
-        include_str!("golden/profile_manifest_v1_sections.txt")
+        include_str!("../golden/profile_manifest_v1_sections.txt")
     );
 }
 
@@ -60,7 +60,7 @@ fn v1_represents_both_artifact_group_cardinalities_and_rejects_v0() {
         data.artifacts.groups[0].cardinality,
         ArtifactCardinality::ExactlyOneOf
     );
-    let v0 = include_str!("../src/planner/profiles/data/manifest.toml").replacen(
+    let v0 = include_str!("../../src/planner/profiles/data/manifest.toml").replacen(
         "schema_version = \"v1\"",
         "schema_version = \"v0\"",
         1,
@@ -70,7 +70,7 @@ fn v1_represents_both_artifact_group_cardinalities_and_rejects_v0() {
 
 #[test]
 fn v1_rejects_invalid_artifact_groups_and_guidance_triggers() {
-    let data = include_str!("../src/planner/profiles/data/manifest.toml");
+    let data = include_str!("../../src/planner/profiles/data/manifest.toml");
     let bad_preferred = data.replacen(
         "preferred = \"output/report.md\"",
         "preferred = \"output/report.txt\"",
