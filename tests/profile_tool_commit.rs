@@ -1874,7 +1874,9 @@ fn below(rows: &[ProcessRow], top: i32) -> Vec<i32> {
     found
 }
 
-/// Every running process's command line, or nothing when the table could not be read.
+/// Every running process's command line, or nothing when the table could not be read. Callers
+/// that only poll for a process cannot tell "not there yet" from "the read failed"; the launch
+/// watch reads the table itself so that a failure is counted, not mistaken for a miss.
 fn running_command_lines() -> Vec<String> {
     process_snapshot()
         .map(|rows| rows.into_iter().map(|row| row.command).collect())
@@ -1888,8 +1890,13 @@ fn running_command_lines() -> Vec<String> {
 /// This samples the process list about every 20 ms, so it is no count of starts. A process
 /// that ends between two samples is not seen, and no sample follows the stop. A zero here
 /// means this staying fake was never seen, and says nothing about a short-lived tool.
+///
+/// A sample whose read of the process table failed is counted apart from a miss, so the zero a
+/// refusal test asks for can never be produced by a failed read. [`Self::finish`] requires that
+/// count to be zero.
 struct LaunchWatch {
     seen: Arc<AtomicUsize>,
+    failed: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -1899,16 +1906,22 @@ impl LaunchWatch {
         let script = env.tools.join(CONFIG_TOOL_ID).join("tool.sh");
         let script = script.to_str().unwrap().to_string();
         let seen = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (seen, stop, script) = (seen.clone(), stop.clone(), script.clone());
+            let (seen, failed, stop, script) =
+                (seen.clone(), failed.clone(), stop.clone(), script.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    if running_command_lines()
-                        .iter()
-                        .any(|line| line.contains(&script))
-                    {
-                        seen.fetch_add(1, Ordering::SeqCst);
+                    match process_snapshot() {
+                        Ok(rows) => {
+                            if rows.iter().any(|row| row.command.contains(&script)) {
+                                seen.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(_) => {
+                            failed.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -1916,6 +1929,7 @@ impl LaunchWatch {
         };
         Self {
             seen,
+            failed,
             stop,
             thread: Some(thread),
         }
@@ -1924,9 +1938,18 @@ impl LaunchWatch {
     /// Stops sampling and answers how many samples saw the tool. A sample that was already
     /// reading the process list when the loop was told to stop still runs to its end here, and
     /// its answer counts: this joins the thread rather than discarding the read in flight.
+    ///
+    /// It also requires that no sample failed to read the table. Without that, a failed read
+    /// would look exactly like a miss and a refusal test's `seen == 0` would pass on evidence it
+    /// never gathered. A failed read panics here, in both the refusal and the witness test.
     fn finish(mut self) -> usize {
         self.stop.store(true, Ordering::SeqCst);
         self.thread.take().unwrap().join().unwrap();
+        let failed = self.failed.load(Ordering::SeqCst);
+        assert_eq!(
+            failed, 0,
+            "the process table could not be read {failed} times, so a seen count proves nothing"
+        );
         self.seen.load(Ordering::SeqCst)
     }
 }
@@ -3410,7 +3433,8 @@ mod strict {
     /// earlier reader forked `/bin/ps`; under load a single fork of it was measured taking 30.5 s,
     /// longer than the tool's 30 s life, so its one read could land before the tool existed.
     /// Extending the wait would not have helped, because the fork — not the wait — was what
-    /// stalled. That is why the bound stays at the tool's own clock and the reader changed.
+    /// stalled. So the 60 s constant is only a valve: how long the observation really takes is
+    /// set by the tool's own 30 s life, not by this number.
     const SEEN_WITHIN: Duration = Duration::from_secs(60);
     const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
