@@ -53,6 +53,8 @@ mod budget_exhaustion_observation;
 #[path = "loop_run/context.rs"]
 mod context;
 mod contract_outcome;
+#[path = "loop_run/dangerous_command_limit.rs"]
+mod dangerous_command_limit;
 #[path = "loop_run/error.rs"]
 mod error;
 mod implementation_completion;
@@ -535,6 +537,9 @@ fn run_session_planned(
     let mut verify_repair_state = VerifyRepairState::default();
     let mut write_required_state = WriteRequiredState::default();
     let mut recoverable_tool_error_state = RecoverableToolErrorState::default();
+    // Issue #1238: a run-wide cap on dangerous-command refusals, never reset by
+    // a success, that ends the run when the third refusal is reached.
+    let mut dangerous_command_run = dangerous_command_limit::DangerousCommandRunLimit::default();
     let mut execution_progress_tracker = ExecutionProgressTracker::default();
     let mut post_write_completion_tracker = PostWriteCompletionTracker::default();
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
@@ -1748,6 +1753,45 @@ fn run_session_planned(
                         }
                     }
                     result
+                }
+                // Issue #1238: the `Bash` structural refusal is recoverable while
+                // under a fixed per-run cap. It is matched by type, never by a
+                // substring of model text, so a quoted phrase stays a hard error.
+                Err(err) if dangerous_command_limit::is_dangerous_block(&call.name, &err) => {
+                    batch_had_recoverable_tool_error = true;
+                    post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                    budget_observation.note_tool_error(&call.name);
+                    budget_closing.note_tool_error(&call.name, &call.arguments, &err);
+                    let total = dangerous_command_run.record();
+                    // The identical-message streak is reused as before; the run
+                    // total is what a success cannot reset.
+                    let repeats = recoverable_tool_error_state.record(&call.name, &err);
+                    eval_events::emit(
+                        config.eval_events_path.as_deref(),
+                        json!({
+                            "event": "tool_validation_error",
+                            "name": call.name.as_str(),
+                            "error_kind": "dangerous_command",
+                            "missing_arg": Value::Null,
+                            "repeat_count": total,
+                        }),
+                    );
+                    if repeats >= recoverable_tool_error_repeat_limit()
+                        || dangerous_command_run.limit_reached()
+                    {
+                        eval_events::emit(
+                            config.eval_events_path.as_deref(),
+                            json!({
+                                "event": "loop_stop",
+                                "reason": "recoverable_tool_error_repeated",
+                                "name": call.name.as_str(),
+                                "error_kind": "dangerous_command",
+                                "repeat_count": total - 1,
+                            }),
+                        );
+                        bail!("recoverable tool error repeated: dangerous_command");
+                    }
+                    dangerous_command_limit::refusal_feedback(&call.name)
                 }
                 Err(err) if recoverable_tool_error(&err) || recoverable_workspace_escape(&err) => {
                     typed_refusal = err
@@ -4412,6 +4456,7 @@ mod tests {
     include!("loop_run/issue420_tests.rs");
     include!("loop_run/issue440_tests.rs");
     include!("loop_run/issue1236_recoverable_path_tests.rs");
+    include!("loop_run/issue1238_dangerous_command_tests.rs");
 
     #[test]
     fn command_timeout_repetition_uses_similarity_and_guides_strategy_change() {
@@ -6692,24 +6737,32 @@ export default function Page(){
         assert!(text.contains("\"last_target_path\":\"a.txt\""));
     }
 
+    /// Issue #1238: a dangerous command is no longer fatal on the first turn.
+    /// It is refused without running, and the run stops only when the fixed
+    /// per-run cap is reached. This replaces the old first-occurrence abort
+    /// with a stricter check: zero side effects and cap termination.
     #[test]
-    fn dangerous_command_remains_hard_error() {
+    fn dangerous_command_is_bounded_by_the_run_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let mut fake = Fake::new(vec![Ok(AssistantReply {
-            content: String::new(),
-            tool_calls: vec![ToolCall::new("Bash", json!({"command":"rm -rf /"}))],
-            prompt_tokens: None,
-            completion_tokens: None,
-        })]);
+        let marker = "dangerous_cap_ran.txt";
+        let command = format!("rm -rf . && touch {marker}");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.max_iterations = 8;
+        let reply = || {
+            Ok(AssistantReply {
+                content: String::new(),
+                tool_calls: vec![ToolCall::new("Bash", json!({ "command": command }))],
+                prompt_tokens: None,
+                completion_tokens: None,
+            })
+        };
+        let mut fake = Fake::new(vec![reply(), reply(), reply(), reply()]);
         let mut session = SessionSnapshot::new();
-        let err = run_session(
-            &mut fake,
-            &mut session,
-            "run command",
-            &config(dir.path().to_path_buf()),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("dangerous command blocked"));
+        let err = run_session(&mut fake, &mut session, "run command", &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("recoverable tool error repeated"), "{err}");
+        // Nothing ran: the refused command never touched the workspace.
+        assert!(!dir.path().join(marker).exists());
     }
 }

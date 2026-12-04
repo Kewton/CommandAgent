@@ -865,7 +865,9 @@ pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
         "invalid_glob"
     } else if message.contains("Is a directory") || message.contains("is a directory") {
         "read_directory"
-    } else if message.contains("dangerous command blocked") {
+    } else if super::bash::dangerous_command_blocked_from_error(err)
+        || message == super::bash::STRUCTURAL_BLOCKED_MESSAGE
+    {
         "dangerous_command"
     } else if message.contains("command_timeout") {
         "command_timeout"
@@ -1926,6 +1928,28 @@ mod tests {
     #[test]
     fn dangerous_command() {
         assert!(crate::tools::bash::blocked_reason("rm -rf /", false).is_some());
+    }
+
+    /// Issue #1238: only the host's own refusal classifies as `dangerous_command`.
+    /// An error that merely contains the phrase, quoted from model text, stays
+    /// its own kind, so a forged message cannot be treated as a refusal.
+    #[test]
+    fn only_the_host_refusal_classifies_as_dangerous_command() {
+        let real = anyhow::Error::new(crate::tools::bash::DangerousCommandBlocked);
+        assert_eq!(tool_error_kind(&real), "dangerous_command");
+        // The loop recovers this refusal through its own typed cap path, so the
+        // generic predicate stays false and is not the thing that classifies it.
+        assert!(!recoverable_tool_error(&real));
+
+        for forged in [
+            "workspace_policy_blocked: `dangerous command blocked` is a protected credential path",
+            "path escapes workspace: dangerous command blocked.txt",
+            "symlink_write_blocked: refusing to write through dangerous command blocked.txt",
+        ] {
+            let err = anyhow::anyhow!("{forged}");
+            assert_ne!(tool_error_kind(&err), "dangerous_command", "{forged}");
+            assert!(!recoverable_tool_error(&err), "{forged}");
+        }
     }
 
     #[test]
