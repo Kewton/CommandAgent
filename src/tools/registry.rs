@@ -413,6 +413,15 @@ impl ToolRegistry {
                     PathResolution::Create,
                 )?
                 .path;
+                // Issue #1236: a guessed Edit target that does not exist is an
+                // ordinary, policy-allowed miss. Report it as recoverable so the
+                // loop hands the model guidance instead of aborting the run; no
+                // file is created here.
+                if !path.exists() {
+                    bail!(
+                        "edit_path_missing: path does not exist: {normalized}; read an existing file first, or create it with Write, then retry the Edit using a workspace-relative path"
+                    );
+                }
                 let old = required_string(arguments, "old_string")?;
                 let new = required_string(arguments, "new_string")?;
                 let replace_all = arguments
@@ -846,6 +855,8 @@ pub fn tool_error_kind(err: &anyhow::Error) -> &'static str {
         "path_confinement_error"
     } else if message.contains("path_not_found_recoverable") {
         "path_not_found_recoverable"
+    } else if message.contains("edit_path_missing") {
+        "edit_path_missing"
     } else if message.contains("workspace_policy_blocked") {
         "workspace_policy_blocked"
     } else if message.contains("protected_path_mutation_rejected") {
@@ -899,6 +910,7 @@ pub fn recoverable_tool_error(err: &anyhow::Error) -> bool {
             | "bash_path_confinement_error"
             | "stale_absolute_path_recoverable"
             | "path_not_found_recoverable"
+            | "edit_path_missing"
             | "command_timeout"
             | "verify_command_policy_error"
             | "protected_path_mutation_rejected"

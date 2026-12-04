@@ -11,6 +11,29 @@ mod bash_pattern;
 
 const EXPECTED_PATH_FORM: &str = "use workspace-relative paths";
 
+/// The workspace-escape refusals a model can put right by naming a
+/// workspace-relative path (Issue #1236). The refusal itself is unchanged: the
+/// call still fails and nothing is read or written. Only the loop's decision to
+/// continue instead of aborting the run changes, and it does so here, apart from
+/// [`super::registry::recoverable_tool_error`] (which stays as it was).
+///
+/// Safety-excluded on purpose, so they stay hard errors:
+/// - `symlink_write_blocked` and `path contains NUL byte` (Issue #1236 scope);
+/// - an escape *through an existing component*, which is a symlink escape and
+///   must not loosen any symlink check.
+pub fn recoverable_workspace_path_rejection(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    if message.contains("symlink_write_blocked")
+        || message.contains("path contains NUL byte")
+        || message.contains("through existing component")
+    {
+        return false;
+    }
+    message.contains("path escapes workspace")
+        || message.contains("path may not contain ..")
+        || message.contains("absolute path is not allowed")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspacePathNormalizationKind {
     AbsoluteInsideWorkspace,

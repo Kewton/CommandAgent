@@ -23,7 +23,10 @@ pub(crate) mod stream_timeouts;
 mod toml_comment;
 mod top_level_keys;
 mod validation;
-pub use preset_keys::{SUPPORTED_PRESET_KEYS, StepWallClockCap};
+pub use preset_keys::{
+    DEFAULT_RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT, SUPPORTED_PRESET_KEYS, StepWallClockCap,
+    install_recoverable_tool_error_repeat_limit, recoverable_tool_error_repeat_limit,
+};
 use resolution::{
     ProviderResolution, load_named_preset, merge_preset, preset_missing_keys, resolve_named_preset,
     resolve_providers,
@@ -858,6 +861,9 @@ impl Config {
             Some(&workspace_root),
             eval_events_path.as_deref(),
         );
+        // Issue #1236: the loop reads one process/thread value, so the accepted
+        // run's limit is installed here rather than carried in every `Config`.
+        install_recoverable_tool_error_repeat_limit(cli.recoverable_tool_error_repeat_limit);
         Ok(Self {
             workspace_root,
             state_dir,
