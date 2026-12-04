@@ -10,7 +10,7 @@ use commandagent::state::{ConversationMessage, ToolCall};
 use commandagent::tools::registry::ToolSpec;
 
 const LIST_HTML: &str = include_str!(
-    "../workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html"
+    "../../workspace/management/bench/assets/ingest/list/data/snapshots/events-list.html"
 );
 
 #[derive(Clone)]

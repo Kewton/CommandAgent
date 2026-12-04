@@ -11,7 +11,7 @@ use commandagent::tools::registry::ToolSpec;
 use serde_json::{Value, json};
 
 const TARGET: &str = "src/lib/persistence.cjs";
-const SOURCE: &str = include_str!("corpus/apps/missing-read-correction/implementation.cjs");
+const SOURCE: &str = include_str!("../corpus/apps/missing-read-correction/implementation.cjs");
 
 #[derive(Clone)]
 struct Replay {
@@ -57,7 +57,7 @@ fn execute(batches: Vec<Vec<ToolCall>>) -> (bool, Vec<Value>, bool) {
     }))
     .unwrap();
     std::fs::write(&contract, &bytes).unwrap();
-    let verifier = include_str!("corpus/apps/missing-read-correction/verify.cjs");
+    let verifier = include_str!("../corpus/apps/missing-read-correction/verify.cjs");
     std::fs::write(root.path().join("verify.cjs"), verifier).unwrap();
     let mut config = Config::from_cli(Cli::parse_from([
         "commandagent",
@@ -107,7 +107,7 @@ fn write(content: &str) -> Vec<ToolCall> {
 #[test]
 fn corpus_repetitions_stop_but_distinct_missing_inspection_can_continue() {
     let fixture: Value = serde_json::from_str(include_str!(
-        "corpus/apps/missing-read-correction/cases.json"
+        "../corpus/apps/missing-read-correction/cases.json"
     ))
     .unwrap();
     for case in fixture["cases"].as_array().unwrap() {

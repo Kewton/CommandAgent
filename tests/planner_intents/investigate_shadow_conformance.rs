@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 const GOAL: &str =
     "Investigate the parser failure and distinguish observations from possible causes.";
 const INVESTIGATE_SHADOW: &str =
-    include_str!("fixtures/verification_spec_v0/investigate-shadow-full.json");
+    include_str!("../fixtures/verification_spec_v0/investigate-shadow-full.json");
 
 fn run(outcome: ProbeOutcome) -> InvestigationRunEvidence {
     let mut run = InvestigationRunEvidence::new("cargo test parser", 7, outcome);

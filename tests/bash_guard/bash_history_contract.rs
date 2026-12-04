@@ -16,10 +16,10 @@ use serde_json::Value;
 const MAX_BYTES: usize = 4_000;
 const NOTICE: &str = "[commandagent: bash result truncated in history at 4000 bytes]";
 const MODES: [ToolPromptMode; 2] = [ToolPromptMode::Native, ToolPromptMode::XmlFallback];
-const TRACEBACK: &str = include_str!("corpus/apps/bash-history-feedback/fixtures/traceback.txt");
-const COMPILER: &str = include_str!("corpus/apps/bash-history-feedback/fixtures/compiler.txt");
-const INVENTORY: &str = include_str!("corpus/apps/bash-history-feedback/fixtures/inventory.py");
-const CASES_JSON: &str = include_str!("corpus/apps/bash-history-feedback/fixtures/cases.json");
+const TRACEBACK: &str = include_str!("../corpus/apps/bash-history-feedback/fixtures/traceback.txt");
+const COMPILER: &str = include_str!("../corpus/apps/bash-history-feedback/fixtures/compiler.txt");
+const INVENTORY: &str = include_str!("../corpus/apps/bash-history-feedback/fixtures/inventory.py");
+const CASES_JSON: &str = include_str!("../corpus/apps/bash-history-feedback/fixtures/cases.json");
 
 /// Clears the thread-local redaction scope even when an assertion fails.
 struct ScopeGuard;
