@@ -346,6 +346,115 @@ See `out/log.txt` for the previous run's log.";
 }
 
 #[test]
+fn required_block_after_a_closed_fence_still_declares_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = "\
+Example:
+```python
+print(1)
+```
+
+Required final artifacts:
+- src/app/page.tsx";
+    assert_eq!(
+        extract_requested_artifact_paths(dir.path(), prompt),
+        vec!["src/app/page.tsx"]
+    );
+}
+
+#[test]
+fn required_block_after_an_unclosed_fence_still_declares_the_path() {
+    // A goal with a broken fence must not swallow the declaration the host
+    // appends after it (B1).
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = "\
+Example:
+```python
+print(1)
+
+Required final artifacts:
+- src/app/page.tsx";
+    assert_eq!(
+        extract_requested_artifact_paths(dir.path(), prompt),
+        vec!["src/app/page.tsx"]
+    );
+}
+
+#[test]
+fn required_block_after_a_single_line_fence_still_declares_the_path() {
+    // ```npm test``` opens and closes on one line; it must not flip the fence
+    // state (B1).
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = "\
+```npm test```
+
+Required final artifacts:
+- src/app/page.tsx";
+    assert_eq!(
+        extract_requested_artifact_paths(dir.path(), prompt),
+        vec!["src/app/page.tsx"]
+    );
+}
+
+#[test]
+fn colon_instruction_line_carries_into_its_bullet_list() {
+    let dir = tempfile::tempdir().unwrap();
+    for (prompt, expected) in [
+        (
+            "Create the following files:\n- `docs/a.md`\n- `docs/b.md`",
+            vec!["docs/a.md", "docs/b.md"],
+        ),
+        (
+            "以下のファイルを作成してください：\n- `docs/a.md`\n- `docs/b.md`",
+            vec!["docs/a.md", "docs/b.md"],
+        ),
+        (
+            "Deliverables:\n- `out/report.json`",
+            vec!["out/report.json"],
+        ),
+        (
+            "Create the files:\n* `docs/a.md`\n* `docs/b.md`",
+            vec!["docs/a.md", "docs/b.md"],
+        ),
+    ] {
+        let expected: Vec<String> = expected.into_iter().map(str::to_string).collect();
+        assert_eq!(
+            extract_requested_artifact_paths(dir.path(), prompt),
+            expected,
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn colon_list_carry_over_stops_at_a_blank_line_and_keeps_units_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = "\
+Create the following files:
+- `docs/a.md`
+- `m/s/s`
+
+See `docs/requirements.txt` for context.";
+    assert_eq!(
+        extract_requested_artifact_paths(dir.path(), prompt),
+        vec!["docs/a.md"]
+    );
+}
+
+#[test]
+fn colon_list_carry_over_stops_at_a_non_list_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = "\
+Create the following files:
+- `docs/a.md`
+This prose mentions `docs/requirements.txt` for background.";
+    assert_eq!(
+        extract_requested_artifact_paths(dir.path(), prompt),
+        vec!["docs/a.md"]
+    );
+}
+
+#[test]
 fn explicit_english_and_japanese_instructions_stay_obligations() {
     let dir = tempfile::tempdir().unwrap();
     for (prompt, expected) in [

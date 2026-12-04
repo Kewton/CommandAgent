@@ -30,5 +30,11 @@ fixtures/synthetic/cases.json = [
   "\"id\": \"fenced-and-quoted-paths\"",
   "\"id\": \"explicit-english-and-japanese\"",
   "\"id\": \"existing-file-modification\"",
-  "\"id\": \"prose-prompt-yields-no-required-paths\""
+  "\"id\": \"prose-prompt-yields-no-required-paths\"",
+  "\"id\": \"required-block-after-closed-fence\"",
+  "\"id\": \"required-block-after-unclosed-fence\"",
+  "\"id\": \"required-block-after-single-line-fence\"",
+  "\"id\": \"colon-list-carries-the-instruction\"",
+  "\"id\": \"colon-list-carry-over-stops\"",
+  "\"id\": \"colon-list-carry-over-stops-at-non-list\""
 ]

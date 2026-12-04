@@ -15,10 +15,14 @@
 //! kept only when the workspace already holds that name.
 //!
 //! Third, a span that names a path the workspace does not hold yet is an
-//! obligation only when the same line instructs to create, write, or edit it
-//! (English or Japanese). Background mentions, quotations, and code fences
-//! are not instructions, and nothing inside a fence or a Markdown quote line
-//! is inferred at all.
+//! obligation only when the line (or the colon-terminated line whose bullet
+//! list it belongs to) instructs to create, write, or edit it, in English or
+//! Japanese. Background mentions, quotations, and code fences are not
+//! instructions, and nothing in a fence or a Markdown quote line is inferred.
+//!
+//! The explicit `Required final artifacts` block is a host-owned declaration:
+//! the fence and quote rules never hide it, and a malformed or single-line
+//! fence cannot swallow it.
 //!
 //! Both sources still pass the same workspace-relative, metadata, escape, and
 //! symlink checks.
@@ -36,20 +40,20 @@ pub(crate) fn extract_requested_artifact_paths(root: &Path, prompt: &str) -> Vec
     let mut seen = BTreeSet::new();
     let mut in_required_block = false;
     let mut in_code_fence = false;
+    // Set by a create/output instruction line that ends with `:` / `：`; its
+    // bullet list continues the instruction until a blank or non-list line.
+    let mut list_instructs = false;
     for line in prompt.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
-            continue;
-        }
-        if in_code_fence {
-            continue;
-        }
+        // The explicit declaration is host-owned: read it regardless of any
+        // fence state so a broken or single-line fence cannot hide it (B1).
         if trimmed
             .to_ascii_lowercase()
             .starts_with("required final artifacts")
         {
             in_required_block = true;
+            in_code_fence = false;
+            list_instructs = false;
             continue;
         }
         if in_required_block {
@@ -66,10 +70,18 @@ pub(crate) fn extract_requested_artifact_paths(root: &Path, prompt: &str) -> Vec
                 continue;
             }
         }
-        if trimmed.starts_with('>') {
+        if is_fence_line(trimmed) {
+            in_code_fence = !in_code_fence;
+            list_instructs = false;
             continue;
         }
-        let instructs = line_states_create_or_output_instruction(line);
+        if in_code_fence || trimmed.starts_with('>') {
+            continue;
+        }
+        if !is_artifact_list_line(trimmed) {
+            list_instructs = is_colon_instruction_line(trimmed);
+        }
+        let instructs = line_states_create_or_output_instruction(line) || list_instructs;
         for candidate in backticked_candidates(trimmed) {
             if !looks_like_artifact_path(&candidate)
                 || reads_as_code_or_quoted_data(&candidate)
@@ -89,6 +101,49 @@ pub(crate) fn extract_requested_artifact_paths(root: &Path, prompt: &str) -> Vec
         }
     }
     paths
+}
+
+/// A fence delimiter line: ``` at the start of the trimmed line. ```` ```code```
+/// ```` opens and closes on one line and leaves the fence state unchanged.
+fn is_fence_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return false;
+    };
+    !rest.contains("```")
+}
+
+/// Whether the trimmed line introduces a list that continues a create/output
+/// request: it ends with `:` / `：` and either states an instruction or names
+/// the deliverables (`Deliverables:`, `Outputs:`, `成果物：`).
+fn is_colon_instruction_line(trimmed: &str) -> bool {
+    if !(trimmed.ends_with(':') || trimmed.ends_with('：')) {
+        return false;
+    }
+    if line_states_create_or_output_instruction(trimmed) {
+        return true;
+    }
+    const EN_DELIVERABLE_NOUNS: &[&str] = &[
+        "deliverable",
+        "deliverables",
+        "output",
+        "outputs",
+        "file",
+        "files",
+        "artifact",
+        "artifacts",
+        "result",
+        "results",
+    ];
+    const JA_DELIVERABLE_NOUNS: &[&str] = &["成果物", "ファイル", "出力物", "提出物", "生成物"];
+    let lower = trimmed.to_ascii_lowercase();
+    let english = lower
+        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .any(|word| EN_DELIVERABLE_NOUNS.contains(&word));
+    english
+        || JA_DELIVERABLE_NOUNS
+            .iter()
+            .any(|noun| trimmed.contains(noun))
 }
 
 fn requested_artifact_path_allowed(root: &Path, raw: &str) -> bool {

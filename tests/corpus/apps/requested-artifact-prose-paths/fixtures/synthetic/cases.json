@@ -52,6 +52,42 @@
       "source_of_inference": "free_text_backticks",
       "expected": "free text adds no required paths to effective_required_paths",
       "test": "prose_prompt_yields_no_required_paths_from_free_text"
+    },
+    {
+      "id": "required-block-after-closed-fence",
+      "source_of_inference": "explicit_block",
+      "expected": "a closed fence before the declaration does not hide it",
+      "test": "required_block_after_a_closed_fence_still_declares_the_path"
+    },
+    {
+      "id": "required-block-after-unclosed-fence",
+      "source_of_inference": "explicit_block",
+      "expected": "an unclosed fence before the declaration does not hide it (B1)",
+      "test": "required_block_after_an_unclosed_fence_still_declares_the_path"
+    },
+    {
+      "id": "required-block-after-single-line-fence",
+      "source_of_inference": "explicit_block",
+      "expected": "a single-line ``` fence does not flip the fence state (B1)",
+      "test": "required_block_after_a_single_line_fence_still_declares_the_path"
+    },
+    {
+      "id": "colon-list-carries-the-instruction",
+      "source_of_inference": "free_text_backticks",
+      "expected": "a colon-terminated create/deliverable line carries its instruction into its bullet list (P2-1)",
+      "test": "colon_instruction_line_carries_into_its_bullet_list"
+    },
+    {
+      "id": "colon-list-carry-over-stops",
+      "source_of_inference": "free_text_backticks",
+      "expected": "carry-over stops at a blank or non-list line and still drops units and unrequested prose",
+      "test": "colon_list_carry_over_stops_at_a_blank_line_and_keeps_units_out"
+    },
+    {
+      "id": "colon-list-carry-over-stops-at-non-list",
+      "source_of_inference": "free_text_backticks",
+      "expected": "carry-over stops at a non-list line",
+      "test": "colon_list_carry_over_stops_at_a_non_list_line"
     }
   ]
 }
