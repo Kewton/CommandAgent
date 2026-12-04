@@ -1463,7 +1463,10 @@ fn a_declaration_cannot_widen_the_existing_tool_rules() {
     );
     assert!(!root.join("bash-ran").exists());
 
-    // Leaving the workspace stays the fatal error it already is.
+    // Leaving the workspace is still refused: nothing is written outside, and the
+    // declaration cannot widen that rule. Issue #1236 changed only the aftermath -
+    // the refusal goes back to the model and the run continues, so the step can
+    // put the file inside the workspace instead of the run dying on turn one.
     let holder = tempfile::tempdir().unwrap();
     let nested = std::fs::canonicalize(holder.path()).unwrap().join("ws");
     std::fs::create_dir(&nested).unwrap();
@@ -1472,11 +1475,28 @@ fn a_declaration_cannot_widen_the_existing_tool_rules() {
             "Write",
             json!({"path": "../outside.txt", "content": "no"}),
         )]),
-        final_text("never"),
+        reply(vec![(
+            "Write",
+            json!({"path": "inside.txt", "content": "ok"}),
+        )]),
+        final_text("done"),
     ]);
-    let error = run(&nested, "tool-keeps-write", &mut escaping).unwrap_err();
-    assert!(error.contains("path may not contain .."), "{error}");
+    let final_text = run(&nested, "tool-keeps-write", &mut escaping).unwrap();
+    assert_eq!(final_text, "done");
     assert!(!holder.path().join("outside.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(nested.join("inside.txt")).unwrap(),
+        "ok"
+    );
+    let recorded = events(&nested);
+    let refused = events_named(&recorded, "tool_validation_error");
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["error_kind"], "path_confinement_error");
+    assert_eq!(refused[0]["repeat_count"], 1);
+    let requests = escaping.requests.lock().unwrap();
+    let feedback = requests[1]["messages"].as_str().unwrap();
+    assert!(feedback.contains("path may not contain .."), "{feedback}");
+    drop(requests);
     clear_selection();
 }
 
