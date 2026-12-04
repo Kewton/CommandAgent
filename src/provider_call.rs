@@ -1266,12 +1266,15 @@ fn restore_size_refusals(
         let scrub = |path: &str| {
             redaction.map_or_else(|| path.to_string(), |context| context.scrub_text(path))
         };
-        // Issue #1183 review: the fixed `wrong_type` sentence is text the host owns,
-        // so it is rebuilt after the scrub from the typed refusal rather than kept as
-        // the scrub left it. A registered value that is one of its words cannot mask
-        // it; the refusal JSON and its paths are rebuilt with the same scrub.
+        // Issue #1183 review / Issue #1234: the fixed `wrong_type` sentence and the
+        // `union_no_match` variant hint are text the host owns, so they are rebuilt
+        // after the scrub from the typed refusal rather than kept as the scrub left
+        // them. A registered value that is one of their words cannot mask them; the
+        // refusal JSON and its paths are rebuilt with the same scrub. The union hint
+        // stays in memory: it never reaches the stored refusal, the wire, or the
+        // event's reason.
         if let Some(rebuilt) =
-            crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_wrong_type(
+            crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_typed_feedback(
                 &diagnostic,
                 message.name.as_deref().unwrap_or_default(),
                 &scrub,
