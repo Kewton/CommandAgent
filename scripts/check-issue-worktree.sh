@@ -5,6 +5,16 @@ usage() {
   cat >&2 <<'USAGE'
 usage: check-issue-worktree.sh <worktree> [--commandmate <launcher> --worktree-id <id>]
 
+<launcher> is resolved the same way as in prepare-issue-worktree.sh. If the
+whole value names an executable file it is one argument, so a path with spaces
+works as is; a bare file name without a slash is run as ./<name> from the
+current directory, so it does not need to be on PATH. Otherwise it is split on
+whitespace into a command and its arguments, e.g.
+"node <checkout>/bin/commandmate.js". A value that names a file
+but is not executable is split like any other command line; a directory is
+split too. When a value is both an executable file and a command line, the file
+reading wins.
+
 Checks an Issue worktree before dispatch and prints one line per missing item:
   cargo-config  .cargo/config.toml has an absolute [build] target-dir whose last
                 element is the worktree directory name and which is outside the
@@ -188,7 +198,19 @@ check_worker_skill() {
   fi
   if [ -n "$launcher" ]; then
     local -a command
-    read -r -a command <<< "$launcher"
+    # An executable file named by the whole value (which may contain spaces) is
+    # one argument; anything else keeps the "command and arguments" form split
+    # on whitespace, e.g. `node <checkout>/bin/commandmate.js`. See the usage.
+    if [ -f "$launcher" ] && [ -x "$launcher" ]; then
+      # A bare file name (no slash) is not found on PATH from the current
+      # directory, so use an explicit ./-relative path.
+      case "$launcher" in
+        */*) command=("$launcher") ;;
+        *) command=("./$launcher") ;;
+      esac
+    else
+      read -r -a command <<< "$launcher"
+    fi
     if ! "${command[@]}" skill status cmate-worker-development \
       --worktree "$worktree_id" >/dev/null 2>&1; then
       echo "launcher skill status failed: $launcher" >&2

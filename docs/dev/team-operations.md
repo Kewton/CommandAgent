@@ -221,10 +221,29 @@ apply, and authority in harness section 2 is unchanged.
     `/Volumes/SSD_NX/tmp/heavy-lock/install-worktree-config <worktree>` before
     dispatch; each worktree gets its own target dir under
     `/Volumes/SSD_NX/tmp/cargo-target/`, deleted at cleanup.
-  - Before dispatch, run `scripts/check-issue-worktree.sh <worktree>` on the
-    worktree. Add `--commandmate <launcher> --worktree-id <id>` to also ask the
-    launcher for the worker skill. It applies to every Issue worktree,
-    including one created by hand without `--prepare-worktrees`. It prints one
+  - Before dispatch, run `scripts/prepare-issue-worktree.sh <worktree>
+    --worktree-id <id> --commandmate "<launcher>" --config-installer
+    <install-worktree-config>` to do the steps below in order (the worktree ID
+    and path check, cargo config, optional `--sync`, the Command Code pin, the
+    worker skill, then the check). It refuses the primary base worktree and a
+    worktree ID registered to another path, so a swapped ID or path changes
+    nothing. It is idempotent without `--sync`; a run with `--sync` always runs
+    sync. `--sync` needs the user's yes for that run (an approved dispatch
+    counts, harness section 2 and `CLAUDE.md`) because `commandmate sync`
+    affects every registered repository and resets every worktree's pin, so do
+    not run it while workers are active. `--dry-run` prints the plan without
+    changing anything. When it stops, fix the named item with
+    `scripts/check-issue-worktree.sh <worktree>` as described next and rerun.
+  - Running `scripts/check-issue-worktree.sh <worktree>` alone is read-only.
+    Add `--commandmate <launcher> --worktree-id <id>` to also ask the
+    launcher for the worker skill. `<launcher>` follows the same rule as
+    `prepare-issue-worktree.sh`: an executable file named by the whole value
+    (spaces allowed, and a bare name is run as `./<name>`) is one argument, and
+    anything else splits on whitespace as a command plus arguments
+    (`node <checkout>/bin/commandmate.js`). The prepare script also re-checks the
+    ID-to-path binding after `--sync`. It applies
+    to every Issue worktree, including one created by hand without
+    `--prepare-worktrees`. It prints one
     line per missing item and exits non-zero:
     - `cargo-config`: install it with `install-worktree-config <worktree>`, then
       confirm `<worktree>/.cargo/config.toml` exists and
