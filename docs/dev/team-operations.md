@@ -266,12 +266,30 @@ apply, and authority in harness section 2 is unchanged.
     `cargo test --doc`, which nextest does not run) in CI and in the
     `test-all-targets` verify gate. The settings are in `.config/nextest.toml`:
     every profile has `retries = 0`, and a per-test `slow-timeout` bound stops a
-    hung test. A worker still wraps a heavy `cargo nextest run` in
-    `with-cargo-slot` like any other cargo run, so the cargo slots and the
-    12 GB stop apply to it; the `tests/stage_wall_clock.rs` cases are serialized
-    by a one-thread test group in that file, because they measure a real
-    wall-clock cap and no longer share a process-level mutex. Plain
+    hung test; the `tests/stage_wall_clock.rs` cases are serialized by a
+    one-thread test group in that file, because they measure a real wall-clock
+    cap and no longer share a process-level mutex. Plain
     `cargo test --all-targets` still passes for a checkout without the tool.
+    - **The runner and the slots** (user decision 2026-12-05). nextest starts
+      one process per test through the cargo runner `with-cargo-slot`. When
+      `NEXTEST_RUN_ID` is set (which the runner sees for exactly those per-test
+      processes) the runner passes the process straight through without a slot,
+      because a slot wait per test would count against the per-test time bound.
+      The outer lock therefore decides where the slot and the 12 GB stop apply:
+      - **Wrapped** (`with-heavy-lock cargo nextest run …`): the outer command
+        takes one slot for the whole run and exports `HEAVY_LOCK_HELD` for its
+        process tree. Every test process is nested: the runner passes it
+        straight through, so `with-heavy-lock` is not entered a second time, and
+        the outer tree keeps the slot and the memory limit. The result is the
+        same as before the passthrough, because a nested call would skip the
+        lock on `HEAVY_LOCK_HELD`.
+      - **Unwrapped**, as in the CommandMate verify gate: the test processes
+        take no slot, so they never queue and cannot lose the per-test bound to
+        a slot wait. Such a run has neither a slot nor the 12 GB stop. Putting
+        the verify gate under a slot is #1248 (v0.1.10).
+      - A full suite runs one at a time as `with-heavy-lock cargo nextest run
+        …`, with no `HEAVY_LOCK_CLASS` set, so it takes the default exclusive
+        class like other full runs.
   - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
     `sccache` is not installed and not required: a plain `cargo build` or
     `cargo test` in a checkout without it stays zero-config and unchanged. The
