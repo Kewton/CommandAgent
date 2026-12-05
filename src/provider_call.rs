@@ -1250,11 +1250,13 @@ fn scrub_tool_specs(context: &crate::sensitive_data::RedactionContext, tools: &m
     }
 }
 
-/// Rebuild a size refusal's model-facing phrase and `size` from the typed refusal
-/// the host put on the tool message, after the scrub (Issue #1098, Issue #1129).
-/// Only a message that carries that field is touched, so an ordinary output that
-/// copies a refusal's shape is scrubbed as before. When a registered value changed
-/// the marker or the structure, the refusal is built from the typed data alone.
+/// Rebuild a refusal's model-facing text from the typed refusal the host put on
+/// the tool message, after the generic pre-send scrub (Issue #1098, Issue #1129,
+/// Issue #1224). Only a message that carries that field is touched, so an ordinary
+/// output that copies a refusal's shape is scrubbed as before. Every rebuilt path
+/// goes through one final-formatting entry that scrubs the finished text with the
+/// passed send scope before truncation, so no later step changes what was scrubbed
+/// and a host fixed word that collides with a registered value is masked with it.
 fn restore_size_refusals(
     messages: &mut [ConversationMessage],
     redaction: Option<&crate::sensitive_data::RedactionContext>,
@@ -1263,74 +1265,21 @@ fn restore_size_refusals(
         let Some(diagnostic) = message.refusal.clone() else {
             continue;
         };
-        let scrub = |path: &str| {
-            redaction.map_or_else(|| path.to_string(), |context| context.scrub_text(path))
+        let scrub = |text: &str| {
+            redaction.map_or_else(|| text.to_string(), |context| context.scrub_text(text))
         };
-        // Issue #1183 review / Issue #1234: the fixed `wrong_type` sentence and the
-        // `union_no_match` variant hint are text the host owns, so they are rebuilt
-        // after the scrub from the typed refusal rather than kept as the scrub left
-        // them. A registered value that is one of their words cannot mask them; the
-        // refusal JSON and its paths are rebuilt with the same scrub. The union hint
-        // stays in memory: it never reaches the stored refusal, the wire, or the
-        // event's reason.
-        if let Some(rebuilt) =
-            crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_typed_feedback(
+        // The marker is the passed send scope's own, never the thread-local one.
+        let marker = redaction.map_or(crate::sensitive_data::REDACTED, |context| context.marker());
+        message.content =
+            crate::minimal_loop::tool_feedback::schema_feedback::final_refusal_feedback(
+                &message.content,
                 &diagnostic,
                 message.name.as_deref().unwrap_or_default(),
                 &scrub,
-            )
-        {
-            message.content = rebuilt;
-        } else if let Some(restored) = crate::tools::profile_tools::schema::validate::restore_typed(
-            &message.content,
-            &diagnostic,
-            &scrub,
-        ) {
-            message.content = restored;
-        } else if redaction.is_some() {
-            let name = message.name.as_deref().unwrap_or_default();
-            if diagnostic.has_size() {
-                // A refusal with numbers to put back is rebuilt whole.
-                let data = crate::tools::profile_tools::schema::validate::render_scrubbed(
-                    &diagnostic,
-                    &scrub,
-                );
-                message.content =
-                    crate::minimal_loop::tool_feedback::schema_feedback::rebuilt_refusal(
-                        name, &data,
-                    );
-            } else {
-                // A size-less refusal keeps the short or summary shape and the
-                // history bound it had, with today's scrub and a fixed marker for
-                // any path that cannot be verified (Issue #1129 review).
-                message.content = rebuild_size_less_refusal(name, &diagnostic, &scrub);
-            }
-        }
+                marker,
+                redaction.is_some(),
+            );
     }
-}
-
-/// Rebuild a size-less refusal with today's scrub and the same short or summary
-/// shape and history bound it was stored with (Issue #1129 review). It runs only
-/// when the stored body no longer matches the typed refusal or the current scope,
-/// such as a resumed session whose paths were saved before a value was registered.
-fn rebuild_size_less_refusal(
-    name: &str,
-    diagnostic: &crate::state::RefusalDiagnostic,
-    scrub: &dyn Fn(&str) -> String,
-) -> String {
-    let sanitized = crate::tools::profile_tools::schema::validate::sanitized(diagnostic, scrub);
-    let error = anyhow::Error::new(crate::tools::profile_tools::ToolRefusalError::new(
-        format!("extension_tool_rejected: `{name}`: {sanitized}"),
-        Some(sanitized.clone()),
-    ));
-    let feedback =
-        crate::minimal_loop::tool_feedback::recoverable_tool_feedback(name, &error, None);
-    // Issue #1183 review: a `wrong_type` refusal's fixed sentence is host text, so it
-    // is held out of this second scrub and bounded the same way, instead of being
-    // masked again by a registered value that equals one of its words.
-    crate::minimal_loop::tool_feedback::schema_feedback::bound_keeping_host_sentence(
-        name, &sanitized, &feedback,
-    )
 }
 
 #[allow(clippy::too_many_arguments, reason = "borrowed call and trace inputs")]
