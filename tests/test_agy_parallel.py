@@ -612,6 +612,108 @@ def test_interrupt_ends_the_runs_and_starts_no_more(world):
     assert len(world.starts()) == 1
 
 
+@pytest.fixture
+def launch_harness(tmp_path, monkeypatch):
+    """Drive ``run_job`` directly and count the agent launches it starts.
+
+    The black-box interrupt case cannot see a second launch: the fake is killed
+    before it writes its ``.start`` record. This harness records the launch
+    fact itself (each ``subprocess.Popen`` call), so a guard that is removed
+    shows up as a counted launch instead of a missing, racy record.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "agy_parallel_launch_under_test", SCRIPT
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    work = tmp_path / "work"
+    work.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    tar_path = tmp_path / "source.tar"
+    with tarfile.open(tar_path, "w") as archive:
+        data = b"tracked\n"
+        info = tarfile.TarInfo("tracked.txt")
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+
+    class Recorder:
+        def __init__(self):
+            self.calls = 0
+
+        def Popen(self, *args, **kwargs):
+            self.calls += 1
+            raise OSError("the launch recorder refused the start")
+
+    recorder = Recorder()
+    monkeypatch.setattr(
+        module,
+        "subprocess",
+        types.SimpleNamespace(Popen=recorder.Popen, DEVNULL=subprocess.DEVNULL),
+    )
+    options = types.SimpleNamespace(out=out, timeout=1.0)
+    work_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+
+    def run(stop):
+        return module.run_job(
+            1,
+            Path("brief.md"),
+            "brief",
+            options,
+            "sha",
+            work,
+            work_fd,
+            tar_path,
+            stop,
+        )
+
+    harness = types.SimpleNamespace(module=module, recorder=recorder, run=run)
+    try:
+        yield harness
+    finally:
+        os.close(work_fd)
+
+
+def test_no_agent_starts_when_the_signal_precedes_the_job(launch_harness):
+    # The signal is already set when ``run_job`` is entered. Removing the
+    # first guard lets setup run; removing the second guard too then lets the
+    # launch through, which the recorder counts. Either guard alone still
+    # stops it, so this case is red only when both guards are gone.
+    stop = threading.Event()
+    stop.set()
+    result = launch_harness.run(stop)
+    assert result["status"] == "interrupted"
+    assert launch_harness.recorder.calls == 0
+
+
+def test_no_agent_starts_when_the_signal_arrives_during_setup(
+    launch_harness, monkeypatch
+):
+    # The signal arrives after ``run_job``'s first guard has passed and before
+    # ``run_agy`` asks. The pre-launch guard is the only one left; removing it
+    # lets the launch reach the recorder.
+    snapshot_at = launch_harness.module.snapshot_at
+    stop = threading.Event()
+
+    def snapshot_then_stop(root, name):
+        entries = snapshot_at(root, name)
+        stop.set()
+        return entries
+
+    monkeypatch.setattr(launch_harness.module, "snapshot_at", snapshot_then_stop)
+    result = launch_harness.run(stop)
+    assert result["status"] == "interrupted"
+    assert launch_harness.recorder.calls == 0
+
+
+def test_the_launch_recorder_counts_a_started_agent(launch_harness):
+    # Positive control: with no signal the agent is launched once, so the
+    # recorder above is proven to see a start rather than never firing.
+    stop = threading.Event()
+    launch_harness.run(stop)
+    assert launch_harness.recorder.calls == 1
+
+
 def test_user_git_settings_do_not_hide_a_change(world):
     (world.home / ".gitconfig").write_text("[status]\n\tshowUntrackedFiles = no\n")
     done = world.run(
