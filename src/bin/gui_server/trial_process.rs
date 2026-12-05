@@ -87,6 +87,25 @@ impl TrialProcesses {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            // A delegated CLI must receive the stop `SIGINT` even when this
+            // process inherited `SIGINT = SIG_IGN` from a non-interactive
+            // parent (a daemon, a CI harness, or a shell background job).
+            // POSIX preserves an ignored disposition across `execve`, and a
+            // non-interactive `sh` silently refuses `trap ... INT` when SIGINT
+            // is ignored on entry, so every graceful stop would stall for the
+            // 2s grace period and escalate to `SIGKILL`. Reset it to the
+            // default in the child before `exec`.
+            //
+            // SAFETY: `pre_exec` runs between `fork` and `exec`; the closure
+            // only calls `signal(2)`, which POSIX lists as async-signal-safe,
+            // and never allocates or touches shared state. Restoring the
+            // default disposition cannot change the parent's signal handling.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
         }
     }
 
@@ -536,6 +555,96 @@ mod tests {
         assert!(group_is_signalable(2));
         assert!(send_group_signal(1, Signal::Kill).is_err());
         assert!(!process_group_exists(1));
+    }
+
+    /// Issue #1257: a parent that inherited `SIGINT = SIG_IGN` must not leak
+    /// that disposition into the delegated CLI. `prepare_command` resets
+    /// `SIGINT` to `SIG_DFL` in the child before `exec`, so a `/bin/sh` that
+    /// installs an `INT` trap still runs it and exits 130 on a group `SIGINT`.
+    ///
+    /// The ignored disposition is only set inside a dedicated child copy of
+    /// this test binary, never in the shared test process, so tests that run
+    /// concurrently are unaffected. The child exits with its own status; the
+    /// parent asserts that status, so the measurement is the delegated
+    /// disposition and not a log line.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_command_resets_ignored_sigint_for_delegated_child() {
+        const CHILD_ENV: &str = "COMMANDAGENT_TRIAL_PROCESS_SIGINT_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // SAFETY: this runs only in the dedicated child process started
+            // below; `signal(2)` sets the child's own disposition and touches
+            // no shared state.
+            unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            let events =
+                std::env::temp_dir().join(format!("trial-process-sigint-{}", std::process::id()));
+            let ready = events.with_extension("ready");
+            let _ = std::fs::remove_file(&events);
+            let _ = std::fs::remove_file(&ready);
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(
+                    "trap 'printf interrupted > \"$COMMANDAGENT_EVAL_EVENTS\"; exit 130' INT; \
+                     printf ready > \"${COMMANDAGENT_EVAL_EVENTS}.ready\"; \
+                     while :; do sleep 0.05; done",
+                )
+                .env("COMMANDAGENT_EVAL_EVENTS", &events);
+            TrialProcesses::prepare_command(&mut command);
+            let mut child = command.spawn().expect("spawn delegated fixture");
+            let process_group = i32::try_from(child.id()).expect("fixture pid fits i32");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !ready.exists() {
+                let _ = child.kill();
+                let _ = child.wait();
+                std::process::exit(4);
+            }
+            send_group_signal(process_group, Signal::Interrupt).expect("signal group");
+            // Bound the wait so a delegated CLI that ignores SIGINT (the
+            // defect this test detects) fails promptly instead of hanging.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !events.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !events.exists() {
+                let _ = send_group_signal(process_group, Signal::Kill);
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&ready);
+                eprintln!("delegated fixture ignored the group SIGINT");
+                std::process::exit(1);
+            }
+            let status = child.wait().expect("wait for delegated fixture");
+            let recorded = std::fs::read_to_string(&events).unwrap_or_default();
+            let _ = std::fs::remove_file(&events);
+            let _ = std::fs::remove_file(&ready);
+            if recorded == "interrupted" && status.code() == Some(130) {
+                std::process::exit(0);
+            }
+            eprintln!("delegated fixture status {status:?} recorded {recorded:?}");
+            std::process::exit(1);
+        }
+
+        let output = Command::new(std::env::current_exe().expect("test binary path"))
+            .args([
+                "--exact",
+                "trial_process::tests::prepare_command_resets_ignored_sigint_for_delegated_child",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("run the SIGINT child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "delegated child did not exit 130 from a graceful SIGINT; \
+             stdout={stdout} stderr={stderr}"
+        );
     }
 
     /// Issue #673 対処の方向 4: pass 0 (the caller's own group), 1 (init), and

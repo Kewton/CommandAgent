@@ -1888,10 +1888,12 @@ fn gui_stop_is_generation_bound_idempotent_and_records_cli_interruption() {
         &cli,
         r#"#!/bin/sh
 if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
-trap 'sleep 0.5; printf "%s\n" "{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; exit 130' INT
+trap 'sleep 0.5; printf "%s\n" "{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
 printf '%s\n' '{"event":"tui_command_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
-printf '%s\n' "$$" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
-tail -f /dev/null
+tail -f /dev/null &
+child=$!
+printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
+wait "$child"
 "#,
     )
     .unwrap();
@@ -2093,9 +2095,11 @@ fn gui_stop_targets_the_confirmed_directive_process_generation() {
 if [ "${{1-}}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
 case " $* " in
   *" --run-ultra-plan "*)
-    trap 'printf "%s\n" "{{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}}" >> "$COMMANDAGENT_EVAL_EVENTS"; exit 130' INT
-    printf '%s\n' "$$" > "${{COMMANDAGENT_EVAL_EVENTS%/*}}/continuation.pid"
-    tail -f /dev/null
+    trap 'printf "%s\n" "{{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+    tail -f /dev/null &
+    child=$!
+    printf '%s\n' "$child" > "${{COMMANDAGENT_EVAL_EVENTS%/*}}/continuation.pid"
+    wait "$child"
     ;;
   *) printf '%s' '{}' > "$COMMANDAGENT_EVAL_EVENTS" ;;
 esac
