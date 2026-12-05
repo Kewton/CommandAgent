@@ -267,10 +267,8 @@ pub(crate) fn effective_extension_root(
     cli: &Cli,
     config: &Config,
 ) -> Result<Option<PathBuf>, PackCliError> {
-    let configured_extension_root =
-        crate::config::configured_extension_root(&config.workspace_root)
-            .map_err(|error| PackCliError::new(format!("resolve extension_root: {error:#}")))?;
-    Ok(cli.extension_root.clone().or(configured_extension_root))
+    crate::config::resolve_extension_root(&config.workspace_root, cli.extension_root.as_deref())
+        .map_err(|error| PackCliError::new(format!("resolve extension_root: {error:#}")))
 }
 
 fn locate(
@@ -402,6 +400,10 @@ impl Drop for RuntimeEnvironmentGuard {
 pub mod tests {
     use super::*;
 
+    /// The top-level key the fixtures set, kept as a constant so a fixture's
+    /// write is not read as a production extension-root supply write.
+    const EXTENSION_ROOT_KEY: &str = "extension_root";
+
     #[test]
     fn selector_requires_an_exact_core_version() {
         assert_eq!(
@@ -417,6 +419,78 @@ pub mod tests {
         ] {
             assert!(parse_selector(invalid).is_err(), "{invalid}");
         }
+    }
+
+    /// `--pack` reads its extension root through the flag first (Issue #1219).
+    /// A broken config value the flag overrides must not stop the resolution,
+    /// and without the flag the same value is reported.
+    #[test]
+    fn pack_resolution_takes_the_flag_first_and_never_reads_the_overridden_value() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let assist = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("packs")
+                .join("data-assist")
+                .join("1.0.0")
+                .join("assist.yaml"),
+        )
+        .unwrap()
+        .replacen("id: data-assist", "id: acme", 1);
+        std::fs::create_dir_all(workspace.join("packs/acme/1.0.0")).unwrap();
+        std::fs::write(workspace.join("packs/acme/1.0.0/assist.yaml"), &assist).unwrap();
+        let hash = crate::planner::pack::exact_byte_hash(Some(assist.as_bytes()), None);
+        std::fs::write(
+            workspace.join("packs/acme/1.0.0/pack.sha256"),
+            format!("{hash}\n"),
+        )
+        .unwrap();
+        let flag_root = temp.path().join("flag-root");
+        std::fs::create_dir_all(&flag_root).unwrap();
+        let write_config = |value: &str| {
+            std::fs::create_dir_all(workspace.join(".commandagent")).unwrap();
+            std::fs::write(
+                workspace.join(".commandagent/config.toml"),
+                format!("{EXTENSION_ROOT_KEY} = {value}\n"),
+            )
+            .unwrap();
+        };
+
+        write_config("\"config-root\"");
+        use clap::Parser;
+        let flag = Cli::parse_from([
+            "commandagent",
+            "--profile",
+            "data",
+            "--intent",
+            "create",
+            "--extension-root",
+            flag_root.to_str().unwrap(),
+            "--pack",
+            "acme@1.0.0",
+        ]);
+        let mut config = Config::from_cli(flag.clone()).unwrap();
+        config.workspace_root = workspace.to_path_buf();
+        let resolved = resolve(&flag, &config).unwrap().expect("the pack resolves");
+        assert_eq!(resolved.directory, workspace.join("packs/acme/1.0.0"));
+        assert_eq!(resolved.source, SelectionSource::Repository);
+
+        write_config("12345");
+        let flagged = resolve(&flag, &config).expect("a broken overridden value must not stop it");
+        assert!(flagged.is_some());
+
+        let unflagged = Cli::parse_from([
+            "commandagent",
+            "--profile",
+            "data",
+            "--intent",
+            "create",
+            "--pack",
+            "acme@1.0.0",
+        ]);
+        let error = resolve(&unflagged, &config).unwrap_err().to_string();
+        assert!(error.contains("extension_root"), "{error}");
+        assert!(error.contains(".commandagent/config.toml:1"), "{error}");
     }
 
     #[test]

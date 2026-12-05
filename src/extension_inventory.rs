@@ -92,10 +92,9 @@ fn resolve_root(cli: &Cli) -> anyhow::Result<PathBuf> {
         .unwrap_or(std::env::current_dir().context("failed to read current directory")?)
         .canonicalize()
         .context("failed to canonicalize workspace root")?;
-    cli.extension_root
-        .clone()
-        .or(crate::config::configured_extension_root(&workspace_root)?)
-        .context("--extensions requires --extension-root or a configured top-level extension_root")
+    let root =
+        crate::config::resolve_extension_root(&workspace_root, cli.extension_root.as_deref())?;
+    root.context("--extensions requires --extension-root or a configured top-level extension_root")
 }
 
 fn inspect(root: &Path) -> anyhow::Result<Inventory> {

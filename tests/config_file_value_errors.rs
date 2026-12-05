@@ -751,6 +751,69 @@ plan_preset = \"none\"
 }
 
 #[test]
+fn extension_root_flag_wins_in_every_reader_over_config_precedence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_files(
+        dir.path(),
+        &[(
+            "work/.commandagent/config.toml",
+            "extension_root = \"config-root\"\n",
+        )],
+    );
+    let flag_root = dir.path().join("flag-root");
+    fs::create_dir_all(&flag_root).unwrap();
+    let flag_root = flag_root.to_str().unwrap().to_string();
+
+    // `--extensions` reads the extension root through the same resolver the
+    // run startup, `--pack`, and the REPL use. With both a config value and a
+    // flag, the flag must win (docs/guide/en/cli-reference.md).
+    let ext = run_commandagent(
+        dir.path(),
+        &["--extensions", "--json", "--extension-root", &flag_root],
+    );
+    assert_eq!(ext.code, Some(0), "stderr: {}", ext.stderr);
+    assert!(
+        ext.stdout.contains(&flag_root),
+        "the flag's root must be reported, not the config's:\n{}",
+        ext.stdout
+    );
+    assert!(
+        !ext.stdout.contains("config-root"),
+        "the shadowed config root must not be read:\n{}",
+        ext.stdout
+    );
+
+    // A `--flag` whose overridden config value is a type error still proceeds
+    // on the flag, as develop's `--extension-root` did.
+    write_files(
+        dir.path(),
+        &[("work/.commandagent/config.toml", "extension_root = 12345\n")],
+    );
+    let broken = run_commandagent(
+        dir.path(),
+        &["--extensions", "--json", "--extension-root", &flag_root],
+    );
+    assert_eq!(
+        broken.code,
+        Some(0),
+        "a broken overridden value must not stop a flagged --extensions:\n{}",
+        broken.stderr
+    );
+    assert!(broken.stdout.contains(&flag_root), "{}", broken.stdout);
+
+    // Without the flag the same broken value is still reported.
+    let no_flag = run_commandagent(dir.path(), &["--extensions", "--json"]);
+    assert_ne!(no_flag.code, Some(0));
+    assert!(
+        no_flag
+            .stderr
+            .contains(".commandagent/config.toml:1 extension_root"),
+        "{}",
+        no_flag.stderr
+    );
+}
+
+#[test]
 fn extension_inventory_and_doctor_surface_extension_root_error_without_fallthrough() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_files(

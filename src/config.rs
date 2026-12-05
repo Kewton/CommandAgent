@@ -661,16 +661,8 @@ impl Config {
         validation::validate_config_files(&workspace_root)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
         let preset = load_named_preset(&workspace_root, cli.preset.as_deref())?;
-        // Issue #1219: a flag still reads the config `extension_root` so the
-        // overridden layer's `${ENV}` values stay in the redaction set (develop
-        // read both), but its error must not stop the flagged startup.
-        let extension_root = match cli.extension_root.clone() {
-            Some(flag) => {
-                let _ = configured_extension_root(&workspace_root);
-                Some(flag)
-            }
-            None => configured_extension_root(&workspace_root)?,
-        };
+        let extension_root =
+            resolve_extension_root(&workspace_root, cli.extension_root.as_deref())?;
         if let Some(extension_root) = extension_root.as_deref() {
             crate::planner::extension_profiles::register(extension_root).with_context(|| {
                 format!(
@@ -1361,6 +1353,20 @@ pub(crate) fn preset_names(root: &Path) -> Vec<String> {
         names.extend(presets.keys().cloned());
     }
     names.into_iter().collect()
+}
+
+/// The extension root a run reads packs from: the flag, else the configured
+/// top-level `extension_root`. A flag still reads the config so its `${ENV}`
+/// values join the redaction set, but a broken overridden value never stops it.
+pub(crate) fn resolve_extension_root(
+    root: &Path,
+    flag: Option<&Path>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(flag) = flag else {
+        return configured_extension_root(root);
+    };
+    let _ = configured_extension_root(root);
+    Ok(Some(flag.to_path_buf()))
 }
 
 pub(crate) fn configured_extension_root(root: &Path) -> anyhow::Result<Option<PathBuf>> {
