@@ -65,6 +65,8 @@ mod implementation_completion;
 mod inspect_tool_policy;
 mod max_length_guard;
 mod output_limit_feedback;
+#[path = "loop_run/post_edit_wrap_up.rs"]
+mod post_edit_wrap_up;
 #[path = "profile_tool_runtime.rs"]
 mod profile_tool_runtime;
 mod recoverable_tool_errors;
@@ -556,6 +558,7 @@ fn run_session_planned(
     let dangerous_command_run = dangerous_command_limit::current_handle();
     let mut execution_progress_tracker = ExecutionProgressTracker::default();
     let mut post_write_completion_tracker = PostWriteCompletionTracker::default();
+    let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut edit_anchor_recovery_state = EditAnchorRecoveryState::default();
     let mut route_unbound_recovery_state =
@@ -1751,6 +1754,9 @@ fn run_session_planned(
                     if matches!(call.name.as_str(), "Write" | "Edit") {
                         write_or_edit_seen = true;
                         budget_observation.note_successful_write();
+                        // Issue #1242: a new edit starts a fresh post-edit Bash
+                        // failure count, so the wrap-up nudge can be given again.
+                        post_edit_wrap_up.note_successful_write();
                         obligation_review.note_successful_edit();
                         budget_closing.note_write_success(&call.name, &call.arguments);
                         max_length_guard.write_or_edit_succeeded();
@@ -1989,6 +1995,21 @@ fn run_session_planned(
                     execution_progress != ExecutionProgress::NotSuccessful,
                     crate::tools::bash::formatted_environment_failure_kind(&result),
                 );
+                // Issue #1242: after five failed Bash calls since the last edit,
+                // hand the model one wrap-up nudge. It follows any feedback this
+                // same batch already queued; it never stops the run and never
+                // relaxes a gate.
+                if let Some(guidance) = post_edit_wrap_up.observe_executed_bash(
+                    &result,
+                    execution_progress != ExecutionProgress::NotSuccessful,
+                    config.eval_events_path.as_deref(),
+                ) {
+                    let guidance = post_edit_wrap_up::guidance_message(guidance);
+                    pending_feedback = Some(match pending_feedback.take() {
+                        Some(existing) => format!("{existing}\n\n{guidance}"),
+                        None => guidance,
+                    });
+                }
             }
             if execution_progress == Some(ExecutionProgress::New) {
                 batch_had_execution_progress = true;
