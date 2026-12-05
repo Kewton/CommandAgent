@@ -298,13 +298,38 @@ apply, and authority in harness section 2 is unchanged.
         the outer tree keeps the slot and the memory limit. The result is the
         same as before the passthrough, because a nested call would skip the
         lock on `HEAVY_LOCK_HELD`.
-      - **Unwrapped**, as in the CommandMate verify gate: the test processes
-        take no slot, so they never queue and cannot lose the per-test bound to
-        a slot wait. Such a run has neither a slot nor the 12 GB stop. Putting
-        the verify gate under a slot is #1248 (v0.1.10).
+      - **Unwrapped** on a machine without the tool, or with the variable
+        unset: the test processes take no slot, so they never queue and cannot
+        lose the per-test bound to a slot wait. Such a run has neither a slot
+        nor the 12 GB stop.
       - A full suite runs one at a time as `with-heavy-lock cargo nextest run
         …`, with no `HEAVY_LOCK_CLASS` set, so it takes the default exclusive
         class like other full runs.
+    - **The verify gate's outer nextest run** (Issue #1248, v0.1.10). The
+      `test-all-targets` gate runs `scripts/verify-rust-tests.sh`, which holds
+      the gate's two commands (`cargo nextest run --all-targets`, then
+      `cargo test --doc`, both with `-D warnings`). The gate id, its 3600s
+      timeout and those commands are unchanged; only the caller changed.
+      - Opt-in through `COMMANDAGENT_HEAVY_LOCK`. **Unset or empty**: the two
+        commands run directly and the gate behaves exactly as before, so a
+        checkout without the local tool needs no setup. The commands are run
+        with `set -e`: a nextest failure stops before the doctests and keeps its
+        exit code.
+      - **Non-empty**: the value must name an existing executable file — a path,
+        or a command name on `PATH`. It is never evaluated or word-split. A
+        missing path, a directory, a non-executable file, a broken symlink, a
+        shell builtin, or a string carrying arguments exits 126 and runs no
+        `cargo`, so a broken setting can neither skip the suite nor run it
+        unprotected. When the value resolves, `HEAVY_LOCK_CLASS` is unset (the
+        default exclusive class) and both commands run under **one** acquisition
+        of the tool, so the slot and the 12 GB stop cover the whole outer run
+        while the per-test processes still pass through the runner.
+      - The tool's path is never stored in the repository. The user sets
+        `COMMANDAGENT_HEAVY_LOCK` in the CommandMate **server environment**, not
+        in a gate or a brief. Do not wrap the `commandmate verify` call from the
+        outside and do not add a `mutex:` to the gate: the server runs the gate
+        in another process tree, and an outer lock plus a gate lock can
+        deadlock.
   - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
     `sccache` is not installed and not required: a plain `cargo build` or
     `cargo test` in a checkout without it stays zero-config and unchanged. The
