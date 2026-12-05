@@ -17,16 +17,26 @@ cargo clippy --all-targets -- -D warnings
 # pinned in `.github/workflows/ci.yml`; a contributor without it can still run
 # plain `cargo test --all-targets`, which this script does not require.
 RUST_TEST_JUNIT="$PWD/target/nextest/ci/junit.xml"
-rust_log="$(mktemp)"
-cargo_metadata="$(mktemp)"
+rust_log=""
+cargo_metadata=""
 providerless_report=""
 cleanup() {
-  rm -f "$rust_log" "$cargo_metadata"
+  if [ -n "$rust_log" ]; then
+    rm -f "$rust_log"
+  fi
+  if [ -n "$cargo_metadata" ]; then
+    rm -f "$cargo_metadata"
+  fi
   if [ -n "$providerless_report" ]; then
     rm -f "$providerless_report"
   fi
+  return 0
 }
+# Set before the first `mktemp`, so a `mktemp` failure cannot leave an earlier
+# temporary file behind without a cleanup handler.
 trap cleanup EXIT
+rust_log="$(mktemp)"
+cargo_metadata="$(mktemp)"
 rm -f "$RUST_TEST_JUNIT"
 cargo nextest run --all-targets --profile ci --no-fail-fast 2>&1 | tee "$rust_log"
 cargo test --doc
@@ -36,6 +46,7 @@ cargo test --doc
 cargo metadata --no-deps --format-version 1 > "$cargo_metadata"
 python3 - "$RUST_TEST_JUNIT" "$rust_log" "$cargo_metadata" <<'PY'
 import json
+import os
 import pathlib
 import re
 import sys
@@ -51,13 +62,18 @@ def resolve_test_source(metadata, package, target):
 
     A left-over `tests/<name>.rs` proves nothing: a `[[test]]` entry can point
     the same name at another file, and the JUnit suite would still be
-    `<package>::<name>`. Comparing Cargo's resolved `src_path` checks the file
-    the run actually compiled, which is what the develop version did by
-    matching the log's source path and executable name.
+    `<package>::<name>`. Comparing Cargo's `src_path` checks the file the run
+    actually compiled, which is what the develop version did by matching the
+    log's source path and executable name.
+
+    Returns the source as Cargo reports it, as a path relative to the manifest
+    directory and normalized lexically. Neither side is resolved: if
+    `tests/<name>.rs` were a symlink to another file, resolving would hide the
+    mismatch and the target would pass from the wrong source.
     """
     packages = [entry for entry in metadata.get("packages", []) if entry.get("name") == package]
     if len(packages) != 1:
-        return None, None, f"cargo metadata lists {len(packages)} packages named {package}"
+        return None, f"cargo metadata lists {len(packages)} packages named {package}"
     package_entry = packages[0]
     targets = [
         entry
@@ -65,9 +81,10 @@ def resolve_test_source(metadata, package, target):
         if "test" in entry.get("kind", []) and entry.get("name") == target
     ]
     if len(targets) != 1:
-        return None, None, f"cargo metadata lists {len(targets)} test targets named {target}"
-    manifest_dir = pathlib.Path(package_entry["manifest_path"]).parent
-    return pathlib.Path(targets[0]["src_path"]), manifest_dir, None
+        return None, f"cargo metadata lists {len(targets)} test targets named {target}"
+    manifest_dir = os.path.dirname(package_entry["manifest_path"])
+    source = os.path.relpath(targets[0]["src_path"], manifest_dir)
+    return os.path.normpath(source), None
 
 
 manifest = pathlib.Path("Cargo.toml")
@@ -104,12 +121,12 @@ for suite in root.iter("testsuite"):
 
 problems = []
 for target in required:
-    source, manifest_dir, error = resolve_test_source(metadata, package, target)
+    source, error = resolve_test_source(metadata, package, target)
     if error is not None:
         problems.append(f"{target}: {error}")
         continue
-    expected = (manifest_dir / "tests" / f"{target}.rs").resolve()
-    if source.resolve() != expected:
+    expected = os.path.normpath(os.path.join("tests", f"{target}.rs"))
+    if source != expected:
         problems.append(f"{target}: Cargo resolves this target to {source}, not {expected}")
         continue
     full_id = f"{package}::{target}"
