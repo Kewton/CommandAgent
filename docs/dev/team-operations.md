@@ -12,6 +12,12 @@ Lessons and procedures that every session must follow belong here.
 
 ## 1. Standing user decisions that update the harness
 
+- **Antigravity may be asked, experimentally, with parallel `agy -p`**
+  (2026-12-05, 「このリポジトリで許可したい。また、同時に複数依頼指定も良い。」
+  「実験的にagy -p を直接複数起動する方法としたいです。」). It replaces the
+  2026-11-16 ban and the later notes that requests to Antigravity go through the
+  user. Only `scripts/agy-parallel.py`, under harness section 1a. Antigravity is
+  still never a worker.
 - **Who answers open prompts** (2026-11-21, 「毎回私が選択する訳にはいかないので
   ルールを見直して下さい」). The user no longer answers every prompt. The leader
   answers a worker's prompt inside the Issue's scope and any refusal or
@@ -38,14 +44,14 @@ Lessons and procedures that every session must follow belong here.
   stall), the user allowed Codex `gpt-6.2-sol` with reasoning high as the
   worker (2026-10-16; the model was replaced on 2026-11-18, 「Codexのモデルを
   gpt6.2-sol highに変えてください」, and was Codex `gpt-6.1-Sol` medium before).
-  Antigravity is never used (harness section 1).
+  Antigravity is never used as a worker (harness section 1a).
 - **Fallback worker: Claude Code in the same worktree** (2026-12-02). When
   Command Code cannot carry an Issue, switch that Issue worktree to a Claude
   Code worker and finish there, keeping the same worktree, branch, task
   contract and uncommitted work. This is an exception to the Command Code
   default, not a new lane; the objective triggers and the switch steps are in
   section 2a and harness section 3d. Codex `gpt-6.2-sol` high (2026-11-18)
-  stays the heavier authorized fallback. Antigravity is never used.
+  stays the heavier authorized fallback. Antigravity is never used as a worker.
 - **Fast Track keeps a per-merge CI floor** (2026-12-02). The Fast Track lane
   may skip the reviewer's pre-dispatch investigation and batch the integrated
   verification, but every merge still needs its own green GitHub CI on the
@@ -262,6 +268,41 @@ apply, and authority in harness section 2 is unchanged.
   - `cargo mutants` always with an explicit `--timeout` (about 2x baseline) and
     `--jobs 1`; a memory-stopped mutant counts as a timeout, not as caught.
     Harness section 3a covers isolation.
+  - Rust tests run through `cargo nextest run --all-targets` (plus
+    `cargo test --doc`, which nextest does not run) in CI and in the
+    `test-all-targets` verify gate. The settings are in `.config/nextest.toml`:
+    every profile has `retries = 0`, and a per-test `slow-timeout` bound stops a
+    hung test; the `tests/stage_wall_clock.rs` cases are serialized by a
+    one-thread test group in that file, because they measure a real wall-clock
+    cap and no longer share a process-level mutex. Plain
+    `cargo test --all-targets` still passes for a checkout without the tool.
+    `scripts/ci.sh` checks the three required targets against `cargo metadata`
+    as well as the JUnit report, so a target whose `[[test]]` entry points at
+    another source fails even when `tests/<name>.rs` still exists. The paths are
+    compared as Cargo reports them, without following symlinks, so a target
+    whose reported source differs from `tests/<name>.rs` fails even when both
+    paths lead to the same file.
+    - **The runner and the slots** (user decision 2026-12-05). nextest starts
+      each test as its own process through the cargo runner `with-cargo-slot`,
+      and it sets `NEXTEST_RUN_ID` on every process it starts: the test
+      processes, the listing pass, and setup scripts. The runner passes any
+      process carrying that variable straight through without a slot, because a
+      slot wait inside a run would count against the per-test time bound. The
+      outer lock therefore decides where the slot and the 12 GB stop apply:
+      - **Wrapped** (`with-heavy-lock cargo nextest run …`): the outer command
+        takes one slot for the whole run and exports `HEAVY_LOCK_HELD` for its
+        process tree. Every test process is nested: the runner passes it
+        straight through, so `with-heavy-lock` is not entered a second time, and
+        the outer tree keeps the slot and the memory limit. The result is the
+        same as before the passthrough, because a nested call would skip the
+        lock on `HEAVY_LOCK_HELD`.
+      - **Unwrapped**, as in the CommandMate verify gate: the test processes
+        take no slot, so they never queue and cannot lose the per-test bound to
+        a slot wait. Such a run has neither a slot nor the 12 GB stop. Putting
+        the verify gate under a slot is #1248 (v0.1.10).
+      - A full suite runs one at a time as `with-heavy-lock cargo nextest run
+        …`, with no `HEAVY_LOCK_CLASS` set, so it takes the default exclusive
+        class like other full runs.
   - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
     `sccache` is not installed and not required: a plain `cargo build` or
     `cargo test` in a checkout without it stays zero-config and unchanged. The

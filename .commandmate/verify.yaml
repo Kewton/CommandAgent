@@ -41,7 +41,12 @@ gates:
     command: "RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings"
     timeoutSec: 1800
   - id: test-all-targets
-    command: "RUSTFLAGS='-D warnings' cargo test --all-targets"
+    # Same scope as `cargo test --all-targets`, in two runs because nextest does
+    # not run doctests: every target through nextest (process-isolated, config in
+    # .config/nextest.toml with retries = 0), then the two compile_fail doctests
+    # under src/. Neither run skips, ignores, or filters a test. The timeout is
+    # unchanged from the cargo test gate.
+    command: "RUSTFLAGS='-D warnings' cargo nextest run --all-targets && RUSTFLAGS='-D warnings' cargo test --doc"
     timeoutSec: 3600
   - id: nextjs-oracle-ruff
     command: "ruff check --isolated --select E4,E7,E9,F,I --ignore E402 scripts/nextjs_domain_oracle.py tests/test_nextjs_domain_oracle.py"

@@ -6,11 +6,8 @@ repository rules in `AGENTS.md`; it does not relax any of them.
 
 ## 1. Chain of responsibility
 
-Antigravity is not part of the team. By the user's decision of 2026-11-16
-(Google Antigravity additional terms, section 6, and the official FAQ; our
-sign-in is a personal plan), no AI session sends to, starts, schedules, or
-enables auto-yes for an `antigravity` instance, or runs `agy`, including
-read-only commands such as `agy --version`.
+Antigravity is not a member of the team. It may be asked single, read-only
+questions only as section 1a describes.
 
 ```text
 User ──> PM ──> Development leader ──> Workers (one per Issue worktree)
@@ -40,8 +37,8 @@ Instance ids are the source of truth; re-check them with
 to your own instance, and send with `--role <role>` so a session holding
 another role is refused (exit 32). Other instances in the roster (`claude`,
 `command-code` in `commandagent-develop`) are not part of this chain unless
-the user assigns them. The `antigravity` instance stays registered but is
-never sent to or started (see above). When the reviewer is unavailable (see
+the user assigns them. The `antigravity` instance stays registered but no AI
+session sends to it or starts it (section 1a). When the reviewer is unavailable (see
 section 6 for hangs), the PM tells the user, who may assign another session;
 record the substitution in the ledger. A cold Claude Code session can take
 over 60 seconds to reach its prompt, so the first send may time out; capture
@@ -50,6 +47,49 @@ the pane and resend once.
 Messages flow only along the arrows. The PM does not message workers directly;
 the leader does not ask the user directly (it asks the PM). Either the PM or the
 leader may ask the reviewer; only the PM asks the judge.
+
+## 1a. Antigravity (experimental)
+
+User decision of 2026-12-05 (「このリポジトリで許可したい。また、同時に複数依頼指定も良い。」
+「実験的にagy -p を直接複数起動する方法としたいです。」). It replaces the ban of
+2026-11-16. The current
+[terms](https://antigravity.google/terms) and
+[FAQ](https://antigravity.google/docs/faq) permit calling the unmodified `agy`
+from another harness in headless mode (checked 2026-12-05). This permission
+covers this repository only.
+
+The one way an AI session runs `agy` is:
+
+```bash
+python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <commit>]
+```
+
+- Who: the PM and the development leader, while the user is watching. Not
+  workers, not the reviewer or the judge, never from a schedule or an
+  unattended run.
+- What: questions answered once by reading, such as pitfalls of a risky Rust
+  Issue before it starts, an independent design review, or an investigation. No
+  implementation. An answer is data; do not loop it into another agent's turns.
+- Several briefs may be given at once. At most 4 run in parallel (default 2).
+  Parallel runs use the plan's weekly quota faster.
+- Each run reads a throwaway clone of one committed revision. Uncommitted work
+  and `.env` are not in it. The clone is not a sandbox: do not name paths
+  outside it, secrets, or another repository in a brief.
+- A result counts only when its status is `ok`. Headless `agy` exits 0 even
+  when it was denied a tool call, so read the answer.
+- Still forbidden: `send`, `ask` (including `--headless`, which this experiment
+  does not use), `respond`, relays or auto-yes toward an `antigravity`
+  instance; running `agy` any other way, including `agy --version`; the
+  `--dangerously-skip-permissions` flag; reading `~/.gemini`; setting
+  `CM_ANTIGRAVITY_USAGE` to a plan we do not have; sharing the sign-in.
+- Before the first real run the user turns off the use of Interactions for
+  improving Google products in `agy`, and reads the terms.
+- This bypasses CommandMate's one-at-a-time lock and its record of the request.
+  Check the terms and FAQ again before widening any of the above, and end the
+  experiment if they change.
+
+The `cmate-delegate` skill's note about Antigravity predates this decision; it
+still applies to sending to an `antigravity` instance.
 
 ## 2. Authority
 
@@ -63,6 +103,7 @@ leader may ask the reviewer; only the PM asks the judge.
 | Leader's own tool prompts | auto-yes (see section 4) | A prompt that auto-yes leaves open (stop pattern hit) goes to the PM; the PM answers within its authority and sends anything else (merge, destructive git, CommandMate start/stop, Issue edits) to the user |
 | Create PRs and merge | **User**, delegated to the PM (merge 2026-09-30; PR creation for Issues whose dispatch the user approved, 2026-10-13) | The PM approves PR creation only when every condition in section 3, step 5 holds, and runs a merge only when every condition in step 6 holds; otherwise it asks the user |
 | Run UAT and its bounded fix loop | PM | |
+| Ask Antigravity (`scripts/agy-parallel.py`) | PM or leader, while the user is watching | Experimental, section 1a |
 | Edit, close, or relabel Issues | User | |
 | Start, stop, or restart CommandMate | User | Never done to resolve an ambiguous failure |
 

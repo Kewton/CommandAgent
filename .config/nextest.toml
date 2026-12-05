@@ -1,0 +1,59 @@
+# cargo-nextest configuration (Issue #1206).
+#
+# nextest runs every test in its own OS process instead of inside one libtest
+# process per binary, so tests no longer share a process's env vars, panic hook,
+# open descriptors or TUI globals, and they schedule across all CPU cores. The
+# isolation guardrails in tests/test_isolation_guardrails.rs stay in force: this
+# file only changes how the same tests are executed.
+#
+# Honest failure: retries are 0 in every profile, and no command line or
+# environment variable adds one. A flaky test fails the run and is fixed; it is
+# never re-run until it passes (AGENTS.md, "honest-failure semantics").
+#
+# Bound per test: nextest's timeout knob is `slow-timeout`. `period` is the
+# slow-test warning threshold and `terminate-after` multiplies it into the hard
+# per-test bound (SIGTERM after period * terminate-after, SIGKILL after
+# `grace-period`). The slowest of the measured top-10 tests took 98.6s on a
+# loaded host, so 30s * 8 = 240s is 2.4x that and does not cut off a passing
+# test. The bound still stops a hung test instead of waiting for the 3600s gate
+# timeout. `on-timeout` stays the default `fail`, never `pass`.
+
+[profile.default]
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 8 }
+status-level = "slow"
+final-status-level = "slow"
+
+# `scripts/ci.sh` runs this profile. The JUnit report is how the script checks,
+# from what actually ran, that corpus_regression, generality_guardrails and
+# conformance were built and executed with zero failures, instead of grepping
+# cargo's human output, which nextest does not print. `report-skipped` lists the
+# ignored tests as skipped cases, so the report accounts for the same test set
+# `cargo test --all-targets` lists. The path is relative to the target directory
+# (target/nextest/ci/junit.xml).
+[profile.ci]
+retries = 0
+slow-timeout = { period = "30s", terminate-after = 8 }
+status-level = "slow"
+final-status-level = "slow"
+junit = { path = "junit.xml", report-skipped = "ignored" }
+
+# `tests/stage_wall_clock.rs` serialized its own cases with a process-local
+# `SERIAL` mutex, because each case measures a real wall-clock cap against the
+# real binary and a provider that sleeps on purpose. Under nextest every case is
+# its own process, so that mutex no longer excludes anything: two full
+# `--all-targets` runs on a loaded host failed
+# `a_stage_over_its_allowance_stops_and_names_the_sink_and_stage` and
+# `a_later_cli_process_starts_at_the_saved_stage`. A one-thread group restores
+# exactly the ordering cargo test had, and two further full runs passed. No
+# other group is defined, because no other cross-binary contention was measured.
+[test-groups.wall-clock]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = "binary(stage_wall_clock)"
+test-group = "wall-clock"
+
+[[profile.ci.overrides]]
+filter = "binary(stage_wall_clock)"
+test-group = "wall-clock"
