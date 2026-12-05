@@ -262,11 +262,11 @@ workspace:
 ```markdown
 ## Properties
 - A child spawned by the run cannot create, read or write a path outside its
-  workspace, including through `..`, an absolute path, or a symlink.
+  workspace, including through .., an absolute path, or a symlink.
 - A refusal names the attempted path and does not return the target's contents.
 
 ## Hostile inputs and unusual conditions
-- Path `..%2f..%2fetc/passwd`: refused, nothing outside the workspace is read.
+- Path ..%2f..%2fetc/passwd: refused, nothing outside the workspace is read.
 - A symlink inside the workspace that points outside: refused, its target is
   untouched.
 - The parent is killed mid-write: the partial file is not adopted as a result.
