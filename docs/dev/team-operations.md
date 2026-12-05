@@ -214,6 +214,70 @@ the time and the trigger to the PM, and the PM writes it. Escalation changes the
 worker, not the gates: the same verify gates and the same merge conditions
 apply, and authority in harness section 2 is unchanged.
 
+## 2b. Sections a security, confinement or harness-safety Issue must carry
+
+An Issue in this class must carry three sections in its body before dispatch.
+The PM asks for them when it concretizes the Issue (harness section 3, step 2)
+and the development leader checks for them before dispatch (harness section 3,
+step 4). Ordinary Issues are not checked for these sections and keep their
+current body.
+
+An Issue is in this class when it:
+
+- protects secrets or changes a security boundary;
+- changes confinement: a sandbox, isolation, a filesystem or network scope,
+  process containment, or a permission or privilege limit;
+- changes how the harness itself enforces safety: dispatch and worker launch,
+  auto-yes, the stop pattern, the monitor or watch scripts, verification or
+  gate enforcement, or a guardrail baseline or tripwire. Documentation that
+  only describes those mechanisms is not in the class by itself.
+
+An Issue also belongs here when its change could let one of those protections
+be bypassed, even if it does not edit the protection itself.
+
+The sections have one job each:
+
+- `## Properties` — the invariants that must still hold after the change, one
+  per line, each phrased so a test or a review can check it. Say what must be
+  impossible as well as what must happen.
+- `## Hostile inputs and unusual conditions` — the inputs and conditions the
+  change must survive, each with its expected safe result: hostile or
+  malformed input, empty and very large values, multibyte and marker-like
+  strings, a killed or reparented parent process, an interrupted or partial
+  write, a symlink or path swap, a replayed or concurrent request, a denied
+  tool call, and an error path. Name only the families the change can meet,
+  and leave out none that it can.
+- `## Compatibility` — the existing behaviour, event names and payload fields,
+  and record fields that must not break, each with how the change keeps it.
+  Fields are only added, event names and schemas stay compatible, and an
+  existing record field keeps its meaning.
+
+These sections add to the pre-dispatch investigation (harness section 3, step
+2) and the security review (step 4a). They do not replace or relax any gate,
+acceptance condition or review requirement.
+
+Example, for a confinement change that keeps a child process inside its
+workspace:
+
+```markdown
+## Properties
+- A child spawned by the run cannot create, read or write a path outside its
+  workspace, including through `..`, an absolute path, or a symlink.
+- A refusal names the attempted path and does not return the target's contents.
+
+## Hostile inputs and unusual conditions
+- Path `..%2f..%2fetc/passwd`: refused, nothing outside the workspace is read.
+- A symlink inside the workspace that points outside: refused, its target is
+  untouched.
+- The parent is killed mid-write: the partial file is not adopted as a result.
+- An empty path and a 4096-byte path: each refused with a bounded error.
+
+## Compatibility
+- The `workspace_violation` event keeps its name and its `path` and `reason`
+  fields; only a new `attempt_kind` field is added.
+- Existing run records keep `workspace_path` with its current meaning.
+```
+
 ## 3. Machine resources
 
 - Put bulky output (cargo target dirs, audit worktrees, mutation output, raw

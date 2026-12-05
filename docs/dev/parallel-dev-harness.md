@@ -175,6 +175,31 @@ Approval is always written, never implied: the PM's dispatch brief says
    gate while reviews found 19 leaks and breakages over three rounds, about
    eight hours of review and rework after a 1.5-hour implementation.
 
+   The three body sections an Issue of the class in team-operations section 2b
+   needs (security, confinement or harness-safety) are part of the same
+   concretization. The PM's concretization request — the request that asks the
+   author to make an Issue dispatchable — asks for them with this template,
+   dropping nothing:
+
+   ```markdown
+   Before this Issue can be dispatched, add to the body:
+
+   ## Properties
+   - [each invariant that must still hold after the change, checkable by a
+     test or a review]
+
+   ## Hostile inputs and unusual conditions
+   - [each hostile or malformed input, edge path or unusual condition, with its
+     expected safe result]
+
+   ## Compatibility
+   - [each existing behaviour, event name or payload field, and record field
+     that must keep working, with how the change keeps it]
+   ```
+
+   These sections add to the adversarial checks above and to the step 4a
+   review; they replace neither.
+
    Issue-writing rules for the planner:
    - It reads backticked paths anywhere in the body as candidates. Outside
      `## 対象ファイル`, write paths in full or without backticks, and do not
@@ -230,7 +255,14 @@ Approval is always written, never implied: the PM's dispatch brief says
    same conditions; otherwise the leader stops and reports. For large or risky
    plans the PM asks the reviewer for an independent review, or escalates to the
    user (section 2).
-4. **Dispatch (leader).** Run dispatch with `--auto-yes`,
+4. **Dispatch (leader).** Before dispatch, the leader checks every Issue of the
+   class in team-operations section 2b (security, confinement or harness-safety)
+   for its `## Properties`, `## Hostile inputs and unusual conditions` and
+   `## Compatibility` sections. Report an Issue that lacks any of them to the
+   PM, naming the missing sections, and do not dispatch it; ordinary Issues are
+   not checked for these sections and are not made heavier. This check adds to
+   the dispatch conditions, and to a Fast Track Issue's eligibility, without
+   replacing either. Then run dispatch with `--auto-yes`,
    `--worker-method cmate-worker-development`, `--cli <launcher>` (section 6a),
    and `--wait-timeout 700`. Worker turns often run longer than that: when the
    wait window expires, do not resend; wait for each worker to go idle with one
