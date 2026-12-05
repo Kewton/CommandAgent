@@ -238,7 +238,8 @@
     "scrubbed_elsewhere": "<redacted>",
     "saved_field": "measured_sizes",
     "saved_keys": ["count", "max", "unit", "floor"],
-    "note": "the typed count, limit, unit and floor flag survive a registered value equal to the phrase, the measured JSON field or the old size_refusal key; every other occurrence is still scrubbed"
+    "sent": "fixed_refusal",
+    "note": "the typed count, limit, unit and floor flag stay saved and are what is sent when no registered value is in them; since Issue #1224 a send whose registered values include the measured JSON field sends the fixed refusal, and the phrase alone is masked inside a valid refusal"
   },
   "marker_and_structure": {
     "issue": "#1129",
@@ -260,6 +261,10 @@
       "at_least": true
     },
     "scrubbed_elsewhere": "<redacted>",
-    "note": "Issue #1129: the model-facing refusal is built from the typed diagnostic, so a registered marker or structural value cannot erase the count, the limit or the unit; the same values are still masked in an ordinary output"
+    "sent": {
+      "masked": ["513 elements", "profile_tool_refused: schema_violation: ", "violations", "\"path\":\"/\"}]"],
+      "fixed_refusal": ["\"measured\":513", "[{\"code\"", "\"stage\":"]
+    },
+    "note": "Issue #1129: the model-facing refusal is built from the typed diagnostic, so a registered marker or structural value cannot erase it from the stored data; since Issue #1224 no registered value is sent: it is masked where the refusal JSON stays valid, else the fixed refusal is sent; the same values are still masked in an ordinary output"
   }
 }

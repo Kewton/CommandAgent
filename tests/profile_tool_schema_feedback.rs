@@ -1242,7 +1242,15 @@ fn a_fitting_refusal_with_a_secret_is_today_s_scrubbed_feedback() {
         reset_scopes_for_tests();
         let feedback = assert_bounded_refusal(&run, key);
         assert_ne!(scrubbed, expected, "{key}: the scrub did nothing");
-        assert_eq!(feedback, scrubbed, "{key}");
+        // Issue #1224: a secret-like word the scope does not hold is masked in the
+        // raw path, so the quoted JSON stays whole; the history rule used to
+        // replace the whole JSON token.
+        let sent = if key == DUMMY_SECRET {
+            scrubbed
+        } else {
+            today(TOOL, &[("unknown_key", "<redacted>")])
+        };
+        assert_eq!(feedback, sent, "{key}");
         assert!(!feedback.contains(key), "{key}: {feedback}");
         assert!(!feedback.contains("schema_violation stage="), "{feedback}");
         set_env(REGISTRY_ENV, None);
@@ -1492,6 +1500,185 @@ fn the_union_variants_never_reach_the_event_reason_or_session() {
     let reason = rejected["reason"].as_str().unwrap();
     assert!(!reason.contains("kind=command"), "{reason}");
     assert!(!reason.contains("req:"), "{reason}");
+    set_env(REGISTRY_ENV, None);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1224: every rebuilt refusal is scrubbed in its final form.
+// ---------------------------------------------------------------------------
+
+/// The fixed refusal sent instead of a refusal the scrub would break.
+const FIXED_REFUSAL: &str = "The tool call was rejected because its arguments did not match the tool schema. Retry with a valid JSON object that matches the schema.";
+
+/// The quoted refusal JSON of a model-facing message.
+fn quoted_refusal(feedback: &str) -> Value {
+    let (_, data) = feedback
+        .split_once(&format!("{LOST} "))
+        .unwrap_or_else(|| panic!("no quoted refusal: {feedback}"));
+    serde_json::Deserializer::from_str(data)
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{error}: {feedback}"))
+}
+
+/// One refusal made with no value registered, then the same session resumed with
+/// `credentials`, which only the resumed send knows.
+fn resumed_with(env: &Env, raw: &str, credentials: &[&str]) -> String {
+    register_read_executor(RUNTIME, Arc::new(RecordingReader::default()));
+    let mut session = SessionSnapshot::new();
+    let mut send = |replies: Vec<String>, credentials: &[&str]| {
+        let http = FakeHttp::start(replies);
+        let mut config = env.config();
+        config.lm_studio_host = http.url.clone();
+        if !credentials.is_empty() {
+            let mut catalog = SecretCatalog::new();
+            for credential in credentials {
+                catalog
+                    .register_credential("DUMMY_API_KEY", credential)
+                    .unwrap();
+            }
+            install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+        }
+        let mut client = client_from_config(&config, false).unwrap();
+        run_session_with_outcome_with_ui(
+            client.as_mut(),
+            &mut session,
+            "Submit the object.",
+            &[],
+            &config,
+            &NOOP_UI,
+        )
+        .unwrap();
+        http.finish()
+    };
+    reset_scopes_for_tests();
+    send(vec![tool_reply(env.tool, raw), text_reply("done")], &[]);
+    let requests = send(vec![text_reply("done")], credentials);
+    reset_scopes_for_tests();
+    let body: Value = serde_json::from_str(&requests[0]).unwrap();
+    let message = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("the stored refusal is sent again");
+    message["content"].as_str().unwrap().to_string()
+}
+
+/// The auxiliary heuristics reach inside the quoted JSON, on the size-less and on
+/// the `wrong_type` path, and leave it valid.
+#[test]
+fn the_quoted_json_takes_the_secret_word_and_home_path_heuristics() {
+    let _guard = lock();
+    for (key, path) in [
+        ("my_api_key_field", "<redacted>"),
+        ("/Users/alice/n", "//Users/<user>/n"),
+    ] {
+        for mode in [json!("fast"), json!(1)] {
+            let env = Env::new().with_tool_name("T");
+            let raw = json!({"mode": mode, key: 1}).to_string();
+            let run = run(&env, &raw, true);
+            reset_scopes_for_tests();
+            assert_eq!(run.executed, Vec::<Value>::new(), "{raw}");
+            let feedback = run.feedback();
+            for word in ["my_api_key_field", "alice"] {
+                assert!(!feedback.contains(word), "`{word}`: {feedback}");
+            }
+            let refusal = quoted_refusal(&feedback);
+            assert!(
+                refusal["violations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|violation| violation["path"] == path),
+                "`{path}`: {feedback}"
+            );
+            set_env(REGISTRY_ENV, None);
+        }
+    }
+}
+
+/// A heuristic writes the send scope's own marker, which is not the default one
+/// when a registered value is part of the default. The value is shaped like a
+/// marker.
+#[test]
+fn a_marker_shaped_value_changes_the_marker_the_heuristics_write() {
+    let _guard = lock();
+    let env = Env::new();
+    const SHAPED: &str = "redacted>";
+    let raw = json!({"mode": "fast", "my_api_key_field": 1}).to_string();
+    let run = run_registered(&env, &raw, Some(SHAPED));
+    reset_scopes_for_tests();
+    let feedback = run.feedback();
+    assert!(!feedback.contains(SHAPED), "{feedback}");
+    assert!(!feedback.contains("my_api_key_field"), "{feedback}");
+    assert_eq!(
+        quoted_refusal(&feedback)["violations"][0]["path"],
+        "[redacted]",
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// A value that only the resumed send knows, running from an input key into the
+/// host's JSON and text, would break the rebuilt refusal. The fixed refusal is
+/// sent. A short multibyte value inside the path alone is masked there.
+#[test]
+fn a_resumed_value_across_the_path_and_the_host_text_is_not_sent() {
+    let _guard = lock();
+    for spanning in [r#"zeta"}]}. Retry"#, "鍵zeta\"}]}"] {
+        let env = Env::new();
+        let raw = json!({"mode": "fast", "鍵zeta": 1}).to_string();
+        let feedback = resumed_with(&env, &raw, &[spanning]);
+        assert_eq!(feedback, FIXED_REFUSAL, "{spanning}");
+        set_env(REGISTRY_ENV, None);
+    }
+    const SHORT: &str = "鍵の値はひみつだ";
+    let env = Env::new();
+    let raw = json!({"mode": "fast", SHORT: 1}).to_string();
+    let feedback = resumed_with(&env, &raw, &[SHORT]);
+    assert!(!feedback.contains(SHORT), "{feedback}");
+    assert_eq!(
+        quoted_refusal(&feedback)["violations"][0]["path"],
+        "/<redacted>",
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+/// A refusal with a size: a value that exists only once the numbers are back,
+/// running into the host text, and a value that masks the marker's and the first
+/// key's join, both give the fixed refusal. A value inside the phrase alone is
+/// masked and the JSON stays.
+#[test]
+fn a_size_refusal_is_scrubbed_after_its_numbers_are_back() {
+    let _guard = lock();
+    let raw = format!(r#"{{"mode":"{}"}}"#, "a".repeat(70_000));
+    for spanning in [r#""bytes"}}]}. Retry"#, r#"schema_violation: {"stage""#] {
+        let env = Env::new();
+        let run = run_registered(&env, &raw, Some(spanning));
+        reset_scopes_for_tests();
+        assert_eq!(run.executed, Vec::<Value>::new(), "{spanning}");
+        assert_eq!(run.feedback(), FIXED_REFUSAL, "{spanning}");
+        assert!(!run.requests[1].contains(spanning), "{spanning}");
+        set_env(REGISTRY_ENV, None);
+    }
+    const PHRASE: &str = "limit 65536";
+    let env = Env::new();
+    let run = run_registered(&env, &raw, Some(PHRASE));
+    reset_scopes_for_tests();
+    let feedback = run.feedback();
+    assert!(!feedback.contains(PHRASE), "{feedback}");
+    let violation = &quoted_refusal(&feedback)["violations"][0];
+    assert_eq!(violation["size"]["limit"], 65536, "{feedback}");
+    assert!(
+        violation["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with(", <redacted>"),
+        "{feedback}"
+    );
     set_env(REGISTRY_ENV, None);
 }
 

@@ -563,32 +563,6 @@ pub(crate) fn restore_typed(
     Some(out)
 }
 
-/// The refusal JSON built only from the typed refusal, for a body whose marker or
-/// structure a registered value changed (Issue #1129). A path is the model's own
-/// text: the whole value is scrubbed first, then bounded, then encoded.
-pub(crate) fn render_scrubbed(
-    diagnostic: &RefusalDiagnostic,
-    scrub_path: &dyn Fn(&str) -> String,
-) -> String {
-    let violations = diagnostic
-        .violations
-        .iter()
-        .map(|violation| {
-            let path = safe_path(violation, scrub_path);
-            match violation.detail() {
-                Some(detail) => serde_json::json!({
-                    "path": path,
-                    "code": violation.code,
-                    "detail": detail.phrase(),
-                    "size": detail.data(),
-                }),
-                None => serde_json::json!({"path": path, "code": violation.code}),
-            }
-        })
-        .collect::<Vec<_>>();
-    serde_json::json!({"stage": diagnostic.stage, "violations": violations}).to_string()
-}
-
 /// The path to write at send time. A path cut at the bound is unverifiable, so it
 /// becomes a fixed marker; an intact path is scrubbed whole, and a scrub result
 /// that would still exceed the bound becomes the marker too (Issue #1129 review).
@@ -605,33 +579,6 @@ pub(crate) fn safe_path(
     } else {
         scrubbed
     }
-}
-
-/// A copy of the typed refusal whose paths are safe to write at send time. It is
-/// used to rebuild a size-less refusal with today's scrub, in today's short or
-/// summary shape and under today's bound (Issue #1129 review).
-pub(crate) fn sanitized(
-    diagnostic: &RefusalDiagnostic,
-    scrub_path: &dyn Fn(&str) -> String,
-) -> RefusalDiagnostic {
-    RefusalDiagnostic::new(
-        &diagnostic.stage,
-        diagnostic
-            .violations
-            .iter()
-            .map(|violation| {
-                let mut copy = RefusalViolation::with_types(
-                    &violation.code,
-                    safe_path(violation, scrub_path),
-                    violation.size,
-                    false,
-                    violation.types,
-                );
-                copy.union = violation.union.clone();
-                copy
-            })
-            .collect(),
-    )
 }
 
 pub(crate) const REDACTED_PATH: &str = "<redacted>";

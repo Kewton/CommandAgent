@@ -95,6 +95,9 @@ fixtures/size-limit-cases.json = [
   "\"nest\": 31000",
   "\"issue\": \"#1129\"",
   "\"marker_and_structure\"",
+  "\"sent\": \"fixed_refusal\"",
+  "\"fixed_refusal\": [",
+  "\"masked\": [",
   "\"profile_tool_refused: schema_violation: \"",
   "\"violations\""
 ]

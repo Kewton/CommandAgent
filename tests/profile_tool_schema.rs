@@ -37,7 +37,9 @@ use commandagent::planner::step_plan::{PlanStep, StepPlan, render_step_plan};
 use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan, render_ultra_plan};
 use commandagent::providers::profile_tool_schema::ProfileToolSchemaWire;
 use commandagent::providers::{AssistantReply, ChatClient, client_from_config};
-use commandagent::sensitive_data::{SecretCatalog, install_scope, set_current};
+use commandagent::sensitive_data::{
+    SecretCatalog, install_scope, reset_scopes_for_tests, set_current,
+};
 use commandagent::state::{ConversationMessage, SessionSnapshot, SessionStore};
 use commandagent::tools::profile_tools::{
     ProfileToolReadExecutor, ProfileToolSchemaCompiler, ReadToolOutput, SchemaCompileInput,
@@ -1972,6 +1974,20 @@ fn violation_of(feedback: &str) -> Value {
     value["violations"][0].clone()
 }
 
+/// Issue #1224: the fixed refusal a send sends instead of a refusal whose quoted
+/// JSON the scrub would break. None of the values registered here is in it.
+const FIXED_REFUSAL: &str = "The tool call was rejected because its arguments did not match the tool schema. Retry with a valid JSON object that matches the schema.";
+
+/// Issue #1224: the detail of the 513-element refusal when `513 elements` is
+/// registered. The host's phrase is masked with the value; the numbers beside it
+/// are not that value and stay.
+const MASKED_ELEMENTS_DETAIL: &str = "at least <redacted>, limit 512";
+
+/// The 513-element refusal as it is sent when no registered value is in it.
+fn element_refusal() -> String {
+    r#"Tool call `SubmitConfig` was rejected with a recoverable validation error: extension_tool_rejected: `SubmitConfig`: profile_tool_refused: schema_violation: {"stage":"received_native","violations":[{"code":"too_many_elements","detail":"at least 513 elements, limit 512","path":"/","size":{"at_least":true,"limit":512,"measured":513,"unit":"elements"}}]}. Retry with the same tool or another available tool using a valid JSON object that matches the tool schema."#.to_string()
+}
+
 /// The `(code, detail)` of the one violation a refusal carries, read from the
 /// model-facing text.
 fn size_violation(feedback: &str) -> (String, String) {
@@ -2135,22 +2151,15 @@ fn a_registered_size_phrase_and_measured_field_keep_the_count_and_unit() {
             .unwrap()
             .to_string()
     };
-    let violation = violation_of(&size_message);
-    assert_eq!(violation["code"], expect["code"], "{size_message}");
-    assert_eq!(violation["detail"], expect["detail"], "{size_message}");
-    assert_eq!(
-        violation["size"]["measured"], expect["measured"],
-        "{size_message}"
-    );
-    assert_eq!(
-        violation["size"]["limit"], expect["limit"],
-        "{size_message}"
-    );
-    assert_eq!(violation["size"]["unit"], expect["unit"], "{size_message}");
-    assert_eq!(
-        violation["size"]["at_least"], expect["at_least"],
-        "{size_message}"
-    );
+    // Issue #1224: the registered measured field is part of the quoted JSON, so
+    // masking it would break the JSON and the fixed refusal is sent instead.
+    assert_eq!(size_message, FIXED_REFUSAL);
+    for value in &registered {
+        assert!(
+            !size_message.contains(value.as_str()),
+            "{value}: {size_message}"
+        );
+    }
 
     let else_message = {
         let body: Value = serde_json::from_str(&requests[2]).unwrap();
@@ -2173,6 +2182,39 @@ fn a_registered_size_phrase_and_measured_field_keep_the_count_and_unit() {
         ),
         "{else_message}"
     );
+    set_current(None);
+
+    // Without the value that breaks the JSON, the phrase alone is masked and the
+    // count, the limit, the unit and the floor flag are all still sent.
+    let mut catalog = SecretCatalog::new();
+    for value in registered.iter().filter(|value| !value.starts_with('"')) {
+        catalog.register_credential("DUMMY_API_KEY", value).unwrap();
+    }
+    install_scope(catalog, Some(&env.root), config.eval_events_path.as_deref());
+    let (reader, requests, result) = run_with_config(
+        &config,
+        vec![
+            Wire::Native.call(CONFIG_TOOL, &over_limit),
+            text_reply("done"),
+        ],
+        None,
+    );
+    assert!(reader.calls.lock().unwrap().is_empty(), "the executor ran");
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let message = tool_message(&requests, 1);
+    assert_eq!(
+        message,
+        element_refusal().replace("513 elements", "<redacted>")
+    );
+    let violation = violation_of(&message);
+    assert_eq!(violation["code"], expect["code"], "{message}");
+    assert_eq!(violation["detail"], MASKED_ELEMENTS_DETAIL, "{message}");
+    for field in ["measured", "limit", "unit", "at_least"] {
+        assert_eq!(
+            violation["size"][field], expect[field],
+            "{field}: {message}"
+        );
+    }
     set_current(None);
 }
 
@@ -2290,9 +2332,10 @@ fn an_ordinary_output_in_the_same_reply_as_a_size_refusal_takes_no_numbers() {
         let real_message = tool_content_by_call(&requests, 1, real_id);
         let violation = violation_of(&real_message);
         assert_eq!(
-            violation["detail"], "at least 513 elements, limit 512",
+            violation["detail"], MASKED_ELEMENTS_DETAIL,
             "ordinary_first={ordinary_first}: {real_message}"
         );
+        assert!(!real_message.contains(phrase), "{real_message}");
         assert_eq!(violation["size"]["measured"], 513, "{real_message}");
         assert_eq!(violation["size"]["limit"], 512, "{real_message}");
         assert_eq!(violation["size"]["unit"], "elements", "{real_message}");
@@ -2365,9 +2408,10 @@ fn calls_that_share_an_id_in_one_reply_take_no_numbers() {
         );
         let violation = violation_of(real_message);
         assert_eq!(
-            violation["detail"], "at least 513 elements, limit 512",
+            violation["detail"], MASKED_ELEMENTS_DETAIL,
             "id={id:?} ordinary_first={ordinary_first}: the genuine refusal lost its phrase: {real_message}"
         );
+        assert!(!real_message.contains(phrase), "{real_message}");
         assert_eq!(violation["size"]["measured"], 513, "{real_message}");
         assert_eq!(violation["size"]["limit"], 512, "{real_message}");
         assert_eq!(violation["size"]["unit"], "elements", "{real_message}");
@@ -2398,6 +2442,8 @@ fn each_registered_marker_or_structure_value_keeps_the_size_refusal_numbers() {
         "[{\"code\"",
         "\"stage\":",
     ];
+    let cases: Value = serde_json::from_str(SIZE_LIMIT_CASES).unwrap();
+    let sent = &cases["marker_and_structure"]["sent"];
     for value in values {
         let env = Env::new();
         env.write_tool(schema.clone());
@@ -2420,22 +2466,34 @@ fn each_registered_marker_or_structure_value_keeps_the_size_refusal_numbers() {
         assert_eq!(result.as_deref(), Ok("done"), "{value:?}: {result:?}");
 
         let message = tool_message(&requests, 1);
-        let violation = violation_of(&message);
-        assert_eq!(
-            violation["code"], "too_many_elements",
-            "{value:?}: {message}"
-        );
-        assert_eq!(
-            violation["detail"], "at least 513 elements, limit 512",
-            "{value:?}: {message}"
-        );
-        assert_eq!(violation["size"]["measured"], 513, "{value:?}: {message}");
-        assert_eq!(violation["size"]["limit"], 512, "{value:?}: {message}");
-        assert_eq!(
-            violation["size"]["unit"], "elements",
-            "{value:?}: {message}"
-        );
-        assert_eq!(violation["size"]["at_least"], true, "{value:?}: {message}");
+        // Issue #1224: the sent refusal is the whole one with the registered value
+        // masked, when what is left is still valid JSON; else the fixed refusal.
+        // A value the sized refusal does not hold changes nothing.
+        let expected = if sent["fixed_refusal"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(value))
+        {
+            FIXED_REFUSAL.to_string()
+        } else {
+            assert!(
+                sent["masked"].as_array().unwrap().contains(&json!(value)),
+                "{value:?} has no expectation"
+            );
+            // A registered value is held without its outer spaces.
+            element_refusal().replace(value.trim(), "<redacted>")
+        };
+        assert_eq!(message, expected, "{value:?}");
+        assert!(!message.contains(value), "{value:?}: {message}");
+        if message != FIXED_REFUSAL {
+            let data = &message[message.find('{').unwrap()..];
+            let refusal = serde_json::Deserializer::from_str(data)
+                .into_iter::<Value>()
+                .next()
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{value:?}: {error}: {message}"));
+            assert_eq!(refusal["stage"], "received_native", "{value:?}: {message}");
+        }
         set_current(None);
     }
 }
@@ -2509,10 +2567,8 @@ fn a_single_refusal_with_an_empty_call_id_keeps_its_numbers() {
     assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
     let message = tool_message(&requests, 1);
     let violation = violation_of(&message);
-    assert_eq!(
-        violation["detail"], "at least 513 elements, limit 512",
-        "{message}"
-    );
+    assert_eq!(violation["detail"], MASKED_ELEMENTS_DETAIL, "{message}");
+    assert!(!message.contains("513 elements"), "{message}");
     assert_eq!(violation["size"]["measured"], 513, "{message}");
     assert_eq!(violation["size"]["limit"], 512, "{message}");
     assert_eq!(violation["size"]["unit"], "elements", "{message}");
@@ -2781,16 +2837,24 @@ fn thirty_three_size_refusals_in_one_reply_keep_the_first_numbers() {
         run_with_config_output(&config, vec![reply, text_reply("done")], None, "");
     assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
 
+    // Issue #1224: the first refusal holds both registered values, one of them a
+    // field of its quoted JSON, so it is sent as the fixed refusal.
     let first = tool_content_by_call(&requests, 1, "refuse-0");
-    let violation = violation_of(&first);
-    assert_eq!(
-        violation["detail"], "101 bytes, limit 100",
-        "the first refusal lost its phrase: {first}"
-    );
-    assert_eq!(violation["size"]["measured"], 101, "{first}");
-    assert_eq!(violation["size"]["limit"], 100, "{first}");
-    assert_eq!(violation["size"]["unit"], "bytes", "{first}");
-    assert_eq!(violation["size"]["at_least"], false, "{first}");
+    assert_eq!(first, FIXED_REFUSAL);
+    // Every other refusal holds neither value and keeps its own numbers.
+    for (index, bytes) in (101usize..=133).enumerate().skip(1) {
+        let message = tool_content_by_call(&requests, 1, &format!("refuse-{index}"));
+        let violation = violation_of(&message);
+        assert_eq!(
+            violation["detail"],
+            format!("{bytes} bytes, limit 100"),
+            "refusal {index} lost its phrase: {message}"
+        );
+        assert_eq!(violation["size"]["measured"], bytes, "{message}");
+        assert_eq!(violation["size"]["limit"], 100, "{message}");
+        assert_eq!(violation["size"]["unit"], "bytes", "{message}");
+        assert_eq!(violation["size"]["at_least"], false, "{message}");
+    }
     set_current(None);
 }
 
@@ -2932,18 +2996,32 @@ fn typed_sizes_survive_save_and_load_without_a_registered_value() {
         run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
     assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
     let feedback = tool_message(&requests, 0);
+    // Issue #1224: the numbers that went back into the body collide with the
+    // registered measured field, so the resumed request takes the fixed refusal.
+    assert_eq!(feedback, FIXED_REFUSAL);
+    for value in &registered {
+        assert!(!feedback.contains(value.as_str()), "{value}: {feedback}");
+    }
+    set_current(None);
+
+    // The saved typed numbers are still whole: with no value registered, the same
+    // saved session sends every one of them.
+    reset_scopes_for_tests();
+    let mut loaded = SessionStore::new(dir.path().to_path_buf())
+        .load(&first.id)
+        .unwrap();
+    let (requests, result) =
+        run_with_config_session_installed(&config, &mut loaded, vec![text_reply("done")], None);
+    assert_eq!(result.as_deref(), Ok("done"), "{result:?}");
+    let feedback = tool_message(&requests, 0);
     let violation = violation_of(&feedback);
     assert_eq!(violation["detail"], expect["detail"], "{feedback}");
-    assert_eq!(
-        violation["size"]["measured"], expect["measured"],
-        "{feedback}"
-    );
-    assert_eq!(violation["size"]["limit"], expect["limit"], "{feedback}");
-    assert_eq!(violation["size"]["unit"], expect["unit"], "{feedback}");
-    assert_eq!(
-        violation["size"]["at_least"], expect["at_least"],
-        "{feedback}"
-    );
+    for field in ["measured", "limit", "unit", "at_least"] {
+        assert_eq!(
+            violation["size"][field], expect[field],
+            "{field}: {feedback}"
+        );
+    }
     set_current(None);
 }
 
