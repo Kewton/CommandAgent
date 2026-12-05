@@ -262,6 +262,41 @@ apply, and authority in harness section 2 is unchanged.
   - `cargo mutants` always with an explicit `--timeout` (about 2x baseline) and
     `--jobs 1`; a memory-stopped mutant counts as a timeout, not as caught.
     Harness section 3a covers isolation.
+  - Rust tests run through `cargo nextest run --all-targets` (plus
+    `cargo test --doc`, which nextest does not run) in CI and in the
+    `test-all-targets` verify gate. The settings are in `.config/nextest.toml`:
+    every profile has `retries = 0`, and a per-test `slow-timeout` bound stops a
+    hung test; the `tests/stage_wall_clock.rs` cases are serialized by a
+    one-thread test group in that file, because they measure a real wall-clock
+    cap and no longer share a process-level mutex. Plain
+    `cargo test --all-targets` still passes for a checkout without the tool.
+    `scripts/ci.sh` checks the three required targets against `cargo metadata`
+    as well as the JUnit report, so a target whose `[[test]]` entry points at
+    another source fails even when `tests/<name>.rs` still exists. The paths are
+    compared as Cargo reports them, without following symlinks, so a target
+    whose reported source differs from `tests/<name>.rs` fails even when both
+    paths lead to the same file.
+    - **The runner and the slots** (user decision 2026-12-05). nextest starts
+      each test as its own process through the cargo runner `with-cargo-slot`,
+      and it sets `NEXTEST_RUN_ID` on every process it starts: the test
+      processes, the listing pass, and setup scripts. The runner passes any
+      process carrying that variable straight through without a slot, because a
+      slot wait inside a run would count against the per-test time bound. The
+      outer lock therefore decides where the slot and the 12 GB stop apply:
+      - **Wrapped** (`with-heavy-lock cargo nextest run …`): the outer command
+        takes one slot for the whole run and exports `HEAVY_LOCK_HELD` for its
+        process tree. Every test process is nested: the runner passes it
+        straight through, so `with-heavy-lock` is not entered a second time, and
+        the outer tree keeps the slot and the memory limit. The result is the
+        same as before the passthrough, because a nested call would skip the
+        lock on `HEAVY_LOCK_HELD`.
+      - **Unwrapped**, as in the CommandMate verify gate: the test processes
+        take no slot, so they never queue and cannot lose the per-test bound to
+        a slot wait. Such a run has neither a slot nor the 12 GB stop. Putting
+        the verify gate under a slot is #1248 (v0.1.10).
+      - A full suite runs one at a time as `with-heavy-lock cargo nextest run
+        …`, with no `HEAVY_LOCK_CLASS` set, so it takes the default exclusive
+        class like other full runs.
   - Optional `sccache` compilation cache (opt-in, user decision 2026-12-02).
     `sccache` is not installed and not required: a plain `cargo build` or
     `cargo test` in a checkout without it stays zero-config and unchanged. The

@@ -52,6 +52,23 @@ Run the complete Rust test suite from the repository root:
 cargo test --all-targets
 ```
 
+That plain command stays the default and needs nothing extra. CI and `just ci`
+run the same targets through `cargo-nextest`, which gives every test its own
+process and schedules them across all cores; install it only if you want the
+same runner locally:
+
+```bash
+cargo install cargo-nextest --locked   # or: cargo binstall cargo-nextest
+cargo nextest run --all-targets        # nextest does not run doctests
+cargo test --doc                        # so run them separately
+```
+
+The nextest settings are in `.config/nextest.toml`: retries are `0` in every
+profile (a flaky test fails and is fixed, never re-run until it passes) and a
+per-test timeout stops a hung test. `scripts/ci.sh` uses the `ci` profile and
+checks the JUnit report it writes, so a required target that stops being built
+or run fails the job.
+
 The terminal PTY suite is opt-in because it needs a real pseudo-terminal. Its
 tests remain `#[ignore]` so ordinary `cargo test` runs stay portable; use both
 the environment gate and libtest's ignored-test flag:

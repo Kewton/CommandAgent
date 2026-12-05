@@ -56,6 +56,13 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.20.2
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          # scripts/ci.sh runs `cargo nextest run --all-targets`; the version is
+          # pinned to the one the repository measured, and updating it is a
+          # deliberate change. Config lives in .config/nextest.toml (retries 0).
+          tool: cargo-nextest@0.9.152
       - name: Enable legacy TIOCSTI for the isolation probes
         run: |
           # The runner's kernel may refuse the write (dev.tty.legacy_tiocsti has no
