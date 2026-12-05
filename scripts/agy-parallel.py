@@ -3,13 +3,21 @@
 
 Rules for who may run this and when: docs/dev/parallel-dev-harness.md, section 1a.
 
-Each brief gets its own local clone of the repository at one revision, so a run
-sees committed files only (no ``.env``, no untracked files) and shares no refs
-with the source repository. ``agy`` runs in its own process group with a reduced
-environment, in plan mode, and its group is ended on timeout, on interrupt and
-after it exits. A clone that stayed unchanged is removed; a changed one is kept.
-This is not a sandbox: it does not stop ``agy`` from reading or writing paths
-outside its clone.
+Each brief gets its own throwaway copy of this repository at one commit. The
+copy is built with ``git archive`` and unpacked with ``tarfile`` (``filter=
+"data"``), so it holds tracked files only and no ``.git`` directory: it shares
+no refs, hooks or configuration with the source. Right before and right after
+the run, the copy is recorded entry by entry (path, type, mode, size and
+SHA-256, or a symlink target) through directory descriptors, without following
+links. Nothing inside the copy is executed and no ``git`` reads it. A copy that
+differs from the record is ``modified_files`` and is kept; an unchanged one is
+removed. This is not a sandbox: it does not stop ``agy`` from reading or writing
+paths outside its copy.
+
+A soft denial is its own status: headless ``agy`` exits 0 when it could not ask
+for a tool permission, so a non-empty ``denied_actions`` array or the
+documented denial notice on stderr is ``denied``, never ``ok``. ``ok`` also
+requires the agent's own ``SUCCESS`` status and a ``DONE:`` closing line.
 
 Exit codes: 0 every brief answered; 1 at least one did not; 2 usage (nothing
 started); 33 refused for a scheduled run (nothing started); 130 interrupted.
@@ -18,12 +26,16 @@ started); 33 refused for a scheduled run (nothing started); 130 interrupted.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -37,6 +49,12 @@ DEFAULT_TIMEOUT_SECONDS = 900
 MAX_BRIEF_CHARS = 10_000
 GRACE_SECONDS = 5.0
 POLL_SECONDS = 0.1
+SUCCESS_STATUS = "SUCCESS"
+# Headless mode soft-denies a tool it cannot ask about, then continues and
+# exits 0. The notice it prints on stderr is shown in the approved runs
+# (workspace/tmp/1205/agy-1238/out/*.stderr) and described in
+# https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode
+DENIAL_NOTICE = "auto-denied"
 ENV_ALLOWED = (
     "HOME",
     "PATH",
@@ -50,9 +68,13 @@ ENV_ALLOWED = (
     "TERM",
 )
 SUFFIX = (
-    "\n\nRules for this request: do not create, edit or delete any file. "
+    "\n\nRules for this request: do not run any shell or terminal command, and "
+    "do not create, edit or delete any file. Answer by reading files only. "
     "End your answer with one line that starts with `DONE:`."
 )
+# The signal handler and the start of a child are serialized, so a child that
+# starts after the handler has set the event cannot slip in.
+START_LOCK = threading.Lock()
 
 
 class UsageError(Exception):
@@ -66,13 +88,32 @@ def child_env() -> dict[str, str]:
     return env
 
 
-def git(cwd: Path, *args: str) -> str:
+def git_env(home: Path) -> dict[str, str]:
+    """A minimal environment for git.
+
+    A fresh environment drops every inherited ``GIT_*`` variable (``GIT_DIR``,
+    ``GIT_WORK_TREE``, ``GIT_INDEX_FILE`` and the rest redirect the repository
+    git reads; https://git-scm.com/docs/git#_environment_variables), and an
+    empty ``HOME`` drops the user's own settings.
+    """
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+
+def git(cwd: Path, home: Path, *args: str) -> bytes:
     done = subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        env=git_env(home),
+        check=False,
     )
     if done.returncode != 0:
-        raise UsageError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
-    return done.stdout.strip()
+        detail = done.stderr.decode("utf-8", "replace").strip()
+        raise UsageError(f"git {' '.join(args)} failed: {detail}")
+    return done.stdout
 
 
 def read_brief(path: Path) -> str:
@@ -87,6 +128,20 @@ def read_brief(path: Path) -> str:
             f"the brief {path} is longer than {MAX_BRIEF_CHARS - len(SUFFIX)} characters"
         )
     return text + SUFFIX
+
+
+def tracked_has_dotenv(repo: Path, home: Path, sha: str) -> bool:
+    """True when the tree tracks a file named ``.env`` anywhere.
+
+    ``-z`` prints the path verbatim and NUL-terminates it, so a path that would
+    otherwise be quoted (a control character, a non-ASCII byte) is still read
+    as one raw name (https://git-scm.com/docs/git-ls-tree#_output_format).
+    """
+    raw = git(repo, home, "ls-tree", "-r", "-z", "--name-only", sha)
+    for path in raw.split(b"\0"):
+        if path and path.rsplit(b"/", 1)[-1] == b".env":
+            return True
+    return False
 
 
 def signal_group(pgid: int, number: int) -> bool:
@@ -116,24 +171,160 @@ def end_group(process: subprocess.Popen) -> bool:
     return False
 
 
+def snapshot(directory: int) -> dict[str, tuple]:
+    """Record every entry under an open directory, following nothing."""
+    entries: dict[str, tuple] = {}
+    walk(directory, "", entries)
+    return entries
+
+
+def walk(directory: int, prefix: str, entries: dict[str, tuple]) -> None:
+    with os.scandir(directory) as listing:
+        names = sorted(entry.name for entry in listing)
+    for name in names:
+        path = f"{prefix}/{name}" if prefix else name
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISLNK(info.st_mode):
+            entries[path] = ("link", mode, os.readlink(name, dir_fd=directory))
+        elif stat.S_ISDIR(info.st_mode):
+            child = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
+            )
+            try:
+                child_info = os.fstat(child)
+                if not stat.S_ISDIR(child_info.st_mode):
+                    entries[path] = ("other", mode, stat.S_IFMT(child_info.st_mode))
+                    continue
+                entries[path] = ("dir", stat.S_IMODE(child_info.st_mode), None)
+                walk(child, path, entries)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode):
+            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                file_info = os.fstat(handle)
+                if not stat.S_ISREG(file_info.st_mode):
+                    entries[path] = ("other", mode, stat.S_IFMT(file_info.st_mode))
+                    continue
+                if file_info.st_nlink != 1:
+                    # A file with another link may be an inode outside the copy;
+                    # record the link count and never read its content.
+                    entries[path] = ("linked", mode, file_info.st_nlink)
+                    continue
+                digest = hashlib.sha256()
+                while True:
+                    chunk = os.read(handle, 1 << 20)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                entries[path] = (
+                    "file",
+                    stat.S_IMODE(file_info.st_mode),
+                    (file_info.st_size, digest.hexdigest()),
+                )
+            finally:
+                os.close(handle)
+        else:
+            entries[path] = ("other", mode, stat.S_IFMT(info.st_mode))
+
+
+def snapshot_at(root: int, name: str) -> dict[str, tuple]:
+    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+    try:
+        if not stat.S_ISDIR(os.fstat(child).st_mode):
+            raise OSError(f"{name} is no longer a directory")
+        return snapshot(child)
+    finally:
+        os.close(child)
+
+
+def interpret(stdout: bytes, stderr: str, returncode: int) -> dict:
+    """Turn one finished run into a status.
+
+    Every field used here appears in the approved outputs or in the documented
+    JSON envelope (https://antigravity.google/docs/cli/headless/#json); only the
+    documented ``SUCCESS`` value of ``status`` counts as success.
+    """
+    notice = DENIAL_NOTICE in stderr
+    if returncode != 0:
+        if notice:
+            return {"status": "denied"}
+        return {"status": "failed", "detail": f"agy exited with {returncode}"}
+    try:
+        answer = json.loads(stdout.decode("utf-8"))
+    except (UnicodeError, ValueError) as error:
+        return {"status": "denied"} if notice else {
+            "status": "bad_output",
+            "detail": str(error),
+        }
+    if not isinstance(answer, dict):
+        return {"status": "bad_output", "detail": "the answer is not an object"}
+    status = answer.get("status")
+    if not isinstance(status, str):
+        return {"status": "bad_output", "detail": "status is missing or not a string"}
+    denied = answer.get("denied_actions", [])
+    if not isinstance(denied, list) or not all(
+        isinstance(item, dict) for item in denied
+    ):
+        return {
+            "status": "bad_output",
+            "detail": "denied_actions is not a list of objects",
+        }
+    extra = {"denied_actions": denied} if denied else {}
+    if denied or notice:
+        return {"status": "denied", **extra}
+    if status != SUCCESS_STATUS:
+        return {"status": "failed", "detail": f"agy status {status}", **extra}
+    response = answer.get("response")
+    if not isinstance(response, str):
+        return {"status": "bad_output", "detail": "response is not a string", **extra}
+    lines = [line for line in response.splitlines() if line.strip()]
+    if not lines or not lines[-1].lstrip("*` ").startswith("DONE:"):
+        return {"status": "no_done_line", "response": response, **extra}
+    return {
+        "status": "ok",
+        "response": response,
+        "conversation_id": answer.get("conversation_id"),
+        **extra,
+    }
+
+
 def run_agy(
     brief: str, cwd: Path, prefix: Path, timeout: float, stop: threading.Event
 ) -> dict:
     stdout_path, stderr_path = Path(f"{prefix}.stdout"), Path(f"{prefix}.stderr")
-    args = ["agy", "-p", brief, "--output-format", "json", "--mode", "plan"]
+    # `--print-timeout` is documented
+    # (https://antigravity.google/docs/cli/headless/#handle-exit-codes-and-errors)
+    # and keeps the bound when this process is killed before it can clean up.
+    seconds = max(1, int(math.ceil(timeout)))
+    args = [
+        "agy",
+        "-p",
+        brief,
+        "--output-format",
+        "json",
+        "--mode",
+        "plan",
+        "--print-timeout",
+        f"{seconds}s",
+    ]
     with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
-        try:
-            process = subprocess.Popen(
-                args,
-                cwd=cwd,
-                env=child_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=err,
-                start_new_session=True,
-            )
-        except OSError as error:
-            return {"status": "not_started", "detail": str(error)}
+        with START_LOCK:
+            if stop.is_set():
+                return {"status": "interrupted"}
+            try:
+                process = subprocess.Popen(
+                    args,
+                    cwd=cwd,
+                    env=child_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
+                    start_new_session=True,
+                )
+            except OSError as error:
+                return {"status": "not_started", "detail": str(error)}
         deadline = time.monotonic() + timeout
         ended = None
         while process.poll() is None:
@@ -152,22 +343,12 @@ def run_agy(
         }
     if ended:
         return {"status": ended}
-    if process.returncode != 0:
-        return {"status": "failed", "detail": f"agy exited with {process.returncode}"}
     try:
-        answer = json.loads(stdout_path.read_text(encoding="utf-8"))
-        response = answer["response"]
-        if not isinstance(response, str):
-            raise TypeError("response is not a string")
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as error:
+        stdout = stdout_path.read_bytes()
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
         return {"status": "bad_output", "detail": str(error)}
-    # A headless run exits 0 even when a tool call was soft-denied, so require the closing line.
-    done = any(line.lstrip("*` ").startswith("DONE:") for line in response.splitlines())
-    return {
-        "status": "ok" if done else "no_done_line",
-        "response": response,
-        "conversation_id": answer.get("conversation_id"),
-    }
+    return interpret(stdout, stderr, process.returncode)
 
 
 def run_job(
@@ -177,6 +358,8 @@ def run_job(
     options: argparse.Namespace,
     sha: str,
     work: Path,
+    work_fd: int,
+    tar_path: Path,
     stop: threading.Event,
 ) -> dict:
     name = f"{index:02d}-{path.stem}"
@@ -186,31 +369,30 @@ def run_job(
         result["status"] = "interrupted"
     else:
         try:
-            git(
-                options.repo,
-                "clone",
-                "--quiet",
-                "--no-checkout",
-                str(options.repo),
-                str(clone),
-            )
-            git(clone, "remote", "remove", "origin")
-            git(clone, "checkout", "--quiet", "--detach", sha)
+            clone.mkdir()
+            with tarfile.open(tar_path, "r:") as archive:
+                archive.extractall(clone, filter="data")
+            before = snapshot_at(work_fd, name)
+        except (OSError, tarfile.TarError) as error:
+            result.update({"status": "setup_failed", "detail": str(error)})
+        else:
             result.update(
                 run_agy(brief, clone, options.out / name, options.timeout, stop)
             )
-            changed = (
-                git(clone, "status", "--porcelain", "--ignored")
-                or git(clone, "rev-parse", "HEAD") != sha
-            )
-            if changed and result["status"] == "ok":
-                result["status"] = "modified_files"
-            if changed or result["status"] == "not_stopped":
+            if result["status"] == "not_stopped":
                 result["kept_clone"] = str(clone)
             else:
-                shutil.rmtree(clone)
-        except (UsageError, OSError) as error:
-            result.update({"status": "setup_failed", "detail": str(error)})
+                try:
+                    after = snapshot_at(work_fd, name)
+                except OSError as error:
+                    result.update({"status": "scan_failed", "detail": str(error)})
+                    result["kept_clone"] = str(clone)
+                else:
+                    if after != before:
+                        result["status"] = "modified_files"
+                        result["kept_clone"] = str(clone)
+                    else:
+                        shutil.rmtree(clone)
     (options.out / f"{name}.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -233,7 +415,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS, help="seconds per run"
     )
-    parser.add_argument("--repo", type=Path, default=ROOT, help="source repository")
+    parser.add_argument(
+        "--repo", type=Path, default=ROOT, help="source repository (must be this one)"
+    )
     return parser.parse_args(argv)
 
 
@@ -252,30 +436,83 @@ def main(argv: list[str]) -> int:
             raise UsageError("--timeout must be above 0 and at most 86400")
         briefs = [(path, read_brief(path)) for path in options.briefs]
         options.repo = options.repo.resolve()
-        sha = git(options.repo, "rev-parse", "--verify", f"{options.rev}^{{commit}}")
-        if git(options.repo, "ls-tree", "--name-only", sha, ".env"):
-            raise UsageError(f"{sha} tracks .env")
+        if options.repo != ROOT:
+            raise UsageError(f"--repo must be this repository ({ROOT})")
         options.out = options.out.resolve()
         if options.out.exists() and (
             not options.out.is_dir() or any(options.out.iterdir())
         ):
             raise UsageError(f"--out {options.out} is not an empty directory")
-        options.out.mkdir(parents=True, exist_ok=True)
     except (UsageError, OSError) as error:
         print(f"Error: {error}. Nothing was started.", file=sys.stderr)
         return 2
 
-    stop = threading.Event()
-    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(number, lambda *_: stop.set())
     work = Path(tempfile.mkdtemp(prefix="agy-parallel-"))
-    with ThreadPoolExecutor(max_workers=options.jobs) as pool:
-        futures = [
-            pool.submit(run_job, index, path, brief, options, sha, work, stop)
-            for index, (path, brief) in enumerate(briefs, start=1)
-        ]
-        while not all(future.done() for future in futures):
-            time.sleep(POLL_SECONDS)
+    git_home = work / "git-home"
+    git_home.mkdir()
+    try:
+        top = git(options.repo, git_home, "rev-parse", "--show-toplevel")
+        if Path(top.decode("utf-8", "surrogateescape").strip()).resolve() != ROOT:
+            raise UsageError("the source is not this repository")
+        sha = git(
+            options.repo, git_home, "rev-parse", "--verify", f"{options.rev}^{{commit}}"
+        ).decode("ascii").strip()
+        if tracked_has_dotenv(options.repo, git_home, sha):
+            raise UsageError(f"{sha} tracks a .env file")
+        options.out.mkdir(parents=True, exist_ok=True)
+        tar_path = work / "source.tar"
+        git(
+            options.repo,
+            git_home,
+            "archive",
+            "--format=tar",
+            "-o",
+            str(tar_path),
+            sha,
+        )
+    except (UsageError, OSError) as error:
+        (work / "source.tar").unlink(missing_ok=True)
+        if git_home.exists():
+            git_home.rmdir()
+        try:
+            work.rmdir()
+        except OSError:
+            pass
+        print(f"Error: {error}. Nothing was started.", file=sys.stderr)
+        return 2
+    git_home.rmdir()
+
+    stop = threading.Event()
+
+    def request_stop(*_: object) -> None:
+        with START_LOCK:
+            stop.set()
+
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, request_stop)
+    work_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with ThreadPoolExecutor(max_workers=options.jobs) as pool:
+            futures = [
+                pool.submit(
+                    run_job,
+                    index,
+                    path,
+                    brief,
+                    options,
+                    sha,
+                    work,
+                    work_fd,
+                    tar_path,
+                    stop,
+                )
+                for index, (path, brief) in enumerate(briefs, start=1)
+            ]
+            while not all(future.done() for future in futures):
+                time.sleep(POLL_SECONDS)
+    finally:
+        os.close(work_fd)
+    tar_path.unlink()
     results = [future.result() for future in futures]
     if not any(work.iterdir()):
         work.rmdir()

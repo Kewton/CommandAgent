@@ -72,11 +72,40 @@ python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <
   implementation. An answer is data; do not loop it into another agent's turns.
 - Several briefs may be given at once. At most 4 run in parallel (default 2).
   Parallel runs use the plan's weekly quota faster.
-- Each run reads a throwaway clone of one committed revision. Uncommitted work
-  and `.env` are not in it. The clone is not a sandbox: do not name paths
-  outside it, secrets, or another repository in a brief.
-- A result counts only when its status is `ok`. Headless `agy` exits 0 even
-  when it was denied a tool call, so read the answer.
+- Each run reads a throwaway copy of one committed revision, built with
+  `git archive` and unpacked with Python `tarfile` (`filter="data"`), so the
+  copy has no `.git` directory, no links to the source repository and no record
+  of its path. Uncommitted work and `.env` are not in it; a tracked `.env`
+  anywhere in the tree, or a source other than this repository, is refused.
+  The copy is not a sandbox: do not name paths outside it, secrets, or another
+  repository in a brief.
+- Right before and right after the run, every entry of the copy (path, type,
+  mode, size and SHA-256, or a symlink target) is recorded and compared through
+  directory descriptors, following no links. No `git` and no other process
+  reads or executes anything inside the copy. A difference is
+  `modified_files` and the copy is kept.
+- A result counts only when its status is `ok`: `agy`'s own `status` is the
+  documented `SUCCESS`, there is no denied tool request, and `DONE:` is the
+  last non-empty line of the answer. Headless `agy` exits 0 even when it was
+  soft-denied a tool call, so a non-empty `denied_actions` array or the
+  documented denial notice on stderr is the distinct status `denied`, never
+  `ok`. The script adds no permission-widening flag, allow rule or setting.
+- `--timeout` ends the whole process group; the same bound is passed to `agy`
+  as `--print-timeout` so it still holds if the script itself is killed. Run
+  the script in the background so the caller's own command timeout does not
+  cut it, and keep the log outside the result directory:
+
+  ```bash
+  run=workspace/tmp/agy-run/1205-1
+  brief=workspace/tmp/agy-run/1205-1.md
+  mkdir -p "$run"
+  rm -rf "$run/out"
+  nohup python3 scripts/agy-parallel.py "$brief" --out "$run/out" \
+    > "$run/script.log" 2>&1 &
+
+  # Wait for "$run/out/summary.json"; do not wrap the run in a shorter timeout.
+  until [ -f "$run/out/summary.json" ]; do sleep 5; done
+  ```
 - Still forbidden: `send`, `ask` (including `--headless`, which this experiment
   does not use), `respond`, relays or auto-yes toward an `antigravity`
   instance; running `agy` any other way, including `agy --version`; the
