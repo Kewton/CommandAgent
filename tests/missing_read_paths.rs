@@ -208,6 +208,26 @@ fn absolute_inside_workspace_glob_with_no_matches_is_an_empty_success() {
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
+/// Issue #1250 r1 blocker 1: a workspace-internal *absolute* path whose first
+/// relative component equals the workspace's own name. The lookup strips that
+/// same-named component (a redundant-root prefix), so the proof must be aligned
+/// with the adopted path, or the ordinary miss never becomes `read_path_missing`
+/// and the first occurrence still aborts.
+#[test]
+fn absolute_missing_under_a_same_named_child_directory_is_classified() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    let same_named = root.join("workspace");
+    std::fs::create_dir(&same_named).unwrap();
+    let raw = same_named.join("missing.py");
+    let error = read_error(&context(&root), raw.to_str().unwrap());
+    assert_eq!(tool_error_kind(&error), MISSING, "{error:#}");
+    assert!(recoverable_tool_error(&error), "{error:#}");
+    assert!(!same_named.join("missing.py").exists());
+    assert_eq!(std::fs::read_dir(&same_named).unwrap().count(), 0);
+}
+
 /// Issue #1250 parity: `Bash` reading a nonexistent relative path is reported
 /// as an ordinary command outcome the loop can continue past, not a
 /// confinement refusal caused by the wrapping workspace-absolute `cd`.
@@ -222,6 +242,24 @@ fn bash_after_absolute_cd_on_a_missing_relative_read_is_not_a_confinement_error(
     let output = ToolRegistry::default()
         .execute("Bash", &json!({"command": command}), &context)
         .expect("a missing read target is an ordinary command outcome, not a refusal");
+    assert!(output.contains("outcome: CommandFailed"), "{output}");
+    assert!(!output.contains("bash_path_confinement_error"), "{output}");
+}
+
+/// Issue #1250 r1 blocker 2: Bash has no `cwd` argument; the working directory
+/// is changed inside the command. A `cd` into a not-yet-created directory is a
+/// runtime failure the loop may continue past, not a confinement refusal.
+#[test]
+fn bash_cd_into_a_nonexistent_directory_is_an_ordinary_outcome_not_a_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let context = context(root.path());
+    let output = ToolRegistry::default()
+        .execute(
+            "Bash",
+            &json!({"command":"cd does-not-exist && sed -n '1,5p' astropy/altaz.py"}),
+            &context,
+        )
+        .expect("a nonexistent working directory is a runtime failure, not a refusal");
     assert!(output.contains("outcome: CommandFailed"), "{output}");
     assert!(!output.contains("bash_path_confinement_error"), "{output}");
 }

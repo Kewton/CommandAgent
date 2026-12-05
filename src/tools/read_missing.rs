@@ -82,7 +82,7 @@ impl ReadFailureContext {
 impl Proof {
     fn capture(context: &ToolContext, raw: &str) -> Option<Self> {
         let root = context.root.canonicalize().ok()?;
-        let relative = if validate_workspace_relative(raw).is_ok() {
+        let relative: PathBuf = if validate_workspace_relative(raw).is_ok() {
             // A salvable spelling is rewritten by the registry and keeps the
             // legacy (unclassified) error, so it is not an ordinary miss here.
             if super::path_guard::normalize_workspace_path(&context.root, raw)
@@ -104,7 +104,17 @@ impl Proof {
             if !Path::new(raw).is_absolute() {
                 return None;
             }
-            lexical_relative_inside_root(&context.root, &root, raw)?
+            let tail = lexical_relative_inside_root(&context.root, &root, raw)?;
+            // Issue #1250 r1: align the proof with the path the registry actually
+            // adopts. `resolve_existing_checked` (and `classify_lookup`) drop a
+            // leading component equal to the root's name, so a same-named child
+            // directory must be stripped here too; otherwise `resolved` and
+            // `proof.path` differ and the ordinary miss stays unclassified. This
+            // mirrors what the relative branch already does.
+            strip_redundant_root_prefix(&root, tail.to_str()?)
+                .components()
+                .filter(|component| !matches!(component, Component::CurDir))
+                .collect()
         };
         if relative.as_os_str().is_empty() {
             return None;
