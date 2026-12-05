@@ -308,10 +308,9 @@ pub fn run_ultra_plan_with_ui(
     crate::structured_budget::command::guard(config)?;
     crate::tools::profile_tools::refuse_plan_for_client(&plan.profile, config, &*execution)?;
     let preset_plan = crate::planner::ultra_preset::is_profile_preset_plan(config, plan);
-    let mut active_plan = plan.clone();
-    let mut active_config = config.clone();
-    let plan = &mut active_plan;
-    let config = &mut active_config;
+    let _dangerous_scope = crate::minimal_loop::loop_run::PlanRunScopeGuard::enter();
+    let (mut active_plan, mut active_config) = (plan.clone(), config.clone());
+    let (plan, config) = (&mut active_plan, &mut active_config);
     let report = lint_ultra_plan_report(plan);
     if !report.is_pass() {
         emit_planner_error_for_lint(config, "ultra-plan-file", &config.planner_model, &report, 0);
@@ -878,6 +877,7 @@ pub fn run_ultra_plan_with_ui(
                                 eval_events::body_snippet(&err.to_string())
                             ),
                         );
+                        crate::minimal_loop::loop_run::continue_unless_run_cap_stop(err)?;
                         evidence_regeneration_decision_emitted = true;
                         exhausted_reason = "evidence_repair_no_source_change".to_string();
                         break;

@@ -14,8 +14,9 @@ use commandagent::config::{
     Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
     PromptLayout, Provider,
 };
-use commandagent::planner::run_step_plan_with_ui;
 use commandagent::planner::step_plan::{PlanStep, StepPlan};
+use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan};
+use commandagent::planner::{run_step_plan_with_ui, run_ultra_plan_with_ui};
 use commandagent::providers::{AssistantReply, ChatClient};
 use commandagent::state::{ConversationMessage, ToolCall};
 use commandagent::tools::registry::ToolSpec;
@@ -25,6 +26,13 @@ use serde_json::{Value, json};
 #[derive(Clone)]
 struct ScriptedClient {
     replies: Arc<Mutex<Vec<anyhow::Result<AssistantReply>>>>,
+}
+
+impl ScriptedClient {
+    /// Replies the run never asked for. A stopped run leaves its tail here.
+    fn unused(&self) -> usize {
+        self.replies.lock().unwrap().len()
+    }
 }
 
 impl ScriptedClient {
@@ -442,4 +450,447 @@ fn three_verify_refusals_stop_the_run_without_executing() {
     assert_eq!(stops[0]["dangerous_command_run_total"], 3);
     // Nothing ran: the refused commands never created the marker they name.
     assert!(run.read("never.txt").is_none());
+}
+
+fn ultra(goal: &str, profile: &str, phases: &[&str]) -> UltraPlan {
+    UltraPlan {
+        goal: goal.to_string(),
+        profile: profile.to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: phases
+            .iter()
+            .map(|id| UltraPhase {
+                id: id.to_string(),
+                prompt: format!("Run the {id} phase."),
+            })
+            .collect(),
+    }
+}
+
+fn step_plan_reply(steps: Vec<PlanStep>) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply::text(serde_json::to_string(&plan(steps))?))
+}
+
+fn setup_step(path: &str) -> PlanStep {
+    PlanStep {
+        kind: "setup".to_string(),
+        verify: vec![format!("test -f {path}")],
+        ..implement_step("write-file", path)
+    }
+}
+
+fn refusal_totals(run: &PlanRun) -> Vec<u64> {
+    run.named("tool_validation_error")
+        .iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .map(|event| event["dangerous_command_run_total"].as_u64().unwrap_or(0))
+        .collect()
+}
+
+struct UltraRun {
+    run: PlanRun,
+    planner_unused: usize,
+    execution_unused: usize,
+}
+
+fn run_ultra(
+    dir: tempfile::TempDir,
+    cfg: &Config,
+    plan: &UltraPlan,
+    planner: Vec<anyhow::Result<AssistantReply>>,
+    execution: Vec<anyhow::Result<AssistantReply>>,
+) -> UltraRun {
+    let mut planner = ScriptedClient::new(planner);
+    let mut execution = ScriptedClient::new(execution);
+    let result = run_ultra_plan_with_ui(&mut planner, &mut execution, plan, cfg, &NOOP_UI)
+        .map_err(|err| err.to_string());
+    UltraRun {
+        run: PlanRun { dir, result },
+        planner_unused: planner.unused(),
+        execution_unused: execution.unused(),
+    }
+}
+
+/// P1-1: each UltraPlan phase runs its own StepPlan. Two refusals in the first
+/// phase and one in the second are the run's third, so the second phase stops.
+#[test]
+fn the_run_total_spans_ultra_plan_phases() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let outcome = run_ultra(
+        dir,
+        &cfg,
+        &ultra("Create the requested files.", "generic", &["one", "two"]),
+        vec![
+            step_plan_reply(vec![setup_step("first.txt")]),
+            step_plan_reply(vec![setup_step("second.txt")]),
+        ],
+        vec![
+            bash_reply("rm -rf .tmp_dupcheck"),
+            bash_reply("env | grep PATH"),
+            write_reply("first.txt"),
+            final_reply(),
+            bash_reply("sudo ls"),
+            write_reply("second.txt"),
+        ],
+    );
+    let run = &outcome.run;
+    assert!(run.result.is_err(), "{:?}", run.result);
+    assert_eq!(refusal_totals(run), vec![1, 2, 3], "{:?}", run.events());
+    assert_eq!(outcome.planner_unused, 0, "{:?}", run.events());
+    assert_eq!(outcome.execution_unused, 1, "{:?}", run.events());
+    assert!(run.read("second.txt").is_none());
+}
+
+/// P1-1: final acceptance repair runs after every phase guard has dropped. It
+/// still counts against the run that the phases already spent.
+#[test]
+fn the_run_total_spans_final_acceptance_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.completion_contract_path = Some(contract(dir.path(), &["needed.txt"], &[]));
+    let outcome = run_ultra(
+        dir,
+        &cfg,
+        &ultra("Create the requested files.", "generic", &["one", "two"]),
+        vec![
+            step_plan_reply(vec![setup_step("first.txt")]),
+            step_plan_reply(vec![setup_step("second.txt")]),
+        ],
+        vec![
+            bash_reply("rm -rf .tmp_dupcheck"),
+            write_reply("first.txt"),
+            final_reply(),
+            write_reply("second.txt"),
+            final_reply(),
+            bash_reply("env | grep PATH"),
+            bash_reply("sudo ls"),
+            write_reply("needed.txt"),
+        ],
+    );
+    let run = &outcome.run;
+    assert!(run.result.is_err(), "{:?}", run.result);
+    assert!(
+        !run.named("final_acceptance_repair_start").is_empty(),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(refusal_totals(run), vec![1, 2, 3], "{:?}", run.events());
+    assert_eq!(outcome.execution_unused, 1, "{:?}", run.events());
+    assert!(run.read("needed.txt").is_none());
+}
+
+fn contract(root: &Path, paths: &[&str], commands: &[&str]) -> PathBuf {
+    let path = root.join("completion-contract.json");
+    std::fs::write(
+        &path,
+        json!({ "required_paths": paths, "verify_commands": commands }).to_string(),
+    )
+    .unwrap();
+    path
+}
+
+/// A reply that only reads, so a repair turn ends without a source change.
+fn read_reply(path: &str) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: vec![ToolCall::new("Read", json!({ "path": path }))],
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn writes_reply(files: &[(&str, &str)]) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: files
+            .iter()
+            .map(|(path, content)| {
+                ToolCall::new("Write", json!({ "path": path, "content": content }))
+            })
+            .collect(),
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+/// `turns` repair turns that look at the page and change nothing.
+fn text_turns(count: usize) -> Vec<anyhow::Result<AssistantReply>> {
+    (0..count)
+        .map(|_| Ok(AssistantReply::text("The page needs a change.")))
+        .collect()
+}
+
+fn no_change_turns(turns: usize) -> Vec<anyhow::Result<AssistantReply>> {
+    (0..turns)
+        .flat_map(|_| {
+            [
+                read_reply("src/app/page.tsx"),
+                Ok(AssistantReply::text("No source behavior changed.")),
+            ]
+        })
+        .collect()
+}
+
+/// Three differently spelled refusals, then a reply a stopped run never asks for.
+fn three_refusals_and_a_tail() -> Vec<anyhow::Result<AssistantReply>> {
+    vec![
+        bash_reply("rm -rf .tmp_dupcheck"),
+        bash_reply("env | grep PATH"),
+        bash_reply("sudo ls"),
+        write_reply("tail.txt"),
+    ]
+}
+
+const PACKAGE_JSON: &str = r#"{"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"},"devDependencies":{"typescript":"^5.5.0","@types/node":"^20.14.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0","tailwindcss":"^3.4.19","postcss":"^8.5.15","autoprefixer":"^10.4.20"},"scripts":{"build":"next build","dev":"next dev -p 3011","start":"next start -p 3011"}}"#;
+const TSCONFIG: &str = r#"{"compilerOptions":{"target":"ES2017","lib":["dom","dom.iterable","esnext"],"allowJs":true,"skipLibCheck":true,"strict":true,"noEmit":true,"esModuleInterop":true,"module":"esnext","moduleResolution":"bundler","resolveJsonModule":true,"isolatedModules":true,"jsx":"preserve","incremental":true,"plugins":[{"name":"next"}],"baseUrl":".","paths":{"@/*":["./src/*"]}},"include":["next-env.d.ts","**/*.ts","**/*.tsx",".next/types/**/*.ts"],"exclude":["node_modules"]}"#;
+const POSTCSS: &str = "module.exports = { plugins: { tailwindcss: {}, autoprefixer: {} } };\n";
+const TAILWIND: &str = "import type { Config } from 'tailwindcss';\nconst config: Config = { content: ['./src/pages/**/*.{js,ts,jsx,tsx,mdx}', './src/components/**/*.{js,ts,jsx,tsx,mdx}', './src/app/**/*.{js,ts,jsx,tsx,mdx}'], theme: { extend: {} }, plugins: [] };\nexport default config;\n";
+const LAYOUT: &str = "import './globals.css';\nexport default function Layout({children}:{children:React.ReactNode}){return <html><body>{children}</body></html>;}";
+const GLOBALS: &str = "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n";
+const GOOD_PAGE: &str = "export default function Page(){return <main>Static app</main>;}\n";
+const BROKEN_PAGE: &str = "export default function Page(){\n  return (\n    <main>\nBROKEN_SYNTAX\n    </main>\n  );\n}\n";
+
+/// A Next.js workspace whose fake `npm run build` fails on `BROKEN_SYNTAX` and
+/// reports it as one compile error in the page.
+#[cfg(unix)]
+fn write_static_workspace(root: &Path, page: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    for package in ["next", "tailwindcss", "postcss", "autoprefixer"] {
+        let dir = root.join("node_modules").join(package);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+    }
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::create_dir_all(root.join("src/app")).unwrap();
+    for (path, content) in [
+        ("package.json", PACKAGE_JSON),
+        ("tsconfig.json", TSCONFIG),
+        ("postcss.config.js", POSTCSS),
+        ("tailwind.config.ts", TAILWIND),
+        ("src/app/layout.tsx", LAYOUT),
+        ("src/app/globals.css", GLOBALS),
+        ("src/app/global.d.ts", "declare module \"*.css\";\n"),
+        ("src/app/page.tsx", page),
+    ] {
+        std::fs::write(root.join(path), content).unwrap();
+    }
+    let npm = format!(
+        "#!/bin/sh\n\
+if grep -q 'BROKEN_SYNTAX' src/app/page.tsx; then\n\
+echo 'Failed to compile.' >&2\n\
+echo './src/app/page.tsx' >&2\n\
+echo 'Error:' >&2\n\
+echo \"  x Expected ';', '}}' or <eof>\" >&2\n\
+echo '   ,-[{}:4:1]' >&2\n\
+echo ' 4 | BROKEN_SYNTAX' >&2\n\
+echo '   | ^' >&2\n\
+exit 1\n\
+fi\n\
+echo 'fake build ok'\n",
+        root.join("src/app/page.tsx").display()
+    );
+    for (name, script) in [("npm", npm.as_str()), ("next", "#!/bin/sh\nexit 0\n")] {
+        let path = root.join("node_modules/.bin").join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn stop_count(run: &PlanRun) -> usize {
+    run.named("loop_stop")
+        .iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .count()
+}
+
+/// The run ended at the cap, as its result, with nothing requested afterwards.
+fn assert_ended_at_the_cap(run: &PlanRun, execution_unused: usize) {
+    let err = run.result.as_ref().unwrap_err();
+    assert!(
+        err.contains("recoverable tool error repeated: dangerous_command"),
+        "{err}\n{:?}",
+        run.events()
+    );
+    assert_eq!(refusal_totals(run), vec![1, 2, 3], "{:?}", run.events());
+    assert_eq!(stop_count(run), 1, "{:?}", run.events());
+    assert_eq!(execution_unused, 1, "{:?}", run.events());
+    assert!(run.read("tail.txt").is_none());
+}
+
+/// P1-2: the compile regeneration branch restores its file after a failed turn
+/// and normally goes on repairing. At the cap it ends the step instead.
+#[cfg(unix)]
+#[test]
+fn a_cap_stop_in_step_compile_regeneration_requests_no_further_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    write_static_workspace(dir.path(), BROKEN_PAGE);
+    let mut cfg = config(dir.path());
+    cfg.profile = "nextjs".to_string();
+    let step = PlanStep {
+        verify: vec!["npm run build".to_string()],
+        ..implement_step("build", "src/app/page.tsx")
+    };
+    let mut replies = vec![
+        read_reply("src/app/page.tsx"),
+        Ok(AssistantReply::text("inspected")),
+    ];
+    replies.extend(no_change_turns(2));
+    replies.extend(three_refusals_and_a_tail());
+    let mut client = ScriptedClient::new(replies);
+    let result = run_step_plan_with_ui(&mut client, &plan(vec![step]), &cfg, &NOOP_UI)
+        .map_err(|err| err.to_string());
+    let run = PlanRun { dir, result };
+
+    assert_ended_at_the_cap(&run, client.unused());
+    assert!(
+        run.named("repair_regeneration")
+            .iter()
+            .any(|event| event["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("regeneration_turn_error")),
+        "{:?}",
+        run.events()
+    );
+    // The regeneration's cleanup still ran.
+    assert_eq!(run.read("src/app/page.tsx").as_deref(), Some(BROKEN_PAGE));
+}
+
+/// P1-1: an intermediate invariant repair that stops at the cap ends the run.
+/// It is not recorded as one more failed repair that the run carries on from.
+#[cfg(unix)]
+#[test]
+fn a_cap_stop_in_invariant_repair_ends_the_ultra_run() {
+    let dir = tempfile::tempdir().unwrap();
+    write_static_workspace(dir.path(), GOOD_PAGE);
+    let mut cfg = config(dir.path());
+    cfg.profile = "nextjs".to_string();
+    let scaffold = PlanStep {
+        kind: "setup".to_string(),
+        ..implement_step("scaffold", "next.config.js")
+    };
+    // `rootDir: src` breaks the phase invariant and has no deterministic remedy.
+    let mut execution = vec![writes_reply(&[
+        ("tsconfig.json", r#"{"compilerOptions":{"rootDir":"src"}}"#),
+        ("next.config.js", "module.exports = {};\n"),
+    ])];
+    execution.extend(three_refusals_and_a_tail());
+    let outcome = run_ultra(
+        dir,
+        &cfg,
+        &ultra("Create a static Next.js page", "nextjs", &["one", "two"]),
+        vec![step_plan_reply(vec![scaffold])],
+        execution,
+    );
+
+    assert!(
+        !outcome.run.named("profile_invariant_repair").is_empty(),
+        "{:?}",
+        outcome.run.events()
+    );
+    assert_ended_at_the_cap(&outcome.run, outcome.execution_unused);
+}
+
+fn static_phase(kind: &str) -> anyhow::Result<AssistantReply> {
+    step_plan_reply(vec![PlanStep {
+        kind: kind.to_string(),
+        ..implement_step("update-static-page", "src/app/page.tsx")
+    }])
+}
+
+#[cfg(unix)]
+fn run_static_final_acceptance(
+    final_page: &str,
+    required_evidence: &[&str],
+    execution_tail: Vec<anyhow::Result<AssistantReply>>,
+) -> UltraRun {
+    let dir = tempfile::tempdir().unwrap();
+    write_static_workspace(dir.path(), GOOD_PAGE);
+    let mut cfg = config(dir.path());
+    cfg.profile = "generic".to_string();
+    let path = dir.path().join("completion-contract.json");
+    std::fs::write(
+        &path,
+        json!({
+            "required_paths": ["src/app/page.tsx"],
+            "verify_commands": ["npm run build"],
+            "profile": "nextjs",
+            "goal": "Create a static Next.js page",
+            "required_capabilities": [],
+            "required_evidence": required_evidence,
+            "verify_repair_cap": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cfg.completion_contract_path = Some(path);
+    let mut execution = vec![
+        writes_reply(&[("src/app/page.tsx", GOOD_PAGE)]),
+        writes_reply(&[("src/app/page.tsx", final_page)]),
+    ];
+    execution.extend(execution_tail);
+    run_ultra(
+        dir,
+        &cfg,
+        &ultra("Create a static Next.js page", "nextjs", &["one", "two"]),
+        vec![static_phase("setup"), static_phase("setup")],
+        execution,
+    )
+}
+
+/// P1-1: final acceptance's compile regeneration absorbs a failed turn and goes
+/// on to rollback. At the cap it ends the run instead.
+#[cfg(unix)]
+#[test]
+fn a_cap_stop_in_final_compile_regeneration_ends_the_ultra_run() {
+    let mut tail = text_turns(6);
+    tail.extend(three_refusals_and_a_tail());
+    let outcome = run_static_final_acceptance(BROKEN_PAGE, &["implementation_artifact"], tail);
+
+    assert_ended_at_the_cap(&outcome.run, outcome.execution_unused);
+    assert!(
+        outcome.run.named("compile_rollback_skipped").is_empty()
+            && outcome.run.named("compile_rollback_applied").is_empty(),
+        "{:?}",
+        outcome.run.events()
+    );
+}
+
+/// P1-1: the evidence regeneration does the same, and no later repair or
+/// regeneration asks for another turn.
+#[cfg(unix)]
+#[test]
+fn a_cap_stop_in_final_evidence_regeneration_ends_the_ultra_run() {
+    let mut tail = text_turns(6);
+    tail.extend(three_refusals_and_a_tail());
+    let outcome =
+        run_static_final_acceptance(GOOD_PAGE, &["restart_or_recoverable_state_evidence"], tail);
+
+    assert_ended_at_the_cap(&outcome.run, outcome.execution_unused);
+}
+
+/// P1-3b: a direct Bash call that references a credential and is structurally
+/// dangerous keeps the registry's sensitive-path refusal and is not counted.
+#[test]
+fn a_direct_credential_reference_is_not_counted_as_dangerous() {
+    let run = run_plan(
+        &plan(vec![implement_step("a", "a.txt")]),
+        vec![
+            bash_reply("cat .env && rm -rf /tmp/outside"),
+            write_reply("a.txt"),
+            final_reply(),
+        ],
+    );
+
+    assert_eq!(run.dangerous_total(), 0, "{:?}", run.events());
+    assert!(
+        !run.events()
+            .iter()
+            .any(|event| event["error_kind"] == "bash_path_confinement_error"
+                || event["policy_error_kind"] == "bash_path_confinement_error"),
+        "{:?}",
+        run.events()
+    );
 }

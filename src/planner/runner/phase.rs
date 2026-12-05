@@ -1950,6 +1950,11 @@ pub(super) fn run_step(
                                     before_error_count,
                                     &[],
                                 );
+                                if crate::minimal_loop::loop_run::is_run_cap_stop(&err) {
+                                    outcome.partial = true;
+                                    let message = err.to_string();
+                                    return Err(StepRunError { message, outcome });
+                                }
                                 current_report = retry;
                                 if compile_repair_no_change && no_change_repairs >= 2 {
                                     terminal_repair_failure_kind =
@@ -2752,6 +2757,7 @@ pub(super) fn repair_intermediate_profile_invariant(
                 false,
                 &err.to_string(),
             );
+            crate::minimal_loop::loop_run::continue_unless_run_cap_stop(err)?;
         }
     }
     let fresh_evidence = fresh_profile_invariant_failure_evidence(

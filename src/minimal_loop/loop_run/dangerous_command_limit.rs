@@ -13,17 +13,11 @@ use crate::eval_events;
 /// run of three.
 pub(super) const DANGEROUS_COMMAND_RUN_LIMIT: usize = 3;
 
-/// Issue #1238: a fresh run-wide dangerous-command counter.
-pub(super) fn new_handle() -> DangerousCommandRunLimit {
-    DangerousCommandRunLimit::default()
-}
-
 thread_local! {
-    /// Issue #1238: the counter of the plan run currently executing on this
-    /// thread. The plan entry point installs one `enter` guard for the whole
-    /// run, so every step and every repair inside it shares one total even
-    /// though their session options are built independently and cannot carry
-    /// it. With no scope (a direct prompt, or a unit test) a session gets a
+    /// Issue #1238: the counter of the planner run currently executing on this
+    /// thread. The outermost planner entry installs it with `enter`, so every
+    /// phase, step, and repair inside the run shares one total even though
+    /// their session options are built independently and cannot carry it. With no scope (a direct prompt, or a unit test) a session gets a
     /// fresh counter of its own.
     static PLAN_RUN_SCOPE: RefCell<Option<DangerousCommandRunLimit>> = const { RefCell::new(None) };
 }
@@ -36,15 +30,16 @@ pub(super) fn current_handle() -> DangerousCommandRunLimit {
         .unwrap_or_default()
 }
 
-/// Issue #1238: install one shared counter for a plan run and restore the
-/// previous scope when dropped, so nesting and unwinding leave it clean.
+/// Issue #1238: hold the planner run's counter. The outermost guard creates it
+/// and an inner one (a StepPlan inside an UltraPlan) joins it. Dropping restores
+/// the previous scope, so unwinding leaves it clean.
 pub(crate) struct PlanRunScopeGuard {
     previous: Option<DangerousCommandRunLimit>,
 }
 
 impl PlanRunScopeGuard {
     pub(crate) fn enter() -> Self {
-        let handle = new_handle();
+        let handle = current_handle();
         let previous = PLAN_RUN_SCOPE.with(|scope| scope.replace(Some(handle)));
         Self { previous }
     }
@@ -228,7 +223,7 @@ pub(super) fn record_prejudged_refusal(
         repeat_limit,
         events_path,
     ) {
-        anyhow::bail!("recoverable tool error repeated: dangerous_command");
+        anyhow::bail!(RUN_STOP_MESSAGE);
     }
     targets
         .session
@@ -250,6 +245,41 @@ pub(super) fn is_dangerous_block(tool: &str, error: &Error) -> bool {
     tool == "Bash"
         && (crate::tools::bash::dangerous_command_blocked_from_error(error)
             || error.to_string() == crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE)
+}
+
+/// The session error that ends a run at either dangerous-command limit.
+const RUN_STOP_MESSAGE: &str = "recoverable tool error repeated: dangerous_command";
+
+/// Issue #1238: whether this session error is the run's dangerous-command stop.
+/// The message is fixed by the loop and compared whole, never as a substring of
+/// model text.
+pub(crate) fn is_run_cap_stop(error: &Error) -> bool {
+    error.to_string() == RUN_STOP_MESSAGE
+}
+
+/// Issue #1238: the gate a planner recovery branch passes before it absorbs a
+/// session error and goes on. Every other error is dropped here as before; the
+/// dangerous-command stop is returned, because another model turn would spend
+/// the allowance the cap exists to deny.
+pub(crate) fn continue_unless_run_cap_stop(error: Error) -> anyhow::Result<()> {
+    if is_run_cap_stop(&error) {
+        Err(error)
+    } else {
+        Ok(())
+    }
+}
+
+/// Issue #1238: whether the verifier's own verdict on a Verify or Report step's
+/// command is its structural dangerous policy. It reads the violation the
+/// verifier decided and the normalized text it judged, never the raw command's
+/// spelling. `blocked_reason` answers with the credential refusal first, so a
+/// command that references a credential keeps its own refusal.
+pub(super) fn verifier_refused_structurally(
+    diagnosis: &crate::planner::verify::VerifyCommandDiagnosis,
+) -> bool {
+    diagnosis.violation == Some(crate::planner::verify::VerifyCommandViolationKind::Blocked)
+        && crate::tools::bash::blocked_reason(&diagnosis.normalized, false).as_deref()
+            == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE)
 }
 
 /// Issue #1238: the short guidance returned to the model. It names only safe

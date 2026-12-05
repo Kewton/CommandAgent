@@ -396,7 +396,7 @@ mod issue1238 {
     #[test]
     fn the_cap_is_three_and_only_refusals_move_it() {
         assert_eq!(dangerous_command_limit::DANGEROUS_COMMAND_RUN_LIMIT, 3);
-        let limit = dangerous_command_limit::new_handle();
+        let limit = dangerous_command_limit::DangerousCommandRunLimit::default();
         let mut recoverable = RecoverableToolErrorState::default();
         let mut calls = 0;
         let mut total = |limit: &dangerous_command_limit::DangerousCommandRunLimit,
@@ -418,5 +418,92 @@ mod issue1238 {
         // The third refusal reaches the fixed cap and ends the run.
         assert_eq!(total(&limit, &mut recoverable), (true, 3));
         assert_eq!(limit.total(), 3);
+    }
+
+    /// P1-3a: the verifier normalizes before it judges, so a command with extra
+    /// whitespace is blocked by the verifier but not by the raw predicate. The
+    /// refusal must still be counted as `dangerous_command`, not lost in the
+    /// generic verifier fallback.
+    #[test]
+    fn a_normalized_only_structural_refusal_is_counted() {
+        let root = tempfile::tempdir().unwrap();
+        let command = "env  |  grep PATH";
+        let decision = crate::minimal_loop::loop_run::runtime_bash_workspace_policy::apply(
+            RuntimeBashPolicyDecision::for_step(RunSessionStepKind::Verify, command, root.path()),
+            command,
+            root.path(),
+        );
+        assert!(decision.blocked, "{:?}", decision.reason);
+        assert_eq!(decision.policy_error_kind, "dangerous_command");
+    }
+
+    /// P1-3b: a command that also references a credential stays the registry's
+    /// sensitive-path refusal; the structural classification must not take
+    /// precedence over it.
+    #[test]
+    fn a_credential_reference_keeps_its_own_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        let command = "cat .env && rm -rf .tmp_dupcheck";
+        let decision = crate::minimal_loop::loop_run::runtime_bash_workspace_policy::apply(
+            RuntimeBashPolicyDecision::for_step(RunSessionStepKind::Verify, command, root.path()),
+            command,
+            root.path(),
+        );
+        assert!(
+            decision.policy_error_kind != "dangerous_command",
+            "the structural classification took precedence: {:?}",
+            decision.policy_error_kind
+        );
+        // The command is still refused (never executed) by the host itself.
+        assert!(
+            crate::tools::bash::blocked_reason(command, false).is_some(),
+            "the host must still refuse it"
+        );
+    }
+
+    /// P1-3a: the runtime splitter gives up on the redirect before it judges any
+    /// segment, so the verdict is the verifier's diagnosis of the whole command.
+    /// It is still counted, and a Blocked verdict that is not structural is not.
+    #[test]
+    fn only_the_verifiers_structural_verdict_is_counted() {
+        let root = tempfile::tempdir().unwrap();
+        for (command, kind) in [
+            ("env  |  grep PATH 2>&1; ls", "dangerous_command"),
+            ("rm\t-rf\t.tmp_dupcheck && ls", "dangerous_command"),
+            ("npm run dev", "verify_command_policy_error"),
+        ] {
+            let decision = crate::minimal_loop::loop_run::runtime_bash_workspace_policy::apply(
+                RuntimeBashPolicyDecision::for_step(
+                    RunSessionStepKind::Verify,
+                    command,
+                    root.path(),
+                ),
+                command,
+                root.path(),
+            );
+            assert!(decision.blocked, "{command}: {:?}", decision.reason);
+            assert_eq!(decision.policy_error_kind, kind, "{command}");
+        }
+    }
+
+    /// P1-3b: outside a Verify or Report step the pre-check leaves a command the
+    /// tool blocks to the tool, so the registry's typed credential refusal comes
+    /// first, and a structural command is counted rather than reported as a
+    /// confinement error.
+    #[test]
+    fn a_direct_bash_call_is_left_to_the_tools_own_refusal_order() {
+        let root = tempfile::tempdir().unwrap();
+        for command in ["cat .env && rm -rf /tmp/outside", "sudo rm -rf /"] {
+            let decision = crate::minimal_loop::loop_run::runtime_bash_workspace_policy::apply(
+                RuntimeBashPolicyDecision::for_step(
+                    RunSessionStepKind::Implement,
+                    command,
+                    root.path(),
+                ),
+                command,
+                root.path(),
+            );
+            assert!(!decision.blocked, "{command}: {:?}", decision.reason);
+        }
     }
 }

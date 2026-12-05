@@ -55,7 +55,9 @@ mod context;
 mod contract_outcome;
 #[path = "loop_run/dangerous_command_limit.rs"]
 mod dangerous_command_limit;
-pub(crate) use dangerous_command_limit::PlanRunScopeGuard;
+pub(crate) use dangerous_command_limit::{
+    PlanRunScopeGuard, continue_unless_run_cap_stop, is_run_cap_stop,
+};
 #[path = "loop_run/error.rs"]
 mod error;
 mod implementation_completion;
@@ -243,6 +245,10 @@ struct RuntimeBashPolicyDecision {
     split_segments: Vec<RuntimeNormalizedCommandSegment>,
     normalization_kind: &'static str,
     normalization_reason: String,
+    /// Issue #1238: the verifier's own verdict was the structural dangerous
+    /// policy. It is carried here because the verifier normalizes the command
+    /// before judging it, so a rejection it makes need not match the raw text.
+    structural_dangerous: bool,
 }
 
 impl RuntimeBashPolicyDecision {
@@ -263,6 +269,7 @@ impl RuntimeBashPolicyDecision {
                 split_segments: Vec::new(),
                 normalization_kind: "",
                 normalization_reason: String::new(),
+                structural_dangerous: false,
             };
         }
         let normalized_plan = match normalize_runtime_bash_command_for_boundary(command, root) {
@@ -272,6 +279,8 @@ impl RuntimeBashPolicyDecision {
                 let violation = diagnosis
                     .violation
                     .unwrap_or(crate::planner::verify::VerifyCommandViolationKind::Blocked);
+                let structural_dangerous =
+                    dangerous_command_limit::verifier_refused_structurally(&diagnosis);
                 let reason = diagnosis.reason.unwrap_or_else(|| err.to_string());
                 return Self {
                     step_kind: step_kind.as_str(),
@@ -287,6 +296,7 @@ impl RuntimeBashPolicyDecision {
                     split_segments: Vec::new(),
                     normalization_kind: "",
                     normalization_reason: String::new(),
+                    structural_dangerous,
                 };
             }
         };
@@ -312,6 +322,7 @@ impl RuntimeBashPolicyDecision {
             split_segments: normalized_plan.segments,
             normalization_kind: normalized_plan.normalization_kind,
             normalization_reason: normalized_plan.normalization_reason,
+            structural_dangerous: false,
         }
     }
 }
