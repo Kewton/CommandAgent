@@ -57,6 +57,8 @@ SOURCE = __SOURCE__
 MARKER = Path(__MARKER__)
 QUOTED = shlex.quote(str(MARKER))
 FIFO = Path(__FIFO__)
+HARDLINK = Path(__HARDLINK__)
+OUTSIDE_DIR = Path(__OUTSIDE_DIR__)
 
 args = sys.argv[1:]
 brief = args[args.index("-p") + 1] if "-p" in args else ""
@@ -151,6 +153,24 @@ if word == "symlink":
     os.symlink(FIFO, "tracked.txt")
 if word == "leak":
     os.symlink(FIFO, "leak")
+if word == "hardlink":
+    os.link(HARDLINK, "linked")
+if word == "replace_copy":
+    here = Path.cwd()
+    work_dir = here.parent
+    os.chdir(work_dir.parent)
+    os.rename(work_dir / here.name, work_dir / (here.name + ".moved"))
+    os.symlink(OUTSIDE_DIR, work_dir / here.name)
+if word == "replace_parent":
+    here = Path.cwd()
+    work_dir = here.parent
+    (OUTSIDE_DIR / here.name).mkdir(parents=True, exist_ok=True)
+    (OUTSIDE_DIR / here.name / "outside-marker").write_text("x")
+    os.chdir(work_dir.parent)
+    moved = work_dir.parent / (work_dir.name + ".moved")
+    os.rename(work_dir, moved)
+    os.symlink(OUTSIDE_DIR, work_dir)
+    record["moved"] = str(moved)
 if word == "gitdir":
     os.makedirs(".git/hooks")
     Path(".git/config").write_text(
@@ -203,6 +223,12 @@ def world(tmp_path: Path):
     marker = tmp_path / "marker"
     fifo = tmp_path / "outside_fifo"
     os.mkfifo(fifo)
+    outside_file = tmp_path / "outside_secret.txt"
+    outside_file.write_text("SECRET-OUTSIDE\n")
+    outside_file.chmod(0o000)
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "outside-marker").write_text("outside\n")
     git = shutil.which("git")
     env = {
         "PATH": os.pathsep.join(
@@ -230,6 +256,8 @@ def world(tmp_path: Path):
                 .replace("__SOURCE__", repr(str(repo)))
                 .replace("__MARKER__", repr(str(marker)))
                 .replace("__FIFO__", repr(str(fifo)))
+                .replace("__HARDLINK__", repr(str(outside_file)))
+                .replace("__OUTSIDE_DIR__", repr(str(outside_dir)))
             )
             fake.chmod(0o755)
         for relative, content in entries.items():
@@ -268,6 +296,8 @@ def world(tmp_path: Path):
             self.other = other
             self.marker = marker
             self.fifo = fifo
+            self.outside_file = outside_file
+            self.outside_dir = outside_dir
             self.make_repo = make_repo
 
         def command(
@@ -401,6 +431,22 @@ def test_a_denied_tool_request_is_a_distinct_non_ok_status(world):
     assert [item["status"] for item in world.summary()] == ["denied", "denied"]
 
 
+def test_existing_result_fields_survive_every_parsed_status(world):
+    done = world.run("ok", "silent", "deny", "error_status")
+    assert done.returncode == 1
+    summary = world.summary()
+    assert [item["status"] for item in summary] == [
+        "ok",
+        "no_done_line",
+        "denied",
+        "failed",
+    ]
+    assert all(item.get("conversation_id") == "c1" for item in summary)
+    result_file = json.loads((world.root / "out" / "02-brief1.json").read_text())
+    assert result_file["conversation_id"] == "c1"
+    assert result_file["response"] == "no closing line"
+
+
 @pytest.mark.parametrize(
     "word", ["edit", "mode", "type", "symlink", "add", "delete"]
 )
@@ -445,6 +491,39 @@ def test_a_symlink_target_outside_the_copy_is_not_read(world):
     result = world.summary()[0]
     assert result["status"] == "modified_files"
     assert (Path(result["kept_clone"]) / "leak").is_symlink()
+
+
+def test_a_hard_link_outside_the_copy_is_not_read(world):
+    # The outside inode is not readable (mode 000), so a scan that opened it
+    # would raise and land on scan_failed instead of modified_files.
+    done = world.run("hardlink", timeout=20)
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "modified_files"
+    linked = Path(result["kept_clone"]) / "linked"
+    assert linked.exists()
+    assert linked.stat().st_nlink == 2
+
+
+def test_a_replaced_copy_directory_is_not_followed(world):
+    done = world.run("replace_copy", timeout=20)
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "scan_failed"
+    assert Path(result["kept_clone"]).is_symlink()
+    assert (world.outside_dir / "outside-marker").exists()
+
+
+def test_a_replaced_parent_directory_is_not_followed_or_deleted(world):
+    done = world.run("replace_parent", timeout=20)
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "scan_failed"
+    record = world.records()[0]
+    moved = Path(record["moved"])
+    assert (moved / "01-brief0" / "tracked.txt").exists()
+    assert Path(result["kept_clone"]).parent.is_symlink()
+    assert (world.outside_dir / "01-brief0" / "outside-marker").exists()
 
 
 def test_timeout_ends_the_whole_process_group_and_escalates(world):
@@ -566,6 +645,29 @@ def test_a_non_empty_output_directory_is_refused(world):
     assert done.returncode == 2
     assert "not an empty directory" in done.stderr
     assert world.starts() == []
+
+
+def test_a_background_run_keeps_its_log_outside_the_result_directory(world):
+    run = world.root / "run"
+    run.mkdir()
+    out = run / "out"
+    log = run / "script.log"
+    with log.open("wb") as handle:
+        process = subprocess.Popen(
+            world.command("ok", out=out),
+            env=world.environment,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+        )
+    assert process.wait(timeout=60) == 0
+    assert (out / "summary.json").exists()
+    assert "01-brief0: ok" in log.read_text()
+    assert {path.name for path in out.iterdir()} == {
+        "summary.json",
+        "01-brief0.json",
+        "01-brief0.stdout",
+        "01-brief0.stderr",
+    }
 
 
 def test_an_unconfirmed_stop_keeps_the_copy_without_scanning(tmp_path, monkeypatch):

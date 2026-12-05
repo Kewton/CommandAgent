@@ -73,8 +73,9 @@ SUFFIX = (
     "End your answer with one line that starts with `DONE:`."
 )
 # The signal handler and the start of a child are serialized, so a child that
-# starts after the handler has set the event cannot slip in.
-START_LOCK = threading.Lock()
+# starts after the handler has set the event cannot slip in. Reentrant, because
+# a second signal may interrupt the handler itself.
+START_LOCK = threading.RLock()
 
 
 class UsageError(Exception):
@@ -201,6 +202,11 @@ def walk(directory: int, prefix: str, entries: dict[str, tuple]) -> None:
             finally:
                 os.close(child)
         elif stat.S_ISREG(info.st_mode):
+            if info.st_nlink != 1:
+                # A file with another link may be an inode outside the copy;
+                # record the link count and never open or read its content.
+                entries[path] = ("linked", mode, info.st_nlink)
+                continue
             handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
             try:
                 file_info = os.fstat(handle)
@@ -208,8 +214,6 @@ def walk(directory: int, prefix: str, entries: dict[str, tuple]) -> None:
                     entries[path] = ("other", mode, stat.S_IFMT(file_info.st_mode))
                     continue
                 if file_info.st_nlink != 1:
-                    # A file with another link may be an inode outside the copy;
-                    # record the link count and never read its content.
                     entries[path] = ("linked", mode, file_info.st_nlink)
                     continue
                 digest = hashlib.sha256()
@@ -239,30 +243,57 @@ def snapshot_at(root: int, name: str) -> dict[str, tuple]:
         os.close(child)
 
 
+def same_directory(path: Path, descriptor: int) -> bool:
+    """True when ``path`` still names the directory open as ``descriptor``.
+
+    The agent can replace the work directory with a symlink. Scanning and
+    deleting are anchored on the descriptor, and this check keeps the cleanup
+    from touching whatever the path now points at.
+    """
+    try:
+        info = os.stat(path, follow_symlinks=False)
+        current = os.fstat(descriptor)
+    except OSError:
+        return False
+    return (info.st_dev, info.st_ino) == (current.st_dev, current.st_ino)
+
+
 def interpret(stdout: bytes, stderr: str, returncode: int) -> dict:
     """Turn one finished run into a status.
 
     Every field used here appears in the approved outputs or in the documented
     JSON envelope (https://antigravity.google/docs/cli/headless/#json); only the
-    documented ``SUCCESS`` value of ``status`` counts as success.
+    documented ``SUCCESS`` value of ``status`` counts as success. The fields the
+    develop record already carried (``conversation_id``) are kept whatever the
+    status becomes.
     """
     notice = DENIAL_NOTICE in stderr
+    parsed = None
+    detail = "the output is not JSON"
+    if stdout:
+        try:
+            parsed = json.loads(stdout.decode("utf-8"))
+        except (UnicodeError, ValueError) as error:
+            detail = str(error)
+    if parsed is not None and not isinstance(parsed, dict):
+        detail = "the answer is not an object"
+    answer = parsed if isinstance(parsed, dict) else None
+    carried = (
+        {"conversation_id": answer["conversation_id"]}
+        if answer is not None and "conversation_id" in answer
+        else {}
+    )
     if returncode != 0:
         if notice:
-            return {"status": "denied"}
-        return {"status": "failed", "detail": f"agy exited with {returncode}"}
-    try:
-        answer = json.loads(stdout.decode("utf-8"))
-    except (UnicodeError, ValueError) as error:
-        return {"status": "denied"} if notice else {
-            "status": "bad_output",
-            "detail": str(error),
-        }
-    if not isinstance(answer, dict):
-        return {"status": "bad_output", "detail": "the answer is not an object"}
+            return {"status": "denied", **carried}
+        return {"status": "failed", "detail": f"agy exited with {returncode}", **carried}
+    if answer is None:
+        if notice:
+            return {"status": "denied", **carried}
+        return {"status": "bad_output", "detail": detail}
     status = answer.get("status")
     if not isinstance(status, str):
-        return {"status": "bad_output", "detail": "status is missing or not a string"}
+        return {"status": "bad_output", "detail": "status is missing or not a string", **carried}
     denied = answer.get("denied_actions", [])
     if not isinstance(denied, list) or not all(
         isinstance(item, dict) for item in denied
@@ -270,8 +301,9 @@ def interpret(stdout: bytes, stderr: str, returncode: int) -> dict:
         return {
             "status": "bad_output",
             "detail": "denied_actions is not a list of objects",
+            **carried,
         }
-    extra = {"denied_actions": denied} if denied else {}
+    extra = {**carried, **({"denied_actions": denied} if denied else {})}
     if denied or notice:
         return {"status": "denied", **extra}
     if status != SUCCESS_STATUS:
@@ -282,12 +314,7 @@ def interpret(stdout: bytes, stderr: str, returncode: int) -> dict:
     lines = [line for line in response.splitlines() if line.strip()]
     if not lines or not lines[-1].lstrip("*` ").startswith("DONE:"):
         return {"status": "no_done_line", "response": response, **extra}
-    return {
-        "status": "ok",
-        "response": response,
-        "conversation_id": answer.get("conversation_id"),
-        **extra,
-    }
+    return {"status": "ok", "response": response, **extra}
 
 
 def run_agy(
@@ -391,8 +418,16 @@ def run_job(
                     if after != before:
                         result["status"] = "modified_files"
                         result["kept_clone"] = str(clone)
-                    else:
+                    elif same_directory(work, work_fd):
                         shutil.rmtree(clone)
+                    else:
+                        result.update(
+                            {
+                                "status": "scan_failed",
+                                "detail": "the work directory was replaced",
+                            }
+                        )
+                        result["kept_clone"] = str(clone)
     (options.out / f"{name}.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -510,12 +545,13 @@ def main(argv: list[str]) -> int:
             ]
             while not all(future.done() for future in futures):
                 time.sleep(POLL_SECONDS)
+        results = [future.result() for future in futures]
     finally:
+        if same_directory(work, work_fd):
+            tar_path.unlink(missing_ok=True)
+            if not any(work.iterdir()):
+                work.rmdir()
         os.close(work_fd)
-    tar_path.unlink()
-    results = [future.result() for future in futures]
-    if not any(work.iterdir()):
-        work.rmdir()
     summary = [
         {key: value for key, value in result.items() if key != "response"}
         for result in results

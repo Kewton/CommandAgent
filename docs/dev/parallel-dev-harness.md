@@ -83,7 +83,8 @@ python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <
   mode, size and SHA-256, or a symlink target) is recorded and compared through
   directory descriptors, following no links. No `git` and no other process
   reads or executes anything inside the copy. A difference is
-  `modified_files` and the copy is kept.
+  `modified_files` and the copy is kept. A replaced work directory is neither
+  scanned nor deleted; the copy is kept as `scan_failed`.
 - A result counts only when its status is `ok`: `agy`'s own `status` is the
   documented `SUCCESS`, there is no denied tool request, and `DONE:` is the
   last non-empty line of the answer. Headless `agy` exits 0 even when it was
@@ -102,9 +103,12 @@ python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <
   rm -rf "$run/out"
   nohup python3 scripts/agy-parallel.py "$brief" --out "$run/out" \
     > "$run/script.log" 2>&1 &
+  pid=$!
 
-  # Wait for "$run/out/summary.json"; do not wrap the run in a shorter timeout.
-  until [ -f "$run/out/summary.json" ]; do sleep 5; done
+  # Wait for "$run/out/summary.json", but stop if the process ends without one.
+  until [ -f "$run/out/summary.json" ] || ! kill -0 "$pid" 2>/dev/null; do
+    sleep 5
+  done
   ```
 - Still forbidden: `send`, `ask` (including `--headless`, which this experiment
   does not use), `respond`, relays or auto-yes toward an `antigravity`
