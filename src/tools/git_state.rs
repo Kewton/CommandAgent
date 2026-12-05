@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -197,28 +196,32 @@ fn nonempty_error(output: &GitOutput) -> String {
     }
 }
 
+/// One dirty or untracked entry as `git status` reports it, with a path
+/// normalized to the workspace root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceStatusEntry {
+    pub(crate) status: String,
+    pub(crate) path: String,
+}
+
 /// A bounded, workspace-relative view of a Git workspace's dirty and untracked
 /// entries. Issue #1264 uses it to tell whether a run changed the workspace.
 #[derive(Debug)]
 pub(crate) enum WorkspaceGitSnapshot {
-    Managed(BTreeMap<String, String>),
+    Managed(Vec<WorkspaceStatusEntry>),
     Unmanaged,
     Unavailable,
 }
 
-impl WorkspaceGitSnapshot {
-    pub(crate) fn into_managed(self) -> Option<BTreeMap<String, String>> {
-        match self {
-            Self::Managed(entries) => Some(entries),
-            Self::Unmanaged | Self::Unavailable => None,
-        }
-    }
-}
+/// `git status` writes to this many bytes at most. Beyond it the workspace is
+/// left uninspected rather than compared from a partial view.
+const STATUS_OUTPUT_BYTE_CAP: u64 = 8 * 1024 * 1024;
+const STATUS_ENTRY_CAP: usize = 100_000;
 
-/// Inspect `git status` without printing anything or aborting on a non-Git
-/// workspace. Each dirty or untracked path maps to a bounded fingerprint
-/// (status plus a capped content digest) so an untouched pre-existing change
-/// can be distinguished from one the run modified.
+/// Inspect `git status` without printing anything, aborting on a non-Git
+/// workspace, or blocking on a pipe. The child's stdout goes to a temporary
+/// file, so a status larger than the OS pipe capacity still finishes inside the
+/// 3-second bound instead of deadlocking the wait.
 pub(crate) fn workspace_git_snapshot(root: &Path) -> WorkspaceGitSnapshot {
     let inside = match run_git(root, &["rev-parse", "--is-inside-work-tree"]) {
         Ok(output) if output.success => output,
@@ -242,22 +245,53 @@ pub(crate) fn workspace_git_snapshot(root: &Path) -> WorkspaceGitSnapshot {
         return WorkspaceGitSnapshot::Unavailable;
     };
     let prefix = prefix.to_path_buf();
-    let output = match run_git(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
-    ) {
-        Ok(output) if output.success => output,
-        _ => return WorkspaceGitSnapshot::Unavailable,
+
+    let output_file = match tempfile::tempfile() {
+        Ok(file) => file,
+        Err(_) => return WorkspaceGitSnapshot::Unavailable,
     };
-    let mut entries = BTreeMap::new();
-    let mut tokens = output.stdout.split('\0');
+    let Ok(mut reader) = output_file.try_clone() else {
+        return WorkspaceGitSnapshot::Unavailable;
+    };
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args(["--no-optional-locks", "status", "--porcelain=v1", "-z"])
+        .args(["--untracked-files=all", "--"])
+        .arg(".")
+        .stdout(Stdio::from(output_file))
+        .stderr(Stdio::null());
+    let outcome = match bounded_process::run_with_timeout(&mut command, GIT_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(_) => return WorkspaceGitSnapshot::Unavailable,
+    };
+    if outcome.kind != BoundedProcessOutcomeKind::Exited || !outcome.success() {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let oversized = match reader.metadata() {
+        Ok(meta) => meta.len() > STATUS_OUTPUT_BYTE_CAP,
+        Err(_) => true,
+    };
+    if oversized {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let mut bytes = Vec::new();
+    if reader
+        .take(STATUS_OUTPUT_BYTE_CAP + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > STATUS_OUTPUT_BYTE_CAP
+    {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+
+    let mut entries = Vec::new();
+    let mut tokens = text.split('\0');
     while let Some(token) = tokens.next() {
         if token.len() < 4 {
             continue;
@@ -271,8 +305,13 @@ pub(crate) fn workspace_git_snapshot(root: &Path) -> WorkspaceGitSnapshot {
         let Some(relative) = workspace_relative_path(path, &prefix) else {
             continue;
         };
-        let absolute = top_absolute.join(path);
-        entries.insert(relative, fingerprint_entry(status, &absolute));
+        entries.push(WorkspaceStatusEntry {
+            status: status.trim_end().to_string(),
+            path: relative,
+        });
+        if entries.len() > STATUS_ENTRY_CAP {
+            return WorkspaceGitSnapshot::Unavailable;
+        }
     }
     WorkspaceGitSnapshot::Managed(entries)
 }
@@ -293,52 +332,6 @@ fn workspace_relative_path(path: &str, prefix: &Path) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("/"))
-}
-
-fn fingerprint_entry(status: &str, path: &Path) -> String {
-    let mut fingerprint = status.trim_end().to_string();
-    fingerprint.push('|');
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            fingerprint.push_str("link:");
-            if let Ok(target) = std::fs::read_link(path) {
-                fingerprint.push_str(&target.to_string_lossy());
-            }
-        }
-        Ok(meta) if meta.is_file() => {
-            fingerprint.push_str("file:");
-            fingerprint.push_str(&meta.len().to_string());
-            fingerprint.push(':');
-            fingerprint.push_str(&bounded_content_digest(path));
-        }
-        Ok(meta) if meta.is_dir() => fingerprint.push_str("dir"),
-        Ok(_) => fingerprint.push_str("special"),
-        Err(_) => fingerprint.push_str("missing"),
-    }
-    fingerprint
-}
-
-fn bounded_content_digest(path: &Path) -> String {
-    const CAP: u64 = 64 * 1024;
-    let Ok(file) = std::fs::File::open(path) else {
-        return "unreadable".to_string();
-    };
-    let mut reader = std::io::BufReader::new(file).take(CAP);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut buffer = [0u8; 8192];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => {
-                for byte in &buffer[..read] {
-                    hash ^= u64::from(*byte);
-                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-                }
-            }
-            Err(_) => return "readerror".to_string(),
-        }
-    }
-    format!("{hash:016x}")
 }
 
 #[cfg(test)]

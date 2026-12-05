@@ -10,7 +10,7 @@
 //! run through the public minimal loop with a scripted `ChatClient`.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -33,9 +33,19 @@ const NO_PROGRESS_REASON: &str = "model_stagnation:no_progress_recorded";
 const BLOCKER_REASON: &str = "loop_progress_exhausted";
 
 #[derive(Clone)]
+struct Flood {
+    root: PathBuf,
+    directory: String,
+    count: usize,
+    tracked: String,
+}
+
+#[derive(Clone)]
 struct ScriptedClient {
     replies: Arc<Mutex<Vec<AssistantReply>>>,
     requests: Arc<Mutex<Vec<Vec<ConversationMessage>>>>,
+    flood: Option<Flood>,
+    flood_applied: Arc<Mutex<bool>>,
 }
 
 impl ChatClient for ScriptedClient {
@@ -59,11 +69,34 @@ impl ChatClient for ScriptedClient {
         _native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
         self.requests.lock().unwrap().push(messages.to_vec());
+        self.apply_flood_once();
         let mut replies = self.replies.lock().unwrap();
         if replies.is_empty() {
             anyhow::bail!("scripted client exhausted");
         }
         Ok(replies.remove(0))
+    }
+}
+
+impl ScriptedClient {
+    fn apply_flood_once(&self) {
+        let mut applied = self.flood_applied.lock().unwrap();
+        if *applied {
+            return;
+        }
+        *applied = true;
+        let Some(flood) = &self.flood else {
+            return;
+        };
+        let directory = flood.root.join(&flood.directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        for index in 0..flood.count {
+            std::fs::write(directory.join(format!("f{index}.js")), "x").unwrap();
+        }
+        let tracked = flood.root.join(&flood.tracked);
+        let mut content = std::fs::read_to_string(&tracked).unwrap_or_default();
+        content.push_str("changed during run\n");
+        std::fs::write(&tracked, content).unwrap();
     }
 }
 
@@ -237,9 +270,17 @@ fn run(row: &Value) -> Trace {
     let root = dir.path().canonicalize().unwrap();
     prepare_workspace(row, &root);
     std::fs::create_dir_all(root.join(".commandagent")).unwrap();
+    let flood = row.get("flood").map(|flood| Flood {
+        root: root.clone(),
+        directory: flood["directory"].as_str().unwrap().to_string(),
+        count: flood["count"].as_u64().unwrap() as usize,
+        tracked: flood["tracked"].as_str().unwrap().to_string(),
+    });
     let mut client = ScriptedClient {
         replies: Arc::new(Mutex::new(replies(row["script"].as_array().unwrap()))),
         requests: Arc::new(Mutex::new(Vec::new())),
+        flood,
+        flood_applied: Arc::new(Mutex::new(false)),
     };
     let result = run_session_with_outcome_with_ui(
         &mut client,
@@ -295,7 +336,7 @@ fn assert_row(id: &str) -> Trace {
     trace
 }
 
-const ROW_IDS: [&str; 9] = [
+const ROW_IDS: [&str; 14] = [
     "write-then-exhaust",
     "bash-only-edit-in-git",
     "bash-modifies-preexisting-dirty",
@@ -305,6 +346,11 @@ const ROW_IDS: [&str; 9] = [
     "bash-only-edit-outside-git",
     "write-then-exhaust-outside-git",
     "environment-blocker-keeps-precedence",
+    "node-modules-flood-with-tracked-change",
+    "preexisting-dirty-deleted",
+    "failing-bash-cache-only",
+    "rejected-write-only",
+    "rejected-bash-only",
 ];
 
 #[test]
@@ -333,6 +379,7 @@ fn bash_only_edit_in_git_repo_then_exhaust_reports_progress_stop_reason() {
 #[test]
 fn bash_modifying_preexisting_dirty_file_counts_as_progress() {
     assert_row("bash-modifies-preexisting-dirty");
+    assert_row("preexisting-dirty-deleted");
 }
 
 #[test]
@@ -351,6 +398,32 @@ fn preexisting_dirty_and_untracked_files_do_not_count_as_progress() {
 fn runtime_dirs_and_failing_command_caches_do_not_count_as_progress() {
     let trace = assert_row("runtime-dirs-and-cache-only");
     assert_eq!(trace.loop_stop()["reason"], NO_PROGRESS_REASON);
+    let failing = assert_row("failing-bash-cache-only");
+    assert_eq!(failing.loop_stop()["reason"], NO_PROGRESS_REASON);
+}
+
+#[test]
+fn rejected_mutations_and_pre_execution_refusals_keep_the_old_reason() {
+    let write = assert_row("rejected-write-only");
+    assert_eq!(write.loop_stop()["reason"], NO_PROGRESS_REASON);
+    let bash = assert_row("rejected-bash-only");
+    assert_eq!(bash.loop_stop()["reason"], NO_PROGRESS_REASON);
+}
+
+#[test]
+fn a_status_larger_than_the_pipe_capacity_still_detects_tracked_progress() {
+    // The flood is created after the start snapshot and outside the tool
+    // layer, so only the Git diff can see it. 3,000 untracked entries exceed
+    // the OS pipe capacity; the status read must still finish and find the
+    // tracked change instead of timing out into a fallback.
+    let trace = assert_row("node-modules-flood-with-tracked-change");
+    assert_eq!(trace.loop_stop()["reason"], PROGRESS_REASON);
+}
+
+#[test]
+fn automatic_recovery_does_not_retry_the_new_reason() {
+    let source = include_str!("../../src/planner/auto_recovery/retry.rs");
+    assert!(!source.contains("budget_exhausted:workspace_progress_recorded"));
 }
 
 #[test]

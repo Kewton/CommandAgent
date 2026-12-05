@@ -33,6 +33,11 @@ fixtures/events.jsonl = [
   "\"id\": \"bash-only-edit-outside-git\"",
   "\"id\": \"write-then-exhaust-outside-git\"",
   "\"id\": \"environment-blocker-keeps-precedence\"",
+  "\"id\": \"node-modules-flood-with-tracked-change\"",
+  "\"id\": \"preexisting-dirty-deleted\"",
+  "\"id\": \"failing-bash-cache-only\"",
+  "\"id\": \"rejected-write-only\"",
+  "\"id\": \"rejected-bash-only\"",
   "\"reason\": \"budget_exhausted:workspace_progress_recorded\"",
   "\"reason\": \"model_stagnation:no_progress_recorded\"",
   "\"reason\": \"loop_progress_exhausted\""
