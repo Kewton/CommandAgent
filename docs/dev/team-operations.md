@@ -12,6 +12,12 @@ Lessons and procedures that every session must follow belong here.
 
 ## 1. Standing user decisions that update the harness
 
+- **Antigravity may be asked, experimentally, with parallel `agy -p`**
+  (2026-12-05, 「このリポジトリで許可したい。また、同時に複数依頼指定も良い。」
+  「実験的にagy -p を直接複数起動する方法としたいです。」). It replaces the
+  2026-11-16 ban and the later notes that requests to Antigravity go through the
+  user. Only `scripts/agy-parallel.py`, under harness section 1a. Antigravity is
+  still never a worker.
 - **Who answers open prompts** (2026-11-21, 「毎回私が選択する訳にはいかないので
   ルールを見直して下さい」). The user no longer answers every prompt. The leader
   answers a worker's prompt inside the Issue's scope and any refusal or
@@ -38,14 +44,14 @@ Lessons and procedures that every session must follow belong here.
   stall), the user allowed Codex `gpt-6.2-sol` with reasoning high as the
   worker (2026-10-16; the model was replaced on 2026-11-18, 「Codexのモデルを
   gpt6.2-sol highに変えてください」, and was Codex `gpt-6.1-Sol` medium before).
-  Antigravity is never used (harness section 1).
+  Antigravity is never used as a worker (harness section 1a).
 - **Fallback worker: Claude Code in the same worktree** (2026-12-02). When
   Command Code cannot carry an Issue, switch that Issue worktree to a Claude
   Code worker and finish there, keeping the same worktree, branch, task
   contract and uncommitted work. This is an exception to the Command Code
   default, not a new lane; the objective triggers and the switch steps are in
   section 2a and harness section 3d. Codex `gpt-6.2-sol` high (2026-11-18)
-  stays the heavier authorized fallback. Antigravity is never used.
+  stays the heavier authorized fallback. Antigravity is never used as a worker.
 - **Fast Track keeps a per-merge CI floor** (2026-12-02). The Fast Track lane
   may skip the reviewer's pre-dispatch investigation and batch the integrated
   verification, but every merge still needs its own green GitHub CI on the

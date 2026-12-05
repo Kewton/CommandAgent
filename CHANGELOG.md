@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Maintainer tooling: experimental `scripts/agy-parallel.py` asks several
+  read-only questions with parallel `agy -p` runs, each in a throwaway clone of
+  one commit. Who may run it and when is set in harness section 1a. The product
+  binary is unchanged.
+
 ## [0.1.8] - 2026-12-04
 
 ### Added
