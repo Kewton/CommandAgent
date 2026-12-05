@@ -9,9 +9,26 @@ pub(super) fn apply(
     command: &str,
     root: &Path,
 ) -> RuntimeBashPolicyDecision {
+    // Issue #1238: a structural `dangerous command blocked` command is refused
+    // here as well, so a Verify or Report step's runtime Bash never reaches the
+    // splitter (which would bail with a plain, non-typed error after normalizing
+    // the command into segments). The refusal carries the same typed marker the
+    // Bash tool attaches, so the loop classifies it as `dangerous_command` and
+    // counts it against the per-run cap instead of treating it as a verifier
+    // policy error. Nothing runs from this decision.
     if !crate::tools::placeholder_path::detected(command)
-        && crate::tools::bash::blocked_reason(command, false).is_some()
+        && crate::tools::bash::is_structural_dangerous_command(command, false)
     {
+        decision.verifier_policy_ok = !decision.verifier_policy_checked;
+        decision.deterministic_verifier_evidence = false;
+        decision.blocked = true;
+        decision.policy_error_kind = "dangerous_command";
+        decision.violation_kind = "dangerous_command";
+        decision.reason = crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE.to_string();
+        decision.normalized_command = None;
+        decision.split_segments.clear();
+        decision.normalization_kind = "";
+        decision.normalization_reason.clear();
         return decision;
     }
     let Some(rejection) = crate::tools::bash::path_confinement_rejection(command, root) else {

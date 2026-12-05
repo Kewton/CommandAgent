@@ -730,6 +730,14 @@ pub fn blocked_reason(command: &str, offline: bool) -> Option<String> {
 /// The exact host-authored text a structural block returns.
 pub const STRUCTURAL_BLOCKED_MESSAGE: &str = "dangerous command blocked";
 
+/// Issue #1238: whether this command is the structural dangerous block itself,
+/// as opposed to a sensitive-path or offline refusal `blocked_reason` also
+/// covers. Only the structural block is classified as `dangerous_command`;
+/// callers that must not conflate the two ask this instead of `blocked_reason`.
+pub fn is_structural_dangerous_command(command: &str, offline: bool) -> bool {
+    structural_blocked_reason(command, offline).as_deref() == Some(STRUCTURAL_BLOCKED_MESSAGE)
+}
+
 /// Issue #1238: a typed marker carried only by the host's structural block.
 ///
 /// The model can put any text in a tool argument, so a message search alone

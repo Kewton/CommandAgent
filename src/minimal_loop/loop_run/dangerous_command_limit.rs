@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Error;
 use serde_json::json;
@@ -11,31 +13,85 @@ use crate::eval_events;
 /// run of three.
 pub(super) const DANGEROUS_COMMAND_RUN_LIMIT: usize = 3;
 
-/// Issue #1238: the run-wide count of dangerous-command refusals. It lives for
-/// one `run_session` and, unlike the identical-message streak, ignores the
-/// success reset: every distinct or repeated refusal adds one until the run
-/// stops. Nothing was executed for a counted refusal.
+/// Issue #1238: a fresh run-wide dangerous-command counter.
+pub(super) fn new_handle() -> DangerousCommandRunLimit {
+    DangerousCommandRunLimit::default()
+}
+
+thread_local! {
+    /// Issue #1238: the counter of the plan run currently executing on this
+    /// thread. The plan entry point installs one `enter` guard for the whole
+    /// run, so every step and every repair inside it shares one total even
+    /// though their session options are built independently and cannot carry
+    /// it. With no scope (a direct prompt, or a unit test) a session gets a
+    /// fresh counter of its own.
+    static PLAN_RUN_SCOPE: RefCell<Option<DangerousCommandRunLimit>> = const { RefCell::new(None) };
+}
+
+/// Issue #1238: the counter this session must count against. Inside a plan-run
+/// scope it is the scope's shared handle; otherwise it is a new one.
+pub(super) fn current_handle() -> DangerousCommandRunLimit {
+    PLAN_RUN_SCOPE
+        .with(|scope| scope.borrow().clone())
+        .unwrap_or_default()
+}
+
+/// Issue #1238: install one shared counter for a plan run and restore the
+/// previous scope when dropped, so nesting and unwinding leave it clean.
+pub(crate) struct PlanRunScopeGuard {
+    previous: Option<DangerousCommandRunLimit>,
+}
+
+impl PlanRunScopeGuard {
+    pub(crate) fn enter() -> Self {
+        let handle = new_handle();
+        let previous = PLAN_RUN_SCOPE.with(|scope| scope.replace(Some(handle)));
+        Self { previous }
+    }
+}
+
+impl Drop for PlanRunScopeGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PLAN_RUN_SCOPE.with(|scope| *scope.borrow_mut() = previous);
+    }
+}
+
 #[derive(Debug, Default)]
-pub(super) struct DangerousCommandRunLimit {
+struct DangerousCommandRunState {
     total: usize,
+}
+
+/// Issue #1238: the run-wide count of dangerous-command refusals.
+///
+/// It is shared through `RunSessionOptions`, so one planner step, the next step
+/// of the same plan, and a repair session inside a step all read the same
+/// total. It ignores the per-session success reset: every distinct or repeated
+/// refusal adds one until the run stops. Nothing was executed for a counted
+/// refusal.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DangerousCommandRunLimit {
+    state: Arc<Mutex<DangerousCommandRunState>>,
 }
 
 impl DangerousCommandRunLimit {
     /// Count one refusal and return the run's new total.
-    pub(super) fn record(&mut self) -> usize {
-        self.total += 1;
-        self.total
+    fn record(&self) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.total += 1;
+        state.total
     }
 
     /// How many dangerous-command refusals this run has accumulated.
     #[cfg(test)]
     pub(super) fn total(&self) -> usize {
-        self.total
-    }
-
-    /// Whether this refusal exhausts the run's allowance.
-    pub(super) fn limit_reached(&self) -> bool {
-        self.total >= DANGEROUS_COMMAND_RUN_LIMIT
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .total
     }
 }
 
@@ -61,12 +117,13 @@ impl StopKind {
 /// Issue #1238: decide and record one dangerous-command refusal.
 ///
 /// The existing `repeat_count` keeps its old meaning: on `tool_validation_error`
-/// it is the consecutive-message count, and on `loop_stop` it is the same count
-/// excluding the occurrence that ended the run. The new fields carry the run
-/// total, its fixed cap, and which limit fired, so the cumulative policy is
-/// visible without redefining an old field.
+/// it is the consecutive-message count within this session, and on `loop_stop`
+/// it is the same count excluding the occurrence that ended the run. The new
+/// fields carry the run total (across steps and repairs), its fixed cap, and
+/// which limit fired, so the cumulative policy is visible without redefining an
+/// old field.
 pub(super) fn record_refusal(
-    run_limit: &mut DangerousCommandRunLimit,
+    run_limit: &DangerousCommandRunLimit,
     recoverable: &mut super::recoverable_tool_errors::RecoverableToolErrorState,
     tool: &str,
     error: &Error,
@@ -91,7 +148,7 @@ pub(super) fn record_refusal(
     );
     let stop_kind = if repeats >= repeat_limit {
         Some(StopKind::Repeat)
-    } else if run_limit.limit_reached() {
+    } else if total >= DANGEROUS_COMMAND_RUN_LIMIT {
         Some(StopKind::RunTotal)
     } else {
         None
@@ -113,6 +170,75 @@ pub(super) fn record_refusal(
         }),
     );
     true
+}
+
+/// Issue #1238: the session-side effect targets of one refusal, grouped so the
+/// leaf call site stays short.
+pub(super) struct RefusalTargets<'a> {
+    pub(super) post_write_completion:
+        &'a mut super::super::post_write_completion::PostWriteCompletionTracker,
+    pub(super) budget_closing: &'a mut super::super::budget_closing::BudgetClosing,
+    pub(super) session: &'a mut crate::state::SessionSnapshot,
+    pub(super) tool_call_id: Option<String>,
+}
+
+/// Issue #1238: the minimal call the loop needs — one function, one struct.
+impl<'a> RefusalTargets<'a> {
+    pub(super) fn new(
+        post_write_completion: &'a mut super::super::post_write_completion::PostWriteCompletionTracker,
+        budget_closing: &'a mut super::super::budget_closing::BudgetClosing,
+        session: &'a mut crate::state::SessionSnapshot,
+        tool_call_id: Option<String>,
+    ) -> Self {
+        Self {
+            post_write_completion,
+            budget_closing,
+            session,
+            tool_call_id,
+        }
+    }
+}
+
+/// Issue #1238: record one dangerous refusal that a Verify or Report step
+/// rejected before the command ran, and hand the model the same safe guidance
+/// the tool's own refusal gives.
+///
+/// It performs every side effect of the refusal (the recoverable mark, the
+/// budget record, the run counter, the events, the stop) so the loop keeps only
+/// a call. `Err` carries the stop message when the run must end; the caller
+/// returns it unchanged, so the exit text is identical to the tool path.
+pub(super) fn record_prejudged_refusal(
+    run_limit: &DangerousCommandRunLimit,
+    recoverable: &mut super::recoverable_tool_errors::RecoverableToolErrorState,
+    tool: &str,
+    repeat_limit: usize,
+    events_path: Option<&Path>,
+    targets: RefusalTargets<'_>,
+) -> anyhow::Result<()> {
+    targets
+        .post_write_completion
+        .note_recoverable_tool_error(tool);
+    targets.budget_closing.note_bash_rejected(tool);
+    let error = anyhow::Error::new(crate::tools::bash::DangerousCommandBlocked);
+    if record_refusal(
+        run_limit,
+        recoverable,
+        tool,
+        &error,
+        repeat_limit,
+        events_path,
+    ) {
+        anyhow::bail!("recoverable tool error repeated: dangerous_command");
+    }
+    targets
+        .session
+        .messages
+        .push(crate::state::ConversationMessage::tool_result(
+            tool,
+            targets.tool_call_id,
+            refusal_feedback(tool),
+        ));
+    Ok(())
 }
 
 /// Issue #1238: whether this error is the `Bash` tool's own dangerous-command

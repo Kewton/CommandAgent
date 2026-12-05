@@ -392,17 +392,31 @@ mod issue1238 {
         assert_eq!(dangerous, 2, "{all:?}");
     }
 
-    /// The cap is the fixed default of three and nothing else resets it.
+    /// The cap is the fixed default of three and only refusals move it.
     #[test]
-    fn the_cap_is_three_and_only_counting_moves_it() {
+    fn the_cap_is_three_and_only_refusals_move_it() {
         assert_eq!(dangerous_command_limit::DANGEROUS_COMMAND_RUN_LIMIT, 3);
-        let mut limit = dangerous_command_limit::DangerousCommandRunLimit::default();
-        assert_eq!(limit.record(), 1);
-        assert!(!limit.limit_reached());
-        assert_eq!(limit.record(), 2);
-        assert!(!limit.limit_reached());
-        assert_eq!(limit.record(), 3);
-        assert!(limit.limit_reached());
+        let limit = dangerous_command_limit::new_handle();
+        let mut recoverable = RecoverableToolErrorState::default();
+        let mut calls = 0;
+        let mut total = |limit: &dangerous_command_limit::DangerousCommandRunLimit,
+                        recoverable: &mut RecoverableToolErrorState| {
+            calls += 1;
+            let err = anyhow::Error::new(crate::tools::bash::DangerousCommandBlocked);
+            let stop = dangerous_command_limit::record_refusal(
+                limit,
+                recoverable,
+                "Bash",
+                &err,
+                3,
+                None,
+            );
+            (stop, calls)
+        };
+        assert_eq!(total(&limit, &mut recoverable), (false, 1));
+        assert_eq!(total(&limit, &mut recoverable), (false, 2));
+        // The third refusal reaches the fixed cap and ends the run.
+        assert_eq!(total(&limit, &mut recoverable), (true, 3));
         assert_eq!(limit.total(), 3);
     }
 }
