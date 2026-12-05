@@ -9,7 +9,8 @@
     {"event": "structured_stage_incomplete", "code": "obligations_unmet", "when": "a run with an open stage wants to end as a success"},
     {"event": "structured_stage_incomplete", "code": "ledger_refused", "when": "a judgment finds the record cannot be used, with its path and way out under record"},
     {"event": "structured_stage_refused", "code": "ended_by_secret_value", "when": "a new process that did not ask would replace a record a secret ended"},
-    {"event": "stage_schema_refusal_limit", "code": "schema_refusal_limit", "when": "Issue #998: the call G2 refuses that reaches the target's or the run's limit, with stage, target, refusals, limit, and scope; the counts are the process's for the workspace and profile, over its sessions, and scope run is every target's in them"}
+    {"event": "stage_schema_refusal_limit", "code": "schema_refusal_limit", "when": "Issue #998: the call G2 refuses that reaches the target's or the run's limit, with stage, target, refusals, limit, and scope; the counts are the process's for the workspace and profile, over its sessions, and scope run is every target's in them"},
+    {"event": "stage_deadline_exceeded", "code": "deadline_exceeded", "when": "Issue #1276: a call the run-wide G4 ledger clock refuses writes this once with elapsed_ms, elapsed_seconds, deadline_seconds, and clock_scope \"run_stage_ledger\"; the refusal keeps its stage_run_ended reason, and the event names no stage or target"}
   ],
   "refusals": [
     {"id": "no OS boundary", "refusal": "stage_contract_refused", "kind": "OsSandboxNotEnforced"},

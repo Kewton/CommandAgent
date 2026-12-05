@@ -270,7 +270,12 @@ pub(crate) enum BeginDecision {
         path: String,
     },
     AttemptsExhausted(ExhaustedLimit),
-    DeadlineExceeded,
+    /// The run-wide ledger deadline has passed. The host-measured values travel with it, so the
+    /// refusal can report them without reading the clock again (Issue #1276).
+    DeadlineExceeded {
+        elapsed_ms: u64,
+        deadline_seconds: u64,
+    },
     /// The last attempt on this target wrote its intent and has not been told how it ended.
     Refused(StageRefusal),
     /// A secret reached an output earlier in this run. Only a fresh run goes on.
@@ -293,7 +298,7 @@ impl BeginDecision {
         matches!(
             self,
             Self::AttemptsExhausted(_)
-                | Self::DeadlineExceeded
+                | Self::DeadlineExceeded { .. }
                 | Self::FixedInputChanged { .. }
                 | Self::Refused(_)
                 | Self::EndedBySecretValue
@@ -660,12 +665,16 @@ impl StageMachine {
         })
     }
 
-    fn deadline_passed(&self) -> bool {
+    /// The elapsed run-wide time against the deadline. `None` until the deadline has passed.
+    /// The comparison, the saturating arithmetic, and the monotonic clock are the same as before
+    /// (Issue #1276); this only reads back the values that decided.
+    fn elapsed_past_deadline(&self) -> Option<u64> {
         let elapsed = self
             .snapshot
             .latest_clock_ms
             .saturating_sub(self.snapshot.started_at_ms);
-        elapsed >= self.contract.limits().deadline_seconds.saturating_mul(1000)
+        let deadline_seconds = self.contract.limits().deadline_seconds;
+        (elapsed >= deadline_seconds.saturating_mul(1000)).then_some(elapsed)
     }
 
     /// The current versions of everything a stage depends on, or who is not sealed.
@@ -807,8 +816,11 @@ impl StageMachine {
         }
         self.snapshot.latest_clock_ms = self.snapshot.latest_clock_ms.max(request.now_ms);
         self.pin_fixed_inputs(&request.adopted_fixed);
-        if self.deadline_passed() {
-            return BeginDecision::DeadlineExceeded;
+        if let Some(elapsed_ms) = self.elapsed_past_deadline() {
+            return BeginDecision::DeadlineExceeded {
+                elapsed_ms,
+                deadline_seconds: self.contract.limits().deadline_seconds,
+            };
         }
         let record = &self.snapshot.targets[index];
         let current_revision = revision_token(&self.snapshot.run_nonce, key, record.generation);
@@ -2217,7 +2229,8 @@ mod tests {
         let mut machine = machine(two_stage_contract());
         let mut bytes = FakeBytes::default();
         bytes.put("fixed/source.json", b"fixed source");
-        let deadline_ms = machine.contract().limits().deadline_seconds * 1000;
+        let deadline_seconds = machine.contract().limits().deadline_seconds;
+        let deadline_ms = deadline_seconds * 1000;
         let absent = ObservedBytes::Absent;
         let call = |machine: &mut StageMachine, now: u64, turn: u64| {
             let revision = machine.revision_of(&alpha()).unwrap();
@@ -2239,10 +2252,68 @@ mod tests {
         assert!(call(&mut machine, NOW + deadline_ms - 1, 1).starts_process());
         assert_eq!(
             call(&mut machine, NOW + deadline_ms, 2),
-            BeginDecision::DeadlineExceeded
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms: deadline_ms,
+                deadline_seconds,
+            }
         );
-        assert_eq!(call(&mut machine, NOW, 3), BeginDecision::DeadlineExceeded);
+        // The clock moving backwards is monotonic at the latest value: the elapsed time does not
+        // fall back, so the call stays refused and keeps reporting the same elapsed value.
+        assert_eq!(
+            call(&mut machine, NOW, 3),
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms: deadline_ms,
+                deadline_seconds,
+            }
+        );
         assert_eq!(machine.snapshot().attempts_used, 1);
+    }
+
+    /// Issue #1276: the measured values are the ones that decided, unchanged in arithmetic. The
+    /// boundary is refused and reported exactly, a clock that goes backwards keeps the latest
+    /// elapsed time, a `now` of `u64::MAX` saturates instead of overflowing, and further calls
+    /// after expiry never report a smaller elapsed time.
+    #[test]
+    fn the_deadline_reports_saturating_values_and_a_boundary_it_refuses() {
+        let mut machine = machine(two_stage_contract());
+        let bytes = FakeBytes::default().with("fixed/source.json", b"fixed source");
+        let deadline_seconds = machine.contract().limits().deadline_seconds;
+        let deadline_ms = deadline_seconds.saturating_mul(1000);
+        let absent = ObservedBytes::Absent;
+        let call = |machine: &mut StageMachine, now: u64, turn: u64| {
+            let revision = machine.revision_of(&alpha()).unwrap();
+            let contract = machine.contract().clone();
+            machine.begin(
+                &alpha(),
+                request_for(
+                    &contract,
+                    &alpha(),
+                    &revision,
+                    &bytes,
+                    turn,
+                    now,
+                    "a",
+                    &absent,
+                ),
+            )
+        };
+        let expected = |elapsed_ms: u64| BeginDecision::DeadlineExceeded {
+            elapsed_ms,
+            deadline_seconds,
+        };
+        // Exactly at the boundary is refused and reported exactly.
+        assert_eq!(
+            call(&mut machine, NOW + deadline_ms, 1),
+            expected(deadline_ms)
+        );
+        // `now` at the maximum saturates: no overflow, and the elapsed is the largest possible.
+        let at_max = call(&mut machine, u64::MAX, 2);
+        assert_eq!(at_max, expected(u64::MAX.saturating_sub(NOW)));
+        // A clock that moves backwards keeps the latest (largest) elapsed time.
+        assert_eq!(
+            call(&mut machine, NOW, 3),
+            expected(u64::MAX.saturating_sub(NOW))
+        );
     }
 
     #[test]

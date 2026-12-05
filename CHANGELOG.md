@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- When the run-wide G4 `StageLedger` deadline refuses a stage call, the run now
+  writes one dedicated `stage_deadline_exceeded` event with the host-measured
+  `elapsed_ms`, `elapsed_seconds`, `deadline_seconds`, and
+  `clock_scope = "run_stage_ledger"`, so an operator can tell this clock apart
+  from the step wall clock and the chat/stream timeouts. The refusal
+  (`stage_run_ended: deadline_exceeded`) and `profile_tool_effect_rejected` are
+  unchanged, no stage or target ID is added, and no stderr line is written.
+  `stage.deadline_seconds` is documented as one run-wide clock, with narrowing
+  once under `[profile_tools.stages.limits]`. (#1276)
+
 ### Fixed
 
 - GUI Trial stop resets `SIGINT` to `SIG_DFL` in the delegated CLI before

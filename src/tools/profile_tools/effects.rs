@@ -641,6 +641,7 @@ impl ProposalTool {
             Err(error) => {
                 self.record(notes.executed, false);
                 emit_rejection(context, self, &error, &notes);
+                emit_stage_deadline(context, &notes);
                 if let Some(data) = &error.data {
                     emit_stage_refusal(context, self, data);
                 }
@@ -932,7 +933,13 @@ impl ProposalTool {
             BeginDecision::AttemptsExhausted(ExhaustedLimit::Run) => {
                 return Err(stage_ended("attempts_exhausted_for_run"));
             }
-            BeginDecision::DeadlineExceeded => return Err(stage_ended("deadline_exceeded")),
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms,
+                deadline_seconds,
+            } => {
+                notes.stage_deadline = Some((elapsed_ms, deadline_seconds));
+                return Err(stage_ended("deadline_exceeded"));
+            }
             BeginDecision::FixedInputChanged { path } => {
                 return Err(ledger_refused(LedgerRefusal::FixedInputChanged { path }));
             }
@@ -1734,6 +1741,26 @@ fn emit_rejection(
     );
 }
 
+/// Issue #1276: the run-wide G4 ledger clock refused a call. The refusal and
+/// `profile_tool_effect_rejected` are unchanged; this dedicated event reports only the
+/// host-measured integers and the fixed scope word, once for each call refused this way. It
+/// carries no stage or target ID and writes no stderr line.
+fn emit_stage_deadline(context: &ToolContext, notes: &RunNotes) {
+    let Some((elapsed_ms, deadline_seconds)) = notes.stage_deadline else {
+        return;
+    };
+    eval_events::emit(
+        context.eval_events_path.as_deref(),
+        json!({
+            "event": "stage_deadline_exceeded",
+            "elapsed_ms": elapsed_ms,
+            "elapsed_seconds": elapsed_ms / 1000,
+            "deadline_seconds": deadline_seconds,
+            "clock_scope": "run_stage_ledger",
+        }),
+    );
+}
+
 /// A configuration a unit test can judge. Nothing in it reaches a provider.
 #[cfg(test)]
 pub(crate) fn config_for_test(root: &Path) -> Config {
@@ -1800,6 +1827,10 @@ struct RunNotes {
     /// The typed schema diagnostic this call was refused with, for the tool message
     /// the loop builds (Issue #1129). Taken once, here, so no other call sees it.
     model: Option<crate::state::RefusalDiagnostic>,
+    /// A call the run-wide ledger deadline refused: the measured elapsed time and the effective
+    /// limit, both host-measured, so the dedicated event can report them (Issue #1276). Set only
+    /// for that refusal, and emitted once with the rejection.
+    stage_deadline: Option<(u64, u64)>,
 }
 
 /// The whole of one call on every platform. The launch is unconfined here, which only a
@@ -2909,6 +2940,114 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                 stage: "lower".to_string(),
                 target: "main".to_string(),
             }
+        }
+
+        /// Issue #1276: a call the run-wide G4 ledger deadline refuses writes one dedicated
+        /// `stage_deadline_exceeded` event with the host-measured values and the fixed scope, the
+        /// refusal keeps `stage_run_ended: deadline_exceeded`, and the event carries no stage or
+        /// target ID. The run's clock is aged in memory, so nothing here mocks a clock or touches
+        /// the environment.
+        #[test]
+        fn a_call_past_the_ledger_deadline_reports_its_measured_values_once() {
+            let bench = stage_bench();
+            // The first `begin` is what starts the run's clock; a `not_ready` call on the lower
+            // stage starts no process and lets the clock be aged afterwards.
+            let opening = bench.call(&bench.lower, "fast", "initial").unwrap();
+            assert_eq!(opening["status"], "not_ready", "{opening}");
+            let bytes = WorkspaceBytes::new(&bench.workspace);
+            let held = bench
+                .run
+                .open_ledger(super::super::now_ms(), &bytes)
+                .unwrap()
+                .0;
+            held.lock().unwrap().set_started_at_for_test(0);
+            let events = bench.marks.join("events.jsonl");
+            let mut context = bench.context();
+            context.eval_events_path = Some(events.clone());
+            let error = bench
+                .upper
+                .execute(
+                    &json!({"mode": "fast", EXPECTED_REVISION_ARGUMENT: "initial"}),
+                    &context,
+                    &|| false,
+                )
+                .unwrap_err();
+            assert_eq!(kind(&error), RefusalKind::StageRunEnded, "{error:#}");
+            assert!(
+                error.to_string().contains("deadline_exceeded"),
+                "the refusal keeps its word: {error:#}"
+            );
+            let text = std::fs::read_to_string(&events).unwrap_or_default();
+            let lines = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let deadline = lines
+                .iter()
+                .filter(|event| event["event"] == "stage_deadline_exceeded")
+                .collect::<Vec<_>>();
+            assert_eq!(deadline.len(), 1, "{text}");
+            let event = deadline[0];
+            assert_eq!(event["clock_scope"], "run_stage_ledger", "{event}");
+            assert_eq!(event["deadline_seconds"], 3600, "{event}");
+            let elapsed = event["elapsed_ms"].as_u64().unwrap();
+            assert_eq!(event["elapsed_seconds"], elapsed / 1000, "{event}");
+            assert!(elapsed >= 3_600_000, "{event}");
+            for forbidden in ["stage", "target", "name", "stderr"] {
+                assert!(event.get(forbidden).is_none(), "{forbidden}: {event}");
+            }
+            // The generic rejection is unchanged and still there.
+            assert!(
+                lines
+                    .iter()
+                    .any(|event| event["event"] == "profile_tool_effect_rejected"
+                        && event["kind"] == "stage_run_ended"
+                        && event["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.contains("deadline_exceeded"))),
+                "{text}"
+            );
+            assert_eq!(bench.starts(UPPER), 0, "the refused call starts nothing");
+        }
+
+        /// Issue #1276: the same refusal again writes one more event, and its elapsed value never
+        /// falls, because the clock is monotonic at the latest value.
+        #[test]
+        fn a_second_call_past_the_deadline_reports_a_non_decreasing_elapsed() {
+            let bench = stage_bench();
+            let opening = bench.call(&bench.lower, "fast", "initial").unwrap();
+            assert_eq!(opening["status"], "not_ready", "{opening}");
+            let bytes = WorkspaceBytes::new(&bench.workspace);
+            let held = bench
+                .run
+                .open_ledger(super::super::now_ms(), &bytes)
+                .unwrap()
+                .0;
+            held.lock().unwrap().set_started_at_for_test(0);
+            let events = bench.marks.join("events.jsonl");
+            let mut context = bench.context();
+            context.eval_events_path = Some(events.clone());
+            let call = || {
+                bench
+                    .upper
+                    .execute(
+                        &json!({"mode": "fast", EXPECTED_REVISION_ARGUMENT: "initial"}),
+                        &context,
+                        &|| false,
+                    )
+                    .unwrap_err()
+            };
+            let _ = call();
+            let _ = call();
+            let text = std::fs::read_to_string(&events).unwrap_or_default();
+            let elapsed = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["event"] == "stage_deadline_exceeded")
+                .map(|event| event["elapsed_ms"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(elapsed.len(), 2, "{text}");
+            assert!(elapsed[1] >= elapsed[0], "{elapsed:?}");
         }
 
         /// Issue #976: a stage call under a run's wallet is a submission of its stage, and the
