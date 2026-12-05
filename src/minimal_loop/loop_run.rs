@@ -42,8 +42,8 @@ use super::post_write_completion::PostWriteCompletionTracker;
 use super::prompt::{ToolPromptMode, build_guided_request_messages};
 use super::reachability::RepairReachability;
 use super::repair_pressure::{
-    NO_PROGRESS_FEEDBACK_LIMIT, NO_PROGRESS_STAGNATION_REASON, PressureInputs, PressureLevel,
-    PressureState, PressureTerminalReason, READ_ONLY_STAGNATION_REASON, transition,
+    NO_PROGRESS_FEEDBACK_LIMIT, PressureInputs, PressureLevel, PressureState,
+    PressureTerminalReason, READ_ONLY_STAGNATION_REASON, transition,
 };
 use super::repair_progress::{RepairProgressVerdict, VerificationSignature};
 use super::requirement_plan::RequirementPlan;
@@ -80,6 +80,7 @@ mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
 mod stage_wall_clock;
+mod workspace_progress;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
 #[path = "loop_run/state.rs"]
@@ -560,6 +561,8 @@ fn run_session_planned(
     let mut post_write_completion_tracker = PostWriteCompletionTracker::default();
     let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
+    let mut workspace_progress =
+        workspace_progress::WorkspaceProgress::start(&config.workspace_root);
     let mut edit_anchor_recovery_state = EditAnchorRecoveryState::default();
     let mut route_unbound_recovery_state =
         super::route_unbound_recovery::RouteUnboundRecoveryState::default();
@@ -1743,6 +1746,7 @@ fn run_session_planned(
                     }
                     for path in registry.take_committed_paths() {
                         write_or_edit_seen = true;
+                        workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
                         if !changed_paths.contains(&path) {
                             changed_paths.push(path.clone());
@@ -1753,6 +1757,7 @@ fn run_session_planned(
                     }
                     if matches!(call.name.as_str(), "Write" | "Edit") {
                         write_or_edit_seen = true;
+                        workspace_progress.note_successful_write();
                         budget_observation.note_successful_write();
                         // Issue #1242: a new edit starts a fresh post-edit Bash
                         // failure count, so the wrap-up nudge can be given again.
@@ -2557,7 +2562,11 @@ fn run_session_planned(
         pressure_terminal_reason,
         Some(PressureTerminalReason::NoProgressRecorded)
     )
-    .then(|| NO_PROGRESS_STAGNATION_REASON.to_string());
+    .then(|| {
+        workspace_progress
+            .exhaustion_reason(&config.workspace_root)
+            .to_string()
+    });
     let reason = if !non_scaffold_missing.is_empty() {
         "artifact_follow_through_exhausted".to_string()
     } else if let Some(reason) = &capability_exhaustion_reason {

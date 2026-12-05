@@ -2380,64 +2380,82 @@ field() { printf '%s' "$request" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
         assert!(bench.tool.take_committed_paths().is_empty());
     }
 
+    /// The parent's dummy and the tool's declared variables are given to this test's own
+    /// child process through `Command`, so neither the parent nor the tool's own child ever
+    /// sees a value this test put in the shared process. The parent checks, while the child
+    /// holds, that the dummy did not reach it.
     #[test]
     fn the_process_gets_the_adopted_inputs_on_stdin_and_only_its_declared_env() {
-        // SAFETY: this name is used by this test alone.
-        unsafe { std::env::set_var("G3_UNIT_PARENT_SECRET", "dummy-parent-value") };
-        let script = format!(
-            "{}env > \"$MARKS/env\"\nprintf '%s' \"$request\" > \"$MARKS/request\"\n{}",
-            PRELUDE,
-            good_script().replace(PRELUDE, "")
-        );
-        let bench = bench_with(
-            &script,
-            Options {
-                env: vec![("TOOL_MODE", "unit")],
-                ..Options::default()
-            },
-        );
-        bench.call().unwrap();
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("G3_UNIT_PARENT_SECRET") };
-        let env = std::fs::read_to_string(bench.marks.join("env")).unwrap();
-        assert!(env.contains("TOOL_MODE=unit"), "{env}");
-        assert!(!env.contains("G3_UNIT_PARENT_SECRET"), "{env}");
-        assert!(!env.contains("dummy-parent-value"), "{env}");
-        let names = env
-            .lines()
-            .filter_map(|line| line.split('=').next())
-            .collect::<Vec<_>>();
-        for name in names {
-            assert!(
-                [
-                    "TOOL_MODE",
-                    "MARKS",
-                    "PATH_FOR_TEST",
-                    "PWD",
-                    "OLDPWD",
-                    "SHLVL",
-                    "_",
-                    "PATH",
-                    "__CF_USER_TEXT_ENCODING"
-                ]
-                .contains(&name),
-                "{name}"
-            );
-        }
-        let request: Value =
-            serde_json::from_str(&std::fs::read_to_string(bench.marks.join("request")).unwrap())
+        const TEST: &str = "tools::profile_tools::effects::tests::the_process_gets_the_adopted_inputs_on_stdin_and_only_its_declared_env";
+        const PARENT: (&str, &str) = ("G3_UNIT_PARENT_SECRET", "dummy-parent-value");
+        crate::cli_pack::tests::own_process::run_holding_with_env(
+            TEST,
+            || {
+                let script = format!(
+                    "{}env > \"$MARKS/env\"\nprintf '%s' \"$request\" > \"$MARKS/request\"\n{}",
+                    PRELUDE,
+                    good_script().replace(PRELUDE, "")
+                );
+                let bench = bench_with(
+                    &script,
+                    Options {
+                        env: vec![("TOOL_MODE", "unit")],
+                        ..Options::default()
+                    },
+                );
+                bench.call().unwrap();
+                let env = std::fs::read_to_string(bench.marks.join("env")).unwrap();
+                assert!(env.contains("TOOL_MODE=unit"), "{env}");
+                assert!(!env.contains("G3_UNIT_PARENT_SECRET"), "{env}");
+                assert!(!env.contains("dummy-parent-value"), "{env}");
+                let names = env
+                    .lines()
+                    .filter_map(|line| line.split('=').next())
+                    .collect::<Vec<_>>();
+                for name in names {
+                    assert!(
+                        [
+                            "TOOL_MODE",
+                            "MARKS",
+                            "PATH_FOR_TEST",
+                            "PWD",
+                            "OLDPWD",
+                            "SHLVL",
+                            "_",
+                            "PATH",
+                            "__CF_USER_TEXT_ENCODING"
+                        ]
+                        .contains(&name),
+                        "{name}"
+                    );
+                }
+                let request: Value = serde_json::from_str(
+                    &std::fs::read_to_string(bench.marks.join("request")).unwrap(),
+                )
                 .unwrap();
-        assert_eq!(request["protocol"], "profile-tool.request/v1");
-        assert_eq!(request["arguments"], json!({"mode": "fast"}));
-        assert_eq!(request["inputs"][0]["path"], INPUT);
-        assert_eq!(
-            request["inputs"][0]["bytes_base64"],
-            encode_base64(b"alpha\n")
-        );
-        assert_eq!(request["outputs"], json!(["artifact"]));
-        assert!(
-            request.to_string().find(OUTPUT).is_none(),
-            "the destination is hidden"
+                assert_eq!(request["protocol"], "profile-tool.request/v1");
+                assert_eq!(request["arguments"], json!({"mode": "fast"}));
+                assert_eq!(request["inputs"][0]["path"], INPUT);
+                assert_eq!(
+                    request["inputs"][0]["bytes_base64"],
+                    encode_base64(b"alpha\n")
+                );
+                assert_eq!(request["outputs"], json!(["artifact"]));
+                assert!(
+                    request.to_string().find(OUTPUT).is_none(),
+                    "the destination is hidden"
+                );
+                crate::cli_pack::tests::own_process::hold();
+            },
+            &[PARENT],
+            &[],
+            || {
+                assert_ne!(
+                    std::env::var_os(PARENT.0).as_deref(),
+                    Some(std::ffi::OsStr::new(PARENT.1)),
+                    "the parent process must not see the child's G3_UNIT_PARENT_SECRET"
+                );
+            },
         );
     }
 

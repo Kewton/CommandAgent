@@ -601,10 +601,11 @@ const FIXED_STRINGS: [&str; 10] = [
 ];
 
 /// The reasons the existing iteration-budget exit can choose from.
-const BUDGET_REASONS: [&str; 5] = [
+const BUDGET_REASONS: [&str; 6] = [
     "artifact_follow_through_exhausted",
     "model_stagnation:read_only_loop",
     "model_stagnation:no_progress_recorded",
+    "budget_exhausted:workspace_progress_recorded",
     "loop_progress_exhausted",
     "scaffold_artifact_follow_through_exhausted",
 ];

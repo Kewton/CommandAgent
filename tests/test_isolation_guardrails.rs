@@ -119,7 +119,6 @@ impl Rule {
 /// Per-file limits: the counts at the commit that added this test. Lower them;
 /// never raise them.
 const LIMITS: &[(&str, Rule, usize)] = &[
-    ("src/bounded_process.rs", Env, 7),
     ("src/cli_pack.rs", Env, 12),
     ("src/cli_pack.rs", FsCopy, 1),
     ("src/cli_panic_boundary.rs", PanicHook, 9),
@@ -276,10 +275,9 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     ("src/structured_budget/ledger.rs", FsCopy, 1),
     ("src/tools/path_guard.rs", ExecMode, 1),
     ("src/tools/profile_tools/commit.rs", ExecMode, 1),
-    ("src/tools/profile_tools/effects.rs", Env, 57),
+    ("src/tools/profile_tools/effects.rs", Env, 55),
     ("src/tools/profile_tools/effects.rs", FsCopy, 1),
     ("src/tools/profile_tools/effects.rs", ExecMode, 3),
-    ("src/tools/profile_tools/isolation.rs", Env, 2),
     ("src/tools/profile_tools/isolation.rs", ExecMode, 2),
     ("src/tui/boundary_shell/pack_catalog.rs", ExecMode, 1),
     ("src/tui/presentation.rs", TuiGlobal, 5),

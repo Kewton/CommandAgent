@@ -1408,5 +1408,22 @@ class CircleBandTests(unittest.TestCase):
             self.assertEqual(output.read_text(encoding="utf-8"), "frozen\n")
 
 
+class WorkspaceProgressExhaustionClassTests(unittest.TestCase):
+    def test_workspace_progress_exhaustion_has_its_own_stop_class(self) -> None:
+        reason = (
+            "budget_exhausted:workspace_progress_recorded: "
+            "objective: compile the project and fix the dependency"
+        )
+        self.assertEqual(
+            band.classify_stop({}, reason, "failed"),
+            "workspace_progress_exhausted",
+        )
+        # The old reason keeps its existing classification.
+        self.assertEqual(
+            band.classify_stop({}, "model_stagnation:no_progress_recorded", "failed"),
+            "no_progress",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

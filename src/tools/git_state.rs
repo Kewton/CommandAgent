@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -193,6 +194,144 @@ fn nonempty_error(output: &GitOutput) -> String {
     } else {
         crate::eval_events::body_snippet(message)
     }
+}
+
+/// One dirty or untracked entry as `git status` reports it, with a path
+/// normalized to the workspace root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceStatusEntry {
+    pub(crate) status: String,
+    pub(crate) path: String,
+}
+
+/// A bounded, workspace-relative view of a Git workspace's dirty and untracked
+/// entries. Issue #1264 uses it to tell whether a run changed the workspace.
+#[derive(Debug)]
+pub(crate) enum WorkspaceGitSnapshot {
+    Managed(Vec<WorkspaceStatusEntry>),
+    Unmanaged,
+    Unavailable,
+}
+
+/// `git status` writes to this many bytes at most. Beyond it the workspace is
+/// left uninspected rather than compared from a partial view.
+const STATUS_OUTPUT_BYTE_CAP: u64 = 8 * 1024 * 1024;
+const STATUS_ENTRY_CAP: usize = 100_000;
+
+/// Inspect `git status` without printing anything, aborting on a non-Git
+/// workspace, or blocking on a pipe. The child's stdout goes to a temporary
+/// file, so a status larger than the OS pipe capacity still finishes inside the
+/// 3-second bound instead of deadlocking the wait.
+pub(crate) fn workspace_git_snapshot(root: &Path) -> WorkspaceGitSnapshot {
+    let inside = match run_git(root, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(output) if output.success => output,
+        Ok(_) => return WorkspaceGitSnapshot::Unmanaged,
+        Err(_) => return WorkspaceGitSnapshot::Unavailable,
+    };
+    if inside.stdout.trim() != "true" {
+        return WorkspaceGitSnapshot::Unmanaged;
+    }
+    let top = match run_git(root, &["rev-parse", "--show-toplevel"]) {
+        Ok(output) if output.success => output.stdout.trim().to_string(),
+        _ => return WorkspaceGitSnapshot::Unavailable,
+    };
+    if top.is_empty() {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let top_path = PathBuf::from(top);
+    let top_absolute = top_path.canonicalize().unwrap_or(top_path);
+    let root_absolute = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let Ok(prefix) = root_absolute.strip_prefix(&top_absolute) else {
+        return WorkspaceGitSnapshot::Unavailable;
+    };
+    let prefix = prefix.to_path_buf();
+
+    let output_file = match tempfile::tempfile() {
+        Ok(file) => file,
+        Err(_) => return WorkspaceGitSnapshot::Unavailable,
+    };
+    let Ok(mut reader) = output_file.try_clone() else {
+        return WorkspaceGitSnapshot::Unavailable;
+    };
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args(["--no-optional-locks", "status", "--porcelain=v1", "-z"])
+        .args(["--untracked-files=all", "--"])
+        .arg(".")
+        .stdout(Stdio::from(output_file))
+        .stderr(Stdio::null());
+    let outcome = match bounded_process::run_with_timeout(&mut command, GIT_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(_) => return WorkspaceGitSnapshot::Unavailable,
+    };
+    if outcome.kind != BoundedProcessOutcomeKind::Exited || !outcome.success() {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    if reader.seek(SeekFrom::Start(0)).is_err() {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let oversized = match reader.metadata() {
+        Ok(meta) => meta.len() > STATUS_OUTPUT_BYTE_CAP,
+        Err(_) => true,
+    };
+    if oversized {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let mut bytes = Vec::new();
+    if reader
+        .take(STATUS_OUTPUT_BYTE_CAP + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > STATUS_OUTPUT_BYTE_CAP
+    {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+
+    let mut entries = Vec::new();
+    let mut tokens = text.split('\0');
+    while let Some(token) = tokens.next() {
+        if token.len() < 4 {
+            continue;
+        }
+        let (status, rest) = token.split_at(2);
+        let path = rest.strip_prefix(' ').unwrap_or(rest);
+        if status.contains('R') || status.contains('C') {
+            // Rename/copy entries carry a second NUL-terminated path.
+            tokens.next();
+        }
+        let Some(relative) = workspace_relative_path(path, &prefix) else {
+            continue;
+        };
+        entries.push(WorkspaceStatusEntry {
+            status: status.trim_end().to_string(),
+            path: relative,
+        });
+        if entries.len() > STATUS_ENTRY_CAP {
+            return WorkspaceGitSnapshot::Unavailable;
+        }
+    }
+    WorkspaceGitSnapshot::Managed(entries)
+}
+
+fn workspace_relative_path(path: &str, prefix: &Path) -> Option<String> {
+    let path = Path::new(path);
+    let relative = if prefix.as_os_str().is_empty() {
+        path
+    } else {
+        path.strip_prefix(prefix).ok()?
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 #[cfg(test)]
