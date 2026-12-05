@@ -1,6 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
@@ -881,13 +882,17 @@ impl LmStudioClient {
             };
             // A status is decided before any body is read, so for an SSE send it
             // is always pre-first-chunk: the batch set plus 524 may be retried,
-            // a 307/308 may not.
+            // a 307/308 may not. Issue #1251: the generic `openai-compatible`
+            // kind additionally retries the 520-524 reverse-proxy blips here,
+            // for a batch reply and a pre-first-chunk stream alike; the
+            // `lm-studio` kind keeps the set it had.
             let retryable_status = |status: u16| {
-                if stream.is_some() {
+                let known = if stream.is_some() {
                     is_retryable_stream_status(status)
                 } else {
                     is_retryable_status(status)
-                }
+                };
+                known || is_transient_proxy_status(self.kind, status)
             };
             let request = client.post(format!("{}{endpoint}", self.base_url));
             let (request, mut send) = match &budgeted {
@@ -1027,6 +1032,7 @@ impl LmStudioClient {
                     });
                 }
                 Ok(response) => {
+                    let status = response.status().as_u16();
                     eval_events::emit(
                         self.eval_path(),
                         json!({
@@ -1034,12 +1040,23 @@ impl LmStudioClient {
                             "provider": self.kind.label(),
                             "model": model,
                             "api": api,
-                            "status": response.status().as_u16(),
+                            "status": status,
                             "error_kind": "http_status",
                             "attempt": attempt + 1,
                             "retryable": true,
                         }),
                     );
+                    // Issue #1251: a transient reverse-proxy status waits a
+                    // fixed second before the next POST; every other retryable
+                    // status keeps its immediate retry. The sleep is created
+                    // inside the call's own runtime and raced against the
+                    // cancel, so a cancel (or the call's deadline, which sets
+                    // it) stops the wait at once and the retry does not go out.
+                    if is_transient_proxy_status(self.kind, status) {
+                        call.run(async {
+                            tokio::time::sleep(TRANSIENT_PROXY_RETRY_BACKOFF).await
+                        })?;
+                    }
                 }
                 Err(error) if attempt == self.retries => {
                     eval_events::emit(
@@ -1416,6 +1433,21 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
+/// Issue #1251: the Cloudflare / RunPod reverse-proxy transient statuses the
+/// generic `openai-compatible` kind retries even where the shared set does not.
+/// A `520`-`524` arrives at the status-header stage, before any body or chunk,
+/// so it is a blip a bounded retry recovers from without discarding the turn.
+/// They are added for the `openai-compatible` kind only; the `lm-studio` kind
+/// keeps exactly the set it had, and a client error (`400`, `401`, `403`,
+/// `404`, `422`) is never in this set.
+fn is_transient_proxy_status(kind: CompatibleKind, status: u16) -> bool {
+    kind == CompatibleKind::Generic && matches!(status, 520..=524)
+}
+
+/// Issue #1251: the fixed wait before a `520`-`524` retry. No new flag or config
+/// key carries it; the retry count stays `--chat-retries`.
+const TRANSIENT_PROXY_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Issue #1142: a pre-first-chunk status an SSE send may retry. It is the batch
 /// set plus 524, the idle proxy timeout the SSE transport exists to avoid; a
 /// 307/308 is never retried (it is terminal, and never followed).
@@ -1727,6 +1759,35 @@ mod tests {
         assert!(evidence.contains("<redacted>"), "{evidence}");
         assert!(!evidence.contains(secret), "{evidence}");
         assert!(!debug.contains(secret), "{debug}");
+    }
+
+    /// Issue #1251: a `520`-`524` is transient for the generic
+    /// `openai-compatible` kind only. The shared set keeps the statuses it had,
+    /// and a client error is in neither.
+    #[test]
+    fn the_transient_proxy_band_is_generic_only_and_excludes_client_errors() {
+        for status in 520..=524_u16 {
+            assert!(
+                is_transient_proxy_status(CompatibleKind::Generic, status),
+                "openai-compatible must retry HTTP {status}"
+            );
+            assert!(
+                !is_transient_proxy_status(CompatibleKind::LmStudio, status),
+                "lm-studio keeps its status set: HTTP {status}"
+            );
+            assert!(!is_retryable_status(status), "the shared set is unchanged");
+        }
+        for status in [400_u16, 401, 403, 404, 422] {
+            assert!(
+                !is_transient_proxy_status(CompatibleKind::Generic, status),
+                "a client error must never be retried: HTTP {status}"
+            );
+        }
+        // The statuses the shared set already carried keep their meaning, and a
+        // 500 stays as it was (never added by this change).
+        for status in [429_u16, 500, 502, 503, 504] {
+            assert!(is_retryable_status(status), "HTTP {status}");
+        }
     }
 }
 
