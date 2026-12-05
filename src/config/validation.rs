@@ -53,41 +53,39 @@ pub(super) fn validate_config_files(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Registers the redaction values a `--extension-root` flag overrides, the way
-/// `parse_config_file_if_present` registered them before Issue #1219: a file
-/// that does not parse, or holds any invalid top-level value, is abandoned as a
-/// whole and the next layer is still read. So a broken file never registers a
-/// value develop left plain, and a lower layer's `${ENV}` is still registered.
-/// Nothing here can fail; a flagged run must not stop on a broken value.
+/// Registers the redaction values a `--extension-root` flag overrides, using
+/// develop's own per-file parse so the traversal is identical: it skips empty
+/// and comment-only lines, opens and validates sections, defers an unselected
+/// preset's expansions, and registers each top-level value's `${ENV}` as it
+/// reads. A file it rejects is dropped and the next layer read; the walk stops
+/// at the first accepted file that declares `extension_root`, exactly where
+/// develop's `configured_extension_root` stopped. Nothing here can fail.
 pub(super) fn register_top_level_values(root: &Path) {
     for path in config_paths(root) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if text.parse::<toml::Table>().is_err() {
+        if super::parse_config_file(&path, &text, None).is_err() {
             continue;
         }
-        let mut top_level = true;
-        for (index, raw_line) in text.lines().enumerate() {
-            if super::toml_comment::reject_uninterpretable(&path, index + 1, raw_line).is_err() {
-                break;
-            }
-            let line = strip_toml_comment(raw_line).trim();
-            if line.starts_with('[') {
-                top_level = false;
-                continue;
-            }
-            if !top_level {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                break;
-            };
-            if super::parse_top_level_key(&path, index + 1, key.trim(), value.trim()).is_err() {
-                break;
-            }
+        if declares_extension_root(&text) {
+            break;
         }
     }
+}
+
+/// Whether `text` sets `extension_root` at the top level. The caller has
+/// already accepted the whole file, so a top-level line with this key is the
+/// value develop stored and stopped at.
+fn declares_extension_root(text: &str) -> bool {
+    text.lines()
+        .map(strip_toml_comment)
+        .map(str::trim)
+        .take_while(|line| !line.starts_with('['))
+        .any(|line| {
+            line.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "extension_root")
+        })
 }
 
 /// One-line location of a TOML syntax error: the file and the 1-based line,

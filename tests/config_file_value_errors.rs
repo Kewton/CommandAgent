@@ -834,6 +834,85 @@ fn every_value_develop_redacted_is_still_redacted_for_each_key_layer_and_flag() 
 }
 
 #[test]
+fn flagged_read_skips_headers_and_blank_lines_before_a_lower_expansion() {
+    let redacted = commandagent::sensitive_data::REDACTED;
+    let env_value = "SYNTHETIC_HEADER_BEFORE_EXPANSION";
+    let env = [(LOWER_SECRET_ENV, env_value)];
+    let prompt = format!("echo {env_value}");
+    let flag_root = "flag-root";
+    // Workspace pins all six keys and holds an integer extension_root, so
+    // develop abandons it at that value and reads `home` next. The header
+    // comment and blank line before the home value must not stop the walk.
+    let workspace = "extension_root = 12345\nnarration = \"quiet\"\nfooter = \"off\"\n\
+                     stream = \"off\"\nprompt_layout = \"stable\"\nplan_preset = \"none\"\n";
+    let reference = format!(
+        "# header comment before the value\n\nextension_root = \"${{{LOWER_SECRET_ENV}}}\"\n"
+    );
+
+    let body = run_and_capture_provider_body_in(
+        |root| {
+            fs::create_dir_all(root.join("work").join(flag_root)).unwrap();
+            fs::create_dir_all(root.join("work").join(env_value)).unwrap();
+        },
+        &[
+            ("work/.commandagent/config.toml", workspace),
+            ("home/.commandagent/config.toml", &reference),
+        ],
+        &["--extension-root", flag_root],
+        &prompt,
+        &env,
+    );
+    assert!(
+        !body.contains(env_value) && body.contains(redacted),
+        "a header or blank line before the home expansion must not stop the walk:\n{body}"
+    );
+}
+
+#[test]
+fn flagged_first_accepted_root_stops_before_registering_lower_expansions() {
+    let env_value = "SYNTHETIC_UNUSED_LOWER_LAYER";
+    let env = [(LOWER_SECRET_ENV, env_value)];
+    let prompt = format!("echo {env_value}");
+    let flag_root = "flag-root";
+    // The workspace states all six settings, so develop accepts it, finds its
+    // extension_root, and stops before reading `home`. The home expansion is
+    // therefore never registered, and the flagged body equals the baseline.
+    let workspace = "extension_root = \"ext\"\nnarration = \"quiet\"\nfooter = \"off\"\n\
+                     stream = \"off\"\nprompt_layout = \"stable\"\nplan_preset = \"none\"\n";
+    let home = format!("extension_root = \"${{{LOWER_SECRET_ENV}}}\"\n");
+    let prepare = |root: &Path| {
+        fs::create_dir_all(root.join("work").join(flag_root)).unwrap();
+        fs::create_dir_all(root.join("work").join(env_value)).unwrap();
+    };
+
+    let baseline = run_and_capture_provider_body_in(
+        prepare,
+        &[("work/.commandagent/config.toml", workspace)],
+        &["--extension-root", flag_root],
+        &prompt,
+        &env,
+    );
+    assert!(
+        baseline.contains(env_value),
+        "the baseline body must keep the unused value plain:\n{baseline}"
+    );
+    let layered = run_and_capture_provider_body_in(
+        prepare,
+        &[
+            ("work/.commandagent/config.toml", workspace),
+            ("home/.commandagent/config.toml", &home),
+        ],
+        &["--extension-root", flag_root],
+        &prompt,
+        &env,
+    );
+    assert_eq!(
+        layered, baseline,
+        "an accepted workspace root must stop the walk before an unused home expansion"
+    );
+}
+
+#[test]
 fn layer_no_reader_opens_is_not_registered_for_redaction() {
     let prompt_arg = format!("echo {LOWER_SECRET_VALUE}");
     let env = [(LOWER_SECRET_ENV, LOWER_SECRET_VALUE)];
