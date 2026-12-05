@@ -1,0 +1,72 @@
+# compaction-actual-tokens
+
+Synthetic corpus for Issue #1275: compaction anchored on the provider's own
+prompt-token count, with a two-stage hysteresis that keeps the prompt prefix
+cache intact. It is not a bench measurement and contains no task text, model
+output, generated code, or run record from any bench or smoke run.
+
+## Origin
+
+Every row in `fixtures/events.jsonl` is a hand-written record of the behavior
+`tests/compaction_actual_tokens.rs` and the leaf unit tests in
+`src/minimal_loop/compact/budget_tracker.rs` and
+`src/sensitive_data/fixed_identifiers.rs` require. The numbers are the values
+those tests observe from a scripted mock `ChatClient` in a temporary workspace;
+no model, key, or provider is used. The first row records one measured run: a
+session seeded with four prior `Write` call runs, a budget 300 tokens above the
+fixed overhead, and a first reply reporting a count well above the budget.
+
+## What the rows pin
+
+- `actual-usage-triggers-and-recalibrates`: a reported count at or above
+  `context_budget` triggers compaction even when the message text is far below
+  `context_budget * 4`. The event names `actual_usage`. The next turn does not
+  re-trigger on the stale anchor, and the requests after the pass are each the
+  prior request plus new messages (append-only), never a rewrite.
+- `stage-one-clears-reasoning-without-removing-groups`: when clearing the stale
+  plain `reasoning.text` carries already brings the projection under budget,
+  `removed_groups` is 0 and every tool-call group survives.
+- `encrypted-reasoning-skips-stage-one`: a `reasoning.encrypted` block disables
+  the whole sweep, so `compacted_blocks` is 0 and only group removal runs.
+- `overhead-at-budget-keeps-character-behaviour`: when the fixed overhead
+  (tool schemas plus the system prompt) reaches the budget, the token trigger is
+  off and no `compaction_applied` is written; the run behaves as before.
+- `character-rule-still-fires-when-usage-under-reports`: a provider that reports
+  a low or absent count still compacts when the character total crosses
+  `context_budget * 4`, and the event names `character_budget`.
+- `over-budget-event-keeps-its-meaning`: `compaction_over_budget` keeps its three
+  keys and its meaning; a token overage with nothing removable is reported by
+  `compaction_applied` with `over_budget: true`.
+- `trigger-basis-words`: `trigger_basis` is one of three closed words.
+- `fallback-after-transient-feedback-pop-and-reset`: the projection is the anchor
+  plus the signed change since the anchored request, so a fresh retry, a stage
+  reset, a popped reply, and the XML fallback never drift it.
+
+## Event contract
+
+`compaction_applied` is emitted only when the fixed overhead is below
+`context_budget` and either a pass removed something or the token projection is
+still at or above the budget. Its root keys are numbers, booleans, and one closed
+word:
+
+| Key | Value |
+|---|---|
+| `trigger_basis` | `actual_usage`, `fallback_estimate`, or `character_budget` |
+| `projected_prompt_tokens` | the projection that decided the pass |
+| `projected_after_tokens` | the projection after the pass |
+| `context_budget` | the configured budget |
+| `low_watermark_tokens` | the Stage 2 target |
+| `compacted_blocks` | stale reasoning blocks cleared whole |
+| `removed_groups` | whole call-and-output runs removed |
+| `over_budget` | `true` when the projection is still at or above the budget |
+
+The event name and the three words are fixed identifiers; the eight keys are
+per-event schema keys, registered for this record's root only. The event carries
+no command, path, content, model text, tool output, or secret.
+
+## Limits of meaning
+
+A `compaction_applied` event means only that a pass ran or that it could not get
+under budget; it is not verification, acceptance, or evidence that the request
+fit. The projection is an estimate anchored on one reported count, not the
+provider's measurement of the next turn.

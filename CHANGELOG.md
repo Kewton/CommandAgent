@@ -10,6 +10,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The minimal loop now triggers context compaction from the provider's own
+  reported input tokens (`prompt_tokens` / `prompt_eval_count`) instead of only
+  from the visible character count. When a provider reports a count at or above
+  `context_budget`, compaction clears stale reasoning first and removes older
+  call-and-output runs only when the projected count is still over budget, down
+  to a low watermark (the larger of 75% of the budget and the midpoint above the
+  fixed tool-and-system overhead). The previous character rule stays as a second
+  trigger, so under-reporting or silent providers are never compacted later than
+  before, and a fixed overhead that reaches the budget keeps the previous
+  behavior. Each such pass records one additive `compaction_applied` event with
+  `trigger_basis` and host-measured numbers; `compaction_over_budget` keeps its
+  meaning and keys. (#1275)
 - When the run-wide G4 `StageLedger` deadline refuses a stage call, the run now
   writes one dedicated `stage_deadline_exceeded` event with the host-measured
   `elapsed_ms`, `elapsed_seconds`, `deadline_seconds`, and

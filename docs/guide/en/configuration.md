@@ -43,6 +43,21 @@ one output budget.
 `plan_preset` is normally `none`; explicit `data` plus `fix` or `investigate`
 can compute `profile` before the planner-model default is applied.
 
+`context_budget` measures the provider's reported input tokens for the next turn
+(its prompt-token count), not only the characters of the visible history. When a
+provider reports a count at or above `context_budget`, the minimal loop compacts
+before the next request: it first clears stale reasoning whole, and only removes
+older call-and-output runs when the projected count is still at or above the
+budget, down to a low watermark that is the larger of 75% of the budget and the
+midpoint between the fixed overhead (tool schemas plus the system prompt) and
+the budget. The previous character rule (`context_budget * 4` over the visible
+text) stays as a second trigger, so a provider that reports nothing or
+under-reports is never compacted later than before, and when the fixed overhead
+alone reaches the budget the loop keeps its previous behavior. Every compaction
+that the token trigger runs records one `compaction_applied` event with
+`trigger_basis` (`actual_usage`, `fallback_estimate`, or `character_budget`) and
+host-measured numbers; `compaction_over_budget` keeps its meaning and keys.
+
 ## Configuration search paths
 
 The active workspace is the canonical `--cwd` path, or the canonical process

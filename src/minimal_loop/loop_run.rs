@@ -28,7 +28,10 @@ use crate::tui::status::UiStatus;
 use crate::tui::{InteractionUi, NOOP_UI};
 
 use super::build_verifier::{BuildVerifierLifecycleObservation, BuildVerifierStatus};
-use super::compact::compact_and_record;
+use super::compact::{
+    CompactionBudgetTracker, CompactionRequest, compact_and_record, compact_session,
+    estimate_tokens, estimate_tools_tokens,
+};
 use super::completion::{CompletionContract, target_implementation_files};
 use super::completion_obligation_review::CompletionObligationReview;
 use super::dependency_setup::{self, NodeDependencySetupAuthority, NodeDependencySetupStatus};
@@ -567,6 +570,8 @@ fn run_session_planned(
     let mut route_unbound_recovery_state =
         super::route_unbound_recovery::RouteUnboundRecoveryState::default();
     let mut malformed_native_tool_feedbacks = 0usize;
+    // Issue #1275: the actual-token-anchored compaction tracker for this session.
+    let mut compaction_tracker = CompactionBudgetTracker::new(config.context_budget);
     let mut output_limit =
         output_limit_feedback::OutputLimitFeedback::new(config.eval_events_path.as_deref());
     let step_capability_gate = StepCapabilityGate::from_prompt(user_prompt, &options);
@@ -689,7 +694,6 @@ fn run_session_planned(
                 config.max_iterations,
             );
         }
-        compact_and_record(&mut session.messages, config);
         let specs = registry.specs().to_vec();
         let request_tools = if native_tools_enabled {
             specs.clone()
@@ -705,6 +709,33 @@ fn run_session_planned(
                 .filter(|_| !empty_fresh_retry_active),
         );
         let request_feedback = output_limit.compose(request_feedback);
+        if empty_fresh_retry_active {
+            // A fresh retry sends a single user message, so its request is not the
+            // session history; only the character rule applies, exactly as before.
+            compact_and_record(&mut session.messages, config);
+        } else {
+            compact_session(
+                &mut session.messages,
+                &CompactionRequest {
+                    config,
+                    specs: &specs,
+                    root: &config.workspace_root,
+                    guidance: options.prompt_guidance(profile_guidance.as_deref()),
+                    mode: if native_tools_enabled {
+                        ToolPromptMode::Native
+                    } else {
+                        ToolPromptMode::XmlFallback
+                    },
+                    tools_tokens: estimate_tools_tokens(&specs, native_tools_enabled),
+                    feedback: request_feedback.as_deref(),
+                },
+                &mut compaction_tracker,
+            );
+        }
+        let request_estimate = compaction_tracker.request_estimate(
+            &session.messages,
+            estimate_tokens(request_feedback.as_deref().unwrap_or("")),
+        );
         let fresh_retry_messages;
         let mut request_messages = if empty_fresh_retry_active {
             empty_fresh_retry_pending = false;
@@ -906,6 +937,11 @@ fn run_session_planned(
                 return Err(err);
             }
         };
+        if !empty_fresh_retry_active {
+            // A fresh retry sends a single user message, so its reported usage
+            // must not become the anchor for the full session history.
+            compaction_tracker.observe_reply(reply.prompt_tokens, request_estimate);
+        }
         let plan_only_turn = plan.capture_reply(&mut reply);
         if config.tool_protocol == Some(crate::config::ToolProtocol::Text) {
             match super::tool_protocol::normalize_text_reply(&mut reply, &specs) {
@@ -2056,6 +2092,8 @@ fn run_session_planned(
             pending_feedback = None;
             empty_feedbacks = 0;
             empty_fresh_retry_pending = false;
+            // Issue #1275: the reset replaces the history, so the token anchor is gone too.
+            compaction_tracker.reset();
         }
         if let Some((feedback, exhausted, no_write_attempts, selected_targets, selection_reason)) =
             write_required_rejection
