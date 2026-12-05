@@ -457,6 +457,86 @@ fn under_budget_run_is_never_compacted() {
     assert!(first_prefix_matches(&run.requests[1], &run.requests[0]));
 }
 
+// B3: after a large over-report, a reply with no count drops the anchor, so the
+// next turn falls back to the estimate instead of firing on the stale value.
+#[test]
+fn a_large_over_report_then_no_count_does_not_keep_firing() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = (fixed_overhead(dir.path()) as usize) + 1_000;
+    // Turn 1 reports far over the budget (one pass). Turn 2 reports nothing; turn 3
+    // also reports nothing. With the anchor dropped, the estimate (small) does not
+    // fire, so exactly one pass runs.
+    let steps = vec![
+        Step::Write {
+            call_id: "a".to_string(),
+            path: "a.txt".to_string(),
+            content: "ok\n".to_string(),
+            prompt_tokens: Some((budget * 4) as u64),
+        },
+        write_call("b"),
+        write_call("c"),
+        Step::Text("done".to_string(), None),
+    ];
+    let run = run(steps, budget, "Write files and report.");
+    run.expect_complete();
+    assert_eq!(
+        run.applied().len(),
+        1,
+        "a missing count drops the stale anchor: {:?}",
+        run.events
+    );
+}
+
+// B3: an under-report followed by no count also drops the anchor.
+#[test]
+fn an_under_report_then_no_count_drops_the_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = (fixed_overhead(dir.path()) as usize) + 1_000;
+    let steps = vec![
+        // A low report first, then two turns that report nothing.
+        Step::Write {
+            call_id: "a".to_string(),
+            path: "a.txt".to_string(),
+            content: "ok\n".to_string(),
+            prompt_tokens: Some(10),
+        },
+        write_call("b"),
+        write_call("c"),
+        Step::Text("done".to_string(), None),
+    ];
+    let run = run(steps, budget, "Write files and report.");
+    run.expect_complete();
+    assert!(
+        run.applied().is_empty(),
+        "no pass without an over-budget estimate: {:?}",
+        run.events
+    );
+}
+
+// A pinned user message that alone exceeds the budget reports over_budget with no
+// removal, at the wiring level.
+#[test]
+fn a_pinned_user_over_budget_reports_over_budget_without_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = (fixed_overhead(dir.path()) as usize) + 100;
+    // Seed a single oversized user message over the budget; nothing else is
+    // removable, so the token pass reports over_budget and removes nothing.
+    let mut session = SessionSnapshot::new();
+    session
+        .messages
+        .push(ConversationMessage::user("x".repeat(40_000)));
+    let steps = vec![
+        Step::Text("done".to_string(), Some((budget * 3) as u64)),
+        Step::Text("done again".to_string(), Some((budget * 3) as u64)),
+    ];
+    let run = run_seeded(steps, budget, "report", session);
+    run.expect_complete();
+    let applied = run.applied();
+    assert!(!applied.is_empty(), "the over-budget user fires a pass");
+    assert_eq!(applied[0]["removed_groups"], 0, "nothing removable is left");
+    assert_eq!(applied[0]["over_budget"], true);
+}
+
 // Criterion 5: the new event survives the strict scrub only in its own record,
 // and its name and enum words are fixed identifiers.
 #[test]

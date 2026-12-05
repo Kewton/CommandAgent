@@ -50,13 +50,20 @@ before the next request: it first clears stale reasoning whole, and only removes
 older call-and-output runs when the projected count is still at or above the
 budget, down to a low watermark that is the larger of 75% of the budget and the
 midpoint between the fixed overhead (tool schemas plus the system prompt) and
-the budget. The previous character rule (`context_budget * 4` over the visible
-text) stays as a second trigger, so a provider that reports nothing or
-under-reports is never compacted later than before, and when the fixed overhead
-alone reaches the budget the loop keeps its previous behavior. Every compaction
-that the token trigger runs records one `compaction_applied` event with
-`trigger_basis` (`actual_usage`, `fallback_estimate`, or `character_budget`) and
-host-measured numbers; `compaction_over_budget` keeps its meaning and keys.
+the budget. It never removes the head system prompt, the latest user message,
+or the most recent call-and-output run, and it removes protected evidence (recent
+tool reads and errors) only when doing so can bring the projected count below the
+budget; otherwise the evidence stays and the overage is reported. The previous
+character rule (`context_budget * 4` over the visible text) stays as a second
+trigger, so a provider that reports nothing or under-reports is never compacted
+later than before (and a character overage that cannot be removed prints the same
+warning as before); when the fixed overhead alone reaches the budget the loop
+keeps its previous behavior. A reply whose prompt-token count is absent or zero
+drops the anchor, so the next turn falls back to the estimate instead of firing
+on a stale count. Every compaction that the token trigger runs records one
+`compaction_applied` event with `trigger_basis` (`actual_usage`,
+`fallback_estimate`, or `character_budget`) and host-measured numbers;
+`compaction_over_budget` keeps its meaning and keys.
 
 ## Configuration search paths
 

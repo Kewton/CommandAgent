@@ -183,12 +183,20 @@ impl CompactionBudgetTracker {
     /// Record a reply's provider-reported prompt count together with the estimate
     /// of the request that produced it. The anchor and that estimate move
     /// together so the projection is the reported count plus the signed change
-    /// since the anchored request. A provider that reports nothing leaves both as
-    /// they were, so a later turn's projection still subtracts what was removed.
+    /// since the anchored request.
+    ///
+    /// A missing (absent) or zero count **drops** the anchor, so the next turn
+    /// falls back to the estimate. Keeping a stale pre-compaction count here would
+    /// keep firing compaction after the provider stops reporting it, so a reply
+    /// with no usable count always starts over from the estimate (Issue #1275 r1
+    /// B3).
     pub fn observe_reply(&mut self, prompt_tokens: Option<u64>, request_estimate: u64) {
-        if let Some(tokens) = prompt_tokens.filter(|tokens| *tokens > 0) {
-            self.anchor = Some(tokens);
-            self.anchored_request_estimate = Some(request_estimate);
+        match prompt_tokens.filter(|tokens| *tokens > 0) {
+            Some(tokens) => {
+                self.anchor = Some(tokens);
+                self.anchored_request_estimate = Some(request_estimate);
+            }
+            None => self.reset(),
         }
     }
 
@@ -380,10 +388,11 @@ pub fn compact_for_request(
             break;
         }
         // Purely token-driven removal (characters already fit) never removes the
-        // latest call-and-output run, and keeps protected evidence unless the
-        // projection is still at or above the budget.
+        // latest call-and-output run. Protected evidence is removed only if doing so
+        // can bring the projection below the budget; otherwise it is left in place
+        // and the overage is reported (Issue #1275 r1 B1).
         let pure_token = !need_chars;
-        let Some(group) = select_group(messages, pure_token, projection, budget_tokens) else {
+        let Some(group) = select_group(messages, pure_token, budget_tokens, next, tracker) else {
             break;
         };
         let removed_tokens = group_tokens(messages, &group);
@@ -398,6 +407,15 @@ pub fn compact_for_request(
     }
 
     let over_budget = total > approx_chars;
+    if over_budget {
+        // Same warning `develop` prints, so the character overage is never sent
+        // silently on the token path either.
+        eprintln!(
+            "warning: conversation history is over its compaction budget: {total} characters > \
+             {approx_chars} (context budget {budget} tokens); no removable group is left, \
+             so the request is sent as it is"
+        );
+    }
     let projected_after = tracker.projection(next_estimate(messages));
     let low_watermark = tracker.low_watermark();
     let emit = removed_groups > 0 || compacted_blocks > 0 || projected_after >= budget_tokens;
@@ -428,15 +446,25 @@ fn group_tokens(messages: &[ConversationMessage], group: &Range<usize>) -> u64 {
     })
 }
 
-/// The group the pass removes next. The character-driven path is the same pick as
-/// `develop`; the token-only path additionally never removes the latest
-/// call-and-output run and only removes protected evidence while the projection is
-/// still at or above the budget.
+/// The group the pass removes next (Issue #1275, r1 B1).
+///
+/// Neither path removes the first message (the head system prompt, `group.start >=
+/// 1`) or a group holding the latest user message (pinned). The character-driven
+/// path is the same pick as `develop`: it removes unprotected history first and,
+/// when nothing unprotected is left, removes protected history too so the
+/// character budget is served.
+///
+/// The token-only path (characters already fit) also never removes the latest
+/// call-and-output run. It removes protected evidence only when that is the only
+/// way to serve the token budget: if removing every removable protected group
+/// would bring the projection below `budget_tokens`, it removes one of them;
+/// otherwise it removes no protected group and the caller reports `over_budget`.
 fn select_group(
     messages: &[ConversationMessage],
     pure_token: bool,
-    projection: u64,
     budget_tokens: u64,
+    next: u64,
+    tracker: &CompactionBudgetTracker,
 ) -> Option<Range<usize>> {
     let protected = protected_indices(messages);
     let pinned = pinned_indices(messages);
@@ -451,19 +479,40 @@ fn select_group(
         None
     };
     let allowed = |group: &Range<usize>| !(pure_token && Some(group.start) == latest_run_start);
+
     if messages.len() > 4 {
-        groups
+        // Unprotected history first, exactly as `develop`.
+        if let Some(group) = groups
             .iter()
             .find(|group| group.start >= 1 && !group_holds(group, &protected) && allowed(group))
-            .or_else(|| {
-                if pure_token && projection < budget_tokens {
-                    return None;
-                }
-                groups.iter().find(|group| {
-                    group.start >= 1 && !group_holds(group, &pinned) && allowed(group)
-                })
-            })
-            .cloned()
+        {
+            return Some(group.clone());
+        }
+        // Only protected history is left.
+        if !pure_token {
+            return groups
+                .iter()
+                .find(|group| group.start >= 1 && !group_holds(group, &pinned) && allowed(group))
+                .cloned();
+        }
+        // Token-only removal of protected evidence is allowed only while the
+        // projection is still at or above the budget and removing that evidence can
+        // actually bring it below the budget. Once under budget it is left in place
+        // even if the low watermark has not been reached.
+        if tracker.projection(next) < budget_tokens {
+            return None;
+        }
+        let removable: Vec<&Range<usize>> = groups
+            .iter()
+            .filter(|group| group.start >= 1 && !group_holds(group, &pinned) && allowed(group))
+            .collect();
+        let removable_tokens = removable.iter().fold(0u64, |total, group| {
+            total.saturating_add(group_tokens(messages, group))
+        });
+        if tracker.projection(next.saturating_sub(removable_tokens)) < budget_tokens {
+            return removable.first().map(|group| (*group).clone());
+        }
+        None
     } else {
         groups
             .iter()
@@ -530,6 +579,34 @@ mod tests {
         }
         messages.push(ConversationMessage::user("latest user"));
         messages
+    }
+
+    /// A one-call pair for tool `name` (e.g. `Read`, which compaction protects as
+    /// evidence) whose output is `output_chars` of text.
+    fn tool_pair(id: &str, name: &str, output_chars: usize) -> [ConversationMessage; 2] {
+        [
+            ConversationMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: serde_json::json!({"path": format!("{id}.txt")}),
+                }],
+            ),
+            ConversationMessage::tool_result(name, Some(id), "o".repeat(output_chars)),
+        ]
+    }
+
+    fn with_anchor(
+        messages: &[ConversationMessage],
+        budget: usize,
+        overhead: u64,
+        reported: u64,
+    ) -> CompactionBudgetTracker {
+        let mut tracker = CompactionBudgetTracker::new(budget);
+        tracker.set_overhead_tokens(overhead);
+        tracker.observe_reply(Some(reported), tracker.request_estimate(messages, 0));
+        tracker
     }
 
     /// Stage 1 alone brings the projection under budget, so no group is removed:
@@ -627,21 +704,327 @@ mod tests {
         );
     }
 
-    /// A budget below the fixed overhead turns the token trigger off and reproduces
-    /// `compact_if_needed_for` exactly.
+    /// A budget at or below the fixed overhead turns the token trigger off and
+    /// reproduces `compact_if_needed_for` byte for byte, over history that actually
+    /// compacts: the remaining characters, the cleared-block count, and the message
+    /// list all match the character path on the same input.
     #[test]
     fn overhead_at_or_above_budget_is_the_character_path() {
-        let mut messages = history(&[("a", 400), ("b", 400)], 200);
+        // The visible text crosses `budget * 4`, so the character rule removes
+        // groups; the token tracker is off because the overhead reaches the budget.
+        let mut messages = history(&[("a", 2_000), ("b", 2_000), ("c", 2_000)], 2_000);
         let budget = 1_000usize;
         let mut tracker = CompactionBudgetTracker::new(budget);
         tracker.set_overhead_tokens(budget as u64);
         assert!(!tracker.token_trigger_enabled());
-        tracker.observe_reply(Some(5_000), 5_000);
+        tracker.observe_reply(Some(50_000), tracker.request_estimate(&messages, 0));
+        let mut expected_messages = messages.clone();
+        let expected = super::super::compact_if_needed_for(&mut expected_messages, budget, true);
         let (outcome, applied) = compact_for_request(&mut messages, true, 0, &mut tracker);
-        let expected = super::super::compact_if_needed_for(&mut messages.clone(), budget, true);
         assert!(applied.is_none(), "the token path is off");
         assert_eq!(outcome.remaining_chars, expected.remaining_chars);
         assert_eq!(outcome.compacted_blocks, expected.compacted_blocks);
+        assert_eq!(outcome.over_budget, expected.over_budget);
+        assert_eq!(messages, expected_messages, "the message list is unchanged");
+    }
+
+    /// B1: a token overage whose removable protected evidence *cannot* bring the
+    /// projection under budget removes nothing and reports `over_budget`. The
+    /// characters fit, so this is the pure token path, and every group is protected
+    /// `Read` evidence (no unprotected group to remove first).
+    #[test]
+    fn token_overage_keeps_protected_evidence_when_it_cannot_get_under_budget() {
+        // budget 1000, overhead 200, reported 1500. Two small `Read` pairs are the
+        // only removable groups; removing both still leaves the projection above 1000.
+        let mut messages = vec![ConversationMessage::system("system")];
+        messages.extend(tool_pair("read-1", "Read", 400));
+        messages.extend(tool_pair("read-2", "Read", 400));
+        messages.push(ConversationMessage::user("latest user"));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 200, 1_500);
+        let (outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("an over-budget projection applies compaction");
+        assert_eq!(
+            applied.removed_groups, 0,
+            "protected evidence that cannot get under budget is kept: {applied:?}"
+        );
+        assert!(applied.over_budget, "the token overage is reported");
+        assert!(
+            !outcome.over_budget,
+            "the characters fit; only the tokens are over"
+        );
+        // Both `Read` groups survive.
+        for id in ["read-1", "read-2"] {
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message.tool_calls.iter().any(|call| call.id == id)),
+                "{id} stays"
+            );
+        }
+    }
+
+    /// B1: a token overage whose removable protected evidence *can* bring the
+    /// projection under budget removes it, whole, sparing the latest run.
+    #[test]
+    fn token_overage_removes_protected_evidence_when_it_can_get_under_budget() {
+        // budget 1000, overhead 200, reported 1300. Two larger `Read` pairs carry
+        // enough to bring the projection under 1000, so they are removed. The
+        // characters still fit (the raw bytes stay below budget * 4).
+        let mut messages = vec![ConversationMessage::system("system")];
+        messages.extend(tool_pair("read-1", "Read", 1_600));
+        messages.extend(tool_pair("read-2", "Read", 1_600));
+        messages.push(ConversationMessage::user("latest user"));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 200, 1_300);
+        let (outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("compaction applies");
+        assert!(
+            applied.removed_groups >= 1,
+            "protected evidence that can get under budget is removed: {applied:?}"
+        );
+        assert!(!applied.over_budget, "the projection is now under budget");
+        assert!(!outcome.over_budget, "the characters fit throughout");
+        // Every remaining call keeps its output.
+        let calls = messages
+            .iter()
+            .filter(|message| !message.tool_calls.is_empty())
+            .count();
+        let outputs = messages
+            .iter()
+            .filter(|message| message.role == "tool")
+            .count();
+        assert_eq!(calls, outputs);
+    }
+
+    /// B1: once the projection is under budget, protected evidence is spared even
+    /// though the low watermark has not been reached; the pass stops there.
+    #[test]
+    fn protected_evidence_is_spared_once_under_budget() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        messages.extend(tool_pair("read-1", "Read", 1_600));
+        messages.extend(tool_pair("read-2", "Read", 1_600));
+        messages.extend(tool_pair("read-3", "Read", 1_600));
+        messages.push(ConversationMessage::user("latest user"));
+        let budget = 1_000usize;
+        // The report makes removing one protected group enough to get under budget
+        // (but above the watermark); the latest run is `read-3`.
+        let mut tracker = with_anchor(&messages, budget, 200, 1_200);
+        let (_outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("compaction applies");
+        // One removal brings the projection under budget (not merely under the
+        // watermark). The pass must stop there and spare `read-2` even though the
+        // low watermark is still unreached; without the guard it would remove it too.
+        assert!(!applied.over_budget, "under budget after the pass");
+        assert!(
+            applied.projected_after_tokens < budget as u64,
+            "the projection is under the budget, not merely the watermark: {applied:?}"
+        );
+        assert_eq!(
+            applied.removed_groups, 1,
+            "exactly one group is removed, not two toward the watermark: {applied:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.tool_calls.iter().any(|call| call.id == "read-2")),
+            "the remaining protected group is spared once under budget"
+        );
+    }
+
+    /// B1: the token path never removes the latest call-and-output run, the head
+    /// system message, or the latest user message.
+    #[test]
+    fn token_removal_spares_head_latest_user_and_latest_run() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        for id in ["a", "b", "c", "d"] {
+            messages.extend(tool_pair(id, "Write", 2_000));
+        }
+        messages.push(ConversationMessage::user("latest user"));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 0, 6_000);
+        let _ = compact_for_request(&mut messages, false, 0, &mut tracker);
+        assert_eq!(messages.first().unwrap().role, "system", "head stays");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "user" && message.content == "latest user"),
+            "latest user stays"
+        );
+        // The latest run (id `d`) and its output survive.
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.tool_calls.iter().any(|call| call.id == "d")),
+            "latest run stays"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some("d")),
+            "latest output stays"
+        );
+    }
+
+    /// B2: Stage 1 frees a little each turn, so the next turn crosses again — the
+    /// run fires on each over-budget turn and the per-turn stages are counted.
+    ///
+    /// The issue's known limitation: stopping after Stage 1 as soon as the
+    /// projection is under budget can compact on several consecutive turns when
+    /// little was freed. This test pins that shape: one pass per turn, Stage 1
+    /// clearing one stale block each turn, and Stage 2 never running because the
+    /// clearance alone is enough.
+    #[test]
+    fn consecutive_over_budget_turns_fire_per_turn_with_counted_stages() {
+        let budget = 3_000usize;
+        let mut tracker = CompactionBudgetTracker::new(budget);
+        tracker.set_overhead_tokens(0);
+        // Seed three reasoning-carrying call runs, so each later turn has one extra
+        // stale block beyond the two-message protected tail to clear.
+        let mut messages = vec![ConversationMessage::system("system")];
+        for seed in 0..3 {
+            messages.extend(call_pair(
+                &format!("seed-{seed}"),
+                text_reasoning(4_000),
+                100,
+            ));
+        }
+        messages.push(ConversationMessage::user("start"));
+        let mut fires = 0usize;
+        let mut cleared_total = 0usize;
+        let mut stage_one_turns = 0usize;
+        let mut stage_two_turns = 0usize;
+        for turn in 0..3 {
+            let id = format!("call-{turn}");
+            messages.extend(call_pair(&id, text_reasoning(4_000), 100));
+            messages.push(ConversationMessage::user("next"));
+            // The provider reports a count just above the budget each turn, so the
+            // clearance of one stale block brings the projection back under budget.
+            tracker.observe_reply(
+                Some((budget + 200) as u64),
+                tracker.request_estimate(&messages, 0),
+            );
+            let (_outcome, applied) = compact_for_request(&mut messages, true, 0, &mut tracker);
+            if let Some(applied) = applied {
+                fires += 1;
+                cleared_total += applied.compacted_blocks;
+                if applied.compacted_blocks > 0 {
+                    stage_one_turns += 1;
+                }
+                if applied.removed_groups > 0 {
+                    stage_two_turns += 1;
+                }
+            }
+        }
+        // Measured: the first turn clears two stale blocks, then one per turn; no
+        // turn needs Stage 2. Each over-budget turn fires exactly one pass.
+        assert_eq!(fires, 3, "each over-budget turn fires a pass");
+        assert_eq!(
+            stage_one_turns, 3,
+            "Stage 1 clears at least one stale block on each over-budget turn"
+        );
+        assert_eq!(cleared_total, 4, "two blocks, then one, then one");
+        assert_eq!(
+            stage_two_turns, 0,
+            "Stage 1 alone is enough each turn, so no history is removed"
+        );
+    }
+
+    /// B3: after a large over-report, a reply with no count drops the anchor and
+    /// the next turn falls back to the estimate instead of firing on the stale one.
+    #[test]
+    fn a_large_over_report_then_no_count_drops_the_anchor() {
+        let messages = history(&[("a", 10)], 10);
+        let mut tracker = CompactionBudgetTracker::new(1_000);
+        tracker.set_overhead_tokens(10);
+        tracker.observe_reply(Some(50_000), tracker.request_estimate(&messages, 0));
+        assert_eq!(tracker.anchor(), Some(50_000));
+        tracker.observe_reply(None, tracker.request_estimate(&messages, 0));
+        assert_eq!(tracker.anchor(), None, "a missing count drops the anchor");
+        let estimate = tracker.request_estimate(&messages, 0);
+        assert_eq!(
+            tracker.projection(estimate),
+            estimate,
+            "the projection falls back to the estimate"
+        );
+    }
+
+    /// B3: an under-report followed by no count also drops the anchor.
+    #[test]
+    fn an_under_report_then_no_count_drops_the_anchor() {
+        let messages = history(&[("a", 10)], 10);
+        let mut tracker = CompactionBudgetTracker::new(1_000);
+        tracker.set_overhead_tokens(10);
+        tracker.observe_reply(Some(5), tracker.request_estimate(&messages, 0));
+        assert_eq!(tracker.anchor(), Some(5));
+        tracker.observe_reply(Some(0), tracker.request_estimate(&messages, 0));
+        assert_eq!(tracker.anchor(), None, "a zero count drops the anchor");
+    }
+
+    /// The character rule still fires when the reported usage is low, and names
+    /// `character_budget`.
+    #[test]
+    fn character_budget_still_fires_when_usage_under_reports() {
+        let mut messages = history(&[("a", 2_000), ("b", 2_000), ("c", 2_000)], 2_000);
+        let budget = 1_000usize;
+        let mut tracker = CompactionBudgetTracker::new(budget);
+        tracker.set_overhead_tokens(0);
+        // A low reported count well below the budget; only the character total is over.
+        tracker.observe_reply(Some(10), tracker.request_estimate(&messages, 0));
+        let (_outcome, applied) = compact_for_request(&mut messages, true, 0, &mut tracker);
+        let applied = applied.expect("the character rule still compacts");
+        assert_eq!(applied.trigger_basis, "character_budget");
+        assert!(applied.removed_groups > 0);
+    }
+
+    /// The fallback trigger fires (no anchor) and names `fallback_estimate`.
+    #[test]
+    fn fallback_estimate_fires_without_an_anchor() {
+        let mut messages = history(&[("a", 2_000), ("b", 2_000)], 2_000);
+        let budget = 1_000usize;
+        let mut tracker = CompactionBudgetTracker::new(budget);
+        tracker.set_overhead_tokens(0);
+        assert!(tracker.anchor().is_none());
+        let (_outcome, applied) = compact_for_request(&mut messages, true, 0, &mut tracker);
+        let applied = applied.expect("the estimated overage compacts");
+        assert_eq!(applied.trigger_basis, "fallback_estimate");
+    }
+
+    /// A pinned user message that alone exceeds the budget is never removed.
+    #[test]
+    fn a_pinned_user_message_over_budget_is_never_removed() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        messages.push(ConversationMessage::user("x".repeat(20_000)));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 0, 6_000);
+        let (outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("an over-budget projection applies compaction");
+        assert_eq!(applied.removed_groups, 0, "nothing removable is left");
+        assert!(applied.over_budget, "the pinned user alone is over budget");
+        assert!(outcome.over_budget);
+        assert!(messages.iter().any(|message| message.role == "user"));
+    }
+
+    /// Budgets of 0 and 1 do not underflow or loop: the token trigger is off (the
+    /// overhead reaches the budget) and the character path is the same as before.
+    #[test]
+    fn budget_zero_and_one_behave_as_the_character_path() {
+        for budget in [0usize, 1] {
+            let mut messages = history(&[("a", 500), ("b", 500)], 200);
+            let mut tracker = CompactionBudgetTracker::new(budget);
+            tracker.set_overhead_tokens(1);
+            assert!(!tracker.token_trigger_enabled(), "{budget}");
+            let mut expected_messages = messages.clone();
+            let expected =
+                super::super::compact_if_needed_for(&mut expected_messages, budget, true);
+            let (outcome, applied) = compact_for_request(&mut messages, true, 0, &mut tracker);
+            assert!(applied.is_none(), "{budget}");
+            assert_eq!(
+                outcome.remaining_chars, expected.remaining_chars,
+                "{budget}"
+            );
+            assert_eq!(messages, expected_messages, "{budget}");
+        }
     }
 
     /// The low watermark is the larger of 75% of the budget and the midpoint above

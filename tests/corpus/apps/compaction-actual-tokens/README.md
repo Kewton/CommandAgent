@@ -7,14 +7,16 @@ output, generated code, or run record from any bench or smoke run.
 
 ## Origin
 
-Every row in `fixtures/events.jsonl` is a hand-written record of the behavior
+Each row in `fixtures/events.jsonl` states a rule that
 `tests/compaction_actual_tokens.rs` and the leaf unit tests in
 `src/minimal_loop/compact/budget_tracker.rs` and
-`src/sensitive_data/fixed_identifiers.rs` require. The numbers are the values
-those tests observe from a scripted mock `ChatClient` in a temporary workspace;
-no model, key, or provider is used. The first row records one measured run: a
-session seeded with four prior `Write` call runs, a budget 300 tokens above the
-fixed overhead, and a first reply reporting a count well above the budget.
+`src/sensitive_data/fixed_identifiers.rs` fix. **The numbers in these rows are
+illustrative examples, not recorded runs.** The token counts depend on the
+temporary workspace root length and on the provider's own report, so the file
+marks every numeric row `"numbers":"illustrative"` and the test that reads it
+asserts the rules, not the numbers. The exact measured values live in the Rust
+tests, which run a scripted mock `ChatClient` in a temporary workspace; no model,
+key, or provider is used by either place.
 
 ## What the rows pin
 
@@ -34,13 +36,25 @@ fixed overhead, and a first reply reporting a count well above the budget.
 - `character-rule-still-fires-when-usage-under-reports`: a provider that reports
   a low or absent count still compacts when the character total crosses
   `context_budget * 4`, and the event names `character_budget`.
+- `fallback-estimate-fires-without-an-anchor`: with no reported count the estimate
+  is the projection; an over-budget estimate fires and the event names
+  `fallback_estimate`.
 - `over-budget-event-keeps-its-meaning`: `compaction_over_budget` keeps its three
   keys and its meaning; a token overage with nothing removable is reported by
   `compaction_applied` with `over_budget: true`.
+- `pinned-user-over-budget-reports-without-removal`: a pinned user message that
+  alone exceeds the budget removes nothing and reports `over_budget`.
+- `protected-evidence-kept-when-it-cannot-get-under-budget`: token-driven removal
+  of protected evidence happens only when it can bring the projection under
+  budget; otherwise it is kept and `over_budget` is reported.
 - `trigger-basis-words`: `trigger_basis` is one of three closed words.
 - `fallback-after-transient-feedback-pop-and-reset`: the projection is the anchor
   plus the signed change since the anchored request, so a fresh retry, a stage
-  reset, a popped reply, and the XML fallback never drift it.
+  reset, a popped reply, the XML fallback, and a missing or zero count (which
+  drops the anchor) never drift it.
+- `budget-zero-and-one-behave-as-character-path`: budgets of 0 and 1 do not
+  underflow or loop; the token trigger is off and the character path is the same
+  as before.
 
 ## Event contract
 
