@@ -141,6 +141,11 @@ if word == "add":
 if word == "edit":
     with Path("tracked.txt").open("a") as stream:
         stream.write("edited\n")
+if word == "same_length_edit":
+    Path("tracked.txt").write_bytes(b"TRACKED\n")
+if word == "same_length_link":
+    os.unlink("link.txt")
+    os.symlink("target-b", "link.txt")
 if word == "mode":
     os.chmod("tracked.txt", 0o600)
 if word == "type":
@@ -245,7 +250,12 @@ def world(tmp_path: Path):
         (repo / "scripts").mkdir(parents=True)
         (repo / "scripts" / "agy-parallel.py").write_text(SCRIPT.read_text())
         entries = (
-            {"tracked.txt": "tracked\n", "scripts/run.txt": "run\n"}
+            {
+                "tracked.txt": "tracked\n",
+                "scripts/run.txt": "run\n",
+                "target-a": "a\n",
+                "target-b": "b\n",
+            }
             if files is None
             else files
         )
@@ -264,6 +274,8 @@ def world(tmp_path: Path):
             target = repo / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content)
+        if name == "repo":
+            os.symlink("target-a", repo / "link.txt")
         for args in (
             ["init", "-q"],
             ["add", "-A"],
@@ -472,6 +484,33 @@ def test_a_changed_copy_is_reported_as_modified_files_and_kept(world, word):
         assert not (kept / "tracked.txt").exists()
 
 
+def test_a_same_length_content_change_is_detected(world):
+    # "tracked\n" and "TRACKED\n" have the same type, mode and size, so only a
+    # content digest distinguishes them. Dropping the digest leaves this copy
+    # unchanged and this case red.
+    done = world.run("same_length_edit")
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "modified_files"
+    kept = Path(result["kept_clone"])
+    assert (kept / "tracked.txt").read_bytes() == b"TRACKED\n"
+    assert (kept / "tracked.txt").stat().st_size == len(b"tracked\n")
+
+
+def test_a_same_length_symlink_target_change_is_detected(world):
+    # "target-a" and "target-b" are both links of the same mode and the same
+    # target length, so only the recorded target distinguishes them. Dropping
+    # the readlink target leaves this copy unchanged and this case red.
+    done = world.run("same_length_link")
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "modified_files"
+    kept = Path(result["kept_clone"])
+    assert (kept / "link.txt").is_symlink()
+    assert os.readlink(kept / "link.txt") == "target-b"
+    assert len(os.readlink(kept / "link.txt")) == len("target-a")
+
+
 def test_a_planted_git_directory_is_detected_and_its_commands_never_run(world):
     done = world.run("gitdir")
     assert done.returncode == 1
@@ -571,6 +610,108 @@ def test_interrupt_ends_the_runs_and_starts_no_more(world):
     ]
     assert not alive(int(marker.read_text()))
     assert len(world.starts()) == 1
+
+
+@pytest.fixture
+def launch_harness(tmp_path, monkeypatch):
+    """Drive ``run_job`` directly and count the agent launches it starts.
+
+    The black-box interrupt case cannot see a second launch: the fake is killed
+    before it writes its ``.start`` record. This harness records the launch
+    fact itself (each ``subprocess.Popen`` call), so a guard that is removed
+    shows up as a counted launch instead of a missing, racy record.
+    """
+    spec = importlib.util.spec_from_file_location(
+        "agy_parallel_launch_under_test", SCRIPT
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    work = tmp_path / "work"
+    work.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    tar_path = tmp_path / "source.tar"
+    with tarfile.open(tar_path, "w") as archive:
+        data = b"tracked\n"
+        info = tarfile.TarInfo("tracked.txt")
+        info.size = len(data)
+        archive.addfile(info, io.BytesIO(data))
+
+    class Recorder:
+        def __init__(self):
+            self.calls = 0
+
+        def Popen(self, *args, **kwargs):
+            self.calls += 1
+            raise OSError("the launch recorder refused the start")
+
+    recorder = Recorder()
+    monkeypatch.setattr(
+        module,
+        "subprocess",
+        types.SimpleNamespace(Popen=recorder.Popen, DEVNULL=subprocess.DEVNULL),
+    )
+    options = types.SimpleNamespace(out=out, timeout=1.0)
+    work_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+
+    def run(stop):
+        return module.run_job(
+            1,
+            Path("brief.md"),
+            "brief",
+            options,
+            "sha",
+            work,
+            work_fd,
+            tar_path,
+            stop,
+        )
+
+    harness = types.SimpleNamespace(module=module, recorder=recorder, run=run)
+    try:
+        yield harness
+    finally:
+        os.close(work_fd)
+
+
+def test_no_agent_starts_when_the_signal_precedes_the_job(launch_harness):
+    # The signal is already set when ``run_job`` is entered. Removing the
+    # first guard lets setup run; removing the second guard too then lets the
+    # launch through, which the recorder counts. Either guard alone still
+    # stops it, so this case is red only when both guards are gone.
+    stop = threading.Event()
+    stop.set()
+    result = launch_harness.run(stop)
+    assert result["status"] == "interrupted"
+    assert launch_harness.recorder.calls == 0
+
+
+def test_no_agent_starts_when_the_signal_arrives_during_setup(
+    launch_harness, monkeypatch
+):
+    # The signal arrives after ``run_job``'s first guard has passed and before
+    # ``run_agy`` asks. The pre-launch guard is the only one left; removing it
+    # lets the launch reach the recorder.
+    snapshot_at = launch_harness.module.snapshot_at
+    stop = threading.Event()
+
+    def snapshot_then_stop(root, name):
+        entries = snapshot_at(root, name)
+        stop.set()
+        return entries
+
+    monkeypatch.setattr(launch_harness.module, "snapshot_at", snapshot_then_stop)
+    result = launch_harness.run(stop)
+    assert result["status"] == "interrupted"
+    assert launch_harness.recorder.calls == 0
+
+
+def test_the_launch_recorder_counts_a_started_agent(launch_harness):
+    # Positive control: with no signal the agent is launched once, so the
+    # recorder above is proven to see a start rather than never firing.
+    stop = threading.Event()
+    launch_harness.run(stop)
+    assert launch_harness.recorder.calls == 1
 
 
 def test_user_git_settings_do_not_hide_a_change(world):

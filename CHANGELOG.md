@@ -19,6 +19,48 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `model_stagnation:no_progress_recorded`. No event name or field is added,
   removed, or renamed. (#1264)
 
+## [0.1.10] - 2026-12-06
+
+### Changed
+
+- The `openai-compatible` provider retries a transient proxy status (HTTP
+  520-524) returned at the response-header stage instead of ending the run on the
+  first attempt. It waits 1 s before the retry, and the retry count stays
+  `--chat-retries`. Other statuses and the `lm-studio` provider are unchanged.
+  (#1251)
+- A `Read` of a not-yet-existing file given as an absolute path inside the
+  workspace is a recoverable missing path instead of ending the run on the first
+  occurrence. Symlinked, outside and protected paths are not admitted. (#1250)
+- Contributor tooling: the `test-all-targets` verify gate runs through
+  `scripts/verify-rust-tests.sh`. When `COMMANDAGENT_HEAVY_LOCK` names an
+  executable, the Rust tests run under one acquisition of it; unset keeps the
+  previous behaviour. (#1248)
+
+### Added
+
+- After a successful workspace edit, repeated Bash failures add one short wrap-up
+  note to the model feedback, worded differently for a missing environment and a
+  code failure, and record the event `post_edit_bash_wrap_up`. Stop reasons, exit
+  codes and gates are unchanged. (#1242)
+
+### Fixed
+
+- Maintainer tooling: `scripts/agy-parallel.py` inspects its working copy without
+  trusting anything in it and reports a denied or unsuccessful run as such. When
+  the experiment may be used is set in harness section 1a. The product binary is
+  unchanged. (#1259)
+
+### Documentation
+
+- Operating documents: who may run the experimental Antigravity questions and
+  reviews, and under which conditions. (#1256)
+
+### Security
+
+- Every model-facing refusal text that is rebuilt after the common scrub is
+  scrubbed again in its final form, before truncation. (#1224)
+
+
 ## [0.1.9] - 2026-12-05
 
 ### Changed
