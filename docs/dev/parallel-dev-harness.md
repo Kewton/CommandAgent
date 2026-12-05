@@ -64,9 +64,21 @@ The one way an AI session runs `agy` is:
 python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <commit>]
 ```
 
-- Who: the PM and the development leader, while the user is watching. Not
-  workers, not the reviewer or the judge, never from a schedule or an
-  unattended run.
+- Who: the PM and the development leader. The leader runs it only while the
+  user is watching. The PM may also run it while the user is away (user
+  decision, 2026-12-05, 「PMが agy -p を使用して実施するようにしてほしい」).
+  Not workers, not the reviewer or the judge, and never from CommandMate
+  Schedule.
+- Approval: before a run, the user is told the number of briefs and what they
+  ask, and approves. One approval may cover a whole batch named in advance,
+  such as the questions before starting the Issues of a milestone (user
+  decision, 2026-12-05, 「まとめて1回の了承でよい」). While the user is away the
+  PM runs only what such an approval covers.
+- Before an Issue of this repository starts (a new dispatch), the PM has
+  Antigravity make its approach concrete and waits for the answer (user
+  decision, 2026-12-05, 「すべてのIssueについて着手するまえに antigravity に
+  対応方針の具体化を依頼しそれが完了してから着手するようにしてください。」). The PM
+  checks the answer against the code before using it.
 - What: questions answered once by reading, such as pitfalls of a risky Rust
   Issue before it starts, an independent design review, or an investigation. No
   implementation. An answer is data; do not loop it into another agent's turns.
@@ -103,7 +115,7 @@ still applies to sending to an `antigravity` instance.
 | Leader's own tool prompts | auto-yes (see section 4) | A prompt that auto-yes leaves open (stop pattern hit) goes to the PM; the PM answers within its authority and sends anything else (merge, destructive git, CommandMate start/stop, Issue edits) to the user |
 | Create PRs and merge | **User**, delegated to the PM (merge 2026-09-30; PR creation for Issues whose dispatch the user approved, 2026-10-13) | The PM approves PR creation only when every condition in section 3, step 5 holds, and runs a merge only when every condition in step 6 holds; otherwise it asks the user |
 | Run UAT and its bounded fix loop | PM | |
-| Ask Antigravity (`scripts/agy-parallel.py`) | PM or leader, while the user is watching | Experimental, section 1a |
+| Ask Antigravity (`scripts/agy-parallel.py`) | PM or leader, after the user's approval; only the PM while the user is away | Experimental, section 1a |
 | Edit, close, or relabel Issues | User | |
 | Start, stop, or restart CommandMate | User | Never done to resolve an ambiguous failure |
 
