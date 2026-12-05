@@ -9,3 +9,4 @@ mod post_edit_wrap_up;
 mod read_history_contract;
 mod repair_start_write_guidance;
 mod safety_parity_traceability;
+mod workspace_progress;
