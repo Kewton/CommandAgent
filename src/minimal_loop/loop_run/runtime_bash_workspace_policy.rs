@@ -11,8 +11,10 @@ pub(super) fn apply(
 ) -> RuntimeBashPolicyDecision {
     // Issue #1238: the tool's order is placeholder, credential, structural, then
     // confinement, and this pre-check keeps it. The raw command's own refusal is
-    // read before any rewrite is honoured: a verifier rewrite that drops the
-    // refused text must not carry the command past it. Nothing runs here.
+    // read whatever the verifier made of the command: a rewrite that drops the
+    // refused text must not carry the command past it, and a Verify or Report
+    // step counts a raw structural refusal even when the verifier rejected the
+    // normalized text for another reason. Nothing runs here.
     let placeholder = crate::tools::placeholder_path::detected(command);
     let raw_refusal = (!placeholder)
         .then(|| crate::tools::bash::blocked_reason(command, false))
@@ -20,7 +22,9 @@ pub(super) fn apply(
     let admitted = decision.verifier_policy_checked && !decision.blocked;
     let raw_structural =
         raw_refusal.as_deref() == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE);
-    if !placeholder && (decision.structural_dangerous || (admitted && raw_structural)) {
+    if !placeholder
+        && (decision.structural_dangerous || (decision.verifier_policy_checked && raw_structural))
+    {
         decision.verifier_policy_ok = !decision.verifier_policy_checked;
         decision.deterministic_verifier_evidence = false;
         decision.blocked = true;

@@ -161,6 +161,18 @@
       "retry": false
     }
   ],
+  "dangerous_command_limit": {
+    "id": "dangerous_command_limit",
+    "limit": 2,
+    "initial_commands": [
+      "rm -rf .tmp_dupcheck",
+      "env | grep PATH",
+      "sudo ls"
+    ],
+    "used": 0,
+    "preflight_observations": 0,
+    "stop": "dangerous_command_limit"
+  },
   "execution_then_success_events": [
     "recovery_plan_auto_run_start",
     "recovery_promotion_decision",

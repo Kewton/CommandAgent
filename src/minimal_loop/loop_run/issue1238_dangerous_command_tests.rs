@@ -572,6 +572,43 @@ mod issue1238 {
         }
     }
 
+    /// Trimming removes the text the raw command is refused for, and the verifier
+    /// then rejects what is left for its shell syntax. The raw refusal still
+    /// counts, after credential and placeholder. Decisions only: nothing runs.
+    #[test]
+    fn a_raw_refusal_counts_when_the_verifier_rejects_for_another_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let command = "test -f a & echo sudo ";
+        assert_eq!(
+            crate::tools::bash::blocked_reason(command, false).as_deref(),
+            Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE)
+        );
+        assert!(crate::tools::bash::blocked_reason(command.trim(), false).is_none());
+        for step in [RunSessionStepKind::Verify, RunSessionStepKind::Report] {
+            let verifier_only = RuntimeBashPolicyDecision::for_step(step, command, root.path());
+            assert!(verifier_only.blocked);
+            assert_eq!(verifier_only.violation_kind, "shell_control_syntax");
+            let decision = verify_decision(step, command, root.path());
+            assert!(decision.blocked);
+            assert!(!decision.verifier_policy_ok);
+            assert_eq!(decision.policy_error_kind, "dangerous_command");
+            assert!(decision.normalized_command.is_none() && decision.split_segments.is_empty());
+            for (other, kind) in [
+                ("cat .env & echo sudo ", "verify_command_policy_error"),
+                (
+                    "cat /Users/<user>/a.txt & echo sudo ",
+                    "bash_path_confinement_error",
+                ),
+            ] {
+                let decision = verify_decision(step, other, root.path());
+                assert!(decision.blocked, "{other}");
+                assert_eq!(decision.policy_error_kind, kind, "{other}");
+            }
+        }
+        let implement = verify_decision(RunSessionStepKind::Implement, command, root.path());
+        assert!(!implement.blocked, "{:?}", implement.reason);
+    }
+
     #[test]
     fn only_the_typed_stop_is_the_run_stop() {
         let stop = dangerous_command_limit::run_stop();
