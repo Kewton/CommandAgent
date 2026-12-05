@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -193,6 +195,150 @@ fn nonempty_error(output: &GitOutput) -> String {
     } else {
         crate::eval_events::body_snippet(message)
     }
+}
+
+/// A bounded, workspace-relative view of a Git workspace's dirty and untracked
+/// entries. Issue #1264 uses it to tell whether a run changed the workspace.
+#[derive(Debug)]
+pub(crate) enum WorkspaceGitSnapshot {
+    Managed(BTreeMap<String, String>),
+    Unmanaged,
+    Unavailable,
+}
+
+impl WorkspaceGitSnapshot {
+    pub(crate) fn into_managed(self) -> Option<BTreeMap<String, String>> {
+        match self {
+            Self::Managed(entries) => Some(entries),
+            Self::Unmanaged | Self::Unavailable => None,
+        }
+    }
+}
+
+/// Inspect `git status` without printing anything or aborting on a non-Git
+/// workspace. Each dirty or untracked path maps to a bounded fingerprint
+/// (status plus a capped content digest) so an untouched pre-existing change
+/// can be distinguished from one the run modified.
+pub(crate) fn workspace_git_snapshot(root: &Path) -> WorkspaceGitSnapshot {
+    let inside = match run_git(root, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(output) if output.success => output,
+        Ok(_) => return WorkspaceGitSnapshot::Unmanaged,
+        Err(_) => return WorkspaceGitSnapshot::Unavailable,
+    };
+    if inside.stdout.trim() != "true" {
+        return WorkspaceGitSnapshot::Unmanaged;
+    }
+    let top = match run_git(root, &["rev-parse", "--show-toplevel"]) {
+        Ok(output) if output.success => output.stdout.trim().to_string(),
+        _ => return WorkspaceGitSnapshot::Unavailable,
+    };
+    if top.is_empty() {
+        return WorkspaceGitSnapshot::Unavailable;
+    }
+    let top_path = PathBuf::from(top);
+    let top_absolute = top_path.canonicalize().unwrap_or(top_path);
+    let root_absolute = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let Ok(prefix) = root_absolute.strip_prefix(&top_absolute) else {
+        return WorkspaceGitSnapshot::Unavailable;
+    };
+    let prefix = prefix.to_path_buf();
+    let output = match run_git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
+    ) {
+        Ok(output) if output.success => output,
+        _ => return WorkspaceGitSnapshot::Unavailable,
+    };
+    let mut entries = BTreeMap::new();
+    let mut tokens = output.stdout.split('\0');
+    while let Some(token) = tokens.next() {
+        if token.len() < 4 {
+            continue;
+        }
+        let (status, rest) = token.split_at(2);
+        let path = rest.strip_prefix(' ').unwrap_or(rest);
+        if status.contains('R') || status.contains('C') {
+            // Rename/copy entries carry a second NUL-terminated path.
+            tokens.next();
+        }
+        let Some(relative) = workspace_relative_path(path, &prefix) else {
+            continue;
+        };
+        let absolute = top_absolute.join(path);
+        entries.insert(relative, fingerprint_entry(status, &absolute));
+    }
+    WorkspaceGitSnapshot::Managed(entries)
+}
+
+fn workspace_relative_path(path: &str, prefix: &Path) -> Option<String> {
+    let path = Path::new(path);
+    let relative = if prefix.as_os_str().is_empty() {
+        path
+    } else {
+        path.strip_prefix(prefix).ok()?
+    };
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn fingerprint_entry(status: &str, path: &Path) -> String {
+    let mut fingerprint = status.trim_end().to_string();
+    fingerprint.push('|');
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            fingerprint.push_str("link:");
+            if let Ok(target) = std::fs::read_link(path) {
+                fingerprint.push_str(&target.to_string_lossy());
+            }
+        }
+        Ok(meta) if meta.is_file() => {
+            fingerprint.push_str("file:");
+            fingerprint.push_str(&meta.len().to_string());
+            fingerprint.push(':');
+            fingerprint.push_str(&bounded_content_digest(path));
+        }
+        Ok(meta) if meta.is_dir() => fingerprint.push_str("dir"),
+        Ok(_) => fingerprint.push_str("special"),
+        Err(_) => fingerprint.push_str("missing"),
+    }
+    fingerprint
+}
+
+fn bounded_content_digest(path: &Path) -> String {
+    const CAP: u64 = 64 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return "unreadable".to_string();
+    };
+    let mut reader = std::io::BufReader::new(file).take(CAP);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                for byte in &buffer[..read] {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            Err(_) => return "readerror".to_string(),
+        }
+    }
+    format!("{hash:016x}")
 }
 
 #[cfg(test)]

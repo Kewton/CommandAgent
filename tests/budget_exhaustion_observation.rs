@@ -539,7 +539,7 @@ fn fifteen_tool_turns_exhaust_the_default_budget_with_the_observation() {
     assert_eq!(fields["last_bash_after_last_write_succeeded"], false);
     assert_eq!(
         row["expect"]["reason"],
-        "model_stagnation:no_progress_recorded"
+        "budget_exhausted:workspace_progress_recorded"
     );
 }
 

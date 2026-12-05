@@ -1,0 +1,39 @@
+case_id = "workspace-progress-exhaustion"
+source = "Issue #1264: synthetic scripted runs through the minimal loop. An edited run that hits the iteration limit reports budget_exhausted:workspace_progress_recorded with a non-zero exit; a run with no workspace progress keeps model_stagnation:no_progress_recorded; a recorded blocker keeps loop_progress_exhausted. Progress is a successful Write/Edit or a non-excluded Git workspace diff against the start snapshot."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"kind\": \"synthetic\"",
+  "\"id\": \"write-then-exhaust\"",
+  "\"id\": \"bash-only-edit-in-git\"",
+  "\"id\": \"bash-modifies-preexisting-dirty\"",
+  "\"id\": \"preexisting-dirty-untouched\"",
+  "\"id\": \"runtime-dirs-and-cache-only\"",
+  "\"id\": \"zero-edits\"",
+  "\"id\": \"bash-only-edit-outside-git\"",
+  "\"id\": \"write-then-exhaust-outside-git\"",
+  "\"id\": \"environment-blocker-keeps-precedence\"",
+  "\"reason\": \"budget_exhausted:workspace_progress_recorded\"",
+  "\"reason\": \"model_stagnation:no_progress_recorded\"",
+  "\"reason\": \"loop_progress_exhausted\""
+]

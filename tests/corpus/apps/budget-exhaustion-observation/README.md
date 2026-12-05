@@ -38,6 +38,20 @@ Rows without `entry` run through the public entry
 need crate-internal plan-step options and run in the leaf tests
 (`src/minimal_loop/loop_run/budget_exhaustion_observation/tests.rs`).
 
+## Issue #1264 update
+
+Issue #1264 changed the stop reason only, and only on rows that made workspace
+progress before the budget ran out. For `all-tools-default-budget`,
+`max-iterations-four`, `no-bash-after-last-write`,
+`write-failure-after-last-write`, `same-response-reset`, `repeated-success`,
+`write-rejected`, and `policy-blocked-bash`, the `reason`, the `error` prefix,
+and the `reason` inside `base_loop_stop` are now
+`budget_exhausted:workspace_progress_recorded`. `no-writes`,
+`environment-blocker`, `contract-allowance-budget`, and the `other-site` and
+`plan-step` rows keep their recorded values. All request digests, event names,
+and the nine `budget_fields` values are unchanged.
+
+
 ## Field contract
 
 Only the `loop_stop` emitted after the iteration budget is spent carries the
@@ -63,8 +77,9 @@ tool order within one reply. A run without a write counts from its start. A
 repeated successful command counts as a success. Bash refused before
 execution or replaced by a policy substitute is not counted. Values are
 numbers, bools, or null; no path, command, tool output, or model text is
-copied. The reason, its selection order, and the existing fields are
-unchanged.
+copied. The reason's selection order and the existing fields are unchanged;
+Issue #1264 refines only the `NoProgressRecorded` branch into a progress and a
+no-progress value.
 
 ## Limits of meaning
 

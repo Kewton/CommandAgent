@@ -257,7 +257,7 @@ fn assert_nudges(row: &Value, trace: &Trace) {
 
 /// The nudge is guidance only: it never converts a hard budget stop into a
 /// success. This row exhausts the iteration budget after the nudge, so the run
-/// still ends with a non-zero status and the existing stagnation reason.
+/// still ends with a non-zero status and the distinct workspace-progress reason.
 #[test]
 fn the_nudge_does_not_turn_a_budget_exhausted_run_into_a_success() {
     let row = row("nudge-never-makes-a-budget-exhausted-run-a-success");

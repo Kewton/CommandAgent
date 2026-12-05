@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- A run that edited the workspace and then hit the iteration limit now reports
+  the distinct stop reason `budget_exhausted:workspace_progress_recorded` and
+  still exits non-zero. Progress is a successful `Write`/`Edit` (also outside
+  Git) or a non-excluded Git workspace diff against the start snapshot;
+  pre-existing dirty files the run leaves alone, runtime directories, and
+  caches never count, and a run with no edits keeps
+  `model_stagnation:no_progress_recorded`. No event name or field is added,
+  removed, or renamed. (#1264)
+
 ## [0.1.9] - 2026-12-05
 
 ### Changed

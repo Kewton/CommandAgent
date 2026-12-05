@@ -247,6 +247,15 @@ ledger_ref = "INGEST-2"
 note = "成功した実行専用commandを差分なしとして停滞誤殺した。INGEST-2で相異なるexit 0 commandを実行型進捗へ追加し、同一反復・非零終了・Read/Glob/Grepは非進捗のまま維持"
 
 [[class]]
+id = "phase_execution:workspace_progress_recorded_budget_exhaustion"
+category = "terminal"
+attribution = "mixed"
+match_reason = "budget_exhausted:workspace_progress_recorded"
+first_seen = "issue-1264"
+ledger_ref = "1264"
+note = "ワークスペースを編集した実行が反復上限へ達した場合の停止理由。原因（時間配分・タスク難度・誤方針）は理由だけでは決まらないためmixedとする"
+
+[[class]]
 id = "ingest_phase_structure:selector_not_kind_value"
 category = "terminal"
 attribution = "machine"
