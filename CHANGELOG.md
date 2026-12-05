@@ -8,12 +8,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-05
+
+### Changed
+
+- A config file that supplies `extension_root`, `narration`, `footer`, `stream`,
+  `prompt_layout` or `plan_preset` with an invalid value now stops the start
+  before any provider call and names the file, line and key. Before, the whole
+  file was ignored and a lower layer or the default was used. `--extensions`,
+  `--pack`, the TUI pack selection and `--doctor` report the same error. When
+  `--extension-root` overrides a broken `extension_root`, the run still starts
+  and the same values stay redacted. (#1219)
+- Contributor tooling: `scripts/ci.sh` and the verify gate run the Rust tests
+  with `cargo nextest run --all-targets` and `cargo test --doc`, so
+  `cargo-nextest` is now required for them. Retries stay at 0 and each test has
+  a 240 second bound. `cargo test --all-targets` still passes without it. (#1206)
+
 ### Added
 
 - Maintainer tooling: experimental `scripts/agy-parallel.py` asks several
   read-only questions with parallel `agy -p` runs, each in a throwaway clone of
   one commit. Who may run it and when is set in harness section 1a. The product
-  binary is unchanged.
+  binary is unchanged. Known defects are tracked in #1259; do not run it until
+  they are fixed.
+
+### Documentation
+
+- Record the measurement of the opt-in `sccache` cache. (#1227)
+
+### Security
+
+- A refused dangerous Bash command no longer ends the run at once; it is returned
+  to the model as a recoverable error and is still never executed. One planner
+  run, including repairs, regenerations and automatic Recovery Plans, allows at
+  most 3 such refusals, and successful tool calls do not reset the count. A run
+  stopped by this cap is not retried by automatic recovery (recovery stop reason
+  `dangerous_command_limit`). Refusals from the Bash pre-check of Verify and
+  Report steps count too. Blocked patterns, sensitive-path rejection and
+  redaction are unchanged. (#1238)
 
 ## [0.1.8] - 2026-12-04
 

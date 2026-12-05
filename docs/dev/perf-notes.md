@@ -1117,7 +1117,7 @@ To confirm the wrapper also works for the Linux cross-check, run
 `cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu` once and
 check that `sccache --show-stats` counts the new compilations (no wrapper
 conflict). This was done for Issue #1227 and is recorded above under
-"`cargo-zigbuild clippy` and the gate under the wrapper".
+"`cargo-zigbuild clippy` and the host clippy gate under the wrapper".
 
 ### Gates unchanged (honest-failure probe)
 
