@@ -629,11 +629,18 @@ fn flagged_extension_root_wins_over_an_invalid_overridden_value() {
     let prompt_arg = format!("echo {LOWER_SECRET_VALUE}");
     let env = [(LOWER_SECRET_ENV, LOWER_SECRET_VALUE)];
     let redacted = commandagent::sensitive_data::REDACTED;
-    // Workspace holds the type error. Develop skipped this file after the
-    // invalid `extension_root` and continued to `home`, whose `${ENV}` value it
-    // registered, so the canary must still be redacted.
-    let broken =
-        "extension_root = 12345\nnarration = \"quiet\"\nfooter = \"off\"\nstream = \"off\"\n";
+    // Workspace sets all five other keys too, so no other reader reaches
+    // `home`; only a flagged `extension_root` read can register `home`'s
+    // `${ENV}`. Develop skipped the workspace file at the invalid value and
+    // read `home` next, so the canary must still be redacted.
+    let broken = "\
+extension_root = 12345
+narration = \"quiet\"
+footer = \"off\"
+stream = \"off\"
+prompt_layout = \"stable\"
+plan_preset = \"none\"
+";
     let lower = format!("extension_root = \"${{{LOWER_SECRET_ENV}}}\"\n");
 
     // The flag wins (public contract: the CLI flag overrides the config file)

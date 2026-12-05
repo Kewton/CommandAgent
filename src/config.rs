@@ -1356,8 +1356,8 @@ pub(crate) fn preset_names(root: &Path) -> Vec<String> {
 }
 
 /// The extension root a run reads packs from: the flag, else the configured
-/// top-level `extension_root`. A flag still reads the config so its `${ENV}`
-/// values join the redaction set, but a broken overridden value never stops it.
+/// top-level `extension_root`. A flag still walks every layer develop walked —
+/// a broken file skipped, the next visited — so each `${ENV}` joins redaction.
 pub(crate) fn resolve_extension_root(
     root: &Path,
     flag: Option<&Path>,
@@ -1365,7 +1365,7 @@ pub(crate) fn resolve_extension_root(
     let Some(flag) = flag else {
         return configured_extension_root(root);
     };
-    let _ = configured_extension_root(root);
+    validation::register_top_level_values(root);
     Ok(Some(flag.to_path_buf()))
 }
 

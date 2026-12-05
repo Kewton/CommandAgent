@@ -53,6 +53,41 @@ pub(super) fn validate_config_files(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Visits every top-level key of every layer the way
+/// `parse_config_file_if_present` did before Issue #1219: a file that does not
+/// parse, or a key whose value is invalid, is skipped, and the next layer is
+/// still read. Each valid value's `${ENV}` is expanded and registered, so a
+/// `--extension-root` flag keeps develop's redaction set. Nothing here can
+/// fail; a flagged run must not stop on a broken overridden value.
+pub(super) fn register_top_level_values(root: &Path) {
+    for path in config_paths(root) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.parse::<toml::Table>().is_err() {
+            continue;
+        }
+        let mut top_level = true;
+        for (index, raw_line) in text.lines().enumerate() {
+            if super::toml_comment::reject_uninterpretable(&path, index + 1, raw_line).is_err() {
+                break;
+            }
+            let line = strip_toml_comment(raw_line).trim();
+            if line.starts_with('[') {
+                top_level = false;
+                continue;
+            }
+            if !top_level {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            super::parse_top_level_key(&path, index + 1, key.trim(), value.trim()).ok();
+        }
+    }
+}
+
 /// One-line location of a TOML syntax error: the file and the 1-based line,
 /// without the parser's source excerpt, which would echo the offending value.
 pub(super) fn invalid_toml_location(path: &Path, text: &str, error: &toml::de::Error) -> String {
