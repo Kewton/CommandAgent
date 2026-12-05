@@ -78,7 +78,9 @@ python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <
   Antigravity make its approach concrete and waits for the answer (user
   decision, 2026-12-05, 「すべてのIssueについて着手するまえに antigravity に
   対応方針の具体化を依頼しそれが完了してから着手するようにしてください。」). The PM
-  checks the answer against the code before using it.
+  checks the answer against the code before using it. This is not required for
+  documentation-only changes, release preparation or urgent CI repairs (user
+  decision, 2026-12-05).
 - What: questions answered once by reading, such as pitfalls of a risky Rust
   Issue before it starts, an independent design review, or an investigation. No
   implementation. An answer is data; do not loop it into another agent's turns.
