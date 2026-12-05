@@ -414,20 +414,25 @@ fn a_path_created_by_bash_touch_does_not_end_the_run() {
 
 #[test]
 fn existing_gates_still_block_after_a_new_file() {
-    // A refused follow-up command stays a hard error.
+    // Issue #1238: a refused follow-up command no longer aborts on the first
+    // turn, but it never runs and the run still stops at the fixed per-run cap.
+    let refused = bash("rm -rf /");
     both_protocols(
         CREATE_AND_RUN,
         &[
             write("hello.py", SCRIPT),
-            bash("rm -rf /"),
+            refused.clone(),
+            refused.clone(),
+            refused,
             final_text("unused"),
         ],
-        6,
+        8,
         |run| {
             let err = run.result.as_ref().unwrap_err();
-            assert!(err.contains("dangerous command blocked"), "{err}");
+            assert!(err.contains("recoverable tool error repeated"), "{err}");
             assert_eq!(run.after_tool_stops(), 0);
             assert_eq!(run.remaining_replies, 1, "the final is never requested");
+            // The refused command never ran: the created file is intact.
             assert_eq!(run.read("hello.py").as_deref(), Some(SCRIPT));
         },
     );

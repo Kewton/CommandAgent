@@ -76,8 +76,9 @@ except workers); `CLAUDE.md` has the full Team table:
   not push, create PRs, or merge. Worker auto-yes follows harness section 4.
 
 Every session runs `commandmate whoami` first. Antigravity is not part of the
-team (harness document, section 1). "Done" means `commandmate wait
-<worktree> --instance <id> --verify` exited 0.
+team; it may only be asked read-only questions, experimentally, as harness
+section 1a describes. "Done" means `commandmate wait <worktree> --instance <id>
+--verify` exited 0.
 
 Authority in this chain:
 

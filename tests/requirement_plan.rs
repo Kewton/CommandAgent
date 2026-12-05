@@ -1646,7 +1646,10 @@ fn the_last_iteration_failure_kind_decides_the_release_reason() {
     for (id, error_part) in [
         ("once-last-provider-failure", "scripted client exhausted"),
         ("once-last-normalization-failure", "malformed"),
-        ("once-last-fatal-tool", "blocked"),
+        // Issue #1238: the last step is a Write into `.git`, refused by workspace
+        // policy (`workspace_policy_blocked`, a hard error). The dangerous Bash
+        // spelling it used before is now recoverable.
+        ("once-last-fatal-tool", "workspace_policy_blocked"),
         ("once-last-cancel", "interrupted"),
     ] {
         let trace = run_fixture_row(id);

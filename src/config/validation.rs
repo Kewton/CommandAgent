@@ -53,6 +53,41 @@ pub(super) fn validate_config_files(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Registers the redaction values a `--extension-root` flag overrides, using
+/// develop's own per-file parse so the traversal is identical: it skips empty
+/// and comment-only lines, opens and validates sections, defers an unselected
+/// preset's expansions, and registers each top-level value's `${ENV}` as it
+/// reads. A file it rejects is dropped and the next layer read; the walk stops
+/// at the first accepted file that declares `extension_root`, exactly where
+/// develop's `configured_extension_root` stopped. Nothing here can fail.
+pub(super) fn register_top_level_values(root: &Path) {
+    for path in config_paths(root) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if super::parse_config_file(&path, &text, None).is_err() {
+            continue;
+        }
+        if declares_extension_root(&text) {
+            break;
+        }
+    }
+}
+
+/// Whether `text` sets `extension_root` at the top level. The caller has
+/// already accepted the whole file, so a top-level line with this key is the
+/// value develop stored and stopped at.
+fn declares_extension_root(text: &str) -> bool {
+    text.lines()
+        .map(strip_toml_comment)
+        .map(str::trim)
+        .take_while(|line| !line.starts_with('['))
+        .any(|line| {
+            line.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "extension_root")
+        })
+}
+
 /// One-line location of a TOML syntax error: the file and the 1-based line,
 /// without the parser's source excerpt, which would echo the offending value.
 pub(super) fn invalid_toml_location(path: &Path, text: &str, error: &toml::de::Error) -> String {

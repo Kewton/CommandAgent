@@ -6,6 +6,6 @@
   "regenerate_digests": "shasum -a 256 fixtures/recorded/* fixtures/synthetic/*",
   "fixture_sha256": {
     "recorded/runs.jsonl": "0443c56d0ad9910a2903c8a683959308aa24a2ced52b219d22003c61c69320e7",
-    "synthetic/cases.json": "f3b268b43748c3c36d295f60ab1dea02532d8525c112c817b6069760ce47cd93"
+    "synthetic/cases.json": "d07b26138a2c8be916dd278491868a36d28cc18f2dca60e3015cfc05863c2950"
   }
 }

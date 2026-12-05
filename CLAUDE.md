@@ -169,6 +169,8 @@ CommandMate `mem` is on for `develop` and `feature/**`; follow the
 
 ## Antigravity
 
-No AI session sends to, starts, schedules, or enables auto-yes for an
-`antigravity` instance, or runs `agy` (including `agy --version`). See harness
-section 1.
+Experimental (user decision, 2026-12-05): the PM and the development leader may
+ask read-only questions through `scripts/agy-parallel.py` while the user is
+watching. No AI session otherwise runs `agy` (including `agy --version`) or
+sends to, starts, schedules, or enables auto-yes for an `antigravity` instance.
+The conditions are in harness section 1a.

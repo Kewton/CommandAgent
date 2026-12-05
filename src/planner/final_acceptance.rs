@@ -793,6 +793,7 @@ pub(super) fn try_final_acceptance_compile_regeneration(
                 before_error_count,
                 &[],
             );
+            crate::minimal_loop::loop_run::continue_unless_run_cap_stop(err)?;
             return Ok(false);
         }
     };
