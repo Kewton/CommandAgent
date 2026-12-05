@@ -16,10 +16,12 @@ Lessons and procedures that every session must follow belong here.
   (2026-12-05, 「このリポジトリで許可したい。また、同時に複数依頼指定も良い。」
   「実験的にagy -p を直接複数起動する方法としたいです。」). It replaces the
   2026-11-16 ban and the later notes that requests to Antigravity go through the
-  user. Only `scripts/agy-parallel.py`, under harness section 1a. Antigravity is
-  still never a worker. Run it in the background as section 1a shows, with the
-  log outside the result directory, so the caller's own command timeout does
-  not cut it.
+  user. Only `scripts/agy-parallel.py`, under harness section 1a. The same day
+  the user decided that one approval may cover a batch, that the PM also runs it
+  while the user is away, and that every Issue gets Antigravity's concrete
+  approach before it starts. Antigravity is still never a worker. Run it in the
+  background as section 1a shows, with the log outside the result directory, so
+  the caller's own command timeout does not cut it.
 - **Who answers open prompts** (2026-11-21, 「毎回私が選択する訳にはいかないので
   ルールを見直して下さい」). The user no longer answers every prompt. The leader
   answers a worker's prompt inside the Issue's scope and any refusal or
