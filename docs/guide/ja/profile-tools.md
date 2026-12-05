@@ -198,8 +198,8 @@ run を終わらせたかが分かれば、何を直すべきかも分かりま�
 
 `stage.deadline_seconds` は名前が単数でも、run 全体で 1 つの時計です。最初の段の呼び出しで
 始まり、採用された tool の `deadline_seconds` のうち最も小さいものになり、resume や段の
-session の reset では数え直しません。封筒の `limits.timeout_ms` は、run ではなく 1 つの
-tool の process を区切る、別の上限です。
+session の reset では数え直しません。descriptor の `process.limits.timeout_ms` は、run
+ではなく 1 つの tool の process を区切る、別の上限です。
 
 descriptor をすべて書き換えずに 1 つのプロファイルだけ短くしたいときは、
 `[profile_tools.stages.limits]` で 1 か所だけ絞ります。operator の descriptor が上限のままで、

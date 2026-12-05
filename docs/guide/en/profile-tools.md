@@ -211,8 +211,9 @@ A structured-stage run is bounded by three clocks with different scopes (Issue
 `stage.deadline_seconds` is a single run-wide clock even though the name is
 singular: it starts at the run's first stage call, is the smallest
 `deadline_seconds` across the admitted tools, and is not restarted by a resume
-or a stage session reset. A one-process time limit (`limits.timeout_ms` in the
-envelope) is a separate bound on one tool's process, not on the run.
+or a stage session reset. A one-process time limit (the descriptor's
+`process.limits.timeout_ms`) is a separate bound on one tool's process, not on
+the run.
 
 To give one profile a smaller bound without editing every descriptor, narrow it
 in one place under `[profile_tools.stages.limits]`. The operator's descriptor
