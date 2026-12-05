@@ -4,5 +4,6 @@ mod compatible_reasoning_replay_preset;
 mod native_tool_prompt_contract;
 mod nextjs_domain_knowledge;
 mod openai_compatible_provider;
+mod openai_compatible_proxy_retry;
 mod provider_finish_reason;
 mod stream_idle_deadline;

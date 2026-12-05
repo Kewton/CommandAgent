@@ -441,7 +441,7 @@ No-Go when completion rate or acceptance regresses, when resubmissions or failed
 checks grow, when the wall-clock gain is within run-to-run noise, or when the
 post-reset prefix-cache misses and re-reads consume the gain. Until a Go verdict
 is recorded with evidence, the default stays `shared` and the variable remains
-opt-in. `musubi-ca-pack`'s `arguments_sha256` audit needs Issue #1182 in place
+opt-in. A downstream `arguments_sha256` audit needs Issue #1182 in place
 first: a boundary reset drops earlier stages' `tool_calls` from the active
 session. If re-reads erode the gain, the follow-up is a richer host-side handoff,
 not LLM summarization.

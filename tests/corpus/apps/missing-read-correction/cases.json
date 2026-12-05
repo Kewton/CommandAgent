@@ -8,6 +8,7 @@
     {"name":"unrelated-success", "batches":[["a"],["ready.txt"],["a"],["ready.txt"],["a"]], "stop":true},
     {"name":"alternating", "batches":[["a"],["b"],["a"],["b"],["a"]], "stop":true},
     {"name":"same-batch", "batches":[["a","./a","a"]], "stop":true},
+    {"name":"absolute-and-relative", "batches":[["$ROOT/a"],["a"],["$ROOT/./a"]], "stop":true},
     {"name":"distinct-inspection", "batches":[["a","b","c","d","ready.txt"]], "stop":false}
   ]
 }

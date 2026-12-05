@@ -46,7 +46,15 @@ gates:
     # .config/nextest.toml with retries = 0), then the two compile_fail doctests
     # under src/. Neither run skips, ignores, or filters a test. The timeout is
     # unchanged from the cargo test gate.
-    command: "RUSTFLAGS='-D warnings' cargo nextest run --all-targets && RUSTFLAGS='-D warnings' cargo test --doc"
+    #
+    # The two commands now live in scripts/verify-rust-tests.sh so the outer
+    # nextest run can go under the machine-wide lock (Issue #1248). The id, the
+    # timeout and the commands are unchanged. With COMMANDAGENT_HEAVY_LOCK unset
+    # the script runs the commands directly; when it names the local lock tool,
+    # one acquisition covers the whole run. The gate itself is never wrapped
+    # from outside: the server runs it in another process tree, so two locks
+    # could deadlock.
+    command: "bash scripts/verify-rust-tests.sh"
     timeoutSec: 3600
   - id: nextjs-oracle-ruff
     command: "ruff check --isolated --select E4,E7,E9,F,I --ignore E402 scripts/nextjs_domain_oracle.py tests/test_nextjs_domain_oracle.py"
@@ -65,6 +73,18 @@ gates:
     timeoutSec: 300
   - id: prepare-issue-worktree-pytest
     command: "python3 -m pytest tests/test_prepare_issue_worktree.py -q"
+    timeoutSec: 600
+  - id: agy-parallel-ruff
+    command: "ruff check --isolated --select E4,E7,E9,F,I --ignore E402 scripts/agy-parallel.py tests/test_agy_parallel.py"
+    timeoutSec: 300
+  - id: agy-parallel-pytest
+    command: "python3 -m pytest tests/test_agy_parallel.py -q"
+    timeoutSec: 900
+  - id: verify-rust-tests-ruff
+    command: "ruff check --isolated --select E4,E7,E9,F,I --ignore E402 tests/test_verify_rust_tests.py"
+    timeoutSec: 300
+  - id: verify-rust-tests-pytest
+    command: "python3 -m pytest tests/test_verify_rust_tests.py -q"
     timeoutSec: 600
 options:
   baseRef: develop

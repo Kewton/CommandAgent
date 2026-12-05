@@ -64,19 +64,79 @@ The one way an AI session runs `agy` is:
 python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <commit>]
 ```
 
-- Who: the PM and the development leader, while the user is watching. Not
-  workers, not the reviewer or the judge, never from a schedule or an
-  unattended run.
+- Who: the PM and the development leader. The leader runs it only while the
+  user is watching. The PM may also run it while the user is away (user
+  decision, 2026-12-05, 「PMが agy -p を使用して実施するようにしてほしい」).
+  Not workers, not the reviewer or the judge, and never from CommandMate
+  Schedule.
+- Approval: before a run, the user is told the number of briefs and what they
+  ask, and approves. One approval may cover a whole batch named in advance,
+  such as the questions before starting the Issues of a milestone (user
+  decision, 2026-12-05, 「まとめて1回の了承でよい」). While the user is away the
+  PM runs only what such an approval covers.
+- Before an Issue of this repository starts (a new dispatch), the PM has
+  Antigravity make its approach concrete and waits for the answer (user
+  decision, 2026-12-05, 「すべてのIssueについて着手するまえに antigravity に
+  対応方針の具体化を依頼しそれが完了してから着手するようにしてください。」). The PM
+  checks the answer against the code before using it. This is not required for
+  documentation-only changes, release preparation or urgent CI repairs (user
+  decision, 2026-12-05).
 - What: questions answered once by reading, such as pitfalls of a risky Rust
   Issue before it starts, an independent design review, or an investigation. No
-  implementation. An answer is data; do not loop it into another agent's turns.
+  implementation. An answer is data; do not loop it into another agent's turns,
+  with the one exception below.
+- Reviews (user decision, 2026-12-06): the PM may also ask for the independent
+  review of a branch of this repository. The brief tells the agent to read only
+  and to run no command, and `--rev` names the reviewed head. When the diff does
+  not fit the brief, the PM may add it as a file in a throwaway local commit on
+  top of that head (`git commit-tree`; no branch moves, nothing is pushed) and
+  pass that commit as `--rev`. The PM reads the answer and may copy its findings
+  into a brief to the development leader; each further review run counts against
+  the same approval.
+- While the user is away: one brief per run until the script protects its own
+  prepared input (#1283). A result that is not `ok` is not retried more than
+  once. After `modified_files`, `scan_failed` or `not_stopped`, no further run
+  starts until the user has looked.
 - Several briefs may be given at once. At most 4 run in parallel (default 2).
   Parallel runs use the plan's weekly quota faster.
-- Each run reads a throwaway clone of one committed revision. Uncommitted work
-  and `.env` are not in it. The clone is not a sandbox: do not name paths
-  outside it, secrets, or another repository in a brief.
-- A result counts only when its status is `ok`. Headless `agy` exits 0 even
-  when it was denied a tool call, so read the answer.
+- Each run reads a throwaway copy of one committed revision, built with
+  `git archive` and unpacked with Python `tarfile` (`filter="data"`), so the
+  copy has no `.git` directory, no links to the source repository and no record
+  of its path. Uncommitted work and `.env` are not in it; a tracked `.env`
+  anywhere in the tree, or a source other than this repository, is refused.
+  The copy is not a sandbox: do not name paths outside it, secrets, or another
+  repository in a brief.
+- Right before and right after the run, every entry of the copy (path, type,
+  mode, size and SHA-256, or a symlink target) is recorded and compared through
+  directory descriptors, following no links. No `git` and no other process
+  reads or executes anything inside the copy. A difference is
+  `modified_files` and the copy is kept. A replaced work directory is neither
+  scanned nor deleted; the copy is kept as `scan_failed`.
+- A result counts only when its status is `ok`: `agy`'s own `status` is the
+  documented `SUCCESS`, there is no denied tool request, and `DONE:` is the
+  last non-empty line of the answer. Headless `agy` exits 0 even when it was
+  soft-denied a tool call, so a non-empty `denied_actions` array or the
+  documented denial notice on stderr is the distinct status `denied`, never
+  `ok`. The script adds no permission-widening flag, allow rule or setting.
+- `--timeout` ends the whole process group; the same bound is passed to `agy`
+  as `--print-timeout` so it still holds if the script itself is killed. Run
+  the script in the background so the caller's own command timeout does not
+  cut it, and keep the log outside the result directory:
+
+  ```bash
+  run=workspace/tmp/agy-run/1205-1
+  brief=workspace/tmp/agy-run/1205-1.md
+  mkdir -p "$run"
+  rm -rf "$run/out"
+  nohup python3 scripts/agy-parallel.py "$brief" --out "$run/out" \
+    > "$run/script.log" 2>&1 &
+  pid=$!
+
+  # Wait for "$run/out/summary.json", but stop if the process ends without one.
+  until [ -f "$run/out/summary.json" ] || ! kill -0 "$pid" 2>/dev/null; do
+    sleep 5
+  done
+  ```
 - Still forbidden: `send`, `ask` (including `--headless`, which this experiment
   does not use), `respond`, relays or auto-yes toward an `antigravity`
   instance; running `agy` any other way, including `agy --version`; the
@@ -103,7 +163,7 @@ still applies to sending to an `antigravity` instance.
 | Leader's own tool prompts | auto-yes (see section 4) | A prompt that auto-yes leaves open (stop pattern hit) goes to the PM; the PM answers within its authority and sends anything else (merge, destructive git, CommandMate start/stop, Issue edits) to the user |
 | Create PRs and merge | **User**, delegated to the PM (merge 2026-09-30; PR creation for Issues whose dispatch the user approved, 2026-10-13) | The PM approves PR creation only when every condition in section 3, step 5 holds, and runs a merge only when every condition in step 6 holds; otherwise it asks the user |
 | Run UAT and its bounded fix loop | PM | |
-| Ask Antigravity (`scripts/agy-parallel.py`) | PM or leader, while the user is watching | Experimental, section 1a |
+| Ask Antigravity (`scripts/agy-parallel.py`) | PM or leader, after the user's approval; only the PM while the user is away | Experimental, section 1a |
 | Edit, close, or relabel Issues | User | |
 | Start, stop, or restart CommandMate | User | Never done to resolve an ambiguous failure |
 

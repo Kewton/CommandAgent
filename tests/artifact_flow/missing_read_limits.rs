@@ -49,6 +49,7 @@ impl ChatClient for Replay {
 
 fn execute(batches: Vec<Vec<ToolCall>>) -> (bool, Vec<Value>, bool) {
     let root = tempfile::tempdir().unwrap();
+    let batches = expand_absolute_placeholders(batches, root.path());
     std::fs::write(root.path().join("ready.txt"), "existing source").unwrap();
     let contract = root.path().join("completion-contract.json");
     let bytes = serde_json::to_vec(&json!({
@@ -95,6 +96,38 @@ fn execute(batches: Vec<Vec<ToolCall>>) -> (bool, Vec<Value>, bool) {
         verifier
     );
     (result.is_ok(), events, root.path().join(TARGET).exists())
+}
+
+/// Issue #1250: the corpus may spell a call as a workspace-internal absolute
+/// path (`$ROOT/...`). The placeholder is expanded here because the temp root
+/// is only known at run time; every other spelling is passed through unchanged.
+fn expand_absolute_placeholders(
+    batches: Vec<Vec<ToolCall>>,
+    root: &std::path::Path,
+) -> Vec<Vec<ToolCall>> {
+    let root = root.to_path_buf();
+    batches
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|mut call| {
+                    let expanded = call
+                        .arguments
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(|value| value.strip_prefix("$ROOT/"))
+                        .map(|relative| root.join(relative).to_string_lossy().into_owned());
+                    if let (Some(expanded), Some(object)) =
+                        (expanded, call.arguments.as_object_mut())
+                    {
+                        object.insert("path".to_string(), Value::from(expanded));
+                    }
+                    call
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn write(content: &str) -> Vec<ToolCall> {
@@ -150,6 +183,128 @@ fn corpus_repetitions_stop_but_distinct_missing_inspection_can_continue() {
             );
         }
     }
+}
+
+/// Issue #1250 regression: the `astropy__astropy-13398` shape — a nonexistent
+/// workspace-internal absolute `Read` in the same turn as a `Bash` call. Both
+/// calls are dispatched, the miss is recoverable, and the run continues to the
+/// registered verifier instead of aborting on the first occurrence.
+///
+/// r1: the assertions now pin the two facts the reviewer asked for — the Read
+/// went through `tool_args_path_normalized`, and the same-batch Bash actually
+/// executed (not skipped) after it.
+#[test]
+fn absolute_missing_read_shares_a_turn_with_bash_and_still_recovers() {
+    let batches = vec![
+        vec![
+            ToolCall::new("Read", json!({"path":"$ROOT/astropy/altaz.py"})),
+            ToolCall::new(
+                "Bash",
+                json!({"command":"sed -n '1,120p' astropy/altaz.py || true"}),
+            ),
+        ],
+        write(SOURCE),
+    ];
+    let (ok, events, exists) = execute(batches);
+    assert!(ok, "{events:?}");
+    assert!(exists, "{events:?}");
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "tool_args_path_normalized"
+                && event["tool"] == "Read"
+                && event["normalized"] == "astropy/altaz.py"
+        }),
+        "the Read must take the normalization boundary: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "tool_validation_error"
+                && event["name"] == "Read"
+                && event["error_kind"] == "read_path_missing"
+        }),
+        "{events:?}"
+    );
+    // The same-batch Bash ran; a skipped sibling would leave no ok/execute event
+    // for it between the Read miss and the following turn's Write.
+    let bash_ok = events
+        .iter()
+        .position(|event| {
+            event["event"] == "tool_execute" && event["name"] == "Bash" && event["status"] == "ok"
+        })
+        .expect("the same-batch Bash must execute, not be skipped");
+    let read_miss = events
+        .iter()
+        .position(|event| event["event"] == "tool_validation_error" && event["name"] == "Read")
+        .expect("the Read miss is recorded");
+    assert!(
+        read_miss < bash_ok,
+        "Bash must run after the Read miss in the same batch: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "tool_execute"
+                && event["name"] == "Read"
+                && event["status"] == "error"
+        }),
+        "an ordinary miss must not be a fatal tool_execute error: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "completion_verify" && event["ok"] == true),
+        "{events:?}"
+    );
+}
+
+/// Issue #1250 r1 blocker 2: a multi-call batch whose Bash changes into a
+/// not-yet-created directory (the route Bash actually uses — there is no
+/// `cwd` argument) must not stop the batch. The failing Bash and the following
+/// call in the same batch still run, and the run continues to verification.
+#[test]
+fn bash_cd_into_a_missing_directory_does_not_stop_the_rest_of_the_batch() {
+    let batches = vec![
+        vec![
+            ToolCall::new(
+                "Bash",
+                json!({"command":"cd not-created-dir && sed -n '1,5p' astropy/altaz.py"}),
+            ),
+            ToolCall::new("Read", json!({"path":"ready.txt"})),
+        ],
+        write(SOURCE),
+    ];
+    let (ok, events, exists) = execute(batches);
+    assert!(ok, "{events:?}");
+    assert!(exists, "{events:?}");
+    let bash_failed = events
+        .iter()
+        .position(|event| {
+            event["event"] == "tool_execute" && event["name"] == "Bash" && event["status"] == "ok"
+        })
+        .expect("the failing-cd Bash still executes as an ordinary outcome");
+    let later_read = events
+        .iter()
+        .position(|event| {
+            event["event"] == "tool_execute" && event["name"] == "Read" && event["status"] == "ok"
+        })
+        .expect("the later call in the same batch must still run");
+    assert!(
+        bash_failed < later_read,
+        "the later call runs after the in-command cd failure: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "tool_validation_error"
+                && event["name"] == "Bash"
+                && event["error_kind"] == "bash_path_confinement_error"
+        }),
+        "a nonexistent working directory is not a confinement refusal: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "completion_verify" && event["ok"] == true),
+        "{events:?}"
+    );
 }
 
 #[test]
