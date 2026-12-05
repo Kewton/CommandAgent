@@ -66,6 +66,12 @@ gates:
   - id: prepare-issue-worktree-pytest
     command: "python3 -m pytest tests/test_prepare_issue_worktree.py -q"
     timeoutSec: 600
+  - id: agy-parallel-ruff
+    command: "ruff check --isolated --select E4,E7,E9,F,I --ignore E402 scripts/agy-parallel.py tests/test_agy_parallel.py"
+    timeoutSec: 300
+  - id: agy-parallel-pytest
+    command: "python3 -m pytest tests/test_agy_parallel.py -q"
+    timeoutSec: 900
 options:
   baseRef: develop
   skipInPrimaryCheckout: true

@@ -234,6 +234,10 @@ ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
   workspace/management/scripts
 python3 -m pytest tests/test_codex_orchestrate.py -q
 python3 -m unittest discover -s workspace/management/scripts -p 'test_*.py'
+ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
+  scripts/agy-parallel.py \
+  tests/test_agy_parallel.py
+python3 -m pytest tests/test_agy_parallel.py -q
 ruff check --isolated --select E4,E7,E9,F,I --ignore E402 tests/test_prepare_issue_worktree.py
 python3 -m pytest tests/test_prepare_issue_worktree.py -q
 python3 tests/eval/test_acceptance_contract.py
