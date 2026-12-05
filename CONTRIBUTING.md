@@ -52,10 +52,11 @@ Run the complete Rust test suite from the repository root:
 cargo test --all-targets
 ```
 
-That plain command stays the default and needs nothing extra. CI and `just ci`
-run the same targets through `cargo-nextest`, which gives every test its own
-process and schedules them across all cores; install it only if you want the
-same runner locally:
+That plain command stays the default and needs nothing extra. CI, `just ci` and
+`scripts/ci.sh` run the same targets through `cargo-nextest`, which gives every
+test its own process and schedules them across all cores, so `just ci` and
+`scripts/ci.sh` require it. Install it to run them, or to use the same runner
+locally:
 
 ```bash
 cargo install cargo-nextest --locked   # or: cargo binstall cargo-nextest
