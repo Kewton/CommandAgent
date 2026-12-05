@@ -11,15 +11,17 @@ cargo clippy --all-targets -- -D warnings
 # #[ignore]d), so they are not invoked a second time here. nextest does not run
 # doctests, so `cargo test --doc` runs next and fails the job if a documented
 # example breaks. After both runs, the JUnit report that the `ci` profile writes
-# is read back: a required target that stops being built or run, or a single
-# failed test, fails the job instead of passing as a silent coverage gap. The
-# tool is pinned in `.github/workflows/ci.yml`; a contributor without it can
-# still run plain `cargo test --all-targets`, which this script does not require.
+# is read back together with Cargo's resolved targets: a required target that
+# stops being built or run, points at another source, or has a single failed
+# test fails the job instead of passing as a silent coverage gap. The tool is
+# pinned in `.github/workflows/ci.yml`; a contributor without it can still run
+# plain `cargo test --all-targets`, which this script does not require.
 RUST_TEST_JUNIT="$PWD/target/nextest/ci/junit.xml"
 rust_log="$(mktemp)"
+cargo_metadata="$(mktemp)"
 providerless_report=""
 cleanup() {
-  rm -f "$rust_log"
+  rm -f "$rust_log" "$cargo_metadata"
   if [ -n "$providerless_report" ]; then
     rm -f "$providerless_report"
   fi
@@ -28,28 +30,44 @@ trap cleanup EXIT
 rm -f "$RUST_TEST_JUNIT"
 cargo nextest run --all-targets --profile ci --no-fail-fast 2>&1 | tee "$rust_log"
 cargo test --doc
-python3 - "$RUST_TEST_JUNIT" "$rust_log" <<'PY'
+# The target's source cannot be inferred from a left-over tests/<name>.rs, so
+# read Cargo's own resolution. `--no-deps` resolves the manifest without
+# building anything.
+cargo metadata --no-deps --format-version 1 > "$cargo_metadata"
+python3 - "$RUST_TEST_JUNIT" "$rust_log" "$cargo_metadata" <<'PY'
+import json
 import pathlib
 import re
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
 
-junit_path, log_path = sys.argv[1], sys.argv[2]
+junit_path, log_path, metadata_path = sys.argv[1], sys.argv[2], sys.argv[3]
 required = ("corpus_regression", "generality_guardrails", "conformance")
 
 
-def required_source(target):
-    """The source file a required target must still exist as.
+def resolve_test_source(metadata, package, target):
+    """The source Cargo compiles for `package`'s test target `target`.
 
-    nextest does not print cargo's `Running tests/<name>.rs (<exe>)` line, so
-    the JUnit report is the only place a required target would show up. A
-    renamed or deleted target could therefore vanish without a trace if the
-    report were trusted alone. Checking `tests/<name>.rs` against the manifest
-    separately keeps the check from being weaker than the develop version,
-    which matched both the source path and the executable name in the log.
+    A left-over `tests/<name>.rs` proves nothing: a `[[test]]` entry can point
+    the same name at another file, and the JUnit suite would still be
+    `<package>::<name>`. Comparing Cargo's resolved `src_path` checks the file
+    the run actually compiled, which is what the develop version did by
+    matching the log's source path and executable name.
     """
-    return pathlib.Path("tests") / f"{target}.rs"
+    packages = [entry for entry in metadata.get("packages", []) if entry.get("name") == package]
+    if len(packages) != 1:
+        return None, None, f"cargo metadata lists {len(packages)} packages named {package}"
+    package_entry = packages[0]
+    targets = [
+        entry
+        for entry in package_entry.get("targets", [])
+        if "test" in entry.get("kind", []) and entry.get("name") == target
+    ]
+    if len(targets) != 1:
+        return None, None, f"cargo metadata lists {len(targets)} test targets named {target}"
+    manifest_dir = pathlib.Path(package_entry["manifest_path"]).parent
+    return pathlib.Path(targets[0]["src_path"]), manifest_dir, None
 
 
 manifest = pathlib.Path("Cargo.toml")
@@ -57,6 +75,12 @@ try:
     package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
 except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
     print(f"cannot read the package name from {manifest}: {error}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    metadata = json.loads(pathlib.Path(metadata_path).read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as error:
+    print(f"cannot read cargo metadata: {error}", file=sys.stderr)
     sys.exit(1)
 
 try:
@@ -80,9 +104,13 @@ for suite in root.iter("testsuite"):
 
 problems = []
 for target in required:
-    source = required_source(target)
-    if not source.is_file():
-        problems.append(f"{target}: source {source} is missing")
+    source, manifest_dir, error = resolve_test_source(metadata, package, target)
+    if error is not None:
+        problems.append(f"{target}: {error}")
+        continue
+    expected = (manifest_dir / "tests" / f"{target}.rs").resolve()
+    if source.resolve() != expected:
+        problems.append(f"{target}: Cargo resolves this target to {source}, not {expected}")
         continue
     full_id = f"{package}::{target}"
     matches = suites.get(full_id, [])

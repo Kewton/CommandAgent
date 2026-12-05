@@ -270,6 +270,9 @@ apply, and authority in harness section 2 is unchanged.
     one-thread test group in that file, because they measure a real wall-clock
     cap and no longer share a process-level mutex. Plain
     `cargo test --all-targets` still passes for a checkout without the tool.
+    `scripts/ci.sh` checks the three required targets against `cargo metadata`
+    as well as the JUnit report, so a target whose `[[test]]` entry points at
+    another source fails even when `tests/<name>.rs` still exists.
     - **The runner and the slots** (user decision 2026-12-05). nextest starts
       each test as its own process through the cargo runner `with-cargo-slot`,
       and it sets `NEXTEST_RUN_ID` on every process it starts: the test
