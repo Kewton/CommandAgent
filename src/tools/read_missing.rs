@@ -24,8 +24,10 @@ pub(crate) fn from_error(error: &anyhow::Error) -> Option<&MissingRead> {
 }
 
 /// Capture before lookup so a failure after lookup can also be checked against
-/// the original root/ancestors. Absolute/salvaged requests retain legacy errors:
-/// normalization must not erase evidence of a symlink for this new allowance.
+/// the original root/ancestors. A workspace-internal absolute path is admitted
+/// as its lexical tail (Issue #1250); a salvable spelling, an outside path, or a
+/// symlinked component retains the legacy error, so normalization never erases
+/// evidence of a symlink for this allowance.
 pub(crate) struct ReadFailureContext {
     proof: Option<Proof>,
 }
@@ -82,7 +84,13 @@ impl ReadFailureContext {
 impl Proof {
     fn capture(context: &ToolContext, raw: &str) -> Option<Self> {
         let root = context.root.canonicalize().ok()?;
-        let relative: PathBuf = if validate_workspace_relative(raw).is_ok() {
+        // The spelled workspace-relative paths whose components must all be
+        // safe: the raw relative path, and for an absolute request both the
+        // lexical tail *and* its redundant-root-stripped form. Every candidate
+        // is checked below before any of them is adopted, so a same-named child
+        // component cannot slip past the symlink/policy/protected guards.
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let spelled: PathBuf = if validate_workspace_relative(raw).is_ok() {
             // A salvable spelling is rewritten by the registry and keeps the
             // legacy (unclassified) error, so it is not an ordinary miss here.
             if super::path_guard::normalize_workspace_path(&context.root, raw)
@@ -91,69 +99,69 @@ impl Proof {
             {
                 return None;
             }
-            strip_redundant_root_prefix(&root, raw)
-                .components()
-                .filter(|component| !matches!(component, Component::CurDir))
-                .collect()
+            workspace_relative(raw)?
         } else {
             // Issue #1250: a workspace-internal absolute path is admitted as its
             // lexical workspace-relative tail. Only `AbsoluteInsideWorkspace` is
-            // taken; a salvaged spelling, an outside path, or any symlinked
-            // component stays unclassified (the ancestor walk below refuses a
-            // symlink, and lexical spelling keeps that evidence visible).
+            // taken; a salvaged spelling or an outside path stays unclassified.
             if !Path::new(raw).is_absolute() {
                 return None;
             }
-            let tail = lexical_relative_inside_root(&context.root, &root, raw)?;
-            // Issue #1250 r1: align the proof with the path the registry actually
-            // adopts. `resolve_existing_checked` (and `classify_lookup`) drop a
-            // leading component equal to the root's name, so a same-named child
-            // directory must be stripped here too; otherwise `resolved` and
-            // `proof.path` differ and the ordinary miss stays unclassified. This
-            // mirrors what the relative branch already does.
-            strip_redundant_root_prefix(&root, tail.to_str()?)
-                .components()
-                .filter(|component| !matches!(component, Component::CurDir))
-                .collect()
+            lexical_relative_inside_root(&context.root, &root, raw)?
         };
-        if relative.as_os_str().is_empty() {
-            return None;
+        // The registry looks up `strip_redundant_root_prefix(spelled)` and may
+        // adopt it, so the proof must use that form; but the pre-strip spelling
+        // must pass the same guards first, or a same-named child that is a
+        // symlink or a non-directory would never be inspected (Issue #1250 r2).
+        let stripped = workspace_relative_from_prefix(&root, &spelled)?;
+        if stripped != spelled {
+            candidates.push(spelled);
         }
-        let path = root.join(&relative);
-        ensure_tool_path_allowed(&root, &root.join(raw), context.workspace_policy).ok()?;
-        ensure_tool_path_allowed(&root, &path, context.workspace_policy).ok()?;
-        if [raw, relative.to_str()?].iter().any(|path| {
-            crate::minimal_loop::protected_paths::matching_path(
-                &root,
-                path,
-                &context.protected_paths,
-            )
-            .is_some()
-        }) {
+        candidates.push(stripped);
+        if candidates
+            .iter()
+            .any(|candidate| candidate.as_os_str().is_empty())
+        {
             return None;
         }
         let root_metadata = std::fs::symlink_metadata(&root).ok()?;
         if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
             return None;
         }
-        let mut ancestors = vec![(root.clone(), root_metadata)];
-        let mut current = root.clone();
-        let mut components = relative.components().peekable();
-        while let Some(component) = components.next() {
-            current.push(component);
-            match std::fs::symlink_metadata(&current) {
-                Ok(metadata) if metadata.file_type().is_symlink() => return None,
-                Ok(metadata) if components.peek().is_some() => {
-                    if !metadata.is_dir() {
-                        return None;
-                    }
-                    ancestors.push((current.clone(), metadata));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => break,
-                Err(_) => return None,
+        // The raw relative spelling keeps its legacy policy check; every
+        // candidate (including the pre-strip tail of an absolute request) is
+        // checked against the canonical root. Passing the absolute `raw` itself
+        // would strip against a non-canonical `context.root` and inspect system
+        // components above the workspace, so it is checked as `root.join(tail)`.
+        if validate_workspace_relative(raw).is_ok() {
+            ensure_tool_path_allowed(&root, &root.join(raw), context.workspace_policy).ok()?;
+        }
+        for candidate in &candidates {
+            ensure_tool_path_allowed(&root, &root.join(candidate), context.workspace_policy)
+                .ok()?;
+            if crate::minimal_loop::protected_paths::matching_path(
+                &root,
+                &candidate.to_string_lossy(),
+                &context.protected_paths,
+            )
+            .is_some()
+            {
+                return None;
             }
         }
+        if crate::minimal_loop::protected_paths::matching_path(&root, raw, &context.protected_paths)
+            .is_some()
+        {
+            return None;
+        }
+        let mut ancestors = vec![(root.clone(), root_metadata)];
+        for candidate in &candidates {
+            walk_ordinary_ancestors(&root, candidate, &mut ancestors)?;
+        }
+        // Adopt the stripped path (the one the registry looks up), keeping the
+        // proof and the resolved lookup aligned.
+        let relative = candidates.pop()?;
+        let path = root.join(&relative);
         Some(Self {
             requested_root: context.root.clone(),
             root,
@@ -196,6 +204,58 @@ impl Proof {
         }
         false
     }
+}
+
+/// Issue #1250: a workspace-relative spelling with its leading `.` components
+/// dropped. Used for the raw relative request.
+fn workspace_relative(raw: &str) -> Option<PathBuf> {
+    let relative: PathBuf = Path::new(raw)
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect();
+    Some(relative)
+}
+
+/// Issue #1250: the redundant-root-stripped form of a workspace-relative tail,
+/// matching the strip `resolve_existing_checked` applies at lookup time.
+fn workspace_relative_from_prefix(root: &Path, tail: &Path) -> Option<PathBuf> {
+    let stripped: PathBuf = strip_redundant_root_prefix(root, tail.to_str()?)
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect();
+    Some(stripped)
+}
+
+/// Walk the components of a workspace-relative candidate from the canonical
+/// root. A symlink, a non-directory parent, or an error other than a missing
+/// leaf refuses the classification; existing directory ancestors are recorded so
+/// [`Proof::still_ordinary_missing`] can re-check them. A missing component ends
+/// the walk (the leaf and everything below it may not exist yet).
+fn walk_ordinary_ancestors(
+    root: &Path,
+    relative: &Path,
+    ancestors: &mut Vec<(PathBuf, Metadata)>,
+) -> Option<()> {
+    let mut current = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return None,
+            Ok(metadata) if components.peek().is_some() => {
+                if !metadata.is_dir() {
+                    return None;
+                }
+                if !ancestors.iter().any(|(path, _)| path == &current) {
+                    ancestors.push((current.clone(), metadata));
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            Err(_) => return None,
+        }
+    }
+    Some(())
 }
 
 /// Issue #1250: the workspace-relative tail of a workspace-internal absolute

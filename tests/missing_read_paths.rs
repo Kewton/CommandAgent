@@ -228,6 +228,65 @@ fn absolute_missing_under_a_same_named_child_directory_is_classified() {
     assert_eq!(std::fs::read_dir(&same_named).unwrap().count(), 0);
 }
 
+/// Issue #1250 r2: the same-named child component that is preferred for the
+/// proof alignment must still be inspected. A symlink to `.`, a broken external
+/// symlink, a cycle, and a non-directory file must all keep the legacy
+/// (unclassified) error — the pre-strip tail is walked too.
+#[cfg(unix)]
+#[test]
+fn same_named_child_symlink_or_non_directory_stays_unclassified() {
+    use std::os::unix::fs::symlink;
+    let outside = tempfile::tempdir().unwrap();
+    for variant in ["dot", "broken", "cycle", "file"] {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let same_named = root.join("workspace");
+        match variant {
+            "dot" => symlink(".", &same_named).unwrap(),
+            "broken" => symlink(outside.path().join("absent"), &same_named).unwrap(),
+            "cycle" => symlink("workspace", &same_named).unwrap(),
+            "file" => std::fs::write(&same_named, "not a dir").unwrap(),
+            _ => unreachable!(),
+        }
+        let raw = same_named.join("missing.py");
+        let error = read_error(&context(&root), raw.to_str().unwrap());
+        assert_ne!(tool_error_kind(&error), MISSING, "{variant}: {error:#}");
+        assert!(!recoverable_tool_error(&error), "{variant}: {error:#}");
+    }
+}
+
+/// Issue #1250 r2: a protected parent below a same-named child must still be
+/// refused, including when `context.root` is non-canonical (`/var` vs
+/// `/private/var` on macOS). The candidate's own spelling is what the protected
+/// matcher sees.
+#[test]
+fn same_named_child_under_a_protected_parent_stays_unclassified() {
+    let root = tempfile::tempdir().unwrap();
+    let root_name = root
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let same_named = root.path().join(&root_name);
+    std::fs::create_dir(&same_named).unwrap();
+    std::fs::create_dir(same_named.join("checks")).unwrap();
+    let mut context = context(root.path());
+    context.protected_paths = vec![format!("{root_name}/checks")];
+    let raw = same_named.join("checks/verify.cjs");
+    let error = read_error(&context, raw.to_str().unwrap());
+    assert_ne!(tool_error_kind(&error), MISSING, "{error:#}");
+    assert!(
+        !root
+            .path()
+            .join(&root_name)
+            .join("checks/verify.cjs")
+            .exists()
+    );
+}
+
 /// Issue #1250 parity: `Bash` reading a nonexistent relative path is reported
 /// as an ordinary command outcome the loop can continue past, not a
 /// confinement refusal caused by the wrapping workspace-absolute `cd`.
