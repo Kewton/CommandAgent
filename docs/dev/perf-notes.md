@@ -883,20 +883,21 @@ whose build is stopped by the machine's 12288 MB heavy-lock memory cap (exit 137
 | campaign-03 a01 | invalid | sampled load5 14.26 during the warm-up; also a 10 GiB cap, not 20 GiB |
 | campaign-03 a02 | invalid | sampled load5 16.15 during the warm-up |
 | campaign-04 a01 | invalid | another worktree's cargo ran through the builds (`other_cargo = 1`); also a 10 GiB cap |
-| campaign-04 a02 | **valid** | peak load5 12.17; no other cargo; 20 GiB cap |
+| campaign-04 a02 | **valid** | peak load5 12.18 (Arm A; Arm B peaked 12.17, warm-up 9.78); no other cargo; 20 GiB cap |
 | campaign-05 a01 | invalid | another worktree's cargo ran through the builds (`other_cargo = 1`) |
 | campaign-05 a02 | invalid | build stopped by the memory cap: 12403 MB > 12288 MB, exit 137 |
-| campaign-06 a01 | **valid** | peak load5 13.72; no other cargo; 20 GiB cap |
+| campaign-06 a01 | **valid** | peak load5 13.72 (warm-up; Arm B 13.27, Arm A 12.57); no other cargo; 20 GiB cap |
 | campaign-06 a02 | invalid | sampled load5 17.32 during the builds |
 | campaign-07 a01 | invalid | sampled load5 14.94 during the warm-up |
 | campaign-07 a02 | invalid | build stopped by the memory cap: 12657 MB > 12288 MB, exit 137 |
-| campaign-08 a01 | **valid** | peak load5 13.44; no other cargo; 20 GiB cap |
+| campaign-08 a01 | **valid** | peak load5 13.44 (warm-up; Arm B 13.18, Arm A 12.70); no other cargo; 20 GiB cap |
 | campaign-09 a01 | invalid | sampled load5 14.26 during Arm A |
 | campaign-09 a02 | invalid | sampled load5 15.55 during the warm-up |
 
-(The `campaign-09` repetitions reversed the arm order to Arm A then Arm B; see the
-note under the results.) The machine carried other worktrees' cargo/nextest and a
-`Virtualization.framework` VM throughout, so windows stayed narrow. Setup faults
+(Both `campaign-09` attempts reversed the arm order to Arm A then Arm B, and both
+were invalidated on load; see the note under the results.) The machine carried
+other worktrees' cargo/nextest and a `Virtualization.framework` VM throughout, so
+windows stayed narrow. Setup faults
 (a stats-parse bug, an unbounded retry, an `own-pid` and a cap-check parse
 mismatch) are recorded in the measurement record as "not counted" with their cause
 and were corrected before the valid repetitions; no gate was weakened.
@@ -921,17 +922,16 @@ compiles. The `46.52 %` line in `--show-stats` is the cumulative rate *including
 the warm-up's* 187 misses and is not the interval rate.
 
 **Read the spread, not just the median.** The three B − A values are −15.4 s,
-−8.8 s and +1.3 s: two repetitions have the wrapper far ahead and one has it
-slightly behind. The bimodality tracks the third build, not the wrapper: in every
-repetition the warm-up (always the first build) is a stable 56–57 s, while the
-build that runs *third* is the slow one — in campaign-04 that third build was Arm
-A at 55.5 s (fast), but in campaign-06 and campaign-08 it was Arm A at 64.4 s and
-67.5 s. Arm B, which ran second in all three valid repetitions, stayed at
-52–57 s. A separate repetition in `campaign-09` swapped the order (Arm A second,
-Arm B third) and was invalidated on load, so the order effect is **not settled**:
-a fixed order in which Arm A is always third cannot separate "the wrapper is
-faster" from "the third build is slower". The median above is therefore a median
-of what was measured, not a claimed cause.
+−8.8 s and +1.3 s: two repetitions have Arm B far ahead and one has it slightly
+behind. The order was the same in all three valid repetitions: warm-up, then Arm B,
+then Arm A. Observed results in that order: warm-up 56.0–57.0 s in all three; Arm B
+52.1–56.8 s; Arm A 55.5–67.5 s. Arm A (the third build) was slower than Arm B in
+two of the three repetitions, and Arm B was slower in campaign-04. Both attempts to
+run the reversed order (Arm A second, Arm B third) in `campaign-09` (a01 and a02)
+were invalidated on load, so the study has **no valid reversed-order repetition**.
+The order effect and the wrapper's independent effect are therefore both
+**undetermined**, and this note attributes the spread to neither. The median above
+is a median of the three observed repetitions, not a claimed cause.
 
 #### What the cache did in the valid interval
 
@@ -941,11 +941,20 @@ the count is not a crate count and no dependency-vs-workspace crate split is
 claimed from these counters. The 13 misses are `commandagent` (the workspace crate)
 once plus 12 registry crates (`reqwest`, `serde`, `serde_core`, `serde_json`,
 `serde_spanned`, `serde_urlencoded`, `thiserror`, `toml`, `toml_datetime`,
-`toml_edit`, `uuid`, `yaml_serde`). The compile time of `commandagent` recorded in
-the valid campaign-08 interval is 26.218 s; the twelve registry misses took
-0.06–0.92 s each. sccache's interval `Non-cacheable calls` deltas are `crate-type`
-+93, `crate-type (bin)` +27, `crate-type (proc-macro)` +7 — the linking and
-code-generation work the cache does not touch (93 test executables are linked).
+`toml_edit`, `uuid`, `yaml_serde`). Per repetition (each from that repetition's
+server log, after the warm-up boundary):
+
+| repetition | `commandagent` compile | 12 registry misses |
+| --- | ---: | ---: |
+| campaign-04 a02 | 26.218 s | 0.034–0.919 s |
+| campaign-06 a01 | 23.441 s | 0.031–0.904 s |
+| campaign-08 a01 | 23.473 s | 0.033–0.919 s |
+
+Across the three valid intervals the `commandagent` compile is 23.441–26.218 s and
+the registry misses are 0.031–0.919 s. sccache's interval `Non-cacheable calls`
+deltas are `crate-type` +93, `crate-type (bin)` +27, `crate-type (proc-macro)` +7
+— the linking and code-generation work the cache does not touch (93 test
+executables are linked).
 
 This note does not convert those per-compile times into a "seconds saved" figure:
 the directly measured change is the B − A wall difference, and the per-compile
@@ -979,20 +988,28 @@ count or assertion was changed, so the opt-in procedure stands as written.
 
 #### Reading the result
 
-The opt-in procedure is **safe** — it breaks neither the cross-check nor any
-gate. The three-repetition median is **−8.8 s** (Arm B 55.6 s vs Arm A 64.4 s,
-93.05 % interval hit rate), but the per-repetition differences range from −15.4 s
-to +1.3 s and the slow arm is the one that runs third, so the direction is not
-settled by a fixed order. What is established is that the cache works (93 % hits),
-that it cannot touch the workspace crate (26.2 s) or the linking of 93 test
-executables, and that a warm cache reused from a different worktree still pays the
-full workspace compile. Two follow-ups, neither done in this Issue:
+The opt-in procedure is **safe under what was actually exercised**: the Linux cross
+`cargo-zigbuild clippy` check and the host Clippy gate both ran under the wrapper
+and passed, and the host gate failed closed on an injected warning (see the table
+above). No other gate was run under the wrapper.
 
-- setting `SCCACHE_BASEDIRS` to the checkout roots would make the workspace crate
-  cacheable across worktrees (the procedure's normalization step); that changes
-  the cache key and needs its own measurement;
-- the 93 test executables are the larger lever, and are #1204's / #1206's
-  subject, not sccache's.
+The three-repetition median is **−8.8 s** (Arm B 55.6 s vs Arm A 64.4 s, 93.05 %
+interval hit rate), but the per-repetition differences range from −15.4 s to
++1.3 s and all three valid repetitions used one fixed order, so neither the order
+effect nor the wrapper's independent effect is established; the median is reported
+as observed, not as a cause.
+
+For the workspace crate, the conclusion is limited to **unnormalized** runs:
+`SCCACHE_BASEDIRS` was unset (`Base directories (none)`) in every repetition, and
+under that setting the cache did not serve the workspace crate `commandagent`
+(23.4–26.2 s, a miss in all three). Whether it would under normalization is not
+measured here. Two follow-ups, neither done in this Issue:
+
+- setting `SCCACHE_BASEDIRS` to the checkout roots is the procedure's
+  normalization step; whether it lets the workspace crate be reused across
+  worktrees is **not measured here** and needs its own measurement;
+- the 93 test executables are linked every build and the cache does not touch
+  them; reducing that count is #1204's / #1206's subject, not sccache's.
 
 ### Measurement procedure (run after opt-in)
 
