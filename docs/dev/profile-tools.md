@@ -152,6 +152,46 @@ command) is admitted by the TUI command's check, with the effective profile.
 | `input_revision_mismatch` | A declared input no longer holds the adopted revision |
 | `schema_violation` | An argument failed the validator. The reason is bounded data, returned to the model |
 
+## The structured-stage clocks
+
+Structured stages are bounded by three separate clocks with different names, scopes, and
+owners (Issue #1276). They do not replace one another: a run may still have wall-clock budget
+left when the ledger deadline ends it, and the other way round. An operator reads a stop, and
+what a stage answer says, by knowing which clock wrote it.
+
+| Clock | Configured by | Scope | When it stops the run | What the run records |
+| --- | --- | --- | --- | --- |
+| Per-turn chat and stream limits (Issue #1192) | `--chat-timeout-secs`, `--stream-idle-timeout-secs`, `--stream-total-timeout-secs` | One provider turn: the whole chat, the time it is idle, and the time it streams | The provider turn ends as a timeout; the run's step fails | The provider's own timeout events; no stage record changes |
+| The step wall clock (Issue #1195) | `--step-wall-clock-cap-secs`, then `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS`, then the config preset's `step_wall_clock_cap_secs`, then a 15-minute default | One stage's elapsed time (`ClockBound::PerStage`), and the whole run's (`cap * stage_count`, `ClockBound::Run`) | A `loop_stop` with `reason = "step_wall_clock_exhausted"` and its measured `elapsed_ms`, `cap_ms`, and dominant time sink | A `loop_stop` event; the ledger deadline is not touched |
+| The G4 `StageLedger` deadline | `stage.deadline_seconds` in an operator descriptor, optionally narrowed once in `manifest.toml` `[profile_tools.stages.limits]` | One run-wide clock, from the first stage call to the run's end; a resume or a stage session reset does not restart it | A `stage_run_ended: deadline_exceeded` refusal, and one `stage_deadline_exceeded` event for the refused call | The refusal, plus the event's host-measured `elapsed_ms`, `elapsed_seconds`, `deadline_seconds`, and `clock_scope = "run_stage_ledger"` |
+
+The **G4 deadline is a single run-wide clock**, even though its field is named
+`stage.deadline_seconds`: it starts at the run's first stage call, is `min(deadline_seconds)`
+across the admitted tools, and may be narrowed once by the profile manifest. It is read only in
+`begin`, so the elapsed time an event reports is the time of the refused call, not the moment the
+deadline expired, and a process that started just before it may run on for up to
+`MAX_TIMEOUT_MS` more. A one-pinned-process time limit (`process.limits.timeout_ms`) is a fourth,
+separate bound: it limits one tool's process, not the run.
+
+### Narrowing once, under the operator's ceiling
+
+The operator owns the ceiling. A descriptor's `stage` block holds `attempts_per_target`,
+`attempts_per_run`, and `deadline_seconds`, and no profile or pack may widen them
+(`ContractRefusalKind::WidenedLimit` / `InvalidLimit`). To give one profile a smaller bound
+without duplicating every descriptor, narrow it once in the manifest under
+`[profile_tools.stages.limits]`; the effective limit is the operator's, narrowed:
+
+```toml
+[profile_tools.stages.limits]
+attempts_per_run = 8
+deadline_seconds = 600
+```
+
+The manifest can only lower these (`src/planner/structured_stages/contract.rs`); a value above an
+admitted descriptor's own is refused at admission, and an omitted limit leaves the descriptor's
+value in force. This keeps a single operator floor while a profile chooses a tighter run-wide
+clock in one place.
+
 ## What G1 does not provide
 
 These are refused as `unavailable`. None has a stub that reports success.

@@ -2183,6 +2183,44 @@ mod off_control {
             assert!(leaf.contains(&format!("\"{field}\":")), "{field}");
         }
     }
+
+    /// Issue #1276: the corpus names the dedicated G4 deadline event, and it is what the code
+    /// writes: the four host-measured fields and the fixed scope, with the refusal's reason kept.
+    #[test]
+    fn the_corpus_names_the_deadline_event_as_the_code_writes_it() {
+        let cases: Value = serde_json::from_str(CASES).unwrap();
+        let row = cases["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["event"] == "stage_deadline_exceeded")
+            .unwrap_or_else(|| panic!("no stage_deadline_exceeded row: {}", cases["events"]));
+        assert_eq!(row["code"], "deadline_exceeded", "{row}");
+        let refusal =
+            cases["refusals"].as_array().unwrap().iter().find(|row| {
+                row["refusal"] == "stage_run_ended" && row["kind"] == "deadline_exceeded"
+            });
+        assert!(refusal.is_some(), "the deadline refusal stays listed");
+
+        let effects = include_str!("../src/tools/profile_tools/effects.rs");
+        assert!(effects.contains("\"event\": \"stage_deadline_exceeded\""));
+        assert!(effects.contains("stage_ended(\"deadline_exceeded\")"));
+        for field in [
+            "\"elapsed_ms\":",
+            "\"elapsed_seconds\":",
+            "\"deadline_seconds\":",
+            "\"clock_scope\":",
+        ] {
+            assert!(effects.contains(field), "{field}");
+        }
+        assert!(
+            effects.contains("\"clock_scope\": \"run_stage_ledger\""),
+            "the scope word"
+        );
+        let fixed = include_str!("../src/sensitive_data/fixed_identifiers.rs");
+        assert!(fixed.contains("\"stage_deadline_exceeded\""));
+        assert!(fixed.contains("\"run_stage_ledger\""));
+    }
 }
 
 /// On Linux the test-only `COMMANDAGENT_TEST_LINUX_STRICT` says whether the strict backend must

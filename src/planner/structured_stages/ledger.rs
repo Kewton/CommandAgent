@@ -614,6 +614,13 @@ impl StageLedger {
         self.machine.snapshot().started_at_ms
     }
 
+    /// Ages the run's clock for a test, so a real call meets the run-wide deadline without a
+    /// mocked clock. Nothing of the comparison or the stored file is changed by this.
+    #[cfg(test)]
+    pub(crate) fn set_started_at_for_test(&mut self, started_at_ms: u64) {
+        self.machine.snapshot_mut().started_at_ms = started_at_ms;
+    }
+
     /// Taken again by a later session in this process. A file changed under us loses the
     /// states and gives no count back; a file gone or damaged is a refusal.
     fn reconcile(&mut self, request: &LedgerRequest<'_>) -> Result<(), LedgerRefusal> {
@@ -1910,7 +1917,10 @@ mod tests {
         ));
         assert_eq!(
             begin_alpha_at(&mut held.lock().unwrap(), &world.bytes, T0 + deadline_ms),
-            BeginDecision::DeadlineExceeded
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms: deadline_ms,
+                deadline_seconds: world.contract.limits().deadline_seconds,
+            }
         );
         drop(held);
 
@@ -1953,9 +1963,60 @@ mod tests {
                 &world.bytes,
                 FIRST_CALL + deadline_ms
             ),
-            BeginDecision::DeadlineExceeded
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms: deadline_ms,
+                deadline_seconds: world.contract.limits().deadline_seconds,
+            }
         );
         assert_eq!(world.saved().started_at_ms, FIRST_CALL);
+    }
+
+    /// Issue #1276: a resumed ledger keeps the earlier start, so the reported elapsed time is
+    /// measured from that start, and it never decreases across calls after the expiry.
+    #[test]
+    fn a_resumed_ledger_reports_the_elapsed_from_the_original_start() {
+        let world = world();
+        const T0: u64 = 50_000;
+        let deadline_seconds = world.contract.limits().deadline_seconds;
+        let deadline_ms = deadline_seconds.saturating_mul(1000);
+        let at = |entry, now_ms| {
+            let mut request = world.request(entry);
+            request.now_ms = now_ms;
+            LedgerRegistry::default().open(&request).unwrap()
+        };
+        let held = at(LedgerEntry::Fresh, T0);
+        assert!(matches!(
+            begin_alpha_at(&mut held.lock().unwrap(), &world.bytes, T0),
+            BeginDecision::Proceed(_)
+        ));
+        drop(held);
+
+        let held = at(LedgerEntry::Resume, T0 + 10_000);
+        assert_eq!(held.lock().unwrap().machine.snapshot().started_at_ms, T0);
+        // Past the deadline: the elapsed is from T0, not from the resume.
+        assert_eq!(
+            begin_alpha_at(
+                &mut held.lock().unwrap(),
+                &world.bytes,
+                T0 + deadline_ms + 3_000
+            ),
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms: deadline_ms + 3_000,
+                deadline_seconds,
+            }
+        );
+        // A later call never reports a smaller elapsed time.
+        assert_eq!(
+            begin_alpha_at(
+                &mut held.lock().unwrap(),
+                &world.bytes,
+                T0 + deadline_ms + 8_000
+            ),
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms: deadline_ms + 8_000,
+                deadline_seconds,
+            }
+        );
     }
 
     #[test]
