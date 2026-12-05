@@ -661,11 +661,16 @@ impl Config {
         validation::validate_config_files(&workspace_root)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
         let preset = load_named_preset(&workspace_root, cli.preset.as_deref())?;
-        // Issue #1219: evaluate the config `extension_root` even when a CLI flag
-        // overrides it. `Option::or` evaluated both arguments on develop, so the
-        // overridden value's `${ENV}` expansions stayed in the redaction set.
-        let configured_root = configured_extension_root(&workspace_root)?;
-        let extension_root = cli.extension_root.clone().or(configured_root);
+        // Issue #1219: a flag still reads the config `extension_root` so the
+        // overridden layer's `${ENV}` values stay in the redaction set (develop
+        // read both), but its error must not stop the flagged startup.
+        let extension_root = match cli.extension_root.clone() {
+            Some(flag) => {
+                let _ = configured_extension_root(&workspace_root);
+                Some(flag)
+            }
+            None => configured_extension_root(&workspace_root)?,
+        };
         if let Some(extension_root) = extension_root.as_deref() {
             crate::planner::extension_profiles::register(extension_root).with_context(|| {
                 format!(
