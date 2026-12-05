@@ -16,6 +16,67 @@ fn context(root: &Path) -> ToolContext {
     }
 }
 
+fn missing_leaf_error() -> anyhow::Error {
+    anyhow::Error::from(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "path does not exist",
+    ))
+}
+
+/// Issue #1250: a nonexistent workspace-internal absolute path (the
+/// `astropy__astropy-13398` shape) is an ordinary miss, so the loop can return
+/// guidance instead of aborting the run.
+#[test]
+fn absolute_inside_workspace_missing_leaf_is_classified_as_ordinary_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let context = context(root.path());
+    let raw = root.path().join("src/coordinates/altaz.py");
+    let captured = ReadFailureContext::capture(&context, raw.to_str().unwrap());
+    let resolved = captured
+        .proof
+        .as_ref()
+        .expect("an inside-workspace absolute miss is an ordinary miss")
+        .path
+        .clone();
+    let classified = captured.classify(missing_leaf_error(), Some(&resolved));
+    assert!(from_error(&classified).is_some(), "{classified:#}");
+    assert!(classified.to_string().contains("src/coordinates/altaz.py"));
+}
+
+#[test]
+fn absolute_outside_workspace_missing_leaf_stays_unclassified() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let context = context(root.path());
+    let raw = outside.path().join("secret.py");
+    let captured = ReadFailureContext::capture(&context, raw.to_str().unwrap());
+    assert!(captured.proof.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn absolute_through_a_symlink_component_stays_unclassified() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    symlink(outside.path(), root.path().join("linked")).unwrap();
+    let context = context(root.path());
+    let raw = root.path().join("linked/missing.py");
+    let captured = ReadFailureContext::capture(&context, raw.to_str().unwrap());
+    assert!(captured.proof.is_none());
+}
+
+#[test]
+fn absolute_root_anchor_salvage_stays_unclassified() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("localwork").join("camp_001");
+    std::fs::create_dir_all(&root).unwrap();
+    let context = context(&root);
+    let raw = base.path().join("elsewhere/localwork/camp_001/missing.py");
+    let captured = ReadFailureContext::capture(&context, raw.to_str().unwrap());
+    assert!(captured.proof.is_none());
+}
+
 #[test]
 fn read_failure_after_lookup_is_classified_after_a_plain_leaf_deletion() {
     let root = tempfile::tempdir().unwrap();

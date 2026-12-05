@@ -547,4 +547,127 @@ mod tests {
             }
         }
     }
+
+    /// Hands out scripted replies in order; what is left was never asked for.
+    #[derive(Clone)]
+    struct Replies(std::sync::Arc<std::sync::Mutex<VecDeque<crate::providers::AssistantReply>>>);
+
+    impl Replies {
+        fn new(replies: impl IntoIterator<Item = crate::providers::AssistantReply>) -> Self {
+            Self(std::sync::Arc::new(std::sync::Mutex::new(
+                replies.into_iter().collect(),
+            )))
+        }
+
+        fn unused(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+    }
+
+    impl ChatClient for Replies {
+        fn label(&self) -> &str {
+            "issue458-scripted"
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[crate::state::ConversationMessage],
+            _tools: &[crate::tools::registry::ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<crate::providers::AssistantReply> {
+            let next = self.0.lock().unwrap().pop_front();
+            next.context("scripted replies exhausted")
+        }
+    }
+
+    /// Issue #1238: an initial execution that reaches the dangerous-command
+    /// limit ends there. The corpus case fixes the terminal reason, and that no
+    /// Recovery Plan starts and nothing is observed before one.
+    #[test]
+    fn issue458_corpus_dangerous_command_limit_is_terminal_before_recovery() {
+        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        let case = &fixture["dangerous_command_limit"];
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = setup(
+            dir.path(),
+            case["limit"].as_u64().unwrap() as u8,
+            Some(CHECK),
+        );
+        config.state_dir = dir.path().join(".commandagent/state");
+        let plan = crate::planner::ultra_plan::UltraPlan {
+            goal: "Create ready.txt".into(),
+            profile: "generic".into(),
+            style: "default".into(),
+            intent: "create".into(),
+            phases: ["one", "two"]
+                .map(|id| crate::planner::ultra_plan::UltraPhase {
+                    id: id.into(),
+                    prompt: format!("Run the {id} phase."),
+                })
+                .into(),
+        };
+        let steps = json!({"goal":"Create ready.txt", "steps":[{
+            "id":"write-file", "kind":"setup", "expected_result":"pass",
+            "instruction":"Create ready.txt and ready.py.",
+            "expected_paths":["ready.txt", "ready.py"],
+            "verify":["test -f ready.txt", "python3 -m py_compile ready.py"]
+        }]});
+        let mut planner = Replies::new(
+            [steps.to_string(), steps.to_string()].map(crate::providers::AssistantReply::text),
+        );
+        let commands = case["initial_commands"].as_array().unwrap();
+        let mut execution = Replies::new(
+            commands
+                .iter()
+                .map(|command| crate::providers::AssistantReply {
+                    content: String::new(),
+                    tool_calls: vec![crate::state::ToolCall::new(
+                        "Bash",
+                        json!({ "command": command }),
+                    )],
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                })
+                .chain([crate::providers::AssistantReply::text("never requested")]),
+        );
+
+        let result = run_plan_with_ui(
+            &mut planner,
+            &mut execution,
+            &plan,
+            &config,
+            &crate::tui::NOOP_UI,
+        );
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("recoverable tool error repeated: dangerous_command"),
+            "{error}"
+        );
+        assert_eq!((planner.unused(), execution.unused()), (1, 1), "{error}");
+        let events = events(&config);
+        let count = |name: &str| events.iter().filter(|e| e["event"] == name).count();
+        assert_eq!(
+            count("recovery_plan_auto_run_start") as u64,
+            case["used"].as_u64().unwrap()
+        );
+        assert_eq!(
+            count("recovery_preflight_observation") as u64,
+            case["preflight_observations"].as_u64().unwrap()
+        );
+        let last = events.last().unwrap();
+        assert_eq!(last["event"], "recovery_plan_auto_run_stopped");
+        assert_eq!(last["recovery_plan_auto_run_stop_reason"], case["stop"]);
+        assert_eq!(last["recovery_plan_auto_runs_used"], case["used"]);
+        assert!(!dir.path().join("ready.txt").exists());
+    }
 }

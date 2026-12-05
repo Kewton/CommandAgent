@@ -29,7 +29,7 @@
     },
     {
       "id": "gates-still-block",
-      "expected": ["a refused follow-up command (dangerous command blocked) stays a hard error", "a required path still missing is not excused by finals", "a spent iteration budget is a failure, not a success because the file exists", "no after-tool stop in any of them"],
+      "expected": ["a refused follow-up command (dangerous command blocked) never runs and stays bounded: the run stops at the fixed per-run cap with recoverable tool error repeated", "a required path still missing is not excused by finals", "a spent iteration budget is a failure, not a success because the file exists", "no after-tool stop in any of them"],
       "test": "existing_gates_still_block_after_a_new_file"
     },
     {

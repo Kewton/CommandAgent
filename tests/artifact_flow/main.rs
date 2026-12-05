@@ -5,6 +5,7 @@ mod issue_interrupt_closes_provider_socket;
 mod missing_read_inspection;
 mod missing_read_limits;
 mod missing_read_recovery;
+mod post_edit_wrap_up;
 mod read_history_contract;
 mod repair_start_write_guidance;
 mod safety_parity_traceability;

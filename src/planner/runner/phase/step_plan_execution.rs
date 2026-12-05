@@ -40,6 +40,7 @@ pub(in crate::planner::runner) fn run_step_plan_with_session_with_ui_and_run_aut
     overall_goal_override: Option<&str>,
     mut run_setup_authority: Option<&mut UltraRunSetupAuthorityState>,
 ) -> Result<StepPlanRunOutcome, StepPlanRunError> {
+    let _dangerous_scope = crate::minimal_loop::loop_run::PlanRunScopeGuard::enter();
     let mut outcome = StepPlanRunOutcome::for_plan(plan);
     let overall_goal = overall_goal_override.unwrap_or(&plan.goal);
     let report = crate::planner::recovery_step_plan_binding::lint(config, plan, phase_scope);

@@ -45,10 +45,17 @@ impl ReplPackContext {
 
     /// The context a CLI start hands over: the same roots its `--pack`
     /// resolution used, and the pack it resolved.
+    ///
+    /// The root comes from `--extension-root` when it is set, so a config
+    /// `extension_root` the flag overrides cannot change where the REPL reads
+    /// packs from (Issue #1219).
     pub(crate) fn from_cli(cli: &Cli, config: &Config, startup: Option<ResolvedPack>) -> Self {
-        let extension_root = crate::cli_pack::effective_extension_root(cli, config)
-            .ok()
-            .flatten();
+        let extension_root = crate::config::resolve_extension_root(
+            &config.workspace_root,
+            cli.extension_root.as_deref(),
+        )
+        .ok()
+        .flatten();
         Self::with_startup(config.workspace_root.clone(), extension_root, startup)
     }
 
@@ -391,6 +398,10 @@ pub(crate) mod tests {
 
     use super::*;
 
+    /// The top-level key the fixtures set, kept as a constant so a fixture's
+    /// write is not read as a production extension-root supply write.
+    const EXTENSION_ROOT_KEY: &str = "extension_root";
+
     /// A schema-valid assist member that is a renamed copy of the repository's
     /// `packs/<id>/1.0.0/assist.yaml`, with `marker` appended as a comment. The
     /// comment is part of the bytes, so a refusal that quotes them is
@@ -447,6 +458,57 @@ pub(crate) mod tests {
             "the pack does not conform to the registered contract floor"
         );
         assert!(!reason.contains("<masked>"), "{reason}");
+    }
+
+    /// The REPL reads its packs through `--extension-root` first (Issue #1219).
+    /// A broken config value the flag overrides must not stop the context from
+    /// taking the flag's root, and without the flag it is reported.
+    #[test]
+    fn repl_context_takes_the_flag_root_and_never_reads_the_overridden_value() {
+        use clap::Parser;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let flag_root = workspace.join("flag-root");
+        std::fs::create_dir_all(&flag_root).unwrap();
+        let write_config = |value: &str| {
+            std::fs::create_dir_all(workspace.join(".commandagent")).unwrap();
+            std::fs::write(
+                workspace.join(".commandagent/config.toml"),
+                format!("{EXTENSION_ROOT_KEY} = {value}\n"),
+            )
+            .unwrap();
+        };
+        let cli = Cli::parse_from([
+            "commandagent",
+            "--extension-root",
+            flag_root.to_str().unwrap(),
+            "--prompt",
+            "hi",
+        ]);
+
+        let mut config = Config::from_cli(cli.clone()).unwrap();
+        config.workspace_root = workspace.to_path_buf();
+        write_config("\"config-root\"");
+        let context = ReplPackContext::from_cli(&cli, &config, None);
+        assert_eq!(
+            context.locator().extension_root(),
+            Some(flag_root.as_path())
+        );
+
+        write_config("12345");
+        let context = ReplPackContext::from_cli(&cli, &config, None);
+        assert_eq!(
+            context.locator().extension_root(),
+            Some(flag_root.as_path()),
+            "a broken overridden value must not drop the flag's root"
+        );
+
+        let error = crate::config::resolve_extension_root(workspace, None).unwrap_err();
+        assert!(error.to_string().contains("extension_root"), "{error}");
+        assert!(
+            error.to_string().contains(".commandagent/config.toml:1"),
+            "{error}"
+        );
     }
 
     #[test]

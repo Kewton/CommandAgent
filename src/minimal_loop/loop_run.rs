@@ -53,6 +53,11 @@ mod budget_exhaustion_observation;
 #[path = "loop_run/context.rs"]
 mod context;
 mod contract_outcome;
+#[path = "loop_run/dangerous_command_limit.rs"]
+mod dangerous_command_limit;
+pub(crate) use dangerous_command_limit::{
+    PlanRunScopeGuard, continue_unless_run_cap_stop, is_run_cap_stop, run_has_stopped,
+};
 #[path = "loop_run/error.rs"]
 mod error;
 mod implementation_completion;
@@ -60,6 +65,8 @@ mod implementation_completion;
 mod inspect_tool_policy;
 mod max_length_guard;
 mod output_limit_feedback;
+#[path = "loop_run/post_edit_wrap_up.rs"]
+mod post_edit_wrap_up;
 #[path = "profile_tool_runtime.rs"]
 mod profile_tool_runtime;
 mod recoverable_tool_errors;
@@ -240,6 +247,10 @@ struct RuntimeBashPolicyDecision {
     split_segments: Vec<RuntimeNormalizedCommandSegment>,
     normalization_kind: &'static str,
     normalization_reason: String,
+    /// Issue #1238: the verifier's own verdict was the structural dangerous
+    /// policy. It is carried here because the verifier normalizes the command
+    /// before judging it, so a rejection it makes need not match the raw text.
+    structural_dangerous: bool,
 }
 
 impl RuntimeBashPolicyDecision {
@@ -260,6 +271,7 @@ impl RuntimeBashPolicyDecision {
                 split_segments: Vec::new(),
                 normalization_kind: "",
                 normalization_reason: String::new(),
+                structural_dangerous: false,
             };
         }
         let normalized_plan = match normalize_runtime_bash_command_for_boundary(command, root) {
@@ -269,6 +281,9 @@ impl RuntimeBashPolicyDecision {
                 let violation = diagnosis
                     .violation
                     .unwrap_or(crate::planner::verify::VerifyCommandViolationKind::Blocked);
+                let structural_dangerous = dangerous_command_limit::verifier_refused_structurally(
+                    command, &err, &diagnosis,
+                );
                 let reason = diagnosis.reason.unwrap_or_else(|| err.to_string());
                 return Self {
                     step_kind: step_kind.as_str(),
@@ -284,6 +299,7 @@ impl RuntimeBashPolicyDecision {
                     split_segments: Vec::new(),
                     normalization_kind: "",
                     normalization_reason: String::new(),
+                    structural_dangerous,
                 };
             }
         };
@@ -309,6 +325,7 @@ impl RuntimeBashPolicyDecision {
             split_segments: normalized_plan.segments,
             normalization_kind: normalized_plan.normalization_kind,
             normalization_reason: normalized_plan.normalization_reason,
+            structural_dangerous: false,
         }
     }
 }
@@ -535,8 +552,13 @@ fn run_session_planned(
     let mut verify_repair_state = VerifyRepairState::default();
     let mut write_required_state = WriteRequiredState::default();
     let mut recoverable_tool_error_state = RecoverableToolErrorState::default();
+    // Issue #1238: a run-wide cap on dangerous-command refusals, never reset by
+    // a success. Inside a planner plan run every step and repair shares one
+    // counter through the run scope; elsewhere this session gets its own.
+    let dangerous_command_run = dangerous_command_limit::current_handle();
     let mut execution_progress_tracker = ExecutionProgressTracker::default();
     let mut post_write_completion_tracker = PostWriteCompletionTracker::default();
+    let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut edit_anchor_recovery_state = EditAnchorRecoveryState::default();
     let mut route_unbound_recovery_state =
@@ -1510,6 +1532,27 @@ fn run_session_planned(
                     &decision,
                     &command,
                 );
+                if decision.blocked && decision.policy_error_kind == "dangerous_command" {
+                    // Issue #1238: a Verify or Report step's dangerous command is
+                    // refused before it runs and counts against the same per-run
+                    // cap as the tool's own refusal. The leaf owns every effect.
+                    batch_had_recoverable_tool_error = true;
+                    let targets = dangerous_command_limit::RefusalTargets::new(
+                        &mut post_write_completion_tracker,
+                        &mut budget_closing,
+                        session,
+                        Some(call.id.clone()),
+                    );
+                    dangerous_command_limit::record_prejudged_refusal(
+                        &dangerous_command_run,
+                        &mut recoverable_tool_error_state,
+                        &call.name,
+                        recoverable_tool_error_repeat_limit(),
+                        config.eval_events_path.as_deref(),
+                        targets,
+                    )?;
+                    continue;
+                }
                 if decision.blocked {
                     batch_had_recoverable_tool_error = true;
                     post_write_completion_tracker.note_recoverable_tool_error(&call.name);
@@ -1711,6 +1754,9 @@ fn run_session_planned(
                     if matches!(call.name.as_str(), "Write" | "Edit") {
                         write_or_edit_seen = true;
                         budget_observation.note_successful_write();
+                        // Issue #1242: a new edit starts a fresh post-edit Bash
+                        // failure count, so the wrap-up nudge can be given again.
+                        post_edit_wrap_up.note_successful_write();
                         obligation_review.note_successful_edit();
                         budget_closing.note_write_success(&call.name, &call.arguments);
                         max_length_guard.write_or_edit_succeeded();
@@ -1748,6 +1794,24 @@ fn run_session_planned(
                         }
                     }
                     result
+                }
+                Err(err) if dangerous_command_limit::is_dangerous_block(&call.name, &err) => {
+                    batch_had_recoverable_tool_error = true;
+                    post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                    budget_observation.note_tool_error(&call.name);
+                    budget_closing.note_tool_error(&call.name, &call.arguments, &err);
+                    let stop = dangerous_command_limit::record_refusal(
+                        &dangerous_command_run,
+                        &mut recoverable_tool_error_state,
+                        &call.name,
+                        &err,
+                        recoverable_tool_error_repeat_limit(),
+                        config.eval_events_path.as_deref(),
+                    );
+                    if stop {
+                        return Err(dangerous_command_limit::run_stop());
+                    }
+                    dangerous_command_limit::refusal_feedback(&call.name)
                 }
                 Err(err) if recoverable_tool_error(&err) || recoverable_workspace_escape(&err) => {
                     typed_refusal = err
@@ -1931,6 +1995,21 @@ fn run_session_planned(
                     execution_progress != ExecutionProgress::NotSuccessful,
                     crate::tools::bash::formatted_environment_failure_kind(&result),
                 );
+                // Issue #1242: after five failed Bash calls since the last edit,
+                // hand the model one wrap-up nudge. It follows any feedback this
+                // same batch already queued; it never stops the run and never
+                // relaxes a gate.
+                if let Some(guidance) = post_edit_wrap_up.observe_executed_bash(
+                    &result,
+                    execution_progress != ExecutionProgress::NotSuccessful,
+                    config.eval_events_path.as_deref(),
+                ) {
+                    let guidance = post_edit_wrap_up::guidance_message(guidance);
+                    pending_feedback = Some(match pending_feedback.take() {
+                        Some(existing) => format!("{existing}\n\n{guidance}"),
+                        None => guidance,
+                    });
+                }
             }
             if execution_progress == Some(ExecutionProgress::New) {
                 batch_had_execution_progress = true;
@@ -4412,6 +4491,7 @@ mod tests {
     include!("loop_run/issue420_tests.rs");
     include!("loop_run/issue440_tests.rs");
     include!("loop_run/issue1236_recoverable_path_tests.rs");
+    include!("loop_run/issue1238_dangerous_command_tests.rs");
 
     #[test]
     fn command_timeout_repetition_uses_similarity_and_guides_strategy_change() {
@@ -6692,24 +6772,32 @@ export default function Page(){
         assert!(text.contains("\"last_target_path\":\"a.txt\""));
     }
 
+    /// Issue #1238: a dangerous command is no longer fatal on the first turn.
+    /// It is refused without running, and the run stops only when the fixed
+    /// per-run cap is reached. This replaces the old first-occurrence abort
+    /// with a stricter check: zero side effects and cap termination.
     #[test]
-    fn dangerous_command_remains_hard_error() {
+    fn dangerous_command_is_bounded_by_the_run_cap() {
         let dir = tempfile::tempdir().unwrap();
-        let mut fake = Fake::new(vec![Ok(AssistantReply {
-            content: String::new(),
-            tool_calls: vec![ToolCall::new("Bash", json!({"command":"rm -rf /"}))],
-            prompt_tokens: None,
-            completion_tokens: None,
-        })]);
+        let marker = "dangerous_cap_ran.txt";
+        let command = format!("rm -rf . && touch {marker}");
+        let mut cfg = config(dir.path().to_path_buf());
+        cfg.max_iterations = 8;
+        let reply = || {
+            Ok(AssistantReply {
+                content: String::new(),
+                tool_calls: vec![ToolCall::new("Bash", json!({ "command": command }))],
+                prompt_tokens: None,
+                completion_tokens: None,
+            })
+        };
+        let mut fake = Fake::new(vec![reply(), reply(), reply(), reply()]);
         let mut session = SessionSnapshot::new();
-        let err = run_session(
-            &mut fake,
-            &mut session,
-            "run command",
-            &config(dir.path().to_path_buf()),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("dangerous command blocked"));
+        let err = run_session(&mut fake, &mut session, "run command", &cfg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("recoverable tool error repeated"), "{err}");
+        // Nothing ran: the refused command never touched the workspace.
+        assert!(!dir.path().join(marker).exists());
     }
 }

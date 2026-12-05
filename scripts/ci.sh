@@ -6,114 +6,178 @@ export RUSTFLAGS="-D warnings"
 echo "Ignored Rust tests: 68 on Linux, 66 on macOS; the 10 PTY cases run nightly via scripts/ci-pty.sh (documented in docs/dev/ci-ignored-tests.md)"
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-# `--all-targets` runs every test target, including corpus_regression,
-# generality_guardrails, and conformance (none of them is #[ignore]d), so they
-# are not invoked a second time here. The run log is checked below so that a
-# target which stops being built or run fails the run instead of passing as a
-# silent coverage gap.
-rust_log="$(mktemp)"
+# `cargo nextest run --all-targets` runs every test target, including
+# corpus_regression, generality_guardrails, and conformance (none of them is
+# #[ignore]d), so they are not invoked a second time here. nextest does not run
+# doctests, so `cargo test --doc` runs next and fails the job if a documented
+# example breaks. After both runs, the JUnit report that the `ci` profile writes
+# is read back together with Cargo's resolved targets: a required target that
+# stops being built or run, points at another source, or has a single failed
+# test fails the job instead of passing as a silent coverage gap. The tool is
+# pinned in `.github/workflows/ci.yml`; a contributor without it can still run
+# plain `cargo test --all-targets`, which this script does not require.
+RUST_TEST_JUNIT="$PWD/target/nextest/ci/junit.xml"
+rust_log=""
+cargo_metadata=""
 providerless_report=""
 cleanup() {
-  rm -f "$rust_log"
+  if [ -n "$rust_log" ]; then
+    rm -f "$rust_log"
+  fi
+  if [ -n "$cargo_metadata" ]; then
+    rm -f "$cargo_metadata"
+  fi
   if [ -n "$providerless_report" ]; then
     rm -f "$providerless_report"
   fi
+  return 0
 }
+# Set before the first `mktemp`, so a `mktemp` failure cannot leave an earlier
+# temporary file behind without a cleanup handler.
 trap cleanup EXIT
-cargo test --all-targets 2>&1 | tee "$rust_log"
-python3 - "$rust_log" <<'PY'
+rust_log="$(mktemp)"
+cargo_metadata="$(mktemp)"
+rm -f "$RUST_TEST_JUNIT"
+cargo nextest run --all-targets --profile ci --no-fail-fast 2>&1 | tee "$rust_log"
+cargo test --doc
+# The target's source cannot be inferred from a left-over tests/<name>.rs, so
+# read Cargo's own resolution. `--no-deps` resolves the manifest without
+# building anything.
+cargo metadata --no-deps --format-version 1 > "$cargo_metadata"
+python3 - "$RUST_TEST_JUNIT" "$rust_log" "$cargo_metadata" <<'PY'
+import json
+import os
 import pathlib
 import re
 import sys
+import tomllib
+import xml.etree.ElementTree as ET
 
+junit_path, log_path, metadata_path = sys.argv[1], sys.argv[2], sys.argv[3]
 required = ("corpus_regression", "generality_guardrails", "conformance")
-lines = [
-    re.sub(r"\x1b\[[0-9;]*m", "", line)
-    for line in pathlib.Path(sys.argv[1])
-    .read_text(encoding="utf-8", errors="replace")
-    .splitlines()
-]
-# Every test block cargo starts — `Running <source> (<exe>)` for any source path,
-# and `Doc-tests <crate>` — closes the previous block, whatever the source's
-# directory is. Limiting the boundaries to `unittests`, `tests/`, and `benches/`
-# let a block whose next target lives elsewhere (e.g. `checks/smoke.rs`) stay
-# open and borrow that target's result.
-block_start_re = re.compile(r"^\s*(?:Running |Doc-tests )")
-#
-# Some lib-test blocks interleave child-process output, so a block can hold
-# several `test result:` lines; the block's own summary is its last one. The
-# `running N tests` line right after the start declares how many tests the block
-# ran, so the last result must add up to exactly N (passed + failed + ignored +
-# measured + filtered out) with 0 failed.
-#
-# A required target is matched on its exact source path (`tests/<name>.rs`, with
-# the ` (` that follows it) and on the executable name in parentheses, because
-# cargo prints both: `Running tests/conformance.rs (.../deps/conformance-<hash>)`.
-# A prefix match would also accept another target whose source merely starts with
-# the required name (e.g. `tests/conformance.rs-smoke.rs`), and a source match
-# alone would accept a block whose binary is a different target. The parenthesized
-# path is taken greedily up to the line's last `)`, so a parent directory whose
-# name contains parentheses is still read whole.
-result_re = re.compile(
-    r"test result: (\S+)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
-    r"(\d+) measured; (\d+) filtered out"
-)
-running = [
-    index
-    for index, line in enumerate(lines)
-    if block_start_re.match(line)
-]
+
+
+def resolve_test_source(metadata, package, target):
+    """The source Cargo compiles for `package`'s test target `target`.
+
+    A left-over `tests/<name>.rs` proves nothing: a `[[test]]` entry can point
+    the same name at another file, and the JUnit suite would still be
+    `<package>::<name>`. Comparing Cargo's `src_path` checks the file the run
+    actually compiled, which is what the develop version did by matching the
+    log's source path and executable name.
+
+    Returns the source as Cargo reports it, as a path relative to the manifest
+    directory and normalized lexically. Neither side is resolved: if
+    `tests/<name>.rs` were a symlink to another file, resolving would hide the
+    mismatch and the target would pass from the wrong source.
+    """
+    packages = [entry for entry in metadata.get("packages", []) if entry.get("name") == package]
+    if len(packages) != 1:
+        return None, f"cargo metadata lists {len(packages)} packages named {package}"
+    package_entry = packages[0]
+    targets = [
+        entry
+        for entry in package_entry.get("targets", [])
+        if "test" in entry.get("kind", []) and entry.get("name") == target
+    ]
+    if len(targets) != 1:
+        return None, f"cargo metadata lists {len(targets)} test targets named {target}"
+    manifest_dir = os.path.dirname(package_entry["manifest_path"])
+    source = os.path.relpath(targets[0]["src_path"], manifest_dir)
+    return os.path.normpath(source), None
+
+
+manifest = pathlib.Path("Cargo.toml")
+try:
+    package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
+except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
+    print(f"cannot read the package name from {manifest}: {error}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    metadata = json.loads(pathlib.Path(metadata_path).read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as error:
+    print(f"cannot read cargo metadata: {error}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    root = ET.parse(junit_path).getroot()
+except (OSError, ET.ParseError) as error:
+    print(
+        f"cargo nextest wrote no readable JUnit report at {junit_path}: {error}\n"
+        "The --all-targets nextest run did not reach a verdict.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+# nextest names an integration target's suite with its full ID,
+# `<package>::<binary>`, so match that whole string. Matching only the part
+# after the last `::` would let `other_package::conformance` stand in for
+# `commandagent::conformance`, which is what the develop check's source-path
+# and executable match prevented.
+suites = {}
+for suite in root.iter("testsuite"):
+    suites.setdefault(suite.get("name", ""), []).append(suite)
+
 problems = []
 for target in required:
-    source_re = re.compile(rf"^\s*Running tests/{re.escape(target)}\.rs \((.+)\)\s*$")
-    match = None
-    start = None
-    for index in running:
-        match = source_re.match(lines[index])
-        if match:
-            start = index
-            break
-    if start is None:
-        problems.append(f"{target}: no Running tests/{target}.rs line in the --all-targets log")
+    source, error = resolve_test_source(metadata, package, target)
+    if error is not None:
+        problems.append(f"{target}: {error}")
         continue
-    executable = pathlib.PurePath(match.group(1)).name
-    if re.sub(r"-[0-9a-f]+$", "", executable) != target:
-        problems.append(f"{target}: Running line names executable {executable}")
+    expected = os.path.normpath(os.path.join("tests", f"{target}.rs"))
+    if source != expected:
+        problems.append(f"{target}: Cargo resolves this target to {source}, not {expected}")
         continue
-    end = next((index for index in running if index > start), len(lines))
-    block = lines[start + 1 : end]
-    declared = next(
-        (
-            int(match.group(1))
-            for line in block
-            if (match := re.match(r"running (\d+) tests?$", line.strip()))
-        ),
-        None,
-    )
-    if declared is None:
-        problems.append(f"{target}: no 'running N tests' line")
+    full_id = f"{package}::{target}"
+    matches = suites.get(full_id, [])
+    if not matches:
+        problems.append(f"{target}: no JUnit testsuite named {full_id}")
         continue
-    results = [match for line in block if (match := result_re.match(line.strip()))]
-    if not results:
-        problems.append(f"{target}: no test result line before the next target")
+    # A test binary runs once, so its target has exactly one testsuite. More than
+    # one means the report cannot be attributed and is not trusted.
+    if len(matches) != 1:
+        problems.append(f"{target}: {len(matches)} JUnit testsuites named {full_id}")
         continue
-    summary = results[-1]
-    counts = [int(summary.group(index)) for index in range(2, 7)]
-    total = sum(counts)
-    if summary.group(1) != "ok" or counts[0] < 1 or counts[1] != 0 or total != declared:
+    suite = matches[0]
+    cases = suite.findall("testcase")
+    ran = [
+        case
+        for case in cases
+        if case.find("skipped") is None and case.find("failure") is None and case.find("error") is None
+    ]
+    failed = [
+        case
+        for case in cases
+        if case.find("failure") is not None or case.find("error") is not None
+    ]
+    declared = int(suite.get("tests") or 0)
+    if declared != len(cases):
         problems.append(
-            f"{target}: declared {declared} tests, summary "
-            f"{summary.group(0)} (total {total})"
+            f"{target}: testsuite declares {declared} tests, report holds {len(cases)}"
         )
+        continue
+    if not ran:
+        problems.append(f"{target}: no case ran")
+    if failed:
+        names = ", ".join(case.get("name", "?") for case in failed[:5])
+        problems.append(f"{target}: {len(failed)} failed ({names})")
 if problems:
     print(
-        "cargo test --all-targets did not run and pass every required target:",
+        "cargo nextest run --all-targets did not run and pass every required target:",
         file=sys.stderr,
     )
     for problem in problems:
         print(f"  {problem}", file=sys.stderr)
     sys.exit(1)
-print("all-targets log ran and passed: " + ", ".join(required))
+
+# A nextest run exits non-zero on failure and the `set -e` above would have
+# stopped, but the log line is printed so the executed and skipped counts are
+# visible next to the doctest summary instead of only inside the JUnit file.
+for line in pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines():
+    if re.match(r"^\s*Summary \[", re.sub(r"\x1b\[[0-9;]*m", "", line)):
+        print(re.sub(r"\x1b\[[0-9;]*m", "", line).strip())
+print("all-targets junit ran and passed: " + ", ".join(required))
 PY
 
 # The providerless black-box cases run the built binary through tests/cli_cases/harness.py,
@@ -170,6 +234,13 @@ ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
   workspace/management/scripts
 python3 -m pytest tests/test_codex_orchestrate.py -q
 python3 -m unittest discover -s workspace/management/scripts -p 'test_*.py'
+ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
+  scripts/agy-parallel.py \
+  tests/test_agy_parallel.py
+python3 -m pytest tests/test_agy_parallel.py -q
+ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
+  tests/test_verify_rust_tests.py
+python3 -m pytest tests/test_verify_rust_tests.py -q
 ruff check --isolated --select E4,E7,E9,F,I --ignore E402 tests/test_prepare_issue_worktree.py
 python3 -m pytest tests/test_prepare_issue_worktree.py -q
 python3 tests/eval/test_acceptance_contract.py
