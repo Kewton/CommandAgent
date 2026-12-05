@@ -814,10 +814,11 @@ this Issue, 15 after).
 
 `#1205`'s comparison was deferred because installing `sccache` was a maintainer
 action. `sccache 0.20.1` is now installed and this worktree was created with
-`rustc-wrapper = "sccache"` in its `.cargo/config.toml`, so the warm-cache arm
-could be measured. The "Measurement procedure" below was followed; the measured
-values and the commands that produced them are recorded here, and no value is
-estimated.
+`rustc-wrapper = "sccache"`, so the warm-cache arm could be measured. The
+"Measurement procedure" below was followed; the values and the commands that
+produced them are recorded here, and no value is estimated. Three repetitions met
+the condition, so a three-repetition median is recorded; the spread between them
+is large and is reported as observed, not smoothed.
 
 #### Environment
 
@@ -827,136 +828,165 @@ estimated.
   point). Every worktree was `git worktree add --detach <base>`; every build used
   its own new target dir under a new repetition dir; the worktree config
   (`jobs = 8`, `incremental = false`, `rustflags = ["-D","warnings"]`) comes from
-  the shared template, and the measured worktree carries
-  `rustc-wrapper = "sccache"`.
-- Build measured: `cargo test --all-targets --no-run` — 168 crates and 93
-  integration-test executables. Both cargo's own `Finished ... in Xs` line and
-  the outer wall are recorded.
+  the shared template.
+- Build measured: `cargo test --all-targets --no-run` — 168 crates compiled and
+  93 test executables linked. The outer wall (the whole `cargo` invocation, timed
+  around it) and cargo's own `Finished ... in Xs` line are reported separately;
+  they differ by under a second, so only the outer wall is tabled below.
+
+#### How the wrapper was selected
+
+The wrapper was chosen by the environment variable `RUSTC_WRAPPER`, not by the
+worktree's `.cargo/config.toml`: Arm B sets `RUSTC_WRAPPER=sccache` and Arm A
+sets `RUSTC_WRAPPER=` (empty). An empty `RUSTC_WRAPPER` was measured to override a
+config-level `rustc-wrapper`, so Arm A is wrapper-free even if the worktree config
+carries the wrapper. Arm A really sent sccache nothing: the `--show-stats` counter
+is identical at the end of Arm B and at the end of Arm A in every valid
+repetition.
 
 #### Isolation (as the procedure requires)
 
-- The measurement server was private: `SCCACHE_SERVER_PORT=4310` (not the
-  default 4226) and a fresh empty `SCCACHE_DIR` per repetition. `--show-stats`
-  confirmed `Cache location` was that dir and `Max cache size` was `20G` before
-  each repetition; a mismatch made the repetition invalid. Port-scoped
-  `--stop-server` was verified to leave a server on another port running, so no
-  measurement stopped the shared server.
+- The measurement server was private: `SCCACHE_SERVER_PORT=4310` (not the default
+  4226) and a fresh empty `SCCACHE_DIR` per repetition, started with
+  `SCCACHE_CACHE_SIZE=20G`; the size is also passed to each build so a lazily
+  restarted server keeps the cap. `--show-stats` confirmed `Cache location` was
+  that dir and `Max cache size` was `20 GiB` in every snapshot of every valid
+  repetition. Port-scoped `--stop-server` was measured to leave a server on
+  another port running, so no measurement stopped the shared server.
+- **A cap mismatch is a real failure mode.** Passing `SCCACHE_CACHE_SIZE` only to
+  the server process is not enough: if cargo lazily restarts the server it comes
+  up with sccache's 10 GiB default for that directory. This happened in
+  campaign-03 a01 and campaign-04 a01, whose `--show-stats` read `20 GiB` right
+  after the start but `10 GiB` before the measured build; both are recorded
+  invalid below. Every repetition from campaign-06 on passes the size to the build
+  and re-checks the cap after every build.
 - The shared server on 4226 was not used for any measurement. Observed while this
   work ran: the server under `/Volumes/SSD_NX/tmp/sccache` was stopped and that
   directory absent, so a bare `sccache --show-stats` reported the default
-  `~/Library/Caches/Mozilla.sccache` (10 GiB). This is recorded, not changed:
+  `~/Library/Caches/Mozilla.sccache` (10 GiB). This was recorded, not changed:
   restarting it is the maintainer's action, and `[env]`-driven startup brings it
   back at the configured location on the next wrapped build.
-- The exclusive class of `/Volumes/SSD_NX/tmp/heavy-lock` was held for each
-  repetition's builds and released between repetitions, so other Issues' verify
-  could run. Only measurement worktrees, then cache/target dirs, were removed at
-  the end (`git worktree remove` first); the record dirs are kept.
+- Each repetition's builds ran under `/Volumes/SSD_NX/tmp/heavy-lock/with-heavy-lock`.
+  Only measurement worktrees, then cache/target dirs, were removed at the end
+  (`git worktree remove` first); the record dirs are kept.
 
 #### Load and invalidation
 
-The 5-minute load (`sysctl -n vm.loadavg`, field 2) was checked before each
-repetition and sampled every 5 s through each build. A repetition whose sampled
-load reached 14, or that overlapped any other heavy cargo/nextest/zigbuild
-process, or whose build was stopped by the machine's 12288 MB heavy-lock memory
-cap (exit 137), is recorded invalid and is not used in a median. The machine
-carried other worktrees' cargo/nextest and a `Virtualization.framework` VM for
-much of this work, so quiet windows were rare.
+Each repetition starts only when the 5-minute load (`sysctl -n vm.loadavg`,
+field 2) is below 14 and no other heavy cargo/nextest/zigbuild is running. The load
+is sampled every 5 s through each build; **a repetition in which a sample exceeds
+14 during the run is invalid**, as is one overlapping another heavy cargo, or one
+whose build is stopped by the machine's 12288 MB heavy-lock memory cap (exit 137).
 
-Repetitions that failed these conditions are recorded, not estimated:
-overlapping another worktree's cargo, or a build stopped by the 12288 MB
-heavy-lock memory cap (exit 137), is listed here as invalid and is never used in
-a median. Setup faults (a stats-parse bug, an unbounded retry, an `own-pid`
-mismatch) are recorded as "not counted" with their cause; the harness was
-corrected after each such campaign and no gate was weakened.
+| repetition | outcome | reason |
+| --- | --- | --- |
+| campaign-03 a01 | invalid | sampled load5 14.26 during the warm-up; also a 10 GiB cap, not 20 GiB |
+| campaign-03 a02 | invalid | sampled load5 16.15 during the warm-up |
+| campaign-04 a01 | invalid | another worktree's cargo ran through the builds (`other_cargo = 1`); also a 10 GiB cap |
+| campaign-04 a02 | **valid** | peak load5 12.17; no other cargo; 20 GiB cap |
+| campaign-05 a01 | invalid | another worktree's cargo ran through the builds (`other_cargo = 1`) |
+| campaign-05 a02 | invalid | build stopped by the memory cap: 12403 MB > 12288 MB, exit 137 |
+| campaign-06 a01 | **valid** | peak load5 13.72; no other cargo; 20 GiB cap |
+| campaign-06 a02 | invalid | sampled load5 17.32 during the builds |
+| campaign-07 a01 | invalid | sampled load5 14.94 during the warm-up |
+| campaign-07 a02 | invalid | build stopped by the memory cap: 12657 MB > 12288 MB, exit 137 |
+| campaign-08 a01 | **valid** | peak load5 13.44; no other cargo; 20 GiB cap |
+| campaign-09 a01 | invalid | sampled load5 14.26 during Arm A |
+| campaign-09 a02 | invalid | sampled load5 15.55 during the warm-up |
+
+(The `campaign-09` repetitions reversed the arm order to Arm A then Arm B; see the
+note under the results.) The machine carried other worktrees' cargo/nextest and a
+`Virtualization.framework` VM throughout, so windows stayed narrow. Setup faults
+(a stats-parse bug, an unbounded retry, an `own-pid` and a cap-check parse
+mismatch) are recorded in the measurement record as "not counted" with their cause
+and were corrected before the valid repetitions; no gate was weakened.
 
 #### Result: three valid repetitions
 
-Each repetition compiles the full tree with the wrapper against a warm cache
-(Arm B), then with `RUSTC_WRAPPER=` explicitly empty against a new empty target
-dir (Arm A), in that order within one repetition, so machine state is paired.
-All three repetitions below ran under the procedure's gate: the 5-minute load was
-checked **and recorded below 14 before the repetition**, and no other heavy
-cargo/nextest/zigbuild ran during it (`other_cargo = 0` at every 5 s sample).
+Each valid repetition compiles the full tree with the wrapper against a warm cache
+(Arm B), then with `RUSTC_WRAPPER=` against a new empty target dir (Arm A). The
+outer wall is the whole `cargo` invocation.
 
-| repetition | load before rep | warm-up | Arm B: wrapper, warm cache | Arm A: `RUSTC_WRAPPER=` | B − A |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 1 (campaign-03 a01) | 13.30 | 61.3 s | 57.7 s | 58.7 s | −1.0 s |
-| 2 (campaign-03 a02) | 13.97 | 61.8 s | 57.4 s | 59.7 s | −2.2 s |
-| 3 (campaign-04 a02) | 9.52 | 56.0 s | 56.8 s | 55.5 s | +1.3 s |
-| **median of 3** | — | 61.3 s | **57.4 s** | **58.7 s** | **−1.0 s** |
+| repetition | warm-up | Arm B: wrapper, warm cache | Arm A: `RUSTC_WRAPPER=` | B − A |
+| --- | ---: | ---: | ---: | ---: |
+| campaign-04 a02 | 56.0 s | 56.8 s | 55.5 s | +1.3 s |
+| campaign-06 a01 | 56.3 s | 55.6 s | 64.4 s | −8.8 s |
+| campaign-08 a01 | 57.0 s | 52.1 s | 67.5 s | −15.4 s |
+| **median of 3** | 56.3 s | **55.6 s** | **64.4 s** | **−8.8 s** |
 
-The `sccache --show-stats` hit rate in the measured interval is **91.6 %** in
-every repetition: 174 hits, 13 misses, 190 Rust/C/Asm compile requests executed
-(the cache holds ~209 MiB after use). Arm A really is wrapper-free: the
-`--show-stats` counter is byte-identical at the end of Arm B and at the end of
-Arm A in every repetition (650 compile requests, 380 executed, 174 hits), so Arm
-A sent sccache nothing.
+Cargo's own `Finished` times agree to within a second (medians 55.3 s vs 64.0 s,
+B − A = −8.7 s). The interval `--show-stats` hit rate is the same in all three
+repetitions: 174 hits, 13 misses, so **174 / (174 + 13) = 93.05 %** decided
+compiles. The `46.52 %` line in `--show-stats` is the cumulative rate *including
+the warm-up's* 187 misses and is not the interval rate.
 
-**A stricter reading changes nothing material.** Because the 5-minute average is
-a trailing window, a repetition's own compile load raises it during the run even
-when it was below 14 at the start and nothing else ran. Sampled every 5 s, the
-peak crossed 14 in repetitions 1 and 2 (14.26 and 16.15) and stayed at 12.17 in
-repetition 3. Under that stricter reading only repetition 3 is valid, and it
-alone shows the wrapper *slower* by 1.3 s. Both readings — the procedure's
-pre-check gate over three repetitions, and the strict through-run gate over the
-one repetition that meets it — point the same way: no material gain.
+**Read the spread, not just the median.** The three B − A values are −15.4 s,
+−8.8 s and +1.3 s: two repetitions have the wrapper far ahead and one has it
+slightly behind. The bimodality tracks the third build, not the wrapper: in every
+repetition the warm-up (always the first build) is a stable 56–57 s, while the
+build that runs *third* is the slow one — in campaign-04 that third build was Arm
+A at 55.5 s (fast), but in campaign-06 and campaign-08 it was Arm A at 64.4 s and
+67.5 s. Arm B, which ran second in all three valid repetitions, stayed at
+52–57 s. A separate repetition in `campaign-09` swapped the order (Arm A second,
+Arm B third) and was invalidated on load, so the order effect is **not settled**:
+a fixed order in which Arm A is always third cannot separate "the wrapper is
+faster" from "the third build is slower". The median above is therefore a median
+of what was measured, not a claimed cause.
 
-#### Why 91.6 % hits saves about one second
+#### What the cache did in the valid interval
 
-Every repetition had the same 13 misses. The split explains the small wall-clock
-effect:
+The 174 hits split by language as Rust 150, C/C++ 13, and Assembler 11; they are a
+mix of Rust crates and their C/assembly objects (for example `...-aes_nohw.o`), so
+the count is not a crate count and no dependency-vs-workspace crate split is
+claimed from these counters. The 13 misses are `commandagent` (the workspace crate)
+once plus 12 registry crates (`reqwest`, `serde`, `serde_core`, `serde_json`,
+`serde_spanned`, `serde_urlencoded`, `thiserror`, `toml`, `toml_datetime`,
+`toml_edit`, `uuid`, `yaml_serde`). The compile time of `commandagent` recorded in
+the valid campaign-08 interval is 26.218 s; the twelve registry misses took
+0.06–0.92 s each. sccache's interval `Non-cacheable calls` deltas are `crate-type`
++93, `crate-type (bin)` +27, `crate-type (proc-macro)` +7 — the linking and
+code-generation work the cache does not touch (93 test executables are linked).
 
-| compile | outcome | count | time |
-| --- | --- | ---: | ---: |
-| dependency crates (registry path) | cache hit | 172 | lookup ≈ 0 |
-| dependency crates (registry path) | cache miss | 12 | ≈ 0.1–0.9 s each |
-| workspace crate `commandagent` (this checkout's path) | cache miss | 1 | **≈ 25.7 s** |
-| workspace `proc_macro2` (and its objects) | cache hit | 2 | lookup ≈ 0 |
+This note does not convert those per-compile times into a "seconds saved" figure:
+the directly measured change is the B − A wall difference, and the per-compile
+times are reported as observed.
 
-These are the 187 per-crate results after the warm-up boundary (172 + 12 + 1 + 2),
-which match the 91.6 % counter: 174 hits and 13 misses over 190 executed
-requests. With `SCCACHE_BASEDIRS` unset (the shipped default) the cache key
-includes the absolute source path, so registry crates (same path on every
-checkout) hit across worktrees while the workspace crate, compiled from a
-different checkout path, always misses. That crate is the single most expensive
-compile (~25.7 s), and sccache cannot cache linking the 93 test executables at
-all (`Non-cacheable calls: crate-type 186 / bin 54 / proc-macro 14` in
-`--show-stats`). So the cache removes ~4–5 s of dependency compilation from
-~57 s, which is within repetition-to-repetition drift on this 28-CPU machine
-(B − A ranged −2.2 to +1.3 s). A warm cache filled by a *different* worktree
-still pays the full ~25.7 s workspace compile and all the linking.
+#### `cargo-zigbuild clippy` and the host clippy gate under the wrapper (criterion 2)
 
-The arm order does not flatter the wrapper: within each repetition Arm B runs
-first and Arm A second, so Arm A benefits from an already-warm page cache of the
-same source tree and the same 168 crate list. That ordering bias is in Arm A's
-favour, against the wrapper, and the measured B − A is still ≈ 0 — so the small
-gain is not an artifact of B running first.
-
-#### `cargo-zigbuild clippy` and the gate under the wrapper (acceptance criterion 2)
-
-Measured on the same real crate with a throwaway worktree and a private server:
+Acceptance criterion 2 (the wrapper must not break the cross-check or a gate) was
+measured on this real crate in a throwaway worktree with a private server. The
+wrapper was set by `RUSTC_WRAPPER`, not by `.cargo/config.toml`. The host gate
+command was first run with `--target-dir` placed after `--` (a mistake in my
+invocation, not in the wrapper): that exited 101 with `error: Unrecognized option:
+'target-dir'`. Re-run with the argument in the right place, it passed:
 
 | command | wrapper | exit | note |
 | --- | --- | ---: | --- |
 | `cargo-zigbuild clippy --all-targets --target x86_64-unknown-linux-gnu` | none | 0 | 49.6 s |
-| same | `rustc-wrapper = sccache` | 0 | 56.2 s; `--show-stats` counted 198 compilations, no wrapper conflict |
-| `RUSTFLAGS='-D warnings' cargo clippy --all-targets -- -D warnings` | `sccache` | 0 | 42.1 s; `--show-stats` counted 188 compilations |
-| same, with an injected unused variable | `sccache` | 101 | `error: unused variable: issue1227_unused` at `src/lib.rs:2349` |
+| same | `RUSTC_WRAPPER=sccache` | 0 | 56.2 s; `--show-stats` counted 198 compilations, no wrapper conflict |
+| `RUSTFLAGS='-D warnings' cargo clippy --all-targets --target-dir <new> -- -D warnings` | `RUSTC_WRAPPER=sccache` | 0 | 42.1 s; `--show-stats` counted 188 compilations |
+| (first attempt) same, `--target-dir` after `--` | `RUSTC_WRAPPER=sccache` | 101 | `error: Unrecognized option: 'target-dir'` — invocation order, fixed above |
+| host gate with an injected unused variable | `RUSTC_WRAPPER=sccache` | 101 | `error: unused variable: issue1227_unused` at `src/lib.rs:2349:41` |
 
-The wrapper breaks neither the zigbuild clippy check nor the gate command, and
-the gate still fails closed on a real warning (exit 101, the same message as
-without the wrapper). The injected line was reverted and `git status --porcelain
+The limit of this check: on the **Linux target** the wrapper only ran the clippy
+command to success; there is no Linux-target negative probe and no side-by-side
+"same diagnostic without the wrapper" run, so nothing is claimed about the
+Linux-target gate's diagnostics beyond "the command exits 0". The fail-closed
+result (exit 101 on an injected warning) was measured on the **host** clippy gate
+under the wrapper. The injected line was reverted and `git status --porcelain
 src/lib.rs` was empty afterwards. No gate, `RUSTFLAGS`, `[lints.*]` level, test
 count or assertion was changed, so the opt-in procedure stands as written.
 
 #### Reading the result
 
-The opt-in procedure is **correct and safe** — it breaks neither the cross-check
-nor any gate — but for this repository's `cargo test --all-targets --no-run`
-workload on one machine it yields **a 91.6 % hit rate and about one second** of
-median wall-clock saving, because the workspace crate and all test linking stay
-uncached. It should not be described here as a large build-time win. Two
-follow-ups, neither done in this Issue:
+The opt-in procedure is **safe** — it breaks neither the cross-check nor any
+gate. The three-repetition median is **−8.8 s** (Arm B 55.6 s vs Arm A 64.4 s,
+93.05 % interval hit rate), but the per-repetition differences range from −15.4 s
+to +1.3 s and the slow arm is the one that runs third, so the direction is not
+settled by a fixed order. What is established is that the cache works (93 % hits),
+that it cannot touch the workspace crate (26.2 s) or the linking of 93 test
+executables, and that a warm cache reused from a different worktree still pays the
+full workspace compile. Two follow-ups, neither done in this Issue:
 
 - setting `SCCACHE_BASEDIRS` to the checkout roots would make the workspace crate
   cacheable across worktrees (the procedure's normalization step); that changes
