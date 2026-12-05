@@ -506,4 +506,82 @@ mod issue1238 {
             assert!(!decision.blocked, "{command}: {:?}", decision.reason);
         }
     }
+
+    fn verify_decision(
+        step: RunSessionStepKind,
+        command: &str,
+        root: &std::path::Path,
+    ) -> RuntimeBashPolicyDecision {
+        crate::minimal_loop::loop_run::runtime_bash_workspace_policy::apply(
+            RuntimeBashPolicyDecision::for_step(step, command, root),
+            command,
+            root,
+        )
+    }
+
+    /// The verifier rewrite strips the text the raw command is refused for. The
+    /// raw refusal stands, and no plan is left to dispatch.
+    #[test]
+    fn a_rewrite_cannot_carry_a_command_past_its_raw_refusal() {
+        let root = tempfile::tempdir().unwrap();
+        for step in [RunSessionStepKind::Verify, RunSessionStepKind::Report] {
+            let structural = verify_decision(step, "touch marker || echo \"sudo \"", root.path());
+            assert!(structural.blocked, "{:?}", structural.reason);
+            assert_eq!(structural.policy_error_kind, "dangerous_command");
+            // A credential reference is left to the tool, which refuses the raw
+            // command; the rewrite that dropped it is not dispatched.
+            let credential = verify_decision(step, "touch marker || echo \".env\"", root.path());
+            for decision in [structural, credential] {
+                assert!(!decision.deterministic_verifier_evidence);
+                assert!(decision.normalized_command.is_none(), "{:?}", decision.reason);
+                assert!(decision.split_segments.is_empty());
+            }
+        }
+    }
+
+    /// A workspace directory alias whose canonical name matches the structural
+    /// policy: only the rewritten segment is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_of_a_rewritten_segment_is_counted_after_credential_and_placeholder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("printenv-dir")).unwrap();
+        std::os::unix::fs::symlink(root.join("printenv-dir"), root.join("alias")).unwrap();
+        let cd = format!("cd {}/alias", root.display());
+        for tail in [
+            "test -f a",
+            "test -f a && test -f b",
+            // The splitter gives up on the single `&` before judging a segment.
+            "test -f a 2>&1 && test -f b",
+        ] {
+            let command = format!("{cd} && {tail}");
+            assert!(crate::tools::bash::blocked_reason(&command, false).is_none());
+            let decision = verify_decision(RunSessionStepKind::Verify, &command, &root);
+            assert!(decision.blocked, "{command}");
+            assert_eq!(decision.policy_error_kind, "dangerous_command", "{command}");
+        }
+        for (tail, kind) in [
+            ("cat .env", "verify_command_policy_error"),
+            ("cat /Users/<user>/a.txt", "bash_path_confinement_error"),
+        ] {
+            let command = format!("{cd} && {tail}");
+            let decision = verify_decision(RunSessionStepKind::Verify, &command, &root);
+            assert!(decision.blocked, "{command}");
+            assert_eq!(decision.policy_error_kind, kind, "{command}");
+        }
+    }
+
+    #[test]
+    fn only_the_typed_stop_is_the_run_stop() {
+        let stop = dangerous_command_limit::run_stop();
+        let text = stop.to_string();
+        assert_eq!(text, "recoverable tool error repeated: dangerous_command");
+        assert!(dangerous_command_limit::is_run_cap_stop(
+            &stop.context("planner step failed")
+        ));
+        assert!(!dangerous_command_limit::is_run_cap_stop(&anyhow::anyhow!(
+            text
+        )));
+    }
 }

@@ -10,12 +10,17 @@ pub(super) fn apply(
     root: &Path,
 ) -> RuntimeBashPolicyDecision {
     // Issue #1238: the tool's order is placeholder, credential, structural, then
-    // confinement, and this pre-check keeps it. A Verify or Report step the
-    // verifier refused for its structural policy is counted here as
-    // `dangerous_command`. Anything else the tool would block is left to the
-    // verifier's decision, or to the tool's typed refusal. Nothing runs here.
+    // confinement, and this pre-check keeps it. The raw command's own refusal is
+    // read before any rewrite is honoured: a verifier rewrite that drops the
+    // refused text must not carry the command past it. Nothing runs here.
     let placeholder = crate::tools::placeholder_path::detected(command);
-    if !placeholder && decision.structural_dangerous {
+    let raw_refusal = (!placeholder)
+        .then(|| crate::tools::bash::blocked_reason(command, false))
+        .flatten();
+    let admitted = decision.verifier_policy_checked && !decision.blocked;
+    let raw_structural =
+        raw_refusal.as_deref() == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE);
+    if !placeholder && (decision.structural_dangerous || (admitted && raw_structural)) {
         decision.verifier_policy_ok = !decision.verifier_policy_checked;
         decision.deterministic_verifier_evidence = false;
         decision.blocked = true;
@@ -28,7 +33,18 @@ pub(super) fn apply(
         decision.normalization_reason.clear();
         return decision;
     }
-    if !placeholder && crate::tools::bash::blocked_reason(command, false).is_some() {
+    if raw_refusal.is_some() {
+        // Left to the verifier's decision, or to the tool's typed refusal of the
+        // raw command. An admitted rewrite is dropped, so only the raw command
+        // can reach the tool.
+        if admitted {
+            decision.verifier_policy_ok = false;
+            decision.deterministic_verifier_evidence = false;
+            decision.normalized_command = None;
+            decision.split_segments.clear();
+            decision.normalization_kind = "";
+            decision.normalization_reason.clear();
+        }
         return decision;
     }
     let Some(rejection) = crate::tools::bash::path_confinement_rejection(command, root) else {

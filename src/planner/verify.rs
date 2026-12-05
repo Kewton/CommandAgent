@@ -1385,6 +1385,47 @@ pub fn normalize_verify_command(command: &str) -> anyhow::Result<NormalizedVerif
     shell_rewrite::normalize_shared(command)
 }
 
+/// Issue #1238: the refusal the verifier makes for the structural dangerous
+/// policy, typed at the site that judged the text. It renders as every other
+/// blocked verify command does.
+#[derive(Debug)]
+struct StructuralVerifyRefusal;
+
+impl std::fmt::Display for StructuralVerifyRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(VerifyCommandViolationKind::Blocked.message())
+    }
+}
+
+impl std::error::Error for StructuralVerifyRefusal {}
+
+pub(crate) fn is_structural_verify_refusal(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<StructuralVerifyRefusal>().is_some()
+}
+
+/// `blocked_reason` answers with the credential refusal first, so only a text
+/// whose own refusal is the structural one gets the type.
+fn violation_error(
+    diagnosis: VerifyCommandDiagnosis,
+    violation: VerifyCommandViolationKind,
+) -> anyhow::Error {
+    let blocked = crate::tools::bash::blocked_reason(&diagnosis.normalized, false);
+    if blocked.as_deref() == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE) {
+        return anyhow::Error::new(StructuralVerifyRefusal);
+    }
+    let reason = diagnosis.reason;
+    anyhow::Error::msg(reason.unwrap_or_else(|| violation.message().to_string()))
+}
+
+/// A split that fails keeps the structural verdict the verifier gave the whole
+/// rewritten command.
+fn keep_structural_cause(current: &str, error: anyhow::Error) -> anyhow::Error {
+    match normalize_verify_command(current) {
+        Err(whole) if is_structural_verify_refusal(&whole) => whole,
+        _ => error,
+    }
+}
+
 pub fn normalize_planner_verify_command(command: &str) -> anyhow::Result<Vec<String>> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -1461,10 +1502,12 @@ pub fn normalize_runtime_bash_command_for_boundary(
             }],
         });
     }
-    let segments = split_runtime_shell_segments(&current)?;
+    let segments = split_runtime_shell_segments(&current)
+        .map_err(|err| keep_structural_cause(&current, err))?;
     let mut normalized_segments = Vec::new();
     for (connector, segment) in segments {
-        let normalized = normalize_runtime_shell_segment(segment.trim())?;
+        let normalized = normalize_runtime_shell_segment(segment.trim())
+            .map_err(|err| keep_structural_cause(&current, err))?;
         normalized_segments.push(RuntimeNormalizedCommandSegment {
             connector,
             command: normalized,

@@ -525,6 +525,9 @@ fn run_with_ui(
         return execute_initial(initial, planner, execution, config, ui);
     }
 
+    // Issue #1238: the initial execution and every automatic Recovery Plan are
+    // one run, so they share one dangerous-command count.
+    let _dangerous_scope = crate::minimal_loop::loop_run::PlanRunScopeGuard::enter();
     let _recovery_authority = crate::planner::recovery_contract_authority::begin_run(config);
     let _repair_authority = crate::planner::recovery_repair_obligation::authority::begin_run();
     let _verifier_authority =
@@ -600,6 +603,16 @@ fn drive(
     let mut controller = AutoRecoveryController::new(config.recovery_plan_auto_runs);
     loop {
         let error = outcome.result.expect_err("failed result checked above");
+        // Issue #1238: a run the dangerous-command limit stopped is not retried.
+        if crate::minimal_loop::loop_run::run_has_stopped() {
+            emit(
+                config,
+                "recovery_plan_auto_run_stopped",
+                controller.used,
+                "dangerous_command_limit",
+            );
+            return Err(error);
+        }
         let refused = crate::structured_budget::command::refused(config).is_some();
         let candidate = match outcome
             .failure
@@ -1559,6 +1572,9 @@ fn emit(config: &Config, event: &str, used: u8, stop_reason: &str) {
 
 fn recovery_stop_summary(stop_reason: &str) -> String {
     match stop_reason {
+        "dangerous_command_limit" => {
+            "the run reached its dangerous-command limit and is not retried".to_string()
+        }
         "contract_command_bind_failed" => {
             "the completion contract has no registered verification command for Recovery"
                 .to_string()

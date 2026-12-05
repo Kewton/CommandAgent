@@ -656,7 +656,6 @@ const BROKEN_PAGE: &str = "export default function Page(){\n  return (\n    <mai
 /// reports it as one compile error in the page.
 #[cfg(unix)]
 fn write_static_workspace(root: &Path, page: &str) {
-    use std::os::unix::fs::PermissionsExt;
     for package in ["next", "tailwindcss", "postcss", "autoprefixer"] {
         let dir = root.join("node_modules").join(package);
         std::fs::create_dir_all(&dir).unwrap();
@@ -692,10 +691,28 @@ echo 'fake build ok'\n",
         root.join("src/app/page.tsx").display()
     );
     for (name, script) in [("npm", npm.as_str()), ("next", "#!/bin/sh\nexit 0\n")] {
-        let path = root.join("node_modules/.bin").join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_a_program_elsewhere(&root.join("node_modules/.bin").join(name), script);
     }
+}
+
+/// Writes a fake program from a child process, so no descriptor open for writing
+/// can reach another test's forked child and fail its exec with `ETXTBSY`.
+#[cfg(unix)]
+fn write_a_program_elsewhere(path: &Path, script: &str) {
+    let written = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '%s' "$1" > "$2" && /bin/chmod 755 "$2""#,
+            "sh",
+        ])
+        .arg(script)
+        .arg(path)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{written:?}");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), script);
 }
 
 fn stop_count(run: &PlanRun) -> usize {
@@ -890,6 +907,189 @@ fn a_direct_credential_reference_is_not_counted_as_dangerous() {
             .iter()
             .any(|event| event["error_kind"] == "bash_path_confinement_error"
                 || event["policy_error_kind"] == "bash_path_confinement_error"),
+        "{:?}",
+        run.events()
+    );
+}
+
+/// A Verify step whose rewrite would drop the refused text runs nothing: not the
+/// raw command, and not the rewritten one that updates the workspace.
+#[test]
+fn a_rewritten_verify_command_with_a_raw_refusal_changes_nothing() {
+    for (command, counted) in [
+        ("touch marker.txt || echo \"sudo \"", 1),
+        ("touch marker.txt || echo \".env\"", 0),
+    ] {
+        let run = run_plan(
+            &plan(vec![verify_step("verify-step", "test -f marker.txt")]),
+            vec![bash_reply(command), final_reply()],
+        );
+        assert_eq!(
+            run.dangerous_total(),
+            counted,
+            "{command} {:?}",
+            run.events()
+        );
+        assert!(
+            !run.named("tool_execute")
+                .iter()
+                .any(|event| event["name"] == "Bash" && event["status"] == "ok"),
+            "{command} {:?}",
+            run.events()
+        );
+        assert!(run.read("marker.txt").is_none(), "{command}");
+    }
+}
+
+/// A rewritten Verify segment refused for the structural policy joins the same
+/// run total, so three of them end the run with nothing run.
+#[cfg(unix)]
+#[test]
+fn rewritten_segment_refusals_reach_the_run_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("printenv-dir")).unwrap();
+    std::os::unix::fs::symlink(root.join("printenv-dir"), root.join("alias")).unwrap();
+    let replies = ["one", "two", "three"]
+        .iter()
+        .map(|name| bash_reply(&format!("cd {}/alias && touch {name}", root.display())))
+        .chain([write_reply("tail.txt")])
+        .collect();
+    let mut client = ScriptedClient::new(replies);
+    let result = run_step_plan_with_ui(
+        &mut client,
+        &plan(vec![verify_step("verify-step", "test -f never.txt")]),
+        &config(&root),
+        &NOOP_UI,
+    )
+    .map_err(|err| err.to_string());
+    let run = PlanRun { dir, result };
+
+    assert_ended_at_the_cap(&run, client.unused());
+    assert!(run.named("verify_command_substituted").is_empty());
+    for name in ["one", "two", "three"] {
+        assert!(
+            run.read(&format!("printenv-dir/{name}")).is_none(),
+            "{name}"
+        );
+    }
+}
+
+/// Runs an UltraPlan through the automatic-recovery entry point. The completion
+/// contract fails before recovery, so an eligible failure starts a Recovery Plan.
+fn run_with_auto_recovery(
+    planner: Vec<anyhow::Result<AssistantReply>>,
+    execution: Vec<anyhow::Result<AssistantReply>>,
+) -> UltraRun {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut cfg = config(&root);
+    cfg.recovery_plan_auto_runs = 2;
+    // Runtime records stay out of the source the recovery preflight audits.
+    std::fs::create_dir_all(root.join(".commandagent")).unwrap();
+    let events = root.join(".commandagent/events.jsonl");
+    cfg.eval_events_path = Some(events.clone());
+    cfg.state_dir = root.join(".commandagent/state");
+    // A contract needs a goal before a failed observation can bind a handoff.
+    let contract_path = root.join("completion-contract.json");
+    let bound = json!({
+        "goal": "Create the requested files.",
+        "required_paths": ["needed.txt"],
+        "verify_commands": ["test -f needed.txt"],
+    });
+    std::fs::write(&contract_path, bound.to_string()).unwrap();
+    cfg.completion_contract_path = Some(contract_path);
+    let mut planner = ScriptedClient::new(planner);
+    let mut execution = ScriptedClient::new(execution);
+    let result = commandagent::planner::auto_recovery::run_plan_with_ui(
+        &mut planner,
+        &mut execution,
+        &ultra("Create the requested files.", "generic", &["one", "two"]),
+        &cfg,
+        &NOOP_UI,
+    )
+    .map_err(|err| format!("{err:#}"));
+    let recorded = std::fs::read(&events).unwrap();
+    std::fs::write(dir.path().join("events.jsonl"), recorded).unwrap();
+    UltraRun {
+        run: PlanRun { dir, result },
+        planner_unused: planner.unused(),
+        execution_unused: execution.unused(),
+    }
+}
+
+fn recovery_plan_replies(count: usize) -> Vec<anyhow::Result<AssistantReply>> {
+    (0..count)
+        .map(|_| step_plan_reply(vec![setup_step("needed.txt")]))
+        .collect()
+}
+
+fn recovery_stop_reasons(run: &PlanRun) -> Vec<String> {
+    run.named("recovery_plan_auto_run_stopped")
+        .iter()
+        .filter_map(|event| event["recovery_plan_auto_run_stop_reason"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Two refusals, then an ordinary failure that automatic recovery retries. The
+/// Recovery Plan's first refusal is the run's third: the count is not reset.
+#[test]
+fn automatic_recovery_keeps_the_count_of_the_initial_execution() {
+    let outcome = run_with_auto_recovery(
+        recovery_plan_replies(2),
+        vec![
+            bash_reply("rm -rf .tmp_dupcheck"),
+            bash_reply("env | grep PATH"),
+            Err(anyhow::anyhow!("scripted ordinary failure")),
+            bash_reply("sudo ls"),
+            write_reply("tail.txt"),
+        ],
+    );
+    let run = &outcome.run;
+
+    assert_eq!(
+        run.named("recovery_plan_auto_run_start").len(),
+        1,
+        "{:?}\n{:?}",
+        run.result,
+        run.events()
+    );
+    assert!(run.result.is_err(), "{:?}", run.result);
+    assert_eq!(refusal_totals(run), vec![1, 2, 3], "{:?}", run.events());
+    assert_eq!(stop_count(run), 1, "{:?}", run.events());
+    assert_eq!(
+        recovery_stop_reasons(run),
+        vec!["dangerous_command_limit"],
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(outcome.execution_unused, 1, "{:?}", run.events());
+    assert_eq!(outcome.planner_unused, 0, "{:?}", run.events());
+    assert!(run.read("tail.txt").is_none());
+}
+
+/// A run stopped at the cap is refused before the pre-recovery observation: no
+/// Recovery Plan starts and neither client is asked for anything more.
+#[test]
+fn a_cap_stop_is_not_retried_by_automatic_recovery() {
+    let outcome = run_with_auto_recovery(recovery_plan_replies(2), three_refusals_and_a_tail());
+    let run = &outcome.run;
+
+    assert_ended_at_the_cap(run, outcome.execution_unused);
+    assert_eq!(outcome.planner_unused, 1, "{:?}", run.events());
+    assert!(
+        run.named("recovery_plan_auto_run_start").is_empty()
+            && run.named("recovery_preflight_observation").is_empty()
+            && run
+                .named("recovery_observation_effect_policy_bound")
+                .is_empty(),
+        "{:?}",
+        run.events()
+    );
+    assert_eq!(
+        recovery_stop_reasons(run),
+        vec!["dangerous_command_limit"],
         "{:?}",
         run.events()
     );

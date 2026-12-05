@@ -24,12 +24,7 @@ pub(super) fn normalize_shared(command: &str) -> anyhow::Result<NormalizedVerify
         ) {
             return Ok(NormalizedVerifyCommand::new(diagnosis.normalized));
         }
-        anyhow::bail!(
-            "{}",
-            diagnosis
-                .reason
-                .unwrap_or_else(|| violation.message().to_string())
-        );
+        return Err(super::violation_error(diagnosis, violation));
     }
     Ok(NormalizedVerifyCommand::new(diagnosis.normalized))
 }

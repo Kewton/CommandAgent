@@ -56,7 +56,7 @@ mod contract_outcome;
 #[path = "loop_run/dangerous_command_limit.rs"]
 mod dangerous_command_limit;
 pub(crate) use dangerous_command_limit::{
-    PlanRunScopeGuard, continue_unless_run_cap_stop, is_run_cap_stop,
+    PlanRunScopeGuard, continue_unless_run_cap_stop, is_run_cap_stop, run_has_stopped,
 };
 #[path = "loop_run/error.rs"]
 mod error;
@@ -279,8 +279,9 @@ impl RuntimeBashPolicyDecision {
                 let violation = diagnosis
                     .violation
                     .unwrap_or(crate::planner::verify::VerifyCommandViolationKind::Blocked);
-                let structural_dangerous =
-                    dangerous_command_limit::verifier_refused_structurally(&diagnosis);
+                let structural_dangerous = dangerous_command_limit::verifier_refused_structurally(
+                    command, &err, &diagnosis,
+                );
                 let reason = diagnosis.reason.unwrap_or_else(|| err.to_string());
                 return Self {
                     step_kind: step_kind.as_str(),
@@ -1802,7 +1803,7 @@ fn run_session_planned(
                         config.eval_events_path.as_deref(),
                     );
                     if stop {
-                        bail!("recoverable tool error repeated: dangerous_command");
+                        return Err(dangerous_command_limit::run_stop());
                     }
                     dangerous_command_limit::refusal_feedback(&call.name)
                 }

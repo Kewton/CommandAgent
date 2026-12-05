@@ -55,6 +55,19 @@ impl Drop for PlanRunScopeGuard {
 #[derive(Debug, Default)]
 struct DangerousCommandRunState {
     total: usize,
+    stopped: bool,
+}
+
+/// Issue #1238: whether either limit has already ended the run held by this
+/// thread's scope. It stays true until the outermost guard drops, however the
+/// planner has since rewrapped or flattened the stop error.
+pub(crate) fn run_has_stopped() -> bool {
+    PLAN_RUN_SCOPE.with(|scope| {
+        scope
+            .borrow()
+            .as_ref()
+            .is_some_and(DangerousCommandRunLimit::stopped)
+    })
 }
 
 /// Issue #1238: the run-wide count of dangerous-command refusals.
@@ -78,6 +91,20 @@ impl DangerousCommandRunLimit {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.total += 1;
         state.total
+    }
+
+    fn mark_stopped(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stopped = true;
+    }
+
+    fn stopped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stopped
     }
 
     /// How many dangerous-command refusals this run has accumulated.
@@ -151,6 +178,7 @@ pub(super) fn record_refusal(
     let Some(stop_kind) = stop_kind else {
         return false;
     };
+    run_limit.mark_stopped();
     eval_events::emit(
         events_path,
         json!({
@@ -223,7 +251,7 @@ pub(super) fn record_prejudged_refusal(
         repeat_limit,
         events_path,
     ) {
-        anyhow::bail!(RUN_STOP_MESSAGE);
+        return Err(run_stop());
     }
     targets
         .session
@@ -247,14 +275,29 @@ pub(super) fn is_dangerous_block(tool: &str, error: &Error) -> bool {
             || error.to_string() == crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE)
 }
 
-/// The session error that ends a run at either dangerous-command limit.
-const RUN_STOP_MESSAGE: &str = "recoverable tool error repeated: dangerous_command";
+/// Issue #1238: the typed session error that ends a run at either
+/// dangerous-command limit. Its text is the same as before.
+#[derive(Debug)]
+struct DangerousCommandRunStop;
+
+impl std::fmt::Display for DangerousCommandRunStop {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("recoverable tool error repeated: dangerous_command")
+    }
+}
+
+impl std::error::Error for DangerousCommandRunStop {}
+
+/// The error both stop producers return.
+pub(super) fn run_stop() -> Error {
+    Error::new(DangerousCommandRunStop)
+}
 
 /// Issue #1238: whether this session error is the run's dangerous-command stop.
-/// The message is fixed by the loop and compared whole, never as a substring of
-/// model text.
+/// Only the type answers: an error that merely reads the same is not it, and
+/// added context does not hide it.
 pub(crate) fn is_run_cap_stop(error: &Error) -> bool {
-    error.to_string() == RUN_STOP_MESSAGE
+    error.downcast_ref::<DangerousCommandRunStop>().is_some()
 }
 
 /// Issue #1238: the gate a planner recovery branch passes before it absorbs a
@@ -269,17 +312,21 @@ pub(crate) fn continue_unless_run_cap_stop(error: Error) -> anyhow::Result<()> {
     }
 }
 
-/// Issue #1238: whether the verifier's own verdict on a Verify or Report step's
-/// command is its structural dangerous policy. It reads the violation the
-/// verifier decided and the normalized text it judged, never the raw command's
-/// spelling. `blocked_reason` answers with the credential refusal first, so a
-/// command that references a credential keeps its own refusal.
+/// Issue #1238: whether the verifier refused a Verify or Report step's command
+/// for its structural dangerous policy: either the error from the site that
+/// judged a rewritten text says so, or its verdict on the whole command does.
+/// A command that references a credential keeps its own refusal.
 pub(super) fn verifier_refused_structurally(
+    command: &str,
+    error: &Error,
     diagnosis: &crate::planner::verify::VerifyCommandDiagnosis,
 ) -> bool {
-    diagnosis.violation == Some(crate::planner::verify::VerifyCommandViolationKind::Blocked)
+    let whole = diagnosis.violation
+        == Some(crate::planner::verify::VerifyCommandViolationKind::Blocked)
         && crate::tools::bash::blocked_reason(&diagnosis.normalized, false).as_deref()
-            == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE)
+            == Some(crate::tools::bash::STRUCTURAL_BLOCKED_MESSAGE);
+    (whole || crate::planner::verify::is_structural_verify_refusal(error))
+        && crate::tools::sensitive_path::command_references_secret(command).is_none()
 }
 
 /// Issue #1238: the short guidance returned to the model. It names only safe
