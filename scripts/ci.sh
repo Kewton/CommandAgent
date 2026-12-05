@@ -32,13 +32,33 @@ python3 - "$RUST_TEST_JUNIT" "$rust_log" <<'PY'
 import pathlib
 import re
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 
 junit_path, log_path = sys.argv[1], sys.argv[2]
-# nextest names an integration target's cases `<crate>::<binary>`. Matching the
-# binary name keeps a target whose name merely starts with a required one (e.g.
-# `<crate>::conformance_extra`) from standing in for it.
 required = ("corpus_regression", "generality_guardrails", "conformance")
+
+
+def required_source(target):
+    """The source file a required target must still exist as.
+
+    nextest does not print cargo's `Running tests/<name>.rs (<exe>)` line, so
+    the JUnit report is the only place a required target would show up. A
+    renamed or deleted target could therefore vanish without a trace if the
+    report were trusted alone. Checking `tests/<name>.rs` against the manifest
+    separately keeps the check from being weaker than the develop version,
+    which matched both the source path and the executable name in the log.
+    """
+    return pathlib.Path("tests") / f"{target}.rs"
+
+
+manifest = pathlib.Path("Cargo.toml")
+try:
+    package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
+except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
+    print(f"cannot read the package name from {manifest}: {error}", file=sys.stderr)
+    sys.exit(1)
+
 try:
     root = ET.parse(junit_path).getroot()
 except (OSError, ET.ParseError) as error:
@@ -49,22 +69,30 @@ except (OSError, ET.ParseError) as error:
     )
     sys.exit(1)
 
+# nextest names an integration target's suite with its full ID,
+# `<package>::<binary>`, so match that whole string. Matching only the part
+# after the last `::` would let `other_package::conformance` stand in for
+# `commandagent::conformance`, which is what the develop check's source-path
+# and executable match prevented.
 suites = {}
 for suite in root.iter("testsuite"):
-    name = suite.get("name", "")
-    if "::" in name:
-        suites.setdefault(name.rsplit("::", 1)[1], []).append(suite)
+    suites.setdefault(suite.get("name", ""), []).append(suite)
 
 problems = []
 for target in required:
-    matches = suites.get(target, [])
+    source = required_source(target)
+    if not source.is_file():
+        problems.append(f"{target}: source {source} is missing")
+        continue
+    full_id = f"{package}::{target}"
+    matches = suites.get(full_id, [])
     if not matches:
-        problems.append(f"{target}: no JUnit testsuite named for this target")
+        problems.append(f"{target}: no JUnit testsuite named {full_id}")
         continue
     # A test binary runs once, so its target has exactly one testsuite. More than
     # one means the report cannot be attributed and is not trusted.
     if len(matches) != 1:
-        problems.append(f"{target}: {len(matches)} JUnit testsuites name this target")
+        problems.append(f"{target}: {len(matches)} JUnit testsuites named {full_id}")
         continue
     suite = matches[0]
     cases = suite.findall("testcase")

@@ -271,11 +271,12 @@ apply, and authority in harness section 2 is unchanged.
     cap and no longer share a process-level mutex. Plain
     `cargo test --all-targets` still passes for a checkout without the tool.
     - **The runner and the slots** (user decision 2026-12-05). nextest starts
-      one process per test through the cargo runner `with-cargo-slot`. When
-      `NEXTEST_RUN_ID` is set (which the runner sees for exactly those per-test
-      processes) the runner passes the process straight through without a slot,
-      because a slot wait per test would count against the per-test time bound.
-      The outer lock therefore decides where the slot and the 12 GB stop apply:
+      each test as its own process through the cargo runner `with-cargo-slot`,
+      and it sets `NEXTEST_RUN_ID` on every process it starts: the test
+      processes, the listing pass, and setup scripts. The runner passes any
+      process carrying that variable straight through without a slot, because a
+      slot wait inside a run would count against the per-test time bound. The
+      outer lock therefore decides where the slot and the 12 GB stop apply:
       - **Wrapped** (`with-heavy-lock cargo nextest run …`): the outer command
         takes one slot for the whole run and exports `HEAVY_LOCK_HELD` for its
         process tree. Every test process is nested: the runner passes it
