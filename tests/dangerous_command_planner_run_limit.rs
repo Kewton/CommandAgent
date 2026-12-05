@@ -304,3 +304,142 @@ fn separate_plan_runs_do_not_share_the_total() {
         assert_eq!(run.dangerous_total(), 1, "{:?}", run.events());
     }
 }
+
+fn verify_step(id: &str, command: &str) -> PlanStep {
+    PlanStep {
+        id: id.to_string(),
+        kind: "verify".to_string(),
+        expected_result: "pass".to_string(),
+        instruction: "Run the declared check.".to_string(),
+        expected_paths: Vec::new(),
+        verify: vec![command.to_string()],
+    }
+}
+
+/// A resumed saved session is a new run, so it starts from zero even when the
+/// saved run had already spent refusals. The scope is entered per plan run, not
+/// carried in the saved state.
+#[test]
+fn a_resumed_run_starts_the_total_from_zero() {
+    let build = |resume: Option<String>| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = ScriptedClient::new(vec![
+            bash_reply("rm -rf .tmp_dupcheck"),
+            bash_reply("env | grep PATH"),
+            final_reply(),
+        ]);
+        let mut cfg = config(dir.path());
+        cfg.resume = resume;
+        let result = run_step_plan_with_ui(
+            &mut client,
+            &plan(vec![
+                implement_step("first", "first.txt"),
+                implement_step("second", "second.txt"),
+            ]),
+            &cfg,
+            &NOOP_UI,
+        )
+        .map_err(|err| err.to_string());
+        PlanRun { dir, result }
+    };
+
+    // The original run takes two refusals: totals 1 and 2.
+    let original = build(None);
+    let totals = original
+        .named("tool_validation_error")
+        .into_iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .map(|event| event["dangerous_command_run_total"].as_u64().unwrap_or(0))
+        .collect::<Vec<_>>();
+    assert_eq!(totals, vec![1, 2], "{:?}", original.events());
+
+    // A resume of a saved session is a new run and starts again at 1.
+    let resumed = build(Some("a-saved-run".to_string()));
+    let resumed_totals = resumed
+        .named("tool_validation_error")
+        .into_iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .map(|event| event["dangerous_command_run_total"].as_u64().unwrap_or(0))
+        .collect::<Vec<_>>();
+    assert_eq!(resumed_totals, vec![1, 2], "{:?}", resumed.events());
+}
+
+/// A repair session is its own `run_session`, but it belongs to the same plan
+/// run. A refusal in the step and one in its repair add to one total, and the
+/// third refusal of the run stops it inside the repair.
+#[test]
+fn the_run_total_spans_a_repair_session() {
+    // A direct Write leaves the file absent, so the declared verifier fails and
+    // a repair session is started. Its replies are the refusals.
+    let run = run_plan(
+        &plan(vec![verify_step("verify-step", "test -f needed.txt")]),
+        vec![
+            // Step's own session: one refusal, then it completes without the file.
+            bash_reply("rm -rf .tmp_dupcheck"),
+            final_reply(),
+            // Repair session: two more refusals reach the run cap of three.
+            bash_reply("env | grep PATH"),
+            bash_reply("sudo ls"),
+        ],
+    );
+
+    let refusals = run
+        .named("tool_validation_error")
+        .into_iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .collect::<Vec<_>>();
+    assert_eq!(refusals.len(), 3, "{:?}", run.events());
+    let totals = refusals
+        .iter()
+        .map(|event| event["dangerous_command_run_total"].as_u64().unwrap_or(0))
+        .collect::<Vec<_>>();
+    // The repair's first refusal is already the run's second.
+    assert_eq!(totals, vec![1, 2, 3], "{:?}", run.events());
+    // The later refusals really happened inside a repair session, not the
+    // step's own turn: the repair prompt is queued and a repair request is made.
+    assert!(
+        !run.named("repair_start_write_guidance_queued").is_empty(),
+        "the step never entered a repair session: {:?}",
+        run.events()
+    );
+    let stops = run
+        .named("loop_stop")
+        .into_iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .collect::<Vec<_>>();
+    assert_eq!(stops.len(), 1, "{:?}", run.events());
+    assert!(run.read("needed.txt").is_none());
+}
+
+/// A Verify step's dangerous command is refused three times in the same step,
+/// never runs, and stops the run on the third refusal through the common path.
+#[test]
+fn three_verify_refusals_stop_the_run_without_executing() {
+    let run = run_plan(
+        &plan(vec![verify_step("verify-step", "test -f never.txt")]),
+        vec![
+            bash_reply("rm -rf .tmp_dupcheck && git status --short"),
+            bash_reply("env | grep PATH && git status --short"),
+            bash_reply("sudo ls && git status --short"),
+            final_reply(),
+        ],
+    );
+
+    let err = run.result.as_ref().unwrap_err();
+    assert!(err.contains("recoverable tool error repeated"), "{err}");
+    let refusals = run
+        .named("tool_validation_error")
+        .into_iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .collect::<Vec<_>>();
+    assert_eq!(refusals.len(), 3, "{:?}", run.events());
+    let stops = run
+        .named("loop_stop")
+        .into_iter()
+        .filter(|event| event["error_kind"] == "dangerous_command")
+        .collect::<Vec<_>>();
+    assert_eq!(stops.len(), 1, "{:?}", run.events());
+    assert_eq!(stops[0]["dangerous_command_run_total"], 3);
+    // Nothing ran: the refused commands never created the marker they name.
+    assert!(run.read("never.txt").is_none());
+}
