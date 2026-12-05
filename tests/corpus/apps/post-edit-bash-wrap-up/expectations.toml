@@ -1,0 +1,44 @@
+case_id = "post-edit-bash-wrap-up"
+source = "Issue #1242: synthetic scripted runs through the public minimal loop; after five failed Bash calls with no new edit the loop hands the model one wrap-up message that separates a missing host environment from a code failure. The message is guidance only: it never ends the run, never changes a stop reason or an exit code, and never relaxes a gate. These rows are behavioural expectations, not a base-commit pin: the message did not exist before this Issue."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"kind\": \"synthetic\"",
+  "\"id\": \"missing-environment-wrap-up\"",
+  "\"id\": \"code-failure-continuation\"",
+  "\"id\": \"new-edit-resets-and-nudges-again\"",
+  "\"id\": \"no-edit-never-nudges\"",
+  "\"id\": \"nudge-never-makes-a-budget-exhausted-run-a-success\"",
+  "\"nudges\": 1",
+  "\"nudges\": 2",
+  "\"nudges\": 0"
+]
+
+[fixture_ordered]
+fixtures/events.jsonl = [
+  "\"id\": \"missing-environment-wrap-up\"",
+  "\"id\": \"code-failure-continuation\"",
+  "\"id\": \"new-edit-resets-and-nudges-again\"",
+  "\"id\": \"no-edit-never-nudges\"",
+  "\"id\": \"nudge-never-makes-a-budget-exhausted-run-a-success\""
+]

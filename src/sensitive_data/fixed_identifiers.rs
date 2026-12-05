@@ -467,6 +467,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "planner_verify_command_normalized",
     "policy_rejected_bash",
     "policy_sha256",
+    "post_edit_bash_wrap_up",
     "preclosure_verifier_replacements_validated",
     "preset_step_converted",
     "preset_ultra_plan_used",
