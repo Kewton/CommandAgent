@@ -141,6 +141,11 @@ if word == "add":
 if word == "edit":
     with Path("tracked.txt").open("a") as stream:
         stream.write("edited\n")
+if word == "same_length_edit":
+    Path("tracked.txt").write_bytes(b"TRACKED\n")
+if word == "same_length_link":
+    os.unlink("link.txt")
+    os.symlink("target-b", "link.txt")
 if word == "mode":
     os.chmod("tracked.txt", 0o600)
 if word == "type":
@@ -245,7 +250,12 @@ def world(tmp_path: Path):
         (repo / "scripts").mkdir(parents=True)
         (repo / "scripts" / "agy-parallel.py").write_text(SCRIPT.read_text())
         entries = (
-            {"tracked.txt": "tracked\n", "scripts/run.txt": "run\n"}
+            {
+                "tracked.txt": "tracked\n",
+                "scripts/run.txt": "run\n",
+                "target-a": "a\n",
+                "target-b": "b\n",
+            }
             if files is None
             else files
         )
@@ -264,6 +274,8 @@ def world(tmp_path: Path):
             target = repo / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content)
+        if name == "repo":
+            os.symlink("target-a", repo / "link.txt")
         for args in (
             ["init", "-q"],
             ["add", "-A"],
@@ -470,6 +482,33 @@ def test_a_changed_copy_is_reported_as_modified_files_and_kept(world, word):
         assert (kept / "added.txt").exists()
     if word == "delete":
         assert not (kept / "tracked.txt").exists()
+
+
+def test_a_same_length_content_change_is_detected(world):
+    # "tracked\n" and "TRACKED\n" have the same type, mode and size, so only a
+    # content digest distinguishes them. Dropping the digest leaves this copy
+    # unchanged and this case red.
+    done = world.run("same_length_edit")
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "modified_files"
+    kept = Path(result["kept_clone"])
+    assert (kept / "tracked.txt").read_bytes() == b"TRACKED\n"
+    assert (kept / "tracked.txt").stat().st_size == len(b"tracked\n")
+
+
+def test_a_same_length_symlink_target_change_is_detected(world):
+    # "target-a" and "target-b" are both links of the same mode and the same
+    # target length, so only the recorded target distinguishes them. Dropping
+    # the readlink target leaves this copy unchanged and this case red.
+    done = world.run("same_length_link")
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "modified_files"
+    kept = Path(result["kept_clone"])
+    assert (kept / "link.txt").is_symlink()
+    assert os.readlink(kept / "link.txt") == "target-b"
+    assert len(os.readlink(kept / "link.txt")) == len("target-a")
 
 
 def test_a_planted_git_directory_is_detected_and_its_commands_never_run(world):
