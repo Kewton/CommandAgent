@@ -254,8 +254,19 @@ fn run_against_probe(
     extra_args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> (CliOutput, ProbeOutcome) {
+    run_against_probe_prepared(|_| {}, files, extra_args, extra_env)
+}
+
+/// The same, with a hook that creates directories under the temp root first.
+fn run_against_probe_prepared(
+    prepare: impl FnOnce(&Path),
+    files: &[(&str, &str)],
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (CliOutput, ProbeOutcome) {
     let dir = tempfile::tempdir().expect("tempdir");
     write_files(dir.path(), files);
+    prepare(dir.path());
     let probe = ProbeListener::start();
     let base_url = probe.base_url();
     let mut args = vec![
@@ -556,8 +567,22 @@ fn run_and_capture_provider_body(
     prompt: &str,
     extra_env: &[(&str, &str)],
 ) -> String {
+    run_and_capture_provider_body_in(|_| {}, files, extra_args, prompt, extra_env)
+}
+
+/// The same, with a hook to create directories under the temp root before the
+/// run: a `--extension-root` or a config `extension_root` must be an existing
+/// directory, and neither may sit under the read config layers.
+fn run_and_capture_provider_body_in(
+    prepare: impl FnOnce(&Path),
+    files: &[(&str, &str)],
+    extra_args: &[&str],
+    prompt: &str,
+    extra_env: &[(&str, &str)],
+) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
     write_files(dir.path(), files);
+    prepare(dir.path());
     let probe = ProbeListener::start();
     let base_url = probe.base_url();
     let mut args = vec![
@@ -575,7 +600,7 @@ fn run_and_capture_provider_body(
     let out = run_commandagent_with_env(dir.path(), &args, extra_env);
     let outcome = probe.finish();
     outcome.assert_no_accept_errors();
-    assert_eq!(out.code, Some(0), "stderr: {}", out.stderr);
+    assert_eq!(out.code, Some(0), "args={args:?} stderr: {}", out.stderr);
     assert_eq!(outcome.requests.len(), 1, "expected 1 provider request");
     strip_workspace_path(&outcome.requests.into_iter().next().unwrap())
 }
@@ -707,6 +732,105 @@ fn key_read_from_a_lower_file_registers_that_files_other_expansions() {
         !home_body.contains(LOWER_SECRET_VALUE) && home_body.contains(redacted),
         "a key read from a file must register that file's other expansions:\n{home_body}"
     );
+}
+
+#[test]
+fn every_value_develop_redacted_is_still_redacted_for_each_key_layer_and_flag() {
+    let redacted = commandagent::sensitive_data::REDACTED;
+    // Only `extension_root` accepts a synthetic string; a `${ENV}` in the five
+    // enum keys is invalid, so no run registers one. The outer table still runs
+    // every key × layer × flag so each combination is pinned.
+    let keys = [
+        "extension_root",
+        "narration",
+        "footer",
+        "stream",
+        "prompt_layout",
+        "plan_preset",
+    ];
+    let layers = [
+        "work/.commandagent/config.toml",
+        "work/.anvil/config.toml",
+        "home/.commandagent/config.toml",
+        "home/.anvil/config.toml",
+    ];
+    let flag_root = "flag-root";
+
+    for key in keys {
+        for (index, layer) in layers.iter().copied().enumerate() {
+            // A higher layer that abandons itself at an invalid extension_root
+            // must not stop a lower layer's reference from registering: this is
+            // the shape r3 rejected. Layers below `layer` are placed one at a
+            // time as the source of the reference.
+            for (below_index, below) in layers.iter().copied().enumerate().skip(index + 1) {
+                for flag in [false, true] {
+                    let env_value = format!(
+                        "SYNTHETIC_{}_{index}_{below_index}_{flag}",
+                        key.to_uppercase()
+                    );
+                    let env = [(LOWER_SECRET_ENV, env_value.as_str())];
+                    let prompt = format!("echo {env_value}");
+                    let reference_line = format!("{key} = \"${{{LOWER_SECRET_ENV}}}\"\n");
+                    let prepare = |root: &Path| {
+                        fs::create_dir_all(root.join("work").join(flag_root)).unwrap();
+                        fs::create_dir_all(root.join("work").join(&env_value)).unwrap();
+                    };
+                    let mut args: Vec<&str> = Vec::new();
+                    if flag {
+                        args.extend(["--extension-root", flag_root]);
+                    }
+
+                    // The five enum keys reject `${ENV}`, so the lower file is
+                    // abandoned and the run stops on it whether or not a flag is
+                    // present (the flag changes the root, not the enum key).
+                    if key != "extension_root" {
+                        let (out, outcome) = run_against_probe_prepared(
+                            prepare,
+                            &[(below, &reference_line)],
+                            &args,
+                            &env,
+                        );
+                        outcome.assert_zero_connections();
+                        assert_diagnostic(&out, below, 1, key, &[&env_value]);
+                        continue;
+                    }
+
+                    // `extension_root`: the higher layer holds an integer, so
+                    // develop abandoned it and read `below`, registering its
+                    // reference. The higher layer also pins the other five keys
+                    // to a valid literal, so no other reader opens `below` — only
+                    // the flagged extension_root read can register it (r3). An
+                    // unflagged run stops on the higher layer before any send.
+                    let broken = "extension_root = 12345\nnarration = \"quiet\"\nfooter = \"off\"\n\
+                         stream = \"off\"\nprompt_layout = \"stable\"\nplan_preset = \"none\"\n";
+                    if !flag {
+                        let (out, outcome) = run_against_probe_prepared(
+                            prepare,
+                            &[(layer, broken), (below, &reference_line)],
+                            &args,
+                            &env,
+                        );
+                        outcome.assert_zero_connections();
+                        assert_diagnostic(&out, layer, 1, "extension_root", &["12345"]);
+                        continue;
+                    }
+                    let body = run_and_capture_provider_body_in(
+                        prepare,
+                        &[(layer, broken), (below, &reference_line)],
+                        &args,
+                        &prompt,
+                        &env,
+                    );
+                    assert!(
+                        !body.contains(&env_value) && body.contains(redacted),
+                        "extension_root in {below} under a broken {layer} (flag={flag}) \
+                         must stay redacted:\n{body}"
+                    );
+                }
+            }
+        }
+    }
+    let _ = flag_root;
 }
 
 #[test]
