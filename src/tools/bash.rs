@@ -89,7 +89,7 @@ where
         is_force_cancelled,
     )?;
     if outcome.kind == BashOutcomeKind::Blocked {
-        bail!("{}", outcome.summary);
+        return Err(blocked_outcome_error(&outcome));
     }
     if outcome.kind == BashOutcomeKind::Timeout {
         bail!("command_timeout: {command}\n{}", format_outcome(&outcome));
@@ -111,7 +111,7 @@ fn run_with_timeout(
 ) -> anyhow::Result<String> {
     let outcome = run_structured(command, root, offline, timeout, || false)?;
     if outcome.kind == BashOutcomeKind::Blocked {
-        bail!("{}", outcome.summary);
+        return Err(blocked_outcome_error(&outcome));
     }
     if outcome.kind == BashOutcomeKind::Timeout {
         bail!(
@@ -138,7 +138,7 @@ fn run_checked_with_timeout(
     let outcome = run_structured(command, root, offline, timeout, || false)?;
     if outcome.kind == BashOutcomeKind::Blocked {
         // Issue #557: a refusal returns only the summary, matching `run`.
-        bail!("{}", outcome.summary);
+        return Err(blocked_outcome_error(&outcome));
     }
     if !outcome.is_success() {
         bail!(
@@ -725,6 +725,59 @@ fn contains_unquoted_shell_control(command: &str) -> bool {
 
 pub fn blocked_reason(command: &str, offline: bool) -> Option<String> {
     sensitive_bash_rejection(command).or_else(|| structural_blocked_reason(command, offline))
+}
+
+/// The exact host-authored text a structural block returns.
+pub const STRUCTURAL_BLOCKED_MESSAGE: &str = "dangerous command blocked";
+
+/// Issue #1238: whether this command is the structural dangerous block itself,
+/// as opposed to a sensitive-path or offline refusal `blocked_reason` also
+/// covers. Only the structural block is classified as `dangerous_command`;
+/// callers that must not conflate the two ask this instead of `blocked_reason`.
+pub fn is_structural_dangerous_command(command: &str, offline: bool) -> bool {
+    structural_blocked_reason(command, offline).as_deref() == Some(STRUCTURAL_BLOCKED_MESSAGE)
+}
+
+/// Issue #1238: a typed marker carried only by the host's structural block.
+///
+/// The model can put any text in a tool argument, so a message search alone
+/// cannot tell this refusal from an unrelated error that quotes the phrase.
+/// This type is attached by the refusal site itself, so the loop can classify
+/// it by type instead of by substring. The refusal text and every blocked
+/// pattern stay exactly as they were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DangerousCommandBlocked;
+
+impl std::fmt::Display for DangerousCommandBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(STRUCTURAL_BLOCKED_MESSAGE)
+    }
+}
+
+impl std::error::Error for DangerousCommandBlocked {}
+
+/// Issue #1238: the error a structural block returns, carrying the typed marker.
+fn structural_blocked_error() -> anyhow::Error {
+    anyhow::Error::new(DangerousCommandBlocked)
+}
+
+/// Issue #1238: whether this error is the host's structural block itself. Only
+/// the attached type answers true; an error whose text merely quotes the phrase
+/// does not.
+pub fn dangerous_command_blocked_from_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<DangerousCommandBlocked>().is_some()
+}
+
+/// Issue #1238: turn a blocked outcome into its error, attaching the typed
+/// marker only when the summary is exactly the structural block's own text.
+/// Every other refusal (sensitive path, path confinement, sandbox) keeps the
+/// plain summary-only error it had before.
+fn blocked_outcome_error(outcome: &BashOutcome) -> anyhow::Error {
+    if outcome.summary == STRUCTURAL_BLOCKED_MESSAGE {
+        structural_blocked_error()
+    } else {
+        anyhow::Error::msg(outcome.summary.clone())
+    }
 }
 
 fn sensitive_bash_rejection(command: &str) -> Option<String> {
