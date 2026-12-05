@@ -49,6 +49,7 @@ impl ChatClient for Replay {
 
 fn execute(batches: Vec<Vec<ToolCall>>) -> (bool, Vec<Value>, bool) {
     let root = tempfile::tempdir().unwrap();
+    let batches = expand_absolute_placeholders(batches, root.path());
     std::fs::write(root.path().join("ready.txt"), "existing source").unwrap();
     let contract = root.path().join("completion-contract.json");
     let bytes = serde_json::to_vec(&json!({
@@ -95,6 +96,38 @@ fn execute(batches: Vec<Vec<ToolCall>>) -> (bool, Vec<Value>, bool) {
         verifier
     );
     (result.is_ok(), events, root.path().join(TARGET).exists())
+}
+
+/// Issue #1250: the corpus may spell a call as a workspace-internal absolute
+/// path (`$ROOT/...`). The placeholder is expanded here because the temp root
+/// is only known at run time; every other spelling is passed through unchanged.
+fn expand_absolute_placeholders(
+    batches: Vec<Vec<ToolCall>>,
+    root: &std::path::Path,
+) -> Vec<Vec<ToolCall>> {
+    let root = root.to_path_buf();
+    batches
+        .into_iter()
+        .map(|batch| {
+            batch
+                .into_iter()
+                .map(|mut call| {
+                    let expanded = call
+                        .arguments
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(|value| value.strip_prefix("$ROOT/"))
+                        .map(|relative| root.join(relative).to_string_lossy().into_owned());
+                    if let (Some(expanded), Some(object)) =
+                        (expanded, call.arguments.as_object_mut())
+                    {
+                        object.insert("path".to_string(), Value::from(expanded));
+                    }
+                    call
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn write(content: &str) -> Vec<ToolCall> {
@@ -150,6 +183,49 @@ fn corpus_repetitions_stop_but_distinct_missing_inspection_can_continue() {
             );
         }
     }
+}
+
+/// Issue #1250 regression: the `astropy__astropy-13398` shape — a nonexistent
+/// workspace-internal absolute `Read` in the same turn as a `Bash` call. Both
+/// calls are dispatched, the miss is recoverable, and the run continues to the
+/// registered verifier instead of aborting on the first occurrence.
+#[test]
+fn absolute_missing_read_shares_a_turn_with_bash_and_still_recovers() {
+    let batches = vec![
+        vec![
+            ToolCall::new("Read", json!({"path":"$ROOT/astropy/altaz.py"})),
+            ToolCall::new(
+                "Bash",
+                json!({"command":"sed -n '1,120p' astropy/altaz.py || true"}),
+            ),
+        ],
+        write(SOURCE),
+    ];
+    let (ok, events, exists) = execute(batches);
+    assert!(ok, "{events:?}");
+    assert!(exists, "{events:?}");
+    assert!(
+        events.iter().any(|event| {
+            event["event"] == "tool_validation_error"
+                && event["name"] == "Read"
+                && event["error_kind"] == "read_path_missing"
+        }),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event["event"] == "tool_execute"
+                && event["name"] == "Read"
+                && event["status"] == "error"
+        }),
+        "an ordinary miss must not be a fatal tool_execute error: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "completion_verify" && event["ok"] == true),
+        "{events:?}"
+    );
 }
 
 #[test]

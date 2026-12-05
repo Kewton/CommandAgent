@@ -174,6 +174,58 @@ fn deleted_file_does_not_return_cached_content_and_recreated_file_can_be_read() 
     assert!(!output.contains("before"));
 }
 
+/// Issue #1250 parity: `Edit` on a nonexistent workspace-internal absolute
+/// path is a recoverable `edit_path_missing` (not a fatal error) and creates
+/// nothing, even though it does not share `Read`'s `read_path_missing` type.
+#[test]
+fn absolute_inside_workspace_missing_edit_is_recoverable_and_creates_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let context = context(root.path());
+    let raw = root.path().join("src/persistence.cjs");
+    let error = ToolRegistry::default()
+        .execute(
+            "Edit",
+            &json!({"path": &raw, "old_string": "old", "new_string": "new"}),
+            &context,
+        )
+        .unwrap_err();
+    assert_eq!(tool_error_kind(&error), "edit_path_missing", "{error:#}");
+    assert!(recoverable_tool_error(&error), "{error:#}");
+    assert!(!root.path().join("src/persistence.cjs").exists());
+}
+
+/// Issue #1250 parity: an absolute `Glob` pattern with no matches is an empty
+/// success, not a fatal error, and writes nothing.
+#[test]
+fn absolute_inside_workspace_glob_with_no_matches_is_an_empty_success() {
+    let root = tempfile::tempdir().unwrap();
+    let context = context(root.path());
+    let pattern = format!("{}/src/**/*.cjs", root.path().display());
+    let output = ToolRegistry::default()
+        .execute("Glob", &json!({"pattern": pattern}), &context)
+        .unwrap();
+    assert_eq!(output, "");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+/// Issue #1250 parity: `Bash` reading a nonexistent relative path is reported
+/// as an ordinary command outcome the loop can continue past, not a
+/// confinement refusal caused by the wrapping workspace-absolute `cd`.
+#[test]
+fn bash_after_absolute_cd_on_a_missing_relative_read_is_not_a_confinement_error() {
+    let root = tempfile::tempdir().unwrap();
+    let context = context(root.path());
+    let command = format!(
+        "cd {} && sed -n '1,120p' astropy/altaz.py",
+        root.path().display()
+    );
+    let output = ToolRegistry::default()
+        .execute("Bash", &json!({"command": command}), &context)
+        .expect("a missing read target is an ordinary command outcome, not a refusal");
+    assert!(output.contains("outcome: CommandFailed"), "{output}");
+    assert!(!output.contains("bash_path_confinement_error"), "{output}");
+}
+
 #[cfg(unix)]
 #[test]
 fn missing_through_symlinks_is_excluded_including_absolute_normalization() {

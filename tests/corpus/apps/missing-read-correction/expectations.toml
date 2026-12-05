@@ -6,5 +6,5 @@ required_paths = ["cases.json", "verify.cjs", "implementation.cjs"]
 expect = "not_checked"
 
 [fixture_contains]
-cases.json = ["unrelated-success", "alternating", "distinct-inspection", "repeat_limit"]
+cases.json = ["unrelated-success", "alternating", "distinct-inspection", "absolute-and-relative", "repeat_limit"]
 verify.cjs = ["loadProjects()", "deepEqual"]

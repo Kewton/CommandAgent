@@ -4,7 +4,9 @@ use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use super::path_guard::{strip_redundant_root_prefix, validate_workspace_relative};
+use super::path_guard::{
+    WorkspacePathNormalizationKind, strip_redundant_root_prefix, validate_workspace_relative,
+};
 use super::registry::ToolContext;
 use super::workspace_policy::ensure_tool_path_allowed;
 
@@ -79,18 +81,31 @@ impl ReadFailureContext {
 
 impl Proof {
     fn capture(context: &ToolContext, raw: &str) -> Option<Self> {
-        validate_workspace_relative(raw).ok()?;
-        if super::path_guard::normalize_workspace_path(&context.root, raw)
-            .ok()?
-            .is_some()
-        {
-            return None;
-        }
         let root = context.root.canonicalize().ok()?;
-        let relative: PathBuf = strip_redundant_root_prefix(&root, raw)
-            .components()
-            .filter(|component| !matches!(component, Component::CurDir))
-            .collect();
+        let relative = if validate_workspace_relative(raw).is_ok() {
+            // A salvable spelling is rewritten by the registry and keeps the
+            // legacy (unclassified) error, so it is not an ordinary miss here.
+            if super::path_guard::normalize_workspace_path(&context.root, raw)
+                .ok()?
+                .is_some()
+            {
+                return None;
+            }
+            strip_redundant_root_prefix(&root, raw)
+                .components()
+                .filter(|component| !matches!(component, Component::CurDir))
+                .collect()
+        } else {
+            // Issue #1250: a workspace-internal absolute path is admitted as its
+            // lexical workspace-relative tail. Only `AbsoluteInsideWorkspace` is
+            // taken; a salvaged spelling, an outside path, or any symlinked
+            // component stays unclassified (the ancestor walk below refuses a
+            // symlink, and lexical spelling keeps that evidence visible).
+            if !Path::new(raw).is_absolute() {
+                return None;
+            }
+            lexical_relative_inside_root(&context.root, &root, raw)?
+        };
         if relative.as_os_str().is_empty() {
             return None;
         }
@@ -171,6 +186,35 @@ impl Proof {
         }
         false
     }
+}
+
+/// Issue #1250: the workspace-relative tail of a workspace-internal absolute
+/// path, taken lexically so a symlink component stays visible to the caller's
+/// ancestor walk instead of being erased by `canonicalize`. Only an
+/// `AbsoluteInsideWorkspace` normalization (no salvage) qualifies; the walk in
+/// [`Proof::capture`] then refuses any symlinked component.
+fn lexical_relative_inside_root(requested_root: &Path, root: &Path, raw: &str) -> Option<PathBuf> {
+    let normalization = super::path_guard::normalize_workspace_path(requested_root, raw).ok()??;
+    if normalization.kind != WorkspacePathNormalizationKind::AbsoluteInsideWorkspace {
+        return None;
+    }
+    let raw_path = Path::new(raw);
+    let tail = raw_path
+        .strip_prefix(requested_root)
+        .or_else(|_| raw_path.strip_prefix(root))
+        .ok()?;
+    let relative: PathBuf = tail
+        .components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect();
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(relative)
 }
 
 #[cfg(unix)]
