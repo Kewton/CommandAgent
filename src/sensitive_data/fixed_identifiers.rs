@@ -73,6 +73,15 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "stage_deadline_exceeded",
+        &[
+            "clock_scope",
+            "deadline_seconds",
+            "elapsed_ms",
+            "elapsed_seconds",
+        ],
+    ),
+    (
         "structured_stage_session_reset",
         &[
             "remaining_target_count",
@@ -606,6 +615,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "run_interrupted",
     "run_nonce",
     "run_setup_interaction_probe_to_enable_interaction_release_checks",
+    "run_stage_ledger",
     "run_start",
     "run_stop",
     "running",
@@ -638,6 +648,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "speculative_phase_plan_started",
     "spent_usd",
     "stage_contract_refused",
+    "stage_deadline_exceeded",
     "stage_incomplete",
     "stage_ledger_refused",
     "stage_run_ended",
@@ -2227,6 +2238,106 @@ mod reasoning_replay_schema_key_tests {
                 .register_credential("COMPAT_API_KEY", key)
                 .expect("a schema key is not a reserved identifier");
             assert!(credential.contains(key), "{key}");
+        }
+    }
+}
+
+/// Issue #1276: the dedicated G4 deadline event and its scope word are fixed identifiers, and its
+/// four number/scope keys are per-event schema keys only. The keys stay readable in this record's
+/// root and nowhere else: an equal registered credential is still refused in another event's root
+/// and in a nested object.
+#[cfg(test)]
+mod stage_deadline_field_tests {
+    use serde_json::{Map, Value, json};
+
+    use super::{
+        FIXED_IDENTIFIERS, FIXED_SCHEMA_KEYS, collides_with_fixed_identifier, is_event_schema_key,
+        is_fixed_identifier, is_fixed_schema_key,
+    };
+    use crate::sensitive_data::SecretCatalog;
+
+    const EVENT: &str = "stage_deadline_exceeded";
+    const SCOPE: &str = "run_stage_ledger";
+    const KEYS: [&str; 4] = [
+        "elapsed_ms",
+        "elapsed_seconds",
+        "deadline_seconds",
+        "clock_scope",
+    ];
+
+    #[test]
+    fn the_event_and_scope_are_reserved_once_in_name_order() {
+        for name in [EVENT, SCOPE] {
+            assert!(is_fixed_identifier(name), "{name}");
+            assert_eq!(
+                FIXED_IDENTIFIERS
+                    .iter()
+                    .filter(|fixed| **fixed == name)
+                    .count(),
+                1,
+                "{name}"
+            );
+            let at = FIXED_IDENTIFIERS
+                .iter()
+                .position(|fixed| *fixed == name)
+                .unwrap();
+            assert!(FIXED_IDENTIFIERS[at - 1] < name, "{name}");
+            assert!(name < FIXED_IDENTIFIERS[at + 1], "{name}");
+        }
+    }
+
+    #[test]
+    fn the_keys_are_per_event_schema_for_only_this_event() {
+        for key in KEYS {
+            assert!(is_event_schema_key(EVENT, key), "{key}");
+            assert!(!is_event_schema_key("provider_request", key), "{key}");
+            assert!(!is_fixed_schema_key(key), "{key}");
+            assert!(!FIXED_SCHEMA_KEYS.contains(&key), "{key}");
+            assert!(!is_fixed_identifier(key), "{key}");
+            assert!(!collides_with_fixed_identifier(key), "{key}");
+        }
+        assert!(!is_event_schema_key(EVENT, "event"));
+        assert!(!is_event_schema_key("run_stop", "elapsed_ms"));
+    }
+
+    /// The keys keep their place in this record's root, and an equal credential is still refused
+    /// by the strict scrub in another event and in a nested object of this one.
+    #[test]
+    fn the_keys_survive_only_in_this_records_root() {
+        for key in KEYS {
+            let mut catalog = SecretCatalog::new();
+            catalog
+                .register_credential("COMPAT_API_KEY", key)
+                .expect("a schema key is not a reserved identifier");
+
+            // A document with no event, such as the GUI's evidence, refuses the key.
+            let mut document = Map::new();
+            document.insert(key.to_string(), json!(17));
+            assert!(
+                catalog.scrub_value(&mut Value::Object(document)).is_err(),
+                "{key} in a document with no event"
+            );
+
+            // The writer's own row keeps it at the root.
+            let mut event = json!({"event": EVENT, key: 17});
+            catalog.scrub_event_lenient(&mut event);
+            assert_eq!(event["event"], EVENT, "{key}");
+            assert_eq!(event[key], 17, "{key}: {event}");
+
+            // Another event's root does not protect it.
+            let mut other = json!({"event": "provider_request", key: 17});
+            catalog.scrub_event_lenient(&mut other);
+            assert!(
+                other.get(key).is_none(),
+                "{key} stayed in another event: {other}"
+            );
+
+            // Neither does a nested object of this event.
+            let mut nested = json!({"event": EVENT, "payload": {key: 17}});
+            assert!(
+                catalog.scrub_value(&mut nested).is_err(),
+                "{key} nested under the event"
+            );
         }
     }
 }

@@ -261,8 +261,10 @@ at a structured stage boundary. It changes no verification, no acceptance, and n
   startup probe and Gate 1 classifier), and at the plan, ultra-plan, and session entries.
 - **What it keeps.** `StageLedger` attempt counts, generations, invalidations, `SchemaRefusals`,
   `calls_without_process`, `StageHold`'s holds, the G5 wallet, and the iteration count are not
-  reset, and `StageFunnel`'s final gating is unchanged. The step wall clock is not restarted: every
-  stage of one `--prompt` session shares the one `step_started` budget.
+  reset, and `StageFunnel`'s final gating is unchanged. The step wall clock is not restarted by
+  this reset. A reset starts no step's own per-stage clock, and the run-wide ledger deadline does
+  not restart either, so a reset does not win time back from either of the other clocks (Issue
+  #1276; before #1195 every stage of a `--prompt` session shared the one `step_started` budget).
 - **The event.** `structured_stage_session_reset`, with the pre-reset `session_message_count`, the
   `remaining_target_count` still unmet, and the newly sealed `stage_ids`. It carries no prompt,
   model text, tool output, or secret.
@@ -305,6 +307,19 @@ Each row names what an operator sees and what to do.
 - **The real upper bound (F7).** The deadline is read only in `begin`. A process that started just
   before it can run to `MAX_TIMEOUT_MS`, 30 seconds, so the upper bound is 3630 seconds against a
   deadline of 3600.
+- **Which clock it was (Issue #1276).** The refusal stays `stage_run_ended: deadline_exceeded`, and
+  a call refused this way writes one `stage_deadline_exceeded` event. The event carries only
+  host-measured integers and a fixed word: `elapsed_ms`, `elapsed_seconds` (`elapsed_ms / 1000`),
+  `deadline_seconds` (the effective run-wide limit), and `clock_scope = "run_stage_ledger"`. It
+  names no stage or target, because a neighbouring `profile_tool_effect_rejected` already names the
+  tool. That word tells this clock apart from the step wall clock's `loop_stop`
+  (`step_wall_clock_exhausted`, `per_stage` / `run`) and from the per-turn chat and stream limits.
+  The elapsed value is measured at the refused call, so a later call in the same run never reports
+  a smaller one, and the arithmetic saturates rather than overflowing.
+- **Narrowing once (Issue #1276).** A profile narrows `attempts_per_run` or `deadline_seconds` in
+  one place under `[profile_tools.stages.limits]`, below the operator descriptor's ceiling; a
+  value above it is refused at admission (`WidenedLimit` / `InvalidLimit`), and the effective
+  limit is the operator's, narrowed.
 
 ### The record
 
