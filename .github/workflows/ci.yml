@@ -29,6 +29,8 @@ jobs:
               - 'src/bin/gui_server.rs'
               - 'src/bin/gui_server/**'
               - 'tests/gui_*.rs'
+              - 'tests/support/gui_wait.rs'
+              - '.config/nextest.toml'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
@@ -271,8 +273,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
+      - name: Install pinned cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          # The GUI tests run through nextest, the same runner as the rest of
+          # the suite. The version is pinned to the one the repository measured;
+          # config lives in .config/nextest.toml with retries 0.
+          tool: cargo-nextest@0.9.152
       - name: Verify read-only GUI server
         run: |
           cargo clippy --features gui --bin gui_server -- -D warnings
-          cargo test --features gui --test gui_server
-          cargo test --features gui --bin gui_server
+          cargo nextest run --features gui --profile ci --no-fail-fast --test gui_server --bin gui_server

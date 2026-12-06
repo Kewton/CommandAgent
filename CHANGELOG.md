@@ -37,6 +37,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `stage.deadline_seconds` is documented as one run-wide clock, with narrowing
   once under `[profile_tools.stages.limits]`. (#1276)
 
+### Fixed
+
+- GUI Trial stop resets `SIGINT` to `SIG_DFL` in the delegated CLI before
+  `exec`, so a server that inherited `SIGINT = SIG_IGN` from a non-interactive
+  parent still receives the graceful interrupt instead of waiting for the
+  `SIGKILL` escalation. The `gui_stop_*` fixtures now spawn their waiter before
+  writing the pid file, so a zero-delay stop no longer races the `INT` trap.
+  (#1257)
+
 ### Changed
 
 - A run that edited the workspace and then hit the iteration limit now reports
@@ -47,6 +56,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   caches never count, and a run with no edits keeps
   `model_stagnation:no_progress_recorded`. No event name or field is added,
   removed, or renamed. (#1264)
+- The `gui-dashboard` CI job runs the GUI tests
+  (`--test gui_server --bin gui_server`) through `cargo nextest` with
+  `--no-fail-fast`, matching the rest of the suite; retries stay `0`. (#1257)
 
 ## [0.1.10] - 2026-12-06
 
