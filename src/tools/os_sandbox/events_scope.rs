@@ -25,6 +25,8 @@ pub struct EventsScope {
 impl EventsScope {
     /// Make `path` the destination until the returned guard is dropped.
     pub fn enter(path: Option<PathBuf>) -> Self {
+        #[cfg(test)]
+        super::test_guard::assert_owned("os_sandbox::events_scope::EventsScope::enter");
         let previous = replace(path);
         Self { previous }
     }
@@ -32,6 +34,8 @@ impl EventsScope {
 
 impl Drop for EventsScope {
     fn drop(&mut self) {
+        #[cfg(test)]
+        super::test_guard::assert_owned("os_sandbox::events_scope::EventsScope::drop");
         replace(self.previous.take());
     }
 }
@@ -47,6 +51,8 @@ fn replace(path: Option<PathBuf>) -> Option<PathBuf> {
 /// The current destination.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn current_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    super::test_guard::assert_owned("os_sandbox::events_scope::current_path");
     EVENTS_PATH
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

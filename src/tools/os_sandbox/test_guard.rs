@@ -1,0 +1,274 @@
+//! Test-only detector for reads of the process-wide sandbox state from a
+//! thread that does not hold [`super::SandboxTestState`] (Issue #1047).
+//!
+//! #992 serialized the lib tests that install or reset the sandbox state by
+//! giving them a guard. A test that reads the same state without that guard can
+//! still run beside them and see a foreign policy. The ratchet in
+//! `docs/dev/dev-guardrails.md` cannot see this because it counts tokens, not
+//! ownership.
+//!
+//! Every entry point that reads or writes the shared state asks this module
+//! whether the calling thread holds a live guard. The guard registers a
+//! generation on acquire and clears it on drop, including an unwinding drop, so
+//! a later test on a reused thread cannot inherit the ownership. The generation
+//! is an `AtomicU64` so a worker thread can only ever be valid while the
+//! parent's guard is still alive (see [`adopt_generation`]).
+//!
+//! Stage 1 (this change, user decision of 2026-12-05) records violations
+//! without failing the test: [`ENFORCE`] is false until the measured list is
+//! closed in stage 2. A violation is always written to the file named by
+//! `COMMANDAGENT_SANDBOX_GUARD_REPORT` when that variable is set, so a panic
+//! swallowed on a worker thread still leaves a record outside the process.
+
+use std::cell::Cell;
+use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Fail a violation instead of only recording it. Stage 1 records; the stage 2
+/// change flips this to true together with the guards it adds.
+const ENFORCE: bool = false;
+
+/// The report the measurement runs read. Unset in a normal test run.
+const REPORT_ENV: &str = "COMMANDAGENT_SANDBOX_GUARD_REPORT";
+
+thread_local! {
+    /// The generation this thread's guard owns, or 0 when it holds none.
+    static OWNED_GENERATION: Cell<u64> = const { Cell::new(0) };
+    /// Non-zero while this thread runs a scope that intentionally reads the
+    /// shared state without a guard (the #992 negative control).
+    static SUSPEND_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// The generation of the one live guard, or 0 when none is alive. The shared
+/// lock admits one guard at a time, so one value is enough.
+static ACTIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static OWNER_THREAD: Mutex<Option<String>> = Mutex::new(None);
+
+/// A read that the detector saw without a live guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Violation {
+    pub(super) entry: &'static str,
+    pub(super) owned_generation: u64,
+    pub(super) active_generation: u64,
+}
+
+/// Check that the calling thread holds the live guard. Returns the violation
+/// instead of panicking when [`ENFORCE`] is false.
+pub(super) fn assert_owned(entry: &'static str) {
+    let Some(violation) = violation(entry) else {
+        return;
+    };
+    record(&violation);
+    if ENFORCE {
+        panic!("{}", message(&violation));
+    }
+}
+
+/// The violation for `entry` on this thread, or `None` when this thread owns
+/// the live guard (or is inside a suspension scope).
+pub(super) fn violation(entry: &'static str) -> Option<Violation> {
+    if SUSPEND_DEPTH.with(Cell::get) > 0 {
+        return None;
+    }
+    let owned_generation = OWNED_GENERATION.with(Cell::get);
+    let active_generation = ACTIVE_GENERATION.load(Ordering::SeqCst);
+    if owned_generation != 0 && owned_generation == active_generation {
+        return None;
+    }
+    Some(Violation {
+        entry,
+        owned_generation,
+        active_generation,
+    })
+}
+
+pub(super) fn message(violation: &Violation) -> String {
+    format!(
+        "{} read the process-wide sandbox state without SandboxTestState::acquire() \
+         (thread-owned generation {}, live generation {})",
+        violation.entry, violation.owned_generation, violation.active_generation
+    )
+}
+
+/// Register this thread as the owner of a new generation. Called by
+/// [`super::SandboxTestState::acquire`] after its reset, while the shared lock
+/// is held.
+pub(super) fn register_owned() {
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_GENERATION.store(generation, Ordering::SeqCst);
+    OWNED_GENERATION.with(|owned| owned.set(generation));
+    *OWNER_THREAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        std::thread::current().name().map(str::to_string);
+}
+
+/// Clear this thread's ownership. Called from [`super::SandboxTestState`]'s
+/// drop, which also resets the state, so an unwinding test leaves neither.
+pub(super) fn unregister_owned() {
+    OWNED_GENERATION.with(|owned| owned.set(0));
+    ACTIVE_GENERATION.store(0, Ordering::SeqCst);
+    *OWNER_THREAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// A same-thread second `acquire` would deadlock on the shared lock. Detect it
+/// before taking the lock and fail at once; this applies in both stages.
+pub(super) fn assert_not_nested() {
+    let generation = OWNED_GENERATION.with(Cell::get);
+    if generation != 0 {
+        let violation = Violation {
+            entry: "SandboxTestState::acquire (nested)",
+            owned_generation: generation,
+            active_generation: ACTIVE_GENERATION.load(Ordering::SeqCst),
+        };
+        record(&violation);
+        panic!("{}", message(&violation));
+    }
+}
+
+/// Adopt the generation a guarded parent captured before it spawned this
+/// thread. The check still compares it with the live generation, so the token
+/// stops working the moment the parent's guard drops. Stage 1 has no worker
+/// boundary to propagate through; the stage 2 change uses this only if its
+/// measurement finds one.
+pub(super) fn adopt_generation(generation: u64) {
+    OWNED_GENERATION.with(|owned| owned.set(generation));
+}
+
+/// The parent's generation, to hand to [`adopt_generation`] on a worker thread.
+pub(super) fn current_generation() -> u64 {
+    OWNED_GENERATION.with(Cell::get)
+}
+
+/// Run `f` with the detector paused on this thread. Only
+/// [`super::tests`] uses it, for the #992 negative control that must observe a
+/// foreign policy on purpose; the scope is private to the `os_sandbox` module
+/// tree, and a test outside it cannot reach it.
+pub(super) fn without_ownership_check<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUSPEND_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    SUSPEND_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let restore = Restore;
+    let value = f();
+    drop(restore);
+    value
+}
+
+fn record(violation: &Violation) {
+    let Ok(path) = std::env::var(REPORT_ENV) else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    let owner = OWNER_THREAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| "<none>".to_string());
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("<unnamed>");
+    let line = format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        violation.entry, thread, owner, violation.owned_generation, violation.active_generation
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adopt_generation, current_generation, violation, without_ownership_check};
+    use crate::tools::os_sandbox::SandboxTestState;
+
+    #[test]
+    fn a_thread_without_the_guard_is_a_violation() {
+        let seen = std::thread::spawn(|| violation("probe").is_some())
+            .join()
+            .expect("probe thread");
+        assert!(seen, "a thread with no guard must be reported");
+    }
+
+    #[test]
+    fn a_guarded_thread_is_not_a_violation() {
+        let _state = SandboxTestState::acquire();
+        assert_eq!(violation("probe"), None);
+    }
+
+    #[test]
+    fn a_nested_acquire_fails_instead_of_deadlocking() {
+        let _first = SandboxTestState::acquire();
+        let second = std::panic::catch_unwind(SandboxTestState::acquire);
+        assert!(second.is_err(), "a nested acquire must panic at once");
+    }
+
+    #[test]
+    fn unwinding_guard_clears_the_ownership_and_the_live_generation() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let unwound = std::thread::spawn(move || {
+            let _state = SandboxTestState::acquire();
+            assert_eq!(violation("probe"), None);
+            tx.send(current_generation()).unwrap();
+            panic!("probe unwind");
+        })
+        .join();
+        assert!(unwound.is_err());
+        let generation = rx.recv().expect("the guard's generation");
+        assert_ne!(
+            super::ACTIVE_GENERATION.load(super::Ordering::SeqCst),
+            generation,
+            "the live generation must be cleared by the drop"
+        );
+        assert!(violation("probe").is_some());
+    }
+
+    #[test]
+    fn a_suspension_scope_hides_a_violation_only_inside_it() {
+        let inside = without_ownership_check(|| violation("probe").is_none());
+        assert!(inside, "the #992 negative control must run unguarded");
+        assert!(
+            violation("probe").is_some(),
+            "the pause must end with the scope"
+        );
+    }
+
+    #[test]
+    fn an_adopted_generation_is_valid_only_while_the_parent_guard_lives() {
+        let _state = SandboxTestState::acquire();
+        let generation = current_generation();
+        assert_ne!(generation, 0);
+        assert_eq!(
+            std::thread::spawn(move || {
+                adopt_generation(generation);
+                violation("probe")
+            })
+            .join()
+            .expect("worker"),
+            None,
+            "the worker must be valid while the parent guard is alive"
+        );
+        drop(_state);
+        let after = std::thread::spawn(move || {
+            adopt_generation(generation);
+            violation("probe").is_some()
+        })
+        .join()
+        .expect("worker");
+        assert!(after, "a generation must expire with the parent guard");
+    }
+}
