@@ -197,6 +197,34 @@ at admission as `stage_contract_refused`:
 The tool's schema must take a required string argument, `expected_revision`.
 The host keeps it out of what the process is asked.
 
+### The three clocks
+
+A structured-stage run is bounded by three clocks with different scopes (Issue
+#1276). Knowing which one ended a run tells you what to change.
+
+| Clock | Set by | What it measures | What you see |
+| --- | --- | --- | --- |
+| Chat and stream timeouts | `--chat-timeout-secs`, `--stream-idle-timeout-secs`, `--stream-total-timeout-secs` | One provider turn | A provider timeout; the step fails |
+| Step wall clock | `--step-wall-clock-cap-secs`, then `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS`, then a preset, then 15 minutes | One stage, and the whole run (the cap times the stage count) | `loop_stop` with `reason = "step_wall_clock_exhausted"` |
+| G4 ledger deadline | `stage.deadline_seconds`, optionally narrowed once in `[profile_tools.stages.limits]` | One run-wide clock, from the first stage call | `stage_run_ended: deadline_exceeded`, and a `stage_deadline_exceeded` event with `elapsed_ms`, `elapsed_seconds`, `deadline_seconds`, and `clock_scope = "run_stage_ledger"` |
+
+`stage.deadline_seconds` is a single run-wide clock even though the name is
+singular: it starts at the run's first stage call, is the smallest
+`deadline_seconds` across the admitted tools, and is not restarted by a resume
+or a stage session reset. A one-process time limit (the descriptor's
+`process.limits.timeout_ms`) is a separate bound on one tool's process, not on
+the run.
+
+To give one profile a smaller bound without editing every descriptor, narrow it
+in one place under `[profile_tools.stages.limits]`. The operator's descriptor
+stays the ceiling, and a wider value is refused at admission:
+
+```toml
+[profile_tools.stages.limits]
+attempts_per_run = 8
+deadline_seconds = 600
+```
+
 ### What the model is told
 
 Each call to a stage tool is answered with data the model reads. Every answer

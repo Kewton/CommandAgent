@@ -185,6 +185,32 @@ stages = [
 tool の schema は、必須の文字列の引数 `expected_revision` を取らなければなりません。
 host はこれを process への問い合わせから外します。
 
+### 3 つの時計
+
+structured stage の run は、範囲の違う 3 つの時計で区切られます（Issue #1276）。どれが
+run を終わらせたかが分かれば、何を直すべきかも分かります。
+
+| 時計 | 設定するもの | 測る範囲 | 見えるもの |
+| --- | --- | --- | --- |
+| chat と stream の timeout | `--chat-timeout-secs`、`--stream-idle-timeout-secs`、`--stream-total-timeout-secs` | 1 回の provider のターン | provider の timeout。step が失敗する |
+| step の wall clock | `--step-wall-clock-cap-secs`、次に `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS`、次に preset、最後に 15 分の既定 | 1 つの段と、run 全体（cap かける段の数） | `reason = "step_wall_clock_exhausted"` の `loop_stop` |
+| G4 の ledger の期限 | `stage.deadline_seconds`。`[profile_tools.stages.limits]` で 1 か所だけ絞れます | 最初の段の呼び出しから数える、run 全体で 1 つの時計 | `stage_run_ended: deadline_exceeded` と、`elapsed_ms`・`elapsed_seconds`・`deadline_seconds`・`clock_scope = "run_stage_ledger"` を持つ `stage_deadline_exceeded` の event |
+
+`stage.deadline_seconds` は名前が単数でも、run 全体で 1 つの時計です。最初の段の呼び出しで
+始まり、採用された tool の `deadline_seconds` のうち最も小さいものになり、resume や段の
+session の reset では数え直しません。descriptor の `process.limits.timeout_ms` は、run
+ではなく 1 つの tool の process を区切る、別の上限です。
+
+descriptor をすべて書き換えずに 1 つのプロファイルだけ短くしたいときは、
+`[profile_tools.stages.limits]` で 1 か所だけ絞ります。operator の descriptor が上限のままで、
+それより広い値は admission で拒否されます:
+
+```toml
+[profile_tools.stages.limits]
+attempts_per_run = 8
+deadline_seconds = 600
+```
+
 ### モデルに伝わること
 
 段の tool への呼び出しには、モデルが読むデータで答えます。どの答えも `attempts`

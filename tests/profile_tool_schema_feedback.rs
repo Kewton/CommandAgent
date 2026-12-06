@@ -1385,6 +1385,114 @@ fn the_refusal_and_its_events_are_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #1271: an unregistered secret-like key inside a JSON Pointer path is
+// masked in every rebuilt refusal. The key-like values are synthetic dummies.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unregistered_secret_like_keys_in_pointer_paths_are_masked_in_rebuilt_refusals() {
+    let _guard = lock();
+    const SK: &str = "sk-fake-1271";
+    const AIZA: &str = "AIzaFake1271";
+    // `unknown_key` and `wrong_type`, with and without a send scope.
+    for (mode, secret) in [
+        (json!("fast"), false),
+        (json!("fast"), true),
+        (json!(1), false),
+        (json!(1), true),
+    ] {
+        reset_scopes_for_tests();
+        let env = Env::new().with_tool_name("T");
+        let raw = json!({"mode": mode, SK: 1, "limits": {AIZA: 1}}).to_string();
+        let run = run(&env, &raw, secret);
+        reset_scopes_for_tests();
+        let label = format!("{raw} secret={secret}");
+        assert_eq!(run.executed, Vec::<Value>::new(), "{label}");
+        let feedback = run.feedback();
+        for fragment in [SK, AIZA] {
+            assert!(!feedback.contains(fragment), "{label}: {feedback}");
+        }
+        assert!(
+            feedback.contains("/limits/<redacted>"),
+            "{label}: {feedback}"
+        );
+        assert!(feedback.contains("/<redacted>"), "{label}: {feedback}");
+        if mode == json!(1) {
+            assert!(
+                feedback.contains("/mode: expected string, got integer."),
+                "{label}: {feedback}"
+            );
+        } else {
+            let refusal = quoted_refusal(&feedback);
+            assert_eq!(refusal["violations"][0]["path"], "/limits/<redacted>");
+            assert_eq!(refusal["violations"][1]["path"], "/<redacted>");
+        }
+        // The event keeps its name and the refusal's own reason.
+        let events = env.events();
+        let rejected = events
+            .iter()
+            .find(|event| event["event"] == "extension_tool_rejected")
+            .expect("a rejection");
+        let reason = rejected["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!("/limits/{AIZA}")),
+            "{label}: {reason}"
+        );
+        set_env(REGISTRY_ENV, None);
+    }
+}
+
+#[test]
+fn unregistered_secret_like_keys_are_masked_in_wrong_type_and_union_guidance() {
+    let _guard = lock();
+    const SK: &str = "sk-fake-1271";
+    reset_scopes_for_tests();
+    let env = Env::new().with_tool_name("T");
+    let raw = json!({"mode": "fast", "limits": {"retries": 1}, SK: 1, "targets": 1}).to_string();
+    let wrong = run(&env, &raw, false);
+    let feedback = wrong.feedback();
+    assert!(!feedback.contains(SK), "{feedback}");
+    assert!(
+        feedback.contains("/targets: expected array, got integer."),
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+
+    let env = Env::union();
+    let raw =
+        json!({"payload": {"requirements": [{"verification": {"checks": []}, SK: 1}]}}).to_string();
+    let union = run(&env, &raw, false);
+    let feedback = union.feedback();
+    assert!(!feedback.contains(SK), "{feedback}");
+    assert!(
+        feedback.contains("/payload/requirements/0/<redacted>"),
+        "{feedback}"
+    );
+    assert!(
+        feedback.contains("/payload/requirements/0/verification/checks: "),
+        "{feedback}"
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+#[test]
+fn ordinary_paths_and_substring_sk_keys_are_not_over_redacted() {
+    let _guard = lock();
+    reset_scopes_for_tests();
+    let env = Env::new();
+    let run = run(&env, r#"{"mode":"fast","task-id":1,"skip":1}"#, false);
+    let feedback = assert_bounded_refusal(&run, "ordinary");
+    assert_eq!(
+        feedback,
+        today(
+            TOOL,
+            &[("unknown_key", "/skip"), ("unknown_key", "/task-id")]
+        )
+    );
+    set_env(REGISTRY_ENV, None);
+}
+
+// ---------------------------------------------------------------------------
 // Issue #1234: a `union_no_match` names the allowed variants in memory.
 // ---------------------------------------------------------------------------
 

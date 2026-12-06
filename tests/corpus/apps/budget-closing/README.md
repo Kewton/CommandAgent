@@ -44,6 +44,17 @@ new implementation's output.
 The workspace root is the canonicalized temporary directory and no row
 depends on wall-clock time, so macOS and Linux produce the same bytes.
 
+## Issue #1264 update
+
+Issue #1264 changed, for `default-budget-tool-turns` and
+`limit-three-no-notice` only, the `base.outcome.error` (the stop reason is now
+`budget_exhausted:workspace_progress_recorded`) and `base.event_digest`
+(`e8441377d351636d` and `4ac21213f33bca07`). Putting the old reason text back
+into those rows' events reproduces the old digests, so only the reason text
+changed. Every other row, request digest, event-name sequence, and count is
+unchanged. `BUDGET_REASONS` also gains the new reason.
+
+
 Plan steps, the final acceptance repair, and a phase-scoped run need
 crate-internal options; the leaf tests in
 `src/minimal_loop/budget_closing/tests.rs` run them and require the same

@@ -8,6 +8,94 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-06
+
+### Added
+
+- A plain direct `generic` minimal loop run now receives one default-on,
+  guidance-only wrap-up notice when at most three model calls remain and the
+  workspace already has live edits. It states the exact remaining count, sends
+  the model to a minimal fix or one concise verification before concluding,
+  allows an honest unfinished or unverified report, forbids claiming an
+  unverified check passed, and reminds that the active gates still apply. It
+  never defers a final, never forces a stop, never turns budget exhaustion into
+  a success, and never relaxes a gate. It stays completely silent when
+  `COMMANDAGENT_BUDGET_CLOSING=once` is active, never shares a request with the
+  Issue #1242 step-1 nudge, and does not appear without live edits (reverted
+  `Write`/`Edit` edits in Git, untouched pre-existing dirty files, caches, and
+  rejected or outside-workspace writes do not count). Each dispatched notice
+  records one additive `post_edit_low_budget_wrap_up` event with fixed
+  identifiers and numbers only. (#1265)
+- The minimal loop now triggers context compaction from the provider's own
+  reported input tokens (`prompt_tokens` / `prompt_eval_count`) instead of only
+  from the visible character count. When a provider reports a count at or above
+  `context_budget`, compaction clears stale reasoning first and removes older
+  call-and-output runs only when the projected count is still over budget, down
+  to a low watermark (the larger of 75% of the budget and the midpoint above the
+  fixed tool-and-system overhead). The previous character rule stays as a second
+  trigger, so under-reporting or silent providers are never compacted later than
+  before, and a fixed overhead that reaches the budget keeps the previous
+  behavior. Under the token condition the loop never removes the latest
+  call-and-output run, and it removes protected evidence (recent `Read`, error
+  `Edit`, and failing `Bash` outputs) only when doing so can bring the projection
+  under budget; otherwise it keeps the evidence and reports the overage. A reply
+  with an absent or zero count drops the anchor so the next turn falls back to the
+  estimate. Each such pass records one additive `compaction_applied` event with
+  `trigger_basis` and host-measured numbers; `compaction_over_budget` keeps its
+  meaning and keys. (#1275)
+- When the run-wide G4 `StageLedger` deadline refuses a stage call, the run now
+  writes one dedicated `stage_deadline_exceeded` event with the host-measured
+  `elapsed_ms`, `elapsed_seconds`, `deadline_seconds`, and
+  `clock_scope = "run_stage_ledger"`, so an operator can tell this clock apart
+  from the step wall clock and the chat/stream timeouts. The refusal
+  (`stage_run_ended: deadline_exceeded`) and `profile_tool_effect_rejected` are
+  unchanged, no stage or target ID is added, and no stderr line is written.
+  `stage.deadline_seconds` is documented as one run-wide clock, with narrowing
+  once under `[profile_tools.stages.limits]`. (#1276)
+
+### Fixed
+
+- GUI Trial stop resets `SIGINT` to `SIG_DFL` in the delegated CLI before
+  `exec`, so a server that inherited `SIGINT = SIG_IGN` from a non-interactive
+  parent still receives the graceful interrupt instead of waiting for the
+  `SIGKILL` escalation. The `gui_stop_*` fixtures now spawn their waiter before
+  writing the pid file, so a zero-delay stop no longer races the `INT` trap.
+  (#1257)
+- A rebuilt model-facing refusal now also masks a secret-like argument key
+  that appears as a segment, or as a word inside a segment, of a JSON Pointer
+  path (for example an unregistered `sk-` or `AIza` style key), not only a
+  whole whitespace-delimited token. Without a send scope, the stored refusal
+  body is reused only while scrubbing leaves every violation path unchanged, so
+  a refusal whose paths contain a home directory is now rebuilt. Event names,
+  fields and stored diagnostics are unchanged. (#1271)
+
+### Changed
+
+- A run that edited the workspace and then hit the iteration limit now reports
+  the distinct stop reason `budget_exhausted:workspace_progress_recorded` and
+  still exits non-zero. Progress is a successful `Write`/`Edit` (also outside
+  Git) or a non-excluded Git workspace diff against the start snapshot;
+  pre-existing dirty files the run leaves alone, runtime directories, and
+  caches never count, and a run with no edits keeps
+  `model_stagnation:no_progress_recorded`. No event name or field is added,
+  removed, or renamed. (#1264)
+- The `gui-dashboard` CI job runs the GUI tests
+  (`--test gui_server --bin gui_server`) through `cargo nextest` with
+  `--no-fail-fast`, matching the rest of the suite; retries stay `0`. (#1257)
+- Contributor tooling: library tests that wrote process environment variables
+  now run in dedicated child processes, with the values passed to the child only
+  and the parent environment checked to stay unchanged. The shared in-process
+  environment lock and its direct `set_var`/`remove_var` calls in those tests
+  are gone, and the environment-write guardrail limits only went down
+  (`src/bounded_process.rs` 7 to 0, `src/tools/profile_tools/effects.rs` 57 to
+  55, `src/tools/profile_tools/isolation.rs` 2 to 0). Product code is
+  unchanged. (#1046)
+- Maintainer documentation: `docs/dev` now defines the sections (properties,
+  hostile inputs and unusual conditions, compatibility) that a security,
+  confinement or harness-safety Issue needs before dispatch (#1273), and a
+  record of what the worker permission deny settings do and do not stop is
+  kept for the team (#1279). Product behavior is unchanged.
+
 ## [0.1.10] - 2026-12-06
 
 ### Changed
@@ -48,6 +136,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Every model-facing refusal text that is rebuilt after the common scrub is
   scrubbed again in its final form, before truncation. (#1224)
+
 
 ## [0.1.9] - 2026-12-05
 

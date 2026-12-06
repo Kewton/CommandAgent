@@ -535,11 +535,18 @@ pub mod tests {
         /// In the parent, runs `test` alone in a child and fails with it; in the child,
         /// runs `body`.
         pub(crate) fn run(test: &str, body: fn()) {
+            run_with_env(test, body, &[], &[]);
+        }
+
+        /// As `run`, and the child also gets `env` set and `removed` unset through its
+        /// `Command`: the parent's own environment never changes, so what the body sets is
+        /// only ever present in the child.
+        pub(crate) fn run_with_env(test: &str, body: fn(), env: &[(&str, &str)], removed: &[&str]) {
             if is_child() {
                 run_body(test, body);
                 return;
             }
-            if let Err(error) = spawn(test, None) {
+            if let Err(error) = spawn_with_env(test, env, removed, None) {
                 panic!("{error}");
             }
         }
@@ -547,11 +554,22 @@ pub mod tests {
         /// As `run`, and the body calls `hold` exactly once: the parent runs `while_held`
         /// while the child is stopped there, then lets it go on.
         pub(crate) fn run_holding(test: &str, body: fn(), while_held: impl FnOnce()) {
+            run_holding_with_env(test, body, &[], &[], while_held);
+        }
+
+        /// As `run_holding`, with the child's `env` and `removed` as in `run_with_env`.
+        pub(crate) fn run_holding_with_env(
+            test: &str,
+            body: fn(),
+            env: &[(&str, &str)],
+            removed: &[&str],
+            while_held: impl FnOnce(),
+        ) {
             if is_child() {
                 run_body(test, body);
                 return;
             }
-            if let Err(error) = spawn(test, Some(Box::new(while_held))) {
+            if let Err(error) = spawn_with_env(test, env, removed, Some(Box::new(while_held))) {
                 panic!("{error}");
             }
         }
@@ -599,6 +617,18 @@ pub mod tests {
             test: &str,
             while_held: Option<Box<dyn FnOnce() + '_>>,
         ) -> Result<(), String> {
+            spawn_with_env(test, &[], &[], while_held)
+        }
+
+        /// As `spawn`, and the child's `Command` also carries `env` and `removed`: the parent
+        /// passes what the test needs and its own environment keeps its values, so the test
+        /// never mutates the process it shares with the other tests.
+        pub(crate) fn spawn_with_env(
+            test: &str,
+            env: &[(&str, &str)],
+            removed: &[&str],
+            while_held: Option<Box<dyn FnOnce() + '_>>,
+        ) -> Result<(), String> {
             let scratch = tempfile::tempdir().map_err(|error| error.to_string())?;
             let ran = scratch.path().join("ran");
             let home = scratch.path().join("home");
@@ -614,6 +644,12 @@ pub mod tests {
                 .stdout(Stdio::piped());
             for key in super::PACK_ENV_KEYS {
                 command.env_remove(key);
+            }
+            for key in removed {
+                command.env_remove(key);
+            }
+            for (key, value) in env {
+                command.env(key, value);
             }
             let expects_hold = while_held.is_some();
             if expects_hold {
@@ -702,6 +738,39 @@ pub mod tests {
             }));
             assert!(failed.is_err());
         }
+    }
+
+    /// A child's `env` and `removed` reach it, and the parent's own environment keeps its
+    /// values: the dummy the child is given is not what the parent sees while it holds.
+    #[test]
+    fn an_own_process_child_receives_declared_env_and_removals_without_mutating_parent() {
+        const TEST: &str = "cli_pack::tests::an_own_process_child_receives_declared_env_and_removals_without_mutating_parent";
+        const GIVEN: (&str, &str) = ("COMMANDAGENT_OWN_PROCESS_GIVEN", "child-value");
+        const REMOVED: &str = "COMMANDAGENT_OWN_PROCESS_REMOVED";
+        own_process::run_holding_with_env(
+            TEST,
+            || {
+                assert_eq!(
+                    std::env::var_os(GIVEN.0).as_deref(),
+                    Some(std::ffi::OsStr::new(GIVEN.1))
+                );
+                assert!(
+                    std::env::var_os(REMOVED).is_none(),
+                    "{REMOVED} should be unset"
+                );
+                own_process::hold();
+            },
+            &[GIVEN],
+            &[REMOVED],
+            || {
+                assert_ne!(
+                    std::env::var_os(GIVEN.0).as_deref(),
+                    Some(std::ffi::OsStr::new(GIVEN.1)),
+                    "the parent must not see the child's {}",
+                    GIVEN.0
+                );
+            },
+        );
     }
 
     fn copy_directory(from: &Path, to: &Path) {

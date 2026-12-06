@@ -23,6 +23,12 @@
 //! value that collides with a fixed word masks that word too; no secret is ever
 //! kept. A refusal without `wrong_type` keeps today's bytes, and the event's reason
 //! (the refusal JSON) is unchanged.
+//!
+//! Issue #1271: in a violation's path, a JSON Pointer segment, or a word inside
+//! one, that starts with `sk-` or `AIza` is masked too, so an unregistered
+//! key-like argument name does not hide behind the leading `/`. Without a send
+//! scope the stored body is kept only while no path is masked this way. The event
+//! and the stored diagnostic are unchanged.
 
 use crate::state::{RefusalDiagnostic, RefusalViolation};
 use crate::tools::profile_tools::ToolRefusalError;
@@ -154,9 +160,58 @@ fn legacy_heuristics(value: &str, marker: &str) -> String {
 
 /// Whether a whitespace-delimited token looks like a secret value.
 fn is_secret_like(token: &str) -> bool {
-    token.starts_with("sk-")
-        || token.starts_with("AIza")
-        || token.to_ascii_lowercase().contains("api_key")
+    has_secret_prefix(token) || token.to_ascii_lowercase().contains("api_key")
+}
+
+/// Whether the text starts as a key-like value does. Case-sensitive.
+fn has_secret_prefix(text: &str) -> bool {
+    text.starts_with("sk-") || text.starts_with("AIza")
+}
+
+/// Issue #1271: [`legacy_heuristics`] for a JSON Pointer path. Every token that
+/// rule masks is still masked whole. Also masked are a `/`-delimited segment
+/// that starts with a secret prefix and, in any other segment, a word that does.
+/// All ranges are found on the input and written at once, so a written marker is
+/// never read again and one mask never hides the reason for another.
+fn path_heuristics(path: &str, marker: &str) -> String {
+    let mut hidden = secret_like_words(path, 0, is_secret_like);
+    let mut start = 0usize;
+    for segment in path.split('/') {
+        if has_secret_prefix(segment) {
+            hidden.push((start, start + segment.len()));
+        } else {
+            hidden.extend(secret_like_words(segment, start, has_secret_prefix));
+        }
+        start += segment.len() + 1;
+    }
+    hidden.sort_unstable();
+    let mut out = String::with_capacity(path.len());
+    // `copied` is the end of the last masked range; overlapping ones extend it.
+    let mut copied = 0usize;
+    for (from, to) in hidden {
+        if from >= copied {
+            out.push_str(&path[copied..from]);
+            out.push_str(marker);
+        }
+        copied = copied.max(to);
+    }
+    out.push_str(&path[copied..]);
+    legacy_home_paths(&out)
+}
+
+/// The byte ranges, moved by `offset`, of the whitespace-delimited words of
+/// `text` that `matches` accepts.
+fn secret_like_words(text: &str, offset: usize, matches: fn(&str) -> bool) -> Vec<(usize, usize)> {
+    let mut start = offset;
+    let mut found = Vec::new();
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end_matches(char::is_whitespace);
+        if matches(word) {
+            found.push((start, start + word.len()));
+        }
+        start += piece.len();
+    }
+    found
 }
 
 /// The legacy home-path heuristic (`/Users/<name>/…` and `/home/<name>/…`).
@@ -192,7 +247,7 @@ fn scrub_raw_path(path: &str, scrub: &dyn Fn(&str) -> String, marker: &str) -> S
     if scrub(&scrubbed) != scrubbed {
         return crate::tools::profile_tools::schema::validate::REDACTED_PATH.to_string();
     }
-    let reduced = legacy_heuristics(&scrubbed, marker);
+    let reduced = path_heuristics(&scrubbed, marker);
     if reduced == scrubbed {
         scrubbed
     } else {
@@ -728,7 +783,8 @@ fn bounded_rebuild(
 /// paths still match; else a refusal with a size is rebuilt from the typed data
 /// and sent whole; else a size-less one is rebuilt in its short or summary-led
 /// shape under the history bound. Without a send scope the last two keep the
-/// stored body: no scrub changed it.
+/// stored body while the heuristics leave every path as it is; a masked path is
+/// rebuilt, since the stored body still spells it (Issue #1271).
 pub(crate) fn final_refusal_feedback(
     content: &str,
     diagnostic: &RefusalDiagnostic,
@@ -747,7 +803,12 @@ pub(crate) fn final_refusal_feedback(
     {
         return finish_restored(&restored, scrub);
     }
-    if !has_scope {
+    if !has_scope
+        && diagnostic
+            .violations
+            .iter()
+            .all(|violation| scrub_raw_path(&violation.path, scrub, marker) == violation.path)
+    {
         return content.to_string();
     }
     let host = HostText {
@@ -946,7 +1007,7 @@ mod tests {
         AFTER_NAME, LAST_SENTENCE, LEAD, MAX_POINTER_CHARS, MAX_UNION_CHARS, Measure,
         SNIPPET_LIMIT_CHARS, STAGE_LIMIT_BYTES, WRONG_TYPE_SENTENCE, final_refusal_feedback,
         fixed_refusal, history_limit, rebuilt_typed_feedback, safe_refusal_json, safe_summary,
-        schema_violation, summary, summary_of, truncate_scrubbed, union_guidance,
+        schema_violation, scrub_raw_path, summary, summary_of, truncate_scrubbed, union_guidance,
     };
     use crate::state::{MeasuredSize, RefusalDiagnostic, RefusalViolation};
     use crate::tools::profile_tools::schema::validate::{
@@ -2003,5 +2064,178 @@ mod tests {
             rebuilt.contains(r#"{"code":"union_no_match","path":"/target"}"#),
             "{rebuilt}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #1271: secret-like keys inside a JSON Pointer path. Every key-like
+    // value here is a synthetic dummy.
+    // -----------------------------------------------------------------------
+
+    fn reduced_path(path: &str) -> String {
+        scrub_raw_path(path, &|text: &str| text.to_string(), MARKER_ARG)
+    }
+
+    #[test]
+    fn secret_like_pointer_segments_are_masked_without_hiding_parent_segments() {
+        for (path, expected) in [
+            ("/sk-fake-1234567890", "/<redacted>"),
+            ("/AIzaFakeKey1234567890", "/<redacted>"),
+            ("/sk-", "/<redacted>"),
+            ("/AIza", "/<redacted>"),
+            ("/config/sk-fake-1234567890/mode", "/config/<redacted>/mode"),
+            (
+                "/payload/requirements/0/AIzaFakeKey1234567890/checks",
+                "/payload/requirements/0/<redacted>/checks",
+            ),
+            (
+                "/sk-first/AIzaSecond/normal",
+                "/<redacted>/<redacted>/normal",
+            ),
+        ] {
+            assert_eq!(reduced_path(path), expected, "{path}");
+        }
+
+        // The JSON, the summary, the type pair and the union hint all use it.
+        let mut items = typed_violations(&[(
+            "wrong_type",
+            "/config/sk-fake-123/mode",
+            (JsonType::String, JsonType::Integer),
+        )])
+        .violations;
+        items.push(union_violation(
+            "/u/AIzaFake123",
+            vec![UnionBranch::Type("string".to_string())],
+        ));
+        let diagnostic = RefusalDiagnostic::new("received_native", items);
+        let scrub = |text: &str| text.to_string();
+        let rebuilt =
+            rebuilt_typed_feedback(&diagnostic, "T", &scrub, "[passed]").expect("a rebuild");
+        // The whole rebuild is over the history bound, so its JSON is omitted.
+        let json = safe_refusal_json(&diagnostic, &scrub, "[passed]");
+        for expected in [
+            r#""path":"/config/[passed]/mode""#,
+            r#""path":"/u/[passed]""#,
+        ] {
+            assert!(json.contains(expected), "{expected}: {json}");
+        }
+        assert!(!rebuilt.contains("sk-fake"), "{rebuilt}");
+        assert!(!rebuilt.contains("AIzaFake"), "{rebuilt}");
+        for expected in [
+            "/config/[passed]/mode: expected string, got integer.",
+            "/u/[passed]: string",
+        ] {
+            assert!(rebuilt.contains(expected), "{expected}: {rebuilt}");
+        }
+        let summary = safe_summary(&diagnostic, &scrub, "[passed]", None).unwrap();
+        assert!(
+            summary.ends_with("wrong_type@/config/[passed]/mode union_no_match@/u/[passed]"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn ordinary_paths_and_substring_sk_keys_are_not_over_redacted() {
+        for path in [
+            "/task-id",
+            "/disk-usage",
+            "/risk-level",
+            "/mask-value",
+            "/ask-user",
+            "/desk-top",
+            "/kiosk-mode",
+            "/my_sk-foo",
+            "/skip",
+            "/skills",
+            "/schema",
+            "/sketch",
+            "/",
+            "/mode",
+            "/limits/retries",
+            "/targets/0",
+            "/payload/requirements/8/verification/checks",
+            "/SK-upper",
+            "/aiza-lower",
+            "/a  b",
+            "/a//b/",
+            "/日本語/キー",
+        ] {
+            assert_eq!(reduced_path(path), path);
+        }
+    }
+
+    #[test]
+    fn secret_like_pointer_edge_cases_fail_closed_and_keep_valid_json() {
+        for (path, expected) in [
+            ("/sk-fake-123 trailing", "/<redacted>"),
+            ("/note sk-fake-123", "/note <redacted>"),
+            ("/note  AIzaFake\tend/x", "/note  <redacted>\tend/x"),
+            ("//sk-fake", "//<redacted>"),
+            ("/a//sk-fake/", "/a//<redacted>/"),
+            ("/日本語/sk-fake-123", "/日本語/<redacted>"),
+            ("/sk-日本語", "/<redacted>"),
+            ("/home/example/sk-fake-123", "/home/<user>/<redacted>"),
+            ("/Users/example/sk-fake-123", "/Users/<user>/<redacted>"),
+            // What the whole-token rules masked before stays masked.
+            ("/x sk-fake/child", "/x <redacted>"),
+            ("/api_key/sk-fake tail", "<redacted>"),
+        ] {
+            assert_eq!(reduced_path(path), expected, "{path:?}");
+        }
+
+        // A registered value is matched whole before the heuristic.
+        let registered = |text: &str| text.replace("sk-fake/tail", "[held]");
+        assert_eq!(
+            scrub_raw_path("/sk-fake/tail/x", &registered, MARKER_ARG),
+            "/[held]/x"
+        );
+        // A marker is written once and never read as a key again.
+        assert_eq!(
+            scrub_raw_path("/a/sk-fake", &|text: &str| text.to_string(), "x/sk-mark"),
+            "/a/x/sk-mark"
+        );
+
+        let identity = |text: &str| text.to_string();
+        // Growth past the path bound and a truncated path are `<redacted>`.
+        let grown = format!("/{}/sk-", "k".repeat(122));
+        let truncated =
+            RefusalViolation::with_types("unknown_key", "/sk-fake".to_string(), None, true, None);
+        for violation in [RefusalViolation::new("unknown_key", grown, None), truncated] {
+            let diagnostic = RefusalDiagnostic::new("received_native", vec![violation]);
+            let json = safe_refusal_json(&diagnostic, &identity, MARKER_ARG);
+            assert!(json.contains(r#""path":"<redacted>""#), "{json}");
+        }
+
+        let diagnostic = violations(&[("unknown_key", "/sk-fake")]);
+        // A marker with JSON characters is escaped after the path is reduced.
+        let json = safe_refusal_json(&diagnostic, &identity, "\"\\");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["violations"][0]["path"], "/\"\\", "{json}");
+        // A scrub that never settles on the reduced path fails closed.
+        let unstable = |text: &str| text.replace("[m]", "[m]!");
+        let json = safe_refusal_json(&diagnostic, &unstable, "[m]");
+        assert!(json.contains(r#""path":"<redacted>""#), "{json}");
+    }
+
+    #[test]
+    fn a_token_containing_api_key_is_still_masked_whole() {
+        for path in ["/api_key/child", "/my_API_KEY", "/sk-api_key/child"] {
+            assert_eq!(reduced_path(path), MARKER_ARG, "{path}");
+        }
+    }
+
+    /// Without a send scope the stored body stands only while no path is masked.
+    #[test]
+    fn without_a_scope_a_masked_path_is_rebuilt_and_an_ordinary_one_is_kept() {
+        let identity = |text: &str| text.to_string();
+        let ordinary = violations(&[("unknown_key", "/task-id")]);
+        assert_eq!(
+            final_refusal_feedback("stored", &ordinary, "T", &identity, MARKER_ARG, false),
+            "stored"
+        );
+        let mixed = violations(&[("unknown_key", "/task-id"), ("unknown_key", "/sk-fake")]);
+        let sent = final_refusal_feedback("stored", &mixed, "T", &identity, MARKER_ARG, false);
+        assert!(sent.contains(r#""path":"/<redacted>""#), "{sent}");
+        assert!(sent.contains(r#""path":"/task-id""#), "{sent}");
+        assert!(!sent.contains("sk-fake"), "{sent}");
     }
 }

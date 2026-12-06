@@ -1394,36 +1394,49 @@ mod tests {
 
         #[test]
         fn only_the_declared_keys_reach_the_child() {
-            // SAFETY: a unit test of this module; the name is used by nothing else.
-            unsafe { std::env::set_var("G3_PARENT_DUMMY_SECRET", "dummy-parent-secret") };
-            let stage = stage();
-            let env = BTreeMap::from([("TOOL_MODE".to_string(), "strict".to_string())]);
-            let observation = run(&stage, "export -p\nexit 0\n", &env);
-            // SAFETY: as above.
-            unsafe { std::env::remove_var("G3_PARENT_DUMMY_SECRET") };
-            let stdout = String::from_utf8_lossy(&observation.stdout);
-            assert!(stdout.contains("TOOL_MODE=\"strict\""), "{stdout}");
-            assert!(!stdout.contains("G3_PARENT_DUMMY_SECRET"), "{stdout}");
-            assert!(!stdout.contains("dummy-parent-secret"), "{stdout}");
-            for line in stdout.lines() {
-                let name = line
-                    .trim_start_matches("declare -x ")
-                    .split('=')
-                    .next()
-                    .unwrap();
-                // Bash marks these three itself; `__CF_USER_TEXT_ENCODING` comes from the OS.
-                assert!(
-                    [
-                        "TOOL_MODE",
-                        "PWD",
-                        "OLDPWD",
-                        "SHLVL",
-                        "__CF_USER_TEXT_ENCODING"
-                    ]
-                    .contains(&name),
-                    "{line}"
-                );
-            }
+            const TEST: &str = "tools::profile_tools::isolation::tests::real_isolation::only_the_declared_keys_reach_the_child";
+            const PARENT: (&str, &str) = ("G3_PARENT_DUMMY_SECRET", "dummy-parent-secret");
+            crate::cli_pack::tests::own_process::run_holding_with_env(
+                TEST,
+                || {
+                    let stage = stage();
+                    let env = BTreeMap::from([("TOOL_MODE".to_string(), "strict".to_string())]);
+                    let observation = run(&stage, "export -p\nexit 0\n", &env);
+                    let stdout = String::from_utf8_lossy(&observation.stdout);
+                    assert!(stdout.contains("TOOL_MODE=\"strict\""), "{stdout}");
+                    assert!(!stdout.contains("G3_PARENT_DUMMY_SECRET"), "{stdout}");
+                    assert!(!stdout.contains("dummy-parent-secret"), "{stdout}");
+                    for line in stdout.lines() {
+                        let name = line
+                            .trim_start_matches("declare -x ")
+                            .split('=')
+                            .next()
+                            .unwrap();
+                        // Bash marks these three itself; `__CF_USER_TEXT_ENCODING` comes from the OS.
+                        assert!(
+                            [
+                                "TOOL_MODE",
+                                "PWD",
+                                "OLDPWD",
+                                "SHLVL",
+                                "__CF_USER_TEXT_ENCODING"
+                            ]
+                            .contains(&name),
+                            "{line}"
+                        );
+                    }
+                    crate::cli_pack::tests::own_process::hold();
+                },
+                &[PARENT],
+                &[],
+                || {
+                    assert_ne!(
+                        std::env::var_os(PARENT.0).as_deref(),
+                        Some(std::ffi::OsStr::new(PARENT.1)),
+                        "the parent process must not see the child's G3_PARENT_DUMMY_SECRET"
+                    );
+                },
+            );
         }
     }
 }

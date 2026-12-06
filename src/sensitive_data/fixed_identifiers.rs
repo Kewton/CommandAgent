@@ -52,6 +52,19 @@ pub const FIXED_SCHEMA_CONTAINERS: &[&str] = &["evidence_envelope"];
 /// scrub for any other JSON.
 pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
     (
+        "compaction_applied",
+        &[
+            "compacted_blocks",
+            "context_budget",
+            "low_watermark_tokens",
+            "over_budget",
+            "projected_after_tokens",
+            "projected_prompt_tokens",
+            "removed_groups",
+            "trigger_basis",
+        ],
+    ),
+    (
         "compaction_over_budget",
         &["budget_chars", "context_budget", "remaining_chars"],
     ),
@@ -70,6 +83,15 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
             "reasoning_replay_blocks",
             "reasoning_replay_dropped_blocks",
             "reasoning_replay_dropped_types",
+        ],
+    ),
+    (
+        "stage_deadline_exceeded",
+        &[
+            "clock_scope",
+            "deadline_seconds",
+            "elapsed_ms",
+            "elapsed_seconds",
         ],
     ),
     (
@@ -172,6 +194,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "accounted_by",
     "accounting_basis",
     "accounting_record",
+    "actual_usage",
     "adapter",
     "adapter_diagnostics",
     "adopted_unreplayed",
@@ -211,6 +234,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "cancelled",
     "captured",
     "changed_while_read",
+    "character_budget",
     "check",
     "check_failed",
     "check_not_run",
@@ -239,6 +263,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "commit_failed",
     "committed_sha256",
     "community_profile_verification",
+    "compaction_applied",
     "compaction_over_budget",
     "compile_error_extraction",
     "compile_no_snapshot_narrow_retry",
@@ -304,6 +329,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "failed_checks",
     "fallback",
     "fallback_decision",
+    "fallback_estimate",
     "final_acceptance_cycle_complete",
     "final_acceptance_cycle_summary",
     "final_acceptance_deterministic_remedies",
@@ -468,6 +494,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "policy_rejected_bash",
     "policy_sha256",
     "post_edit_bash_wrap_up",
+    "post_edit_low_budget_wrap_up",
     "preclosure_verifier_replacements_validated",
     "preset_step_converted",
     "preset_ultra_plan_used",
@@ -606,6 +633,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "run_interrupted",
     "run_nonce",
     "run_setup_interaction_probe_to_enable_interaction_release_checks",
+    "run_stage_ledger",
     "run_start",
     "run_stop",
     "running",
@@ -638,6 +666,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "speculative_phase_plan_started",
     "spent_usd",
     "stage_contract_refused",
+    "stage_deadline_exceeded",
     "stage_incomplete",
     "stage_ledger_refused",
     "stage_run_ended",
@@ -935,6 +964,59 @@ mod profile_tool_effect_tests {
         for word in WORDS {
             let text = format!("{word} {credential}");
             assert_eq!(catalog.scrub(&text), format!("{word} <redacted>"));
+        }
+    }
+}
+
+/// Issue #1265: the additive low-budget wrap-up event name.
+#[cfg(test)]
+mod low_budget_wrap_up_event_tests {
+    use super::{FIXED_IDENTIFIERS, collides_with_fixed_identifier, is_fixed_identifier};
+    use crate::sensitive_data::SecretCatalog;
+
+    const WORD: &str = "post_edit_low_budget_wrap_up";
+
+    #[test]
+    fn the_event_name_is_reserved_once_in_name_order() {
+        assert!(is_fixed_identifier(WORD));
+        assert_eq!(
+            FIXED_IDENTIFIERS
+                .iter()
+                .filter(|fixed| **fixed == WORD)
+                .count(),
+            1
+        );
+        let at = FIXED_IDENTIFIERS
+            .iter()
+            .position(|fixed| *fixed == WORD)
+            .unwrap();
+        assert!(
+            FIXED_IDENTIFIERS[at - 1] < WORD,
+            "{}",
+            FIXED_IDENTIFIERS[at - 1]
+        );
+        assert!(
+            WORD < FIXED_IDENTIFIERS[at + 1],
+            "{}",
+            FIXED_IDENTIFIERS[at + 1]
+        );
+    }
+
+    #[test]
+    fn a_credential_equal_to_the_event_name_or_a_fragment_is_refused_unnamed() {
+        for value in [
+            WORD,
+            "low_budget_wrap_up",
+            "post_edit_low_budget",
+            "edit_low_budget_wr",
+        ] {
+            assert!(collides_with_fixed_identifier(value), "{value}");
+            let mut catalog = SecretCatalog::new();
+            let error = catalog
+                .register_credential("DUMMY_API_KEY", value)
+                .unwrap_err();
+            assert!(!error.to_string().contains(value), "{error}");
+            assert!(!format!("{error:?}").contains(value), "{error:?}");
         }
     }
 }
@@ -2231,6 +2313,106 @@ mod reasoning_replay_schema_key_tests {
     }
 }
 
+/// Issue #1276: the dedicated G4 deadline event and its scope word are fixed identifiers, and its
+/// four number/scope keys are per-event schema keys only. The keys stay readable in this record's
+/// root and nowhere else: an equal registered credential is still refused in another event's root
+/// and in a nested object.
+#[cfg(test)]
+mod stage_deadline_field_tests {
+    use serde_json::{Map, Value, json};
+
+    use super::{
+        FIXED_IDENTIFIERS, FIXED_SCHEMA_KEYS, collides_with_fixed_identifier, is_event_schema_key,
+        is_fixed_identifier, is_fixed_schema_key,
+    };
+    use crate::sensitive_data::SecretCatalog;
+
+    const EVENT: &str = "stage_deadline_exceeded";
+    const SCOPE: &str = "run_stage_ledger";
+    const KEYS: [&str; 4] = [
+        "elapsed_ms",
+        "elapsed_seconds",
+        "deadline_seconds",
+        "clock_scope",
+    ];
+
+    #[test]
+    fn the_event_and_scope_are_reserved_once_in_name_order() {
+        for name in [EVENT, SCOPE] {
+            assert!(is_fixed_identifier(name), "{name}");
+            assert_eq!(
+                FIXED_IDENTIFIERS
+                    .iter()
+                    .filter(|fixed| **fixed == name)
+                    .count(),
+                1,
+                "{name}"
+            );
+            let at = FIXED_IDENTIFIERS
+                .iter()
+                .position(|fixed| *fixed == name)
+                .unwrap();
+            assert!(FIXED_IDENTIFIERS[at - 1] < name, "{name}");
+            assert!(name < FIXED_IDENTIFIERS[at + 1], "{name}");
+        }
+    }
+
+    #[test]
+    fn the_keys_are_per_event_schema_for_only_this_event() {
+        for key in KEYS {
+            assert!(is_event_schema_key(EVENT, key), "{key}");
+            assert!(!is_event_schema_key("provider_request", key), "{key}");
+            assert!(!is_fixed_schema_key(key), "{key}");
+            assert!(!FIXED_SCHEMA_KEYS.contains(&key), "{key}");
+            assert!(!is_fixed_identifier(key), "{key}");
+            assert!(!collides_with_fixed_identifier(key), "{key}");
+        }
+        assert!(!is_event_schema_key(EVENT, "event"));
+        assert!(!is_event_schema_key("run_stop", "elapsed_ms"));
+    }
+
+    /// The keys keep their place in this record's root, and an equal credential is still refused
+    /// by the strict scrub in another event and in a nested object of this one.
+    #[test]
+    fn the_keys_survive_only_in_this_records_root() {
+        for key in KEYS {
+            let mut catalog = SecretCatalog::new();
+            catalog
+                .register_credential("COMPAT_API_KEY", key)
+                .expect("a schema key is not a reserved identifier");
+
+            // A document with no event, such as the GUI's evidence, refuses the key.
+            let mut document = Map::new();
+            document.insert(key.to_string(), json!(17));
+            assert!(
+                catalog.scrub_value(&mut Value::Object(document)).is_err(),
+                "{key} in a document with no event"
+            );
+
+            // The writer's own row keeps it at the root.
+            let mut event = json!({"event": EVENT, key: 17});
+            catalog.scrub_event_lenient(&mut event);
+            assert_eq!(event["event"], EVENT, "{key}");
+            assert_eq!(event[key], 17, "{key}: {event}");
+
+            // Another event's root does not protect it.
+            let mut other = json!({"event": "provider_request", key: 17});
+            catalog.scrub_event_lenient(&mut other);
+            assert!(
+                other.get(key).is_none(),
+                "{key} stayed in another event: {other}"
+            );
+
+            // Neither does a nested object of this event.
+            let mut nested = json!({"event": EVENT, "payload": {key: 17}});
+            assert!(
+                catalog.scrub_value(&mut nested).is_err(),
+                "{key} nested under the event"
+            );
+        }
+    }
+}
+
 /// Issue #1169: the stage-boundary session reset event is a fixed identifier, and its pre-reset
 /// message count, remaining target count, and `stage_ids` list are its schema keys, so the scrub
 /// never renames them. The stage IDs go under `stage_ids` because `stage` is a fixed-value key.
@@ -2321,5 +2503,113 @@ mod stage_session_reset_field_tests {
         assert_eq!(value["session_message_count"], 7);
         assert_eq!(value["remaining_target_count"], 1);
         assert_eq!(value["stage_ids"][0], "upper");
+    }
+}
+
+/// Issue #1275: `compaction_applied` and its three trigger words are fixed identifiers, and its
+/// eight keys are per-event schema keys only. The keys stay readable in this record's root and
+/// nowhere else, so a credential equal to a key is still refused outside its own event.
+#[cfg(test)]
+mod compaction_applied_field_tests {
+    use serde_json::{Map, Value, json};
+
+    use super::{
+        FIXED_IDENTIFIERS, FIXED_SCHEMA_KEYS, is_event_schema_key, is_fixed_identifier,
+        is_fixed_schema_key,
+    };
+    use crate::sensitive_data::SecretCatalog;
+
+    const EVENT: &str = "compaction_applied";
+    const WORDS: [&str; 3] = ["actual_usage", "character_budget", "fallback_estimate"];
+    const KEYS: [&str; 8] = [
+        "compacted_blocks",
+        "context_budget",
+        "low_watermark_tokens",
+        "over_budget",
+        "projected_after_tokens",
+        "projected_prompt_tokens",
+        "removed_groups",
+        "trigger_basis",
+    ];
+
+    #[test]
+    fn the_event_and_words_are_reserved_once_in_name_order() {
+        for name in [EVENT].into_iter().chain(WORDS) {
+            assert!(is_fixed_identifier(name), "{name}");
+            assert_eq!(
+                FIXED_IDENTIFIERS
+                    .iter()
+                    .filter(|fixed| **fixed == name)
+                    .count(),
+                1,
+                "{name}"
+            );
+            let at = FIXED_IDENTIFIERS
+                .iter()
+                .position(|fixed| *fixed == name)
+                .unwrap();
+            assert!(FIXED_IDENTIFIERS[at - 1] < name, "{name}");
+            assert!(name < FIXED_IDENTIFIERS[at + 1], "{name}");
+        }
+    }
+
+    #[test]
+    fn the_keys_are_per_event_schema_and_not_fixed_identifiers() {
+        for key in KEYS {
+            assert!(is_event_schema_key(EVENT, key), "{key}");
+            assert!(!FIXED_SCHEMA_KEYS.contains(&key), "{key}");
+            assert!(!is_fixed_schema_key(key), "{key}");
+            assert!(!is_fixed_identifier(key), "{key}");
+            // `context_budget` is the one key this event shares with
+            // `compaction_over_budget`; every other key is unique to this event.
+            if key != "context_budget" {
+                assert!(!is_event_schema_key("compaction_over_budget", key), "{key}");
+            }
+        }
+        assert!(!is_event_schema_key(EVENT, "event"));
+        assert!(!is_event_schema_key("run_stop", "removed_groups"));
+    }
+
+    #[test]
+    fn the_keys_survive_only_in_this_records_root() {
+        for key in KEYS {
+            let mut catalog = SecretCatalog::new();
+            // `over_budget` is a substring of the event name `compaction_over_budget`, so a
+            // credential equal to it is refused; for that one key the scrub has nothing to rename
+            // and the root test below still holds the key in place.
+            if catalog.register_credential("COMPAT_API_KEY", key).is_err() {
+                assert_eq!(key, "over_budget", "{key}");
+                continue;
+            }
+
+            // A document with no event refuses the key.
+            let mut document = Map::new();
+            document.insert(key.to_string(), json!(17));
+            assert!(
+                catalog.scrub_value(&mut Value::Object(document)).is_err(),
+                "{key} in a document with no event"
+            );
+
+            // The writer's own row keeps it at the root.
+            let mut event = json!({"event": EVENT, key: 17});
+            catalog.scrub_event_lenient(&mut event);
+            assert_eq!(event["event"], EVENT, "{key}");
+            assert_eq!(event[key], 17, "{key}: {event}");
+
+            // Another event's root does not protect it.
+            let mut other = json!({"event": "provider_request", key: 17});
+            catalog.scrub_event_lenient(&mut other);
+            assert!(
+                other.get(key).is_none(),
+                "{key} stayed in another event: {other}"
+            );
+
+            // Neither does a nested object of this event.
+            let mut nested = json!({"event": EVENT, "payload": {key: 17}});
+            assert!(
+                catalog.scrub_value(&mut nested).is_err(),
+                "{key} nested under the event"
+            );
+        }
     }
 }

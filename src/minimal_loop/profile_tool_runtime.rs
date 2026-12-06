@@ -24,28 +24,46 @@ pub(super) use invocation::{
     blocks_xml_fallback, recover_unless_schema_tool as recover_tool_arguments,
 };
 
+/// What the run admitted before its first provider call (Issue #1265). A
+/// profile-tool pack (with or without stages) and a structured-stage run both
+/// come from one admission, so the low-budget wrap-up can stay out of their
+/// requests without inspecting the registry later.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SessionAdmission {
+    pub(crate) has_profile_tools: bool,
+    pub(crate) has_stage_run: bool,
+}
+
 pub(super) fn session_registry(
     config: &Config,
     client: &dyn ChatClient,
     options: &RunSessionOptions,
-) -> anyhow::Result<(ToolRegistry, Option<SessionScope>)> {
+) -> anyhow::Result<(ToolRegistry, Option<SessionScope>, SessionAdmission)> {
     let run_id = config.eval_events_path.as_deref().and_then(run_directory);
     match admit_selected(&config.workspace_root, &config.profile, run_id)? {
         Some(admitted) => {
             admitted.preflight_schema_tools(config, client.profile_tool_schema_wire())?;
             admitted.preflight_session(&|name| session_access(config, options, name))?;
             admitted.bind_stage_session(config, LedgerEntry::of_config(config))?;
+            let has_stage_run = admitted.stage_run().is_some();
             if let Some(run) = admitted.stage_run() {
                 run.remember_bound();
                 enter_stage_run(run);
             } else {
                 remember_admission_without_stages(config);
             }
-            Ok((admitted.registry()?, admitted.enter_session()))
+            Ok((
+                admitted.registry()?,
+                admitted.enter_session(),
+                SessionAdmission {
+                    has_profile_tools: true,
+                    has_stage_run,
+                },
+            ))
         }
         None => {
             remember_admission_without_stages(config);
-            Ok((ToolRegistry::default(), None))
+            Ok((ToolRegistry::default(), None, SessionAdmission::default()))
         }
     }
 }

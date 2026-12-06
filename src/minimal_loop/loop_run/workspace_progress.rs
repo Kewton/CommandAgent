@@ -1,0 +1,702 @@
+//! Issue #1264: detect workspace progress so an edited run that hits the
+//! iteration limit reports a distinct stop reason instead of
+//! `model_stagnation:no_progress_recorded`. Progress is either a successful
+//! `Write`/`Edit` (or a committed profile-tool write) in this run, or a
+//! non-excluded workspace diff against the snapshot taken at the start of the
+//! run. Pre-existing dirty files that the run leaves alone, runtime
+//! directories, and caches created by failing commands never count.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+
+use super::super::repair_pressure::NO_PROGRESS_STAGNATION_REASON;
+use crate::tools::git_state::{WorkspaceGitSnapshot, WorkspaceStatusEntry, workspace_git_snapshot};
+
+pub(crate) const WORKSPACE_PROGRESS_EXHAUSTED_REASON: &str =
+    "budget_exhausted:workspace_progress_recorded";
+
+/// Upper bound on non-excluded dirty/untracked entries. Beyond it the workspace
+/// is left uninspected rather than compared from a partial view.
+const MAX_PROGRESS_ENTRIES: usize = 4096;
+
+/// Directory names that hold CommandAgent runtime state or tool caches. A path
+/// with one of these as a parent directory, or a directory entry with one of
+/// these names, is not workspace progress. A regular file may share a name.
+/// `dist`, `build` and `out` are intentionally absent: they can be real
+/// deliverables.
+const EXCLUDED_COMPONENTS: &[&str] = &[
+    ".commandagent",
+    ".anvil",
+    ".commandagent-state",
+    ".goal-verify-baseline",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".next",
+    ".turbo",
+    ".tox",
+    ".nox",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "coverage",
+    "htmlcov",
+];
+
+const EXCLUDED_EXTENSIONS: &[&str] = &["pyc", "pyo"];
+
+#[derive(Debug)]
+pub(crate) struct WorkspaceProgress {
+    wrote: bool,
+    start: Option<BTreeMap<String, String>>,
+}
+
+impl WorkspaceProgress {
+    pub(crate) fn start(root: &Path) -> Self {
+        Self {
+            wrote: false,
+            start: snapshot(root),
+        }
+    }
+
+    /// Record a successful `Write`/`Edit` (including a committed profile-tool
+    /// write). This counts even outside Git, where no diff can be inspected.
+    pub(crate) fn note_successful_write(&mut self) {
+        self.wrote = true;
+    }
+
+    pub(crate) fn has_progress(&self, root: &Path) -> bool {
+        if self.wrote {
+            return true;
+        }
+        let Some(start) = &self.start else {
+            return false;
+        };
+        let Some(end) = snapshot(root) else {
+            return false;
+        };
+        end != *start
+    }
+
+    /// Issue #1265: whether the workspace holds live edits right now. A Git
+    /// workspace with a bounded start snapshot compares against it, so an edit
+    /// that was reverted (with `Write`, `Edit`, or `Bash`) no longer counts and
+    /// a `Bash`-only edit does. Without such a snapshot the run's own
+    /// successful `Write`/`Edit` is the only evidence, so a reverted edit still
+    /// counts and a `Bash`-only edit does not.
+    ///
+    /// Boundaries: in a Git workspace, edits only to `.gitignore`d files or
+    /// [`EXCLUDED_COMPONENTS`], edits committed or stashed with `git` in
+    /// `Bash`, and same-length edits past the first 64 KiB of a pre-existing
+    /// dirty file are not visible here. A failed or rejected `Write`/`Edit`
+    /// never counts, because it never reaches `note_successful_write`.
+    pub(crate) fn has_live_edits(&self, root: &Path) -> bool {
+        let Some(start) = &self.start else {
+            return self.wrote;
+        };
+        snapshot(root).map_or(self.wrote, |now| now != *start)
+    }
+
+    pub(crate) fn exhaustion_reason(&self, root: &Path) -> &'static str {
+        if self.has_progress(root) {
+            WORKSPACE_PROGRESS_EXHAUSTED_REASON
+        } else {
+            NO_PROGRESS_STAGNATION_REASON
+        }
+    }
+}
+
+/// Read the workspace status and fingerprint the entries that count as
+/// progress. Returns `None` when Git cannot give a trustworthy, bounded view.
+fn snapshot(root: &Path) -> Option<BTreeMap<String, String>> {
+    let WorkspaceGitSnapshot::Managed(entries) = workspace_git_snapshot(root) else {
+        return None;
+    };
+    let mut progress = BTreeMap::new();
+    for entry in entries {
+        let Some(fingerprint) = fingerprint_entry(root, &entry) else {
+            continue;
+        };
+        if progress.len() >= MAX_PROGRESS_ENTRIES {
+            return None;
+        }
+        progress.insert(entry.path, fingerprint);
+    }
+    Some(progress)
+}
+
+/// Fingerprint a dirty/untracked entry, or return `None` when it is excluded.
+/// The path is walked one component at a time: an intermediate symlink stops
+/// the walk with a distinct fingerprint, so a file outside the workspace is
+/// never opened. Only the final component may be read.
+fn fingerprint_entry(root: &Path, entry: &WorkspaceStatusEntry) -> Option<String> {
+    let components = entry.path.split('/').collect::<Vec<_>>();
+    let last = components.len().checked_sub(1)?;
+    for component in &components[..last] {
+        if is_excluded_dir_component(component) {
+            return None;
+        }
+    }
+    let final_name = components[last];
+    if has_excluded_extension(final_name) {
+        return None;
+    }
+
+    let mut current = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component);
+        if index < last {
+            return match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    Some(format!("{}|ancestor-symlink", entry.status))
+                }
+                Ok(_) => continue,
+                Err(_) => Some(format!("{}|missing-ancestor:{index}", entry.status)),
+            };
+        }
+        return Some(match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)
+                    .map(|target| target.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("{}|link:{target}", entry.status)
+            }
+            Ok(meta) if meta.is_dir() => {
+                if is_excluded_dir_component(final_name) {
+                    return None;
+                }
+                format!("{}|dir", entry.status)
+            }
+            Ok(meta) if meta.is_file() => format!(
+                "{}|file:{}:{}",
+                entry.status,
+                meta.len(),
+                bounded_digest(&current)
+            ),
+            Ok(_) => format!("{}|special", entry.status),
+            Err(_) => format!("{}|missing", entry.status),
+        });
+    }
+    None
+}
+
+fn is_excluded_dir_component(component: &str) -> bool {
+    EXCLUDED_COMPONENTS.contains(&component) || component.starts_with(".commandagent-eval-")
+}
+
+fn has_excluded_extension(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, extension)| EXCLUDED_EXTENSIONS.contains(&extension))
+}
+
+fn bounded_digest(path: &Path) -> String {
+    const CAP: u64 = 64 * 1024;
+    let Ok(file) = std::fs::File::open(path) else {
+        return "unreadable".to_string();
+    };
+    let mut reader = std::io::BufReader::new(file).take(CAP);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                for byte in &buffer[..read] {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+            Err(_) => return "readerror".to_string(),
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    fn git(root: &Path, arguments: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(arguments)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {arguments:?}");
+    }
+
+    fn commit_all(root: &Path, message: &str) {
+        git(root, &["add", "-A"]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=CommandAgent Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+    }
+
+    fn init_repo(root: &Path) {
+        git(root, &["init", "-q"]);
+        fs::write(root.join("tracked.txt"), "before\n").unwrap();
+        commit_all(root, "initial");
+    }
+
+    #[test]
+    fn zero_edit_non_git_workspace_reports_the_old_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let progress = WorkspaceProgress::start(dir.path());
+        assert!(!progress.has_progress(dir.path()));
+        assert_eq!(
+            progress.exhaustion_reason(dir.path()),
+            NO_PROGRESS_STAGNATION_REASON
+        );
+    }
+
+    #[test]
+    fn successful_write_counts_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut progress = WorkspaceProgress::start(dir.path());
+        progress.note_successful_write();
+        assert!(progress.has_progress(dir.path()));
+        assert_eq!(
+            progress.exhaustion_reason(dir.path()),
+            WORKSPACE_PROGRESS_EXHAUSTED_REASON
+        );
+    }
+
+    #[test]
+    fn committed_profile_tool_write_counts_without_git() {
+        // `registry.take_committed_paths()` reaches this same entry point in
+        // `loop_run.rs`, so a committed profile-tool write counts outside Git.
+        let dir = tempfile::tempdir().unwrap();
+        let mut progress = WorkspaceProgress::start(dir.path());
+        progress.note_successful_write();
+        assert!(progress.has_progress(dir.path()));
+    }
+
+    #[test]
+    fn preexisting_dirty_and_untracked_files_do_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+        fs::write(root.join("untracked.txt"), "untracked before\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        assert!(!progress.has_progress(&root));
+    }
+
+    #[test]
+    fn modifying_a_preexisting_dirty_file_counts_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("tracked.txt"), "changed during the run\n").unwrap();
+        assert!(progress.has_progress(&root));
+    }
+
+    #[test]
+    fn deleting_or_reverting_a_preexisting_dirty_file_counts_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::remove_file(root.join("tracked.txt")).unwrap();
+        assert!(progress.has_progress(&root));
+
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("tracked.txt"), "before\n").unwrap();
+        assert!(progress.has_progress(&root));
+    }
+
+    #[test]
+    fn a_new_untracked_file_counts_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("new.txt"), "written by the run\n").unwrap();
+        assert!(progress.has_progress(&root));
+    }
+
+    #[test]
+    fn runtime_directories_and_caches_do_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        for component in EXCLUDED_COMPONENTS {
+            let nested = root.join(component).join("state");
+            fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            fs::write(nested, "state\n").unwrap();
+        }
+        fs::create_dir_all(root.join(".commandagent-eval-1")).unwrap();
+        fs::write(root.join(".commandagent-eval-1/state"), "state\n").unwrap();
+        fs::write(root.join("mod.cpython-311.pyc"), "bytecode\n").unwrap();
+        fs::write(root.join("mod.pyo"), "bytecode\n").unwrap();
+
+        assert!(!progress.has_progress(&root));
+    }
+
+    #[test]
+    fn regular_files_named_after_excluded_directories_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("target"), "a file named target\n").unwrap();
+        fs::write(root.join("src/target"), "a nested file named target\n").unwrap();
+        fs::write(root.join(".cache"), "a file named .cache\n").unwrap();
+        assert!(progress.has_progress(&root));
+    }
+
+    #[test]
+    fn dist_build_and_out_count_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        for directory in ["dist", "build", "out"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+            fs::write(root.join(directory).join("bundle.js"), directory).unwrap();
+        }
+        assert!(progress.has_progress(&root));
+    }
+
+    #[test]
+    fn non_cache_files_under_an_untouched_dirty_directory_still_count_when_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/app.txt"), "pre-existing\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("src/app.txt"), "run wrote this\n").unwrap();
+        assert!(progress.has_progress(&root));
+    }
+
+    #[test]
+    fn subdirectory_paths_are_normalized() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        let nested = root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("file.txt"), "inside\n").unwrap();
+
+        let map = snapshot(&nested).unwrap();
+        assert!(map.contains_key("file.txt"), "{map:?}");
+        assert!(!map.keys().any(|path| path.starts_with('/')), "{map:?}");
+    }
+
+    #[test]
+    fn linked_worktree_paths_are_normalized() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let main = base.join("main");
+        let linked = base.join("linked");
+        fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        fs::write(main.join("tracked.txt"), "before\n").unwrap();
+        commit_all(&main, "initial");
+        git(
+            &main,
+            &["worktree", "add", "--detach", linked.to_str().unwrap()],
+        );
+
+        fs::write(linked.join("worktree-file.txt"), "inside\n").unwrap();
+        let map = snapshot(&linked).unwrap();
+        assert!(map.contains_key("worktree-file.txt"), "{map:?}");
+    }
+
+    #[test]
+    fn rename_and_non_ascii_paths_are_parsed_without_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("旧名.txt"), "old\n").unwrap();
+        commit_all(&root, "add non-ascii");
+        git(&root, &["mv", "旧名.txt", "新名 with space.txt"]);
+
+        let map = snapshot(&root).unwrap();
+        assert!(map.contains_key("新名 with space.txt"), "{map:?}");
+        assert!(!map.contains_key("旧名.txt"), "{map:?}");
+    }
+
+    #[test]
+    fn corrupt_git_directory_falls_back_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join(".git"), "not a git directory\n").unwrap();
+        let mut progress = WorkspaceProgress::start(&root);
+        progress.note_successful_write();
+        assert!(progress.has_progress(&root));
+        let progress = WorkspaceProgress::start(&root);
+        assert!(!progress.has_progress(&root));
+    }
+
+    #[test]
+    fn non_excluded_entry_cap_falls_back_without_partial_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        for index in 0..=MAX_PROGRESS_ENTRIES {
+            fs::write(root.join(format!("flood-{index}.txt")), "x").unwrap();
+        }
+        assert!(!progress.has_progress(&root));
+        assert_eq!(
+            progress.exhaustion_reason(&root),
+            NO_PROGRESS_STAGNATION_REASON
+        );
+    }
+
+    #[test]
+    fn fingerprint_does_not_follow_an_ancestor_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "one\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("sub")).unwrap();
+        let entry = WorkspaceStatusEntry {
+            status: " M".to_string(),
+            path: "sub/secret.txt".to_string(),
+        };
+
+        let first = fingerprint_entry(&root, &entry).unwrap();
+        fs::write(outside.path().join("secret.txt"), "two\n").unwrap();
+        let second = fingerprint_entry(&root, &entry).unwrap();
+        assert_eq!(first, second);
+        assert!(first.contains("ancestor-symlink"), "{first}");
+    }
+
+    #[test]
+    fn final_symlink_does_not_read_outside_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.txt");
+        fs::write(&target, "one\n").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("link.txt")).unwrap();
+        let entry = WorkspaceStatusEntry {
+            status: "??".to_string(),
+            path: "link.txt".to_string(),
+        };
+
+        let first = fingerprint_entry(&root, &entry).unwrap();
+        fs::write(&target, "two\n").unwrap();
+        let second = fingerprint_entry(&root, &entry).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn broken_symlink_is_fingerprinted_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("missing-target", root.join("broken")).unwrap();
+        let entry = WorkspaceStatusEntry {
+            status: "??".to_string(),
+            path: "broken".to_string(),
+        };
+        assert!(
+            fingerprint_entry(&root, &entry)
+                .unwrap()
+                .contains("missing-target")
+        );
+    }
+
+    #[test]
+    fn fifo_is_fingerprinted_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let status = Command::new("mkfifo")
+            .arg(root.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let entry = WorkspaceStatusEntry {
+            status: "??".to_string(),
+            path: "pipe".to_string(),
+        };
+        assert!(
+            fingerprint_entry(&root, &entry)
+                .unwrap()
+                .contains("special")
+        );
+    }
+
+    #[test]
+    fn oversized_file_is_fingerprinted_without_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let content = vec![b'a'; 128 * 1024];
+        fs::write(root.join("big.bin"), content).unwrap();
+        let entry = WorkspaceStatusEntry {
+            status: "??".to_string(),
+            path: "big.bin".to_string(),
+        };
+        assert!(
+            fingerprint_entry(&root, &entry)
+                .unwrap()
+                .contains("file:131072:")
+        );
+    }
+
+    #[test]
+    fn read_only_loop_takes_precedence_over_recorded_progress() {
+        use crate::minimal_loop::repair_pressure::{
+            PressureInputs, PressureTerminalReason, exhaustion_reason,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut progress = WorkspaceProgress::start(dir.path());
+        progress.note_successful_write();
+        assert!(progress.has_progress(dir.path()));
+        assert_eq!(
+            exhaustion_reason(&PressureInputs {
+                read_only_streak: 3,
+                ..PressureInputs::default()
+            }),
+            Some(PressureTerminalReason::ReadOnlyLoop)
+        );
+    }
+
+    // Issue #1265: live-edit detection for the low-budget wrap-up notice.
+
+    #[test]
+    fn live_edits_ignore_untouched_preexisting_dirty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+        fs::write(root.join("untracked.txt"), "untracked before\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        assert!(!progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_follow_a_write_and_a_revert_in_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let mut progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("notes.txt"), "written by the run\n").unwrap();
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(&root));
+
+        // The same edit reverted: the Git snapshot is back to the start, so the
+        // notice must not fire even though `note_successful_write` ran.
+        fs::remove_file(root.join("notes.txt")).unwrap();
+        assert!(!progress.has_live_edits(&root));
+        assert!(progress.has_progress(&root), "step 2 keeps its rule");
+    }
+
+    #[test]
+    fn live_edits_count_a_reverted_edit_back_to_the_committed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let mut progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(&root));
+
+        fs::write(root.join("tracked.txt"), "before\n").unwrap();
+        assert!(!progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_count_a_bash_only_edit_in_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("script.sh"), "echo changed\n").unwrap();
+        assert!(progress.has_live_edits(&root));
+        assert!(!progress.wrote, "no Write/Edit reached the tracker");
+    }
+
+    #[test]
+    fn live_edits_ignore_excluded_and_gitignored_entries_in_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        commit_all(&root, "ignore");
+
+        let progress = WorkspaceProgress::start(&root);
+        for component in EXCLUDED_COMPONENTS {
+            let nested = root.join(component).join("state");
+            fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            fs::write(nested, "state\n").unwrap();
+        }
+        fs::write(root.join("ignored.txt"), "ignored by git\n").unwrap();
+        assert!(!progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_fall_back_to_wrote_outside_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut progress = WorkspaceProgress::start(dir.path());
+        fs::write(dir.path().join("notes.txt"), "bash only\n").unwrap();
+        assert!(!progress.has_live_edits(dir.path()));
+
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(dir.path()));
+    }
+
+    #[test]
+    fn live_edits_fall_back_to_wrote_when_the_snapshot_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join(".git"), "not a git directory\n").unwrap();
+        let mut progress = WorkspaceProgress::start(&root);
+        assert!(!progress.has_live_edits(&root));
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_are_false_when_the_entry_cap_hides_the_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        for index in 0..=MAX_PROGRESS_ENTRIES {
+            fs::write(root.join(format!("flood-{index}.txt")), "x").unwrap();
+        }
+        assert!(!progress.has_live_edits(&root));
+    }
+}

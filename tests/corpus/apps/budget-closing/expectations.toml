@@ -60,7 +60,7 @@ fixtures/events.jsonl = [
   "\"hidden_path_feedback\"",
   "\"event_digest\":\"",
   "\"stop_reason\":\"AssistantFinal\"",
-  "\"error\":\"model_stagnation:no_progress_recorded: objective: Write the notes file and check it with shell commands.\"",
+  "\"error\":\"budget_exhausted:workspace_progress_recorded: objective: Write the notes file and check it with shell commands.\"",
   "\"empty_response_escalation\"",
   "\"tool_policy_error\"",
   "\"native\":false"

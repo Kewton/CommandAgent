@@ -616,6 +616,8 @@ def classify_stop(row: dict[str, Any], stop_reason: str, final_state: str) -> st
     if final_state == "full_success":
         return "full"
     text = stop_reason.lower()
+    if "budget_exhausted:workspace_progress_recorded" in text:
+        return "workspace_progress_exhausted"
     if "probe_infrastructure_failed" in text or "probe infrastructure" in text:
         return "probe_infrastructure_failed"
     if "path_confinement" in text:

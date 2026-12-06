@@ -641,6 +641,7 @@ impl ProposalTool {
             Err(error) => {
                 self.record(notes.executed, false);
                 emit_rejection(context, self, &error, &notes);
+                emit_stage_deadline(context, &notes);
                 if let Some(data) = &error.data {
                     emit_stage_refusal(context, self, data);
                 }
@@ -932,7 +933,13 @@ impl ProposalTool {
             BeginDecision::AttemptsExhausted(ExhaustedLimit::Run) => {
                 return Err(stage_ended("attempts_exhausted_for_run"));
             }
-            BeginDecision::DeadlineExceeded => return Err(stage_ended("deadline_exceeded")),
+            BeginDecision::DeadlineExceeded {
+                elapsed_ms,
+                deadline_seconds,
+            } => {
+                notes.stage_deadline = Some((elapsed_ms, deadline_seconds));
+                return Err(stage_ended("deadline_exceeded"));
+            }
             BeginDecision::FixedInputChanged { path } => {
                 return Err(ledger_refused(LedgerRefusal::FixedInputChanged { path }));
             }
@@ -1734,6 +1741,26 @@ fn emit_rejection(
     );
 }
 
+/// Issue #1276: the run-wide G4 ledger clock refused a call. The refusal and
+/// `profile_tool_effect_rejected` are unchanged; this dedicated event reports only the
+/// host-measured integers and the fixed scope word, once for each call refused this way. It
+/// carries no stage or target ID and writes no stderr line.
+fn emit_stage_deadline(context: &ToolContext, notes: &RunNotes) {
+    let Some((elapsed_ms, deadline_seconds)) = notes.stage_deadline else {
+        return;
+    };
+    eval_events::emit(
+        context.eval_events_path.as_deref(),
+        json!({
+            "event": "stage_deadline_exceeded",
+            "elapsed_ms": elapsed_ms,
+            "elapsed_seconds": elapsed_ms / 1000,
+            "deadline_seconds": deadline_seconds,
+            "clock_scope": "run_stage_ledger",
+        }),
+    );
+}
+
 /// A configuration a unit test can judge. Nothing in it reaches a provider.
 #[cfg(test)]
 pub(crate) fn config_for_test(root: &Path) -> Config {
@@ -1800,6 +1827,10 @@ struct RunNotes {
     /// The typed schema diagnostic this call was refused with, for the tool message
     /// the loop builds (Issue #1129). Taken once, here, so no other call sees it.
     model: Option<crate::state::RefusalDiagnostic>,
+    /// A call the run-wide ledger deadline refused: the measured elapsed time and the effective
+    /// limit, both host-measured, so the dedicated event can report them (Issue #1276). Set only
+    /// for that refusal, and emitted once with the rejection.
+    stage_deadline: Option<(u64, u64)>,
 }
 
 /// The whole of one call on every platform. The launch is unconfined here, which only a
@@ -2380,64 +2411,82 @@ field() { printf '%s' "$request" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
         assert!(bench.tool.take_committed_paths().is_empty());
     }
 
+    /// The parent's dummy and the tool's declared variables are given to this test's own
+    /// child process through `Command`, so neither the parent nor the tool's own child ever
+    /// sees a value this test put in the shared process. The parent checks, while the child
+    /// holds, that the dummy did not reach it.
     #[test]
     fn the_process_gets_the_adopted_inputs_on_stdin_and_only_its_declared_env() {
-        // SAFETY: this name is used by this test alone.
-        unsafe { std::env::set_var("G3_UNIT_PARENT_SECRET", "dummy-parent-value") };
-        let script = format!(
-            "{}env > \"$MARKS/env\"\nprintf '%s' \"$request\" > \"$MARKS/request\"\n{}",
-            PRELUDE,
-            good_script().replace(PRELUDE, "")
-        );
-        let bench = bench_with(
-            &script,
-            Options {
-                env: vec![("TOOL_MODE", "unit")],
-                ..Options::default()
-            },
-        );
-        bench.call().unwrap();
-        // SAFETY: as above.
-        unsafe { std::env::remove_var("G3_UNIT_PARENT_SECRET") };
-        let env = std::fs::read_to_string(bench.marks.join("env")).unwrap();
-        assert!(env.contains("TOOL_MODE=unit"), "{env}");
-        assert!(!env.contains("G3_UNIT_PARENT_SECRET"), "{env}");
-        assert!(!env.contains("dummy-parent-value"), "{env}");
-        let names = env
-            .lines()
-            .filter_map(|line| line.split('=').next())
-            .collect::<Vec<_>>();
-        for name in names {
-            assert!(
-                [
-                    "TOOL_MODE",
-                    "MARKS",
-                    "PATH_FOR_TEST",
-                    "PWD",
-                    "OLDPWD",
-                    "SHLVL",
-                    "_",
-                    "PATH",
-                    "__CF_USER_TEXT_ENCODING"
-                ]
-                .contains(&name),
-                "{name}"
-            );
-        }
-        let request: Value =
-            serde_json::from_str(&std::fs::read_to_string(bench.marks.join("request")).unwrap())
+        const TEST: &str = "tools::profile_tools::effects::tests::the_process_gets_the_adopted_inputs_on_stdin_and_only_its_declared_env";
+        const PARENT: (&str, &str) = ("G3_UNIT_PARENT_SECRET", "dummy-parent-value");
+        crate::cli_pack::tests::own_process::run_holding_with_env(
+            TEST,
+            || {
+                let script = format!(
+                    "{}env > \"$MARKS/env\"\nprintf '%s' \"$request\" > \"$MARKS/request\"\n{}",
+                    PRELUDE,
+                    good_script().replace(PRELUDE, "")
+                );
+                let bench = bench_with(
+                    &script,
+                    Options {
+                        env: vec![("TOOL_MODE", "unit")],
+                        ..Options::default()
+                    },
+                );
+                bench.call().unwrap();
+                let env = std::fs::read_to_string(bench.marks.join("env")).unwrap();
+                assert!(env.contains("TOOL_MODE=unit"), "{env}");
+                assert!(!env.contains("G3_UNIT_PARENT_SECRET"), "{env}");
+                assert!(!env.contains("dummy-parent-value"), "{env}");
+                let names = env
+                    .lines()
+                    .filter_map(|line| line.split('=').next())
+                    .collect::<Vec<_>>();
+                for name in names {
+                    assert!(
+                        [
+                            "TOOL_MODE",
+                            "MARKS",
+                            "PATH_FOR_TEST",
+                            "PWD",
+                            "OLDPWD",
+                            "SHLVL",
+                            "_",
+                            "PATH",
+                            "__CF_USER_TEXT_ENCODING"
+                        ]
+                        .contains(&name),
+                        "{name}"
+                    );
+                }
+                let request: Value = serde_json::from_str(
+                    &std::fs::read_to_string(bench.marks.join("request")).unwrap(),
+                )
                 .unwrap();
-        assert_eq!(request["protocol"], "profile-tool.request/v1");
-        assert_eq!(request["arguments"], json!({"mode": "fast"}));
-        assert_eq!(request["inputs"][0]["path"], INPUT);
-        assert_eq!(
-            request["inputs"][0]["bytes_base64"],
-            encode_base64(b"alpha\n")
-        );
-        assert_eq!(request["outputs"], json!(["artifact"]));
-        assert!(
-            request.to_string().find(OUTPUT).is_none(),
-            "the destination is hidden"
+                assert_eq!(request["protocol"], "profile-tool.request/v1");
+                assert_eq!(request["arguments"], json!({"mode": "fast"}));
+                assert_eq!(request["inputs"][0]["path"], INPUT);
+                assert_eq!(
+                    request["inputs"][0]["bytes_base64"],
+                    encode_base64(b"alpha\n")
+                );
+                assert_eq!(request["outputs"], json!(["artifact"]));
+                assert!(
+                    request.to_string().find(OUTPUT).is_none(),
+                    "the destination is hidden"
+                );
+                crate::cli_pack::tests::own_process::hold();
+            },
+            &[PARENT],
+            &[],
+            || {
+                assert_ne!(
+                    std::env::var_os(PARENT.0).as_deref(),
+                    Some(std::ffi::OsStr::new(PARENT.1)),
+                    "the parent process must not see the child's G3_UNIT_PARENT_SECRET"
+                );
+            },
         );
     }
 
@@ -2891,6 +2940,114 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                 stage: "lower".to_string(),
                 target: "main".to_string(),
             }
+        }
+
+        /// Issue #1276: a call the run-wide G4 ledger deadline refuses writes one dedicated
+        /// `stage_deadline_exceeded` event with the host-measured values and the fixed scope, the
+        /// refusal keeps `stage_run_ended: deadline_exceeded`, and the event carries no stage or
+        /// target ID. The run's clock is aged in memory, so nothing here mocks a clock or touches
+        /// the environment.
+        #[test]
+        fn a_call_past_the_ledger_deadline_reports_its_measured_values_once() {
+            let bench = stage_bench();
+            // The first `begin` is what starts the run's clock; a `not_ready` call on the lower
+            // stage starts no process and lets the clock be aged afterwards.
+            let opening = bench.call(&bench.lower, "fast", "initial").unwrap();
+            assert_eq!(opening["status"], "not_ready", "{opening}");
+            let bytes = WorkspaceBytes::new(&bench.workspace);
+            let held = bench
+                .run
+                .open_ledger(super::super::now_ms(), &bytes)
+                .unwrap()
+                .0;
+            held.lock().unwrap().set_started_at_for_test(0);
+            let events = bench.marks.join("events.jsonl");
+            let mut context = bench.context();
+            context.eval_events_path = Some(events.clone());
+            let error = bench
+                .upper
+                .execute(
+                    &json!({"mode": "fast", EXPECTED_REVISION_ARGUMENT: "initial"}),
+                    &context,
+                    &|| false,
+                )
+                .unwrap_err();
+            assert_eq!(kind(&error), RefusalKind::StageRunEnded, "{error:#}");
+            assert!(
+                error.to_string().contains("deadline_exceeded"),
+                "the refusal keeps its word: {error:#}"
+            );
+            let text = std::fs::read_to_string(&events).unwrap_or_default();
+            let lines = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            let deadline = lines
+                .iter()
+                .filter(|event| event["event"] == "stage_deadline_exceeded")
+                .collect::<Vec<_>>();
+            assert_eq!(deadline.len(), 1, "{text}");
+            let event = deadline[0];
+            assert_eq!(event["clock_scope"], "run_stage_ledger", "{event}");
+            assert_eq!(event["deadline_seconds"], 3600, "{event}");
+            let elapsed = event["elapsed_ms"].as_u64().unwrap();
+            assert_eq!(event["elapsed_seconds"], elapsed / 1000, "{event}");
+            assert!(elapsed >= 3_600_000, "{event}");
+            for forbidden in ["stage", "target", "name", "stderr"] {
+                assert!(event.get(forbidden).is_none(), "{forbidden}: {event}");
+            }
+            // The generic rejection is unchanged and still there.
+            assert!(
+                lines
+                    .iter()
+                    .any(|event| event["event"] == "profile_tool_effect_rejected"
+                        && event["kind"] == "stage_run_ended"
+                        && event["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.contains("deadline_exceeded"))),
+                "{text}"
+            );
+            assert_eq!(bench.starts(UPPER), 0, "the refused call starts nothing");
+        }
+
+        /// Issue #1276: the same refusal again writes one more event, and its elapsed value never
+        /// falls, because the clock is monotonic at the latest value.
+        #[test]
+        fn a_second_call_past_the_deadline_reports_a_non_decreasing_elapsed() {
+            let bench = stage_bench();
+            let opening = bench.call(&bench.lower, "fast", "initial").unwrap();
+            assert_eq!(opening["status"], "not_ready", "{opening}");
+            let bytes = WorkspaceBytes::new(&bench.workspace);
+            let held = bench
+                .run
+                .open_ledger(super::super::now_ms(), &bytes)
+                .unwrap()
+                .0;
+            held.lock().unwrap().set_started_at_for_test(0);
+            let events = bench.marks.join("events.jsonl");
+            let mut context = bench.context();
+            context.eval_events_path = Some(events.clone());
+            let call = || {
+                bench
+                    .upper
+                    .execute(
+                        &json!({"mode": "fast", EXPECTED_REVISION_ARGUMENT: "initial"}),
+                        &context,
+                        &|| false,
+                    )
+                    .unwrap_err()
+            };
+            let _ = call();
+            let _ = call();
+            let text = std::fs::read_to_string(&events).unwrap_or_default();
+            let elapsed = text
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["event"] == "stage_deadline_exceeded")
+                .map(|event| event["elapsed_ms"].as_u64().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(elapsed.len(), 2, "{text}");
+            assert!(elapsed[1] >= elapsed[0], "{elapsed:?}");
         }
 
         /// Issue #976: a stage call under a run's wallet is a submission of its stage, and the

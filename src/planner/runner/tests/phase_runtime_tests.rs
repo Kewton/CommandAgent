@@ -1279,3 +1279,16 @@ fn plan_run_nextjs_game_docs_only_fails_inferred_capabilities() {
     assert!(event_text.contains("\"missing_evidence\""));
     assert!(event_text.contains("\"role\":\"acceptance_evidence\""));
 }
+
+#[test]
+fn new_exhaustion_reason_is_replaced_only_when_pending_capability_signals_exist() {
+    let message = "budget_exhausted:workspace_progress_recorded: objective: finish";
+    let pending = ["restart_or_recoverable_state_evidence".to_string()];
+    assert_eq!(exhaustion_reason_with_pending_contract_state(message, &[]), message);
+    assert_eq!(
+        exhaustion_reason_with_pending_contract_state(message, &pending),
+        "capability_evidence_unresolved:restart_or_recoverable_state_evidence"
+    );
+    let old = "model_stagnation:no_progress_recorded: objective: finish";
+    assert_eq!(exhaustion_reason_with_pending_contract_state(old, &pending), old);
+}

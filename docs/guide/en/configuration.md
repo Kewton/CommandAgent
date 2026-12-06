@@ -43,6 +43,32 @@ one output budget.
 `plan_preset` is normally `none`; explicit `data` plus `fix` or `investigate`
 can compute `profile` before the planner-model default is applied.
 
+`context_budget` measures the provider's reported input tokens for the next turn
+(its prompt-token count), not only the characters of the visible history. When a
+provider reports a count at or above `context_budget`, the minimal loop compacts
+before the next request: it first clears stale reasoning whole, and only removes
+older call-and-output runs when the projected count is still at or above the
+budget, down to a low watermark that is the larger of 75% of the budget and the
+midpoint between the fixed overhead (tool schemas plus the system prompt) and
+the budget. Under the token condition it never removes the head system prompt, the
+latest user message, or the most recent call-and-output run. Protected evidence is
+the same set the character rule protects: for the newest entries, a `Read` tool
+output, an `Edit` output whose text mentions an error or a recoverable anchor, and
+a `Bash` output that reports a failure, timeout, cancellation, or error. The token
+condition removes protected evidence only when removing it can bring the
+projected count below `context_budget`; otherwise the evidence stays and the
+overage is reported as `over_budget`. The previous character rule
+(`context_budget * 4` over the visible text) stays as a second trigger, so a
+provider that reports nothing or under-reports is never compacted later than
+before; on a character overage the loop may still remove protected history as
+before, and an overage it cannot remove prints the same warning as before. When
+the fixed overhead alone reaches the budget the loop keeps its previous behavior. A reply whose prompt-token count is absent or zero
+drops the anchor, so the next turn falls back to the estimate instead of firing
+on a stale count. Every compaction that the token trigger runs records one
+`compaction_applied` event with `trigger_basis` (`actual_usage`,
+`fallback_estimate`, or `character_budget`) and host-measured numbers;
+`compaction_over_budget` keeps its meaning and keys.
+
 ## Configuration search paths
 
 The active workspace is the canonical `--cwd` path, or the canonical process
@@ -669,6 +695,16 @@ effect.
   and the guard is not evidence that the work is correct. Deferred finals can
   make a run use more of its existing budget than with the variable off.
   Whether the notice improves correctness is unmeasured.
+
+A separate, always-on notice is not controlled by this variable. In a plain
+direct `generic` run without a completion contract, when at most three calls
+remain (counting the current one) and the workspace already has live edits, the
+loop adds one short wrap-up notice to that request. It is guidance only: it
+never defers an honest final answer, never forces a stop, and relaxes no gate.
+With the variable unset, empty, or `off` the run still receives it as described;
+when `once` is active the new notice stays silent, so a run never gets both.
+The `post_edit_low_budget_wrap_up` event records it once when the request was
+sent.
 
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` declares how hard an
 OpenAI-compatible server should reason. It is read from the process environment

@@ -5,6 +5,13 @@ use serde_json::json;
 use crate::config::Config;
 use crate::state::ConversationMessage;
 
+mod budget_tracker;
+pub use budget_tracker::{
+    COMPACTION_APPLIED_EVENT, CompactionApplied, CompactionBudgetTracker, CompactionRequest,
+    compact_for_request, compact_session, estimate_message_tokens, estimate_messages_tokens,
+    estimate_tokens, estimate_tools_tokens,
+};
+
 /// What one compaction pass left behind, so the over-budget fallback is observable as well as
 /// reported. Not `#[must_use]`: the loop ahead of the request calls compaction for its effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +147,7 @@ pub fn compact_if_needed_for(
 /// a protocol a later turn still enforces. It is also skipped when one removal would
 /// not happen: clearing is done in one sweep, never one block at a time to a
 /// threshold, so the prefix cache is not missed on every turn.
-fn clear_stale_reasoning(messages: &mut [ConversationMessage]) -> usize {
+pub(crate) fn clear_stale_reasoning(messages: &mut [ConversationMessage]) -> usize {
     // The most recent reasoning-carrying assistant messages, kept whole. Walk from
     // the end and remember the protected ones' indices.
     let protected: std::collections::BTreeSet<usize> = messages
@@ -212,7 +219,7 @@ pub fn compact_and_record(
 /// The size a message costs the history: its visible text, plus, for an assistant message, the
 /// replayed reasoning it carries (Issue #1103). Compaction counts those bytes because they leave
 /// with the message and are sent on every later request.
-fn message_chars(message: &ConversationMessage) -> usize {
+pub(crate) fn message_chars(message: &ConversationMessage) -> usize {
     message
         .content
         .len()
@@ -222,7 +229,7 @@ fn message_chars(message: &ConversationMessage) -> usize {
 /// Whether a group is a call-and-output run: an assistant message with calls plus at least one
 /// output answered by it. A lone assistant call with no output, or a lone tool output with no
 /// call, is not a run, so removing one never orphans the other.
-fn is_call_run(messages: &[ConversationMessage], group: &Range<usize>) -> bool {
+pub(crate) fn is_call_run(messages: &[ConversationMessage], group: &Range<usize>) -> bool {
     group.end - group.start >= 2
         && (group.start..group.end).any(|index| !messages[index].tool_calls.is_empty())
 }
@@ -232,7 +239,7 @@ fn is_call_run(messages: &[ConversationMessage], group: &Range<usize>) -> bool {
 /// it has one call or several (Issue #1097). An output belongs to the run only when its
 /// `tool_call_id` is one of that assistant's calls, so a later reply's output is never mistaken
 /// for this one's. Every other message is its own run.
-fn message_groups(messages: &[ConversationMessage]) -> Vec<Range<usize>> {
+pub(crate) fn message_groups(messages: &[ConversationMessage]) -> Vec<Range<usize>> {
     let mut groups = Vec::new();
     let mut start = 0;
     while start < messages.len() {
@@ -255,12 +262,12 @@ fn message_groups(messages: &[ConversationMessage]) -> Vec<Range<usize>> {
     groups
 }
 
-fn group_holds(group: &Range<usize>, indices: &[usize]) -> bool {
+pub(crate) fn group_holds(group: &Range<usize>, indices: &[usize]) -> bool {
     (group.start..group.end).any(|index| indices.contains(&index))
 }
 
 /// The messages a compaction never removes: the head system prompt and the latest user message.
-fn pinned_indices(messages: &[ConversationMessage]) -> Vec<usize> {
+pub(crate) fn pinned_indices(messages: &[ConversationMessage]) -> Vec<usize> {
     let mut indices = Vec::new();
     if messages
         .first()
@@ -274,7 +281,7 @@ fn pinned_indices(messages: &[ConversationMessage]) -> Vec<usize> {
     indices
 }
 
-fn protected_indices(messages: &[ConversationMessage]) -> Vec<usize> {
+pub(crate) fn protected_indices(messages: &[ConversationMessage]) -> Vec<usize> {
     let mut indices = Vec::new();
     if messages
         .first()

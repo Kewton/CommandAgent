@@ -138,6 +138,18 @@ class ClassifyTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertIn("/artifacts/", rows[0]["run"])
 
+    def test_workspace_progress_exhaustion_has_its_own_stop_class(self):
+        r = classify(
+            self.make(
+                '{"event":"run_stop","ok":false,"status":"failed",'
+                '"reason":"budget_exhausted:workspace_progress_recorded"}'
+            )
+        )
+        self.assertEqual(
+            r["classes"], ["phase_execution:workspace_progress_recorded_budget_exhaustion"]
+        )
+        self.assertEqual(r["attribution"], "mixed")
+
     def test_category_metadata_does_not_change_classification(self):
         registry = classes()
         without_category = [

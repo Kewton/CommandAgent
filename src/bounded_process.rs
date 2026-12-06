@@ -640,16 +640,26 @@ fn detach_terminal_stdin() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_pack::tests::own_process;
     use std::process::Stdio;
-    use std::sync::Mutex;
-
-    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     // Test-only upper bound for children expected to terminate on their own. It
     // only waits for child completion; a fast child returns immediately, so
     // load no longer turns a pass into a timeout and the bound never becomes
     // the reason a run is accepted.
     const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// The parent still sees none of `keys`' dummy values at the moment the child,
+    /// which was given them, holds. Synchronized by the hold, not by a sleep.
+    fn parent_sees_none_of(keys: &[(&str, &str)]) {
+        for (key, dummy) in keys {
+            assert_ne!(
+                std::env::var_os(key).as_deref(),
+                Some(std::ffi::OsStr::new(dummy)),
+                "the parent process must not see the child's {key}"
+            );
+        }
+    }
 
     #[test]
     fn run_with_timeout_kills_hanging_child() {
@@ -666,41 +676,77 @@ mod tests {
         assert!(output.elapsed < Duration::from_secs(2), "{output:?}");
     }
 
+    /// The child holds with its dummy variables set, and the parent checks, at that instant,
+    /// that none of them reached it. A parent that had the values would fail this.
+    #[test]
+    fn child_env_isolation_does_not_leak_to_parent_while_child_holds_env() {
+        const TEST: &str = "bounded_process::tests::child_env_isolation_does_not_leak_to_parent_while_child_holds_env";
+        const KEYS: [(&str, &str); 2] = [
+            ("OPENAI_API_KEY", "dummy-openai-secret"),
+            ("PLAYWRIGHT_BROWSERS_PATH", "/opt/child-browsers"),
+        ];
+        own_process::run_holding_with_env(
+            TEST,
+            || {
+                for (key, value) in KEYS {
+                    assert_eq!(
+                        std::env::var_os(key).as_deref(),
+                        Some(std::ffi::OsStr::new(value)),
+                        "the child must see its own {key}"
+                    );
+                }
+                own_process::hold();
+            },
+            &KEYS,
+            &[],
+            || parent_sees_none_of(&KEYS),
+        );
+    }
+
     #[test]
     fn child_env_uses_allowlist_without_provider_keys() {
-        let _guard = ENV_TEST_LOCK.lock().unwrap();
-        let _env_guard = TestEnvGuard::set([
+        const TEST: &str = "bounded_process::tests::child_env_uses_allowlist_without_provider_keys";
+        const KEYS: [(&str, &str); 4] = [
             ("OLLAMA_API_KEY", "ollama-secret"),
             ("GEMINI_API_KEY", "gemini-secret"),
             ("OPENAI_API_KEY", "openai-secret"),
             ("COMMANDAGENT_TEST_UNRELATED_PARENT_SECRET", "parent-secret"),
-        ]);
-        let cache_dir = tempfile::tempdir().unwrap();
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("env | sort")
-            .env("NODE_ENV", "test")
-            .env("npm_config_cache", cache_dir.path())
-            .env("GEMINI_API_KEY", "explicit-secret")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        ];
+        own_process::run_holding_with_env(
+            TEST,
+            || {
+                let cache_dir = tempfile::tempdir().unwrap();
+                let mut command = Command::new("sh");
+                command
+                    .arg("-c")
+                    .arg("env | sort")
+                    .env("NODE_ENV", "test")
+                    .env("npm_config_cache", cache_dir.path())
+                    .env("GEMINI_API_KEY", "explicit-secret")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
 
-        let output = run_with_timeout(&mut command, TEST_TIMEOUT).unwrap();
+                let output = run_with_timeout(&mut command, TEST_TIMEOUT).unwrap();
 
-        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited, "{output:?}");
-        assert!(output.success(), "{output:?}");
-        let env = String::from_utf8(output.stdout).unwrap();
-        assert!(env.contains("PATH="), "{env}");
-        assert!(env.contains("NODE_ENV=test"), "{env}");
-        assert!(env.contains("npm_config_cache="), "{env}");
-        assert!(!env.contains("OLLAMA_API_KEY"), "{env}");
-        assert!(!env.contains("GEMINI_API_KEY"), "{env}");
-        assert!(!env.contains("OPENAI_API_KEY"), "{env}");
-        assert!(
-            !env.contains("COMMANDAGENT_TEST_UNRELATED_PARENT_SECRET"),
-            "{env}"
+                assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited, "{output:?}");
+                assert!(output.success(), "{output:?}");
+                let env = String::from_utf8(output.stdout).unwrap();
+                assert!(env.contains("PATH="), "{env}");
+                assert!(env.contains("NODE_ENV=test"), "{env}");
+                assert!(env.contains("npm_config_cache="), "{env}");
+                assert!(!env.contains("OLLAMA_API_KEY"), "{env}");
+                assert!(!env.contains("GEMINI_API_KEY"), "{env}");
+                assert!(!env.contains("OPENAI_API_KEY"), "{env}");
+                assert!(
+                    !env.contains("COMMANDAGENT_TEST_UNRELATED_PARENT_SECRET"),
+                    "{env}"
+                );
+                own_process::hold();
+            },
+            &KEYS,
+            &[],
+            || parent_sees_none_of(&KEYS),
         );
     }
 
@@ -718,145 +764,178 @@ mod tests {
 
     #[test]
     fn explicit_playwright_browsers_path_reaches_child() {
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env_guard = TestEnvGuard::set([("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")]);
-        let mut command = Command::new("sh");
-        command.env("PLAYWRIGHT_BROWSERS_PATH", "/opt/explicit-browsers");
-        let env = child_env_dump(&mut command);
-        assert!(
-            env.contains("PLAYWRIGHT_BROWSERS_PATH=/opt/explicit-browsers"),
-            "{env}"
+        const TEST: &str =
+            "bounded_process::tests::explicit_playwright_browsers_path_reaches_child";
+        const KEYS: [(&str, &str); 1] = [("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")];
+        own_process::run_with_env(
+            TEST,
+            || {
+                let mut command = Command::new("sh");
+                command.env("PLAYWRIGHT_BROWSERS_PATH", "/opt/explicit-browsers");
+                let env = child_env_dump(&mut command);
+                assert!(
+                    env.contains("PLAYWRIGHT_BROWSERS_PATH=/opt/explicit-browsers"),
+                    "{env}"
+                );
+            },
+            &KEYS,
+            &[],
         );
     }
 
     #[test]
     fn parent_only_playwright_browsers_path_does_not_reach_child() {
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env_guard = TestEnvGuard::set([("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")]);
-        let env = child_env_dump(&mut Command::new("sh"));
-        assert!(!env.contains("PLAYWRIGHT_BROWSERS_PATH"), "{env}");
+        const TEST: &str =
+            "bounded_process::tests::parent_only_playwright_browsers_path_does_not_reach_child";
+        const KEYS: [(&str, &str); 1] = [("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")];
+        own_process::run_with_env(
+            TEST,
+            || {
+                let env = child_env_dump(&mut Command::new("sh"));
+                assert!(!env.contains("PLAYWRIGHT_BROWSERS_PATH"), "{env}");
+            },
+            &KEYS,
+            &[],
+        );
     }
 
     #[test]
     fn explicit_secret_variables_do_not_reach_child() {
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut command = Command::new("sh");
-        command
-            .env("OPENAI_API_KEY", "explicit-openai-secret")
-            .env("PLAYWRIGHT_BROWSERS_PATH", "/opt/explicit-browsers");
-        let env = child_env_dump(&mut command);
-        assert!(!env.contains("OPENAI_API_KEY"), "{env}");
-        assert!(!env.contains("explicit-openai-secret"), "{env}");
+        const TEST: &str = "bounded_process::tests::explicit_secret_variables_do_not_reach_child";
+        own_process::run_with_env(
+            TEST,
+            || {
+                let mut command = Command::new("sh");
+                command
+                    .env("OPENAI_API_KEY", "explicit-openai-secret")
+                    .env("PLAYWRIGHT_BROWSERS_PATH", "/opt/explicit-browsers");
+                let env = child_env_dump(&mut command);
+                assert!(!env.contains("OPENAI_API_KEY"), "{env}");
+                assert!(!env.contains("explicit-openai-secret"), "{env}");
+            },
+            &[],
+            &[],
+        );
     }
 
+    /// The two states are two child processes of this one: the set child and the unset
+    /// child. Neither state is ever made in the process the other tests share. The child
+    /// asserts the state it was started with, so the same body serves both.
     #[test]
     fn probe_command_forwards_playwright_browsers_path_only_when_set() {
+        const TEST: &str =
+            "bounded_process::tests::probe_command_forwards_playwright_browsers_path_only_when_set";
+        own_process::run_with_env(
+            TEST,
+            probe_asserts_the_state_it_was_given,
+            &[("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")],
+            &[],
+        );
+        own_process::run_with_env(
+            TEST,
+            probe_asserts_the_state_it_was_given,
+            &[],
+            &["PLAYWRIGHT_BROWSERS_PATH"],
+        );
+    }
+
+    fn probe_asserts_the_state_it_was_given() {
         use crate::minimal_loop::interaction_probe::playwright_browsers_path_env;
 
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        {
-            let _env_guard =
-                TestEnvGuard::set([("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")]);
-            let pairs = playwright_browsers_path_env();
+        let pairs = playwright_browsers_path_env();
+        if std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_some() {
             assert_eq!(pairs.len(), 1, "{pairs:?}");
             assert_eq!(pairs[0].0, "PLAYWRIGHT_BROWSERS_PATH");
             assert_eq!(pairs[0].1, "/opt/parent-browsers");
+        } else {
+            assert!(pairs.is_empty(), "{pairs:?}");
         }
-        let saved = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH");
-        // SAFETY: `ENV_TEST_LOCK` is held, so no other test in this module touches the environment.
-        unsafe {
-            std::env::remove_var("PLAYWRIGHT_BROWSERS_PATH");
-        }
-        let pairs = playwright_browsers_path_env();
-        if let Some(value) = saved {
-            // SAFETY: `ENV_TEST_LOCK` is still held.
-            unsafe {
-                std::env::set_var("PLAYWRIGHT_BROWSERS_PATH", value);
-            }
-        }
-        assert!(pairs.is_empty(), "{pairs:?}");
     }
 
+    /// As the probe above: the set child and the unset child, each started with its state
+    /// given through `Command`, so the setup command's child sees the parent's value.
     #[test]
     fn setup_command_forwards_playwright_browsers_path_only_when_set() {
+        const TEST: &str =
+            "bounded_process::tests::setup_command_forwards_playwright_browsers_path_only_when_set";
+        own_process::run_with_env(
+            TEST,
+            setup_asserts_the_state_it_was_given,
+            &[("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")],
+            &[],
+        );
+        own_process::run_with_env(
+            TEST,
+            setup_asserts_the_state_it_was_given,
+            &[],
+            &["PLAYWRIGHT_BROWSERS_PATH"],
+        );
+    }
+
+    fn run_setup_child() -> String {
         use crate::minimal_loop::interaction_probe::run_setup_command;
 
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        let run = |name: &str| {
-            let log = dir.path().join(format!("{name}.log"));
-            run_setup_command(
-                dir.path(),
-                dir.path(),
-                std::ffi::OsStr::new("sh"),
-                &["-c", "env"],
-                &log,
-                TEST_TIMEOUT,
-            )
-            .unwrap();
-            std::fs::read_to_string(log.with_extension("out")).unwrap()
-        };
-        {
-            let _env_guard =
-                TestEnvGuard::set([("PLAYWRIGHT_BROWSERS_PATH", "/opt/parent-browsers")]);
-            let env = run("set");
+        let log = dir.path().join("setup.log");
+        run_setup_command(
+            dir.path(),
+            dir.path(),
+            std::ffi::OsStr::new("sh"),
+            &["-c", "env"],
+            &log,
+            TEST_TIMEOUT,
+        )
+        .unwrap();
+        std::fs::read_to_string(log.with_extension("out")).unwrap()
+    }
+
+    fn setup_asserts_the_state_it_was_given() {
+        let env = run_setup_child();
+        if std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_some() {
             assert!(
                 env.contains("PLAYWRIGHT_BROWSERS_PATH=/opt/parent-browsers"),
                 "{env}"
             );
+        } else {
+            assert!(!env.contains("PLAYWRIGHT_BROWSERS_PATH"), "{env}");
         }
-        let saved = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH");
-        // SAFETY: `ENV_TEST_LOCK` is held, so no other test in this module touches the environment.
-        unsafe {
-            std::env::remove_var("PLAYWRIGHT_BROWSERS_PATH");
-        }
-        let env = run("unset");
-        if let Some(value) = saved {
-            // SAFETY: `ENV_TEST_LOCK` is still held.
-            unsafe {
-                std::env::set_var("PLAYWRIGHT_BROWSERS_PATH", value);
-            }
-        }
-        assert!(!env.contains("PLAYWRIGHT_BROWSERS_PATH"), "{env}");
     }
 
     #[test]
     fn child_env_inherits_toolchain_homes_but_not_unknown_variables() {
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _env_guard = TestEnvGuard::set([
+        const TEST: &str =
+            "bounded_process::tests::child_env_inherits_toolchain_homes_but_not_unknown_variables";
+        const KEYS: [(&str, &str); 3] = [
             ("RUSTUP_HOME", "/opt/test-rustup"),
             ("CARGO_HOME", "/opt/test-cargo"),
             ("COMMANDAGENT_TEST_UNKNOWN_PARENT_VAR", "unknown"),
-        ]);
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("env | sort")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        ];
+        own_process::run_holding_with_env(
+            TEST,
+            || {
+                let mut command = Command::new("sh");
+                command
+                    .arg("-c")
+                    .arg("env | sort")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
 
-        let output = run_with_timeout(&mut command, TEST_TIMEOUT).unwrap();
+                let output = run_with_timeout(&mut command, TEST_TIMEOUT).unwrap();
 
-        assert!(output.success(), "{output:?}");
-        let env = String::from_utf8(output.stdout).unwrap();
-        assert!(env.contains("RUSTUP_HOME=/opt/test-rustup"), "{env}");
-        assert!(env.contains("CARGO_HOME=/opt/test-cargo"), "{env}");
-        assert!(
-            !env.contains("COMMANDAGENT_TEST_UNKNOWN_PARENT_VAR"),
-            "{env}"
+                assert!(output.success(), "{output:?}");
+                let env = String::from_utf8(output.stdout).unwrap();
+                assert!(env.contains("RUSTUP_HOME=/opt/test-rustup"), "{env}");
+                assert!(env.contains("CARGO_HOME=/opt/test-cargo"), "{env}");
+                assert!(
+                    !env.contains("COMMANDAGENT_TEST_UNKNOWN_PARENT_VAR"),
+                    "{env}"
+                );
+                own_process::hold();
+            },
+            &KEYS,
+            &[],
+            || parent_sees_none_of(&KEYS),
         );
     }
 
@@ -877,10 +956,6 @@ mod tests {
             self, SandboxAvailability, SandboxMode, SandboxPolicy, SandboxTestState,
         };
 
-        // Lock order: env lock first, sandbox state second (dropped first).
-        let _guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _state = SandboxTestState::acquire();
 
         let home = std::env::var_os("HOME")
@@ -1222,41 +1297,5 @@ mod tests {
         // SAFETY: signal 0 only probes for the group's existence.
         let rc = unsafe { libc::kill(-pgid, 0) };
         rc == 0
-    }
-
-    struct TestEnvGuard {
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl TestEnvGuard {
-        fn set<const N: usize>(pairs: [(&'static str, &'static str); N]) -> Self {
-            let saved = pairs
-                .iter()
-                .map(|(key, _)| (*key, std::env::var_os(key)))
-                .collect();
-            for (key, value) in pairs {
-                // SAFETY: every caller holds `ENV_TEST_LOCK` for the guard's whole life, so no
-                // other test in this module reads or writes the environment while it changes.
-                unsafe {
-                    std::env::set_var(key, value);
-                }
-            }
-            Self { saved }
-        }
-    }
-
-    impl Drop for TestEnvGuard {
-        fn drop(&mut self) {
-            for (key, previous) in &self.saved {
-                // SAFETY: the guard is dropped while the caller's `ENV_TEST_LOCK` guard is still
-                // alive (declared earlier, dropped later), so the restore is serialized too.
-                unsafe {
-                    match previous {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
     }
 }

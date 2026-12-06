@@ -28,7 +28,10 @@ use crate::tui::status::UiStatus;
 use crate::tui::{InteractionUi, NOOP_UI};
 
 use super::build_verifier::{BuildVerifierLifecycleObservation, BuildVerifierStatus};
-use super::compact::compact_and_record;
+use super::compact::{
+    CompactionBudgetTracker, CompactionRequest, compact_and_record, compact_session,
+    estimate_tokens, estimate_tools_tokens,
+};
 use super::completion::{CompletionContract, target_implementation_files};
 use super::completion_obligation_review::CompletionObligationReview;
 use super::dependency_setup::{self, NodeDependencySetupAuthority, NodeDependencySetupStatus};
@@ -42,8 +45,8 @@ use super::post_write_completion::PostWriteCompletionTracker;
 use super::prompt::{ToolPromptMode, build_guided_request_messages};
 use super::reachability::RepairReachability;
 use super::repair_pressure::{
-    NO_PROGRESS_FEEDBACK_LIMIT, NO_PROGRESS_STAGNATION_REASON, PressureInputs, PressureLevel,
-    PressureState, PressureTerminalReason, READ_ONLY_STAGNATION_REASON, transition,
+    NO_PROGRESS_FEEDBACK_LIMIT, PressureInputs, PressureLevel, PressureState,
+    PressureTerminalReason, READ_ONLY_STAGNATION_REASON, transition,
 };
 use super::repair_progress::{RepairProgressVerdict, VerificationSignature};
 use super::requirement_plan::RequirementPlan;
@@ -63,6 +66,8 @@ mod error;
 mod implementation_completion;
 #[path = "loop_run/inspect_tool_policy.rs"]
 mod inspect_tool_policy;
+#[path = "loop_run/low_budget_wrap_up.rs"]
+mod low_budget_wrap_up;
 mod max_length_guard;
 mod output_limit_feedback;
 #[path = "loop_run/post_edit_wrap_up.rs"]
@@ -80,6 +85,7 @@ mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
 mod stage_wall_clock;
+mod workspace_progress;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
 #[path = "loop_run/state.rs"]
@@ -479,7 +485,7 @@ fn run_session_planned(
     // scope during config resolution; direct minimal-loop callers get it here.
     // A source refusal is propagated so the run refuses honestly.
     crate::config::install_run_secret_scope(config)?;
-    let (registry, _schema_tools) =
+    let (registry, _schema_tools, admission) =
         profile_tool_runtime::session_registry(config, &*client, &options)?;
     let mut native_tools_enabled = super::tool_protocol::native_tools_enabled(
         config.tool_protocol,
@@ -502,6 +508,15 @@ fn run_session_planned(
         &options,
         completion_contract.is_some(),
     )?;
+    // Issue #1265: default-on, guidance-only, and completely silent whenever
+    // the #957 closing notice is active.
+    let mut low_budget_wrap_up = low_budget_wrap_up::LowBudgetWrapUp::start(
+        config,
+        &options,
+        completion_contract.is_some(),
+        budget_closing.is_enabled(),
+        admission,
+    );
     plan.start(
         config,
         &options,
@@ -560,10 +575,14 @@ fn run_session_planned(
     let mut post_write_completion_tracker = PostWriteCompletionTracker::default();
     let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
+    let mut workspace_progress =
+        workspace_progress::WorkspaceProgress::start(&config.workspace_root);
     let mut edit_anchor_recovery_state = EditAnchorRecoveryState::default();
     let mut route_unbound_recovery_state =
         super::route_unbound_recovery::RouteUnboundRecoveryState::default();
     let mut malformed_native_tool_feedbacks = 0usize;
+    // Issue #1275: the actual-token-anchored compaction tracker for this session.
+    let mut compaction_tracker = CompactionBudgetTracker::new(config.context_budget);
     let mut output_limit =
         output_limit_feedback::OutputLimitFeedback::new(config.eval_events_path.as_deref());
     let step_capability_gate = StepCapabilityGate::from_prompt(user_prompt, &options);
@@ -686,7 +705,6 @@ fn run_session_planned(
                 config.max_iterations,
             );
         }
-        compact_and_record(&mut session.messages, config);
         let specs = registry.specs().to_vec();
         let request_tools = if native_tools_enabled {
             specs.clone()
@@ -694,6 +712,12 @@ fn run_session_planned(
             Vec::new()
         };
         let empty_fresh_retry_active = empty_fresh_retry_pending;
+        // Issue #1265: consume the step-1 queue on every iteration, so a nudge
+        // from an earlier turn can never stay stale, and the low-budget notice
+        // can defer one turn without being marked delivered.
+        let step1_on_request = post_edit_wrap_up.take_queued_for_request()
+            && !empty_fresh_retry_active
+            && pending_feedback.is_some();
         let request_feedback = budget_closing.request_feedback(
             remaining_iterations,
             iteration_limit,
@@ -701,7 +725,41 @@ fn run_session_planned(
                 .as_deref()
                 .filter(|_| !empty_fresh_retry_active),
         );
+        let request_feedback = low_budget_wrap_up.compose(
+            remaining_iterations,
+            iteration_limit,
+            request_feedback,
+            step1_on_request,
+            || workspace_progress.has_live_edits(&config.workspace_root),
+        );
         let request_feedback = output_limit.compose(request_feedback);
+        if empty_fresh_retry_active {
+            // A fresh retry sends a single user message, so its request is not the
+            // session history; only the character rule applies, exactly as before.
+            compact_and_record(&mut session.messages, config);
+        } else {
+            compact_session(
+                &mut session.messages,
+                &CompactionRequest {
+                    config,
+                    specs: &specs,
+                    root: &config.workspace_root,
+                    guidance: options.prompt_guidance(profile_guidance.as_deref()),
+                    mode: if native_tools_enabled {
+                        ToolPromptMode::Native
+                    } else {
+                        ToolPromptMode::XmlFallback
+                    },
+                    tools_tokens: estimate_tools_tokens(&specs, native_tools_enabled),
+                    feedback: request_feedback.as_deref(),
+                },
+                &mut compaction_tracker,
+            );
+        }
+        let request_estimate = compaction_tracker.request_estimate(
+            &session.messages,
+            estimate_tokens(request_feedback.as_deref().unwrap_or("")),
+        );
         let fresh_retry_messages;
         let mut request_messages = if empty_fresh_retry_active {
             empty_fresh_retry_pending = false;
@@ -749,6 +807,7 @@ fn run_session_planned(
             remaining_iterations,
         );
         budget_closing.note_request(&request_messages);
+        low_budget_wrap_up.note_request(&request_messages);
         let label = format!("{} {}", client.label(), config.model);
         let call_scope = provider_call_scope_for_options(&options, pending_feedback.as_deref());
         let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
@@ -757,20 +816,32 @@ fn run_session_planned(
         let chat_outcome = {
             let mut guard = ui.before_model_call(&label);
             let (mut watch, shared) = output_limit.watch_shared(&mut *client);
-            let mut outcome = budget_closing.chat_with_cancel_and_stream(
-                &mut watch,
-                shared,
-                config,
-                provider_call::ProviderChatRequest {
-                    scope: call_scope,
-                    model: &config.model,
-                    messages: &request_messages,
-                    tools: &request_tools,
-                    native_tools_enabled,
-                },
-                || ui.interrupted(),
-                &mut |chunk| guard.push_assistant_chunk(chunk),
-            );
+            let request = provider_call::ProviderChatRequest {
+                scope: call_scope,
+                model: &config.model,
+                messages: &request_messages,
+                tools: &request_tools,
+                native_tools_enabled,
+            };
+            let mut outcome = if low_budget_wrap_up.enabled() {
+                low_budget_wrap_up.chat_with_cancel_and_stream(
+                    &mut watch,
+                    shared,
+                    config,
+                    request,
+                    || ui.interrupted(),
+                    &mut |chunk| guard.push_assistant_chunk(chunk),
+                )
+            } else {
+                budget_closing.chat_with_cancel_and_stream(
+                    &mut watch,
+                    shared,
+                    config,
+                    request,
+                    || ui.interrupted(),
+                    &mut |chunk| guard.push_assistant_chunk(chunk),
+                )
+            };
             if let Err(err) = guard.finish_assistant_stream()
                 && outcome.result.is_ok()
             {
@@ -903,6 +974,11 @@ fn run_session_planned(
                 return Err(err);
             }
         };
+        if !empty_fresh_retry_active {
+            // A fresh retry sends a single user message, so its reported usage
+            // must not become the anchor for the full session history.
+            compaction_tracker.observe_reply(reply.prompt_tokens, request_estimate);
+        }
         let plan_only_turn = plan.capture_reply(&mut reply);
         if config.tool_protocol == Some(crate::config::ToolProtocol::Text) {
             match super::tool_protocol::normalize_text_reply(&mut reply, &specs) {
@@ -1743,6 +1819,7 @@ fn run_session_planned(
                     }
                     for path in registry.take_committed_paths() {
                         write_or_edit_seen = true;
+                        workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
                         if !changed_paths.contains(&path) {
                             changed_paths.push(path.clone());
@@ -1753,6 +1830,7 @@ fn run_session_planned(
                     }
                     if matches!(call.name.as_str(), "Write" | "Edit") {
                         write_or_edit_seen = true;
+                        workspace_progress.note_successful_write();
                         budget_observation.note_successful_write();
                         // Issue #1242: a new edit starts a fresh post-edit Bash
                         // failure count, so the wrap-up nudge can be given again.
@@ -2051,6 +2129,8 @@ fn run_session_planned(
             pending_feedback = None;
             empty_feedbacks = 0;
             empty_fresh_retry_pending = false;
+            // Issue #1275: the reset replaces the history, so the token anchor is gone too.
+            compaction_tracker.reset();
         }
         if let Some((feedback, exhausted, no_write_attempts, selected_targets, selection_reason)) =
             write_required_rejection
@@ -2557,7 +2637,11 @@ fn run_session_planned(
         pressure_terminal_reason,
         Some(PressureTerminalReason::NoProgressRecorded)
     )
-    .then(|| NO_PROGRESS_STAGNATION_REASON.to_string());
+    .then(|| {
+        workspace_progress
+            .exhaustion_reason(&config.workspace_root)
+            .to_string()
+    });
     let reason = if !non_scaffold_missing.is_empty() {
         "artifact_follow_through_exhausted".to_string()
     } else if let Some(reason) = &capability_exhaustion_reason {

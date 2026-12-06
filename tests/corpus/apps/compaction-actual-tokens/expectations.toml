@@ -1,0 +1,75 @@
+case_id = "compaction-actual-tokens"
+source = "Issue #1275: compaction is triggered from the provider's own prompt-token count with a two-stage hysteresis that keeps the prompt prefix cache intact. Every row here states the rule the Rust tests fix; the numbers are illustrative examples, not recorded runs, because they depend on the workspace root length and the provider's report. tests/corpus_regression.rs reads these files only by literal string matching (fixture_contains and fixture_ordered); the behavior itself is owned by tests/compaction_actual_tokens.rs and the leaf unit tests in src/minimal_loop/compact/budget_tracker.rs and src/sensitive_data/fixed_identifiers.rs."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"kind\":\"synthetic\"",
+  "\"source\":\"issue-1275\"",
+  "\"basis\":\"rule\"",
+  "\"numbers\":\"illustrative\"",
+  "\"id\":\"actual-usage-triggers-and-recalibrates\"",
+  "\"id\":\"stage-one-clears-reasoning-without-removing-groups\"",
+  "\"id\":\"encrypted-reasoning-skips-stage-one\"",
+  "\"id\":\"overhead-at-budget-keeps-character-behaviour\"",
+  "\"id\":\"character-rule-still-fires-when-usage-under-reports\"",
+  "\"id\":\"fallback-estimate-fires-without-an-anchor\"",
+  "\"id\":\"over-budget-event-keeps-its-meaning\"",
+  "\"id\":\"pinned-user-over-budget-reports-without-removal\"",
+  "\"id\":\"protected-evidence-kept-when-it-cannot-get-under-budget\"",
+  "\"id\":\"compaction-applied-keys\"",
+  "\"id\":\"trigger-basis-words\"",
+  "\"id\":\"fallback-after-transient-feedback-pop-and-reset\"",
+  "\"id\":\"budget-zero-and-one-behave-as-character-path\"",
+  "\"event\":\"compaction_applied\"",
+  "\"trigger_basis\":\"actual_usage\"",
+  "\"trigger_basis\":\"character_budget\"",
+  "\"trigger_basis\":\"fallback_estimate\"",
+  "\"token_trigger\":\"off\"",
+  "\"emits_compaction_applied\":false",
+  "\"removed_groups\":0",
+  "\"removed_groups_positive\":true",
+  "\"over_budget\":true",
+  "\"over_budget\":false",
+  "\"append_only_after_compaction\":true",
+  "\"latest_run_spared\":true",
+  "\"over_budget_keys\":[\"remaining_chars\",\"budget_chars\",\"context_budget\"]",
+  "\"trigger_words\":[\"actual_usage\",\"fallback_estimate\",\"character_budget\"]",
+  "\"trigger_basis\"",
+  "\"projected_prompt_tokens\"",
+  "\"projected_after_tokens\"",
+  "\"context_budget\"",
+  "\"low_watermark_tokens\"",
+  "\"compacted_blocks\"",
+  "\"removed_groups\"",
+  "\"over_budget\""
+]
+
+[fixture_ordered]
+fixtures/events.jsonl = [
+  "\"id\":\"actual-usage-triggers-and-recalibrates\"",
+  "\"id\":\"stage-one-clears-reasoning-without-removing-groups\"",
+  "\"id\":\"encrypted-reasoning-skips-stage-one\"",
+  "\"id\":\"overhead-at-budget-keeps-character-behaviour\"",
+  "\"id\":\"character-rule-still-fires-when-usage-under-reports\"",
+  "\"id\":\"fallback-estimate-fires-without-an-anchor\""
+]

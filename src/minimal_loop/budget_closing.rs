@@ -119,6 +119,14 @@ fn read_env() -> Option<OsString> {
     TEST_ENV.with(|value| value.borrow().clone())
 }
 
+/// Issue #1265: the leaf tests set the opt-in per thread, exactly as this
+/// module's own tests do, so the low-budget wrap-up can prove it stays silent
+/// whenever the closing notice is active.
+#[cfg(test)]
+pub(crate) fn set_mode_for_test(setting: Option<&str>) {
+    TEST_ENV.with(|value| *value.borrow_mut() = setting.map(OsString::from));
+}
+
 /// Whether the run is a generic direct run without a completion contract.
 pub(crate) fn in_scope(config: &Config, options: &RunSessionOptions, contract: bool) -> bool {
     options.scope == RunSessionScope::MinimalLoop
@@ -272,6 +280,13 @@ impl BudgetClosing {
             iteration_limit: 0,
             deferrals: 0,
         }
+    }
+
+    /// Whether the closing notice is active for this run. Issue #1265 reads
+    /// this once at run start: the low-budget wrap-up stays completely silent
+    /// whenever the closing notice is active, so the two can never share a run.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.phase != Phase::Disabled
     }
 
     /// The feedback for the request about to be built. Returns `pending`

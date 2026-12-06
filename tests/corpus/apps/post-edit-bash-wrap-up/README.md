@@ -27,8 +27,9 @@ between produce exactly one guidance message in the next request:
 - `no-edit-never-nudges`: no edit means no message, whatever the failure count.
 - `nudge-never-makes-a-budget-exhausted-run-a-success`: the nudge is given,
   then the iteration budget runs out, and the run still ends with a non-zero
-  status and the existing stagnation reason. The guidance never converts a
-  hard budget stop into a success.
+  status. Because the run edited `notes.txt` first, Issue #1264 makes the stop
+  reason `budget_exhausted:workspace_progress_recorded`. The guidance never
+  converts a hard budget stop into a success.
 
 ## Limits of meaning
 

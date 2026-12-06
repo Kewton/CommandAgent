@@ -378,9 +378,196 @@ fn budget_object(row: &Value, trace: &Trace) -> Map<String, Value> {
     object
 }
 
+// Issue #1265: the default-on low-budget wrap-up notice. Keep the exact texts
+// in this test, never import the production wording, so a drift fails here.
+
+const LOW_BUDGET_EVENT: &str = "post_edit_low_budget_wrap_up";
+const LOW_BUDGET_LEAD: &str = "including this one, and the workspace already has edits.";
+const LOW_BUDGET_NOTICE_3: &str = "3 model calls remain, including this one, and the workspace already has edits. Do not start new refactors or exploratory loops. If a minimal fix or one concise verification is still needed, do it within these calls, then conclude with a summary of the edits and the verification results you observed. If work is unfinished or unverified (for example, when the host does not have a tool or module), say so honestly; never claim a check passed unless it ran and succeeded. The active completion and verification gates still apply.";
+const LOW_BUDGET_NOTICE_2: &str = "2 model calls remain, including this one, and the workspace already has edits. Do not start new refactors or exploratory loops. If a minimal fix or one concise verification is still needed, do it within these calls, then conclude with a summary of the edits and the verification results you observed. If work is unfinished or unverified (for example, when the host does not have a tool or module), say so honestly; never claim a check passed unless it ran and succeeded. The active completion and verification gates still apply.";
+
+fn low_budget_notice(remaining_calls: usize) -> &'static str {
+    match remaining_calls {
+        3 => LOW_BUDGET_NOTICE_3,
+        2 => LOW_BUDGET_NOTICE_2,
+        other => panic!("unexpected remaining_calls {other}"),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LowBudgetRow {
+    id: &'static str,
+    request: usize,
+    remaining_calls: usize,
+}
+
+const LOW_BUDGET_ROWS: [LowBudgetRow; 8] = [
+    LowBudgetRow {
+        id: "all-tools-default-budget",
+        request: 13,
+        remaining_calls: 3,
+    },
+    LowBudgetRow {
+        id: "max-iterations-four",
+        request: 5,
+        remaining_calls: 3,
+    },
+    LowBudgetRow {
+        id: "no-bash-after-last-write",
+        request: 3,
+        remaining_calls: 3,
+    },
+    LowBudgetRow {
+        id: "write-failure-after-last-write",
+        request: 3,
+        remaining_calls: 3,
+    },
+    LowBudgetRow {
+        id: "environment-blocker",
+        request: 2,
+        remaining_calls: 3,
+    },
+    LowBudgetRow {
+        id: "repeated-success",
+        request: 3,
+        remaining_calls: 2,
+    },
+    LowBudgetRow {
+        id: "write-rejected",
+        request: 2,
+        remaining_calls: 3,
+    },
+    LowBudgetRow {
+        id: "policy-blocked-bash",
+        request: 2,
+        remaining_calls: 3,
+    },
+];
+
+fn low_budget_occurrences(text: &str) -> usize {
+    text.matches(LOW_BUDGET_LEAD).count()
+}
+
+fn event_of(line: &str) -> Value {
+    serde_json::from_str(line).unwrap()
+}
+
+/// Issue #1265: verify the exact notice (and its event) on the one request the
+/// allowlist names, then strip both so the caller compares the rest against the
+/// unchanged base. Rows outside the allowlist must carry neither.
+fn strip_low_budget_notice(row: &Value, trace: &mut Trace) {
+    let id = row["id"].as_str().unwrap();
+    let total: usize = trace
+        .requests
+        .iter()
+        .flatten()
+        .map(|message| low_budget_occurrences(&message.content))
+        .sum();
+    let indexes: Vec<usize> = trace
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| event_of(line)["event"] == LOW_BUDGET_EVENT)
+        .map(|(index, _)| index)
+        .collect();
+    let Some(expected) = LOW_BUDGET_ROWS.iter().find(|row| row.id == id) else {
+        assert_eq!(total, 0, "{id}: unexpected #1265 notice");
+        assert!(indexes.is_empty(), "{id}: unexpected #1265 event");
+        return;
+    };
+    assert_eq!(total, 1, "{id}: the #1265 notice must appear exactly once");
+    assert_eq!(indexes.len(), 1, "{id}: one #1265 event: {indexes:?}");
+    let index = indexes[0];
+    let event = event_of(&trace.lines[index]);
+    assert_eq!(event["event"], LOW_BUDGET_EVENT, "{id}");
+    assert_eq!(event["prompt_version"], 1, "{id}");
+    assert_eq!(event["iteration"], expected.request as u64, "{id}");
+    assert_eq!(
+        event["iteration_limit"],
+        expected_iteration_limit(row),
+        "{id}"
+    );
+    assert_eq!(
+        event["remaining_calls"], expected.remaining_calls as u64,
+        "{id}"
+    );
+    let mut keys = event
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    let mut expected_keys = [
+        "event",
+        "schema_version",
+        "prompt_version",
+        "iteration",
+        "iteration_limit",
+        "remaining_calls",
+    ]
+    .iter()
+    .map(|key| key.to_string())
+    .collect::<Vec<_>>();
+    expected_keys.sort();
+    assert_eq!(keys, expected_keys, "{id}: {event}");
+    let durations_before = trace.lines[..index]
+        .iter()
+        .filter(|line| event_of(line)["event"] == "provider_turn_duration")
+        .count();
+    assert_eq!(durations_before, expected.request, "{id}");
+    assert_eq!(
+        event_of(&trace.lines[index - 1])["event"],
+        "provider_turn_duration",
+        "{id}"
+    );
+    trace.lines.remove(index);
+    let messages = trace
+        .requests
+        .get_mut(expected.request - 1)
+        .unwrap_or_else(|| panic!("{id}: request {} is missing", expected.request));
+    let last = messages
+        .last_mut()
+        .unwrap_or_else(|| panic!("{id}: request {} is empty", expected.request));
+    assert_eq!(last.role, "user", "{id}");
+    assert_eq!(
+        last.content,
+        low_budget_notice(expected.remaining_calls),
+        "{id}"
+    );
+    messages.pop();
+    let remaining: usize = trace
+        .requests
+        .iter()
+        .flatten()
+        .map(|message| low_budget_occurrences(&message.content))
+        .sum();
+    assert_eq!(remaining, 0, "{id}: the notice was not fully stripped");
+}
+
+/// Rows outside Issue #1265's allowlist must carry neither the notice nor its
+/// event.
+fn assert_no_low_budget_notice(id: &str, trace: &Trace) {
+    let total: usize = trace
+        .requests
+        .iter()
+        .flatten()
+        .map(|message| low_budget_occurrences(&message.content))
+        .sum();
+    assert_eq!(total, 0, "{id}: unexpected #1265 notice");
+    assert!(
+        !trace
+            .lines
+            .iter()
+            .any(|line| event_of(line)["event"] == LOW_BUDGET_EVENT),
+        "{id}: unexpected #1265 event"
+    );
+}
+
 fn check_budget_row(row: &Value) -> Map<String, Value> {
     let id = row["id"].as_str().unwrap();
-    let trace = run(row);
+    let mut trace = run(row);
+    strip_low_budget_notice(row, &mut trace);
     assert_base_behavior(row, &trace);
     let mut object = budget_object(row, &trace);
     let expected = row["expect"]["budget_fields"].as_object().unwrap();
@@ -479,6 +666,7 @@ fn check_other_site_row(row: &Value) {
     let id = row["id"].as_str().unwrap();
     assert!(row["expect"]["budget_fields"].is_null(), "{id}");
     let mut trace = run(row);
+    assert_no_low_budget_notice(id, &trace);
     without_output_limit_sentence(id, &mut trace.requests);
     without_output_limit_event(id, &mut trace.lines);
     assert_base_behavior(row, &trace);
@@ -539,7 +727,7 @@ fn fifteen_tool_turns_exhaust_the_default_budget_with_the_observation() {
     assert_eq!(fields["last_bash_after_last_write_succeeded"], false);
     assert_eq!(
         row["expect"]["reason"],
-        "model_stagnation:no_progress_recorded"
+        "budget_exhausted:workspace_progress_recorded"
     );
 }
 
