@@ -14,9 +14,11 @@ Each row in `fixtures/events.jsonl` states a rule that
 illustrative examples, not recorded runs.** The token counts depend on the
 temporary workspace root length and on the provider's own report, so the file
 marks every numeric row `"numbers":"illustrative"` and the test that reads it
-asserts the rules, not the numbers. The exact measured values live in the Rust
-tests, which run a scripted mock `ChatClient` in a temporary workspace; no model,
-key, or provider is used by either place.
+asserts the rules, not the numbers. `tests/corpus_regression.rs` reads these
+files only by literal string matching (`fixture_contains` and `fixture_ordered`);
+the behavior itself is owned by the Rust tests, which run a scripted mock
+`ChatClient` in a temporary workspace. No model, key, or provider is used by
+either place.
 
 ## What the rows pin
 
@@ -47,6 +49,10 @@ key, or provider is used by either place.
 - `protected-evidence-kept-when-it-cannot-get-under-budget`: token-driven removal
   of protected evidence happens only when it can bring the projection under
   budget; otherwise it is kept and `over_budget` is reported.
+- `compaction-applied-keys`: `compaction_applied` carries exactly the eight root
+  keys `trigger_basis`, `projected_prompt_tokens`, `projected_after_tokens`,
+  `context_budget`, `low_watermark_tokens`, `compacted_blocks`, `removed_groups`,
+  and `over_budget`.
 - `trigger-basis-words`: `trigger_basis` is one of three closed words.
 - `fallback-after-transient-feedback-pop-and-reset`: the projection is the anchor
   plus the signed change since the anchored request, so a fresh retry, a stage

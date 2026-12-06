@@ -456,9 +456,10 @@ fn group_tokens(messages: &[ConversationMessage], group: &Range<usize>) -> u64 {
 ///
 /// The token-only path (characters already fit) also never removes the latest
 /// call-and-output run. It removes protected evidence only when that is the only
-/// way to serve the token budget: if removing every removable protected group
-/// would bring the projection below `budget_tokens`, it removes one of them;
-/// otherwise it removes no protected group and the caller reports `over_budget`.
+/// way to serve the token budget: if the groups the *later passes can actually
+/// remove* — respecting the four-message floor and the whole-call-run rule — would
+/// bring the projection below `budget_tokens`, it removes one of them; otherwise
+/// it removes no protected group and the caller reports `over_budget`.
 fn select_group(
     messages: &[ConversationMessage],
     pure_token: bool,
@@ -496,21 +497,21 @@ fn select_group(
                 .cloned();
         }
         // Token-only removal of protected evidence is allowed only while the
-        // projection is still at or above the budget and removing that evidence can
-        // actually bring it below the budget. Once under budget it is left in place
-        // even if the low watermark has not been reached.
+        // projection is still at or above the budget and removing *what the later
+        // passes can actually remove* — the `messages.len() > 4` floor and the
+        // whole-call-run rule included — can bring it below the budget. If even the
+        // full reachable removal cannot, no protected group is removed and the
+        // caller reports `over_budget` (Issue #1275 r2).
         if tracker.projection(next) < budget_tokens {
             return None;
         }
-        let removable: Vec<&Range<usize>> = groups
+        let first: Range<usize> = groups
             .iter()
-            .filter(|group| group.start >= 1 && !group_holds(group, &pinned) && allowed(group))
-            .collect();
-        let removable_tokens = removable.iter().fold(0u64, |total, group| {
-            total.saturating_add(group_tokens(messages, group))
-        });
-        if tracker.projection(next.saturating_sub(removable_tokens)) < budget_tokens {
-            return removable.first().map(|group| (*group).clone());
+            .find(|group| group.start >= 1 && !group_holds(group, &pinned) && allowed(group))
+            .cloned()?;
+        let reachable = reachable_removal_tokens(messages);
+        if tracker.projection(next.saturating_sub(reachable)) < budget_tokens {
+            return Some(first);
         }
         None
     } else {
@@ -524,6 +525,62 @@ fn select_group(
             })
             .cloned()
     }
+}
+
+/// The next group a pure-token Stage 2 pass would remove, without the projection
+/// guard. It is the same pick as [`select_group`]'s token branch: unprotected
+/// history first, then protected evidence, never the head message or the latest
+/// user message, never the latest call-and-output run, and — at the four-message
+/// floor — only a whole call run. `None` when nothing else can be removed.
+fn next_pure_token_group(messages: &[ConversationMessage]) -> Option<Range<usize>> {
+    let protected = protected_indices(messages);
+    let pinned = pinned_indices(messages);
+    let groups = message_groups(messages);
+    let latest_run_start = groups
+        .iter()
+        .rev()
+        .find(|group| is_call_run(messages, group))
+        .map(|group| group.start);
+    let allowed = |group: &Range<usize>| Some(group.start) != latest_run_start;
+    if messages.len() > 4 {
+        groups
+            .iter()
+            .find(|group| group.start >= 1 && !group_holds(group, &protected) && allowed(group))
+            .or_else(|| {
+                groups.iter().find(|group| {
+                    group.start >= 1 && !group_holds(group, &pinned) && allowed(group)
+                })
+            })
+            .cloned()
+    } else {
+        groups
+            .iter()
+            .find(|group| {
+                group.start >= 1
+                    && !group_holds(group, &pinned)
+                    && is_call_run(messages, group)
+                    && allowed(group)
+            })
+            .cloned()
+    }
+}
+
+/// The tokens later pure-token passes can actually remove, replaying the same
+/// selection as [`next_pure_token_group`] on a copy until nothing is left. The
+/// lookahead for protected evidence must count only this reachable set: summing
+/// every removable group would promise a removal the four-message floor and the
+/// whole-call-run rule then refuse, removing one protected group while still
+/// ending over budget (Issue #1275 r2).
+fn reachable_removal_tokens(messages: &[ConversationMessage]) -> u64 {
+    let mut simulated = messages.to_vec();
+    let mut total = 0u64;
+    while let Some(group) = next_pure_token_group(&simulated) {
+        total = total.saturating_add(group_tokens(&simulated, &group));
+        for index in group.rev() {
+            simulated.remove(index);
+        }
+    }
+    total
 }
 
 #[cfg(test)]
@@ -728,6 +785,129 @@ mod tests {
         assert_eq!(messages, expected_messages, "the message list is unchanged");
     }
 
+    /// r2 reproduction A: budget 1000, overhead 200, report 1350, replay off, the
+    /// history is a system message, three standalone `Read` tool messages of 800
+    /// chars each, and the latest user message. Even removing every standalone
+    /// `Read` the four-message floor allows (one, since standalone tool messages are
+    /// not whole call runs) leaves the projection at or above the budget, so no
+    /// protected group is removed and `over_budget` is reported. Before the r2 fix
+    /// the lookahead summed all three and removed one while still over budget.
+    #[test]
+    fn repro_a_keeps_protected_evidence_when_removal_cannot_get_under_budget() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        for id in ["r1", "r2", "r3"] {
+            messages.push(ConversationMessage::tool_result(
+                "Read",
+                Some(id),
+                "o".repeat(800),
+            ));
+        }
+        messages.push(ConversationMessage::user("latest user"));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 200, 1_350);
+        let (_outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("an over-budget projection applies compaction");
+        assert_eq!(
+            applied.removed_groups, 0,
+            "no protected Read is removed when removal cannot get under budget: {applied:?}"
+        );
+        assert!(applied.over_budget, "the overage is reported: {applied:?}");
+        for id in ["r1", "r2", "r3"] {
+            assert!(
+                messages
+                    .iter()
+                    .any(|message| message.tool_call_id.as_deref() == Some(id)),
+                "{id} stays"
+            );
+        }
+    }
+
+    /// r2 reproduction A, can get under: same shape but the report is 1050, so
+    /// removing the single reachable `Read` group lands below the budget.
+    #[test]
+    fn repro_a_removes_protected_evidence_when_removal_can_get_under_budget() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        for id in ["r1", "r2", "r3"] {
+            messages.push(ConversationMessage::tool_result(
+                "Read",
+                Some(id),
+                "o".repeat(800),
+            ));
+        }
+        messages.push(ConversationMessage::user("latest user"));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 200, 1_050);
+        let (_outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("compaction applies");
+        assert_eq!(
+            applied.removed_groups, 1,
+            "exactly the reachable group is removed: {applied:?}"
+        );
+        assert!(!applied.over_budget, "the projection is now under budget");
+    }
+
+    /// r2 reproduction B: budget 1000, overhead 200, report 1250, replay off, the
+    /// history is a user message, a `Read` pair of 800 chars, a standalone `Read`
+    /// tool message of 800 chars, and the latest `Write` pair of 8 chars. Only the
+    /// `Read` pair is reachable (the standalone message is not a whole call run and
+    /// the `Write` pair is the latest run); removing it still leaves the projection
+    /// at or above budget, so nothing is removed and `over_budget` is reported.
+    #[test]
+    fn repro_b_keeps_protected_evidence_when_removal_cannot_get_under_budget() {
+        let mut messages = vec![ConversationMessage::user("ctx")];
+        messages.extend(tool_pair("readpair", "Read", 800));
+        messages.push(ConversationMessage::tool_result(
+            "Read",
+            Some("single"),
+            "o".repeat(800),
+        ));
+        messages.extend(tool_pair("write", "Write", 8));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 200, 1_250);
+        let (_outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("an over-budget projection applies compaction");
+        assert_eq!(
+            applied.removed_groups, 0,
+            "the reachable removal cannot get under budget, so none is removed: {applied:?}"
+        );
+        assert!(applied.over_budget, "the overage is reported: {applied:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.tool_calls.iter().any(|call| call.id == "readpair")),
+            "the Read pair is kept"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.tool_call_id.as_deref() == Some("single")),
+            "the standalone Read is kept"
+        );
+    }
+
+    /// r2 reproduction B, can get under: the report is 1100, so removing the
+    /// reachable `Read` pair lands below the budget.
+    #[test]
+    fn repro_b_removes_protected_evidence_when_removal_can_get_under_budget() {
+        let mut messages = vec![ConversationMessage::user("ctx")];
+        messages.extend(tool_pair("readpair", "Read", 800));
+        messages.push(ConversationMessage::tool_result(
+            "Read",
+            Some("single"),
+            "o".repeat(800),
+        ));
+        messages.extend(tool_pair("write", "Write", 8));
+        let budget = 1_000usize;
+        let mut tracker = with_anchor(&messages, budget, 200, 1_100);
+        let (_outcome, applied) = compact_for_request(&mut messages, false, 0, &mut tracker);
+        let applied = applied.expect("compaction applies");
+        assert_eq!(
+            applied.removed_groups, 1,
+            "exactly the reachable group is removed: {applied:?}"
+        );
+        assert!(!applied.over_budget, "the projection is now under budget");
+    }
+
     /// B1: a token overage whose removable protected evidence *cannot* bring the
     /// projection under budget removes nothing and reports `over_budget`. The
     /// characters fit, so this is the pure token path, and every group is protected
@@ -798,15 +978,22 @@ mod tests {
     }
 
     /// B1: once the projection is under budget, protected evidence is spared even
-    /// though the low watermark has not been reached; the pass stops there.
+    /// though the low watermark has not been reached; the pass stops there. The
+    /// inputs keep the visible characters at or below `budget * 4` (raw 3617 <=
+    /// 4000), so both the first pass and the pass that would follow are on the token
+    /// path, not the character path.
     #[test]
     fn protected_evidence_is_spared_once_under_budget() {
         let mut messages = vec![ConversationMessage::system("system")];
-        messages.extend(tool_pair("read-1", "Read", 1_600));
-        messages.extend(tool_pair("read-2", "Read", 1_600));
-        messages.extend(tool_pair("read-3", "Read", 1_600));
+        messages.extend(tool_pair("read-1", "Read", 1_200));
+        messages.extend(tool_pair("read-2", "Read", 1_200));
+        messages.extend(tool_pair("read-3", "Read", 1_200));
         messages.push(ConversationMessage::user("latest user"));
         let budget = 1_000usize;
+        assert!(
+            messages.iter().map(message_chars).sum::<usize>() <= budget * 4,
+            "the characters stay within budget * 4, so this is the token path"
+        );
         // The report makes removing one protected group enough to get under budget
         // (but above the watermark); the latest run is `read-3`.
         let mut tracker = with_anchor(&messages, budget, 200, 1_200);

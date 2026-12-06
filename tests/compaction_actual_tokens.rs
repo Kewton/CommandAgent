@@ -487,28 +487,41 @@ fn a_large_over_report_then_no_count_does_not_keep_firing() {
     );
 }
 
-// B3: an under-report followed by no count also drops the anchor.
+// B3: an under-report whose stale anchor *would* cross the budget on a later
+// no-count turn must not keep firing. The first reply reports a count just under
+// the budget but with a request estimate far below it, so the anchored projection
+// carries a large positive delta; if that anchor survived the next no-count turn,
+// the projection would still be at or above the budget and a pass would fire. The
+// anchor is dropped, so the fallback estimate (small) does not fire and no
+// compaction_applied is written.
 #[test]
 fn an_under_report_then_no_count_drops_the_anchor() {
     let dir = tempfile::tempdir().unwrap();
-    let budget = (fixed_overhead(dir.path()) as usize) + 1_000;
+    let overhead = fixed_overhead(dir.path()) as usize;
+    let budget = overhead + 2_000;
+    // A report below the budget with a margin of more than one turn's growth: the
+    // turn-2 estimate (one write later) stays under, but a stale anchor kept past
+    // the no-count turn would add two write growths and cross the budget at turn 3.
+    let under_report = (budget - 150) as u64;
+    let big = |id: &str, tokens: Option<u64>| Step::Write {
+        call_id: id.to_string(),
+        path: format!("{id}.txt"),
+        content: "x".repeat(400),
+        prompt_tokens: tokens,
+    };
     let steps = vec![
-        // A low report first, then two turns that report nothing.
-        Step::Write {
-            call_id: "a".to_string(),
-            path: "a.txt".to_string(),
-            content: "ok\n".to_string(),
-            prompt_tokens: Some(10),
-        },
-        write_call("b"),
-        write_call("c"),
+        big("a", Some(under_report)),
+        // The next turns report nothing; a stale anchor of `under_report` plus the
+        // signed delta from the growing history would cross the budget and fire.
+        big("b", None),
+        big("c", None),
         Step::Text("done".to_string(), None),
     ];
     let run = run(steps, budget, "Write files and report.");
     run.expect_complete();
     assert!(
         run.applied().is_empty(),
-        "no pass without an over-budget estimate: {:?}",
+        "a stale anchor must not keep firing after a no-count reply: {:?}",
         run.events
     );
 }

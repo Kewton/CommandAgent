@@ -1,5 +1,5 @@
 case_id = "compaction-actual-tokens"
-source = "Issue #1275: compaction is triggered from the provider's own prompt-token count with a two-stage hysteresis that keeps the prompt prefix cache intact. Every row here states the rule the Rust tests fix; the numbers are illustrative examples, not recorded runs, because they depend on the workspace root length and the provider's report. The exact values are owned by tests/compaction_actual_tokens.rs and the leaf unit tests in src/minimal_loop/compact/budget_tracker.rs and src/sensitive_data/fixed_identifiers.rs."
+source = "Issue #1275: compaction is triggered from the provider's own prompt-token count with a two-stage hysteresis that keeps the prompt prefix cache intact. Every row here states the rule the Rust tests fix; the numbers are illustrative examples, not recorded runs, because they depend on the workspace root length and the provider's report. tests/corpus_regression.rs reads these files only by literal string matching (fixture_contains and fixture_ordered); the behavior itself is owned by tests/compaction_actual_tokens.rs and the leaf unit tests in src/minimal_loop/compact/budget_tracker.rs and src/sensitive_data/fixed_identifiers.rs."
 required_paths = []
 verify_commands = []
 required_capabilities = []
@@ -36,6 +36,7 @@ fixtures/events.jsonl = [
   "\"id\":\"over-budget-event-keeps-its-meaning\"",
   "\"id\":\"pinned-user-over-budget-reports-without-removal\"",
   "\"id\":\"protected-evidence-kept-when-it-cannot-get-under-budget\"",
+  "\"id\":\"compaction-applied-keys\"",
   "\"id\":\"trigger-basis-words\"",
   "\"id\":\"fallback-after-transient-feedback-pop-and-reset\"",
   "\"id\":\"budget-zero-and-one-behave-as-character-path\"",
@@ -52,7 +53,15 @@ fixtures/events.jsonl = [
   "\"append_only_after_compaction\":true",
   "\"latest_run_spared\":true",
   "\"over_budget_keys\":[\"remaining_chars\",\"budget_chars\",\"context_budget\"]",
-  "\"trigger_words\":[\"actual_usage\",\"fallback_estimate\",\"character_budget\"]"
+  "\"trigger_words\":[\"actual_usage\",\"fallback_estimate\",\"character_budget\"]",
+  "\"trigger_basis\"",
+  "\"projected_prompt_tokens\"",
+  "\"projected_after_tokens\"",
+  "\"context_budget\"",
+  "\"low_watermark_tokens\"",
+  "\"compacted_blocks\"",
+  "\"removed_groups\"",
+  "\"over_budget\""
 ]
 
 [fixture_ordered]

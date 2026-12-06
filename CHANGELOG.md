@@ -19,7 +19,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fixed tool-and-system overhead). The previous character rule stays as a second
   trigger, so under-reporting or silent providers are never compacted later than
   before, and a fixed overhead that reaches the budget keeps the previous
-  behavior. Each such pass records one additive `compaction_applied` event with
+  behavior. Under the token condition the loop never removes the latest
+  call-and-output run, and it removes protected evidence (recent `Read`, error
+  `Edit`, and failing `Bash` outputs) only when doing so can bring the projection
+  under budget; otherwise it keeps the evidence and reports the overage. A reply
+  with an absent or zero count drops the anchor so the next turn falls back to the
+  estimate. Each such pass records one additive `compaction_applied` event with
   `trigger_basis` and host-measured numbers; `compaction_over_budget` keeps its
   meaning and keys. (#1275)
 - When the run-wide G4 `StageLedger` deadline refuses a stage call, the run now
