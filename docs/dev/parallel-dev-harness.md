@@ -295,7 +295,31 @@ Approval is always written, never implied: the PM's dispatch brief says
    the missing sections, and do not dispatch it; ordinary Issues are not
    checked for these sections and are not made heavier. This check adds to the
    dispatch conditions, and to a Fast Track Issue's eligibility, without
-   replacing either. Then run dispatch with `--auto-yes`,
+   replacing either.
+
+   Before dispatch, run the read-only contract check on the generated
+   contract, and on every rules or constraint file transcribed into it:
+
+   ```bash
+   python3 scripts/check_dispatch_contract.py \
+     .commandmate/tasks/issue-<n>.yaml \
+     --expected-block <rules-file> --expected-block <constraint-file>
+   ```
+
+   Exit 0 means the parsed `goal` fits 8,000 characters in both Unicode
+   scalars and UTF-16 code units, the closing `## Rules` section exists
+   outside fenced code with content, and every expected block appears
+   verbatim. Exit 1 names the violated check (for example `8001 > 8000`);
+   exit 2 means the input could not be read or parsed. Do not dispatch on
+   either. To check the inputs before a contract exists, run
+   `--preflight <goal-source>` with each `--constraint-file`; it refuses a
+   constraint appendix over 1,200 characters and a goal projected past 8,000
+   after the runner's `goal: |` serialization. Condense background,
+   historical notes and examples in the Issue or the appendix, or split the
+   Issue; never drop a rule, prohibition or acceptance criterion to fit.
+   The runner is v0.42.0; the fix belongs upstream (Issue #1295).
+
+   Then run dispatch with `--auto-yes`,
    `--worker-method cmate-worker-development`, `--cli <launcher>` (section 6a),
    and `--wait-timeout 700`. Worker turns often run longer than that: when the
    wait window expires, do not resend; wait for each worker to go idle with one
