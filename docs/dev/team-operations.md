@@ -280,6 +280,54 @@ workspace:
 - Existing run records keep `workspace_path` with its current meaning.
 ```
 
+## 2c. Acceptance-item-to-test table before review
+
+Every worker brief requires the acceptance-item-to-test table below before the
+worker asks for review, and the development leader's review step requires the
+same table before it asks for a review or reports an Issue ready for PR
+creation.
+
+**Worker brief.** The worker reports one row per acceptance item, including a
+requirement added during the work. An item with no such test is still listed,
+with the reason. The columns are the item, the test that pins it, how the test
+was seen to fail without the change (or how an existing check or field is
+shown unchanged), and the reason when there is no test:
+
+| Acceptance item | Test that pins it | How it was seen to fail without the change / how it is shown unchanged | No test: why |
+| --- | --- | --- | --- |
+| The parser rejects a trailing comma | `tests/parser.rs::rejects_trailing_comma` | Reverted the parser change: the test fails (`assertion failed: is_err()`), exit 101 | — |
+| The error names the offending field | `tests/parser.rs::error_names_field` | Reverted the message change: the test fails on the expected text, exit 101 | — |
+| The public error type keeps its name | — | — | No runtime assertion; checked in the diff and recorded here |
+| Existing `workspace_violation` fields `path` and `reason` (security, confinement or harness-safety Issue) | `tests/workspace.rs::violation_event_fields` | The same test passes on the base and the head; the field names and types are unchanged | — |
+
+For a security, confinement or harness-safety Issue (section 2b), the table
+adds a row for each existing safety check and record field the change touches,
+with how it is shown unchanged; the last example row shows the form. A fix
+turn keeps the existing rule: it updates only the rows its fix touches and
+runs only the targeted tests for those rows, not the full suite. This includes
+the security, confinement or harness-safety rows. The leader's verify gates
+are unchanged. This table adds to the existing acceptance criteria and test
+requirements; it replaces none of them.
+
+**Leader's review step.** The development leader checks the table before it
+asks for a review or reports an Issue ready for PR creation. It does not
+request review while a row is empty without a reason: an empty `Test that pins
+it` cell is allowed only when the last column gives the reason. It passes the
+table to the reviewer as the worker's claim, not as evidence; the reviewer
+checks the diff and the tests, not the table's wording. The table has the same
+columns and this form:
+
+| Acceptance item | Test that pins it | How it was seen to fail without the change / how it is shown unchanged | No test: why |
+| --- | --- | --- | --- |
+| The parser rejects a trailing comma | `tests/parser.rs::rejects_trailing_comma` | Reverted the parser change: the test fails (`assertion failed: is_err()`), exit 101 | — |
+| The error names the offending field | `tests/parser.rs::error_names_field` | Reverted the message change: the test fails on the expected text, exit 101 | — |
+| The public error type keeps its name | — | — | No runtime assertion; checked in the diff and recorded here |
+| Existing `workspace_violation` fields `path` and `reason` (security, confinement or harness-safety Issue) | `tests/workspace.rs::violation_event_fields` | The same test passes on the base and the head; the field names and types are unchanged | — |
+
+For a security, confinement or harness-safety Issue (section 2b), the extra
+rows and the fix-turn rule above apply to this check unchanged. This check
+adds to the existing review requirements; it weakens none.
+
 ## 3. Machine resources
 
 - Put bulky output (cargo target dirs, audit worktrees, mutation output, raw
