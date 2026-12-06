@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-06
+
 ### Added
 
 - A plain direct `generic` minimal loop run now receives one default-on,
@@ -59,6 +61,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SIGKILL` escalation. The `gui_stop_*` fixtures now spawn their waiter before
   writing the pid file, so a zero-delay stop no longer races the `INT` trap.
   (#1257)
+- A rebuilt model-facing refusal now also masks a secret-like argument key
+  that appears as a segment, or as a word inside a segment, of a JSON Pointer
+  path (for example an unregistered `sk-` or `AIza` style key), not only a
+  whole whitespace-delimited token. Without a send scope, the stored refusal
+  body is reused only while scrubbing leaves every violation path unchanged, so
+  a refusal whose paths contain a home directory is now rebuilt. Event names,
+  fields and stored diagnostics are unchanged. (#1271)
 
 ### Changed
 
@@ -73,6 +82,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `gui-dashboard` CI job runs the GUI tests
   (`--test gui_server --bin gui_server`) through `cargo nextest` with
   `--no-fail-fast`, matching the rest of the suite; retries stay `0`. (#1257)
+- Contributor tooling: library tests that wrote process environment variables
+  now run in dedicated child processes, with the values passed to the child only
+  and the parent environment checked to stay unchanged. The shared in-process
+  environment lock and its direct `set_var`/`remove_var` calls in those tests
+  are gone, and the environment-write guardrail limits only went down
+  (`src/bounded_process.rs` 7 to 0, `src/tools/profile_tools/effects.rs` 57 to
+  55, `src/tools/profile_tools/isolation.rs` 2 to 0). Product code is
+  unchanged. (#1046)
+- Maintainer documentation: `docs/dev` now defines the sections (properties,
+  hostile inputs and unusual conditions, compatibility) that a security,
+  confinement or harness-safety Issue needs before dispatch (#1273), and a
+  record of what the worker permission deny settings do and do not stop is
+  kept for the team (#1279). Product behavior is unchanged.
 
 ## [0.1.10] - 2026-12-06
 

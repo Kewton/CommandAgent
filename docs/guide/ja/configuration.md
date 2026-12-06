@@ -593,6 +593,13 @@ request（各 turn、tool 呼び出し後の turn、空応答の fresh retry、n
   終わったことしか示さず、guard は作業が正しいことの証拠ではありません。差し戻しで、変数が off のときより
   既存の予算を多く使うことがあります。案内が正答を増やすかどうかは未測定です。
 
+この変数とは別に、既定で有効な案内が 1 つあります（この変数では切り替えられません）。completion contract のない
+generic の direct run で、残りの呼出しが現在の回を含めて 3 回以下になり、workspace にすでに実際の編集があるとき、
+その request に短い締めの案内を 1 回だけ付けます。案内だけで、誠実な final を保留せず、停止を強制せず、どの gate も
+緩めません。この変数が未設定・空文字・`off` の run では、上のとおり案内が付きます。`once` が有効なときは新しい案内は
+出ないので、1 つの run に両方が付くことはありません。案内が実際に送られた request では、`post_edit_low_budget_wrap_up`
+event が 1 回記録されます。
+
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` は、OpenAI 互換 server に推論の強さを指定する宣言です。
 provider の client を作るときにプロセス環境だけから読みます（`ANVIL_*` の旧名はなく、設定ファイルや
 `.env` からは読みません）。その client の clone・worker・通信の再試行は同じ値を送ります。CLI flag はありません。
