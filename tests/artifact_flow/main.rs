@@ -2,6 +2,7 @@ mod checked_mutation_response_flow;
 mod direct_common_system_guidance;
 mod issue1013_output_goldens;
 mod issue_interrupt_closes_provider_socket;
+mod low_budget_wrap_up;
 mod missing_read_inspection;
 mod missing_read_limits;
 mod missing_read_recovery;

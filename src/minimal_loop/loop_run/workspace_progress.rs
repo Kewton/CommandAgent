@@ -82,6 +82,25 @@ impl WorkspaceProgress {
         end != *start
     }
 
+    /// Issue #1265: whether the workspace holds live edits right now. A Git
+    /// workspace with a bounded start snapshot compares against it, so an edit
+    /// that was reverted (with `Write`, `Edit`, or `Bash`) no longer counts and
+    /// a `Bash`-only edit does. Without such a snapshot the run's own
+    /// successful `Write`/`Edit` is the only evidence, so a reverted edit still
+    /// counts and a `Bash`-only edit does not.
+    ///
+    /// Boundaries: in a Git workspace, edits only to `.gitignore`d files or
+    /// [`EXCLUDED_COMPONENTS`], edits committed or stashed with `git` in
+    /// `Bash`, and same-length edits past the first 64 KiB of a pre-existing
+    /// dirty file are not visible here. A failed or rejected `Write`/`Edit`
+    /// never counts, because it never reaches `note_successful_write`.
+    pub(crate) fn has_live_edits(&self, root: &Path) -> bool {
+        let Some(start) = &self.start else {
+            return self.wrote;
+        };
+        snapshot(root).map_or(self.wrote, |now| now != *start)
+    }
+
     pub(crate) fn exhaustion_reason(&self, root: &Path) -> &'static str {
         if self.has_progress(root) {
             WORKSPACE_PROGRESS_EXHAUSTED_REASON
@@ -567,5 +586,117 @@ mod tests {
             }),
             Some(PressureTerminalReason::ReadOnlyLoop)
         );
+    }
+
+    // Issue #1265: live-edit detection for the low-budget wrap-up notice.
+
+    #[test]
+    fn live_edits_ignore_untouched_preexisting_dirty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+        fs::write(root.join("untracked.txt"), "untracked before\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        assert!(!progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_follow_a_write_and_a_revert_in_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let mut progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("notes.txt"), "written by the run\n").unwrap();
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(&root));
+
+        // The same edit reverted: the Git snapshot is back to the start, so the
+        // notice must not fire even though `note_successful_write` ran.
+        fs::remove_file(root.join("notes.txt")).unwrap();
+        assert!(!progress.has_live_edits(&root));
+        assert!(progress.has_progress(&root), "step 2 keeps its rule");
+    }
+
+    #[test]
+    fn live_edits_count_a_reverted_edit_back_to_the_committed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let mut progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(&root));
+
+        fs::write(root.join("tracked.txt"), "before\n").unwrap();
+        assert!(!progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_count_a_bash_only_edit_in_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("script.sh"), "echo changed\n").unwrap();
+        assert!(progress.has_live_edits(&root));
+        assert!(!progress.wrote, "no Write/Edit reached the tracker");
+    }
+
+    #[test]
+    fn live_edits_ignore_excluded_and_gitignored_entries_in_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        commit_all(&root, "ignore");
+
+        let progress = WorkspaceProgress::start(&root);
+        for component in EXCLUDED_COMPONENTS {
+            let nested = root.join(component).join("state");
+            fs::create_dir_all(nested.parent().unwrap()).unwrap();
+            fs::write(nested, "state\n").unwrap();
+        }
+        fs::write(root.join("ignored.txt"), "ignored by git\n").unwrap();
+        assert!(!progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_fall_back_to_wrote_outside_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut progress = WorkspaceProgress::start(dir.path());
+        fs::write(dir.path().join("notes.txt"), "bash only\n").unwrap();
+        assert!(!progress.has_live_edits(dir.path()));
+
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(dir.path()));
+    }
+
+    #[test]
+    fn live_edits_fall_back_to_wrote_when_the_snapshot_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join(".git"), "not a git directory\n").unwrap();
+        let mut progress = WorkspaceProgress::start(&root);
+        assert!(!progress.has_live_edits(&root));
+        progress.note_successful_write();
+        assert!(progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn live_edits_are_false_when_the_entry_cap_hides_the_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        for index in 0..=MAX_PROGRESS_ENTRIES {
+            fs::write(root.join(format!("flood-{index}.txt")), "x").unwrap();
+        }
+        assert!(!progress.has_live_edits(&root));
     }
 }

@@ -110,6 +110,10 @@ pub(super) struct PostEditWrapUp {
     failures: usize,
     classification: Option<FailureClass>,
     delivered: bool,
+    /// Issue #1265: the nudge text is in this turn's `pending_feedback`, so the
+    /// stop-time wrap-up must not also fire on the request built from it. It is
+    /// consumed at the start of every iteration, so it can never stay stale.
+    queued_for_next_request: bool,
 }
 
 impl PostEditWrapUp {
@@ -145,6 +149,7 @@ impl PostEditWrapUp {
             return None;
         }
         self.delivered = true;
+        self.queued_for_next_request = true;
         let classification = self.classification.unwrap_or(FailureClass::CodeFailure);
         eval_events::emit(
             events_path,
@@ -155,6 +160,13 @@ impl PostEditWrapUp {
             }),
         );
         Some(classification.guidance())
+    }
+
+    /// Issue #1265: consume whether this turn's feedback carries the nudge.
+    /// Called once at the start of every iteration, so a nudge queued on an
+    /// earlier turn can never suppress a later low-budget notice.
+    pub(super) fn take_queued_for_request(&mut self) -> bool {
+        std::mem::take(&mut self.queued_for_next_request)
     }
 }
 
@@ -283,5 +295,32 @@ summary: assertion\nstdout:\n\nstderr:\nAssertionError: 1 != 2\n";
     fn guidance_message_keeps_the_shared_note() {
         let message = guidance_message(FailureClass::CodeFailure.guidance());
         assert!(message.contains(SHARED_NOTE));
+    }
+
+    #[test]
+    fn the_nudge_is_queued_once_for_the_next_request() {
+        let mut tracker = PostEditWrapUp::default();
+        tracker.note_successful_write();
+        for _ in 0..POST_EDIT_BASH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(failed(&mut tracker, ENV_ERROR), None);
+        }
+        assert!(!tracker.take_queued_for_request());
+        assert!(failed(&mut tracker, ENV_ERROR).is_some());
+        assert!(tracker.take_queued_for_request());
+        assert!(!tracker.take_queued_for_request());
+    }
+
+    #[test]
+    fn a_write_after_the_nudge_in_the_same_batch_keeps_the_queued_flag() {
+        let mut tracker = PostEditWrapUp::default();
+        tracker.note_successful_write();
+        for _ in 0..POST_EDIT_BASH_FAILURE_THRESHOLD - 1 {
+            assert_eq!(failed(&mut tracker, CODE_ERROR), None);
+        }
+        assert!(failed(&mut tracker, CODE_ERROR).is_some());
+        // The same batch may still contain a later successful edit; the text
+        // already queued for the next request does not go away.
+        tracker.note_successful_write();
+        assert!(tracker.take_queued_for_request());
     }
 }

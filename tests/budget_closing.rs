@@ -653,8 +653,9 @@ fn assert_off_matches_base(row: &Value) {
     let id = row["id"].as_str().unwrap();
     assert_eq!(row["base"]["source"], "c141d740", "{id}");
     for setting in [None, Some(""), Some("off")] {
-        let trace = run(row, setting);
+        let mut trace = run(row, setting);
         assert_size_estimates_reported(&trace);
+        strip_wrap_up(row, &mut trace);
         assert_eq!(trace.base_summary(), row["base"], "{id} {setting:?}");
         assert!(trace.closing_events().is_empty(), "{id} {setting:?}");
         assert!(trace.requests_with(NOTICE_MARKER).is_empty(), "{id}");
@@ -700,7 +701,8 @@ fn run_once(row: &Value) -> Trace {
     }
     // Every event before the notice is, payload for payload, what the same
     // script records with the variable off (pinned to the base above).
-    let off = run(row, None);
+    let mut off = run(row, None);
+    strip_wrap_up(row, &mut off);
     assert_eq!(off.event_digest(), row["base"]["event_digest"], "{id}");
     let before = trace
         .events
@@ -787,7 +789,8 @@ fn assert_accepted(id: &str) -> Trace {
     assert_eq!(accepted["unresolved_write_failures"], 0, "{id}");
     assert_eq!(accepted["guard_reason"], "no_unresolved_failure", "{id}");
     // Without an unresolved failure every other event keeps its payload.
-    let off = run(&row, None);
+    let mut off = run(&row, None);
+    strip_wrap_up(&row, &mut off);
     assert_eq!(
         trace.normalized_events_without(Some(EVENT)),
         off.normalized_events_without(None),
@@ -902,7 +905,8 @@ fn a_limit_of_three_never_sends_the_notice() {
 #[test]
 fn the_notice_follows_existing_feedback_and_keeps_it() {
     let row = row("pending-feedback-then-notice");
-    let off = run(&row, None);
+    let mut off = run(&row, None);
+    strip_wrap_up(&row, &mut off);
     let trace = run_once(&row);
     let index = notice_request(&row) - 1;
     let sent = &trace.requests[index];
@@ -935,7 +939,8 @@ fn the_notice_follows_existing_feedback_and_keeps_it() {
 fn a_fresh_session_retry_on_the_notice_request_carries_only_the_prompt_and_notice() {
     for id in ["fresh-retry-native", "fresh-retry-xml"] {
         let row = row(id);
-        let off = run(&row, None);
+        let mut off = run(&row, None);
+        strip_wrap_up(&row, &mut off);
         let trace = run_once(&row);
         let index = notice_request(&row) - 1;
         // Request four is the fresh retry after three empty replies.
@@ -1298,4 +1303,300 @@ fn a_post_write_read_completion_without_a_failure_still_completes() {
             .iter()
             .any(|event| event["reason"] == "post_write_read_confirmation_completed")
     );
+}
+
+// Issue #1265: the default-on low-budget wrap-up notice.
+
+const WRAP_UP_EVENT: &str = "post_edit_low_budget_wrap_up";
+const WRAP_UP_LEAD: &str = "including this one, and the workspace already has edits.";
+const WRAP_UP_NOTICE_3: &str = "3 model calls remain, including this one, and the workspace already has edits. Do not start new refactors or exploratory loops. If a minimal fix or one concise verification is still needed, do it within these calls, then conclude with a summary of the edits and the verification results you observed. If work is unfinished or unverified (for example, when the host does not have a tool or module), say so honestly; never claim a check passed unless it ran and succeeded. The active completion and verification gates still apply.";
+const WRAP_UP_NOTICE_2: &str = "2 model calls remain, including this one, and the workspace already has edits. Do not start new refactors or exploratory loops. If a minimal fix or one concise verification is still needed, do it within these calls, then conclude with a summary of the edits and the verification results you observed. If work is unfinished or unverified (for example, when the host does not have a tool or module), say so honestly; never claim a check passed unless it ran and succeeded. The active completion and verification gates still apply.";
+const WRAP_UP_NOTICE_1: &str = "1 model call remains, including this one, and the workspace already has edits. Do not start new refactors or exploratory loops. If a minimal fix or one concise verification is still needed, do it within these calls, then conclude with a summary of the edits and the verification results you observed. If work is unfinished or unverified (for example, when the host does not have a tool or module), say so honestly; never claim a check passed unless it ran and succeeded. The active completion and verification gates still apply.";
+
+fn wrap_up_notice(remaining_calls: usize) -> &'static str {
+    match remaining_calls {
+        3 => WRAP_UP_NOTICE_3,
+        2 => WRAP_UP_NOTICE_2,
+        1 => WRAP_UP_NOTICE_1,
+        other => panic!("unexpected remaining_calls {other}"),
+    }
+}
+
+/// One row that receives the default-on Issue #1265 notice in an `off` run:
+/// the 1-based request that carries it, the remaining-call count it states, and
+/// whether it is appended to earlier feedback instead of standing alone.
+#[derive(Debug, Clone, Copy)]
+struct WrapUpRow {
+    id: &'static str,
+    request: usize,
+    remaining_calls: usize,
+    appended: bool,
+}
+
+const WRAP_UP_ROWS: [WrapUpRow; 22] = [
+    WrapUpRow {
+        id: "accept-after-same-check",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "unrelated-bash-success",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "write-without-rerun",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "other-path-write",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "failure-before-notice",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "read-and-self-report",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "other-anchor-edit",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "two-failed-edits-one-resolved",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "matching-edit-resolves",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "consecutive-finals",
+        request: 5,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "default-budget-tool-turns",
+        request: 13,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "pending-feedback-then-notice",
+        request: 3,
+        remaining_calls: 3,
+        appended: true,
+    },
+    WrapUpRow {
+        id: "fresh-retry-native",
+        request: 5,
+        remaining_calls: 2,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "fresh-retry-xml",
+        request: 5,
+        remaining_calls: 2,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "gate-missing-required-path",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "gate-missing-import",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "with-review-tail-skip",
+        request: 5,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "policy-rejected-bash",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "unchanged-write-after-ambiguous-edit",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "hidden-path-bash-rejected",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "post-write-read-after-failed-write",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+    WrapUpRow {
+        id: "post-write-read-accepted",
+        request: 3,
+        remaining_calls: 3,
+        appended: false,
+    },
+];
+
+fn wrap_up_row(id: &str) -> Option<WrapUpRow> {
+    WRAP_UP_ROWS.iter().copied().find(|row| row.id == id)
+}
+
+fn wrap_up_occurrences(text: &str) -> usize {
+    text.matches(WRAP_UP_LEAD).count()
+}
+
+/// Issue #1265: verify the exact notice (and its event) on the one request the
+/// allowlist names, then strip both so the caller can compare the rest of the
+/// run against the unchanged recorded base. Rows outside the allowlist must
+/// carry neither.
+fn strip_wrap_up(row: &Value, trace: &mut Trace) {
+    let id = row["id"].as_str().unwrap();
+    let total: usize = trace
+        .requests
+        .iter()
+        .flatten()
+        .map(|message| wrap_up_occurrences(&message.content))
+        .sum();
+    let events: Vec<usize> = trace
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["event"] == WRAP_UP_EVENT)
+        .map(|(index, _)| index)
+        .collect();
+    let Some(expected) = wrap_up_row(id) else {
+        assert_eq!(total, 0, "{id}: unexpected #1265 notice");
+        assert!(events.is_empty(), "{id}: unexpected #1265 event");
+        return;
+    };
+    assert_eq!(total, 1, "{id}: the #1265 notice must appear exactly once");
+    assert_eq!(events.len(), 1, "{id}: one #1265 event: {events:?}");
+    let event_index = events[0];
+    let event = trace.events[event_index].clone();
+    assert_eq!(event["event"], WRAP_UP_EVENT, "{id}");
+    assert_eq!(event["prompt_version"], 1, "{id}");
+    assert_eq!(event["iteration"], expected.request as u64, "{id}");
+    assert_eq!(
+        event["iteration_limit"],
+        iteration_limit(row) as u64,
+        "{id}"
+    );
+    assert_eq!(
+        event["remaining_calls"], expected.remaining_calls as u64,
+        "{id}"
+    );
+    let mut keys = event
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    keys.sort();
+    let mut expected_keys = [
+        "event",
+        "schema_version",
+        "prompt_version",
+        "iteration",
+        "iteration_limit",
+        "remaining_calls",
+    ]
+    .iter()
+    .map(|key| key.to_string())
+    .collect::<Vec<_>>();
+    expected_keys.sort();
+    assert_eq!(keys, expected_keys, "{id}: {event}");
+    // The event is written right after the provider turn of the request that
+    // carried the notice.
+    let durations_before = trace.events[..event_index]
+        .iter()
+        .filter(|event| event["event"] == "provider_turn_duration")
+        .count();
+    assert_eq!(durations_before, expected.request, "{id}");
+    assert_eq!(
+        trace.events[event_index - 1]["event"],
+        "provider_turn_duration",
+        "{id}"
+    );
+    trace.events.remove(event_index);
+    // Strip the notice from the last message of the listed request only.
+    let messages = trace
+        .requests
+        .get_mut(expected.request - 1)
+        .unwrap_or_else(|| panic!("{id}: request {} is missing", expected.request));
+    let last = messages
+        .last_mut()
+        .unwrap_or_else(|| panic!("{id}: request {} is empty", expected.request));
+    assert_eq!(last.role, "user", "{id}");
+    let notice = wrap_up_notice(expected.remaining_calls);
+    if expected.appended {
+        let suffix = format!("\n\n{notice}");
+        assert!(
+            last.content.ends_with(&suffix),
+            "{id}: the notice must be appended: {}",
+            last.content
+        );
+        last.content.truncate(last.content.len() - suffix.len());
+    } else {
+        assert_eq!(last.content, notice, "{id}");
+        messages.pop();
+    }
+    let remaining: usize = trace
+        .requests
+        .iter()
+        .flatten()
+        .map(|message| wrap_up_occurrences(&message.content))
+        .sum();
+    assert_eq!(remaining, 0, "{id}: the notice was not fully stripped");
+}
+
+/// All 30 `once` rows keep Issue #957's opt-in notice alone: the default-on
+/// Issue #1265 notice and its event never appear.
+#[test]
+fn the_new_notice_never_appears_together_with_budget_closing() {
+    for row in rows() {
+        let id = row["id"].as_str().unwrap();
+        let trace = run(&row, Some("once"));
+        assert!(
+            trace.requests_with(WRAP_UP_LEAD).is_empty(),
+            "{id}: #1265 notice with #957"
+        );
+        assert!(
+            !trace
+                .events
+                .iter()
+                .any(|event| event["event"] == WRAP_UP_EVENT),
+            "{id}: #1265 event with #957"
+        );
+    }
 }
