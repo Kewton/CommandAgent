@@ -66,6 +66,8 @@ mod error;
 mod implementation_completion;
 #[path = "loop_run/inspect_tool_policy.rs"]
 mod inspect_tool_policy;
+#[path = "loop_run/low_budget_wrap_up.rs"]
+mod low_budget_wrap_up;
 mod max_length_guard;
 mod output_limit_feedback;
 #[path = "loop_run/post_edit_wrap_up.rs"]
@@ -483,7 +485,7 @@ fn run_session_planned(
     // scope during config resolution; direct minimal-loop callers get it here.
     // A source refusal is propagated so the run refuses honestly.
     crate::config::install_run_secret_scope(config)?;
-    let (registry, _schema_tools) =
+    let (registry, _schema_tools, admission) =
         profile_tool_runtime::session_registry(config, &*client, &options)?;
     let mut native_tools_enabled = super::tool_protocol::native_tools_enabled(
         config.tool_protocol,
@@ -506,6 +508,15 @@ fn run_session_planned(
         &options,
         completion_contract.is_some(),
     )?;
+    // Issue #1265: default-on, guidance-only, and completely silent whenever
+    // the #957 closing notice is active.
+    let mut low_budget_wrap_up = low_budget_wrap_up::LowBudgetWrapUp::start(
+        config,
+        &options,
+        completion_contract.is_some(),
+        budget_closing.is_enabled(),
+        admission,
+    );
     plan.start(
         config,
         &options,
@@ -701,12 +712,25 @@ fn run_session_planned(
             Vec::new()
         };
         let empty_fresh_retry_active = empty_fresh_retry_pending;
+        // Issue #1265: consume the step-1 queue on every iteration, so a nudge
+        // from an earlier turn can never stay stale, and the low-budget notice
+        // can defer one turn without being marked delivered.
+        let step1_on_request = post_edit_wrap_up.take_queued_for_request()
+            && !empty_fresh_retry_active
+            && pending_feedback.is_some();
         let request_feedback = budget_closing.request_feedback(
             remaining_iterations,
             iteration_limit,
             pending_feedback
                 .as_deref()
                 .filter(|_| !empty_fresh_retry_active),
+        );
+        let request_feedback = low_budget_wrap_up.compose(
+            remaining_iterations,
+            iteration_limit,
+            request_feedback,
+            step1_on_request,
+            || workspace_progress.has_live_edits(&config.workspace_root),
         );
         let request_feedback = output_limit.compose(request_feedback);
         if empty_fresh_retry_active {
@@ -783,6 +807,7 @@ fn run_session_planned(
             remaining_iterations,
         );
         budget_closing.note_request(&request_messages);
+        low_budget_wrap_up.note_request(&request_messages);
         let label = format!("{} {}", client.label(), config.model);
         let call_scope = provider_call_scope_for_options(&options, pending_feedback.as_deref());
         let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
@@ -791,20 +816,32 @@ fn run_session_planned(
         let chat_outcome = {
             let mut guard = ui.before_model_call(&label);
             let (mut watch, shared) = output_limit.watch_shared(&mut *client);
-            let mut outcome = budget_closing.chat_with_cancel_and_stream(
-                &mut watch,
-                shared,
-                config,
-                provider_call::ProviderChatRequest {
-                    scope: call_scope,
-                    model: &config.model,
-                    messages: &request_messages,
-                    tools: &request_tools,
-                    native_tools_enabled,
-                },
-                || ui.interrupted(),
-                &mut |chunk| guard.push_assistant_chunk(chunk),
-            );
+            let request = provider_call::ProviderChatRequest {
+                scope: call_scope,
+                model: &config.model,
+                messages: &request_messages,
+                tools: &request_tools,
+                native_tools_enabled,
+            };
+            let mut outcome = if low_budget_wrap_up.enabled() {
+                low_budget_wrap_up.chat_with_cancel_and_stream(
+                    &mut watch,
+                    shared,
+                    config,
+                    request,
+                    || ui.interrupted(),
+                    &mut |chunk| guard.push_assistant_chunk(chunk),
+                )
+            } else {
+                budget_closing.chat_with_cancel_and_stream(
+                    &mut watch,
+                    shared,
+                    config,
+                    request,
+                    || ui.interrupted(),
+                    &mut |chunk| guard.push_assistant_chunk(chunk),
+                )
+            };
             if let Err(err) = guard.finish_assistant_stream()
                 && outcome.result.is_ok()
             {

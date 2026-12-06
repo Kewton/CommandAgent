@@ -1,0 +1,90 @@
+case_id = "post-edit-low-budget-wrap-up"
+source = "Issue #1265: synthetic scripted runs through the public minimal loop; when a few model calls remain and the workspace already has live edits, one guidance-only wrap-up notice states the exact remaining count. It never defers an honest final, never forces a stop, never turns budget exhaustion into a success, and never relaxes a gate; it stays silent with Issue #957, without edits, on reverted edits in Git, and outside its scope. These rows are behavioural expectations, not a base-commit pin: the notice did not exist before this Issue."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"kind\": \"synthetic\"",
+  "\"id\": \"threshold-fires-once-with-edits\"",
+  "\"id\": \"bash-only-edit-in-git\"",
+  "\"id\": \"late-first-edit-at-remaining-two\"",
+  "\"id\": \"late-first-edit-at-remaining-one\"",
+  "\"id\": \"zero-edit-silence\"",
+  "\"id\": \"reverted-write-in-git-silence\"",
+  "\"id\": \"failed-writes-silence\"",
+  "\"id\": \"preexisting-dirty-silence\"",
+  "\"id\": \"cache-only-silence\"",
+  "\"id\": \"limit-three-silence\"",
+  "\"id\": \"budget-closing-once-silence\"",
+  "\"id\": \"step-1-deferral\"",
+  "\"id\": \"honest-missing-environment-after-failed-bash\"",
+  "\"id\": \"earlier-step1-nudge\"",
+  "\"id\": \"exhaustion-keeps-workspace-progress-nonzero\"",
+  "\"id\": \"dangerous-cap-after-notice\"",
+  "\"id\": \"required-path-gate-after-notice\"",
+  "\"id\": \"compaction-on-notice-turn\"",
+  "\"id\": \"output-limit-on-notice-turn\"",
+  "\"id\": \"cancel-before-notice-request\"",
+  "\"id\": \"interrupt-after-notice-dispatch\"",
+  "\"id\": \"contract-silence\"",
+  "\"id\": \"non-generic-silence\"",
+  "\"notices\": 1",
+  "\"notices\": 0",
+  "\"remaining_calls\": 3",
+  "\"remaining_calls\": 2",
+  "\"remaining_calls\": 1",
+  "\"step1_requests\": [8]",
+  "\"step1_requests\": [7]",
+  "\"COMMANDAGENT_BUDGET_CLOSING\"",
+  "\"output_limit_events\": 1",
+  "\"budget_closing_notices\": 1",
+  "\"error_contains\": \"budget_exhausted:workspace_progress_recorded\"",
+  "\"error_contains\": \"recoverable tool error repeated: dangerous_command\"",
+  "\"error_contains\": \"interrupted\""
+]
+
+[fixture_ordered]
+fixtures/events.jsonl = [
+  "\"id\": \"threshold-fires-once-with-edits\"",
+  "\"id\": \"bash-only-edit-in-git\"",
+  "\"id\": \"late-first-edit-at-remaining-two\"",
+  "\"id\": \"late-first-edit-at-remaining-one\"",
+  "\"id\": \"zero-edit-silence\"",
+  "\"id\": \"reverted-write-in-git-silence\"",
+  "\"id\": \"failed-writes-silence\"",
+  "\"id\": \"preexisting-dirty-silence\"",
+  "\"id\": \"cache-only-silence\"",
+  "\"id\": \"limit-three-silence\"",
+  "\"id\": \"budget-closing-once-silence\"",
+  "\"id\": \"step-1-deferral\"",
+  "\"id\": \"honest-missing-environment-after-failed-bash\"",
+  "\"id\": \"earlier-step1-nudge\"",
+  "\"id\": \"exhaustion-keeps-workspace-progress-nonzero\"",
+  "\"id\": \"dangerous-cap-after-notice\"",
+  "\"id\": \"required-path-gate-after-notice\"",
+  "\"id\": \"compaction-on-notice-turn\"",
+  "\"id\": \"output-limit-on-notice-turn\"",
+  "\"id\": \"cancel-before-notice-request\"",
+  "\"id\": \"interrupt-after-notice-dispatch\"",
+  "\"id\": \"contract-silence\"",
+  "\"id\": \"non-generic-silence\""
+]

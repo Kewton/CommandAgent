@@ -494,6 +494,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "policy_rejected_bash",
     "policy_sha256",
     "post_edit_bash_wrap_up",
+    "post_edit_low_budget_wrap_up",
     "preclosure_verifier_replacements_validated",
     "preset_step_converted",
     "preset_ultra_plan_used",
@@ -963,6 +964,59 @@ mod profile_tool_effect_tests {
         for word in WORDS {
             let text = format!("{word} {credential}");
             assert_eq!(catalog.scrub(&text), format!("{word} <redacted>"));
+        }
+    }
+}
+
+/// Issue #1265: the additive low-budget wrap-up event name.
+#[cfg(test)]
+mod low_budget_wrap_up_event_tests {
+    use super::{FIXED_IDENTIFIERS, collides_with_fixed_identifier, is_fixed_identifier};
+    use crate::sensitive_data::SecretCatalog;
+
+    const WORD: &str = "post_edit_low_budget_wrap_up";
+
+    #[test]
+    fn the_event_name_is_reserved_once_in_name_order() {
+        assert!(is_fixed_identifier(WORD));
+        assert_eq!(
+            FIXED_IDENTIFIERS
+                .iter()
+                .filter(|fixed| **fixed == WORD)
+                .count(),
+            1
+        );
+        let at = FIXED_IDENTIFIERS
+            .iter()
+            .position(|fixed| *fixed == WORD)
+            .unwrap();
+        assert!(
+            FIXED_IDENTIFIERS[at - 1] < WORD,
+            "{}",
+            FIXED_IDENTIFIERS[at - 1]
+        );
+        assert!(
+            WORD < FIXED_IDENTIFIERS[at + 1],
+            "{}",
+            FIXED_IDENTIFIERS[at + 1]
+        );
+    }
+
+    #[test]
+    fn a_credential_equal_to_the_event_name_or_a_fragment_is_refused_unnamed() {
+        for value in [
+            WORD,
+            "low_budget_wrap_up",
+            "post_edit_low_budget",
+            "edit_low_budget_wr",
+        ] {
+            assert!(collides_with_fixed_identifier(value), "{value}");
+            let mut catalog = SecretCatalog::new();
+            let error = catalog
+                .register_credential("DUMMY_API_KEY", value)
+                .unwrap_err();
+            assert!(!error.to_string().contains(value), "{error}");
+            assert!(!format!("{error:?}").contains(value), "{error:?}");
         }
     }
 }

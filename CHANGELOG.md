@@ -10,6 +10,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- A plain direct `generic` minimal loop run now receives one default-on,
+  guidance-only wrap-up notice when at most three model calls remain and the
+  workspace already has live edits. It states the exact remaining count, sends
+  the model to a minimal fix or one concise verification before concluding,
+  allows an honest unfinished or unverified report, forbids claiming an
+  unverified check passed, and reminds that the active gates still apply. It
+  never defers a final, never forces a stop, never turns budget exhaustion into
+  a success, and never relaxes a gate. It stays completely silent when
+  `COMMANDAGENT_BUDGET_CLOSING=once` is active, never shares a request with the
+  Issue #1242 step-1 nudge, and does not appear without live edits (reverted
+  `Write`/`Edit` edits in Git, untouched pre-existing dirty files, caches, and
+  rejected or outside-workspace writes do not count). Each dispatched notice
+  records one additive `post_edit_low_budget_wrap_up` event with fixed
+  identifiers and numbers only. (#1265)
 - The minimal loop now triggers context compaction from the provider's own
   reported input tokens (`prompt_tokens` / `prompt_eval_count`) instead of only
   from the visible character count. When a provider reports a count at or above
