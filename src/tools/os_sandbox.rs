@@ -742,6 +742,12 @@ static EVENTS_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Tell the sandbox where the run's events file is, so a later downgrade can
 /// re-emit `bash_sandbox_status` there (Issue #668). Pass `None` to clear it.
 pub fn set_events_path(path: Option<PathBuf>) {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::set_events_path");
+    set_events_path_unchecked(path);
+}
+
+fn set_events_path_unchecked(path: Option<PathBuf>) {
     *EVENTS_PATH.lock().expect("sandbox events path") = path;
 }
 
@@ -789,7 +795,9 @@ pub fn reset_for_test() {
     let mut installed = INSTALLED.lock().expect("sandbox state");
     *installed = None;
     drop(installed);
-    set_events_path(None);
+    // The reset is part of acquiring or dropping the guard: it must not ask the
+    // detector, which registers ownership only after this reset.
+    set_events_path_unchecked(None);
     #[cfg(target_os = "linux")]
     set_read_allow_limit_for_test(None);
 }
@@ -817,11 +825,14 @@ pub(crate) struct SandboxTestState {
 #[cfg(test)]
 impl SandboxTestState {
     pub(crate) fn acquire() -> Self {
+        // A second acquire on this thread would deadlock on the shared lock.
+        test_guard::assert_not_nested();
         let lock = SANDBOX_STATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // A previous test that unwound before its reset must not leak state.
         reset_for_test();
+        test_guard::register_owned();
         Self { _lock: lock }
     }
 }
@@ -829,6 +840,9 @@ impl SandboxTestState {
 #[cfg(test)]
 impl Drop for SandboxTestState {
     fn drop(&mut self) {
+        // Clear ownership first: the clear must happen even if a poisoned
+        // state lock makes the reset panic while this drop unwinds.
+        test_guard::unregister_owned();
         reset_for_test();
     }
 }
@@ -884,6 +898,8 @@ pub fn cleanup_guard() -> SandboxCleanupGuard {
 
 /// The status recorded at run start, if any.
 pub fn status() -> Option<SandboxStatus> {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::status");
     let installed = INSTALLED.lock().expect("sandbox state");
     installed.as_ref().map(|installed| {
         let read = read_isolation(installed.policy.as_ref());
@@ -907,6 +923,8 @@ pub fn is_applied() -> bool {
 
 /// The workspace the installed policy holds commands in, if one is installed.
 pub(crate) fn installed_workspace_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::installed_workspace_root");
     let installed = INSTALLED.lock().expect("sandbox state");
     installed
         .as_ref()?
@@ -918,6 +936,8 @@ pub(crate) fn installed_workspace_root() -> Option<PathBuf> {
 /// A copy of the policy commands of this run are held to, while the backend applies it. Read only:
 /// the installed state is not changed.
 pub(crate) fn applied_policy() -> Option<SandboxPolicy> {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::applied_policy");
     let installed = INSTALLED.lock().expect("sandbox state");
     let state = installed.as_ref()?;
     if !backend_applied(state.mode, &state.availability) {
@@ -945,6 +965,8 @@ pub fn startup_warning() -> Option<String> {
 /// installed but the backend is unavailable, returns `Err` so the caller fails
 /// the command instead of claiming isolation.
 pub fn wrap_command(command: Command) -> Result<Command, SandboxRefusal> {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::wrap_command");
     let (mode, availability) = {
         let installed = INSTALLED.lock().expect("sandbox state");
         match installed.as_ref() {
@@ -1095,6 +1117,8 @@ fn resolve_cache_paths(home: &Path) -> CachePaths {
     }
 }
 
+#[cfg(test)]
+mod test_guard;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1476,32 +1500,41 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let reader_released = std::sync::Arc::clone(&released);
         let reader = std::thread::spawn(move || {
-            let _state = reader_takes_guard.then(|| {
-                let step = match SANDBOX_STATE_TEST_LOCK.try_lock() {
-                    Err(std::sync::TryLockError::WouldBlock) => ReaderStep::WaitingForGuard,
-                    _ => ReaderStep::GuardFree,
-                };
-                tx.send(step).unwrap();
-                SandboxTestState::acquire()
-            });
-            let installed_root = installed_workspace_root();
-            let outcome = crate::tools::bash::run_structured(
-                "printf ok > output.txt",
-                &reader_root,
-                false,
-                ISSUE992_BOUND,
-                || false,
-            )
-            .unwrap();
-            let output = std::fs::read_to_string(reader_root.join("output.txt")).ok();
-            let writer_released = reader_released.load(Ordering::SeqCst);
-            tx.send(ReaderStep::Observed(ReaderObservation {
-                installed_root,
-                outcome,
-                output,
-                writer_released,
-            }))
-            .unwrap();
+            let read = || {
+                let _state = reader_takes_guard.then(|| {
+                    let step = match SANDBOX_STATE_TEST_LOCK.try_lock() {
+                        Err(std::sync::TryLockError::WouldBlock) => ReaderStep::WaitingForGuard,
+                        _ => ReaderStep::GuardFree,
+                    };
+                    tx.send(step).unwrap();
+                    SandboxTestState::acquire()
+                });
+                let installed_root = installed_workspace_root();
+                let outcome = crate::tools::bash::run_structured(
+                    "printf ok > output.txt",
+                    &reader_root,
+                    false,
+                    ISSUE992_BOUND,
+                    || false,
+                )
+                .unwrap();
+                let output = std::fs::read_to_string(reader_root.join("output.txt")).ok();
+                let writer_released = reader_released.load(Ordering::SeqCst);
+                tx.send(ReaderStep::Observed(ReaderObservation {
+                    installed_root,
+                    outcome,
+                    output,
+                    writer_released,
+                }))
+                .unwrap();
+            };
+            if reader_takes_guard {
+                read();
+            } else {
+                // Issue #1047: the negative control must observe the writer's
+                // policy on purpose; no other call site can pause the detector.
+                super::test_guard::without_ownership_check(read);
+            }
         });
 
         let first = rx
