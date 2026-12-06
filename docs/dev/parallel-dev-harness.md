@@ -202,6 +202,35 @@ Approval is always written, never implied: the PM's dispatch brief says
    gate while reviews found 19 leaks and breakages over three rounds, about
    eight hours of review and rework after a 1.5-hour implementation.
 
+   The three body sections an Issue of the class in team-operations section 2b
+   needs (security, confinement or harness-safety) are part of the same
+   concretization. The PM's concretization request goes to the reviewer of this
+   step, or to Antigravity under section 1a. Both are read-only, so the request
+   asks for drafts, and the PM writes them into the Issue body with the user's
+   approval (section 2: Issue edits belong to the user). The request says,
+   dropping nothing:
+
+   ```markdown
+   Draft the following three sections for the Issue body:
+
+   ## Properties
+   - [each invariant that must still hold after the change, checkable by a
+     test or a review]
+
+   ## Hostile inputs and unusual conditions
+   - [each hostile or malformed input, edge path or unusual condition, with its
+     expected safe result]
+
+   ## Compatibility
+   - [each existing behaviour, event name or payload field, and record field
+     that must keep working, with how the change keeps it]
+   ```
+
+   These sections add to the adversarial checks above and to the step 4a
+   review; they replace neither. The request changes neither the read-only
+   rules for the reviewer and Antigravity nor the user's authority over Issue
+   edits.
+
    Issue-writing rules for the planner:
    - It reads backticked paths anywhere in the body as candidates. Outside
      `## 対象ファイル`, write paths in full or without backticks, and do not
@@ -257,7 +286,16 @@ Approval is always written, never implied: the PM's dispatch brief says
    same conditions; otherwise the leader stops and reports. For large or risky
    plans the PM asks the reviewer for an independent review, or escalates to the
    user (section 2).
-4. **Dispatch (leader).** Run dispatch with `--auto-yes`,
+4. **Dispatch (leader).** Before dispatch, the leader checks every Issue of the
+   class in team-operations section 2b (security, confinement or harness-safety)
+   for its `## Properties`, `## Hostile inputs and unusual conditions` and
+   `## Compatibility` sections. A section that has only a heading with no
+   content, or that still holds the concretization template's placeholders,
+   counts as missing. Report an Issue that lacks any of them to the PM, naming
+   the missing sections, and do not dispatch it; ordinary Issues are not
+   checked for these sections and are not made heavier. This check adds to the
+   dispatch conditions, and to a Fast Track Issue's eligibility, without
+   replacing either. Then run dispatch with `--auto-yes`,
    `--worker-method cmate-worker-development`, `--cli <launcher>` (section 6a),
    and `--wait-timeout 700`. Worker turns often run longer than that: when the
    wait window expires, do not resend; wait for each worker to go idle with one
@@ -545,6 +583,11 @@ to the PM, who moves it back.
   `.agents/skills/`, or `.commandmate/`.
 - It has no open design question: the PM and the leader can name every fix
   location from the Issue body alone.
+
+An Issue of the class in team-operations section 2b (security, confinement or
+harness-safety) also needs the step 4 check of that section's three body
+sections on this lane. That check adds a condition; it does not relax any
+condition above.
 
 Permitted skips:
 
