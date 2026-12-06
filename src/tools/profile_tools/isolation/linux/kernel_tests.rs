@@ -401,6 +401,9 @@ mod tests {
     const DUMMY_ARGUMENT: &str = "dummy-982-argument";
     const DUMMY_ENV: &str = "DUMMY_982_ENV";
     const DUMMY_VALUE: &str = "dummy-982-not-a-secret";
+    /// The line the dummy prints after its `exec` and before it waits, so that a reader of its
+    /// `/proc` area starts only once the executed image is there (Issue #1280).
+    const DUMMY_READY: &str = "dummy-982-ready";
 
     fn say(name: &str, answer: &str) {
         println!("{RAW_PREFIX}{name}={answer}");
@@ -1198,13 +1201,27 @@ mod tests {
             let address = UnixAddress::from_abstract_name(abstract_name.as_bytes()).unwrap();
             let abstract_socket = std::os::unix::net::UnixListener::bind_addr(&address).unwrap();
             abstract_socket.set_nonblocking(true).unwrap();
-            let dummy = std::process::Command::new("/bin/bash")
-                .args(["-c", "IFS= read -r _", DUMMY_ARGUMENT])
+            let mut dummy = std::process::Command::new("/bin/bash")
+                .arg("-c")
+                .arg(format!("printf '%s\\n' '{DUMMY_READY}'; IFS= read -r _"))
+                .arg(DUMMY_ARGUMENT)
                 .env_clear()
                 .env(DUMMY_ENV, DUMMY_VALUE)
                 .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
+            {
+                use std::io::BufRead as _;
+                let mut ready = std::io::BufReader::new(dummy.stdout.take().unwrap());
+                let mut line = String::new();
+                let read = ready.read_line(&mut line).unwrap();
+                if read == 0 || line.trim_end() != DUMMY_READY {
+                    let _ = dummy.kill();
+                    let _ = dummy.wait();
+                    panic!("the dummy did not say it was ready: {line:?} ({read} bytes read)");
+                }
+            }
             let (secret, visible) = (stage.outside.join("secret"), stage.links.join("visible"));
             let existing = stage.bound.join("existing");
             for (path, text) in [
@@ -1944,7 +1961,8 @@ mod tests {
     }
 
     /// Invariant 8 and #981's requirement 5 on Linux (Q1): a dummy process's arguments and
-    /// environment are readable outside and not there inside, because no `/proc` is.
+    /// environment are readable outside and not there inside, because no `/proc` is. The dummy
+    /// says it finished its `exec` before the outside control reads it (Issue #1280).
     #[test]
     fn another_processs_arguments_and_environment_are_not_there() {
         let scene = Scene::new("proc");
