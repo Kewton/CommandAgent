@@ -87,6 +87,25 @@ impl TrialProcesses {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
+            // A delegated CLI must receive the stop `SIGINT` even when this
+            // process inherited `SIGINT = SIG_IGN` from a non-interactive
+            // parent (a daemon, a CI harness, or a shell background job).
+            // POSIX preserves an ignored disposition across `execve`, and a
+            // non-interactive `sh` silently refuses `trap ... INT` when SIGINT
+            // is ignored on entry, so every graceful stop would stall for the
+            // 2s grace period and escalate to `SIGKILL`. Reset it to the
+            // default in the child before `exec`.
+            //
+            // SAFETY: `pre_exec` runs between `fork` and `exec`; the closure
+            // only calls `signal(2)`, which POSIX lists as async-signal-safe,
+            // and never allocates or touches shared state. Restoring the
+            // default disposition cannot change the parent's signal handling.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
         }
     }
 

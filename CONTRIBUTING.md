@@ -70,6 +70,22 @@ per-test timeout stops a hung test. `scripts/ci.sh` uses the `ci` profile and
 checks the JUnit report it writes, so a required target that stops being built
 or run fails the job.
 
+The GUI server tests read the static export under `gui/out` and fail honestly
+with HTTP 404 when it is missing, so build it first:
+
+```bash
+cd gui && npm ci --include=dev && GUI_BASE_PATH=/ npm run build
+```
+
+Then run both GUI test targets. Plain `cargo test` stays the default and needs
+nothing extra; CI and the same local checks use nextest with `--no-fail-fast`
+so one early failure does not hide the remaining tests:
+
+```bash
+cargo test --features gui --test gui_server --bin gui_server
+cargo nextest run --features gui --profile ci --no-fail-fast --test gui_server --bin gui_server
+```
+
 The terminal PTY suite is opt-in because it needs a real pseudo-terminal. Its
 tests remain `#[ignore]` so ordinary `cargo test` runs stay portable; use both
 the environment gate and libtest's ignored-test flag:

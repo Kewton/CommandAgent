@@ -1888,10 +1888,12 @@ fn gui_stop_is_generation_bound_idempotent_and_records_cli_interruption() {
         &cli,
         r#"#!/bin/sh
 if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
-trap 'sleep 0.5; printf "%s\n" "{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; exit 130' INT
+trap 'sleep 0.5; printf "%s\n" "{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
 printf '%s\n' '{"event":"tui_command_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
-printf '%s\n' "$$" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
-tail -f /dev/null
+tail -f /dev/null &
+child=$!
+printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
+wait "$child"
 "#,
     )
     .unwrap();
@@ -2000,6 +2002,79 @@ tail -f /dev/null
     server.stop();
 }
 
+/// Issue #1257: a `gui_server` started with `SIGINT` ignored (daemon, CI
+/// harness, shell background job) must still stop the delegated CLI
+/// gracefully. `prepare_command` resets the inherited SIG_IGN to `SIG_DFL`
+/// before `exec`, so the delegated `INT` trap runs and the stop records
+/// `exit_code: 130` with `forced: false` and `cli_terminal_observed: true`.
+/// Only the started `gui_server` child ignores `SIGINT`; this test process
+/// keeps its own disposition.
+#[cfg(unix)]
+#[test]
+fn gui_stop_resets_inherited_ignored_sigint_for_the_delegated_cli() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("inherited-ignored-sigint-commandagent");
+    write_executable_script(
+        &cli,
+        r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+trap 'printf "%s\n" "{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+printf '%s\n' '{"event":"tui_command_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
+tail -f /dev/null &
+child=$!
+printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
+wait "$child"
+"#,
+    );
+    let mut server = Server::start_with_ignored_sigint(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap();
+    let generation = created["process_generation"].as_str().unwrap();
+    let run_root = runs_dir(&workspace).join(id);
+    let clock = gui_wait::SystemClock::new();
+    gui_wait::wait_for_descendant_pid(
+        &clock,
+        &run_root.join("descendant.pid"),
+        "the delegated CLI pid",
+        gui_wait::DESCENDANT_READY_TIMEOUT,
+    );
+
+    let accepted = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(accepted.status, 202, "{}", accepted.body);
+    let events = gui_wait::wait_for_stop_evidence(
+        &clock,
+        &run_root.join("events.jsonl"),
+        id,
+        generation,
+        gui_wait::STOP_EVIDENCE_TIMEOUT,
+    )
+    .events_log;
+    let parsed = parse_json_lines(&events);
+    let cli_stop = parsed
+        .iter()
+        .find(|event| event["event"] == "tui_command_stop")
+        .expect("the delegated CLI never recorded its interrupted trap");
+    assert_eq!(cli_stop["status"], "interrupted");
+    assert_eq!(cli_stop["ok"], false);
+    let server_stop = parsed
+        .iter()
+        .find(|event| event["event"] == "gui_trial_stop_completed")
+        .expect("no gui_trial_stop_completed event");
+    assert_eq!(server_stop["forced"], false);
+    assert_eq!(server_stop["cli_terminal_observed"], true);
+    assert_eq!(server_stop["exit_code"], 130);
+    assert_eq!(server_stop["process_tree_gone"], true);
+    assert_process_group_absent(server_stop["process_group"].as_i64().unwrap() as i32);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    server.stop();
+}
+
 #[cfg(unix)]
 #[test]
 fn gui_stop_force_kills_the_exact_process_group_without_false_success() {
@@ -2093,9 +2168,11 @@ fn gui_stop_targets_the_confirmed_directive_process_generation() {
 if [ "${{1-}}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
 case " $* " in
   *" --run-ultra-plan "*)
-    trap 'printf "%s\n" "{{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}}" >> "$COMMANDAGENT_EVAL_EVENTS"; exit 130' INT
-    printf '%s\n' "$$" > "${{COMMANDAGENT_EVAL_EVENTS%/*}}/continuation.pid"
-    tail -f /dev/null
+    trap 'printf "%s\n" "{{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+    tail -f /dev/null &
+    child=$!
+    printf '%s\n' "$child" > "${{COMMANDAGENT_EVAL_EVENTS%/*}}/continuation.pid"
+    wait "$child"
     ;;
   *) printf '%s' '{}' > "$COMMANDAGENT_EVAL_EVENTS" ;;
 esac
@@ -5663,6 +5740,46 @@ impl Server {
         extension_root: Option<&std::path::Path>,
         environment: &[(&str, &str)],
     ) -> Self {
+        Self::start_with_repository_root_and_env_and_sigint(
+            workspace,
+            cli,
+            authenticated,
+            repository_root,
+            static_export,
+            extension_root,
+            environment,
+            false,
+        )
+    }
+
+    /// Start `gui_server` with `SIGINT` ignored in that child process only, as
+    /// a daemon, CI harness, or shell background job would. The ignored
+    /// disposition must not reach the delegated CLI.
+    fn start_with_ignored_sigint(workspace: &std::path::Path, cli: &std::path::Path) -> Self {
+        let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gui/out");
+        Self::start_with_repository_root_and_env_and_sigint(
+            Some(workspace),
+            cli,
+            true,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            StaticExport::new(&static_root, "/"),
+            None,
+            &[],
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "test server wiring")]
+    fn start_with_repository_root_and_env_and_sigint(
+        workspace: Option<&std::path::Path>,
+        cli: &std::path::Path,
+        authenticated: bool,
+        repository_root: &std::path::Path,
+        static_export: StaticExport<'_>,
+        extension_root: Option<&std::path::Path>,
+        environment: &[(&str, &str)],
+        ignore_sigint: bool,
+    ) -> Self {
         let StaticExport {
             root,
             base_path,
@@ -5697,6 +5814,18 @@ impl Server {
                 .env("GUI_TRIAL_TOKEN", TEST_TRIAL_TOKEN);
         } else {
             command.env_remove("GUI_TRIAL_TOKEN");
+        }
+        if ignore_sigint {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `pre_exec` runs between `fork` and `exec`; the closure
+            // only calls `signal(2)`, which POSIX lists as async-signal-safe,
+            // and changes only this child's disposition before it execs.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
         }
         let mut child = command.spawn().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -6051,18 +6180,20 @@ fn session_spec() -> serde_json::Value {
     })
 }
 
-#[cfg(unix)]
-fn write_terminal_cli(path: &std::path::Path) {
+fn write_executable_script(path: &std::path::Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::write(
-        path,
-        "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"assurance_level\":\"none\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
+    std::fs::write(path, script).unwrap();
     let mut permissions = std::fs::metadata(path).unwrap().permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(path, permissions).unwrap();
+}
+
+fn write_terminal_cli(path: &std::path::Path) {
+    write_executable_script(
+        path,
+        "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"assurance_level\":\"none\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+    );
 }
 
 #[cfg(unix)]
