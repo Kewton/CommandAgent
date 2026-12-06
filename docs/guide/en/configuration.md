@@ -696,6 +696,16 @@ effect.
   make a run use more of its existing budget than with the variable off.
   Whether the notice improves correctness is unmeasured.
 
+A separate, always-on notice is not controlled by this variable. In a plain
+direct `generic` run without a completion contract, when at most three calls
+remain (counting the current one) and the workspace already has live edits, the
+loop adds one short wrap-up notice to that request. It is guidance only: it
+never defers an honest final answer, never forces a stop, and relaxes no gate.
+With the variable unset, empty, or `off` the run still receives it as described;
+when `once` is active the new notice stays silent, so a run never gets both.
+The `post_edit_low_budget_wrap_up` event records it once when the request was
+sent.
+
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` declares how hard an
 OpenAI-compatible server should reason. It is read from the process environment
 only (no `ANVIL_*` legacy name, no config file, no `.env`) when a provider
