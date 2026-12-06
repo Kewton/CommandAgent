@@ -52,6 +52,19 @@ pub const FIXED_SCHEMA_CONTAINERS: &[&str] = &["evidence_envelope"];
 /// scrub for any other JSON.
 pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
     (
+        "compaction_applied",
+        &[
+            "compacted_blocks",
+            "context_budget",
+            "low_watermark_tokens",
+            "over_budget",
+            "projected_after_tokens",
+            "projected_prompt_tokens",
+            "removed_groups",
+            "trigger_basis",
+        ],
+    ),
+    (
         "compaction_over_budget",
         &["budget_chars", "context_budget", "remaining_chars"],
     ),
@@ -181,6 +194,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "accounted_by",
     "accounting_basis",
     "accounting_record",
+    "actual_usage",
     "adapter",
     "adapter_diagnostics",
     "adopted_unreplayed",
@@ -220,6 +234,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "cancelled",
     "captured",
     "changed_while_read",
+    "character_budget",
     "check",
     "check_failed",
     "check_not_run",
@@ -248,6 +263,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "commit_failed",
     "committed_sha256",
     "community_profile_verification",
+    "compaction_applied",
     "compaction_over_budget",
     "compile_error_extraction",
     "compile_no_snapshot_narrow_retry",
@@ -313,6 +329,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "failed_checks",
     "fallback",
     "fallback_decision",
+    "fallback_estimate",
     "final_acceptance_cycle_complete",
     "final_acceptance_cycle_summary",
     "final_acceptance_deterministic_remedies",
@@ -2432,5 +2449,113 @@ mod stage_session_reset_field_tests {
         assert_eq!(value["session_message_count"], 7);
         assert_eq!(value["remaining_target_count"], 1);
         assert_eq!(value["stage_ids"][0], "upper");
+    }
+}
+
+/// Issue #1275: `compaction_applied` and its three trigger words are fixed identifiers, and its
+/// eight keys are per-event schema keys only. The keys stay readable in this record's root and
+/// nowhere else, so a credential equal to a key is still refused outside its own event.
+#[cfg(test)]
+mod compaction_applied_field_tests {
+    use serde_json::{Map, Value, json};
+
+    use super::{
+        FIXED_IDENTIFIERS, FIXED_SCHEMA_KEYS, is_event_schema_key, is_fixed_identifier,
+        is_fixed_schema_key,
+    };
+    use crate::sensitive_data::SecretCatalog;
+
+    const EVENT: &str = "compaction_applied";
+    const WORDS: [&str; 3] = ["actual_usage", "character_budget", "fallback_estimate"];
+    const KEYS: [&str; 8] = [
+        "compacted_blocks",
+        "context_budget",
+        "low_watermark_tokens",
+        "over_budget",
+        "projected_after_tokens",
+        "projected_prompt_tokens",
+        "removed_groups",
+        "trigger_basis",
+    ];
+
+    #[test]
+    fn the_event_and_words_are_reserved_once_in_name_order() {
+        for name in [EVENT].into_iter().chain(WORDS) {
+            assert!(is_fixed_identifier(name), "{name}");
+            assert_eq!(
+                FIXED_IDENTIFIERS
+                    .iter()
+                    .filter(|fixed| **fixed == name)
+                    .count(),
+                1,
+                "{name}"
+            );
+            let at = FIXED_IDENTIFIERS
+                .iter()
+                .position(|fixed| *fixed == name)
+                .unwrap();
+            assert!(FIXED_IDENTIFIERS[at - 1] < name, "{name}");
+            assert!(name < FIXED_IDENTIFIERS[at + 1], "{name}");
+        }
+    }
+
+    #[test]
+    fn the_keys_are_per_event_schema_and_not_fixed_identifiers() {
+        for key in KEYS {
+            assert!(is_event_schema_key(EVENT, key), "{key}");
+            assert!(!FIXED_SCHEMA_KEYS.contains(&key), "{key}");
+            assert!(!is_fixed_schema_key(key), "{key}");
+            assert!(!is_fixed_identifier(key), "{key}");
+            // `context_budget` is the one key this event shares with
+            // `compaction_over_budget`; every other key is unique to this event.
+            if key != "context_budget" {
+                assert!(!is_event_schema_key("compaction_over_budget", key), "{key}");
+            }
+        }
+        assert!(!is_event_schema_key(EVENT, "event"));
+        assert!(!is_event_schema_key("run_stop", "removed_groups"));
+    }
+
+    #[test]
+    fn the_keys_survive_only_in_this_records_root() {
+        for key in KEYS {
+            let mut catalog = SecretCatalog::new();
+            // `over_budget` is a substring of the event name `compaction_over_budget`, so a
+            // credential equal to it is refused; for that one key the scrub has nothing to rename
+            // and the root test below still holds the key in place.
+            if catalog.register_credential("COMPAT_API_KEY", key).is_err() {
+                assert_eq!(key, "over_budget", "{key}");
+                continue;
+            }
+
+            // A document with no event refuses the key.
+            let mut document = Map::new();
+            document.insert(key.to_string(), json!(17));
+            assert!(
+                catalog.scrub_value(&mut Value::Object(document)).is_err(),
+                "{key} in a document with no event"
+            );
+
+            // The writer's own row keeps it at the root.
+            let mut event = json!({"event": EVENT, key: 17});
+            catalog.scrub_event_lenient(&mut event);
+            assert_eq!(event["event"], EVENT, "{key}");
+            assert_eq!(event[key], 17, "{key}: {event}");
+
+            // Another event's root does not protect it.
+            let mut other = json!({"event": "provider_request", key: 17});
+            catalog.scrub_event_lenient(&mut other);
+            assert!(
+                other.get(key).is_none(),
+                "{key} stayed in another event: {other}"
+            );
+
+            // Neither does a nested object of this event.
+            let mut nested = json!({"event": EVENT, "payload": {key: 17}});
+            assert!(
+                catalog.scrub_value(&mut nested).is_err(),
+                "{key} nested under the event"
+            );
+        }
     }
 }
