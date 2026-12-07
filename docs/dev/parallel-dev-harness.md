@@ -307,12 +307,12 @@ Approval is always written, never implied: the PM's dispatch brief says
    ```
 
    Exit 0 means the parsed `goal` fits 8,000 characters in both Unicode
-   scalars and UTF-16 code units, the last level-2 section is the closing
-   `## Rules` with content outside fenced code and HTML comments, and every
-   expected block appears verbatim (only trailing newlines are ignored).
-   Exit 1 names the violated check (for example `8001 > 8000`); exit 2 means
-   the input could not be read or parsed. Do not dispatch on either. To check
-   the inputs before a contract exists, run `--preflight <goal-source>` with
+   scalars and UTF-16 code units, the last heading outside fenced code and
+   HTML comments is the closing `## Rules` with content, and every expected
+   block appears verbatim (only trailing newlines are ignored). Exit 1 names
+   the violated check (for example `8001 > 8000`); exit 2 means the input
+   could not be read or parsed. Do not dispatch on either. To check the
+   inputs before a contract exists, run `--preflight <goal-source>` with
    each `--constraint-file`; it refuses a constraint appendix over 1,200
    characters and a goal projected past 8,000 before or after the runner's
    `goal: |` serialization. Condense background,

@@ -309,6 +309,73 @@ def test_rules_heading_after_a_same_line_comment_is_not_visible(
     assert "missing" in result.stderr
 
 
+def test_higher_level_heading_after_rules_fails(tmp_path: Path) -> None:
+    goal = "Objective.\n## Rules\nKeep every gate.\n\n# Acceptance Criteria\n- X"
+    contract = write_contract(tmp_path / "higher-level-after.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 1, result.stderr
+    assert "missing" in result.stderr
+    assert "Acceptance Criteria" in result.stderr
+
+
+def test_later_heading_of_another_level_does_not_replace_the_required_one(
+    tmp_path: Path,
+) -> None:
+    goal = "Objective.\n### Rules\nKeep.\n\n## Next\n- X"
+    contract = write_contract(tmp_path / "other-level-next.yaml", goal)
+
+    result = run(contract, "--required-heading", "### Rules")
+
+    assert result.returncode == 1, result.stderr
+    assert "missing" in result.stderr
+    assert "## Next" in result.stderr
+
+
+def test_inline_code_comment_marker_does_not_hide_rules(tmp_path: Path) -> None:
+    goal = "Objective uses `<!--` in text.\n## Rules\nKeep every gate."
+    contract = write_contract(tmp_path / "inline-comment.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_unclosed_comment_outside_code_still_hides_rules(tmp_path: Path) -> None:
+    goal = "Objective.\n<!--\n## Rules\nKeep every gate.\n"
+    contract = write_contract(tmp_path / "unclosed-comment.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 1, result.stderr
+    assert "missing" in result.stderr
+
+
+def test_rules_fence_content_with_a_heading_line_passes(tmp_path: Path) -> None:
+    goal = "Objective.\n## Rules\n```markdown\n## Not a heading\n```"
+    contract = write_contract(tmp_path / "fence-heading-content.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_expected_block_rejects_a_trailing_space_difference(tmp_path: Path) -> None:
+    block = "## Rules\nKeep every gate. \n"
+    block_path = tmp_path / "block.md"
+    block_path.write_text(block, encoding="utf-8")
+    contract = write_contract(
+        tmp_path / "trailing-space.yaml",
+        "Objective.\n\n## Rules\nKeep every gate.",
+    )
+
+    result = run(contract, "--expected-block", block_path)
+
+    assert result.returncode == 1
+    assert "does not appear verbatim" in result.stderr
+
+
 def test_empty_fence_is_not_rules_content(tmp_path: Path) -> None:
     goal = "Objective.\n## Rules\n```\n```"
     contract = write_contract(tmp_path / "empty-fence.yaml", goal)
@@ -610,6 +677,20 @@ def test_preflight_checks_the_raw_length_before_serialization(
     assert result.returncode == 1, result.stderr
     assert "before YAML serialization" in result.stderr
     assert "8001 > 8000" in result.stderr
+
+
+def test_preflight_raw_length_message_is_not_a_parse_result(
+    tmp_path: Path,
+) -> None:
+    text = "## Rules\n" + "x" * 7990 + "\n\n"
+    source = tmp_path / "goal.md"
+    source.write_text(text, encoding="utf-8")
+
+    result = run("--preflight", source)
+
+    assert result.returncode == 1, result.stderr
+    assert "before YAML serialization is 8001 > 8000" in result.stderr
+    assert "before YAML serialization parses to" not in result.stderr
 
 
 def test_preflight_does_not_double_count_a_block_with_a_trailing_newline(

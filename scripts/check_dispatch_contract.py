@@ -12,7 +12,7 @@ This script checks a generated contract (default mode) and the inputs before a
 dispatch (``--preflight``). It never writes a file, never invokes another CLI
 and never uses the network. Inputs must be regular files no larger than 1 MiB;
 anything else exits 2 before it is read. The required closing section is the
-last heading of its level outside fenced code and HTML comments.
+last heading outside fenced code and HTML comments.
 
 Exit codes:
 
@@ -128,14 +128,16 @@ def _utf16_length(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _check_length(text: str, limit: int, label: str) -> list[str]:
+def _check_length(
+    text: str, limit: int, label: str, *, verb: str = "parses to"
+) -> list[str]:
     scalars = len(text)
     utf16 = _utf16_length(text)
     if scalars <= limit and utf16 <= limit:
         return []
     utf8 = len(text.encode("utf-8"))
     return [
-        f"{label} parses to {max(scalars, utf16)} > {limit} characters "
+        f"{label} {verb} {max(scalars, utf16)} > {limit} characters "
         f"(unicode scalars {scalars}, utf-16 code units {utf16}, utf-8 bytes {utf8})"
     ]
 
@@ -164,6 +166,39 @@ class _Scan:
     headings: list[tuple[int, str] | None]
 
 
+def _find_backtick_run(line: str, start: int, length: int) -> int:
+    index = start
+    while index < len(line):
+        tick = line.find("`", index)
+        if tick == -1:
+            return -1
+        run = 1
+        while tick + run < len(line) and line[tick + run] == "`":
+            run += 1
+        if run == length:
+            return tick
+        index = tick + run
+    return -1
+
+
+def _find_comment_start(line: str) -> int:
+    """The next ``<!--`` outside an inline code span, or -1."""
+    index = 0
+    while index < len(line):
+        comment = line.find("<!--", index)
+        tick = line.find("`", index)
+        if tick == -1:
+            return comment
+        if comment != -1 and comment < tick:
+            return comment
+        run = 1
+        while tick + run < len(line) and line[tick + run] == "`":
+            run += 1
+        close = _find_backtick_run(line, tick + run, run)
+        index = close + run if close != -1 else tick + run
+    return -1
+
+
 def _strip_comments(line: str, in_comment: bool) -> tuple[str, bool]:
     visible: list[str] = []
     remainder = line
@@ -176,7 +211,7 @@ def _strip_comments(line: str, in_comment: bool) -> tuple[str, bool]:
                 in_comment = False
                 remainder = remainder[end + 3 :]
         else:
-            start = remainder.find("<!--")
+            start = _find_comment_start(remainder)
             if start == -1:
                 visible.append(remainder)
                 remainder = ""
@@ -240,14 +275,6 @@ def _scan(text: str) -> _Scan:
     return _Scan(lines, in_fence, fence_delimiter, visible_text, headings)
 
 
-def _level_headings(scan: _Scan, level: int) -> list[int]:
-    return [
-        index
-        for index, heading in enumerate(scan.headings)
-        if heading is not None and heading[0] == level
-    ]
-
-
 def _section_end(scan: _Scan, index: int, level: int) -> int:
     end = index + 1
     while end < len(scan.lines):
@@ -280,7 +307,9 @@ def _check_required_heading(text: str, spec: str) -> list[str]:
     level, title = _target_heading(spec)
     label = f"{'#' * level} {title}"
     scan = _scan(text)
-    indexes = _level_headings(scan, level)
+    indexes = [
+        index for index, heading in enumerate(scan.headings) if heading is not None
+    ]
     if not indexes:
         return [
             f"required closing section {label!r} is missing outside fenced "
@@ -291,10 +320,21 @@ def _check_required_heading(text: str, spec: str) -> list[str]:
     assert heading is not None
     if heading != (level, title):
         last_label = f"{'#' * heading[0]} {heading[1]}"
-        return [
+        violations = [
             f"required closing section {label!r} is missing at the end of "
-            f"goal (the last level-{level} section is {last_label!r})"
+            f"goal (the last section is {last_label!r})"
         ]
+        matching = [
+            index for index in indexes if scan.headings[index] == (level, title)
+        ]
+        if matching:
+            previous = matching[-1]
+            end = _section_end(scan, previous, level)
+            if not _has_content(scan, previous + 1, end):
+                violations.append(
+                    f"required closing section {label!r} has no content"
+                )
+        return violations
     end = _section_end(scan, last, level)
     if not _has_content(scan, last + 1, end):
         return [f"required closing section {label!r} has no content"]
@@ -409,7 +449,10 @@ def _run_preflight(args: argparse.Namespace) -> list[str]:
             projected = projected + separator + block
     violations.extend(
         _check_length(
-            projected, args.max_chars, "projected goal before YAML serialization"
+            projected,
+            args.max_chars,
+            "projected goal before YAML serialization",
+            verb="is",
         )
     )
     violations.extend(
