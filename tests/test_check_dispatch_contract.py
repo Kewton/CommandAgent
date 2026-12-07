@@ -13,6 +13,7 @@ serialization, so an 8,000-character body written as ``goal: |`` parses back as
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -46,13 +47,30 @@ def write_contract(path: Path, goal: str, style: str = "|-") -> Path:
     return path
 
 
-def run(*args: str | Path) -> subprocess.CompletedProcess[str]:
+def run(
+    *args: str | Path, timeout: float | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(SCRIPT), *map(str, args)],
         check=False,
         capture_output=True,
         text=True,
+        timeout=timeout,
     )
+
+
+FOLDED_RULES = ["", "## Rules", "", "Keep every gate, prohibition and acceptance condition."]
+
+
+def folded_contract(
+    path: Path, filler: str, style: str = ">-", extra_newlines: int = 0
+) -> Path:
+    lines = [filler, *FOLDED_RULES]
+    body = "\n".join("  " + line if line else "" for line in lines)
+    path.write_text(
+        f"goal: {style}\n{body}\n" + "\n" * extra_newlines, encoding="utf-8"
+    )
+    return path
 
 
 def test_valid_contract_passes(tmp_path: Path) -> None:
@@ -236,12 +254,86 @@ def test_partial_heading_does_not_satisfy_check(
     assert "missing" in result.stderr
 
 
+def test_intermediate_rules_section_does_not_satisfy_the_closing_check(
+    tmp_path: Path,
+) -> None:
+    goal = (
+        "## Rules\nFeature domain rules.\n\n"
+        "## Acceptance Criteria\n- Implement X"
+    )
+    contract = write_contract(tmp_path / "intermediate-rules.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 1, result.stderr
+    assert "missing" in result.stderr
+    assert "Acceptance Criteria" in result.stderr
+
+
+def test_empty_closing_rules_section_after_a_filled_one_fails(
+    tmp_path: Path,
+) -> None:
+    goal = (
+        "## Rules\nFeature domain rules.\n\n"
+        "## Acceptance Criteria\n- Implement X\n\n## Rules\n"
+    )
+    contract = write_contract(tmp_path / "empty-closing-rules.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 1, result.stderr
+    assert "has no content" in result.stderr
+
+
+def test_rules_heading_inside_a_multiline_html_comment_is_not_visible(
+    tmp_path: Path,
+) -> None:
+    goal = "Objective.\n<!--\n## Rules\nKeep every gate.\n-->"
+    contract = write_contract(tmp_path / "commented-rules.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 1, result.stderr
+    assert "missing" in result.stderr
+
+
+def test_rules_heading_after_a_same_line_comment_is_not_visible(
+    tmp_path: Path,
+) -> None:
+    goal = "Objective.\n<!-- comment --> ## Rules\nKeep every gate."
+    contract = write_contract(tmp_path / "same-line-comment.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 1, result.stderr
+    assert "missing" in result.stderr
+
+
+def test_empty_fence_is_not_rules_content(tmp_path: Path) -> None:
+    goal = "Objective.\n## Rules\n```\n```"
+    contract = write_contract(tmp_path / "empty-fence.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 1, result.stderr
+    assert "has no content" in result.stderr
+
+
+def test_rules_content_inside_a_fence_counts(tmp_path: Path) -> None:
+    goal = "Objective.\n## Rules\n```\nKeep every gate.\n```"
+    contract = write_contract(tmp_path / "fenced-content.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_truncated_expected_block_fails(tmp_path: Path) -> None:
     block = "## Prohibitions\n" + "\n".join(f"- rule {index}" for index in range(20))
     block_path = tmp_path / "block.md"
     block_path.write_text(block, encoding="utf-8")
     contract = write_contract(
-        tmp_path / "truncated.yaml", goal_with_rules(500) + "\n" + block[:-1]
+        tmp_path / "truncated.yaml", block[:-1] + "\n" + goal_with_rules(500)
     )
 
     result = run(contract, "--expected-block", block_path)
@@ -269,7 +361,7 @@ def test_constraint_over_1200_truncated_fails(tmp_path: Path) -> None:
     block_path = tmp_path / "constraints.md"
     block_path.write_text(block, encoding="utf-8")
     contract = write_contract(
-        tmp_path / "truncated-block.yaml", goal_with_rules(100) + "\n" + block[:-1]
+        tmp_path / "truncated-block.yaml", block[:-1] + "\n" + goal_with_rules(100)
     )
 
     result = run(contract, "--expected-block", block_path)
@@ -283,7 +375,7 @@ def test_constraint_over_1200_present_in_full_passes(tmp_path: Path) -> None:
     block_path = tmp_path / "constraints.md"
     block_path.write_text(block, encoding="utf-8")
     contract = write_contract(
-        tmp_path / "full-block.yaml", goal_with_rules(100) + "\n" + block
+        tmp_path / "full-block.yaml", block + "\n" + goal_with_rules(100)
     )
 
     result = run(contract, "--expected-block", block_path)
@@ -295,13 +387,59 @@ def test_crlf_contract_and_expected_block_pass(tmp_path: Path) -> None:
     block = "## Prohibitions\r\n- no remote push"
     block_path = tmp_path / "block.md"
     block_path.write_bytes(block.encode("utf-8"))
-    goal = goal_with_rules(300) + "\n## Prohibitions\n- no remote push"
+    goal = "## Prohibitions\n- no remote push\n\n" + goal_with_rules(300)
     contract = tmp_path / "crlf.yaml"
     contract.write_bytes(literal(goal).replace("\n", "\r\n").encode("utf-8"))
 
     result = run(contract, "--expected-block", block_path)
 
     assert result.returncode == 0, result.stderr
+
+
+def test_expected_block_with_a_trailing_newline_matches_a_goal_without_one(
+    tmp_path: Path,
+) -> None:
+    block = "## Rules\nKeep every gate.\n"
+    block_path = tmp_path / "block.md"
+    block_path.write_text(block, encoding="utf-8")
+    contract = write_contract(
+        tmp_path / "trailing-newline.yaml",
+        "Objective.\n\n## Rules\nKeep every gate.",
+    )
+
+    result = run(contract, "--expected-block", block_path)
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_expected_block_with_reordered_lines_fails(tmp_path: Path) -> None:
+    block = "## Rules\nFirst line.\nSecond line.\n"
+    block_path = tmp_path / "block.md"
+    block_path.write_text(block, encoding="utf-8")
+    contract = write_contract(
+        tmp_path / "reordered.yaml",
+        "Objective.\n\n## Rules\nSecond line.\nFirst line.",
+    )
+
+    result = run(contract, "--expected-block", block_path)
+
+    assert result.returncode == 1
+    assert "does not appear verbatim" in result.stderr
+
+
+def test_expected_block_with_a_missing_middle_line_fails(tmp_path: Path) -> None:
+    block = "## Rules\nFirst line.\nSecond line.\nThird line.\n"
+    block_path = tmp_path / "block.md"
+    block_path.write_text(block, encoding="utf-8")
+    contract = write_contract(
+        tmp_path / "missing-middle.yaml",
+        "Objective.\n\n## Rules\nFirst line.\nThird line.",
+    )
+
+    result = run(contract, "--expected-block", block_path)
+
+    assert result.returncode == 1
+    assert "does not appear verbatim" in result.stderr
 
 
 def test_stop_pattern_check_is_opt_in(tmp_path: Path) -> None:
@@ -457,6 +595,39 @@ def test_preflight_refuses_oversized_input_before_dispatch(tmp_path: Path) -> No
     assert "projected goal parses to 8001 > 8000" in result.stderr
 
 
+def test_preflight_checks_the_raw_length_before_serialization(
+    tmp_path: Path,
+) -> None:
+    # `goal: |` would clip the two trailing newlines to one and hide the
+    # overrun, but the runner slices the goal before serialization.
+    text = "## Rules\n" + "x" * 7990 + "\n\n"
+    assert len(text) == 8001
+    source = tmp_path / "goal.md"
+    source.write_text(text, encoding="utf-8")
+
+    result = run("--preflight", source)
+
+    assert result.returncode == 1, result.stderr
+    assert "before YAML serialization" in result.stderr
+    assert "8001 > 8000" in result.stderr
+
+
+def test_preflight_does_not_double_count_a_block_with_a_trailing_newline(
+    tmp_path: Path,
+) -> None:
+    block = "## Rules\n" + "x" * 100 + "\n"
+    block_path = tmp_path / "block.md"
+    block_path.write_text(block, encoding="utf-8")
+    source_text = block.rstrip("\n") + "y" * (7997 - len(block.rstrip("\n")))
+    assert len(source_text) == 7997
+    source = tmp_path / "goal.md"
+    source.write_text(source_text, encoding="utf-8")
+
+    result = run("--preflight", source, "--constraint-file", block_path)
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_preflight_refuses_missing_rules_section(tmp_path: Path) -> None:
     source = tmp_path / "goal.md"
     source.write_text("Objective only, no closing rules.", encoding="utf-8")
@@ -505,3 +676,85 @@ def test_preflight_accepts_constraint_at_1200_utf16_units(tmp_path: Path) -> Non
     result = run("--preflight", source, "--constraint-file", block)
 
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("filler, expected", [(7936, 0), (7937, 1)])
+def test_folded_scalar_strip_chomping_boundary(
+    tmp_path: Path, filler: int, expected: int
+) -> None:
+    contract = folded_contract(tmp_path / f"folded-{filler}.yaml", "A" * filler)
+
+    result = run(contract)
+
+    assert result.returncode == expected, result.stderr
+    if expected:
+        assert "8001 > 8000" in result.stderr
+
+
+def test_folded_scalar_clip_newline_fails(tmp_path: Path) -> None:
+    contract = folded_contract(tmp_path / "folded-clip.yaml", "A" * 7936, style=">")
+
+    result = run(contract)
+
+    assert result.returncode == 1
+    assert "8001 > 8000" in result.stderr
+
+
+def test_folded_scalar_keep_extra_newlines_fail(tmp_path: Path) -> None:
+    contract = folded_contract(
+        tmp_path / "folded-keep.yaml", "A" * 7936, style=">+", extra_newlines=2
+    )
+
+    result = run(contract)
+
+    assert result.returncode == 1
+    assert "> 8000" in result.stderr
+
+
+@pytest.mark.parametrize("extra, expected", [(0, 0), (1, 1)])
+def test_nfd_combining_marks_are_counted_without_normalization(
+    tmp_path: Path, extra: int, expected: int
+) -> None:
+    goal = "e\u0301" * 3968 + "x" * extra + RULES
+    contract = write_contract(tmp_path / f"nfd-{extra}.yaml", goal)
+
+    result = run(contract)
+
+    assert result.returncode == expected, result.stderr
+    if expected:
+        assert "8001 > 8000" in result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+def test_fifo_input_fails_closed(tmp_path: Path) -> None:
+    fifo = tmp_path / "fifo.yaml"
+    os.mkfifo(fifo)
+
+    result = run(fifo, timeout=10)
+
+    assert result.returncode == 2
+    assert "not a regular file" in result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+def test_fifo_expected_block_fails_closed(tmp_path: Path) -> None:
+    contract = write_contract(tmp_path / "issue.yaml", goal_with_rules(100))
+    fifo = tmp_path / "fifo.md"
+    os.mkfifo(fifo)
+
+    result = run(contract, "--expected-block", fifo, timeout=10)
+
+    assert result.returncode == 2
+    assert "not a regular file" in result.stderr
+
+
+def test_oversized_input_fails_before_reading(tmp_path: Path) -> None:
+    path = tmp_path / "huge.yaml"
+    with path.open("wb") as handle:
+        handle.seek(2 * 1024 * 1024)
+        handle.write(b"x")
+
+    result = run(path)
+
+    assert result.returncode == 2
+    assert "byte limit" in result.stderr

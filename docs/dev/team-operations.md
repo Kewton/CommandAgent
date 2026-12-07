@@ -204,9 +204,10 @@ Lessons and procedures that every session must follow belong here.
     criterion. Before dispatch, run
     `python3 scripts/check_dispatch_contract.py --preflight <goal-source>
     --constraint-file <appendix>`; it refuses an oversized appendix and a
-    goal projected past 8,000. Add `--expected-block <file>` to the contract
-    check to prove the transcribed rules or appendix arrived verbatim, and
-    `--check-stop-pattern` to refuse a literal stop-pattern phrase in the
+    goal projected past 8,000 before or after YAML serialization. Add
+    `--expected-block <file>` to the contract check to prove the transcribed
+    rules or appendix arrived verbatim (only trailing newlines are ignored),
+    and `--check-stop-pattern` to refuse a literal stop-pattern phrase in the
     goal. Do not dispatch a contract the checker rejects.
 
 ## 2a. Early escalation from Command Code

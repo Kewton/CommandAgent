@@ -10,7 +10,9 @@ dropped from the transcription without failing the dispatch.
 
 This script checks a generated contract (default mode) and the inputs before a
 dispatch (``--preflight``). It never writes a file, never invokes another CLI
-and never uses the network.
+and never uses the network. Inputs must be regular files no larger than 1 MiB;
+anything else exits 2 before it is read. The required closing section is the
+last heading of its level outside fenced code and HTML comments.
 
 Exit codes:
 
@@ -31,7 +33,9 @@ from __future__ import annotations
 
 import argparse
 import re
+import stat
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +48,8 @@ EXIT_INPUT_ERROR = 2
 DEFAULT_MAX_CHARS = 8000
 DEFAULT_MAX_CONSTRAINT_CHARS = 1200
 DEFAULT_REQUIRED_HEADING = "## Rules"
+# A contract is a few kilobytes; anything near a megabyte cannot be a goal.
+MAX_INPUT_BYTES = 1 << 20
 # The harness stop pattern (docs/dev/parallel-dev-harness.md, section 4). A
 # literal match in ``goal`` disarms auto-yes when the worker's screen shows it.
 DEFAULT_STOP_PATTERN = (
@@ -93,6 +99,17 @@ class _StrictSafeLoader(yaml.SafeLoader):
 
 def _read_text(path: Path) -> str:
     try:
+        info = path.stat()
+    except OSError as error:
+        raise InputError(f"cannot read {path}: {error}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise InputError(f"cannot read {path}: not a regular file")
+    if info.st_size > MAX_INPUT_BYTES:
+        raise InputError(
+            f"cannot read {path}: {info.st_size} bytes over the "
+            f"{MAX_INPUT_BYTES}-byte limit"
+        )
+    try:
         data = path.read_bytes()
     except OSError as error:
         raise InputError(f"cannot read {path}: {error}") from error
@@ -138,83 +155,123 @@ def _target_heading(spec: str) -> tuple[int, str]:
     return heading
 
 
-def _code_flags(lines: list[str]) -> list[bool]:
-    """Mark every line that belongs to a fenced code block, delimiters included."""
-    flags: list[bool] = []
-    fence: str | None = None
-    for line in lines:
-        if fence is None:
-            match = _OPEN_FENCE.match(line)
-            if match is not None and not (
-                match.group(1)[0] == "`" and "`" in match.group(2)
-            ):
-                fence = match.group(1)
-                flags.append(True)
+@dataclass
+class _Scan:
+    lines: list[str]
+    in_fence: list[bool]
+    fence_delimiter: list[bool]
+    visible_text: list[str]
+    headings: list[tuple[int, str] | None]
+
+
+def _strip_comments(line: str, in_comment: bool) -> tuple[str, bool]:
+    visible: list[str] = []
+    remainder = line
+    while remainder:
+        if in_comment:
+            end = remainder.find("-->")
+            if end == -1:
+                remainder = ""
             else:
-                flags.append(False)
+                in_comment = False
+                remainder = remainder[end + 3 :]
         else:
-            match = _CLOSE_FENCE.match(line)
-            if (
-                match is not None
-                and match.group(1)[0] == fence[0]
-                and len(match.group(1)) >= len(fence)
-            ):
-                fence = None
-            flags.append(True)
-    return flags
+            start = remainder.find("<!--")
+            if start == -1:
+                visible.append(remainder)
+                remainder = ""
+            else:
+                visible.append(remainder[:start])
+                in_comment = True
+                remainder = remainder[start + 4 :]
+    return "".join(visible), in_comment
 
 
-def _section_contents(text: str, level: int, title: str) -> list[list[str]]:
+def _scan(text: str) -> _Scan:
+    """Classify every line as fenced, comment-hidden or visible Markdown."""
     lines = _normalize_newlines(text).split("\n")
-    code = _code_flags(lines)
-    sections: list[list[str]] = []
-    for index, line in enumerate(lines):
-        if code[index]:
-            continue
-        if _parse_heading(line) != (level, title):
-            continue
-        end = index + 1
-        while end < len(lines):
-            if not code[end]:
-                heading = _parse_heading(lines[end])
-                if heading is not None and heading[0] <= level:
-                    break
-            end += 1
-        sections.append(lines[index + 1 : end])
-    return sections
-
-
-def _has_content(lines: list[str]) -> bool:
-    code = _code_flags(lines)
+    in_fence: list[bool] = []
+    fence_delimiter: list[bool] = []
+    visible_text: list[str] = []
+    headings: list[tuple[int, str] | None] = []
+    fence: str | None = None
     in_comment = False
-    for line, is_code in zip(lines, code):
-        if is_code:
-            if line.strip():
-                return True
+    for line in lines:
+        if fence is not None:
+            in_fence.append(True)
+            closing = _CLOSE_FENCE.match(line)
+            is_delimiter = (
+                closing is not None
+                and closing.group(1)[0] == fence[0]
+                and len(closing.group(1)) >= len(fence)
+            )
+            fence_delimiter.append(is_delimiter)
+            visible_text.append(line)
+            headings.append(None)
+            if is_delimiter:
+                fence = None
             continue
-        if _parse_heading(line) is not None:
+        if in_comment:
+            in_fence.append(False)
+            fence_delimiter.append(False)
+            visible, in_comment = _strip_comments(line, in_comment=True)
+            visible_text.append(visible)
+            headings.append(None)
+            continue
+        opening = _OPEN_FENCE.match(line)
+        if opening is not None and not (
+            opening.group(1)[0] == "`" and "`" in opening.group(2)
+        ):
+            fence = opening.group(1)
+            in_fence.append(True)
+            fence_delimiter.append(True)
+            visible_text.append(line)
+            headings.append(None)
+            continue
+        in_fence.append(False)
+        fence_delimiter.append(False)
+        visible, in_comment = _strip_comments(line, in_comment=False)
+        visible_text.append(visible)
+        # Only a line that starts with an ATX heading is a heading; text after
+        # a same-line comment such as `<!-- x --> ## Rules` is not.
+        headings.append(
+            _parse_heading(visible) if _parse_heading(line) is not None else None
+        )
+    return _Scan(lines, in_fence, fence_delimiter, visible_text, headings)
+
+
+def _level_headings(scan: _Scan, level: int) -> list[int]:
+    return [
+        index
+        for index, heading in enumerate(scan.headings)
+        if heading is not None and heading[0] == level
+    ]
+
+
+def _section_end(scan: _Scan, index: int, level: int) -> int:
+    end = index + 1
+    while end < len(scan.lines):
+        heading = scan.headings[end]
+        if heading is not None and heading[0] <= level:
+            break
+        end += 1
+    return end
+
+
+def _has_content(scan: _Scan, start: int, end: int) -> bool:
+    for index in range(start, end):
+        if scan.fence_delimiter[index]:
+            # A fence delimiter is structure, not content. Text inside the
+            # fence still counts.
+            continue
+        if scan.headings[index] is not None:
             # A subheading on its own is structure, not section content.
             continue
-        remainder = line
-        visible: list[str] = []
-        while remainder:
-            if in_comment:
-                end = remainder.find("-->")
-                if end == -1:
-                    remainder = ""
-                else:
-                    in_comment = False
-                    remainder = remainder[end + 3 :]
-            else:
-                start = remainder.find("<!--")
-                if start == -1:
-                    visible.append(remainder)
-                    remainder = ""
-                else:
-                    visible.append(remainder[:start])
-                    in_comment = True
-                    remainder = remainder[start + 4 :]
-        if "".join(visible).strip():
+        if scan.in_fence[index]:
+            if scan.lines[index].strip():
+                return True
+            continue
+        if scan.visible_text[index].strip():
             return True
     return False
 
@@ -222,13 +279,24 @@ def _has_content(lines: list[str]) -> bool:
 def _check_required_heading(text: str, spec: str) -> list[str]:
     level, title = _target_heading(spec)
     label = f"{'#' * level} {title}"
-    sections = _section_contents(text, level, title)
-    if not sections:
+    scan = _scan(text)
+    indexes = _level_headings(scan, level)
+    if not indexes:
         return [
-            f"required closing section {label!r} is missing "
-            "outside fenced code blocks"
+            f"required closing section {label!r} is missing outside fenced "
+            "code blocks and HTML comments"
         ]
-    if not any(_has_content(section) for section in sections):
+    last = indexes[-1]
+    heading = scan.headings[last]
+    assert heading is not None
+    if heading != (level, title):
+        last_label = f"{'#' * heading[0]} {heading[1]}"
+        return [
+            f"required closing section {label!r} is missing at the end of "
+            f"goal (the last level-{level} section is {last_label!r})"
+        ]
+    end = _section_end(scan, last, level)
+    if not _has_content(scan, last + 1, end):
         return [f"required closing section {label!r} has no content"]
     return []
 
@@ -246,15 +314,23 @@ def _check_stop_pattern(text: str, pattern: str) -> list[str]:
     return [f"goal leaks a stop-pattern trigger phrase: {match.group(0)!r}"]
 
 
+def _normalized_block(block: str) -> str:
+    """A block for the verbatim check: only its trailing newlines are removed."""
+    return _normalize_newlines(block).rstrip("\n")
+
+
+def _block_matches(block: str, text: str) -> bool:
+    return _normalized_block(block) in _normalize_newlines(text)
+
+
 def _check_expected_blocks(goal: str, raw_paths: list[str]) -> list[str]:
-    normalized_goal = _normalize_newlines(goal)
     violations: list[str] = []
     for raw_path in raw_paths:
         path = Path(raw_path)
         block = _normalize_newlines(_read_text(path))
         if not block.strip():
             raise InputError(f"expected block {path} is empty")
-        if block not in normalized_goal:
+        if not _block_matches(block, goal):
             violations.append(
                 f"expected block {path} does not appear verbatim in goal "
                 f"(unicode scalars {len(block)}, "
@@ -328,9 +404,14 @@ def _run_preflight(args: argparse.Namespace) -> list[str]:
                 f"utf-8 bytes {utf8}); the dispatch runner drops a block "
                 "above this bound"
             )
-        if block not in projected:
+        if not _block_matches(block, projected):
             separator = "" if projected.endswith("\n") else "\n"
             projected = projected + separator + block
+    violations.extend(
+        _check_length(
+            projected, args.max_chars, "projected goal before YAML serialization"
+        )
+    )
     violations.extend(
         _check_length(_serialized_goal(projected), args.max_chars, "projected goal")
     )
