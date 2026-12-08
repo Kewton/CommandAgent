@@ -319,7 +319,9 @@ fn argument_roles_program_io_is_not_looser_than_before() {
 
 /// The judgement depends on the role, not on what the text looks like: the
 /// same spellings handed to a reader that opens them stay paths, a quoted file
-/// operand is still a path, and an over-long name is still proven.
+/// operand is still a path, and an over-long `/`-less read word is now admitted
+/// (Issue #1309 RC-1) while a long path through an outward symlink or with a
+/// long parent, and a long write target, stay refused.
 #[test]
 fn argument_roles_do_not_follow_text_shape_quotes_or_lstat_errors() {
     let fixture = fixture();
@@ -330,13 +332,18 @@ fn argument_roles_do_not_follow_text_shape_quotes_or_lstat_errors() {
         format!("echo '{long}'"),
         format!("grep -n '{long}' in.txt"),
         format!("printf '{long}\\n' > local.txt"),
+        format!("cat '{long}'"),
+        format!("grep -n x '{long}'"),
+        format!("sed -n p '{long}'"),
     ] {
         assert!(!rejected(root, &command), "expected allow: {command:?}");
     }
     for command in [
-        format!("cat '{long}'"),
-        format!("grep -n x '{long}'"),
-        format!("sed -n p '{long}'"),
+        format!("cat 'sub/link/{long}'"),
+        format!("cat '{long}/secret'"),
+        format!("cat '{long}/{long}'"),
+        format!("printf x > '{long}'"),
+        format!("tee '{long}'"),
         "cat '/begin/,/end/p'".to_string(),
         "cat '{\"pointer\":\"/item\"}'".to_string(),
         "cat 'sub/link/secret'".to_string(),
