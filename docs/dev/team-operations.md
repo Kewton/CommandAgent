@@ -178,6 +178,37 @@ Lessons and procedures that every session must follow belong here.
   - A dispatch reached the worktree's default `claude` instance instead of
     `command-code`. Before every dispatch or fix, confirm that the target
     instance is `command-code` and that its auto-yes is on.
+- Pitfalls from the 2026-12-06 dispatch run (Issue #1295), each with the step
+  that prevents it:
+  - The dispatch runner v0.42.0 truncates a contract `goal` at 8,000
+    characters from the end, so the closing `## Rules` and its prohibitions
+    can be lost, and a goal of exactly 8,000 characters becomes 8,001 when
+    written as `goal: |` with the one trailing newline it keeps. A fix
+    dispatch of #1275 was rejected twice that way before anything was sent.
+    Keep the composed goal at 7,999 characters or less, and before dispatch
+    run `python3 scripts/check_dispatch_contract.py
+    .commandmate/tasks/issue-<n>.yaml`. Exit 1 names the failed check and
+    exit 2 means the contract could not be read or parsed; fix the Issue or
+    re-plan and never drop a rule, prohibition or acceptance criterion to
+    fit. A scratch round trip with the pinned PyYAML 6.0.3 confirmed the YAML
+    side: `|-` bodies of 8,000 and 8,001 parse to 8,000 and 8,001, an
+    8,000-character `|` body parses to 8,001, `|+` with 7,998 body characters
+    and three trailing newlines parses to 8,001, and an emoji on top of 7,999
+    scalars gives 8,001 UTF-16 units. The CommandMate parser and
+    `dispatch.mjs` are not present in an Issue worktree, so their own
+    acceptance was not re-measured.
+  - A constraint addendum longer than 1,200 characters was left out of two
+    transcribed goals without failing the dispatch on the same day. Keep each
+    appendix at 1,200 characters or less in both Unicode scalars and UTF-16
+    code units, or move the constraint into the Issue body as an acceptance
+    criterion. Before dispatch, run
+    `python3 scripts/check_dispatch_contract.py --preflight <goal-source>
+    --constraint-file <appendix>`; it refuses an oversized appendix and a
+    goal projected past 8,000 before or after YAML serialization. Add
+    `--expected-block <file>` to the contract check to prove the transcribed
+    rules or appendix arrived verbatim (only trailing newlines are ignored),
+    and `--check-stop-pattern` to refuse a literal stop-pattern phrase in the
+    goal. Do not dispatch a contract the checker rejects.
 
 ## 2a. Early escalation from Command Code
 
