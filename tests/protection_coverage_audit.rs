@@ -241,6 +241,7 @@ const RUN_BUDGET_UNCOUNTED_POSTS: &[&str] = &[
     "src/providers/gemini.rs 2 src/providers/mod.rs admit_route_on(",
     "src/doctor.rs 1 src/doctor.rs refuse(Unmetered::ProviderCheck)",
     "src/providers/systemone.rs 1 src/minimal_loop/request_pattern/mod.rs entry::Unmetered::RequestPattern",
+    "src/minimal_loop/kev_client.rs 1 src/minimal_loop/kev_client.rs entry::Unmetered::KevSidecar",
     "src/bin/gui_server.rs 2 src/bin/gui_server.rs Router::new()",
 ];
 

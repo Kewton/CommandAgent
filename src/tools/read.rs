@@ -81,9 +81,25 @@ pub(crate) fn run_checked_parts(
     }
     let content = std::fs::read_to_string(path)?;
     if start_line.is_none() && end_line.is_none() && content.len() > SUMMARY_THRESHOLD_BYTES {
+        let body = if crate::minimal_loop::kev_client::is_kev_enabled() {
+            // Delegate large-file compression to CommandKev Context Gate instead of blindly
+            // dropping middle lines; Fail-Open safely caps at 24 KB if Kev is unavailable.
+            let numbered = content
+                .lines()
+                .enumerate()
+                .map(|(idx, line)| format!("{}: {}", idx + 1, line))
+                .collect::<Vec<_>>()
+                .join("\n");
+            truncate_with_marker(
+                &numbered,
+                crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES,
+            )
+        } else {
+            summarize_large_file(&content)
+        };
         return Ok(ReadOutput {
             heading: display::heading(root, checked_root, path),
-            body: summarize_large_file(&content),
+            body,
         });
     }
     let lines: Vec<&str> = content.lines().collect();

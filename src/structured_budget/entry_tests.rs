@@ -269,6 +269,7 @@ fn off_reads_nothing_and_changes_nothing_child() {
         Unmetered::ModelCompletion,
         Unmetered::ProviderCheck,
         Unmetered::StartupProbe,
+        Unmetered::KevSidecar,
     ] {
         assert_eq!(refuse(way), Ok(()), "{way:?}");
     }
@@ -529,6 +530,7 @@ fn a_selection_that_cannot_be_read_is_no_less_a_selection_child() {
         Unmetered::ModelCompletion,
         Unmetered::ProviderCheck,
         Unmetered::StartupProbe,
+        Unmetered::KevSidecar,
     ] {
         if refuse(way) != Err(EntryRefusal::Unmetered(way)) {
             wrong.push(format!("{way:?}"));
