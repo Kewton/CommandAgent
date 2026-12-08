@@ -949,10 +949,19 @@ pub fn path_confinement_rejection(
                     Some("follows a working directory change that cannot be determined"),
                 ));
             }
-            for joined in inspection.all_variants(word) {
-                if super::path_guard::ensure_bash_write_target(&root, &joined).is_err()
-                    || super::path_guard::ensure_bash_read_target(&root, &joined).is_err()
-                {
+            for (pattern_base, joined) in inspection.all_variants_with_pattern(word) {
+                // Issue #1309: these are read words. A literal base is proven
+                // with the read-only literal proof, so an over-long final
+                // component gets the read-side `ENAMETOOLONG` exemption without
+                // the stricter write proof. A pattern-bearing base keeps the
+                // expansion proof (Issue #643).
+                let rejected = if pattern_base {
+                    super::path_guard::ensure_bash_write_target(&root, &joined).is_err()
+                        || super::path_guard::ensure_bash_read_target(&root, &joined).is_err()
+                } else {
+                    super::path_guard::ensure_bash_read_target(&root, &joined).is_err()
+                };
+                if rejected {
                     return Some(path_reference_rejection(&joined, &root, None));
                 }
             }
