@@ -617,6 +617,8 @@ pub fn install_for_test(
     policy: SandboxPolicy,
     availability: SandboxAvailability,
 ) -> SandboxStatus {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::install_for_test");
     let run_tmp_root = policy.run_tmp_dir.parent().map(Path::to_path_buf);
     store(mode, Some(policy), availability, run_tmp_root)
 }
@@ -854,6 +856,8 @@ impl Drop for SandboxTestState {
 /// safe on every exit path (success, failure, interruption, or an unwinding
 /// panic). The event stream and the workspace are untouched.
 pub fn cleanup() {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::cleanup");
     let mut installed = INSTALLED.lock().expect("sandbox state");
     let Some(state) = installed.as_mut() else {
         return;

@@ -34,9 +34,11 @@ impl EventsScope {
 
 impl Drop for EventsScope {
     fn drop(&mut self) {
+        // Restore first: the #1047 stage 2 detector can panic here, and the
+        // previous destination must be back even when it does.
+        replace(self.previous.take());
         #[cfg(test)]
         super::test_guard::assert_owned("os_sandbox::events_scope::EventsScope::drop");
-        replace(self.previous.take());
     }
 }
 

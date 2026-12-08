@@ -38,6 +38,9 @@ thread_local! {
     /// Non-zero while this thread runs a scope that intentionally reads the
     /// shared state without a guard (the #992 negative control).
     static SUSPEND_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Non-zero while this thread runs a scope that forces the stage 2 failure
+    /// even though [`ENFORCE`] is still false.
+    static FORCED_ENFORCEMENT: Cell<u32> = const { Cell::new(0) };
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -61,7 +64,8 @@ pub(super) fn assert_owned(entry: &'static str) {
         return;
     };
     record(&violation);
-    if ENFORCE {
+    let enforced = ENFORCE || FORCED_ENFORCEMENT.with(Cell::get) > 0;
+    if enforced {
         panic!("{}", message(&violation));
     }
 }
@@ -164,6 +168,25 @@ pub(super) fn without_ownership_check<R>(f: impl FnOnce() -> R) -> R {
     value
 }
 
+/// Run `f` with the stage 2 failure forced on this thread. Stage 1 keeps
+/// [`ENFORCE`] false for the suite; a test that needs the panic can force it
+/// here without changing the default for any other test.
+pub(super) fn with_forced_enforcement<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_ENFORCEMENT.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    FORCED_ENFORCEMENT.with(|depth| depth.set(depth.get() + 1));
+    let restore = Restore;
+    let value = f();
+    drop(restore);
+    value
+}
+
 fn record(violation: &Violation) {
     let Ok(path) = std::env::var(REPORT_ENV) else {
         return;
@@ -193,7 +216,10 @@ fn record(violation: &Violation) {
 
 #[cfg(test)]
 mod tests {
-    use super::{adopt_generation, current_generation, violation, without_ownership_check};
+    use super::{
+        adopt_generation, current_generation, violation, with_forced_enforcement,
+        without_ownership_check,
+    };
     use crate::tools::os_sandbox::SandboxTestState;
 
     #[test]
@@ -245,6 +271,38 @@ mod tests {
             violation("probe").is_some(),
             "the pause must end with the scope"
         );
+    }
+
+    #[test]
+    fn a_panicking_scope_drop_restores_the_previous_path_before_it_fails() {
+        use crate::tools::os_sandbox::events_scope::{EventsScope, current_path};
+
+        let _state = SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let outer_path = dir.path().join("outer.jsonl");
+        let inner_path = dir.path().join("inner.jsonl");
+        let outer_scope = EventsScope::enter(Some(outer_path.clone()));
+        let inner_scope = EventsScope::enter(Some(inner_path));
+
+        let dropped = std::thread::spawn(move || {
+            with_forced_enforcement(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(inner_scope)))
+            })
+        })
+        .join()
+        .expect("the scope's drop thread");
+        assert!(
+            dropped.is_err(),
+            "an unguarded drop must fail when enforcement is forced"
+        );
+        assert_eq!(
+            current_path(),
+            Some(outer_path),
+            "the previous path must be restored before the drop panics"
+        );
+
+        drop(outer_scope);
+        assert_eq!(current_path(), None);
     }
 
     #[test]
