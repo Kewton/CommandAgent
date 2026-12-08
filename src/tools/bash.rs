@@ -1031,10 +1031,15 @@ fn path_reference_rejection(
 }
 
 fn truncate_stream(value: &str) -> String {
+    let limit = if crate::minimal_loop::kev_client::is_kev_enabled() {
+        crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES
+    } else {
+        MAX_STREAM_BYTES
+    };
     crate::util::excerpt_with_newline_marker(
         value,
-        MAX_STREAM_BYTES,
-        &format!("[commandagent: bash output truncated at {MAX_STREAM_BYTES} bytes]"),
+        limit,
+        &format!("[commandagent: bash output truncated at {limit} bytes]"),
     )
 }
 

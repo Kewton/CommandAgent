@@ -80,6 +80,7 @@ pub fn run_with_provider_options(
     cli: Cli,
     provider_options: config::ProviderCliOptions,
 ) -> anyhow::Result<()> {
+    minimal_loop::kev_client::set_cli_kev_enabled(cli.enable_kev);
     let _tool_allow_policy = tools::allow_policy::install(cli.yes, &cli.allow);
     let _trace = run_trace::install(cli.trace);
     if extension_inventory::run_if_requested(&cli)? {

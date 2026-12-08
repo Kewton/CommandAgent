@@ -458,11 +458,12 @@ fn unmetered() -> Vec<Unmetered> {
         ModelCompletion,
         ProviderCheck,
         StartupProbe,
+        KevSidecar,
     ];
     for way in &all {
         match way {
             Workflow | ModelProbe | RequestPattern | GuiSend | ModelCompletion | ProviderCheck
-            | StartupProbe => {}
+            | StartupProbe | KevSidecar => {}
         }
     }
     all
