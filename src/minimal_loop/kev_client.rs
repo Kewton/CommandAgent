@@ -239,7 +239,11 @@ impl KevGate {
     }
 
     pub fn with_config(config: KevConfig, user_prompt: &str, workspace_root: &Path) -> Self {
-        let client = if config.enabled {
+        let unmetered_allowed = crate::structured_budget::entry::refuse(
+            crate::structured_budget::entry::Unmetered::KevSidecar,
+        )
+        .is_ok();
+        let client = if config.enabled && unmetered_allowed {
             Client::builder()
                 .timeout(Duration::from_millis(config.timeout_ms))
                 .connect_timeout(Duration::from_millis(config.timeout_ms.min(250)))
@@ -729,9 +733,7 @@ impl KevGate {
         let client = self.client.as_ref()?;
         let url = format!("{}{}", self.config.base_url, path);
         let resp = client.post(url).json(body).send().ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
+        let resp = resp.error_for_status().ok()?;
         resp.json::<Resp>().ok()
     }
 }
@@ -1023,16 +1025,18 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn compute_git_diff_hash(workspace_root: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &workspace_root.to_string_lossy(),
-            "diff",
-            "--no-color",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-C",
+        &workspace_root.to_string_lossy(),
+        "diff",
+        "--no-color",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let out = crate::bounded_process::run_with_timeout(&mut cmd, Duration::from_secs(2)).ok()?;
+    if !out.success() {
         return None;
     }
     let mut hasher = Sha256::new();
