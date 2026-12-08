@@ -574,6 +574,11 @@ fn run_session_planned(
     let mut execution_progress_tracker = ExecutionProgressTracker::default();
     let mut post_write_completion_tracker = PostWriteCompletionTracker::default();
     let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
+    let mut kev_gate = super::kev_client::KevGate::from_env(
+        &session.id,
+        user_prompt,
+        &config.workspace_root,
+    );
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
@@ -1741,6 +1746,23 @@ fn run_session_planned(
                 }
                 split_bash_segments = decision.split_segments.clone();
             }
+            let kev_soft_nudge = match kev_gate.before_tool_call(
+                &call.name,
+                &call.arguments,
+                &config.workspace_root,
+                config.eval_events_path.as_deref(),
+            ) {
+                super::kev_client::KevGuardDecision::Allow => None,
+                super::kev_client::KevGuardDecision::SoftNudge(notice) => Some(notice),
+                super::kev_client::KevGuardDecision::HardBlock(block_msg) => {
+                    session.messages.push(ConversationMessage::tool_result(
+                        call.name,
+                        Some(call.id),
+                        block_msg,
+                    ));
+                    continue;
+                }
+            };
             let tool_started = Instant::now();
             let result = {
                 let _guard = ui.before_tool_call(&call.name);
@@ -1821,6 +1843,7 @@ fn run_session_planned(
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
+                        kev_gate.note_successful_edit(std::slice::from_ref(&path), &config.workspace_root);
                         if !changed_paths.contains(&path) {
                             changed_paths.push(path.clone());
                         }
@@ -1835,6 +1858,7 @@ fn run_session_planned(
                         // Issue #1242: a new edit starts a fresh post-edit Bash
                         // failure count, so the wrap-up nudge can be given again.
                         post_edit_wrap_up.note_successful_write();
+                        kev_gate.note_successful_edit(&changed_paths, &config.workspace_root);
                         obligation_review.note_successful_edit();
                         budget_closing.note_write_success(&call.name, &call.arguments);
                         max_length_guard.write_or_edit_succeeded();
@@ -2101,6 +2125,19 @@ fn run_session_planned(
                     pressure_state.read_only_streak(),
                 );
             }
+            let result = if typed_refusal.is_none() {
+                kev_gate.after_tool_result(
+                    &call.name,
+                    &call.arguments,
+                    result,
+                    execution_progress == Some(ExecutionProgress::NotSuccessful),
+                    kev_soft_nudge,
+                    &config.workspace_root,
+                    config.eval_events_path.as_deref(),
+                )
+            } else {
+                result
+            };
             let message = match typed_refusal {
                 Some(refusal) => {
                     ConversationMessage::tool_refusal(call.name, Some(call.id), result, refusal)
