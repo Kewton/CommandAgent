@@ -405,6 +405,8 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "iteration_limit",
     "iterations_used",
     "judged_as",
+    "kev_advisory_semantic_repeat",
+    "kev_advisory_stagnation",
     "kev_blob_reinspect",
     "kev_context_gate",
     "kev_guard_hard_block",

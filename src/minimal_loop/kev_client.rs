@@ -130,6 +130,9 @@ struct ScoreSpansRequestPayload {
     spans: Vec<ScoreSpanItemPayload>,
     token_budget: usize,
     update_session: bool,
+    tool_name: String,
+    is_error: bool,
+    target_files: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +143,28 @@ struct ScoredSpanResponseItem {
     protected: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct GuardAdvisoryPayload {
+    #[serde(default)]
+    trigger: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    consecutive_same_error: usize,
+    #[serde(default)]
+    last_error_cosine_sim: f64,
+    #[serde(default)]
+    last_error_hybrid_sim: f64,
+    #[serde(default)]
+    read_only_streak: usize,
+    #[serde(default)]
+    cold_read_streak: usize,
+    #[serde(default)]
+    edit_count: usize,
+    #[serde(default)]
+    recommended_nudge: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct ScoreSpansResponsePayload {
     #[serde(default)]
@@ -148,6 +173,8 @@ struct ScoreSpansResponsePayload {
     latency_ms: f64,
     #[serde(default)]
     spans: Vec<ScoredSpanResponseItem>,
+    #[serde(default)]
+    advisory: Option<GuardAdvisoryPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,6 +220,14 @@ struct SessionEventPayload {
     error_type: String,
     error_message: String,
     target_files: Vec<String>,
+    tool_name: String,
+    is_error: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionEventResponsePayload {
+    #[serde(default)]
+    advisory: Option<GuardAdvisoryPayload>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +247,8 @@ pub struct KevTelemetry {
     pub guard_calls: usize,
     pub soft_nudges: usize,
     pub hard_blocks: usize,
+    pub advisory_semantic_repeats: usize,
+    pub advisory_stagnations: usize,
     pub blob_reinspects: usize,
     pub client_fallbacks: usize,
     pub total_tokens_in: usize,
@@ -225,6 +262,7 @@ pub struct KevGate {
     blob_counter: usize,
     repeat_strike: usize,
     edited_since_last_failure: bool,
+    initial_git_diff_hash: Option<String>,
     last_git_diff_hash: Option<String>,
     last_tool_name: Option<String>,
     failed_attempts: Vec<FailedAttemptPayload>,
@@ -266,6 +304,7 @@ impl KevGate {
             blob_counter: 0,
             repeat_strike: 0,
             edited_since_last_failure: false,
+            initial_git_diff_hash: diff_hash.clone(),
             last_git_diff_hash: diff_hash,
             last_tool_name: None,
             failed_attempts: Vec::new(),
@@ -473,25 +512,35 @@ impl KevGate {
             return raw_result;
         }
 
-        // Record failure state for Pre-Tool Guard
+        let target_files = extract_target_files(arguments, workspace_root);
+        let looks_failed =
+            tool_name == "Bash" && (bash_failed || output_looks_like_failure(&raw_result));
+        let is_read_only_bash =
+            tool_name == "Bash" && !looks_failed && is_read_only_bash_command(arguments);
+        let effective_tool_name = if is_read_only_bash {
+            "read_only_bash"
+        } else {
+            tool_name
+        };
+
+        // Record local failure state for Pre-Tool Guard safety valve
+        let mut bash_err_type = String::new();
+        let mut bash_err_msg = String::new();
         if tool_name == "Bash" {
-            let looks_failed = bash_failed || output_looks_like_failure(&raw_result);
             if looks_failed {
                 self.edited_since_last_failure = false;
                 let action = format_proposed_action(tool_name, arguments);
-                let err_type = detect_error_type(&raw_result);
-                let err_msg = extract_error_tail(&raw_result, 240);
-                let files = extract_target_files(arguments, workspace_root);
+                bash_err_type = detect_error_type(&raw_result);
+                bash_err_msg = extract_error_tail(&raw_result, 240);
                 self.failed_attempts.push(FailedAttemptPayload {
-                    action: action.clone(),
-                    error_type: err_type.clone(),
-                    error_message: err_msg.clone(),
-                    target_files: files.clone(),
+                    action,
+                    error_type: bash_err_type.clone(),
+                    error_message: bash_err_msg.clone(),
+                    target_files: target_files.clone(),
                 });
                 if self.failed_attempts.len() > 12 {
                     self.failed_attempts.remove(0);
                 }
-                self.post_session_event("failure", &action, &err_type, &err_msg, files);
             } else {
                 // Successful Bash run resets strike count!
                 self.repeat_strike = 0;
@@ -499,45 +548,175 @@ impl KevGate {
         }
 
         let est_tokens = estimate_tokens(&raw_result);
+        let mut post_tool_advisory: Option<GuardAdvisoryPayload> = None;
         let mut final_output = if est_tokens <= self.config.bypass_tokens {
-            // Short-text bypass: send lightweight summary event only, keep raw text verbatim
-            let summary_text = format!(
-                "{tool_name}: {}",
-                raw_result.lines().take(3).collect::<Vec<_>>().join(" ")
-            );
-            self.post_session_event(
-                "observation",
-                &truncate_chars(&summary_text, 240),
-                "",
-                "",
-                Vec::new(),
-            );
+            // Short-text bypass: keep raw text verbatim and send one Guard v2 state event.
+            if looks_failed {
+                let err_excerpt = extract_error_excerpt(&raw_result, 900);
+                post_tool_advisory = self.post_session_event(
+                    "failure",
+                    &err_excerpt,
+                    &bash_err_type,
+                    &bash_err_msg,
+                    target_files,
+                    "Bash",
+                    true,
+                );
+            } else if matches!(tool_name, "Edit" | "Write") {
+                let is_tracked_edit = if tool_name == "Edit" {
+                    true
+                } else {
+                    match (
+                        &self.initial_git_diff_hash,
+                        compute_git_diff_hash(workspace_root),
+                    ) {
+                        (Some(init), Some(cur)) => cur != *init,
+                        _ => true,
+                    }
+                };
+                if is_tracked_edit {
+                    post_tool_advisory =
+                        self.post_session_event("edit", "", "", "", target_files, tool_name, false);
+                } else {
+                    // Untracked scratch file creation (e.g., exp1.py, repro.py) leaves git diff
+                    // empty and must not reset exploration_stagnation tracking.
+                    post_tool_advisory = self.post_session_event(
+                        "read_only",
+                        "",
+                        "",
+                        "",
+                        target_files,
+                        tool_name,
+                        false,
+                    );
+                }
+            } else if matches!(
+                effective_tool_name,
+                "Read" | "Grep" | "Glob" | "read_only_bash"
+            ) {
+                post_tool_advisory = self.post_session_event(
+                    "read_only",
+                    "",
+                    "",
+                    "",
+                    target_files,
+                    effective_tool_name,
+                    false,
+                );
+            } else if tool_name == "Bash" {
+                post_tool_advisory =
+                    self.post_session_event("bash_ok", "", "", "", target_files, "Bash", false);
+            } else {
+                let summary_text = format!(
+                    "{tool_name}: {}",
+                    raw_result.lines().take(3).collect::<Vec<_>>().join(" ")
+                );
+                let _ = self.post_session_event(
+                    "observation",
+                    &truncate_chars(&summary_text, 240),
+                    "",
+                    "",
+                    Vec::new(),
+                    tool_name,
+                    false,
+                );
+            }
             raw_result
         } else {
-            self.compress_with_blob_pointer(
+            let compressed_res = self.compress_with_blob_pointer(
+                effective_tool_name,
                 tool_name,
                 arguments,
                 &raw_result,
+                looks_failed,
+                target_files,
                 est_tokens,
                 eval_events_path,
-            )
-            .unwrap_or_else(|| fail_open_cap_result(raw_result))
+            );
+            match compressed_res {
+                Some((compressed, advisory)) => {
+                    post_tool_advisory = advisory;
+                    compressed
+                }
+                None => fail_open_cap_result(raw_result),
+            }
         };
 
         if let Some(notice) = soft_nudge {
             final_output.push_str(&notice);
         }
+        if let Some(adv) = post_tool_advisory {
+            self.apply_post_tool_advisory(&mut final_output, tool_name, &adv, eval_events_path);
+        }
         final_output
     }
 
+    fn apply_post_tool_advisory(
+        &mut self,
+        output: &mut String,
+        tool_name: &str,
+        advisory: &GuardAdvisoryPayload,
+        eval_events_path: Option<&Path>,
+    ) {
+        if advisory.trigger == "none" || advisory.trigger.is_empty() {
+            return;
+        }
+        let Some(nudge) = advisory
+            .recommended_nudge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+
+        let event_name = match advisory.trigger.as_str() {
+            "semantic_error_repeat" => {
+                self.telemetry.advisory_semantic_repeats += 1;
+                "kev_advisory_semantic_repeat"
+            }
+            "exploration_stagnation" => {
+                self.telemetry.advisory_stagnations += 1;
+                "kev_advisory_stagnation"
+            }
+            _ => return,
+        };
+        self.telemetry.soft_nudges += 1;
+        output.push('\n');
+        output.push_str(nudge);
+
+        eval_events::emit(
+            eval_events_path,
+            json!({
+                "event": event_name,
+                "tool": tool_name,
+                "trigger": advisory.trigger,
+                "reason": advisory.reason,
+                "consecutive_same_error": advisory.consecutive_same_error,
+                "last_error_cosine_sim": advisory.last_error_cosine_sim,
+                "last_error_hybrid_sim": advisory.last_error_hybrid_sim,
+                "read_only_streak": advisory.read_only_streak,
+                "cold_read_streak": advisory.cold_read_streak,
+                "edit_count": advisory.edit_count,
+            }),
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "compression passes effective and raw tool names, error state, targets, token count, and telemetry path"
+    )]
     fn compress_with_blob_pointer(
         &mut self,
+        effective_tool_name: &str,
         tool_name: &str,
         arguments: &Value,
         raw_result: &str,
+        is_error: bool,
+        target_files: Vec<String>,
         tokens_in: usize,
         eval_events_path: Option<&Path>,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<GuardAdvisoryPayload>)> {
         let chunks = split_into_line_chunks(raw_result, tool_name);
         if chunks.len() <= 2 {
             return None;
@@ -573,6 +752,9 @@ impl KevGate {
                 .collect(),
             token_budget: self.config.budget_tokens,
             update_session: true,
+            tool_name: effective_tool_name.to_string(),
+            is_error,
+            target_files,
         };
 
         self.telemetry.score_calls += 1;
@@ -668,7 +850,7 @@ impl KevGate {
             }),
         );
 
-        Some(compressed)
+        Some((compressed, resp.advisory))
     }
 
     fn write_blob_file(&self, blob_id: &str, raw_result: &str) -> Option<PathBuf> {
@@ -696,6 +878,10 @@ impl KevGate {
         Some(path)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "session event helper maps directly to /v1/kev/sessions/{id}/events JSON fields"
+    )]
     fn post_session_event(
         &self,
         event_type: &str,
@@ -703,7 +889,9 @@ impl KevGate {
         error_type: &str,
         error_message: &str,
         target_files: Vec<String>,
-    ) {
+        tool_name: &str,
+        is_error: bool,
+    ) -> Option<GuardAdvisoryPayload> {
         let safe_sess: String = self
             .config
             .session_id
@@ -712,17 +900,22 @@ impl KevGate {
             .take(120)
             .collect();
         if safe_sess.is_empty() {
-            return;
+            return None;
         }
         let path = format!("/v1/kev/sessions/{safe_sess}/events");
+        let max_text_chars = if event_type == "failure" { 900 } else { 400 };
         let payload = SessionEventPayload {
             event_type: event_type.to_string(),
-            text: truncate_chars(text, 400),
+            text: truncate_chars(text, max_text_chars),
             error_type: error_type.to_string(),
             error_message: truncate_chars(error_message, 300),
             target_files,
+            tool_name: tool_name.to_string(),
+            is_error,
         };
-        let _ = self.post_json::<SessionEventPayload, Value>(&path, &payload);
+        let resp =
+            self.post_json::<SessionEventPayload, SessionEventResponsePayload>(&path, &payload)?;
+        resp.advisory
     }
 
     fn post_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
@@ -976,6 +1169,107 @@ fn extract_error_tail(raw: &str, max_chars: usize) -> String {
         .collect();
     let joined = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
     truncate_chars(&joined, max_chars)
+}
+
+fn extract_error_excerpt(raw: &str, max_chars: usize) -> String {
+    if let Some(pos) = raw.rfind("Traceback (most recent call last):") {
+        return truncate_chars(&raw[pos..], max_chars);
+    }
+    let tail: Vec<&str> = raw
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(18)
+        .collect();
+    let joined = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    truncate_chars(&joined, max_chars)
+}
+
+fn is_read_only_bash_command(arguments: &Value) -> bool {
+    let Some(raw_cmd) = arguments.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let mut cmd = raw_cmd.trim();
+    if cmd.is_empty() {
+        return false;
+    }
+    // Strip leading `cd <dir> && ` wrapper
+    if let Some(rest) = cmd.strip_prefix("cd ")
+        && let Some((_, after)) = rest.split_once("&&")
+    {
+        cmd = after.trim();
+    }
+    let lower = cmd
+        .to_ascii_lowercase()
+        .replace("2>/dev/null", "")
+        .replace("1>/dev/null", "")
+        .replace("&>/dev/null", "")
+        .replace(">/dev/null", "")
+        .replace("2>&1", "");
+    for mutating in [
+        ">",
+        "tee ",
+        "sed -i",
+        "rm ",
+        "mv ",
+        "cp ",
+        "mkdir ",
+        "touch ",
+        "chmod ",
+        "git commit",
+        "git checkout",
+        "git reset",
+        "git apply",
+        "git stash",
+        "patch ",
+        "pip ",
+        "pytest",
+        "python",
+        "cargo ",
+        "npm ",
+        "yarn ",
+        "make ",
+        "go test",
+        "runtests.py",
+    ] {
+        if lower.contains(mutating) {
+            return false;
+        }
+    }
+    let lower_trimmed = lower.trim();
+    if lower_trimmed.starts_with("git ") {
+        let sub = lower_trimmed.split_whitespace().nth(1).unwrap_or("");
+        return matches!(
+            sub,
+            "status" | "diff" | "log" | "show" | "branch" | "grep" | "rev-parse"
+        );
+    }
+    let first = lower_trimmed.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "cat"
+            | "head"
+            | "tail"
+            | "sed"
+            | "awk"
+            | "nl"
+            | "wc"
+            | "ls"
+            | "ll"
+            | "pwd"
+            | "find"
+            | "fd"
+            | "rg"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "ag"
+            | "tree"
+            | "file"
+            | "stat"
+            | "which"
+            | "whereis"
+    )
 }
 
 fn format_proposed_action(tool_name: &str, arguments: &Value) -> String {
@@ -1352,5 +1646,138 @@ mod tests {
             out.len()
         );
         assert!(out.contains("kev fail-open"));
+    }
+
+    #[test]
+    fn post_tool_advisory_appends_single_line_nudge_and_emits_telemetry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let events_path = tmp.path().join("events.jsonl");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind advisory mock");
+        let addr = listener.local_addr().expect("addr");
+        let _srv = thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let mut s = stream;
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let body = if first_line.contains("/events") {
+                    let trigger = if req_text.contains("\"failure\"") {
+                        "semantic_error_repeat"
+                    } else {
+                        "exploration_stagnation"
+                    };
+                    let nudge = if trigger == "semantic_error_repeat" {
+                        "[Kev Advisory] Same error pattern repeated 3x (sim=0.92). Switch strategy."
+                    } else {
+                        "[Kev Advisory] 14 consecutive read-only turns with 0 source edits. Edit a file now."
+                    };
+                    json!({
+                        "session_id": "test-adv",
+                        "turn_count": 3,
+                        "failed_attempt_count": 3,
+                        "drift_score": 0.01,
+                        "backend_used": "mlx",
+                        "advisory": {
+                            "trigger": trigger,
+                            "reason": "test_trigger",
+                            "consecutive_same_error": 3,
+                            "last_error_cosine_sim": 0.98,
+                            "last_error_hybrid_sim": 0.92,
+                            "read_only_streak": 14,
+                            "cold_read_streak": 0,
+                            "edit_count": 0,
+                            "recommended_nudge": nudge,
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({"ok": true}).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let cfg = KevConfig {
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            session_id: "test-adv".to_string(),
+            budget_tokens: 800,
+            bypass_tokens: 900,
+            timeout_ms: 500,
+            blob_root: tmp.path().join("blobs"),
+        };
+        let mut gate = KevGate::with_config(cfg, "Fix bug", tmp.path());
+
+        let out_err = gate.after_tool_result(
+            "Bash",
+            &json!({"command": "pytest tests/test_a.py"}),
+            "Traceback (most recent call last):\nAssertionError: bad".to_string(),
+            true,
+            None,
+            tmp.path(),
+            Some(&events_path),
+        );
+        assert!(out_err.ends_with(
+            "[Kev Advisory] Same error pattern repeated 3x (sim=0.92). Switch strategy."
+        ));
+        assert_eq!(gate.telemetry.advisory_semantic_repeats, 1);
+
+        let out_read = gate.after_tool_result(
+            "Read",
+            &json!({"path": "src/a.py"}),
+            "1: def f(): pass".to_string(),
+            false,
+            None,
+            tmp.path(),
+            Some(&events_path),
+        );
+        assert!(out_read.ends_with(
+            "[Kev Advisory] 14 consecutive read-only turns with 0 source edits. Edit a file now."
+        ));
+        assert_eq!(gate.telemetry.advisory_stagnations, 1);
+
+        let emitted = fs::read_to_string(&events_path).expect("read events");
+        assert!(emitted.contains("kev_advisory_semantic_repeat"));
+        assert!(emitted.contains("kev_advisory_stagnation"));
+    }
+
+    #[test]
+    fn read_only_bash_detection_distinguishes_inspection_from_tests() {
+        assert!(is_read_only_bash_command(&json!({"command": "git diff"})));
+        assert!(is_read_only_bash_command(
+            &json!({"command": "cd /testbed && sed -n '1,50p' foo.py"})
+        ));
+        assert!(is_read_only_bash_command(
+            &json!({"command": "cd /testbed && git log -1 && git branch -a 2>/dev/null | head"})
+        ));
+        assert!(is_read_only_bash_command(
+            &json!({"command": "cd /testbed && ls tests/ 2>&1 | head -20"})
+        ));
+        assert!(is_read_only_bash_command(
+            &json!({"command": "rg -n foo src/"})
+        ));
+        assert!(!is_read_only_bash_command(
+            &json!({"command": "cat foo > bar.py"})
+        ));
+        assert!(!is_read_only_bash_command(
+            &json!({"command": "pytest tests/"})
+        ));
+        assert!(!is_read_only_bash_command(
+            &json!({"command": "python repro.py"})
+        ));
+        assert!(!is_read_only_bash_command(
+            &json!({"command": "sed -i 's/a/b/' foo.py"})
+        ));
     }
 }
