@@ -740,10 +740,12 @@ fn has_unquoted_function_parentheses(text: &str) -> bool {
     let mut escaped = false;
     let mut open = false;
     let mut previous: Option<char> = None;
+    let mut previous_escaped = false;
     for ch in text.chars() {
         if escaped {
             escaped = false;
             previous = Some(ch);
+            previous_escaped = true;
             continue;
         }
         if single {
@@ -751,6 +753,7 @@ fn has_unquoted_function_parentheses(text: &str) -> bool {
                 single = false;
             }
             previous = Some(ch);
+            previous_escaped = false;
             continue;
         }
         if double {
@@ -760,6 +763,7 @@ fn has_unquoted_function_parentheses(text: &str) -> bool {
                 _ => {}
             }
             previous = Some(ch);
+            previous_escaped = false;
             continue;
         }
         match ch {
@@ -767,32 +771,34 @@ fn has_unquoted_function_parentheses(text: &str) -> bool {
             '\'' => single = true,
             '"' => double = true,
             '(' => {
-                // A `(` starts a shell word only after a blank, a word
-                // character, or a closing quote (a quoted function name). `$(`,
-                // `((`, and a parenthesis inside a word are an expansion,
-                // arithmetic, or operand, not a function name.
-                open = previous.is_none_or(|previous| {
-                    previous.is_whitespace()
-                        || previous == '_'
-                        || previous.is_alphanumeric()
-                        || previous == '"'
-                        || previous == '\''
-                });
+                // Fail closed (Issue #1309 review blocker): only an unescaped
+                // `$(` command substitution and `((` arithmetic / `$(( ))` are
+                // proven not to be a function definition. Every other unquoted
+                // `(` may start one, whatever character precedes it (`:()`,
+                // `f-()`, ...). An escaped `$` is a literal, not `$(`.
+                let expansion = matches!(previous, Some('$' | '(')) && !previous_escaped;
+                open = !expansion;
             }
             ')' if open => return true,
             ch if open && ch.is_whitespace() => {}
             _ => open = false,
         }
         previous = Some(ch);
+        previous_escaped = false;
     }
     false
 }
 
 /// Whether a literal `cd` destination is the workspace root itself (`cd .`,
-/// `cd <root>`), which changes no directory (Issue #1309).
+/// `cd <root>`), which changes no directory (Issue #1309). A spelling with a
+/// parent component or a glob character is never normalized: canonicalizing it
+/// could turn a different shell-resolved directory into the root base.
 fn is_root_destination(target: &str, root: Option<&Path>) -> bool {
     if target == "." {
         return true;
+    }
+    if target.contains("..") || is_glob_destination(target) {
+        return false;
     }
     if !Path::new(target).is_absolute() {
         return false;
@@ -962,6 +968,10 @@ mod tests {
             r#"cd sub && sed -i "s/a/b ( )/" file.py"#,
             r#"cd sub && sed -i 's/a/b()/' file.py"#,
             r#"cd sub && echo "f()""#,
+            // The explicit non-function openers stay open: `$(` command
+            // substitution, `$(( ))` and `(( ))` arithmetic.
+            r#"cd sub && echo $( )"#,
+            r#"cd sub && echo $((1 + 2))"#,
         ] {
             assert!(!inspect(command).undecidable, "{command}");
         }
@@ -1016,6 +1026,44 @@ mod tests {
             "cd sub && DIR\"STACK\"[1]=sub/link; popd; cat secret",
         ] {
             assert!(inspect(command).undecidable, "{command}");
+        }
+    }
+
+    /// Issue #1309 review blocker: the parenthesis scan must be fail-closed for
+    /// every shell word that can name a function, not only names ending in an
+    /// identifier character. `:`, `f-`, `f.`, `f+`, `f@`, `f%`, and `f/` are
+    /// all followed by an unquoted `()` here, so the definition is possible.
+    #[test]
+    fn unquoted_function_names_with_punctuation_stay_undecidable() {
+        for name in [":", "f-", "f.", "f+", "f@", "f%", "f/"] {
+            let command = format!("cd sub && {name}() {{ cd ..; }}; {name}; cat secret");
+            assert!(inspect(&command).undecidable, "{command}");
+        }
+    }
+
+    /// Issue #1309 review follow-up: `cd <root>/..` or `cd <root>/[x]` must not
+    /// be normalized to the root base. Only the literal `.` and the canonical
+    /// root spelling (without `..` or glob characters) count.
+    #[test]
+    fn root_destination_is_fail_closed_for_parent_and_glob_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("[id]")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let root_text = root.to_string_lossy();
+
+        assert!(is_root_destination(".", Some(&root)));
+        assert!(is_root_destination(&root_text, Some(&root)));
+        for target in [
+            format!("{root_text}/.."),
+            format!("{root_text}/sub/.."),
+            format!("{root_text}/[id]/.."),
+            format!("{root_text}/[id]"),
+            format!("{root_text}/*"),
+            format!("{root_text}/{{a,b}}"),
+        ] {
+            assert!(!is_root_destination(&target, Some(&root)), "{target}");
         }
     }
 

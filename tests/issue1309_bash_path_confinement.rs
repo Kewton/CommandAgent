@@ -41,6 +41,23 @@ fn fixture() -> Fixture {
     Fixture { _dir: dir, root }
 }
 
+/// Issue #1309 review blocker: two calls of a function that runs `cd sub` leave
+/// the shell in `sub/sub`, where the outward symlink sits. No other `link`
+/// exists, so only the function-definition mark can refuse the command.
+fn punctuation_fixture() -> Fixture {
+    let dir = fixture_tempdir();
+    let root = dir.path().join("ws");
+    std::fs::create_dir_all(root.join("sub/sub")).unwrap();
+    std::fs::write(root.join("sub/sub/file.py"), "x").unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret"), "x").unwrap();
+    std::fs::write(outside.join("pwn"), "x").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("sub/sub/link")).unwrap();
+    let root = root.canonicalize().unwrap();
+    Fixture { _dir: dir, root }
+}
+
 /// Issue #1309 RC-1: a >255-byte `/`-less read word names no directory entry,
 /// so the read proof exempts only its `ENAMETOOLONG` leaf.
 #[test]
@@ -182,6 +199,25 @@ fn security_monotonic_bases_after_cd_root() {
         path_confinement_rejection(&allowed, root).is_none(),
         "{allowed}"
     );
+}
+
+/// Issue #1309 review blocker: a function definition whose name ends in a
+/// non-identifier character is still a definition. Two calls can move the cwd
+/// to `sub/sub`, where the outward symlink sits, so the command is refused.
+#[test]
+fn security_punctuated_function_definitions_stay_undecidable() {
+    let fixture = punctuation_fixture();
+    let root = &fixture.root;
+
+    for command in [
+        ":() { cd sub; }; :; :; tee link/pwn",
+        "f-() { cd sub; }; f-; f-; cat link/secret",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "{command}"
+        );
+    }
 }
 
 /// Issue #1309 RC-4 safety: the sed/awk write files and the refused `grep`
