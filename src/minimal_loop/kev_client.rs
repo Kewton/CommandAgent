@@ -26,6 +26,16 @@ pub fn set_cli_kev_enabled(enabled: bool) {
     }
 }
 
+/// Returns true when CommandKev Fast Signal Lane is enabled via `--enable-kev` or `KEV_ENABLED`.
+pub(crate) fn is_kev_enabled() -> bool {
+    KEV_CLI_ENABLE_OVERRIDE.load(Ordering::SeqCst) || is_truthy_env("KEV_ENABLED")
+}
+
+/// Safe fallback byte cap when CommandKev is enabled (tools relax to 128 KB for Kev scoring,
+/// then Fail-Open falls back to this cap if Kev is unavailable).
+pub(crate) const KEV_DELEGATED_MAX_BYTES: usize = 128_000;
+const KEV_FAIL_OPEN_CAP_BYTES: usize = 24_000;
+
 fn is_truthy_env(key: &str) -> bool {
     std::env::var(key)
         .ok()
@@ -46,7 +56,7 @@ pub struct KevConfig {
 
 impl KevConfig {
     pub fn from_env(default_session_id: &str) -> Self {
-        let enabled = KEV_CLI_ENABLE_OVERRIDE.load(Ordering::SeqCst) || is_truthy_env("KEV_ENABLED");
+        let enabled = is_kev_enabled();
         let base_url = std::env::var("KEV_BASE_URL")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -61,12 +71,12 @@ impl KevConfig {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 100)
-            .unwrap_or(1200);
+            .unwrap_or(800);
         let bypass_tokens = std::env::var("KEV_BYPASS_TOKENS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 100)
-            .unwrap_or(1400);
+            .unwrap_or(900);
         // Client HTTP timeout slightly exceeds server's 300ms Fail-Open timer so server heuristic
         // fallback can respond cleanly, while still guaranteeing strict bounded latency.
         let timeout_ms = std::env::var("KEV_TIMEOUT_MS")
@@ -492,7 +502,7 @@ impl KevGate {
                 est_tokens,
                 eval_events_path,
             )
-            .unwrap_or(raw_result)
+            .unwrap_or_else(|| fail_open_cap_result(raw_result))
         };
 
         if let Some(notice) = soft_nudge {
@@ -530,7 +540,9 @@ impl KevGate {
                 .iter()
                 .map(|c| ScoreSpanItemPayload {
                     span_id: c.span_id.clone(),
-                    text: c.text.clone(),
+                    // Keep each span payload compact (~250 tok) for bounded Fast Signal Lane latency
+                    // while preserving full verbatim chunk text locally for output assembly & Blob.
+                    text: truncate_chars(&c.text, 1000),
                     source_type: source_type.to_string(),
                     protected: c.protected,
                     token_count: c.token_count,
@@ -741,22 +753,70 @@ fn is_boundary_line(line: &str) -> bool {
         || t.starts_with("error[E")
 }
 
+fn fail_open_cap_result(raw_result: String) -> String {
+    if raw_result.len() <= KEV_FAIL_OPEN_CAP_BYTES {
+        return raw_result;
+    }
+    crate::util::excerpt_with_newline_marker(
+        &raw_result,
+        KEV_FAIL_OPEN_CAP_BYTES,
+        &format!(
+            "[commandagent: output truncated at {KEV_FAIL_OPEN_CAP_BYTES} bytes (kev fail-open)]"
+        ),
+    )
+}
+
+fn is_code_boundary_line(line: &str) -> bool {
+    // Strip optional `123: ` line-number prefix produced by Read
+    let body = match line.split_once(": ") {
+        Some((prefix, rest)) if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) => {
+            rest
+        }
+        _ => line,
+    };
+    body.starts_with("def ")
+        || body.starts_with("async def ")
+        || body.starts_with("class ")
+        || body.starts_with("fn ")
+        || body.starts_with("pub fn ")
+        || body.starts_with("pub async fn ")
+        || body.starts_with("struct ")
+        || body.starts_with("pub struct ")
+        || body.starts_with("impl ")
+        || body.starts_with("enum ")
+        || body.starts_with("pub enum ")
+        || body.starts_with("function ")
+        || body.starts_with("export ")
+}
+
 fn split_into_line_chunks(raw: &str, tool_name: &str) -> Vec<LineSpanChunk> {
     let lines: Vec<&str> = raw.lines().collect();
     if lines.is_empty() {
         return Vec::new();
     }
-    let max_lines_per_chunk = if tool_name == "Grep" { 25 } else { 32 };
+    let base_lines = if tool_name == "Grep" { 20 } else { 28 };
+    // Adaptive chunk sizing: keep total chunk count strictly bounded (<= 28 chunks) even on
+    // 128 KB inputs so `/v1/kev/score_spans` stays well within the 200ms p95 Fast Signal Lane SLA.
+    let target_chunks = 18usize;
+    let max_lines_per_chunk = base_lines.max(lines.len().div_ceil(target_chunks));
+    let min_split_offset = (max_lines_per_chunk * 2 / 3).max(8);
     let mut chunks = Vec::new();
     let mut start_idx = 0usize;
 
     while start_idx < lines.len() {
         let mut end_idx = (start_idx + max_lines_per_chunk).min(lines.len());
-        // Split early at natural section boundaries after at least 6 lines
-        for idx in (start_idx + 6)..end_idx {
-            if is_boundary_line(lines[idx]) {
-                end_idx = idx;
-                break;
+        // Split early at natural section/symbol boundaries while chunk budget remains
+        if chunks.len() < 16 && end_idx > start_idx + min_split_offset {
+            for idx in (start_idx + min_split_offset)..end_idx {
+                let boundary = if tool_name == "Read" {
+                    is_code_boundary_line(lines[idx])
+                } else {
+                    is_boundary_line(lines[idx])
+                };
+                if boundary {
+                    end_idx = idx;
+                    break;
+                }
             }
         }
         let slice = &lines[start_idx..end_idx];
@@ -773,6 +833,24 @@ fn split_into_line_chunks(raw: &str, tool_name: &str) -> Vec<LineSpanChunk> {
         });
         start_idx = end_idx;
     }
+
+    // Cap protected chunks (keep first 1 + last 3 error blocks) so massive failure dumps
+    // cannot bypass the token budget; middle error blocks remain scored neurally by Kev.
+    let protected_indices: Vec<usize> = chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| if c.protected { Some(i) } else { None })
+        .collect();
+    if protected_indices.len() > 4 {
+        let keep_first = protected_indices[0];
+        let keep_tail_start = protected_indices[protected_indices.len() - 3];
+        for &idx in &protected_indices {
+            if idx != keep_first && idx < keep_tail_start {
+                chunks[idx].protected = false;
+            }
+        }
+    }
+
     chunks
 }
 
@@ -1167,5 +1245,65 @@ mod tests {
         );
         assert_eq!(decision, KevGuardDecision::Allow);
         assert!(gate.telemetry.client_fallbacks >= 1);
+    }
+
+    #[test]
+    fn adaptive_chunking_bounds_chunk_and_protected_counts_on_large_input() {
+        let mut lines = Vec::new();
+        for i in 1..=2400 {
+            if i % 100 == 0 {
+                lines.push(format!("FAILED tests/test_big.py::test_case_{i}"));
+            } else {
+                lines.push(format!("{i}: def helper_{i}(x): return x + {i} # padding text here"));
+            }
+        }
+        let raw = lines.join("\n");
+        assert!(raw.len() > 100_000);
+        let chunks = split_into_line_chunks(&raw, "Read");
+        assert!(
+            chunks.len() <= 32,
+            "expected <= 32 chunks for 2400-line input, got {}",
+            chunks.len()
+        );
+        let protected_cnt = chunks.iter().filter(|c| c.protected).count();
+        assert!(
+            protected_cnt <= 4,
+            "expected <= 4 protected chunks, got {protected_cnt}"
+        );
+        assert_eq!(chunks.first().unwrap().start_line, 1);
+        assert_eq!(chunks.last().unwrap().end_line, 2400);
+    }
+
+    #[test]
+    fn fail_open_caps_delegated_large_output_to_24kb() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (base_url, _srv) = spawn_mock_kev_server(false, 350);
+        let cfg = KevConfig {
+            enabled: true,
+            base_url,
+            session_id: "test-sess-cap".to_string(),
+            budget_tokens: 800,
+            bypass_tokens: 900,
+            timeout_ms: 100,
+            blob_root: tmp.path().join("blobs"),
+        };
+        let mut gate = KevGate::with_config(cfg, "Fix bug", tmp.path());
+        let big = "0123456789abcdef0123456789abcdef0123456789abcdef\n".repeat(1500);
+        assert!(big.len() > 60_000);
+        let out = gate.after_tool_result(
+            "Read",
+            &json!({"path": "big.py"}),
+            big,
+            false,
+            None,
+            tmp.path(),
+            None,
+        );
+        assert!(
+            out.len() <= 25_000,
+            "Fail-Open must cap delegated >24KB output safely, got {} bytes",
+            out.len()
+        );
+        assert!(out.contains("kev fail-open"));
     }
 }
