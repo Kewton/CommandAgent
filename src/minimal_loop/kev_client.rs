@@ -39,7 +39,12 @@ const KEV_FAIL_OPEN_CAP_BYTES: usize = 24_000;
 fn is_truthy_env(key: &str) -> bool {
     std::env::var(key)
         .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -361,15 +366,21 @@ impl KevGate {
             proposed_action: proposed_action.clone(),
             target_files: target_files.clone(),
             allowed_scope: self.allowed_scope.clone(),
-            failed_attempts: self.failed_attempts.iter().rev().take(6).rev().cloned().collect(),
+            failed_attempts: self
+                .failed_attempts
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .cloned()
+                .collect(),
         };
 
         self.telemetry.guard_calls += 1;
         let started = Instant::now();
-        let Some(resp) = self.post_json::<GuardRequestPayload, GuardResponsePayload>(
-            "/v1/kev/guard",
-            &req,
-        ) else {
+        let Some(resp) =
+            self.post_json::<GuardRequestPayload, GuardResponsePayload>("/v1/kev/guard", &req)
+        else {
             self.telemetry.client_fallbacks += 1;
             self.last_tool_name = Some(tool_name.to_string());
             return KevGuardDecision::Allow;
@@ -440,6 +451,10 @@ impl KevGate {
     /// - `<= 1,400 tokens`: verbatim passthrough + lightweight `/events` Coarse State update
     /// - `> 1,400 tokens`: persist full UTF-8 blob, score via `/v1/kev/score_spans`, keep selected/protected
     ///   verbatim in original order, collapse contiguous omitted spans into 1-line reversible pointer.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "post-tool context gate combines tool metadata, raw output, soft-nudge notice, and telemetry path"
+    )]
     pub fn after_tool_result(
         &mut self,
         tool_name: &str,
@@ -532,7 +547,11 @@ impl KevGate {
         // Step B: Call POST /v1/kev/score_spans with budget=1200
         let source_type = infer_source_type(tool_name, raw_result);
         let action_hint = format_proposed_action(tool_name, arguments);
-        let intent = format!("{} | Recent action: {}", self.intent_summary, truncate_chars(&action_hint, 160));
+        let intent = format!(
+            "{} | Recent action: {}",
+            self.intent_summary,
+            truncate_chars(&action_hint, 160)
+        );
         let payload = ScoreSpansRequestPayload {
             session_id: self.config.session_id.clone(),
             intent,
@@ -582,29 +601,30 @@ impl KevGate {
         let mut out_parts: Vec<String> = Vec::new();
         let mut omitted_run: Vec<&LineSpanChunk> = Vec::new();
 
-        let flush_omitted = |run: &mut Vec<&LineSpanChunk>,
-                             out: &mut Vec<String>,
-                             blob_path: &Path,
-                             prob_map: &std::collections::HashMap<String, f64>| {
-            if run.is_empty() {
-                return;
-            }
-            let start_line = run.first().map(|c| c.start_line).unwrap_or(1);
-            let end_line = run.last().map(|c| c.end_line).unwrap_or(start_line);
-            let n_lines = end_line.saturating_sub(start_line) + 1;
-            let omitted_tokens: usize = run.iter().map(|c| c.token_count).sum();
-            let max_rel = run
-                .iter()
-                .filter_map(|c| prob_map.get(&c.span_id).copied())
-                .fold(0.0_f64, f64::max);
-            let summary = summarize_omitted_run(run);
-            let peek_end = end_line.min(start_line + 199);
-            out.push(format!(
+        let flush_omitted =
+            |run: &mut Vec<&LineSpanChunk>,
+             out: &mut Vec<String>,
+             blob_path: &Path,
+             prob_map: &std::collections::HashMap<String, f64>| {
+                if run.is_empty() {
+                    return;
+                }
+                let start_line = run.first().map(|c| c.start_line).unwrap_or(1);
+                let end_line = run.last().map(|c| c.end_line).unwrap_or(start_line);
+                let n_lines = end_line.saturating_sub(start_line) + 1;
+                let omitted_tokens: usize = run.iter().map(|c| c.token_count).sum();
+                let max_rel = run
+                    .iter()
+                    .filter_map(|c| prob_map.get(&c.span_id).copied())
+                    .fold(0.0_f64, f64::max);
+                let summary = summarize_omitted_run(run);
+                let peek_end = end_line.min(start_line + 199);
+                out.push(format!(
                 "... [CommandKev omitted lines {start_line}-{end_line} ({n_lines} lines, ~{omitted_tokens} tokens, max_rel={max_rel:.2}; summary: {summary}) -> inspect via `sed -n '{start_line},{peek_end}p' {}` (max 200 lines/call)] ...",
                 blob_path.display()
             ));
-            run.clear();
-        };
+                run.clear();
+            };
 
         for chunk in &chunks {
             if keep_ids.contains(&chunk.span_id) {
@@ -652,7 +672,13 @@ impl KevGate {
             .config
             .session_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .take(96)
             .collect();
         let dir = self.config.blob_root.join(if safe_sess.is_empty() {
@@ -769,7 +795,9 @@ fn fail_open_cap_result(raw_result: String) -> String {
 fn is_code_boundary_line(line: &str) -> bool {
     // Strip optional `123: ` line-number prefix produced by Read
     let body = match line.split_once(": ") {
-        Some((prefix, rest)) if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) => {
+        Some((prefix, rest))
+            if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
             rest
         }
         _ => line,
@@ -807,11 +835,16 @@ fn split_into_line_chunks(raw: &str, tool_name: &str) -> Vec<LineSpanChunk> {
         let mut end_idx = (start_idx + max_lines_per_chunk).min(lines.len());
         // Split early at natural section/symbol boundaries while chunk budget remains
         if chunks.len() < 16 && end_idx > start_idx + min_split_offset {
-            for idx in (start_idx + min_split_offset)..end_idx {
+            for (idx, line) in lines
+                .iter()
+                .enumerate()
+                .take(end_idx)
+                .skip(start_idx + min_split_offset)
+            {
                 let boundary = if tool_name == "Read" {
-                    is_code_boundary_line(lines[idx])
+                    is_code_boundary_line(line)
                 } else {
-                    is_boundary_line(lines[idx])
+                    is_boundary_line(line)
                 };
                 if boundary {
                     end_idx = idx;
@@ -956,7 +989,10 @@ fn format_proposed_action(tool_name: &str, arguments: &Value) -> String {
     {
         return format!("{tool_name} {path}");
     }
-    format!("{tool_name} {}", truncate_chars(&arguments.to_string(), 180))
+    format!(
+        "{tool_name} {}",
+        truncate_chars(&arguments.to_string(), 180)
+    )
 }
 
 fn extract_target_files(arguments: &Value, workspace_root: &Path) -> Vec<String> {
@@ -988,7 +1024,12 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 
 fn compute_git_diff_hash(workspace_root: &Path) -> Option<String> {
     let out = Command::new("git")
-        .args(["-C", &workspace_root.to_string_lossy(), "diff", "--no-color"])
+        .args([
+            "-C",
+            &workspace_root.to_string_lossy(),
+            "diff",
+            "--no-color",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -1029,8 +1070,8 @@ mod tests {
                 let body = if first_line.contains("/v1/kev/score_spans") {
                     // Select only spans marked protected=true (simulating strict 1200-token pruning)
                     let json_start = req_text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
-                    let parsed: Value = serde_json::from_str(&req_text[json_start..])
-                        .unwrap_or_else(|_| json!({}));
+                    let parsed: Value =
+                        serde_json::from_str(&req_text[json_start..]).unwrap_or_else(|_| json!({}));
                     let spans_out: Vec<Value> = parsed["spans"]
                         .as_array()
                         .cloned()
@@ -1097,14 +1138,18 @@ mod tests {
 
         let mut lines = Vec::new();
         for i in 1..=120 {
-            lines.push(format!("tests/test_ok.py::test_pass_{i:03} PASSED in 0.01s"));
+            lines.push(format!(
+                "tests/test_ok.py::test_pass_{i:03} PASSED in 0.01s"
+            ));
         }
         lines.push("Traceback (most recent call last):".to_string());
         lines.push("  File \"src/calc.py\", line 42, in divide".to_string());
         lines.push("AssertionError: expected 0 got None".to_string());
         lines.push("FAILED tests/test_calc.py::test_divide".to_string());
         for i in 121..=220 {
-            lines.push(format!("DeprecationWarning: legacy option #{i} is deprecated"));
+            lines.push(format!(
+                "DeprecationWarning: legacy option #{i} is deprecated"
+            ));
         }
         let raw = lines.join("\n");
         let raw_tokens = estimate_tokens(&raw);
@@ -1237,12 +1282,8 @@ mod tests {
             None,
         );
         assert_eq!(out, raw);
-        let decision = gate.before_tool_call(
-            "Bash",
-            &json!({"command": "pytest"}),
-            tmp.path(),
-            None,
-        );
+        let decision =
+            gate.before_tool_call("Bash", &json!({"command": "pytest"}), tmp.path(), None);
         assert_eq!(decision, KevGuardDecision::Allow);
         assert!(gate.telemetry.client_fallbacks >= 1);
     }
@@ -1254,7 +1295,9 @@ mod tests {
             if i % 100 == 0 {
                 lines.push(format!("FAILED tests/test_big.py::test_case_{i}"));
             } else {
-                lines.push(format!("{i}: def helper_{i}(x): return x + {i} # padding text here"));
+                lines.push(format!(
+                    "{i}: def helper_{i}(x): return x + {i} # padding text here"
+                ));
             }
         }
         let raw = lines.join("\n");

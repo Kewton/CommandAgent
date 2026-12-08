@@ -574,11 +574,8 @@ fn run_session_planned(
     let mut execution_progress_tracker = ExecutionProgressTracker::default();
     let mut post_write_completion_tracker = PostWriteCompletionTracker::default();
     let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
-    let mut kev_gate = super::kev_client::KevGate::from_env(
-        &session.id,
-        user_prompt,
-        &config.workspace_root,
-    );
+    let mut kev_gate =
+        super::kev_client::KevGate::from_env(&session.id, user_prompt, &config.workspace_root);
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
@@ -1843,7 +1840,10 @@ fn run_session_planned(
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
-                        kev_gate.note_successful_edit(std::slice::from_ref(&path), &config.workspace_root);
+                        kev_gate.note_successful_edit(
+                            std::slice::from_ref(&path),
+                            &config.workspace_root,
+                        );
                         if !changed_paths.contains(&path) {
                             changed_paths.push(path.clone());
                         }
