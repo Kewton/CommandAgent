@@ -12,7 +12,7 @@ use crate::mode::ExecutionMode;
 use super::args_recovery::recover_tool_arguments;
 use super::path_guard::{
     WorkspacePathNormalizationKind, normalize_absolute_workspace_glob, normalize_workspace_path,
-    resolve_existing_checked, resolve_for_create,
+    normalize_workspace_path_for_existing_target, resolve_existing_checked, resolve_for_create,
 };
 use super::repeated_read::{COMPACT_HEAD_LINES, ReadDecision, RepeatedReadCache};
 use super::workspace_policy::{WorkspacePolicy, ensure_tool_path_allowed};
@@ -400,7 +400,7 @@ impl ToolRegistry {
             }
             "Edit" => {
                 let raw = required_string(arguments, "path")?;
-                let normalized = normalize_path_arg(context, "Edit", raw)?;
+                let normalized = normalize_path_arg(context, "Edit", raw, true)?;
                 super::hidden_path::ensure_reference_allowed(
                     &context.root,
                     &normalized,
@@ -489,7 +489,11 @@ fn resolve_policy_checked_path(
     raw: &str,
     resolution: PathResolution<'_>,
 ) -> anyhow::Result<PolicyCheckedPath> {
-    let mut normalized = normalize_path_arg(context, tool, raw)?;
+    // Issue #1305: Read needs an existing file, so a root-anchor salvage is
+    // adopted only when it resolves inside the workspace. Write keeps its
+    // create-salvage.
+    let require_existing_salvage = matches!(resolution, PathResolution::Read(_));
+    let mut normalized = normalize_path_arg(context, tool, raw, require_existing_salvage)?;
     if matches!(resolution, PathResolution::Read(_))
         && !context.root.join(&normalized).exists()
         && let Some(fallback) = required_path_suffix_fallback(&normalized, &context.expected_paths)
@@ -525,8 +529,18 @@ fn resolve_policy_checked_path(
     Ok(PolicyCheckedPath { path, checked_root })
 }
 
-fn normalize_path_arg(context: &ToolContext, tool: &str, raw: &str) -> anyhow::Result<String> {
-    match normalize_workspace_path(&context.root, raw) {
+fn normalize_path_arg(
+    context: &ToolContext,
+    tool: &str,
+    raw: &str,
+    require_existing_salvage: bool,
+) -> anyhow::Result<String> {
+    let normalization = if require_existing_salvage {
+        normalize_workspace_path_for_existing_target(&context.root, raw)
+    } else {
+        normalize_workspace_path(&context.root, raw)
+    };
+    match normalization {
         Ok(Some(normalization)) => {
             match normalization.kind {
                 WorkspacePathNormalizationKind::AbsoluteInsideWorkspace => {
@@ -1419,6 +1433,172 @@ mod tests {
         assert!(event_text.contains(r#""tool":"Write""#));
         assert!(event_text.contains(r#""normalized":"package.json""#));
         assert!(event_text.contains(r#""method":"root_anchor_last_two_components""#));
+    }
+
+    fn issue1305_context(
+        root: &std::path::Path,
+        events: Option<std::path::PathBuf>,
+    ) -> ToolContext {
+        ToolContext {
+            root: root.to_path_buf(),
+            mode: ExecutionMode::Act,
+            auto_approve: true,
+            interactive_approval: false,
+            offline: false,
+            workspace_policy: WorkspacePolicy::NormalTask,
+            eval_events_path: events,
+            expected_paths: Vec::new(),
+            protected_paths: Vec::new(),
+        }
+    }
+
+    /// Issue #1305: a depth-2 root that can be created, standing in for the
+    /// `/testbed` root the report used. Its last two components are the anchor.
+    fn issue1305_depth_two_root(dir: &std::path::Path) -> std::path::PathBuf {
+        let root = dir.join("envs/testbed");
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Issue #1305 AC4: a nonexistent salvage candidate is refused as a
+    /// recoverable confinement error and nothing is reported as salvaged.
+    #[test]
+    fn read_rejects_nonexistent_root_anchor_salvage_as_confinement_error() {
+        let registry = ToolRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = issue1305_depth_two_root(dir.path());
+        let events = dir.path().join("events.jsonl");
+        let context = issue1305_context(&root, Some(events.clone()));
+        let raw = "/opt/miniconda3/envs/testbed/lib/python3.9/site-packages/matplotlib/ticker.py";
+
+        let err = registry
+            .execute("Read", &json!({"path": raw}), &context)
+            .unwrap_err();
+
+        assert_eq!(tool_error_kind(&err), "path_confinement_error", "{err:#}");
+        assert!(
+            crate::tools::path_guard::recoverable_workspace_path_rejection(&err),
+            "{err:#}"
+        );
+        assert!(!recoverable_tool_error(&err), "{err:#}");
+        assert!(!root.join("lib").exists());
+        let event_text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            !event_text.contains(r#""event":"tool_args_path_salvaged""#),
+            "{event_text}"
+        );
+    }
+
+    /// Issue #1305 AC5: a missing leading slash with a nonexistent candidate
+    /// keeps the recoverable malformed refusal instead of a fabricated path.
+    #[test]
+    fn read_rejects_nonexistent_missing_leading_slash_salvage_as_malformed() {
+        let registry = ToolRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = issue1305_depth_two_root(dir.path());
+        let events = dir.path().join("events.jsonl");
+        let context = issue1305_context(&root, Some(events.clone()));
+        let raw = "Users/user/opt/envs/testbed/lib/x.py";
+
+        let err = registry
+            .execute("Read", &json!({"path": raw}), &context)
+            .unwrap_err();
+
+        assert_eq!(tool_error_kind(&err), "tool_args_path_malformed", "{err:#}");
+        assert!(recoverable_tool_error(&err), "{err:#}");
+        assert!(!root.join("lib").exists());
+        let event_text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            event_text.contains(r#""event":"tool_args_path_malformed""#),
+            "{event_text}"
+        );
+        assert!(event_text.contains(r#""accepted":false"#), "{event_text}");
+        assert!(
+            !event_text.contains(r#""event":"tool_args_path_salvaged""#),
+            "{event_text}"
+        );
+    }
+
+    /// Issue #1305 AC6: a candidate that resolves through a symlink to the
+    /// outside is refused identically whether the outside target exists, is
+    /// absent, broken, or circular. `Path::exists()` would make the present
+    /// case differ, which is the existence oracle this pins against.
+    #[cfg(unix)]
+    #[test]
+    fn read_salvage_rejects_symlink_escape_without_existence_oracle() {
+        let registry = ToolRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = issue1305_depth_two_root(dir.path());
+        let events = dir.path().join("events.jsonl");
+        let context = issue1305_context(&root, Some(events.clone()));
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("payload.txt"), "outside secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("present")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nothing"), root.join("absent")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("nothing/deeper"), root.join("broken")).unwrap();
+        std::os::unix::fs::symlink(root.join("circular"), root.join("circular")).unwrap();
+
+        let mut messages = Vec::new();
+        for link in ["present", "absent", "broken", "circular"] {
+            let raw = format!("/opt/envs/testbed/{link}/payload.txt");
+            let err = registry
+                .execute("Read", &json!({"path": raw}), &context)
+                .unwrap_err();
+            assert_eq!(
+                tool_error_kind(&err),
+                "path_confinement_error",
+                "{link}: {err:#}"
+            );
+            assert!(
+                crate::tools::path_guard::recoverable_workspace_path_rejection(&err),
+                "{link}: {err:#}"
+            );
+            messages.push(err.to_string());
+        }
+        assert!(
+            messages.windows(2).all(|pair| pair[0] == pair[1]),
+            "{messages:?}"
+        );
+        let event_text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            !event_text.contains(r#""event":"tool_args_path_salvaged""#),
+            "{event_text}"
+        );
+        assert!(!event_text.contains("outside secret"), "{event_text}");
+    }
+
+    /// Issue #1305 AC8: `Edit` also requires a resolvable salvage candidate;
+    /// the nonexistent one is refused and nothing is created.
+    #[test]
+    fn edit_rejects_nonexistent_root_anchor_salvage_as_confinement_error() {
+        let registry = ToolRegistry::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = issue1305_depth_two_root(dir.path());
+        let events = dir.path().join("events.jsonl");
+        let context = issue1305_context(&root, Some(events.clone()));
+        let raw = "/opt/miniconda3/envs/testbed/lib/x.py";
+
+        let err = registry
+            .execute(
+                "Edit",
+                &json!({"path": raw, "old_string": "a", "new_string": "b"}),
+                &context,
+            )
+            .unwrap_err();
+
+        assert_eq!(tool_error_kind(&err), "path_confinement_error", "{err:#}");
+        assert!(
+            crate::tools::path_guard::recoverable_workspace_path_rejection(&err),
+            "{err:#}"
+        );
+        assert!(!root.join("lib").exists());
+        assert!(!root.join("lib/x.py").exists());
+        let event_text = std::fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            !event_text.contains(r#""event":"tool_args_path_salvaged""#),
+            "{event_text}"
+        );
     }
 
     #[test]
