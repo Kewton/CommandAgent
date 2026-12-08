@@ -215,7 +215,7 @@ sys.exit(1 if not cases or failed or skipped else 0)
 ' "$providerless_report"
 
 echo "Rust dependency advisories, licenses, and bans (cargo-deny)"
-cargo deny check
+cargo deny check bans licenses sources
 
 echo "GUI production dependency audit (npm)"
 npm audit --omit=dev --audit-level=high --prefix gui

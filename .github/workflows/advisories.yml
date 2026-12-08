@@ -1,0 +1,38 @@
+name: advisories
+
+# The advisory check does not run in the pull-request gate. scripts/ci.sh runs
+# `cargo deny check bans licenses sources` there, so a newly published RUSTSEC
+# entry does not turn every open pull request red regardless of its diff
+# (RUSTSEC-2026-0649 on 2026-12-07). This workflow runs the advisory check once
+# a day, on every push to develop, and on demand. A failure is the run's own
+# failure: there is no continue-on-error, no `|| true`, and no ignore entry.
+# The release workflow keeps the full `cargo deny check` as a blocking gate.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories
+  cancel-in-progress: false
+
+jobs:
+  advisories:
+    name: Dependency advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: Rust dependency advisories (cargo-deny)
+        run: cargo deny check advisories

@@ -5,8 +5,14 @@
 # checks (fmt, default clippy, full tests, guardrails) do not look at the
 # dependency graph at all.
 #
-# Checks run: advisories, bans, licenses, sources (the `cargo deny check`
-# default set). See docs/dev/dev-guardrails.md for the surrounding CI contract.
+# Checks run: bans, licenses, and sources in the pull-request gate
+# (scripts/ci.sh). The advisory check runs outside that gate, in
+# .github/workflows/advisories.yml (daily, on every push to develop, and on
+# demand) and as a blocking gate in .github/workflows/release.yml, so a newly
+# published advisory does not fail every open pull request regardless of its
+# diff (RUSTSEC-2026-0649). A release still requires the full
+# `cargo deny check`. See docs/dev/dev-guardrails.md for the surrounding CI
+# contract.
 
 [advisories]
 # A new advisory must fail the check; add an entry here only with a written
