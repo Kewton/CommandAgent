@@ -165,9 +165,15 @@ impl Inspection {
             .collect()
     }
 
-    /// The base-joined forms of a relative path, including the root form.
-    pub(crate) fn all_variants(&self, path: &str) -> Vec<String> {
-        self.bases.iter().map(|base| join(base, path)).collect()
+    /// The base-joined forms of a relative path, each with whether the base
+    /// carries a glob or brace metacharacter (Issue #1309). The second-stage
+    /// read-word check uses the read-only literal proof for a literal base and
+    /// keeps the expansion proof for a pattern-bearing one.
+    pub(crate) fn all_variants_with_pattern(&self, path: &str) -> Vec<(bool, String)> {
+        self.bases
+            .iter()
+            .map(|base| (is_pattern_base(base), join(base, path)))
+            .collect()
     }
 }
 
@@ -232,22 +238,25 @@ fn walk(text: &str, ambiguous: bool, cr_mode: CrMode, root: Option<&Path>) -> In
     let mut for_rounds: Option<usize> = None;
     let mut function_keyword = false;
     for word in tokens.iter().filter_map(word_token) {
-        if names_variable(word, "CDPATH") {
+        if names_variable(&word.text, "CDPATH") {
             cdpath = true;
-            cdpath_unsafe |= word != "CDPATH=";
+            cdpath_unsafe |= word.text != "CDPATH=";
         }
-        if names_variable(word, "DIRSTACK") {
+        if names_variable(&word.text, "DIRSTACK") {
             dirstack = true;
         }
-        if matches!(word, "for" | "while" | "until" | "select") {
+        // Issue #1309: a quoted `for`/`function`/... is an operand or display
+        // text, not a shell keyword. The `CDPATH`/`DIRSTACK` name checks above
+        // stay quote-blind on purpose: a quoted name still sets the variable.
+        if !word.quoted && matches!(word.text.as_str(), "for" | "while" | "until" | "select") {
             loop_keyword = true;
             loop_count += 1;
         }
-        if word == "function" {
+        if !word.quoted && word.text == "function" {
             function_keyword = true;
         }
     }
-    if text.contains("()") {
+    if has_unquoted_function_parentheses(text) {
         function_keyword = true;
     }
 
@@ -319,8 +328,16 @@ fn walk(text: &str, ambiguous: bool, cr_mode: CrMode, root: Option<&Path>) -> In
         let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
         match program.as_str() {
             "cd" => {
-                has_cd = true;
                 let target = positional_operands(&arguments).first().copied();
+                // Issue #1309: `cd <root>` and `cd .` leave the shell at the
+                // workspace root. They add no candidate and are not a working
+                // directory change, so `has_working_directory()` stays false
+                // for a command built only from them. Earlier `cd` candidates
+                // are never removed (the monotonic union is unchanged).
+                if target.is_some_and(|target| is_root_destination(target, root)) {
+                    continue;
+                }
+                has_cd = true;
                 // `cd` with no operand goes to `$HOME`, which is not a candidate.
                 unknown_destination |= target.is_none();
                 if let Some(target) = target {
@@ -705,11 +722,95 @@ fn collect_option_directories(
     }
 }
 
-fn word_token(token: &ShellToken) -> Option<&str> {
+fn word_token(token: &ShellToken) -> Option<&WordToken> {
     match token {
-        ShellToken::Word(word) => Some(word.text.as_str()),
+        ShellToken::Word(word) => Some(word),
         _ => None,
     }
+}
+
+/// Whether the text holds an unquoted, empty parenthesis pair `(` ... `)`
+/// (spaces and tabs allowed between), the parenthesis form of a shell function
+/// definition (`f()`, `f ()`, `f ( )`, Issue #1309). A pair inside single or
+/// double quotes, an escaped parenthesis, a `$(` expansion, and an arithmetic
+/// `(( ... ))` are not a definition.
+fn has_unquoted_function_parentheses(text: &str) -> bool {
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    let mut open = false;
+    let mut previous: Option<char> = None;
+    let mut previous_escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+            previous = Some(ch);
+            previous_escaped = true;
+            continue;
+        }
+        if single {
+            if ch == '\'' {
+                single = false;
+            }
+            previous = Some(ch);
+            previous_escaped = false;
+            continue;
+        }
+        if double {
+            match ch {
+                '"' => double = false,
+                '\\' => escaped = true,
+                _ => {}
+            }
+            previous = Some(ch);
+            previous_escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '\'' => single = true,
+            '"' => double = true,
+            '(' => {
+                // Fail closed (Issue #1309 review blocker): only an unescaped
+                // `$(` command substitution and `((` arithmetic / `$(( ))` are
+                // proven not to be a function definition. Every other unquoted
+                // `(` may start one, whatever character precedes it (`:()`,
+                // `f-()`, ...). An escaped `$` is a literal, not `$(`.
+                let expansion = matches!(previous, Some('$' | '(')) && !previous_escaped;
+                open = !expansion;
+            }
+            ')' if open => return true,
+            ch if open && ch.is_whitespace() => {}
+            _ => open = false,
+        }
+        previous = Some(ch);
+        previous_escaped = false;
+    }
+    false
+}
+
+/// Whether a literal `cd` destination is the workspace root itself (`cd .`,
+/// `cd <root>`), which changes no directory (Issue #1309). A spelling with a
+/// parent component or a glob character is never normalized: canonicalizing it
+/// could turn a different shell-resolved directory into the root base.
+fn is_root_destination(target: &str, root: Option<&Path>) -> bool {
+    if target == "." {
+        return true;
+    }
+    if target.contains("..") || is_glob_destination(target) {
+        return false;
+    }
+    if !Path::new(target).is_absolute() {
+        return false;
+    }
+    let Some(root) = root else {
+        return false;
+    };
+    let Ok(target) = Path::new(target).canonicalize() else {
+        return false;
+    };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    target == root
 }
 
 fn find_operand_token<'a>(word_tokens: &[&'a WordToken], target: &str) -> Option<&'a WordToken> {
@@ -848,6 +949,122 @@ mod tests {
 
     fn bases(command: &str) -> Vec<String> {
         inspect(command).bases
+    }
+
+    /// Issue #1309 RC-2: a quoted `for`/`while`/`until`/`select`/`function`
+    /// word and a parenthesis pair inside quotes are operands, not shell
+    /// keywords, so they do not make the working directory undecidable.
+    /// `cd .` and `cd <root>` are normalized to the existing root base.
+    #[test]
+    fn quoted_keywords_and_parens_do_not_mark_undecidable() {
+        for command in [
+            r#"cd sub && grep "function" file.py"#,
+            r#"cd sub && grep "for" file.py"#,
+            r#"cd sub && grep "while" file.py"#,
+            r#"cd sub && grep "until" file.py"#,
+            r#"cd sub && grep "select" file.py"#,
+            r#"cd sub && python -c "import os; print(os.getcwd())""#,
+            r#"cd sub && sed -i "s/a/b()/" file.py"#,
+            r#"cd sub && sed -i "s/a/b ( )/" file.py"#,
+            r#"cd sub && sed -i 's/a/b()/' file.py"#,
+            r#"cd sub && echo "f()""#,
+            // The explicit non-function openers stay open: `$(` command
+            // substitution, `$(( ))` and `(( ))` arithmetic.
+            r#"cd sub && echo $( )"#,
+            r#"cd sub && echo $((1 + 2))"#,
+        ] {
+            assert!(!inspect(command).undecidable, "{command}");
+        }
+        // The quoted keyword still reaches the relative read check.
+        assert!(
+            inspect(r#"cd sub && grep "function" file.py"#)
+                .relative_words
+                .iter()
+                .any(|word| word == "function")
+        );
+
+        // `cd .` stays at the root base and adds no working directory.
+        assert_eq!(bases("cd ."), vec![String::new()]);
+        assert!(!inspect("cd .").has_working_directory());
+        assert!(!inspect("cd .").undecidable);
+        assert_eq!(bases("cd sub && cd ."), vec!["", "sub"]);
+
+        // `cd <root>` canonicalizes to the root base too.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let absolute_root = root.to_string_lossy().to_string();
+        for command in [
+            format!("cd {absolute_root} && python -c \"import os; print(os.getcwd())\""),
+            format!("cd {absolute_root} && sed -i \"s/a/b()/\" file.py"),
+        ] {
+            let inspection = super::inspect(&command, Some(&root));
+            assert_eq!(inspection.bases, vec![String::new()], "{command}");
+            assert!(!inspection.has_working_directory(), "{command}");
+            assert!(!inspection.undecidable, "{command}");
+        }
+    }
+
+    /// Issue #1309 RC-2: a real unquoted function or loop keyword after a
+    /// non-root `cd`, and a quoted `CDPATH`/`DIRSTACK` name, stay undecidable.
+    #[test]
+    fn unquoted_functions_and_quoted_cdpath_stay_undecidable() {
+        for command in [
+            "cd sub && f() { cd ..; }; f; cat secret",
+            "cd sub && f () { cd ..; }; f; cat secret",
+            "cd sub && f ( ) { cd ..; }; f; cat secret",
+            "cd sub && f\n() { cd ..; }; f; cat secret",
+            "cd sub && \"f\"() { cd ..; }; f; cat secret",
+            "cd sub && 'f'() { cd ..; }; f; cat secret",
+            "cd sub && function f { cd ..; }; f; cat secret",
+            "cd sub && for i in 1; do true; done; cat secret",
+            "cd sub && while false; do true; done; cat secret",
+            "cd sub && until false; do true; done; cat secret",
+            r#"cd sub && grep "CDPATH" file.py"#,
+            "cd sub && export \"CDPATH\"=sub; cat secret",
+            "cd sub && DIR\"STACK\"[1]=sub/link; popd; cat secret",
+        ] {
+            assert!(inspect(command).undecidable, "{command}");
+        }
+    }
+
+    /// Issue #1309 review blocker: the parenthesis scan must be fail-closed for
+    /// every shell word that can name a function, not only names ending in an
+    /// identifier character. `:`, `f-`, `f.`, `f+`, `f@`, `f%`, and `f/` are
+    /// all followed by an unquoted `()` here, so the definition is possible.
+    #[test]
+    fn unquoted_function_names_with_punctuation_stay_undecidable() {
+        for name in [":", "f-", "f.", "f+", "f@", "f%", "f/"] {
+            let command = format!("cd sub && {name}() {{ cd ..; }}; {name}; cat secret");
+            assert!(inspect(&command).undecidable, "{command}");
+        }
+    }
+
+    /// Issue #1309 review follow-up: `cd <root>/..` or `cd <root>/[x]` must not
+    /// be normalized to the root base. Only the literal `.` and the canonical
+    /// root spelling (without `..` or glob characters) count.
+    #[test]
+    fn root_destination_is_fail_closed_for_parent_and_glob_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("[id]")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let root_text = root.to_string_lossy();
+
+        assert!(is_root_destination(".", Some(&root)));
+        assert!(is_root_destination(&root_text, Some(&root)));
+        for target in [
+            format!("{root_text}/.."),
+            format!("{root_text}/sub/.."),
+            format!("{root_text}/[id]/.."),
+            format!("{root_text}/[id]"),
+            format!("{root_text}/*"),
+            format!("{root_text}/{{a,b}}"),
+        ] {
+            assert!(!is_root_destination(&target, Some(&root)), "{target}");
+        }
     }
 
     #[test]
@@ -1014,10 +1231,12 @@ mod tests {
             inspection.relative_variants("link/secret"),
             vec!["sub/link/secret"]
         );
-        assert_eq!(
-            inspection.all_variants("link"),
-            vec!["link".to_string(), "sub/link".to_string()]
-        );
+        let variants: Vec<String> = inspection
+            .all_variants_with_pattern("link")
+            .into_iter()
+            .map(|(_, joined)| joined)
+            .collect();
+        assert_eq!(variants, vec!["link".to_string(), "sub/link".to_string()]);
     }
 
     #[test]

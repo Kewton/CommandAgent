@@ -81,6 +81,27 @@ pub fn normalize_workspace_path(
     root: &Path,
     raw: &str,
 ) -> anyhow::Result<Option<WorkspacePathNormalization>> {
+    normalize_workspace_path_inner(root, raw, false)
+}
+
+/// Issue #1305: the same normalization for the tools that need an existing
+/// target (`Read` and `Edit`). A root-anchor salvage is adopted only when the
+/// candidate resolves inside the workspace, so a fabricated relative path is
+/// never handed to the tool. Falling through keeps the existing refusal, which
+/// is recoverable. `Path::exists()` is deliberately not used here: it follows
+/// an outward symlink and would make the refusal an existence oracle.
+pub(super) fn normalize_workspace_path_for_existing_target(
+    root: &Path,
+    raw: &str,
+) -> anyhow::Result<Option<WorkspacePathNormalization>> {
+    normalize_workspace_path_inner(root, raw, true)
+}
+
+fn normalize_workspace_path_inner(
+    root: &Path,
+    raw: &str,
+    require_existing_salvage: bool,
+) -> anyhow::Result<Option<WorkspacePathNormalization>> {
     if raw.as_bytes().contains(&0) {
         bail!("path contains NUL byte; {EXPECTED_PATH_FORM}");
     }
@@ -94,15 +115,7 @@ pub fn normalize_workspace_path(
             let root = root
                 .canonicalize()
                 .context("workspace root is not accessible")?;
-            if let Some(relative) = root_anchor_salvage(&root, path) {
-                return Ok(Some(WorkspacePathNormalization {
-                    relative,
-                    kind: WorkspacePathNormalizationKind::MissingLeadingSlashRootAnchorSalvage,
-                }));
-            }
-            bail!(
-                "tool_args_path_malformed: path looks like an absolute path missing its leading slash; {EXPECTED_PATH_FORM}"
-            );
+            return normalize_with_canonical_root(&root, raw, require_existing_salvage);
         }
         return Ok(None);
     }
@@ -110,10 +123,36 @@ pub fn normalize_workspace_path(
     let root = root
         .canonicalize()
         .context("workspace root is not accessible")?;
+    normalize_with_canonical_root(&root, raw, require_existing_salvage)
+}
+
+/// The part of [`normalize_workspace_path_inner`] that runs after the root is
+/// canonical, so a depth-1 root such as `/testbed` can be exercised without
+/// creating it (Issue #1305).
+fn normalize_with_canonical_root(
+    root: &Path,
+    raw: &str,
+    require_existing_salvage: bool,
+) -> anyhow::Result<Option<WorkspacePathNormalization>> {
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        if !looks_like_missing_leading_slash_absolute(raw) {
+            return Ok(None);
+        }
+        if let Some(relative) = usable_root_anchor_salvage(root, path, require_existing_salvage) {
+            return Ok(Some(WorkspacePathNormalization {
+                relative,
+                kind: WorkspacePathNormalizationKind::MissingLeadingSlashRootAnchorSalvage,
+            }));
+        }
+        bail!(
+            "tool_args_path_malformed: path looks like an absolute path missing its leading slash; {EXPECTED_PATH_FORM}"
+        );
+    }
     match canonicalize_with_missing_leaf(path) {
-        Ok(canonical) if ensure_inside(&root, &canonical).is_ok() => {
+        Ok(canonical) if ensure_inside(root, &canonical).is_ok() => {
             let relative = canonical
-                .strip_prefix(&root)
+                .strip_prefix(root)
                 .context("path escapes workspace")?;
             let relative = relative.to_string_lossy().replace('\\', "/");
             Ok(Some(WorkspacePathNormalization {
@@ -126,15 +165,16 @@ pub fn normalize_workspace_path(
             }))
         }
         Ok(canonical) => {
-            if looks_like_near_root_digit_variance(&root, &canonical)
-                || looks_like_near_root_digit_variance(&root, path)
+            if looks_like_near_root_digit_variance(root, &canonical)
+                || looks_like_near_root_digit_variance(root, path)
             {
                 bail!(
                     "tool_args_path_near_root_corruption: current workspace root `{}`; rejected absolute path `{raw}` because it differs by digit variance; {EXPECTED_PATH_FORM}",
                     root.display()
                 );
             }
-            if let Some(relative) = root_anchor_salvage(&root, path) {
+            if let Some(relative) = usable_root_anchor_salvage(root, path, require_existing_salvage)
+            {
                 Ok(Some(WorkspacePathNormalization {
                     relative,
                     kind: WorkspacePathNormalizationKind::RootAnchorSalvage,
@@ -144,13 +184,14 @@ pub fn normalize_workspace_path(
             }
         }
         Err(err) => {
-            if looks_like_near_root_digit_variance(&root, path) {
+            if looks_like_near_root_digit_variance(root, path) {
                 bail!(
                     "tool_args_path_near_root_corruption: current workspace root `{}`; rejected absolute path `{raw}` because it differs by digit variance; {EXPECTED_PATH_FORM}",
                     root.display()
                 );
             }
-            if let Some(relative) = root_anchor_salvage(&root, path) {
+            if let Some(relative) = usable_root_anchor_salvage(root, path, require_existing_salvage)
+            {
                 Ok(Some(WorkspacePathNormalization {
                     relative,
                     kind: WorkspacePathNormalizationKind::RootAnchorSalvage,
@@ -258,7 +299,7 @@ pub(super) fn ensure_bash_write_target(root: &Path, raw: &str) -> anyhow::Result
     if raw.contains(['$', '`']) {
         bail!("dynamic Bash write target cannot be proven to remain in the workspace");
     }
-    ensure_single_target(root, raw)?;
+    ensure_single_target_with_policy(root, raw, false)?;
     // A glob or brace target spells a name that does not exist yet, so the
     // literal proof above stops at the workspace root. Expand the word the way
     // the shell would and prove every result too.
@@ -273,17 +314,37 @@ pub(super) fn ensure_bash_write_target(root: &Path, raw: &str) -> anyhow::Result
 /// pattern is judged by its literal spelling and a same-spelling sibling symlink
 /// is never pulled in (Issue #582 design 3). The write-target proof is left
 /// unchanged.
-pub(super) fn ensure_bash_read_target(root: &Path, raw: &str) -> anyhow::Result<()> {
+///
+/// Issue #1309: a final component longer than `NAME_MAX` cannot be a directory
+/// entry on a POSIX filesystem, so the read side treats its `ENAMETOOLONG` the
+/// way it treats `NotFound` (the parent is still proven with a no-follow walk
+/// and `canonicalize`). Write targets get no exemption.
+pub fn ensure_bash_read_target(root: &Path, raw: &str) -> anyhow::Result<()> {
     if raw.starts_with('~') {
         bail!("home-relative Bash read target is outside the workspace contract");
     }
     if raw.contains(['$', '`']) {
         bail!("dynamic Bash read target cannot be proven to remain in the workspace");
     }
-    ensure_single_target(root, raw)
+    ensure_single_target_with_policy(root, raw, true)
 }
 
 fn ensure_single_target(root: &Path, raw: &str) -> anyhow::Result<()> {
+    ensure_single_target_with_policy(root, raw, false)
+}
+
+/// The literal confinement proof shared by the read and write sides.
+/// `allow_enametoolong_leaf` is set only by [`ensure_bash_read_target`]: when
+/// the final component is longer than `NAME_MAX` (255 bytes), no directory
+/// entry of that name can exist, so an `ENAMETOOLONG` from `lstat` proves
+/// nothing about a symlink. The exemption is limited to that final component;
+/// a multi-component `PATH_MAX` failure keeps refusing because an earlier
+/// component could hide a symlink.
+fn ensure_single_target_with_policy(
+    root: &Path,
+    raw: &str,
+    allow_enametoolong_leaf: bool,
+) -> anyhow::Result<()> {
     let path = Path::new(raw);
     if !path.is_absolute() {
         validate_workspace_relative(raw)?;
@@ -303,7 +364,12 @@ fn ensure_single_target(root: &Path, raw: &str) -> anyhow::Result<()> {
         Ok(_) => candidate
             .canonicalize()
             .with_context(|| format!("Bash write target is not accessible: {raw}"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || (allow_enametoolong_leaf
+                    && error.raw_os_error() == Some(libc::ENAMETOOLONG)
+                    && final_component_exceeds_name_max(&candidate)) =>
+        {
             let parent = nearest_existing_parent_no_follow(&candidate)?;
             parent.canonicalize().with_context(|| {
                 format!(
@@ -318,6 +384,15 @@ fn ensure_single_target(root: &Path, raw: &str) -> anyhow::Result<()> {
         }
     };
     ensure_inside(&root, &resolved)
+}
+
+/// The longest bytes a single path component may hold on a POSIX filesystem.
+const NAME_MAX_BYTES: usize = 255;
+
+/// Issue #1309: whether the final path component is longer than `NAME_MAX`.
+fn final_component_exceeds_name_max(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX_BYTES)
 }
 
 pub fn relative_display(root: &Path, path: &Path) -> String {
@@ -426,11 +501,18 @@ pub(super) fn strip_redundant_root_prefix(root: &Path, raw: &str) -> PathBuf {
 
 fn root_anchor_salvage(root: &Path, raw: &Path) -> Option<String> {
     let root_components = normal_components(root);
-    let raw_components = normal_components(raw);
-    if root_components.is_empty() || raw_components.is_empty() {
+    // Issue #1305: a one-component root (`/testbed`) has no two-component
+    // anchor, so no suffix of it can identify the workspace. Accepting one
+    // would rewrite any outside path that happens to contain the same name,
+    // e.g. `/opt/miniconda3/envs/testbed/...`.
+    if root_components.len() < 2 {
         return None;
     }
-    let anchor_len = root_components.len().min(2);
+    let raw_components = normal_components(raw);
+    if raw_components.is_empty() {
+        return None;
+    }
+    let anchor_len = 2;
     let anchor = root_components.get(root_components.len() - anchor_len..)?;
     let mut matches = raw_components
         .windows(anchor_len)
@@ -448,6 +530,21 @@ fn root_anchor_salvage(root: &Path, raw: &Path) -> Option<String> {
         tail.join("/")
     };
     if validate_workspace_relative(&relative).is_err() {
+        return None;
+    }
+    Some(relative)
+}
+
+/// Issue #1305: a salvage candidate that the caller may adopt. For a tool that
+/// needs an existing target, the candidate must resolve inside the workspace;
+/// otherwise the caller sees no salvage and keeps its existing refusal.
+fn usable_root_anchor_salvage(
+    root: &Path,
+    raw: &Path,
+    require_existing_salvage: bool,
+) -> Option<String> {
+    let relative = root_anchor_salvage(root, raw)?;
+    if require_existing_salvage && resolve_existing_checked(root, &relative).is_err() {
         return None;
     }
     Some(relative)
@@ -920,6 +1017,87 @@ mod tests {
         );
     }
 
+    /// Issue #1305 AC1: with a depth-1 root there is no two-component anchor,
+    /// so no outside spelling is rewritten (missing, existing, empty tail, or a
+    /// missing leading slash).
+    #[test]
+    fn root_anchor_salvage_rejects_single_component_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("opt/miniconda3/envs/testbed/lib/x.py");
+        std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        std::fs::write(&existing, "outside").unwrap();
+        let missing =
+            "/opt/miniconda3/envs/testbed/lib/python3.9/site-packages/matplotlib/ticker.py";
+
+        for raw in [
+            missing,
+            existing.to_str().unwrap(),
+            "/opt/miniconda3/envs/testbed",
+        ] {
+            assert!(
+                root_anchor_salvage(Path::new("/testbed"), Path::new(raw)).is_none(),
+                "{raw}"
+            );
+            let err = normalize_with_canonical_root(Path::new("/testbed"), raw, false).unwrap_err();
+            assert!(
+                err.to_string().contains("path escapes workspace"),
+                "{raw}: {err}"
+            );
+        }
+
+        // A missing leading slash cannot be salvaged from a one-component root
+        // either; it keeps the existing malformed refusal.
+        let err = normalize_with_canonical_root(
+            Path::new("/testbed"),
+            "Users/user/opt/envs/testbed/a.txt",
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("tool_args_path_malformed"),
+            "{err}"
+        );
+    }
+
+    /// Issue #1305 AC2: the outside spelling of a depth-1 root is refused as a
+    /// recoverable confinement error, not turned into a fabricated relative path.
+    #[test]
+    fn depth_one_root_outside_path_returns_recoverable_confinement_error() {
+        let raw = "/opt/miniconda3/envs/testbed/lib/python3.9/site-packages/matplotlib/ticker.py";
+        for require_existing_salvage in [false, true] {
+            let err =
+                normalize_with_canonical_root(Path::new("/testbed"), raw, require_existing_salvage)
+                    .unwrap_err();
+
+            assert!(err.to_string().contains("path escapes workspace"), "{err}");
+            assert_eq!(
+                crate::tools::registry::tool_error_kind(&err),
+                "path_confinement_error"
+            );
+            assert!(recoverable_workspace_path_rejection(&err));
+        }
+    }
+
+    /// Issue #1305 AC3: a depth-1 root is not over-rejected; a legitimate
+    /// absolute path inside it still normalizes, for Read/Edit too.
+    #[test]
+    fn depth_one_root_inside_absolute_path_still_normalizes() {
+        for require_existing_salvage in [false, true] {
+            let normalization = normalize_with_canonical_root(
+                Path::new("/testbed"),
+                "/testbed/seaborn/axisgrid.py",
+                require_existing_salvage,
+            )
+            .unwrap()
+            .expect("inside path normalizes");
+            assert_eq!(normalization.relative, "seaborn/axisgrid.py");
+            assert_eq!(
+                normalization.kind,
+                WorkspacePathNormalizationKind::AbsoluteInsideWorkspace
+            );
+        }
+    }
+
     #[test]
     fn normalize_absolute_workspace_glob_table() {
         let dir = tempfile::tempdir().unwrap();
@@ -1076,6 +1254,11 @@ mod tests {
 
         let probe = std::fs::read_dir(&locked);
         let result = ensure_bash_write_target(&root, "locked/f.txt");
+        // Issue #1309: the `ENAMETOOLONG` read exemption must not pass an
+        // unreadable parent, with a normal or an over-long leaf.
+        let long = "a".repeat(300);
+        let long_write = ensure_bash_write_target(&root, &format!("locked/{long}"));
+        let long_read = ensure_bash_read_target(&root, &format!("locked/{long}"));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert_eq!(
@@ -1084,6 +1267,57 @@ mod tests {
             "this test must exercise actual EACCES; run under an unprivileged account"
         );
         assert!(result.is_err());
+        assert!(long_write.is_err());
+        assert!(long_read.is_err());
+    }
+
+    /// Issue #1309: the read-side `ENAMETOOLONG` exemption applies only to a
+    /// final component over `NAME_MAX` whose parent is proven inside the
+    /// workspace. An outward symlink, a multi-component `PATH_MAX` failure, a
+    /// long parent component, and the write side all keep refusing.
+    #[cfg(unix)]
+    #[test]
+    fn enametoolong_read_exemption_preserves_symlink_pathmax_and_eacces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked-outside")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub/link")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let long = "a".repeat(300);
+
+        // A single over-long leaf names no directory entry, so the read proof
+        // falls back to the proven parent at the root and under a subdirectory.
+        assert!(ensure_bash_read_target(&root, &long).is_ok());
+        assert!(ensure_bash_read_target(&root, &format!("sub/{long}")).is_ok());
+
+        // The write side gets no exemption.
+        assert!(ensure_bash_write_target(&root, &long).is_err());
+
+        // An outward symlink is still resolved even when the leaf is long.
+        for raw in [format!("linked-outside/{long}"), format!("sub/link/{long}")] {
+            assert!(ensure_bash_read_target(&root, &raw).is_err(), "{raw}");
+        }
+
+        // Multi-component paths over PATH_MAX keep refusing: every component is
+        // at most NAME_MAX, so an earlier component could hide a symlink.
+        let pathmax = std::iter::repeat_n("x".repeat(200), 30)
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(ensure_bash_read_target(&root, &pathmax).is_err());
+
+        // Only the *final* component is exempt. A long parent component fails
+        // the no-follow parent walk.
+        assert!(ensure_bash_read_target(&root, &format!("{long}/secret")).is_err());
+        assert!(ensure_bash_read_target(&root, &format!("{long}/{long}")).is_err());
+
+        // The existing refusals are unchanged.
+        for raw in ["", "a\0b", "..", "linked-outside/..", "~", "~root"] {
+            assert!(ensure_bash_read_target(&root, raw).is_err(), "{raw}");
+        }
     }
 
     #[cfg(unix)]

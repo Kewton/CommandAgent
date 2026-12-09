@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use commandagent::mode::ExecutionMode;
 use commandagent::tools::allow_policy::bash_verify_command_is_auto_approvable;
 use commandagent::tools::bash::path_confinement_rejection;
+use commandagent::tools::path_guard::ensure_bash_read_target;
 use commandagent::tools::registry::tool_error_kind;
 use commandagent::tools::registry::{ToolContext, ToolRegistry};
 use commandagent::tools::sensitive_path::command_references_secret;
@@ -750,14 +751,52 @@ fn read_candidates_reject_carriage_return_symlinks() {
 
 /// Issue #613 design 2 ("存在しない・ディレクトリでない以外の理由で lstat に
 /// 失敗したら、確かめる"): a `/`-less word whose `lstat` fails for a reason other
-/// than a missing name still reaches the literal proof. A component longer than
-/// `NAME_MAX` fails with `ENAMETOOLONG` and is refused, not admitted.
+/// than a missing name still reaches the literal proof. Issue #1309 RC-1: an
+/// over-long word names no directory entry, so the read side admits it, while
+/// an outward symlink below a long leaf, a long parent component, and a write
+/// target stay refused.
 #[test]
 fn read_candidates_reject_unstattable_relative_words() {
     let fixture = fixture();
     let root = &fixture.root;
     let over_long = "a".repeat(300);
-    assert_rejected(root, &[&format!("cat {over_long}")]);
+    // Multi-component PATH_MAX failures keep refusing: every component fits
+    // NAME_MAX, so an earlier component could hide a symlink.
+    let path_max = std::iter::repeat_n("x".repeat(200), 30)
+        .collect::<Vec<_>>()
+        .join("/");
+    assert_allowed(root, &[&format!("cat {over_long}")]);
+    assert_rejected(
+        root,
+        &[
+            &format!("cat sub/link/{over_long}"),
+            &format!("cat linked-outside/{over_long}"),
+            &format!("cat {over_long}/secret"),
+            &format!("cat {over_long}/{over_long}"),
+            &format!("cat {path_max}"),
+            &format!("printf x > {over_long}"),
+            &format!("tee {over_long}"),
+        ],
+    );
+    // A short final component over PATH_MAX must not be exempt even when its
+    // parent exists inside the workspace: only a leaf longer than NAME_MAX is
+    // exempt, so removing that test would admit this path.
+    let limit = libc::PATH_MAX as usize;
+    let parent_target = limit - 200;
+    let mut boundary_parent = root.clone();
+    while boundary_parent.to_string_lossy().len() + 201 <= parent_target {
+        boundary_parent.push("y".repeat(200));
+    }
+    let remaining = parent_target - boundary_parent.to_string_lossy().len();
+    if remaining > 1 {
+        boundary_parent.push("z".repeat(remaining - 1));
+    }
+    std::fs::create_dir_all(&boundary_parent).unwrap();
+    let boundary = format!("{}/{}", boundary_parent.to_string_lossy(), "b".repeat(250));
+    assert!(
+        ensure_bash_read_target(root, &boundary).is_err(),
+        "only a final component over NAME_MAX may be exempt"
+    );
 }
 
 /// Issue #613 problem 2: a `/`-less relative word that is itself an outward

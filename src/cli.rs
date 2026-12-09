@@ -713,6 +713,8 @@ pub struct Cli {
     pub no_footer: bool,
     #[arg(long, hide = true)]
     pub completion_contract_json: Option<PathBuf>,
+    #[arg(long, action = ArgAction::SetTrue, hide = true)]
+    pub enable_kev: bool,
     #[arg(
         trailing_var_arg = true,
         help = "Describe the goal for plan actions; multiple trailing words are joined."

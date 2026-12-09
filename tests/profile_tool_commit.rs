@@ -3785,9 +3785,104 @@ for part in cmdline environ; do
   fi
 done"#;
 
+    /// A dummy process that has finished its `exec`, says so on its stdout, and then waits on its
+    /// input until it is stopped. `spawn` returning is not the ordering this test needs (Issue
+    /// #1280): the reader below must see the executed image's argument and environment areas, so
+    /// it starts only after the dummy has written [`Self::READY`] from that image.
+    #[cfg(target_os = "linux")]
+    struct ReadyDummy {
+        child: Option<std::process::Child>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl ReadyDummy {
+        /// The line the dummy prints after its `exec` and before it waits.
+        const READY: &'static str = "dummy-982-ready";
+
+        /// Waits for the line the dummy writes after its `exec`. EOF before any line, or a
+        /// different first line, is an error and says which happened.
+        fn await_ready(child: &mut std::process::Child) -> Result<(), String> {
+            use std::io::BufRead as _;
+            let mut ready = std::io::BufReader::new(
+                child
+                    .stdout
+                    .take()
+                    .ok_or("the dummy has no stdout pipe to say it is ready on")?,
+            );
+            let mut line = String::new();
+            let read = ready
+                .read_line(&mut line)
+                .map_err(|error| error.to_string())?;
+            if read == 0 || line.trim_end() != Self::READY {
+                return Err(format!(
+                    "the dummy did not say it was ready: {line:?} ({read} bytes read)"
+                ));
+            }
+            Ok(())
+        }
+
+        fn spawn() -> Self {
+            let mut child = std::process::Command::new("/bin/bash")
+                .arg("-c")
+                .arg(format!("printf '%s\\n' '{}'; IFS= read -r _", Self::READY))
+                .arg("commandagent-982-dummy-argument")
+                .env_clear()
+                .env("DUMMY_982", "commandagent-982-dummy-value")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            if let Err(reason) = Self::await_ready(&mut child) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{reason}");
+            }
+            Self { child: Some(child) }
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.as_ref().unwrap().id()
+        }
+
+        /// Stops the dummy now; a drop does the same on an earlier exit.
+        fn stop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ReadyDummy {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    /// The wait is an error, and says why, when the dummy ends before it says it is ready.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dummy_that_ends_before_it_is_ready_fails_the_wait() {
+        let _guard = lock();
+        let mut child = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg("exit 0")
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reason = ReadyDummy::await_ready(&mut child).unwrap_err();
+        let _ = child.wait();
+        assert!(reason.contains("did not say it was ready"), "{reason}");
+        assert!(reason.contains("0 bytes read"), "{reason}");
+    }
+
     /// Linux (Issue #982, Q1): no `/proc` inside. The reader, run outside on a dummy process,
     /// finds the dummy's arguments and environment; as the real binary's child under the policy,
-    /// its parent's arguments and environment are not there at all.
+    /// its parent's arguments and environment are not there at all. The reader starts after the
+    /// dummy has said it finished its `exec`.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_tool_under_the_policy_cannot_read_the_hosts_arguments_or_environment() {
@@ -3795,21 +3890,14 @@ done"#;
         if !strict_ready() {
             return;
         }
-        let mut dummy = std::process::Command::new("/bin/bash")
-            .args(["-c", "IFS= read -r _", "commandagent-982-dummy-argument"])
-            .env_clear()
-            .env("DUMMY_982", "commandagent-982-dummy-value")
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let dummy = ReadyDummy::spawn();
         let witness = std::process::Command::new("/bin/bash")
-            .args(["-c", AREA_READER, "reader", &dummy.id().to_string()])
+            .args(["-c", AREA_READER, "reader", &dummy.pid().to_string()])
             .env_clear()
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap();
-        dummy.kill().unwrap();
-        dummy.wait().unwrap();
+        drop(dummy);
         let said = String::from_utf8_lossy(&witness.stderr);
         assert!(said.contains("cmdline answer=opened host=1"), "{said}");
         assert!(said.contains("environ answer=opened host=1"), "{said}");

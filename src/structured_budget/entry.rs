@@ -44,6 +44,7 @@ pub(crate) enum Unmetered {
     ModelCompletion,
     ProviderCheck,
     StartupProbe,
+    KevSidecar,
 }
 
 /// Why an entry did not go on. Fixed words only.

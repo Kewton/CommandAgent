@@ -215,7 +215,7 @@ sys.exit(1 if not cases or failed or skipped else 0)
 ' "$providerless_report"
 
 echo "Rust dependency advisories, licenses, and bans (cargo-deny)"
-cargo deny check
+cargo deny check bans licenses sources
 
 echo "GUI production dependency audit (npm)"
 npm audit --omit=dev --audit-level=high --prefix gui
@@ -243,6 +243,10 @@ ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
 python3 -m pytest tests/test_verify_rust_tests.py -q
 ruff check --isolated --select E4,E7,E9,F,I --ignore E402 tests/test_prepare_issue_worktree.py
 python3 -m pytest tests/test_prepare_issue_worktree.py -q
+ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
+  scripts/check_dispatch_contract.py \
+  tests/test_check_dispatch_contract.py
+python3 -m pytest tests/test_check_dispatch_contract.py -q
 python3 tests/eval/test_acceptance_contract.py
 python3 tests/eval/test_completion_contract_snapshots.py
 python3 tests/eval/test_false_positive_regression.py

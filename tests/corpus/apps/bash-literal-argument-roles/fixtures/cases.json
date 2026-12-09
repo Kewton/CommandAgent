@@ -946,9 +946,37 @@
       "secret": false
     },
     {
-      "id": "synthetic-unknown-option",
+      "id": "synthetic-grep-numeric-context-option",
       "origin": "synthetic",
       "command": "grep -A 2 '/item' in.txt",
+      "expect": "allow",
+      "secret": false
+    },
+    {
+      "id": "synthetic-unknown-option-z",
+      "origin": "synthetic",
+      "command": "grep -z '/item' in.txt",
+      "expect": "reject",
+      "secret": false
+    },
+    {
+      "id": "synthetic-grep-nonnumeric-context",
+      "origin": "synthetic",
+      "command": "grep -A x '/item' in.txt",
+      "expect": "reject",
+      "secret": false
+    },
+    {
+      "id": "synthetic-grep-context-outside",
+      "origin": "synthetic",
+      "command": "grep -A {OUT}/x '/item' in.txt",
+      "expect": "reject",
+      "secret": false
+    },
+    {
+      "id": "synthetic-exclude-from-outside",
+      "origin": "synthetic",
+      "command": "grep --exclude-from={OUT}/patterns foo .",
       "expect": "reject",
       "secret": false
     },

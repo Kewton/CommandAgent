@@ -265,7 +265,8 @@ enum Member {
     /// A table command whose data words were proven.
     Table(Vec<usize>),
     /// A command that neither evaluates its input nor turns it into arguments:
-    /// `cat`, or `python3` running a static workspace-relative script file.
+    /// `cat`, a plain-option `head`/`tail`/`wc`, or `python3` running a static
+    /// workspace-relative script file.
     Partner,
     /// Anything else, which closes the data roles of the whole pipeline.
     Other,
@@ -277,6 +278,11 @@ fn partner_kind(argv: &[&Word]) -> Member {
     };
     match name.text.as_str() {
         "cat" => Member::Partner,
+        // Issue #1309: the read-only filters `head`, `tail`, and `wc` never
+        // evaluate their input or turn it into arguments. They keep the data
+        // roles open only with the plain options `every_command_known` already
+        // validates; a list-file option or an unknown flag closes them.
+        "head" | "tail" | "wc" if plain_options(name.text.as_str(), &argv[1..]) => Member::Partner,
         "python3" if argv.get(1).is_some_and(|script| is_python_script(script)) => Member::Partner,
         _ => Member::Other,
     }
@@ -815,7 +821,11 @@ fn awk_arguments(argv: &[&Word]) -> Option<Arguments> {
 
 /// Reads a `grep` argv: `-e`/`--regexp` values and, without them, the first
 /// operand are patterns (data); `-f`/`--file` values and the other operands
-/// are files.
+/// are files. Issue #1309 also accepts the value-less read-only short flags
+/// (`r i l H h c v w x o q`), the numeric-valued `m A B C` (a non-empty
+/// decimal or the whole command keeps its path reading), and the value-taking
+/// `--include`/`--exclude`/`--exclude-dir`. The values of the value-taking
+/// flags stay ordinary words and keep the path proof.
 fn grep_command(argv: &[&Word]) -> Analysis {
     let mut analysis = Analysis::default();
     let mut patterns = Vec::new();
@@ -862,6 +872,14 @@ fn grep_command(argv: &[&Word]) -> Analysis {
                         consumed_next = true;
                     }
                 }
+                "include" | "exclude" | "exclude-dir" => {
+                    if value.is_none() {
+                        if argv.get(index + 1).is_none() {
+                            return analysis;
+                        }
+                        consumed_next = true;
+                    }
+                }
                 _ => return analysis,
             }
         } else {
@@ -869,7 +887,18 @@ fn grep_command(argv: &[&Word]) -> Analysis {
             for (at, letter) in letters.iter().enumerate() {
                 let rest: String = letters[at + 1..].iter().collect();
                 match letter {
-                    'n' | 'E' | 'F' => {}
+                    'n' | 'E' | 'F' | 'r' | 'i' | 'l' | 'H' | 'h' | 'c' | 'v' | 'w' | 'x' | 'o'
+                    | 'q' => {}
+                    'm' | 'A' | 'B' | 'C' => {
+                        let Some((value, joined)) = option_value(argv, index, &rest) else {
+                            return analysis;
+                        };
+                        if value.is_empty() || !value.chars().all(|ch| ch.is_ascii_digit()) {
+                            return analysis;
+                        }
+                        consumed_next = !joined;
+                        break;
+                    }
                     'e' => {
                         let Some((_, joined)) = option_value(argv, index, &rest) else {
                             return analysis;

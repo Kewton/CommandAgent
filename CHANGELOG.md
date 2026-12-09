@@ -8,6 +8,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-09
+
+### Added
+
+- An opt-in CommandKev fast signal lane for the minimal loop. It is enabled
+  only by the hidden `--enable-kev` flag or `KEV_ENABLED=true`; when disabled
+  there are no network calls and behavior is unchanged. When enabled, large
+  `Read` and `Bash` outputs go through a post-tool context gate that keeps the
+  scored and protected error chunks verbatim and replaces the omitted runs with
+  a reversible pointer, a pre-tool guard softly nudges and then blocks
+  consecutive repeated `Bash` failures without workspace edits, and the
+  stateful guard v2 appends one-line soft nudges to the current tool output.
+  Every sidecar failure falls back to the previous behavior. (#1315, #1317)
+- A pre-dispatch contract checker, `scripts/check_dispatch_contract.py`, detects
+  a dispatch contract goal that loses its closing `## Rules` section or exceeds
+  the 8,000 character bound before it is sent. (#1295)
+
+### Changed
+
+- Dependency advisories (`cargo deny check advisories`) no longer run in the
+  pull-request gate, so a newly published advisory does not turn unrelated pull
+  requests red. A new `advisories.yml` workflow runs the check daily (once it
+  reaches the default branch), on every push to `develop`, and on demand, and
+  the release workflow now runs the full `cargo deny check` before it builds.
+  Bans, licenses, and sources stay in the pull-request gate. (#1314)
+- Contributor tooling: the sandbox test guard records the sandbox state reads
+  that happen outside a guard in library tests and keeps its owner path
+  consistent when a scope is dropped. No guard is deployed yet and enforcement
+  stays off. (#1047, stage 2 PR 0)
+- Maintainer documentation: a review requires an acceptance-item-to-test table
+  (#1274), and a Linux `/proc` test waits for its dummy process to finish its
+  exec (#1280).
+
+### Fixed
+
+- A `Read` of an out-of-workspace path whose directories repeat the workspace
+  base name is no longer rewritten into a false path salvage that aborted the
+  run: a root with fewer than two components never salvages, and `Read` and
+  `Edit` accept a salvage candidate only when it resolves to an existing,
+  confined path. (#1305)
+- The `Bash` path confinement no longer refuses a read word longer than 255
+  bytes with `ENAMETOOLONG`, a quoted parenthesis after `cd <root>`, or a
+  read-only `sed`/`grep` pipeline into `head`, `tail`, or `wc`. Symlink,
+  `PATH_MAX`, `EACCES`, write, and outside-path cases stay refused, and an
+  unquoted function definition that contains `cd` is now rejected as
+  undecidable whatever characters end its name. (#1309, phase 1; URLs and
+  quoted interpreter heredocs continue in #1310 and #1311)
+- `serde_json` is updated to 1.0.157, which fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650, and RUSTSEC-2026-0659. (#1313)
+
 ## [0.1.11] - 2026-12-06
 
 ### Added
