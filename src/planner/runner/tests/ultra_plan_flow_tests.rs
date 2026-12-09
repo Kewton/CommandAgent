@@ -799,7 +799,7 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
 
     #[test]
     fn fix_ultra_binds_before_without_executor_then_reruns_after_repair() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -878,7 +878,7 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
 
     #[test]
     fn generic_ultra_promotes_to_nextjs_after_workspace_manifest() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -1010,7 +1010,7 @@ Profile runtime contract:\n- Preserve the workspace as a real Next.js app.\n\n{}
 
     #[test]
     fn generic_ultra_promotes_to_python_cli_after_pyproject_manifest() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -1122,7 +1122,7 @@ if __name__ == "__main__":
     #[test]
     #[cfg(unix)]
     fn ultra_run_level_authority_installs_missing_dependencies_without_current_setup_step() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
@@ -1684,7 +1684,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_probe_unavailable_weak_restart_is_partial_without_repair() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
@@ -1894,7 +1894,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_final_acceptance_report_records_browser_probe_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
@@ -2019,7 +2019,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_final_acceptance_failure_runs_bounded_repair() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2147,7 +2147,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_final_acceptance_repair_failure_saves_recovery_handoff() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2828,7 +2828,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_plan_final_profile_failure_runs_repair() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let step_json = generated_nextjs_artifact_plan_json("Scaffold project");
         let mut planner = FakeClient::new(
             (0..6)
@@ -2956,7 +2956,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_plan_python_cli_profile_runs_compile_repair_and_behavior_probe() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "python-cli".to_string();
@@ -3266,7 +3266,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_plan_non_final_tailwind_invariant_repair_completes_and_runs_next_phase() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -3367,7 +3367,7 @@ if __name__ == "__main__":
 
     #[test]
     fn ultra_plan_non_final_profile_repair_exhaustion_still_saves_handoff() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
@@ -4007,7 +4007,7 @@ export default function Page() {
 
     #[test]
     fn saved_recovery_ultra_plan_can_drive_fixture_recovery_success() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -4141,7 +4141,7 @@ export default function Page() {
                 let status = crate::planner::profile_admission::status(&plan.profile);
                 let before_cap = serde_json::json!([format!("{status:?}"), raw.0, raw.1]);
                 assert_eq!(before_cap, case["status_and_uncapped"], "{name}");
-                let dir = tempfile::tempdir().unwrap();
+                let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
                 let events = dir.path().join("events.jsonl");
                 let mut cfg = config(dir.path().to_path_buf());
                 (cfg.profile, cfg.eval_events_path) = (plan.profile.clone(), Some(events.clone()));

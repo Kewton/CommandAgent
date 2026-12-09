@@ -840,6 +840,38 @@ impl SandboxTestState {
 }
 
 #[cfg(test)]
+impl SandboxTestState {
+    /// Take the guard unless this thread already owns the live one, so a helper
+    /// that may run inside a guarded test never nests (Issue #1047 stage 2).
+    pub(crate) fn acquire_unless_owned() -> Option<Self> {
+        test_guard::violation("SandboxTestState::acquire_unless_owned")
+            .is_some()
+            .then(Self::acquire)
+    }
+}
+
+/// The sandbox guard (unless this thread owns it) and then `lock`, in that
+/// fixed order: a test that takes both always takes the sandbox state first, so
+/// two tests can never wait on each other's lock.
+#[cfg(test)]
+pub(crate) fn sandbox_then_lock(
+    lock: &'static std::sync::Mutex<()>,
+) -> (Option<SandboxTestState>, std::sync::MutexGuard<'static, ()>) {
+    let sandbox = SandboxTestState::acquire_unless_owned();
+    let lock = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (sandbox, lock)
+}
+
+/// The guard and a fresh temp dir in one binding: `let (_sandbox, dir) = ...`.
+/// The temp dir drops first, then the guard resets the shared state.
+#[cfg(test)]
+pub(crate) fn sandbox_guard_and_tempdir() -> (SandboxTestState, tempfile::TempDir) {
+    (SandboxTestState::acquire(), tempfile::tempdir().unwrap())
+}
+
+#[cfg(test)]
 impl Drop for SandboxTestState {
     fn drop(&mut self) {
         // Clear ownership first: the clear must happen even if a poisoned

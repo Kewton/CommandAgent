@@ -117,7 +117,7 @@ dependencies = ["requests"]
 #[test]
 #[cfg(unix)]
 fn final_acceptance_applies_deterministic_dependency_repair_before_compile_targeting() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.profile = "nextjs".to_string();
@@ -174,7 +174,7 @@ fn final_acceptance_applies_deterministic_dependency_repair_before_compile_targe
 #[cfg(unix)]
 #[test]
 fn ultra_final_acceptance_uses_effective_profile_over_stale_config_profile() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.profile = "generic".to_string();
@@ -293,7 +293,7 @@ fn explicit_generic_profile_does_not_promote_from_workspace_manifest() {
 
 #[test]
 fn profile_promotion_occurs_once_and_ignores_later_manifests() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -358,7 +358,7 @@ fn profile_promotion_occurs_once_and_ignores_later_manifests() {
 #[test]
 #[cfg(unix)]
 fn promoted_manifest_repair_reconciles_dependencies_before_later_build_verify() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -436,7 +436,7 @@ fn promoted_manifest_repair_reconciles_dependencies_before_later_build_verify() 
 #[test]
 #[cfg(unix)]
 fn side_effect_expected_paths_are_sanitized_before_dependency_lifecycle_setup() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.profile = "nextjs".to_string();
@@ -514,7 +514,7 @@ fn side_effect_expected_paths_are_sanitized_before_dependency_lifecycle_setup() 
 
 #[test]
 fn plan_run_without_setup_step_keeps_dependency_setup_authority_none() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.profile = "nextjs".to_string();
@@ -606,7 +606,7 @@ fn offline_promotion_dependency_reconciliation_stops_honestly() {
 
 #[test]
 fn known_profile_run_never_reinfers_profile() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.profile = "nextjs".to_string();

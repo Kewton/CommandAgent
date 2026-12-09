@@ -54,7 +54,7 @@ fn run_without_final_acceptance(
 
 #[test]
 fn measured_cleaning_step_short_circuits_and_advances_after_actual_verify_pass() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     copy_run1_fixture(dir.path());
     let events = dir.path().join("events.jsonl");
     let plan = StepPlan {
@@ -100,7 +100,7 @@ fn measured_cleaning_step_short_circuits_and_advances_after_actual_verify_pass()
 
 #[test]
 fn failed_verify_does_not_short_circuit_before_the_model_turn() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     std::fs::create_dir_all(dir.path().join("output")).unwrap();
     std::fs::write(dir.path().join("output/results.json"), "{}\n").unwrap();
     let events = dir.path().join("events.jsonl");
@@ -131,7 +131,7 @@ fn failed_verify_does_not_short_circuit_before_the_model_turn() {
 
 #[test]
 fn nextjs_short_circuit_event_keeps_the_legacy_byte_shape() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     std::fs::write(dir.path().join("package.json"), "{}\n").unwrap();
     let events = dir.path().join("events.jsonl");
     let plan = StepPlan {

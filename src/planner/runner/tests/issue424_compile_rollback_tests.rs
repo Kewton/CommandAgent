@@ -1,7 +1,7 @@
 #[test]
 #[cfg(unix)]
 fn compile_rollback_rejects_a_noncompiling_snapshot_and_accounts_build_time() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join(".anvil/runs/broken-rollback/events.jsonl");
     write_static_compile_repair_workspace(dir.path(), static_broken_page_source());
     let mut cfg = config(dir.path().to_path_buf());
@@ -125,6 +125,7 @@ fn a_compile_regeneration_the_wallet_refused_leaves_the_run_no_success_after_rol
     use crate::structured_budget::reservation::BudgetRefusal;
     use crate::structured_budget::transport::SendRefusal;
 
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     // Two planner sends and six execution sends go before the compile regeneration's.
     let wallet = Arc::new(crate::structured_budget::test_support::TestWallet::open(
         |value| value["limits"]["physical_sends"] = serde_json::json!(8),

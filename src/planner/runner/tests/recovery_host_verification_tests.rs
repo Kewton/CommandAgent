@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 
 #[test]
 fn recovery_contract_final_verification_fails_without_model_command_rewrite() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let contract_path = dir.path().join("completion-contract.json");
     std::fs::write(dir.path().join("ready.txt"), "ready\n").unwrap();
@@ -88,7 +88,7 @@ fn recovery_contract_final_verification_fails_without_model_command_rewrite() {
 
 #[test]
 fn data_profile_preserves_all_bound_host_recovery_commands() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     for path in ["scripts", "data", "tests"] {
         std::fs::create_dir_all(dir.path().join(path)).unwrap();
@@ -236,7 +236,7 @@ fn recovery_fix_origin_requires_write_for_implement_step_only() {
 
 #[test]
 fn recovery_fix_repairs_removed_caller_api_once_inside_same_recovery() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/corpus/apps/issue399-phase6-ab-uat/fixtures/recovery-api-preservation");
     std::fs::create_dir_all(dir.path().join("pipeline")).unwrap();
