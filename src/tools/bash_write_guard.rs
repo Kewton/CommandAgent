@@ -49,6 +49,9 @@ struct ShellWord {
     /// A glob or brace metacharacter (`* ? [ ] { } ,`) was quoted or escaped, so
     /// the shell keeps it literal.
     quoted_glob: bool,
+    /// Some part of the word was quoted or escaped (Issue #1309). A quoted
+    /// `for`/`function` word is an operand, not a shell keyword.
+    quoted: bool,
 }
 
 impl ShellWord {
@@ -65,6 +68,8 @@ pub(super) struct WordToken {
     pub(super) text: String,
     pub(super) executed_glob: bool,
     pub(super) quoted_glob: bool,
+    /// Some part of the word was quoted or escaped (Issue #1309).
+    pub(super) quoted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,10 +757,12 @@ fn lex_shell(command: &str, cr_mode: CrMode) -> Option<LexedShell> {
             '\'' => {
                 single_quoted = true;
                 word_started = true;
+                current.quoted = true;
             }
             '"' => {
                 double_quoted = true;
                 word_started = true;
+                current.quoted = true;
             }
             '\\' => {
                 let next = chars.next()?;
@@ -763,6 +770,7 @@ fn lex_shell(command: &str, cr_mode: CrMode) -> Option<LexedShell> {
                     current.quoted_glob = true;
                 }
                 current.text.push(next);
+                current.quoted = true;
                 word_started = true;
             }
             '>' => {
@@ -882,6 +890,7 @@ fn push_word(
             text: word.text,
             executed_glob: word.executed_glob,
             quoted_glob: word.quoted_glob,
+            quoted: word.quoted,
         }));
         *word_started = false;
     }
@@ -918,6 +927,7 @@ mod tests {
             text: text.to_string(),
             executed_glob: false,
             quoted_glob: false,
+            quoted: false,
         })
     }
 

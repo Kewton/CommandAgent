@@ -127,3 +127,8 @@
 {"id": "git-range-unchanged", "command": "git diff main..feature", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
 {"id": "git-tilde-unchanged", "command": "git log HEAD~1", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
 {"id": "ls-dot-unchanged", "command": "ls .", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
+{"id": "issue1309-long-slashless-read-allowed", "command": "python -c \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", "R": false, "A": false, "W": false, "P": false, "S": false, "V": false}
+{"id": "issue1309-sed-head-pipeline-allowed", "command": "sed -n '/def foo/,/^ def /p' file.py | head -50", "R": false, "A": false, "W": false, "P": false, "S": false, "V": false}
+{"id": "issue1309-grep-read-only-flags-pipeline-allowed", "command": "grep -rn --include=\"*.py\" \"/s\\|/cm\" dir | head -30", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
+{"id": "issue1309-grep-recursive-outside-still-blocked", "command": "grep -R \"/root/out\" .", "R": true, "A": false, "W": false, "P": false, "S": false, "V": true, "operation": "path reference"}
+{"id": "issue1309-outside-write-still-blocked", "command": "cat > /tmp/out.txt", "R": true, "A": true, "W": true, "P": false, "S": false, "V": false, "operation": "output redirection"}

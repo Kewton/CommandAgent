@@ -250,8 +250,15 @@ fn argument_roles_unsupported_forms_keep_every_word() {
         "sed -s p in.txt",
         "sed -x p in.txt",
         "sed -e",
-        "grep -r '/x' .",
-        "grep -A 2 '/x' in.txt",
+        "grep -R '/x' .",
+        "grep --dereference-recursive '/x' .",
+        "grep --exclude-from=/etc/passwd foo .",
+        "grep -A x '/x' in.txt",
+        "grep -A -1 '/x' in.txt",
+        "grep -A '/x'",
+        "grep -m '/x'",
+        "grep -z '/x' in.txt",
+        "grep --recursive '/x' .",
         "grep -e",
         "grep",
         "awk -v x=1 '{print}' in.txt",
@@ -353,6 +360,78 @@ fn argument_roles_pipeline_partners() {
     ] {
         assert!(data(command).is_empty(), "{command}");
     }
+}
+
+/// Issue #1309 RC-4: the read-only `grep` flags keep the pattern data, the
+/// value-taking flags leave their value under the path proof, `head`/`tail`/
+/// `wc` keep a pipeline open, and the refused flags/values still close it.
+#[test]
+fn argument_roles_grep_read_only_flags_and_filter_pipelines() {
+    for (command, pattern) in [
+        ("grep -r '/x' .", "/x"),
+        ("grep -A 2 '/x' in.txt", "/x"),
+        ("grep -m 1 -B 2 -C 3 '/x' in.txt", "/x"),
+        ("grep -i -v -w -x -o -q -l -H -h -c '/x' in.txt", "/x"),
+        ("grep -rn '/x' .", "/x"),
+        ("grep -rA2 '/x' .", "/x"),
+        ("grep --include=\"*.py\" -r '/x' .", "/x"),
+        (
+            "grep --include '*.py' --exclude '*.txt' --exclude-dir vendor -r '/x' .",
+            "/x",
+        ),
+    ] {
+        assert_eq!(data(command), [pattern], "{command}");
+    }
+    // The values of the value-taking flags stay path candidates.
+    assert!(
+        kept("grep --include=/etc/passwd '/x' .").contains(&"--include=/etc/passwd".to_string())
+    );
+    assert!(kept("grep --exclude '/outside/x' '/x' .").contains(&"/outside/x".to_string()));
+
+    // The refused flags and values close every data role, and the dangerous
+    // argument stays under the path proof.
+    for (command, kept_word) in [
+        ("grep -R '/x' .", "/x"),
+        ("grep --dereference-recursive '/x' .", "/x"),
+        (
+            "grep --exclude-from=/etc/passwd foo .",
+            "--exclude-from=/etc/passwd",
+        ),
+        ("grep -A x '/x' in.txt", "/x"),
+        ("grep -A -1 '/x' in.txt", "/x"),
+        ("grep -m '/x'", "/x"),
+        ("grep -z '/x' in.txt", "/x"),
+        ("grep --include", "--include"),
+    ] {
+        assert!(data(command).is_empty(), "{command}");
+        assert!(
+            kept(command).iter().any(|word| word == kept_word),
+            "{command}: {:?}",
+            kept(command)
+        );
+    }
+
+    // A read-only filter keeps the producer's program data.
+    for command in [
+        "sed -n '/def foo/,/^ def /p' file.py | head -50",
+        "sed -n '/def foo/,/^ def /p' file.py | tail -n 5",
+        "sed -n '/def foo/,/^ def /p' file.py | wc -l",
+        "grep -rn --include=\"*.py\" \"/s\\|/cm\" dir | head -30",
+        "grep -r '/x' . | wc -lc",
+    ] {
+        assert!(!data(command).is_empty(), "{command}");
+    }
+    // A filter with a list-file option or an unknown flag closes the roles; its
+    // outside operand still keeps the path proof.
+    for command in [
+        "sed -n p file.py | head --files0-from=f",
+        "sed -n p file.py | tail -f f",
+        "sed -n p file.py | head -n x f",
+        "sed -n p file.py | wc --files0-from=f",
+    ] {
+        assert!(data(command).is_empty(), "{command}");
+    }
+    assert!(kept("sed -n p file.py | head -50 /outside/f").contains(&"/outside/f".to_string()));
 }
 
 /// Each simple command after `;`, `&&`, `||`, or a newline is judged on its

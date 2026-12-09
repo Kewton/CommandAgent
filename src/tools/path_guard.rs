@@ -299,7 +299,7 @@ pub(super) fn ensure_bash_write_target(root: &Path, raw: &str) -> anyhow::Result
     if raw.contains(['$', '`']) {
         bail!("dynamic Bash write target cannot be proven to remain in the workspace");
     }
-    ensure_single_target(root, raw)?;
+    ensure_single_target_with_policy(root, raw, false)?;
     // A glob or brace target spells a name that does not exist yet, so the
     // literal proof above stops at the workspace root. Expand the word the way
     // the shell would and prove every result too.
@@ -314,17 +314,37 @@ pub(super) fn ensure_bash_write_target(root: &Path, raw: &str) -> anyhow::Result
 /// pattern is judged by its literal spelling and a same-spelling sibling symlink
 /// is never pulled in (Issue #582 design 3). The write-target proof is left
 /// unchanged.
-pub(super) fn ensure_bash_read_target(root: &Path, raw: &str) -> anyhow::Result<()> {
+///
+/// Issue #1309: a final component longer than `NAME_MAX` cannot be a directory
+/// entry on a POSIX filesystem, so the read side treats its `ENAMETOOLONG` the
+/// way it treats `NotFound` (the parent is still proven with a no-follow walk
+/// and `canonicalize`). Write targets get no exemption.
+pub fn ensure_bash_read_target(root: &Path, raw: &str) -> anyhow::Result<()> {
     if raw.starts_with('~') {
         bail!("home-relative Bash read target is outside the workspace contract");
     }
     if raw.contains(['$', '`']) {
         bail!("dynamic Bash read target cannot be proven to remain in the workspace");
     }
-    ensure_single_target(root, raw)
+    ensure_single_target_with_policy(root, raw, true)
 }
 
 fn ensure_single_target(root: &Path, raw: &str) -> anyhow::Result<()> {
+    ensure_single_target_with_policy(root, raw, false)
+}
+
+/// The literal confinement proof shared by the read and write sides.
+/// `allow_enametoolong_leaf` is set only by [`ensure_bash_read_target`]: when
+/// the final component is longer than `NAME_MAX` (255 bytes), no directory
+/// entry of that name can exist, so an `ENAMETOOLONG` from `lstat` proves
+/// nothing about a symlink. The exemption is limited to that final component;
+/// a multi-component `PATH_MAX` failure keeps refusing because an earlier
+/// component could hide a symlink.
+fn ensure_single_target_with_policy(
+    root: &Path,
+    raw: &str,
+    allow_enametoolong_leaf: bool,
+) -> anyhow::Result<()> {
     let path = Path::new(raw);
     if !path.is_absolute() {
         validate_workspace_relative(raw)?;
@@ -344,7 +364,12 @@ fn ensure_single_target(root: &Path, raw: &str) -> anyhow::Result<()> {
         Ok(_) => candidate
             .canonicalize()
             .with_context(|| format!("Bash write target is not accessible: {raw}"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || (allow_enametoolong_leaf
+                    && error.raw_os_error() == Some(libc::ENAMETOOLONG)
+                    && final_component_exceeds_name_max(&candidate)) =>
+        {
             let parent = nearest_existing_parent_no_follow(&candidate)?;
             parent.canonicalize().with_context(|| {
                 format!(
@@ -359,6 +384,15 @@ fn ensure_single_target(root: &Path, raw: &str) -> anyhow::Result<()> {
         }
     };
     ensure_inside(&root, &resolved)
+}
+
+/// The longest bytes a single path component may hold on a POSIX filesystem.
+const NAME_MAX_BYTES: usize = 255;
+
+/// Issue #1309: whether the final path component is longer than `NAME_MAX`.
+fn final_component_exceeds_name_max(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX_BYTES)
 }
 
 pub fn relative_display(root: &Path, path: &Path) -> String {
@@ -1220,6 +1254,11 @@ mod tests {
 
         let probe = std::fs::read_dir(&locked);
         let result = ensure_bash_write_target(&root, "locked/f.txt");
+        // Issue #1309: the `ENAMETOOLONG` read exemption must not pass an
+        // unreadable parent, with a normal or an over-long leaf.
+        let long = "a".repeat(300);
+        let long_write = ensure_bash_write_target(&root, &format!("locked/{long}"));
+        let long_read = ensure_bash_read_target(&root, &format!("locked/{long}"));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert_eq!(
@@ -1228,6 +1267,57 @@ mod tests {
             "this test must exercise actual EACCES; run under an unprivileged account"
         );
         assert!(result.is_err());
+        assert!(long_write.is_err());
+        assert!(long_read.is_err());
+    }
+
+    /// Issue #1309: the read-side `ENAMETOOLONG` exemption applies only to a
+    /// final component over `NAME_MAX` whose parent is proven inside the
+    /// workspace. An outward symlink, a multi-component `PATH_MAX` failure, a
+    /// long parent component, and the write side all keep refusing.
+    #[cfg(unix)]
+    #[test]
+    fn enametoolong_read_exemption_preserves_symlink_pathmax_and_eacces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked-outside")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub/link")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let long = "a".repeat(300);
+
+        // A single over-long leaf names no directory entry, so the read proof
+        // falls back to the proven parent at the root and under a subdirectory.
+        assert!(ensure_bash_read_target(&root, &long).is_ok());
+        assert!(ensure_bash_read_target(&root, &format!("sub/{long}")).is_ok());
+
+        // The write side gets no exemption.
+        assert!(ensure_bash_write_target(&root, &long).is_err());
+
+        // An outward symlink is still resolved even when the leaf is long.
+        for raw in [format!("linked-outside/{long}"), format!("sub/link/{long}")] {
+            assert!(ensure_bash_read_target(&root, &raw).is_err(), "{raw}");
+        }
+
+        // Multi-component paths over PATH_MAX keep refusing: every component is
+        // at most NAME_MAX, so an earlier component could hide a symlink.
+        let pathmax = std::iter::repeat_n("x".repeat(200), 30)
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(ensure_bash_read_target(&root, &pathmax).is_err());
+
+        // Only the *final* component is exempt. A long parent component fails
+        // the no-follow parent walk.
+        assert!(ensure_bash_read_target(&root, &format!("{long}/secret")).is_err());
+        assert!(ensure_bash_read_target(&root, &format!("{long}/{long}")).is_err());
+
+        // The existing refusals are unchanged.
+        for raw in ["", "a\0b", "..", "linked-outside/..", "~", "~root"] {
+            assert!(ensure_bash_read_target(&root, raw).is_err(), "{raw}");
+        }
     }
 
     #[cfg(unix)]
