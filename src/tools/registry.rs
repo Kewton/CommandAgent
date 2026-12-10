@@ -913,6 +913,13 @@ pub fn recoverable_tool_error(err: &anyhow::Error) -> bool {
     if super::hidden_path::access_from_error(err).is_some() {
         return true;
     }
+    // Issue #1325: a hidden build-output component is a typed refusal, so the
+    // loop can return it to the model once instead of ending the run. The
+    // other refusals that share the kind string (`workspace_policy_blocked`)
+    // keep their own type and recoverability.
+    if super::workspace_policy::hidden_component_from_error(err).is_some() {
+        return true;
+    }
     if super::sensitive_path::refusal_from_error(err).is_some() {
         return true;
     }
