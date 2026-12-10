@@ -1,8 +1,23 @@
 use std::path::Path;
 
 use super::RuntimeBashPolicyDecision;
-use crate::planner::verify::VerifyCommandViolationKind;
+use crate::planner::verify::{
+    VerifyCommandDiagnosis, VerifyCommandViolationKind, diagnose_verify_command,
+};
 use crate::tools::bash_write_guard::verifier_mutation;
+
+/// Issue #1329: a leading `cd <workspace root> &&` is not part of the command
+/// the verifier judges, so drop it before naming the refusal reason. The root
+/// comparison comes from the Bash tool's existing normalizer; only the leading
+/// root `cd` is dropped, and a real absolute or escaping target stays refused.
+pub(super) fn diagnose_runtime_verify_command(
+    command: &str,
+    root: &Path,
+) -> VerifyCommandDiagnosis {
+    let stripped = crate::tools::bash::strip_workspace_root_cd_prefix(command, root)
+        .map(|normalization| normalization.normalized_command);
+    diagnose_verify_command(stripped.as_deref().unwrap_or(command))
+}
 
 pub(super) fn apply(
     mut decision: RuntimeBashPolicyDecision,
@@ -114,7 +129,7 @@ fn reject_verifier_mutation(
     decision.violation_kind = VerifyCommandViolationKind::Blocked.as_str();
     decision.reason = if mutation.opaque {
         format!(
-            "{} step runtime Bash must not run a command whose body cannot be inspected: {} is not accepted as deterministic verifier evidence; run the build, test, or read-only verification command directly (for example `npm test`, `node smoke-check.js`, or `sh smoke-check.sh`) and change files with Write or Edit",
+            "{} step runtime Bash must not run a command whose body cannot be inspected: {} is not accepted as deterministic verifier evidence; run the build, test, or read-only verification command directly (for example `npm test`, `node smoke-check.js`, or `sh smoke-check.sh`); write the check to a file under `evidence/` with Write and run that file with the project's own interpreter; and change files with Write or Edit",
             decision.step_kind,
             mutation.describe()
         )
@@ -965,6 +980,118 @@ mod tests {
         assert!(redirect.blocked);
         assert!(!redirect.deterministic_verifier_evidence);
         assert_eq!(redirect.violation_kind, "shell_control_syntax");
+    }
+
+    #[test]
+    fn issue1329_root_cd_is_dropped_before_the_verify_diagnosis() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let command = format!("cd {} && pytest tests/test_x.py", root_path.display());
+        let diagnosis = super::diagnose_runtime_verify_command(&command, &root_path);
+        assert_eq!(diagnosis.violation, None, "{diagnosis:?}");
+        assert_eq!(diagnosis.normalized, "pytest tests/test_x.py");
+    }
+
+    #[test]
+    fn issue1329_root_cd_spellings_with_a_trailing_slash_or_symlink_are_dropped() {
+        let container = tempfile::tempdir().unwrap();
+        let workspace = container.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let root = workspace.canonicalize().unwrap();
+
+        let trailing = format!("cd {}/ && pytest tests/test_x.py", root.display());
+        let diagnosis = super::diagnose_runtime_verify_command(&trailing, &root);
+        assert_eq!(
+            diagnosis.normalized, "pytest tests/test_x.py",
+            "{diagnosis:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = container.path().join("root-link");
+            std::os::unix::fs::symlink(&workspace, &link).unwrap();
+            let command = format!("cd {} && pytest tests/test_x.py", link.display());
+            let diagnosis = super::diagnose_runtime_verify_command(&command, &root);
+            assert_eq!(
+                diagnosis.normalized, "pytest tests/test_x.py",
+                "{diagnosis:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue1329_real_absolute_or_escaping_cd_stays_workspace_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        for command in ["cd /etc && cat passwd", "cd ../.. && cat passwd"] {
+            let diagnosis = super::diagnose_runtime_verify_command(command, &root_path);
+            assert_eq!(
+                diagnosis.violation,
+                Some(crate::planner::verify::VerifyCommandViolationKind::WorkspaceEscape),
+                "{command}: {diagnosis:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue1329_root_cd_pipeline_is_refused_for_shell_control_not_an_absolute_path() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let command = format!(
+            "cd {} && grep -rn \"stringify\" sphinx/ --include=*.py | grep -v \"def stringify\" | head -20",
+            root_path.display()
+        );
+        let decision = decide(RunSessionStepKind::Verify, &command, &root_path);
+        assert!(decision.blocked, "{}", decision.reason);
+        assert_eq!(
+            decision.violation_kind, "shell_control_syntax",
+            "{}",
+            decision.reason
+        );
+        assert!(
+            !decision.reason.contains("absolute path"),
+            "{}",
+            decision.reason
+        );
+        assert!(
+            decision.reason.contains("shell control"),
+            "{}",
+            decision.reason
+        );
+    }
+
+    #[test]
+    fn issue1329_root_cd_then_another_cd_is_judged_without_the_root_prefix_only() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let command = format!("cd {} && cd ../.. && cat passwd", root_path.display());
+        let diagnosis = super::diagnose_runtime_verify_command(&command, &root_path);
+        assert_eq!(
+            diagnosis.violation,
+            Some(crate::planner::verify::VerifyCommandViolationKind::WorkspaceEscape),
+            "{diagnosis:?}"
+        );
+    }
+
+    #[test]
+    fn issue1329_opaque_inline_body_refusal_names_the_evidence_file_route() {
+        let root = tempfile::tempdir().unwrap();
+        let command = r#"python -c "print(1)""#;
+        let decision = apply(
+            RuntimeBashPolicyDecision::for_step(RunSessionStepKind::Verify, command, root.path()),
+            command,
+            root.path(),
+        );
+        assert!(decision.blocked, "{}", decision.reason);
+        assert!(
+            decision
+                .reason
+                .contains("not accepted as deterministic verifier evidence"),
+            "{}",
+            decision.reason
+        );
+        assert!(decision.reason.contains("evidence/"), "{}", decision.reason);
+        assert!(decision.reason.contains("Write"), "{}", decision.reason);
     }
 
     #[test]

@@ -12,8 +12,8 @@ use crate::planner::profile::resolve_profile_runtime;
 use crate::planner::setup_step_policy;
 use crate::planner::verify::{
     RuntimeCommandConnector, RuntimeNormalizedCommand, RuntimeNormalizedCommandSegment,
-    VerifyInstallCommandFamily, diagnose_verify_command,
-    normalize_runtime_bash_command_for_boundary, normalize_verify_command,
+    VerifyInstallCommandFamily, normalize_runtime_bash_command_for_boundary,
+    normalize_verify_command,
 };
 use crate::provider_call::{self, ProviderCallScope};
 use crate::providers::ChatClient;
@@ -285,7 +285,8 @@ impl RuntimeBashPolicyDecision {
         let normalized_plan = match normalize_runtime_bash_command_for_boundary(command, root) {
             Ok(plan) => plan,
             Err(err) => {
-                let diagnosis = diagnose_verify_command(command);
+                let diagnosis =
+                    runtime_bash_workspace_policy::diagnose_runtime_verify_command(command, root);
                 let violation = diagnosis
                     .violation
                     .unwrap_or(crate::planner::verify::VerifyCommandViolationKind::Blocked);

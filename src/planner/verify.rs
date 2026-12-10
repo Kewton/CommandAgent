@@ -28,6 +28,8 @@ pub(crate) mod host_check_segment;
 mod issue832_tests;
 mod shell_control;
 mod shell_rewrite;
+#[cfg(test)]
+mod shell_words_tests;
 
 pub use crate::verification::report::{
     CommandFailure, VerificationReport, VerifierCommandFalseNegative,
@@ -2024,7 +2026,15 @@ pub(crate) fn shell_words_with_spans(command: &str) -> Option<Vec<ShellWord>> {
     let mut start = None;
     let mut single = false;
     let mut double = false;
-    for (index, ch) in command.char_indices() {
+    // Issue #1329 changed how this parser reads a command that contains a
+    // backslash. Such a command must still keep the Issue #585 fail-closed
+    // reading of an unterminated `${...}`, which the old quote toggling got by
+    // accident. Commands without a backslash keep their v0.1.12 result.
+    let track_expansions = command.contains('\\');
+    let mut unquoted_expansions = 0usize;
+    let mut double_expansions = 0usize;
+    let mut chars = command.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
         if single {
             if ch == '\'' {
                 single = false;
@@ -2034,10 +2044,51 @@ pub(crate) fn shell_words_with_spans(command: &str) -> Option<Vec<ShellWord>> {
             continue;
         }
         if double {
-            if ch == '"' {
-                double = false;
-            } else {
-                current.push(ch);
+            match ch {
+                '"' => double = false,
+                '\\' => match chars.peek().map(|(_, next)| *next) {
+                    Some('"') | Some('\\') => {
+                        if let Some((_, escaped)) = chars.next() {
+                            current.push(escaped);
+                        }
+                    }
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    _ => current.push('\\'),
+                },
+                '$' if track_expansions && chars.peek().is_some_and(|(_, next)| *next == '{') => {
+                    double_expansions += 1;
+                    current.push('$');
+                    current.push('{');
+                    chars.next();
+                }
+                '}' if double_expansions > 0 => {
+                    double_expansions -= 1;
+                    current.push(ch);
+                }
+                _ => current.push(ch),
+            }
+            continue;
+        }
+        if ch == '\\' {
+            match chars.peek().map(|(_, next)| *next) {
+                Some('\n') => {
+                    chars.next();
+                }
+                Some(escaped) => {
+                    if start.is_none() {
+                        start = Some(index);
+                    }
+                    current.push(escaped);
+                    chars.next();
+                }
+                None => {
+                    if start.is_none() {
+                        start = Some(index);
+                    }
+                    current.push('\\');
+                }
             }
             continue;
         }
@@ -2056,10 +2107,20 @@ pub(crate) fn shell_words_with_spans(command: &str) -> Option<Vec<ShellWord>> {
         match ch {
             '\'' => single = true,
             '"' => double = true,
+            '$' if track_expansions && chars.peek().is_some_and(|(_, next)| *next == '{') => {
+                unquoted_expansions += 1;
+                current.push('$');
+                current.push('{');
+                chars.next();
+            }
+            '}' if unquoted_expansions > 0 => {
+                unquoted_expansions -= 1;
+                current.push(ch);
+            }
             _ => current.push(ch),
         }
     }
-    if single || double {
+    if single || double || unquoted_expansions > 0 || double_expansions > 0 {
         return None;
     }
     if let Some(word_start) = start {
@@ -3334,23 +3395,6 @@ mod tests {
                 .unwrap_or_default()
                 .contains("split multiple checks into separate verify commands"),
             "{pipe:?}"
-        );
-    }
-
-    #[test]
-    fn verify_command_diagnoses_node_print_unbalanced_quote_with_remedy() {
-        let diagnosis =
-            diagnose_verify_command(r#"node -p "require('./package.json').scripts.dev"#);
-
-        assert_eq!(
-            diagnosis.violation,
-            Some(VerifyCommandViolationKind::ShellControlSyntax)
-        );
-        let reason = diagnosis.reason.as_deref().unwrap_or_default();
-        assert!(reason.contains("unbalanced shell quotes"), "{diagnosis:?}");
-        assert!(
-            reason.contains(r#"grep -q "next dev" package.json"#),
-            "{diagnosis:?}"
         );
     }
 

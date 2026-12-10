@@ -8,6 +8,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A verify-step `Bash` refusal now names the real cause instead of blaming
+  correct escaping: an escaped quote or backslash inside double quotes is read
+  as escaped, a leading `cd <workspace root> &&` is dropped before the refusal
+  reason is chosen (the remainder is still refused for its own reason, and a
+  real absolute or escaping `cd` stays refused), and the inline-body refusal
+  names writing the check to a file under `evidence/` with Write and running
+  that file. (#1329)
+
 ## [0.1.13] - 2026-12-10
 
 ### Added
