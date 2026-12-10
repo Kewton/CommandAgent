@@ -108,6 +108,20 @@ fn walk(
         if should_skip_path(root, &path, policy) {
             continue;
         }
+        // Issue #1332: the lexical name is not enough for a symlink. Resolve it
+        // and apply the same policy to the resolved path, so an ordinary link
+        // name cannot carry the walk into hidden metadata or outside the
+        // workspace. The directory entry's type decides whether to look; an
+        // unreadable type still takes the fail-closed resolution.
+        let symlink_or_unknown = match entry.file_type() {
+            Ok(kind) => kind.is_symlink(),
+            Err(_) => true,
+        };
+        if symlink_or_unknown
+            && super::symlink_walk_guard::resolved_hidden_skip(root, &path, policy)
+        {
+            continue;
+        }
         if path.is_dir() {
             walk(root, &path, matcher, globset, policy, hits, excluded)?;
             continue;

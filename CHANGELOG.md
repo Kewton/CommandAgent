@@ -8,6 +8,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Grep` and `Glob` no longer enter or report a symlink just because the
+  link's own name is ordinary. A directory or file link whose resolved target
+  is hidden (`.git`, `.commandagent`, `.anvil`, an untracked build directory)
+  or outside the workspace is skipped, and a link that cannot be resolved (a
+  broken link) is skipped too. An ordinary link to ordinary workspace source
+  keeps its behavior: `Grep` follows directory and file links, while `Glob`
+  lists a file link by name and does not follow directory links. (#1332)
+
 ## [0.1.13] - 2026-12-10
 
 ### Added
