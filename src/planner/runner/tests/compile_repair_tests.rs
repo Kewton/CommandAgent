@@ -194,7 +194,7 @@ fn compile_error_repair_prompt_anchors_file_and_then_runs_readiness() {
 #[test]
 #[cfg(unix)]
 fn step_verify_api_mismatch_prompt_and_poll_fix_passes_build() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let port = 3011;
     let events = dir.path().join(".anvil/runs/api-mismatch/events.jsonl");
     write_api_mismatch_build_shim(dir.path());
@@ -255,7 +255,7 @@ fn step_verify_api_mismatch_prompt_and_poll_fix_passes_build() {
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_repair_recovers_in_compact_session_after_appended_no_edit() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir
         .path()
         .join(".anvil/runs/api-mismatch-compact/events.jsonl");
@@ -315,7 +315,7 @@ fn step_verify_compile_repair_recovers_in_compact_session_after_appended_no_edit
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_regeneration_recovers_after_compact_zero_edit() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join(".anvil/runs/regeneration/events.jsonl");
     write_api_mismatch_build_shim(dir.path());
     let mut cfg = config(dir.path().to_path_buf());
@@ -382,7 +382,7 @@ fn step_verify_compile_regeneration_recovers_after_compact_zero_edit() {
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_regeneration_fires_after_edit_but_fail_then_compact_zero_edit() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir
         .path()
         .join(".anvil/runs/regeneration-after-edit-fail/events.jsonl");
@@ -427,7 +427,7 @@ fn step_verify_compile_regeneration_fires_after_edit_but_fail_then_compact_zero_
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_regeneration_restores_snapshot_when_not_improved() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir
         .path()
         .join(".anvil/runs/regeneration-reject/events.jsonl");
@@ -511,7 +511,7 @@ fn compile_regeneration_skip_event_records_decision_reason() {
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_zero_edit_reanchors_then_reports_no_source_change() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir
         .path()
         .join(".anvil/runs/api-mismatch-no-edit/events.jsonl");
@@ -585,7 +585,7 @@ fn step_verify_compile_zero_edit_reanchors_then_reports_no_source_change() {
 #[test]
 #[cfg(unix)]
 fn compile_repair_no_edit_reanchors_then_no_snapshot_gets_narrow_retry() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join(".anvil/runs/no-snapshot/events.jsonl");
     write_static_compile_repair_workspace(dir.path(), static_good_page_source());
     let mut cfg = config(dir.path().to_path_buf());
@@ -664,7 +664,7 @@ fn compile_repair_no_edit_reanchors_then_no_snapshot_gets_narrow_retry() {
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_repair_exhaustion_rolls_back_snapshot_and_continues() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join(".anvil/runs/step-rollback/events.jsonl");
     write_static_compile_repair_workspace(dir.path(), static_good_page_source());
     let mut cfg = config(dir.path().to_path_buf());
@@ -784,7 +784,7 @@ fn step_verify_compile_repair_exhaustion_rolls_back_snapshot_and_continues() {
 #[test]
 #[cfg(unix)]
 fn step_verify_compile_repair_exhaustion_without_snapshot_still_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join(".anvil/runs/step-no-snapshot/events.jsonl");
     write_static_compile_repair_workspace(dir.path(), static_good_page_source());
     let mut cfg = config(dir.path().to_path_buf());
@@ -834,7 +834,7 @@ fn step_verify_compile_repair_exhaustion_without_snapshot_still_fails() {
 #[test]
 #[cfg(unix)]
 fn compile_repair_exhaustion_rolls_back_last_known_good_and_continues() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join(".anvil/runs/rollback/events.jsonl");
     write_static_compile_repair_workspace(dir.path(), static_good_page_source());
     let mut cfg = config(dir.path().to_path_buf());
@@ -1266,7 +1266,7 @@ Type error: Cannot find name 'player'. Did you mean 'PLAYER_W'?\n\n\
 #[cfg(unix)]
 fn step_repair_first_attempt_uses_compact_session_under_compact_first() {
     use crate::planner::runner::phase::repair_session_policy as policy;
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     write_api_mismatch_build_shim(dir.path());
     let mut cfg = config(dir.path().to_path_buf());

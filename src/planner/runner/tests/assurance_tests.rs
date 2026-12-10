@@ -94,7 +94,7 @@ export default function Memo() {
 
     #[test]
     fn ambiguous_generic_app_promotion_keeps_union_contract_and_earns_full_after_gates() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -333,7 +333,7 @@ export default function Memo() {
 
     #[test]
     fn python_cli_failed_behavior_probe_forces_failed_gate_fields() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "python-cli".to_string();
@@ -998,7 +998,7 @@ if __name__ == "__main__":
     #[test]
     #[cfg(unix)]
     fn surface_fit_overflow_is_telemetry_not_gate_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let port = free_local_port();
         let events = dir.path().join(".anvil/runs/surface-fit/events.jsonl");
         write_probe_nextjs_workspace(dir.path(), port, &contract_interactive_game_page_source());

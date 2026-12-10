@@ -74,7 +74,7 @@ fn run_plan_accepts_absolute_path_inside_workspace() {
 
 #[test]
 fn verify_step_short_circuits_when_expected_path_and_verify_already_pass() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     std::fs::write(dir.path().join("done.txt"), "ok").unwrap();
     let plan = StepPlan {
@@ -749,7 +749,7 @@ fn run_plan_passes_step_contract_to_execution_client() {
 
 #[test]
 fn verifier_command_false_negative_does_not_start_implementation_repair_turn() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     std::fs::write(
         dir.path().join("usage_error.py"),

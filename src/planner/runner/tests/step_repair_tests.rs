@@ -88,7 +88,7 @@ fn plan_run_emits_dependency_build_lifecycle_event() {
 
 #[test]
 fn plan_run_external_completion_contract_checked_at_plan_level() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let contract = dir.path().join("contract.json");
     std::fs::write(
         &contract,
@@ -107,7 +107,7 @@ fn plan_run_external_completion_contract_checked_at_plan_level() {
 
 #[test]
 fn plan_run_external_completion_contract_checks_required_evidence() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let contract = dir.path().join("contract.json");
     std::fs::write(
@@ -158,7 +158,7 @@ fn plan_run_external_completion_contract_checks_required_evidence() {
 
 #[test]
 fn step_repair_missing_entrypoint_followthrough_creates_expected_artifact() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -212,7 +212,7 @@ fn step_repair_missing_entrypoint_followthrough_creates_expected_artifact() {
 
 #[test]
 fn step_repair_no_change_stops_on_progress_unchanged_and_handoff_saved() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -312,7 +312,7 @@ fn step_repair_no_change_stops_on_progress_unchanged_and_handoff_saved() {
 
 #[test]
 fn dependency_repair_without_setup_authority_saves_unreachable_handoff_without_repair_turn() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -370,7 +370,7 @@ fn dependency_repair_without_setup_authority_saves_unreachable_handoff_without_r
 
 #[test]
 fn step_repair_target_not_followed_streak_continues_while_report_improves() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -444,7 +444,7 @@ fn step_repair_target_not_followed_streak_continues_while_report_improves() {
 
 #[test]
 fn step_repair_unrelated_change_is_telemetry_and_handoff_saved() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -531,7 +531,7 @@ fn step_repair_unrelated_change_is_telemetry_and_handoff_saved() {
 
 #[test]
 fn run_plan_file_uses_same_step_runtime_options() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let events = dir.path().join("events.jsonl");
     let mut cfg = config(dir.path().to_path_buf());
     cfg.eval_events_path = Some(events.clone());
@@ -571,7 +571,7 @@ fn run_plan_file_uses_same_step_runtime_options() {
 
 #[test]
 fn step_loop_uses_step_iteration_cap() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let mut cfg = config(dir.path().to_path_buf());
     cfg.max_iterations = 20;
     let plan = StepPlan {

@@ -7,10 +7,8 @@ fn shell_quote(value: &str) -> String {
 static DEV_SERVER_PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(unix)]
-fn dev_server_probe_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    DEV_SERVER_PROBE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn dev_server_probe_test_guard() -> impl Sized {
+    crate::tools::os_sandbox::sandbox_then_lock(&DEV_SERVER_PROBE_TEST_LOCK)
 }
 
 #[cfg(unix)]
