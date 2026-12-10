@@ -516,7 +516,7 @@ fn run_session_planned(
         completion_contract.is_some(),
         budget_closing.is_enabled(),
         admission,
-    );
+    )?;
     plan.start(
         config,
         &options,
@@ -732,7 +732,7 @@ fn run_session_planned(
             iteration_limit,
             request_feedback,
             step1_on_request,
-            || workspace_progress.has_live_edits(&config.workspace_root),
+            || workspace_progress.low_budget_view(&config.workspace_root),
         );
         let request_feedback = output_limit.compose(request_feedback);
         if empty_fresh_retry_active {

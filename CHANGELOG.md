@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- An opt-in early low-budget wrap-up notice for a generic direct run whose
+  workspace has no tracked-file change at eight remaining calls. It is enabled
+  by `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once`, is off by default, and records
+  `pre_edit_low_budget_wrap_up` when sent; the existing always-on three-call
+  notice keeps its behavior when the switch is off. (#1328)
+
 ## [0.1.12] - 2026-12-09
 
 ### Added

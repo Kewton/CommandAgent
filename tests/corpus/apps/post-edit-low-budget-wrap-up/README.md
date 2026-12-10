@@ -74,6 +74,19 @@ edits. The notice states the exact remaining count and is guidance only.
 - `contract-silence` / `non-generic-silence`: a completion contract and a
   non-`generic` profile are out of scope; neither gets the notice.
 
+## Issue #1328: opt-in early notice
+
+The opt-in early notice (`COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once`) is
+covered by the leaf tests in
+`src/minimal_loop/loop_run/low_budget_wrap_up.rs` and the classification tests
+in `src/minimal_loop/loop_run/workspace_progress.rs`, not by new rows here.
+Its event is new, not a change to the existing
+`post_edit_low_budget_wrap_up` shape, and the rows here do not set the new
+switch. The rows in this corpus therefore keep the default (switch off)
+behavior byte-identical to Issue #1265. The switch-on split
+between a tracked-file change, only untracked additions, and an unchanged
+workspace is exercised directly in the `workspace_progress` tests.
+
 ## Limits of meaning
 
 The notice is guidance only. It does not end the run, does not change a stop

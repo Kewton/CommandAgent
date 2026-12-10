@@ -435,6 +435,7 @@ variables also affect normal user-visible behavior:
 | `COMMANDAGENT_RUN_BUDGET` | Selects a run budget by ID, read from `<operator root>/run-budgets/<id>.json`. Unset means off. See [Run Budget](profile-tools.md#run-budget). |
 | `COMMANDAGENT_REQUIREMENT_PLAN` | Experimental. `once` asks a new generic run to write a short requirement plan note before its first implementation step. Unset, empty, or `off` (the default) changes nothing. See below. |
 | `COMMANDAGENT_BUDGET_CLOSING` | Experimental. `once` tells a generic direct run once, three calls before its iteration limit, to close out, and keeps a final with an unresolved failed check or write from ending the run as a normal final. Unset, empty, or `off` (the default) changes nothing. See below. |
+| `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` | Experimental. `once` tells a generic direct run once, when eight calls remain and no tracked file has been changed, to make its most likely change instead of refining scripts; it is guidance only. Unset, empty, or `off` (the default) changes nothing. See below. |
 
 For `COMMANDAGENT_*` entries, the current name wins. The matching `ANVIL_*`
 name is used only when the current name is absent, and emits a one-time
@@ -705,6 +706,43 @@ With the variable unset, empty, or `off` the run still receives it as described;
 when `once` is active the new notice stays silent, so a run never gets both.
 The `post_edit_low_budget_wrap_up` event records it once when the request was
 sent.
+
+`COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` is an experimental opt-in for a
+separate, earlier notice. It is read once from the process environment when a
+run starts; it has no `ANVIL_*` legacy name, and no config file, `.env`, or CLI
+flag is read for it. Unset, empty, `off`, or whitespace-only keeps the default
+and changes no request, event, or stop reason. `once` enables it; any other
+value (including `ONCE` or non-UTF-8 bytes) fails the run before the first
+request with an error that names the variable but never its value.
+
+- Scope: the same plain direct `generic` minimal-loop run as the always-on
+  notice: no step kind, phase scope, recovery obligation, completion contract,
+  or admitted profile tools, and not a structured-stage run. It also stays
+  completely silent while `COMMANDAGENT_BUDGET_CLOSING=once` is active, so one
+  run never carries both opt-in notices.
+- When: on the first request with at most eight calls left (counting that
+  request) while the iteration limit is above eight and more than three calls
+  remain, and only when no tracked file differs from the start-of-run snapshot.
+  That covers both a workspace with only untracked additions and one with no
+  diff at all; the same fixed text serves both, so it never claims that a file
+  was added. A workspace with a tracked-file change gets no early notice and
+  keeps the always-on three-call notice. A non-Git workspace has no such
+  comparison and keeps today's behavior.
+- Text and effect: the fixed English notice states the exact count and asks the
+  model to make its most likely change to existing code now instead of
+  refining scripts or exploring further, then verify it once. It is guidance
+  only: it never stops the run, never forces an edit, never defers an honest
+  final, and relaxes no gate. Step 1 (`post_edit_wrap_up`) owns a request
+  whenever its nudge is queued; the early notice skips that request without
+  being marked delivered, so it can fire on the next one.
+- Interaction: after the early notice was sent, the always-on three-call notice
+  stays silent unless a tracked file changes afterwards; if one does, it fires
+  once under its usual rule. The early notice also records only when the
+  request reached the client (a cancel before the client records nothing).
+- Event: a dispatched early notice records `pre_edit_low_budget_wrap_up` once
+  with `prompt_version`, `iteration`, `iteration_limit`, and `remaining_calls`
+  only; it never copies a path, content, command, model text, tool output, or
+  secret.
 
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` declares how hard an
 OpenAI-compatible server should reason. It is read from the process environment
