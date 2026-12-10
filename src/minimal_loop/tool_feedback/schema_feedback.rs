@@ -35,6 +35,9 @@ use crate::tools::profile_tools::ToolRefusalError;
 use crate::tools::profile_tools::schema::MAX_DIAGNOSTICS;
 use crate::tools::profile_tools::schema::validate::UnionBranch;
 
+#[path = "hidden_component_feedback.rs"]
+mod hidden_component_feedback;
+
 const MARKER: &str = "profile_tool_refused: schema_violation: ";
 const MAX_SHOWN: usize = 3;
 const MAX_POINTER_CHARS: usize = 64;
@@ -91,9 +94,12 @@ const CODES: &[&str] = &[
     "wrong_type",
 ];
 
-/// The missing-`Read` feedback, else the schema summary, else `None`.
+/// The hidden-component feedback, else the missing-`Read` feedback, else the
+/// schema summary, else `None`.
 pub(super) fn missing_read_or_schema(name: &str, error: &anyhow::Error) -> Option<String> {
-    super::path_feedback::missing_read(name, error).or_else(|| schema_violation(name, error))
+    hidden_component_feedback::refusal(name, error)
+        .or_else(|| super::path_feedback::missing_read(name, error))
+        .or_else(|| schema_violation(name, error))
 }
 
 /// `None`, so today's feedback stands byte for byte, unless the history snippet

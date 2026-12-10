@@ -8,6 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A workspace path under `target`, `node_modules`, `coverage`, `.next`,
+  `__pycache__`, or `.cache` is no longer hidden when Git tracks it at the
+  run's start commit, so a source directory named `target` is readable,
+  writable, and visible to `Grep` and `Glob`, and a new file written below a
+  tracked directory is allowed; untracked build output stays hidden, and the
+  index (`git add` during the run) is never consulted. Outside Git, `target`
+  is hidden only next to `Cargo.toml`, `pom.xml`, or `build.sbt`, and
+  `node_modules`, `coverage`, and `.next` only next to `package.json`. A
+  hidden-component refusal is now recoverable and tells the model the path is
+  treated as generated output; the credential, engine-private, and
+  extension-directory refusals keep their current recoverability, and three
+  consecutive identical refusals still end the run. (#1325)
+
 ## [0.1.12] - 2026-12-09
 
 ### Added

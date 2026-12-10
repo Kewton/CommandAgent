@@ -1,6 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspacePolicy {
@@ -8,6 +9,33 @@ pub enum WorkspacePolicy {
     NormalTask,
     ControllerMetadataAllowed,
     GeneratedArtifactsAllowed,
+}
+
+/// Issue #1325: a refusal of a path whose component is a generated-output name
+/// (`target`, `node_modules`, `coverage`, `.next`, `__pycache__`, `.cache`, or
+/// `.git`). The text is the one the loop already classifies as
+/// `workspace_policy_blocked`; the type exists so the loop can treat exactly
+/// this refusal as recoverable without changing the recoverability of the
+/// other refusals that share the kind string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenComponentAccess {
+    pub component: String,
+}
+
+impl fmt::Display for HiddenComponentAccess {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "workspace_policy_blocked: path component `{}` is hidden from normal tasks",
+            self.component
+        )
+    }
+}
+
+impl std::error::Error for HiddenComponentAccess {}
+
+pub fn hidden_component_from_error(error: &anyhow::Error) -> Option<&HiddenComponentAccess> {
+    error.downcast_ref::<HiddenComponentAccess>()
 }
 
 pub fn canonical_workspace_root(path: &Path) -> anyhow::Result<PathBuf> {
@@ -47,15 +75,31 @@ pub fn ensure_tool_path_allowed(
         return Err(anyhow::Error::new(refusal));
     }
     let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut prefix = PathBuf::new();
     for component in rel.components() {
-        let Some(part) = component.as_os_str().to_str() else {
+        let Component::Normal(part) = component else {
             continue;
         };
-        if !policy.allows_component(part) {
-            if super::hidden_path::is_engine_private_component(component.as_os_str()) {
-                return Err(super::hidden_path::path_error(root, path));
-            }
-            bail!("workspace_policy_blocked: path component `{part}` is hidden from normal tasks");
+        let Some(name) = part.to_str() else {
+            continue;
+        };
+        prefix.push(part);
+        if policy.allows_component(name) {
+            continue;
+        }
+        if super::hidden_path::is_engine_private_component(part) {
+            return Err(super::hidden_path::path_error(root, path));
+        }
+        // Issue #1325: `__pycache__`, `.cache`, and `.git` are always hidden.
+        // The remaining blocked names are visible only when the run's start
+        // snapshot says Git tracks the path through the component (or, when
+        // Git cannot answer, when the marker table does not hide it).
+        if is_always_hidden_component(name)
+            || !super::tracked_paths::component_is_visible(root, &prefix, name)
+        {
+            return Err(anyhow::Error::new(HiddenComponentAccess {
+                component: name.to_string(),
+            }));
         }
     }
     Ok(())
@@ -78,6 +122,10 @@ fn is_blocked_component(component: &str) -> bool {
             | ".cache"
             | "__pycache__"
     )
+}
+
+fn is_always_hidden_component(component: &str) -> bool {
+    matches!(component, ".git" | "__pycache__" | ".cache")
 }
 
 #[cfg(test)]
@@ -159,5 +207,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn blocked_component_refusal_keeps_the_pinned_text_and_type() {
+        let root = Path::new("/tmp/work");
+        let error = ensure_tool_path_allowed(
+            root,
+            Path::new("/tmp/work/node_modules/x/index.js"),
+            WorkspacePolicy::NormalTask,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "workspace_policy_blocked: path component `node_modules` is hidden from normal tasks"
+        );
+        assert_eq!(
+            hidden_component_from_error(&error),
+            Some(&HiddenComponentAccess {
+                component: "node_modules".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn engine_private_refusal_keeps_its_own_type() {
+        let root = Path::new("/tmp/work");
+        let error = ensure_tool_path_allowed(
+            root,
+            Path::new("/tmp/work/.commandagent/state.json"),
+            WorkspacePolicy::NormalTask,
+        )
+        .unwrap_err();
+
+        assert!(super::super::hidden_path::access_from_error(&error).is_some());
+        assert!(hidden_component_from_error(&error).is_none());
     }
 }

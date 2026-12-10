@@ -455,6 +455,8 @@ pub(crate) fn run_session_with_outcome_with_options(
     ui: &dyn InteractionUi,
     options: RunSessionOptions,
 ) -> anyhow::Result<RunSessionOutcome> {
+    // Issue #1325: freeze Git's tracked paths before any tool of this session runs.
+    crate::tools::tracked_paths::begin_run(&config.workspace_root);
     let _final_repair = provider_call::enter_final_repair(options.final_repair.as_ref());
     let mut plan = RequirementPlan::default();
     let run = (client, session, user_prompt, required_paths, config, ui);
