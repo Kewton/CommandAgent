@@ -433,6 +433,7 @@ OpenAI キーと任意の `LM_STUDIO_API_TOKEN` はプロセス環境だけか�
 | `COMMANDAGENT_RUN_BUDGET` | ID で run budget を選びます。宣言は `<operator root>/run-budgets/<id>.json` から読みます。未設定なら off です。[run budget](profile-tools.md#run-budget) を参照してください。 |
 | `COMMANDAGENT_REQUIREMENT_PLAN` | 実験用です。`once` で、新しい generic の run が最初の実装の前に短い要求計画ノートを書きます。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 | `COMMANDAGENT_BUDGET_CLOSING` | 実験用です。`once` で、generic の direct run の反復上限の 3 回前に締めを一度だけ案内し、失敗した確認や書込みが未解決のままの final を通常の final として終わらせません。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
+| `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` | 実験用です。`once` で、generic の direct run が残り 8 回でまだ tracked file を変えていないとき、script の改良ではなく最も確からしい変更を一度だけ促します。案内だけで、gate は変えません。未設定・空文字・`off`（既定）なら何も変わりません。下を参照してください。 |
 
 `COMMANDAGENT_*` 項目では現在名が優先されます。現在名がない場合だけ対応する `ANVIL_*` 名を使い、
 1 回だけ非推奨警告を出します。それでも表中の旧名は、現在サポートされている正確な綴りです。
@@ -599,6 +600,31 @@ generic の direct run で、残りの呼出しが現在の回を含めて 3 回
 緩めません。この変数が未設定・空文字・`off` の run では、上のとおり案内が付きます。`once` が有効なときは新しい案内は
 出ないので、1 つの run に両方が付くことはありません。案内が実際に送られた request では、`post_edit_low_budget_wrap_up`
 event が 1 回記録されます。
+
+`COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE` は、上の案内とは別の、より早い案内を有効にする実験用 opt-in です。
+run の開始時にプロセス環境だけから 1 回読みます（`ANVIL_*` の旧名・設定ファイル・`.env`・CLI flag は
+ありません）。未設定・空文字・`off`・空白だけなら既定のままで、request・event・停止理由は何も変わりません。
+`once`（前後の空白を除き、小文字）で有効になります。それ以外の値（`ONCE` や UTF-8 でない byte 列を含む）は、
+最初の request の前に、変数名は示し値は示さない固定のエラーで run が失敗します。
+
+- 対象：上の既定の案内と同じ、completion contract のない generic の direct run（step kind・phase scope・
+  recovery の義務・profile tool・structured-stage のないもの）。`COMMANDAGENT_BUDGET_CLOSING=once` が有効な間は
+  完全に黙るので、1 つの run に両方の opt-in 案内が付くことはありません。
+- 時期：反復の上限が 8 より大きく、残りの呼出しが現在の回を含めて 8 回以下で 3 回より多い最初の request で、
+  開始時の snapshot と比べて tracked file が 1 つも変わっていないときだけ出します。未追跡の追加だけの
+  workspace と、差分がまったく無い workspace の両方が対象で、同じ固定文面を使うため「file を追加した」とは
+  書きません。tracked file の変更がある workspace には早い案内を出さず、既定の 3 回前の案内だけを使います。
+  Git の無い workspace は比較を持たないので今の挙動のままです。
+- 文面と効果：固定の英語の案内で、残りの回数を正確に示し、script の改良や探索を続けるのではなく、既存 code への
+  最も確からしい変更を今行い、確認を 1 回だけ実行するよう促します。案内だけで、停止を強制せず、編集を強制せず、
+  誠実な final を保留せず、どの gate も緩めません。step 1（`post_edit_wrap_up`）の nudge がその request を
+  所有するときは、配信済みにせず次の request に回します。
+- 関係：早い案内を送った後、既定の 3 回前の案内は、その後 tracked file が変わらない限り出ません。変わった場合は
+  通常の規則で一度だけ出ます。早い案内も、request が client に渡されたときだけ記録されます（client を呼ぶ前の
+  cancel では記録されません）。
+- event：送られた早い案内は `pre_edit_low_budget_wrap_up` を 1 回記録し、`prompt_version`・`iteration`・
+  `iteration_limit`・`remaining_calls` だけを持ちます。path・内容・command・model の文・tool の出力・秘密は
+  写しません。
 
 `COMMANDAGENT_COMPATIBLE_REASONING_EFFORT` は、OpenAI 互換 server に推論の強さを指定する宣言です。
 provider の client を作るときにプロセス環境だけから読みます（`ANVIL_*` の旧名はなく、設定ファイルや

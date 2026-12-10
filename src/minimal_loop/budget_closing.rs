@@ -67,6 +67,10 @@ pub(crate) use dispatch_state::{CLOSED_ERROR, RequestDispatch};
 
 /// The opt-in environment variable. It has no `ANVIL_*` legacy name.
 pub(crate) const ENV_NAME: &str = "COMMANDAGENT_BUDGET_CLOSING";
+/// Issue #1328: the opt-in switch for the earlier low-budget notice. Unset,
+/// empty, or `off` disables it; `once` enables it. It has no `ANVIL_*` legacy
+/// name, and the low-budget wrap-up leaf reads it once at run start.
+pub(crate) const EARLY_LOW_BUDGET_ENV_NAME: &str = "COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE";
 /// Version of [`NOTICE`]; recorded in every event.
 pub(crate) const PROMPT_VERSION: u32 = 1;
 /// The notice goes into the request sent when this many calls remain,

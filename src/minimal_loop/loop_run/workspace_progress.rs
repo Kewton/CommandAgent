@@ -5,6 +5,11 @@
 //! non-excluded workspace diff against the snapshot taken at the start of the
 //! run. Pre-existing dirty files that the run leaves alone, runtime
 //! directories, and caches created by failing commands never count.
+//!
+//! Issue #1328 adds a second, expanded view for the opt-in early notice:
+//! tracked files under generated/cache directories are visible there, untracked
+//! ones are not, and runtime state stays hidden. The legacy view above is
+//! unchanged and still decides #1264/#1265.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -47,19 +52,82 @@ const EXCLUDED_COMPONENTS: &[&str] = &[
     "htmlcov",
 ];
 
+/// Issue #1328: the runtime-state subset of [`EXCLUDED_COMPONENTS`]. It stays
+/// excluded even when a tracked file lives there, so a repository that tracks
+/// its own `.commandagent/` or `.anvil/` never turns those edits into progress.
+const ALWAYS_EXCLUDED_COMPONENTS: &[&str] = &[
+    ".commandagent",
+    ".anvil",
+    ".commandagent-state",
+    ".goal-verify-baseline",
+];
+
+/// Issue #1328: the build/cache subset of [`EXCLUDED_COMPONENTS`]. The expanded
+/// view (used only by the opt-in early notice) hides these only while they are
+/// untracked; a tracked file under one of them is a real source change.
+const GENERATED_COMPONENTS: &[&str] = &[
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".cache",
+    ".next",
+    ".turbo",
+    ".tox",
+    ".nox",
+    ".venv",
+    "venv",
+    "node_modules",
+    "target",
+    "coverage",
+    "htmlcov",
+];
+
 const EXCLUDED_EXTENSIONS: &[&str] = &["pyc", "pyo"];
+
+/// Issue #1328: how the run's workspace differs from its start snapshot. The
+/// early low-budget notice is sent for [`Self::UntrackedOnly`] and
+/// [`Self::Unchanged`]; a tracked change keeps the Issue #1265 rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkspaceEditState {
+    /// (A) A tracked file differs from the start snapshot.
+    TrackedChanged,
+    /// (B) Something differs, but no tracked change remains.
+    UntrackedOnly,
+    /// (C) Nothing differs.
+    Unchanged,
+}
+
+/// Issue #1328: the workspace facts one request of the low-budget leaf needs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LowBudgetWorkspaceView {
+    /// `None` when there is no trustworthy Git start/now comparison (a non-Git
+    /// workspace or a failed snapshot). The early notice never fires there.
+    pub(crate) edit_state: Option<WorkspaceEditState>,
+    /// The Issue #1265 live-edit result, from the legacy view.
+    pub(crate) live_edits: bool,
+}
 
 #[derive(Debug)]
 pub(crate) struct WorkspaceProgress {
     wrote: bool,
+    /// The legacy view of the start snapshot (Issues #1264 and #1265).
     start: Option<BTreeMap<String, String>>,
+    /// Issue #1328: the same start snapshot with tracked build/cache files
+    /// visible. Only the early-notice classification reads it.
+    start_expanded: Option<BTreeMap<String, String>>,
 }
 
 impl WorkspaceProgress {
     pub(crate) fn start(root: &Path) -> Self {
+        let (start, start_expanded) = match snapshot_views(root) {
+            Some(views) => (views.legacy, views.expanded),
+            None => (None, None),
+        };
         Self {
             wrote: false,
-            start: snapshot(root),
+            start,
+            start_expanded,
         }
     }
 
@@ -94,11 +162,40 @@ impl WorkspaceProgress {
     /// `Bash`, and same-length edits past the first 64 KiB of a pre-existing
     /// dirty file are not visible here. A failed or rejected `Write`/`Edit`
     /// never counts, because it never reaches `note_successful_write`.
+    #[cfg(test)]
     pub(crate) fn has_live_edits(&self, root: &Path) -> bool {
         let Some(start) = &self.start else {
             return self.wrote;
         };
         snapshot(root).map_or(self.wrote, |now| now != *start)
+    }
+
+    /// Issue #1328: the legacy live-edit answer and the expanded edit state
+    /// from one `git status` read. `edit_state` is `None` without a trustworthy
+    /// start/now comparison, so the early notice never fires there and a
+    /// non-Git workspace keeps today's fallback.
+    pub(crate) fn low_budget_view(&self, root: &Path) -> LowBudgetWorkspaceView {
+        let Some(start) = &self.start else {
+            return LowBudgetWorkspaceView {
+                edit_state: None,
+                live_edits: self.wrote,
+            };
+        };
+        let Some(now) = snapshot_views(root) else {
+            return LowBudgetWorkspaceView {
+                edit_state: None,
+                live_edits: self.wrote,
+            };
+        };
+        let live_edits = now.legacy.as_ref().map_or(self.wrote, |now| now != start);
+        let edit_state = match (&self.start_expanded, &now.expanded) {
+            (Some(start), Some(now)) => Some(classify_workspace_change(start, now)),
+            _ => None,
+        };
+        LowBudgetWorkspaceView {
+            edit_state,
+            live_edits,
+        }
     }
 
     pub(crate) fn exhaustion_reason(&self, root: &Path) -> &'static str {
@@ -116,28 +213,115 @@ fn snapshot(root: &Path) -> Option<BTreeMap<String, String>> {
     let WorkspaceGitSnapshot::Managed(entries) = workspace_git_snapshot(root) else {
         return None;
     };
+    collect_snapshot(root, &entries, ExclusionView::Legacy)
+}
+
+/// Issue #1328: both views of one `git status` read. Each view keeps its own
+/// [`MAX_PROGRESS_ENTRIES`] bound, so the expanded view can never narrow the
+/// legacy one.
+struct SnapshotViews {
+    legacy: Option<BTreeMap<String, String>>,
+    expanded: Option<BTreeMap<String, String>>,
+}
+
+fn snapshot_views(root: &Path) -> Option<SnapshotViews> {
+    let WorkspaceGitSnapshot::Managed(entries) = workspace_git_snapshot(root) else {
+        return None;
+    };
+    Some(SnapshotViews {
+        legacy: collect_snapshot(root, &entries, ExclusionView::Legacy),
+        expanded: collect_snapshot(root, &entries, ExclusionView::Expanded),
+    })
+}
+
+/// Fingerprint one view of the dirty/untracked entries. `None` when the entry
+/// cap would hide part of the view.
+fn collect_snapshot(
+    root: &Path,
+    entries: &[WorkspaceStatusEntry],
+    view: ExclusionView,
+) -> Option<BTreeMap<String, String>> {
     let mut progress = BTreeMap::new();
     for entry in entries {
-        let Some(fingerprint) = fingerprint_entry(root, &entry) else {
+        let Some(fingerprint) = fingerprint_entry_in(root, entry, view) else {
             continue;
         };
         if progress.len() >= MAX_PROGRESS_ENTRIES {
             return None;
         }
-        progress.insert(entry.path, fingerprint);
+        progress.insert(entry.path.clone(), fingerprint);
     }
     Some(progress)
 }
 
-/// Fingerprint a dirty/untracked entry, or return `None` when it is excluded.
-/// The path is walked one component at a time: an intermediate symlink stops
-/// the walk with a distinct fingerprint, so a file outside the workspace is
-/// never opened. Only the final component may be read.
+/// Issue #1328: classify the expanded start and now snapshots. A tracked entry
+/// that disappeared (an edit reverted) is a difference but not a tracked
+/// change, because no edit remains.
+fn classify_workspace_change(
+    start: &BTreeMap<String, String>,
+    now: &BTreeMap<String, String>,
+) -> WorkspaceEditState {
+    let mut tracked_changed = false;
+    let mut differs = false;
+    for (path, fingerprint) in now {
+        if start.get(path) == Some(fingerprint) {
+            continue;
+        }
+        differs = true;
+        if !is_new_file_fingerprint(fingerprint) {
+            tracked_changed = true;
+        }
+    }
+    if start.keys().any(|path| !now.contains_key(path)) {
+        differs = true;
+    }
+    if tracked_changed {
+        WorkspaceEditState::TrackedChanged
+    } else if differs {
+        WorkspaceEditState::UntrackedOnly
+    } else {
+        WorkspaceEditState::Unchanged
+    }
+}
+
+/// A fingerprint whose status is an untracked entry (`??`) or a staged new file
+/// (`A`, including `AM`): it adds a file instead of changing an existing one.
+fn is_new_file_fingerprint(fingerprint: &str) -> bool {
+    let status = fingerprint.split('|').next().unwrap_or_default();
+    status == "??" || status.starts_with('A')
+}
+
+/// Which exclusion rule a fingerprint is taken under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusionView {
+    /// Issues #1264 and #1265: every [`EXCLUDED_COMPONENTS`] name is hidden.
+    Legacy,
+    /// Issue #1328: only untracked [`GENERATED_COMPONENTS`] names are hidden;
+    /// tracked files there stay visible. [`ALWAYS_EXCLUDED_COMPONENTS`] stay
+    /// hidden in both views.
+    Expanded,
+}
+
+/// Fingerprint a dirty/untracked entry under the legacy view, or return `None`
+/// when it is excluded.
+#[cfg(test)]
 fn fingerprint_entry(root: &Path, entry: &WorkspaceStatusEntry) -> Option<String> {
+    fingerprint_entry_in(root, entry, ExclusionView::Legacy)
+}
+
+/// Fingerprint a dirty/untracked entry, or return `None` when the view excludes
+/// it. The path is walked one component at a time: an intermediate symlink
+/// stops the walk with a distinct fingerprint, so a file outside the workspace
+/// is never opened. Only the final component may be read.
+fn fingerprint_entry_in(
+    root: &Path,
+    entry: &WorkspaceStatusEntry,
+    view: ExclusionView,
+) -> Option<String> {
     let components = entry.path.split('/').collect::<Vec<_>>();
     let last = components.len().checked_sub(1)?;
     for component in &components[..last] {
-        if is_excluded_dir_component(component) {
+        if excludes_component(view, component, &entry.status) {
             return None;
         }
     }
@@ -166,7 +350,7 @@ fn fingerprint_entry(root: &Path, entry: &WorkspaceStatusEntry) -> Option<String
                 format!("{}|link:{target}", entry.status)
             }
             Ok(meta) if meta.is_dir() => {
-                if is_excluded_dir_component(final_name) {
+                if excludes_component(view, final_name, &entry.status) {
                     return None;
                 }
                 format!("{}|dir", entry.status)
@@ -186,6 +370,26 @@ fn fingerprint_entry(root: &Path, entry: &WorkspaceStatusEntry) -> Option<String
 
 fn is_excluded_dir_component(component: &str) -> bool {
     EXCLUDED_COMPONENTS.contains(&component) || component.starts_with(".commandagent-eval-")
+}
+
+/// Issue #1328: component exclusion per view. The legacy view keeps its exact
+/// rule. In the expanded view runtime state is always hidden and a generated
+/// directory is hidden only while untracked.
+fn excludes_component(view: ExclusionView, component: &str, status: &str) -> bool {
+    match view {
+        ExclusionView::Legacy => is_excluded_dir_component(component),
+        ExclusionView::Expanded => {
+            if ALWAYS_EXCLUDED_COMPONENTS.contains(&component)
+                || component.starts_with(".commandagent-eval-")
+            {
+                true
+            } else if !GENERATED_COMPONENTS.contains(&component) {
+                false
+            } else {
+                status == "??"
+            }
+        }
+    }
 }
 
 fn has_excluded_extension(name: &str) -> bool {
@@ -698,5 +902,173 @@ mod tests {
             fs::write(root.join(format!("flood-{index}.txt")), "x").unwrap();
         }
         assert!(!progress.has_live_edits(&root));
+    }
+
+    // Issue #1328: the expanded view used only by the opt-in early notice.
+
+    #[test]
+    fn the_expanded_view_names_every_legacy_exclusion() {
+        for component in EXCLUDED_COMPONENTS {
+            assert!(
+                ALWAYS_EXCLUDED_COMPONENTS.contains(component)
+                    || GENERATED_COMPONENTS.contains(component),
+                "{component}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_untracked_reproduction_script_is_state_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("repro.py"), "print('repro')\n").unwrap();
+        let view = progress.low_budget_view(&root);
+        assert_eq!(view.edit_state, Some(WorkspaceEditState::UntrackedOnly));
+        assert!(view.live_edits);
+    }
+
+    #[test]
+    fn a_tracked_file_under_target_is_state_a() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("target/managed.py"), "before\n").unwrap();
+        commit_all(&root, "track a generated directory file");
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("target/managed.py"), "changed by the run\n").unwrap();
+        let view = progress.low_budget_view(&root);
+        assert_eq!(view.edit_state, Some(WorkspaceEditState::TrackedChanged));
+        // The legacy view is unchanged: a tracked target/ edit stays hidden
+        // from #1264/#1265 when the switch is off.
+        assert!(!view.live_edits);
+        assert!(!progress.has_progress(&root));
+        assert!(!progress.has_live_edits(&root));
+    }
+
+    #[test]
+    fn a_tracked_file_under_node_modules_is_state_a() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), "before\n").unwrap();
+        commit_all(&root, "track a generated dependency file");
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("node_modules/pkg/index.js"), "changed\n").unwrap();
+        assert_eq!(
+            progress.low_budget_view(&root).edit_state,
+            Some(WorkspaceEditState::TrackedChanged)
+        );
+    }
+
+    #[test]
+    fn an_untracked_build_output_under_target_is_not_state_a() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::write(root.join("target/debug/app"), "build output\n").unwrap();
+        let view = progress.low_budget_view(&root);
+        assert_ne!(view.edit_state, Some(WorkspaceEditState::TrackedChanged));
+        assert_eq!(view.edit_state, Some(WorkspaceEditState::Unchanged));
+        assert!(!view.live_edits);
+    }
+
+    #[test]
+    fn runtime_state_stays_excluded_even_when_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::create_dir_all(root.join(".commandagent")).unwrap();
+        fs::write(root.join(".commandagent/state.json"), "before\n").unwrap();
+        commit_all(&root, "track runtime state");
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join(".commandagent/state.json"), "changed\n").unwrap();
+        assert_eq!(
+            progress.low_budget_view(&root).edit_state,
+            Some(WorkspaceEditState::Unchanged)
+        );
+    }
+
+    #[test]
+    fn a_staged_new_file_is_state_b() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("new.txt"), "written by the run\n").unwrap();
+        git(&root, &["add", "new.txt"]);
+        let view = progress.low_budget_view(&root);
+        assert_eq!(view.edit_state, Some(WorkspaceEditState::UntrackedOnly));
+        assert!(view.live_edits);
+    }
+
+    #[test]
+    fn a_reverted_preexisting_tracked_change_is_not_state_a() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("tracked.txt"), "before\n").unwrap();
+        let view = progress.low_budget_view(&root);
+        assert_eq!(view.edit_state, Some(WorkspaceEditState::UntrackedOnly));
+    }
+
+    #[test]
+    fn a_clean_tracked_edit_reverted_to_the_start_is_state_c() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+
+        let progress = WorkspaceProgress::start(&root);
+        fs::write(root.join("tracked.txt"), "changed\n").unwrap();
+        assert_eq!(
+            progress.low_budget_view(&root).edit_state,
+            Some(WorkspaceEditState::TrackedChanged)
+        );
+        fs::write(root.join("tracked.txt"), "before\n").unwrap();
+        assert_eq!(
+            progress.low_budget_view(&root).edit_state,
+            Some(WorkspaceEditState::Unchanged)
+        );
+    }
+
+    #[test]
+    fn an_untouched_preexisting_dirty_file_is_state_c() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        fs::write(root.join("tracked.txt"), "dirty before\n").unwrap();
+
+        let progress = WorkspaceProgress::start(&root);
+        let view = progress.low_budget_view(&root);
+        assert_eq!(view.edit_state, Some(WorkspaceEditState::Unchanged));
+        assert!(!view.live_edits);
+    }
+
+    #[test]
+    fn a_non_git_workspace_has_no_early_state_and_keeps_the_write_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut progress = WorkspaceProgress::start(dir.path());
+        let view = progress.low_budget_view(dir.path());
+        assert_eq!(view.edit_state, None);
+        assert!(!view.live_edits);
+
+        progress.note_successful_write();
+        let view = progress.low_budget_view(dir.path());
+        assert_eq!(view.edit_state, None);
+        assert!(view.live_edits);
     }
 }
