@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -75,16 +76,21 @@ pub fn ensure_tool_path_allowed(
     if let Some(refusal) = super::sensitive_path::credential_refusal(root, path) {
         return Err(anyhow::Error::new(refusal));
     }
-    let rel = path.strip_prefix(root).unwrap_or(path);
+    let relative = workspace_relative(root, path);
+    let rel = relative.as_deref().unwrap_or(path);
+    let resolved = relative.is_some();
     let mut prefix = PathBuf::new();
     for component in rel.components() {
         let Component::Normal(part) = component else {
             continue;
         };
+        // Issue #1325 review B3: push the component before the UTF-8 check, so
+        // a non-UTF-8 component cannot shift the prefix of a later hidden name.
+        // A non-UTF-8 component itself is never compared with a hidden name.
+        prefix.push(part);
         let Some(name) = part.to_str() else {
             continue;
         };
-        prefix.push(part);
         if policy.allows_component(name) {
             continue;
         }
@@ -102,13 +108,39 @@ pub fn ensure_tool_path_allowed(
         // recoverable. The other blocked names are visible only when the run's
         // start snapshot says Git tracks the path through the component (or,
         // when Git cannot answer, when the marker table does not hide it).
-        if !super::tracked_paths::component_is_visible(root, &prefix, name) {
+        // Issue #1325 review B1: a path that cannot be related to the workspace
+        // root is fail-closed and never reaches the tracked or marker rule.
+        if !resolved || !super::tracked_paths::component_is_visible(root, &prefix, name) {
             return Err(anyhow::Error::new(HiddenComponentAccess {
                 component: name.to_string(),
             }));
         }
     }
     Ok(())
+}
+
+/// Issue #1325 review B1: relate `path` to `root` with one normalization.
+///
+/// A workspace root can be a symlinked path (`/var/...` on macOS) while a
+/// resolved tool path is canonical. Comparing the raw root with the resolved
+/// path loses the relative path, which made the marker rule read an absolute
+/// parent (fail-open) and hid a tracked `src/target/`. The canonical fallbacks
+/// cover an existing target and a new file created under the canonical root.
+/// `None` means the path cannot be shown to be inside the workspace, and the
+/// caller fails closed.
+fn workspace_relative<'a>(root: &Path, path: &'a Path) -> Option<Cow<'a, Path>> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(Cow::Borrowed(relative));
+    }
+    let canonical_root = root.canonicalize().ok()?;
+    if let Ok(relative) = path.strip_prefix(&canonical_root) {
+        return Some(Cow::Owned(relative.to_path_buf()));
+    }
+    let canonical_path = path.canonicalize().ok()?;
+    canonical_path
+        .strip_prefix(&canonical_root)
+        .ok()
+        .map(|relative| Cow::Owned(relative.to_path_buf()))
 }
 
 pub fn should_skip_path(root: &Path, path: &Path, policy: WorkspacePolicy) -> bool {

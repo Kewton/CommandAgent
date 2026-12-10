@@ -6,6 +6,9 @@
 //! workspace policy asks [`component_is_visible`] about a build-output
 //! component (`target`, `node_modules`, `coverage`, `.next`): the component is
 //! visible only when the path through it is tracked at the start commit.
+//! Symlink entries (mode 120000) never count: walkers follow symlinks, so a
+//! tracked `src/target -> ../.git` would otherwise expose hidden content
+//! (Issue #1325 review B2).
 //!
 //! Without a snapshot the answer is `false`, so the policy stays fail-closed
 //! (the component name alone hides the path). When the workspace is not a Git
@@ -41,7 +44,8 @@ const ALWAYS_HIDDEN: [&str; 5] = [".git", ".commandagent", ".anvil", "__pycache_
 #[derive(Debug)]
 enum RunTree {
     /// Tracked paths at the start commit, sorted so a directory prefix can be
-    /// answered with a binary search.
+    /// answered with a binary search. Ordinary files and submodule gitlinks
+    /// only; symlink entries are excluded.
     Tracked(Vec<PathBuf>),
     /// Not a Git workspace, Git missing, `HEAD` absent, or an oversized answer.
     GitUnavailable,
@@ -125,7 +129,6 @@ fn git_tracked_paths(root: &Path) -> Option<Vec<PathBuf>> {
             "ls-tree",
             "-r",
             "-z",
-            "--name-only",
             "HEAD",
             "--",
             ".",
@@ -149,11 +152,30 @@ fn git_tracked_paths(root: &Path) -> Option<Vec<PathBuf>> {
     if entry_count > TREE_ENTRY_CAP {
         return None;
     }
-    let mut paths: Vec<PathBuf> = bytes
+    let mut paths = Vec::new();
+    for record in bytes
         .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| PathBuf::from(String::from_utf8_lossy(entry).as_ref()))
-        .collect();
+        .filter(|record| !record.is_empty())
+    {
+        // `<mode> SP <type> SP <object> TAB <path>`; with `-z` the path is raw.
+        let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let meta = &record[..tab];
+        let path = &record[tab + 1..];
+        let mode = meta.split(|byte| *byte == b' ').next().unwrap_or_default();
+        // Issue #1325 review B2: a symlink entry (mode 120000) must not make a
+        // hidden name visible. Walkers follow symlinks, so a tracked
+        // `src/target -> ../.git` would expose metadata. Only ordinary files
+        // (100644, 100755) and submodule gitlinks (160000) mark a path tracked.
+        if !matches!(mode, b"100644" | b"100755" | b"160000") {
+            continue;
+        }
+        if path.is_empty() {
+            continue;
+        }
+        paths.push(PathBuf::from(String::from_utf8_lossy(path).as_ref()));
+    }
     paths.sort();
     paths.dedup();
     Some(paths)

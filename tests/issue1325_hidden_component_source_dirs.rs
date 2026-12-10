@@ -32,7 +32,9 @@ use commandagent::tools::registry::{
     ToolContext, ToolRegistry, ToolSpec, recoverable_tool_error, tool_error_kind,
 };
 use commandagent::tools::tracked_paths::begin_run;
-use commandagent::tools::workspace_policy::WorkspacePolicy;
+use commandagent::tools::workspace_policy::{
+    WorkspacePolicy, ensure_tool_path_allowed, hidden_component_from_error,
+};
 use commandagent::tui::NOOP_UI;
 use serde_json::{Value, json};
 
@@ -744,4 +746,125 @@ fn without_a_run_snapshot_the_policy_is_fail_closed() {
     commit(&root, &["Cargo.toml", "target/app.txt"], "tracked target");
 
     assert_hidden(&root, "target/app.txt");
+}
+
+/// Issue #1325 review B1: a caller can pass a symlinked (non-canonical)
+/// workspace root while resolved tool paths are canonical. The policy must
+/// compare both sides with the same normalization; otherwise a tracked
+/// `src/target/` is refused under the non-canonical root.
+#[cfg(unix)]
+#[test]
+fn non_canonical_root_keeps_tracked_source_visible() {
+    let real_dir = tempfile::tempdir().unwrap();
+    let real = real_dir.path().canonicalize().unwrap();
+    init_repo(&real);
+    write(
+        &real,
+        "src/target/mod.rs",
+        "pub fn non_canonical_root_marker() {}\n",
+    );
+    commit(&real, &["src/target/mod.rs"], "tracked module");
+
+    let link_dir = tempfile::tempdir().unwrap();
+    let root = link_dir.path().join("workspace");
+    std::os::unix::fs::symlink(&real, &root).unwrap();
+    begin_run(&root);
+
+    let read = read_tool(&root, "src/target/mod.rs").unwrap();
+    assert!(read.contains("non_canonical_root_marker"), "{read}");
+    let grep = grep_tool(&root, "non_canonical_root_marker").unwrap();
+    assert!(grep.contains("src/target/mod.rs"), "{grep}");
+}
+
+/// Issue #1325 review B1: when the root and the path cannot be related with
+/// one normalization, the policy must fail closed. Before the fix the marker
+/// rule was evaluated against the absolute path, so an outside `target/` with
+/// no marker was allowed.
+#[cfg(unix)]
+#[test]
+fn non_canonical_root_refuses_a_path_outside_the_workspace() {
+    let real_dir = tempfile::tempdir().unwrap();
+    let real = real_dir.path().canonicalize().unwrap();
+    let link_dir = tempfile::tempdir().unwrap();
+    let root = link_dir.path().join("workspace");
+    std::os::unix::fs::symlink(&real, &root).unwrap();
+    begin_run(&root);
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_root = outside.path().canonicalize().unwrap();
+    write(&outside_root, "target/x.txt", "outside\n");
+    let path = outside_root.join("target/x.txt");
+
+    let error = ensure_tool_path_allowed(&root, &path, WorkspacePolicy::NormalTask).unwrap_err();
+    assert!(hidden_component_from_error(&error).is_some(), "{error:#}");
+}
+
+/// Issue #1325 review B2: a tracked symlink named `target` must not make the
+/// hidden name visible. Walkers follow symlinks, so `src/target -> ../.git`,
+/// `-> ../.commandagent`, or `-> ../target` would expose content that the
+/// component rule hides. Only ordinary files and submodule gitlinks may mark a
+/// directory tracked.
+#[cfg(unix)]
+#[test]
+fn tracked_target_symlink_does_not_expose_git_or_untracked_output() {
+    fn run_case(target: &str, marker: &str, prepare: impl FnOnce(&Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        init_repo(&root);
+        prepare(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(target, root.join("src/target")).unwrap();
+        commit(&root, &["src/target"], "tracked symlink");
+        begin_run(&root);
+
+        let grep = grep_tool(&root, marker).unwrap();
+        assert!(!grep.contains("src/target"), "{target}: {grep}");
+        assert!(!grep.contains(marker), "{target}: {grep}");
+    }
+
+    run_case("../.git", "repositoryformatversion", |_| {});
+    run_case("../target", "untracked_build_secret_marker", |root| {
+        write(root, "target/secret.txt", "untracked_build_secret_marker\n");
+    });
+    run_case("../.commandagent", "engine_private_secret_marker", |root| {
+        write(
+            root,
+            ".commandagent/state.json",
+            "{\"marker\":\"engine_private_secret_marker\"}\n",
+        );
+    });
+}
+
+/// Issue #1325 review B3: a non-UTF-8 component before a hidden name must still
+/// be pushed into the prefix. Skipping it made the tracked probe look at
+/// `weird/target` (a different, tracked directory) instead of
+/// `weird/<non-UTF-8>/target`. The path is built without touching the file
+/// system because macOS rejects non-UTF-8 names; the policy only needs the
+/// path components.
+#[cfg(unix)]
+#[test]
+fn non_utf8_component_does_not_shift_the_tracked_prefix() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    init_repo(&root);
+    write(&root, "weird/target/placeholder.txt", "tracked decoy\n");
+    commit(
+        &root,
+        &["weird/target/placeholder.txt"],
+        "tracked decoy directory",
+    );
+    begin_run(&root);
+
+    let non_utf8 = std::ffi::OsString::from_vec(b"raw-\xff".to_vec());
+    let hidden_file = Path::new("weird")
+        .join(&non_utf8)
+        .join("target")
+        .join("x.txt");
+
+    let error =
+        ensure_tool_path_allowed(&root, &root.join(&hidden_file), WorkspacePolicy::NormalTask)
+            .unwrap_err();
+    assert!(hidden_component_from_error(&error).is_some(), "{error:#}");
 }
