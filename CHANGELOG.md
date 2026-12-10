@@ -8,6 +8,48 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-10
+
+### Added
+
+- An opt-in early low-budget wrap-up notice for a generic direct run whose
+  workspace has no tracked-file change at eight remaining calls. It is enabled
+  by `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once`, is off by default, and records
+  `pre_edit_low_budget_wrap_up` when sent; the existing always-on three-call
+  notice keeps its behavior when the switch is off. (#1328)
+
+### Changed
+
+- Contributor tooling: the planner runner library tests take the sandbox test
+  guard before they touch the shared sandbox state, so 69 tests no longer read
+  it outside a guard. Enforcement stays off. (#1047, stage 2 PR 1)
+
+### Fixed
+
+- A `Bash` network or package-install command refused under `--offline` is now
+  a recoverable refusal instead of ending the run. The model receives fixed
+  feedback, and the refusal is recorded as a `tool_validation_error` with the
+  additive `offline_command_blocked` kind and a per-run count. The command is
+  still refused and never executed, and the refusal text is unchanged; the
+  identical-repeat and `dangerous_command` run caps do not apply, while the
+  iteration, wall-clock, and stagnation limits still bound the run. Harnesses
+  that grep `stop_reason` for `network/setup command blocked in offline mode`
+  will no longer see it. (#1326)
+- A workspace path under `target`, `node_modules`, `coverage`, or `.next` is
+  no longer hidden when Git tracks it at the run's start commit, so a source
+  directory named `target` is readable, writable, and visible to `Grep` and
+  `Glob`, and a new file written below a tracked directory is allowed;
+  untracked build output stays hidden, and the index (`git add` during the
+  run) is never consulted. Outside Git, `target` is hidden only next to
+  `Cargo.toml`, `pom.xml`, or `build.sbt`, and `node_modules`, `coverage`, and
+  `.next` only next to `package.json`. Such a component stays hidden when it is
+  a symlink. `.git`, `.commandagent`, `.anvil`, `__pycache__`, and `.cache`
+  stay hidden whatever Git tracks, and a `.git` refusal still ends the run. The
+  other hidden-component refusals are now recoverable and tell the model the
+  path is treated as generated output; the credential, engine-private, and
+  extension-directory refusals keep their current recoverability, and three
+  consecutive identical refusals still end the run. (#1325)
+
 ## [0.1.12] - 2026-12-09
 
 ### Added

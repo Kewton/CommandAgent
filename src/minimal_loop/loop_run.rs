@@ -69,6 +69,8 @@ mod inspect_tool_policy;
 #[path = "loop_run/low_budget_wrap_up.rs"]
 mod low_budget_wrap_up;
 mod max_length_guard;
+#[path = "loop_run/offline_command_refusal.rs"]
+mod offline_command_refusal;
 mod output_limit_feedback;
 #[path = "loop_run/post_edit_wrap_up.rs"]
 mod post_edit_wrap_up;
@@ -455,6 +457,8 @@ pub(crate) fn run_session_with_outcome_with_options(
     ui: &dyn InteractionUi,
     options: RunSessionOptions,
 ) -> anyhow::Result<RunSessionOutcome> {
+    // Issue #1325: freeze Git's tracked paths before any tool of this session runs.
+    crate::tools::tracked_paths::begin_run(&config.workspace_root);
     let _final_repair = provider_call::enter_final_repair(options.final_repair.as_ref());
     let mut plan = RequirementPlan::default();
     let run = (client, session, user_prompt, required_paths, config, ui);
@@ -516,7 +520,7 @@ fn run_session_planned(
         completion_contract.is_some(),
         budget_closing.is_enabled(),
         admission,
-    );
+    )?;
     plan.start(
         config,
         &options,
@@ -732,7 +736,7 @@ fn run_session_planned(
             iteration_limit,
             request_feedback,
             step1_on_request,
-            || workspace_progress.has_live_edits(&config.workspace_root),
+            || workspace_progress.low_budget_view(&config.workspace_root),
         );
         let request_feedback = output_limit.compose(request_feedback);
         if empty_fresh_retry_active {
@@ -1914,6 +1918,18 @@ fn run_session_planned(
                         return Err(dangerous_command_limit::run_stop());
                     }
                     dangerous_command_limit::refusal_feedback(&call.name)
+                }
+                Err(err) if offline_command_refusal::is_offline_command_block(&call.name, &err) => {
+                    batch_had_recoverable_tool_error = true;
+                    post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                    budget_observation.note_tool_error(&call.name);
+                    budget_closing.note_tool_error(&call.name, &call.arguments, &err);
+                    offline_command_refusal::record_refusal(
+                        &mut recoverable_tool_error_state,
+                        &call.name,
+                        config.eval_events_path.as_deref(),
+                    );
+                    offline_command_refusal::refusal_feedback(&call.name)
                 }
                 Err(err) if recoverable_tool_error(&err) || recoverable_workspace_escape(&err) => {
                     typed_refusal = err
@@ -4613,6 +4629,7 @@ mod tests {
     include!("loop_run/issue440_tests.rs");
     include!("loop_run/issue1236_recoverable_path_tests.rs");
     include!("loop_run/issue1238_dangerous_command_tests.rs");
+    include!("loop_run/issue1326_offline_refusal_tests.rs");
 
     #[test]
     fn command_timeout_repetition_uses_similarity_and_guides_strategy_change() {

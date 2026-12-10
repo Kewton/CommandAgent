@@ -31,7 +31,7 @@ mod cases {
     }
 
     fn run_plan(existing: bool) -> Vec<Value> {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus/apps/issue420-step-completion");
         for path in [PAGE, "package.json"] {
