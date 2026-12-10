@@ -455,6 +455,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "num_predict",
     "obligation_count",
     "observed",
+    "offline_command_blocked",
     "ok",
     "omitted",
     "openrouter_provider_observed",

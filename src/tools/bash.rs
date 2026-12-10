@@ -730,6 +730,10 @@ pub fn blocked_reason(command: &str, offline: bool) -> Option<String> {
 /// The exact host-authored text a structural block returns.
 pub const STRUCTURAL_BLOCKED_MESSAGE: &str = "dangerous command blocked";
 
+/// Issue #1326: the exact host-authored text an offline refusal returns. It is
+/// unchanged; only the type attached to the error is new.
+pub const OFFLINE_BLOCKED_MESSAGE: &str = "network/setup command blocked in offline mode";
+
 /// Issue #1238: whether this command is the structural dangerous block itself,
 /// as opposed to a sensitive-path or offline refusal `blocked_reason` also
 /// covers. Only the structural block is classified as `dangerous_command`;
@@ -769,15 +773,47 @@ pub fn dangerous_command_blocked_from_error(error: &anyhow::Error) -> bool {
 }
 
 /// Issue #1238: turn a blocked outcome into its error, attaching the typed
-/// marker only when the summary is exactly the structural block's own text.
-/// Every other refusal (sensitive path, path confinement, sandbox) keeps the
-/// plain summary-only error it had before.
+/// marker only when the summary is exactly the host's own refusal text. Every
+/// other refusal (sensitive path, path confinement, sandbox) keeps the plain
+/// summary-only error it had before.
 fn blocked_outcome_error(outcome: &BashOutcome) -> anyhow::Error {
     if outcome.summary == STRUCTURAL_BLOCKED_MESSAGE {
         structural_blocked_error()
+    } else if outcome.summary == OFFLINE_BLOCKED_MESSAGE {
+        offline_command_blocked_error()
     } else {
         anyhow::Error::msg(outcome.summary.clone())
     }
+}
+
+/// Issue #1326: a typed marker carried only by the host's offline refusal.
+///
+/// As with `DangerousCommandBlocked`, the model can put any text in a tool
+/// argument, so a message search alone cannot tell this refusal from an
+/// unrelated error that quotes the phrase. The type is attached by the refusal
+/// site itself. The refusal text and every blocked pattern stay exactly as they
+/// were.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineCommandBlocked;
+
+impl std::fmt::Display for OfflineCommandBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(OFFLINE_BLOCKED_MESSAGE)
+    }
+}
+
+impl std::error::Error for OfflineCommandBlocked {}
+
+/// Issue #1326: the error an offline refusal returns, carrying the typed marker.
+fn offline_command_blocked_error() -> anyhow::Error {
+    anyhow::Error::new(OfflineCommandBlocked)
+}
+
+/// Issue #1326: whether this error is the host's offline refusal itself. Only
+/// the attached type answers true; an error whose text merely quotes the phrase
+/// does not.
+pub fn offline_command_blocked_from_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<OfflineCommandBlocked>().is_some()
 }
 
 fn sensitive_bash_rejection(command: &str) -> Option<String> {
@@ -808,7 +844,7 @@ fn structural_blocked_reason(command: &str, offline: bool) -> Option<String> {
             || lower.contains("curl ")
             || lower.contains("wget "))
     {
-        return Some("network/setup command blocked in offline mode".to_string());
+        return Some(OFFLINE_BLOCKED_MESSAGE.to_string());
     }
     None
 }

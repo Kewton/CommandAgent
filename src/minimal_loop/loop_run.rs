@@ -69,6 +69,8 @@ mod inspect_tool_policy;
 #[path = "loop_run/low_budget_wrap_up.rs"]
 mod low_budget_wrap_up;
 mod max_length_guard;
+#[path = "loop_run/offline_command_refusal.rs"]
+mod offline_command_refusal;
 mod output_limit_feedback;
 #[path = "loop_run/post_edit_wrap_up.rs"]
 mod post_edit_wrap_up;
@@ -1914,6 +1916,18 @@ fn run_session_planned(
                         return Err(dangerous_command_limit::run_stop());
                     }
                     dangerous_command_limit::refusal_feedback(&call.name)
+                }
+                Err(err) if offline_command_refusal::is_offline_command_block(&call.name, &err) => {
+                    batch_had_recoverable_tool_error = true;
+                    post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                    budget_observation.note_tool_error(&call.name);
+                    budget_closing.note_tool_error(&call.name, &call.arguments, &err);
+                    offline_command_refusal::record_refusal(
+                        &mut recoverable_tool_error_state,
+                        &call.name,
+                        config.eval_events_path.as_deref(),
+                    );
+                    offline_command_refusal::refusal_feedback(&call.name)
                 }
                 Err(err) if recoverable_tool_error(&err) || recoverable_workspace_escape(&err) => {
                     typed_refusal = err
@@ -4613,6 +4627,7 @@ mod tests {
     include!("loop_run/issue440_tests.rs");
     include!("loop_run/issue1236_recoverable_path_tests.rs");
     include!("loop_run/issue1238_dangerous_command_tests.rs");
+    include!("loop_run/issue1326_offline_refusal_tests.rs");
 
     #[test]
     fn command_timeout_repetition_uses_similarity_and_guides_strategy_change() {
