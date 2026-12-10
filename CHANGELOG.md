@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A `Bash` network or package-install command refused under `--offline` is now
+  a recoverable refusal instead of ending the run. The model receives fixed
+  feedback, and the refusal is recorded as a `tool_validation_error` with the
+  additive `offline_command_blocked` kind and a per-run count. The command is
+  still refused and never executed, and the refusal text is unchanged; the
+  identical-repeat and `dangerous_command` run caps do not apply, while the
+  iteration, wall-clock, and stagnation limits still bound the run. Harnesses
+  that grep `stop_reason` for `network/setup command blocked in offline mode`
+  will no longer see it. (#1326)
+
 ## [0.1.12] - 2026-12-09
 
 ### Added
