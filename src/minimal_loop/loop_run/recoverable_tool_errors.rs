@@ -20,6 +20,10 @@ pub(super) struct RecoverableToolErrorState {
     // Issue #1236: cumulative, never reset by a success, so renaming the path
     // cannot extend the run's allowance to escape the workspace.
     workspace_path_rejections: usize,
+    // Issue #1326: the per-run count of offline refusals. It is visibility only:
+    // an offline refusal never stops the run, so nothing here is compared to a
+    // limit. A success does not reset it, because the count is per run.
+    offline_command_refusals: usize,
 }
 
 impl RecoverableToolErrorState {
@@ -73,6 +77,18 @@ impl RecoverableToolErrorState {
     /// declared count is the allowance, so the refusal after it ends the step.
     pub(super) fn workspace_path_rejection_limit_reached(&self) -> bool {
         self.workspace_path_rejections > WORKSPACE_PATH_REJECTION_RUN_LIMIT
+    }
+
+    /// Issue #1326: count one offline refusal for the run.
+    pub(super) fn record_offline_command_refusal(&mut self) -> usize {
+        self.offline_command_refusals += 1;
+        self.offline_command_refusals
+    }
+
+    /// Issue #1326: how many offline refusals this run has accumulated.
+    #[cfg(test)]
+    pub(super) fn offline_command_refusals(&self) -> usize {
+        self.offline_command_refusals
     }
 
     pub(super) fn reset(&mut self) {
