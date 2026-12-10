@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-10
+
 ### Added
 
 - An opt-in early low-budget wrap-up notice for a generic direct run whose
@@ -15,6 +17,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   by `COMMANDAGENT_EARLY_LOW_BUDGET_NOTICE=once`, is off by default, and records
   `pre_edit_low_budget_wrap_up` when sent; the existing always-on three-call
   notice keeps its behavior when the switch is off. (#1328)
+
+### Changed
+
+- Contributor tooling: the planner runner library tests take the sandbox test
+  guard before they touch the shared sandbox state, so 69 tests no longer read
+  it outside a guard. Enforcement stays off. (#1047, stage 2 PR 1)
 
 ### Fixed
 
