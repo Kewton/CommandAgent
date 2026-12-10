@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspacePolicy {
@@ -12,11 +12,12 @@ pub enum WorkspacePolicy {
 }
 
 /// Issue #1325: a refusal of a path whose component is a generated-output name
-/// (`target`, `node_modules`, `coverage`, `.next`, `__pycache__`, `.cache`, or
-/// `.git`). The text is the one the loop already classifies as
-/// `workspace_policy_blocked`; the type exists so the loop can treat exactly
-/// this refusal as recoverable without changing the recoverability of the
-/// other refusals that share the kind string.
+/// (`target`, `node_modules`, `coverage`, `.next`, `__pycache__`, or `.cache`).
+/// The text is the one the loop already classifies as `workspace_policy_blocked`;
+/// the type exists so the loop can treat exactly this refusal as recoverable
+/// without changing the recoverability of the other refusals that share the kind
+/// string. `.git` deliberately does not use this type: its refusal stays fatal
+/// as before (Issue #1325 acceptance 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HiddenComponentAccess {
     pub component: String,
@@ -90,13 +91,18 @@ pub fn ensure_tool_path_allowed(
         if super::hidden_path::is_engine_private_component(part) {
             return Err(super::hidden_path::path_error(root, path));
         }
-        // Issue #1325: `__pycache__`, `.cache`, and `.git` are always hidden.
-        // The remaining blocked names are visible only when the run's start
-        // snapshot says Git tracks the path through the component (or, when
-        // Git cannot answer, when the marker table does not hide it).
-        if is_always_hidden_component(name)
-            || !super::tracked_paths::component_is_visible(root, &prefix, name)
-        {
+        // Issue #1325 acceptance 5: `.git` metadata keeps its pre-existing
+        // fatal refusal. The refusal text and `tool_error_kind` are pinned by
+        // `tests/requirement_plan.rs` and the registry tests, so this stays a
+        // plain error rather than the recoverable `HiddenComponentAccess`.
+        if name == ".git" {
+            bail!("workspace_policy_blocked: path component `{name}` is hidden from normal tasks");
+        }
+        // `__pycache__` and `.cache` are always hidden, but their refusal stays
+        // recoverable. The other blocked names are visible only when the run's
+        // start snapshot says Git tracks the path through the component (or,
+        // when Git cannot answer, when the marker table does not hide it).
+        if !super::tracked_paths::component_is_visible(root, &prefix, name) {
             return Err(anyhow::Error::new(HiddenComponentAccess {
                 component: name.to_string(),
             }));
@@ -122,10 +128,6 @@ fn is_blocked_component(component: &str) -> bool {
             | ".cache"
             | "__pycache__"
     )
-}
-
-fn is_always_hidden_component(component: &str) -> bool {
-    matches!(component, ".git" | "__pycache__" | ".cache")
 }
 
 #[cfg(test)]
@@ -243,5 +245,56 @@ mod tests {
 
         assert!(super::super::hidden_path::access_from_error(&error).is_some());
         assert!(hidden_component_from_error(&error).is_none());
+    }
+
+    #[test]
+    fn git_metadata_refusal_stays_fatal_with_the_pinned_text() {
+        // Issue #1325 acceptance 5: `.git` metadata behaves exactly as before.
+        let root = Path::new("/tmp/work");
+        for path in ["/tmp/work/.git/config", "/tmp/work/.git/HEAD"] {
+            let error =
+                ensure_tool_path_allowed(root, Path::new(path), WorkspacePolicy::NormalTask)
+                    .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "workspace_policy_blocked: path component `.git` is hidden from normal tasks",
+                "{path}"
+            );
+            assert!(hidden_component_from_error(&error).is_none(), "{path}");
+            assert_eq!(
+                crate::tools::registry::tool_error_kind(&error),
+                "workspace_policy_blocked",
+                "{path}"
+            );
+            assert!(
+                !crate::tools::registry::recoverable_tool_error(&error),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_component_refusals_stay_recoverable() {
+        let root = Path::new("/tmp/work");
+        for path in [
+            "/tmp/work/__pycache__/module.pyc",
+            "/tmp/work/.cache/data.bin",
+        ] {
+            let error =
+                ensure_tool_path_allowed(root, Path::new(path), WorkspacePolicy::NormalTask)
+                    .unwrap_err();
+
+            assert!(hidden_component_from_error(&error).is_some(), "{path}");
+            assert_eq!(
+                crate::tools::registry::tool_error_kind(&error),
+                "workspace_policy_blocked",
+                "{path}"
+            );
+            assert!(
+                crate::tools::registry::recoverable_tool_error(&error),
+                "{path}"
+            );
+        }
     }
 }
