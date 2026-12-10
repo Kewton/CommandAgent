@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A recovery plan whose goal, original goal, or phase prompt contains a Markdown
+  code fence no longer fails its own parse check and is no longer saved with
+  `recovery_needs_review: true`. A YAML code fence is now unwrapped only when it
+  is an outer wrapper, so fences inside quoted scalars or YAML block scalars stay
+  in the body while a ```` ```yaml ```` wrapper still parses as before. (#1327)
+
 ## [0.1.13] - 2026-12-10
 
 ### Added
