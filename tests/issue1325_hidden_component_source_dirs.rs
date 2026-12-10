@@ -868,3 +868,84 @@ fn non_utf8_component_does_not_shift_the_tracked_prefix() {
             .unwrap_err();
     assert!(hidden_component_from_error(&error).is_some(), "{error:#}");
 }
+
+/// Issue #1325 review r2: when Git cannot answer, the marker rule must still
+/// lstat a hidden-name component. A non-Git `plain/target -> ../.git`
+/// directory symlink was visible (its parent has no marker), and `Grep`
+/// followed it into `.git/config`.
+#[cfg(unix)]
+#[test]
+fn non_git_marker_path_does_not_follow_a_target_directory_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = non_git_root(&dir);
+    write(&root, ".git/config", "dir_symlink_secret_marker\n");
+    std::fs::create_dir_all(root.join("plain")).unwrap();
+    std::os::unix::fs::symlink("../.git", root.join("plain/target")).unwrap();
+    begin_run(&root);
+
+    let grep = grep_tool(&root, "dir_symlink_secret_marker").unwrap();
+    assert!(!grep.contains("plain/target"), "{grep}");
+    assert!(!grep.contains("dir_symlink_secret_marker"), "{grep}");
+}
+
+/// Issue #1325 review r2: the same hole with a file symlink named `target`.
+#[cfg(unix)]
+#[test]
+fn non_git_marker_path_does_not_follow_a_target_file_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = non_git_root(&dir);
+    write(&root, ".git/config", "file_symlink_secret_marker\n");
+    std::fs::create_dir_all(root.join("plain")).unwrap();
+    std::os::unix::fs::symlink("../.git/config", root.join("plain/target")).unwrap();
+    begin_run(&root);
+
+    let grep = grep_tool(&root, "file_symlink_secret_marker").unwrap();
+    assert!(!grep.contains("plain/target"), "{grep}");
+    assert!(!grep.contains("file_symlink_secret_marker"), "{grep}");
+}
+
+/// Issue #1325 review r2: a tracked `src/target` replaced by a symlink in the
+/// working tree after the start commit must stay hidden. The Git snapshot
+/// still names the tracked file, so the tracked rule alone made it visible.
+#[cfg(unix)]
+#[test]
+fn working_tree_symlink_replacement_after_the_start_commit_stays_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    init_repo(&root);
+    write(&root, "src/target/mod.rs", "pub fn replaced() {}\n");
+    commit(&root, &["src/target/mod.rs"], "tracked module");
+    write(&root, ".git/secret.txt", "replacement_secret_marker\n");
+    begin_run(&root);
+
+    std::fs::remove_file(root.join("src/target/mod.rs")).unwrap();
+    std::fs::remove_dir(root.join("src/target")).unwrap();
+    std::os::unix::fs::symlink("../.git", root.join("src/target")).unwrap();
+
+    let grep = grep_tool(&root, "replacement_secret_marker").unwrap();
+    assert!(!grep.contains("src/target"), "{grep}");
+    assert!(!grep.contains("replacement_secret_marker"), "{grep}");
+}
+
+/// Issue #1325 review r2 regression guard: a non-canonical root in a non-Git
+/// workspace still hides `target` next to `Cargo.toml`, as it did before.
+#[cfg(unix)]
+#[test]
+fn non_canonical_non_git_marker_still_hides_target() {
+    let real_dir = tempfile::tempdir().unwrap();
+    let real = real_dir.path().canonicalize().unwrap();
+    write(&real, "Cargo.toml", "[package]\nname = \"demo\"\n");
+    write(&real, "target/debug/app", "build output\n");
+
+    let link_dir = tempfile::tempdir().unwrap();
+    let root = link_dir.path().join("workspace");
+    std::os::unix::fs::symlink(&real, &root).unwrap();
+    begin_run(&root);
+
+    let error = read_tool(&root, "target/debug/app").unwrap_err();
+    assert_eq!(
+        tool_error_kind(&error),
+        "workspace_policy_blocked",
+        "{error:#}"
+    );
+}

@@ -8,7 +8,9 @@
 //! visible only when the path through it is tracked at the start commit.
 //! Symlink entries (mode 120000) never count: walkers follow symlinks, so a
 //! tracked `src/target -> ../.git` would otherwise expose hidden content
-//! (Issue #1325 review B2).
+//! (Issue #1325 review B2). For the same reason, a hidden-name component that
+//! is itself a symlink, or that cannot be lstat'ed, stays hidden under both the
+//! tracked and the marker rule (Issue #1325 review r2).
 //!
 //! Without a snapshot the answer is `false`, so the policy stays fail-closed
 //! (the component name alone hides the path). When the workspace is not a Git
@@ -81,11 +83,22 @@ pub fn begin_run(root: &Path) {
 ///
 /// `relative` is the workspace-relative path through the component (for
 /// `a/target/b.rs` that is `a/target`). The answer is `false` for
-/// engine-private and cache components, `false` without a snapshot, and
-/// otherwise the tracked-prefix or marker-table answer.
+/// engine-private and cache components, `false` when the component itself is a
+/// symlink or cannot be lstat'ed, `false` without a snapshot, and otherwise the
+/// tracked-prefix or marker-table answer.
 pub(crate) fn component_is_visible(root: &Path, relative: &Path, component: &str) -> bool {
     if ALWAYS_HIDDEN.contains(&component) {
         return false;
+    }
+    // Issue #1325 review r2: a hidden name is never visible through a symlink,
+    // whichever rule would allow it. Walkers follow symlinks, so
+    // `plain/target -> ../.git` (marker path) or a tracked `src/target`
+    // replaced by a symlink in the working tree (Git path) would otherwise
+    // expose hidden content. lstat sees the link itself; a component that
+    // cannot be inspected stays hidden (fail-closed).
+    match std::fs::symlink_metadata(root.join(relative)) {
+        Ok(metadata) if !metadata.file_type().is_symlink() => {}
+        _ => return false,
     }
     let Some(tree) = snapshot_for(root) else {
         return false;
