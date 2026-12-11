@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use commandagent::planner::pack::catalog::ADMITTED_PACKS;
 use commandagent::runtime_paths::runs_dir;
 use commandagent::tui::boundary_shell::route::admitted_profiles;
 use sha2::{Digest, Sha256};
+
+#[cfg(unix)]
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
 
 #[cfg(unix)]
 #[path = "support/gui_wait.rs"]
@@ -41,8 +45,6 @@ mod gui_wait;
 //   recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection (3)
 
 const TEST_TRIAL_TOKEN: &str = "commandagent-gui-test-token-000000000001";
-const FIXTURE_EXEC_MAX_ATTEMPTS: usize = 4;
-const FIXTURE_EXEC_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// Explicit test-only upper bound for waiting on a delegated artifact (the
 /// events log, environment dump, or argument dump) to reach the exact content
@@ -58,36 +60,25 @@ const DRAFT_DELEGATION_TIMEOUT: Duration = Duration::from_secs(3);
 /// `recovery_auto_run` record, or the failure-explanation projection.
 const SESSION_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn run_fixture_command(command: &mut Command) -> std::io::Result<ExitStatus> {
-    for attempt in 1..=FIXTURE_EXEC_MAX_ATTEMPTS {
-        match command.status() {
-            Err(error) if should_retry_fixture_exec(&error, attempt) => {
-                std::thread::sleep(FIXTURE_EXEC_RETRY_DELAY);
-            }
-            result => return result,
-        }
-    }
-    unreachable!("the final fixture execution attempt always returns")
-}
-
-fn should_retry_fixture_exec(error: &std::io::Error, attempt: usize) -> bool {
-    error.raw_os_error() == Some(libc::ETXTBSY) && attempt < FIXTURE_EXEC_MAX_ATTEMPTS
-}
-
+/// Issue #1045: the fixture writer must report a stage that did not happen.
+/// Its child `sh` fails on a target whose parent directory is absent, and the
+/// helper panics instead of letting the exec fail later with a less direct
+/// message. The retry this replaces (`#338`) is gone with the last in-process
+/// write of an executable fixture.
+#[cfg(unix)]
 #[test]
-fn fixture_exec_retry_is_bounded_and_etxtbsy_only() {
-    let busy = std::io::Error::from_raw_os_error(libc::ETXTBSY);
-    for attempt in 1..FIXTURE_EXEC_MAX_ATTEMPTS {
-        assert!(should_retry_fixture_exec(&busy, attempt));
-    }
-    assert!(!should_retry_fixture_exec(&busy, FIXTURE_EXEC_MAX_ATTEMPTS));
-
-    let synthetic_busy = std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy);
-    assert_eq!(synthetic_busy.raw_os_error(), None);
-    assert!(!should_retry_fixture_exec(&synthetic_busy, 1));
-
-    let other = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-    assert!(!should_retry_fixture_exec(&other, 1));
+fn exec_fixture_reports_a_stage_that_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("absent/fixture.sh");
+    let staged = std::panic::catch_unwind(|| {
+        exec_fixture::stage(&fixture, Some("#!/bin/sh\nexit 0\n"), "755");
+    });
+    assert!(staged.is_err(), "a failed stage must not be silent");
+    assert!(
+        !fixture.exists(),
+        "a failed stage wrote {}",
+        fixture.display()
+    );
 }
 
 #[test]
@@ -156,12 +147,10 @@ fn gui_server_rejects_init_with_read_only_check_before_mutation() {
 #[cfg(unix)]
 #[test]
 fn gui_server_check_reports_all_ok_without_binding() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repository = tempfile::tempdir().unwrap();
     let execution = tempfile::tempdir().unwrap();
     let extension = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(extension.path(), None, "700");
     let static_root = repository.path().join("gui/out");
     std::fs::create_dir_all(&static_root).unwrap();
     std::fs::write(
@@ -412,7 +401,7 @@ fn gui_server_init_does_not_chmod_an_explicit_extension_root() {
     let data_home = tempfile::tempdir().unwrap();
     let extension = tempfile::tempdir().unwrap();
     let static_root = write_root_export(repository.path());
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    exec_fixture::stage(extension.path(), None, "755");
     let output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
         .arg("--init")
         .arg("--repository-root")
@@ -817,10 +806,8 @@ fn band_means_expose_catalog_keys_and_only_matching_measurements() {
 #[cfg(unix)]
 #[test]
 fn gui_lists_and_proposes_an_external_draft_profile_with_a_local_pack() {
-    use std::os::unix::fs::PermissionsExt;
-
     let extension = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(extension.path(), None, "700");
     let profile_dir = extension.path().join("profiles/static-site");
     std::fs::create_dir_all(&profile_dir).unwrap();
     std::fs::write(
@@ -856,14 +843,13 @@ fn gui_lists_and_proposes_an_external_draft_profile_with_a_local_pack() {
     let workspace = tempfile::tempdir().unwrap();
     let cli_root = tempfile::tempdir().unwrap();
     let cli = cli_root.path().join("draft-pack-cli.sh");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nenv | sort > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-env.txt\"\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"effective_profile\":\"static-site\",\"assurance_level\":\"static\",\"assurance_reason\":\"profile_not_admitted\",\"runtime_acceptance_status\":\"full\",\"final_acceptance_status\":\"completed\",\"release_gate_status\":\"passed\",\"stop_reason\":\"completed\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        Some(
+            "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nenv | sort > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-env.txt\"\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"effective_profile\":\"static-site\",\"assurance_level\":\"static\",\"assurance_reason\":\"profile_not_admitted\",\"runtime_acceptance_status\":\"full\",\"final_acceptance_status\":\"completed\",\"release_gate_status\":\"passed\",\"stop_reason\":\"completed\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
     let static_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gui/out");
     let mut server = Server::start_with_repository_root_and_env(
         Some(workspace.path()),
@@ -991,8 +977,6 @@ fn gui_lists_and_proposes_an_external_draft_profile_with_a_local_pack() {
 #[cfg(unix)]
 #[test]
 fn extension_catalog_classifies_supply_and_warns_on_stale_local_pins() {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut repository_server = Server::start_dashboard_only();
     let response = repository_server.request_without_access("GET", "/api/packs", None);
     assert_eq!(response.status, 200, "{}", response.body);
@@ -1020,7 +1004,7 @@ fn extension_catalog_classifies_supply_and_warns_on_stale_local_pins() {
     repository_server.stop();
 
     let extension = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(extension.path(), None, "700");
     let stale = extension.path().join("packs/local-assist/1.0.0");
     std::fs::create_dir_all(&stale).unwrap();
     let admitted_assist = std::fs::read_to_string("packs/cli-assist/1.0.0/assist.yaml").unwrap();
@@ -1119,11 +1103,9 @@ fn extension_catalog_classifies_supply_and_warns_on_stale_local_pins() {
 #[cfg(unix)]
 #[test]
 fn extension_supply_api_enforces_auth_origin_and_the_full_pack_lifecycle() {
-    use std::os::unix::fs::PermissionsExt;
-
     let workspace = tempfile::tempdir().unwrap();
     let extension = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(extension.path(), None, "700");
     let cli = workspace.path().join("capture-pack-cli.sh");
     write_pack_capture_cli(&cli);
     let mut server =
@@ -1343,8 +1325,6 @@ fn extension_supply_api_enforces_auth_origin_and_the_full_pack_lifecycle() {
 #[cfg(unix)]
 #[test]
 fn extension_supply_api_rejects_disabled_invalid_and_oversize_requests() {
-    use std::os::unix::fs::PermissionsExt;
-
     let workspace = tempfile::tempdir().unwrap();
     let mut disabled = Server::start(
         workspace.path(),
@@ -1356,7 +1336,7 @@ fn extension_supply_api_rejects_disabled_invalid_and_oversize_requests() {
     disabled.stop();
 
     let extension = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(extension.path(), None, "700");
     let mut server = Server::start_with_extension(workspace.path(), extension.path(), true);
     let assist = std::fs::read_to_string("packs/cli-assist/1.0.0/assist.yaml").unwrap();
     for request in [
@@ -1390,8 +1370,6 @@ fn extension_supply_api_rejects_disabled_invalid_and_oversize_requests() {
 #[cfg(unix)]
 #[test]
 fn profile_supply_api_enforces_root_auth_origin_body_and_validation_boundaries() {
-    use std::os::unix::fs::PermissionsExt;
-
     let workspace = tempfile::tempdir().unwrap();
     let mut disabled = Server::start(
         workspace.path(),
@@ -1403,7 +1381,7 @@ fn profile_supply_api_enforces_root_auth_origin_body_and_validation_boundaries()
     disabled.stop();
 
     let extension = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(extension.path(), None, "700");
     let mut server = Server::start_with_extension(workspace.path(), extension.path(), true);
     let content = include_str!(
         "corpus/apps/issue372-draft-profile-supply/extension-root/profiles/neutral-profile/manifest.toml"
@@ -1509,11 +1487,9 @@ fn profile_supply_api_enforces_root_auth_origin_body_and_validation_boundaries()
 #[cfg(unix)]
 #[test]
 fn profile_supply_api_previews_registers_idempotently_and_requires_restart() {
-    use std::os::unix::fs::PermissionsExt;
-
     let workspace = tempfile::tempdir().unwrap();
     let extension = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(extension.path(), None, "700");
     let content = include_str!(
         "corpus/apps/issue372-draft-profile-supply/extension-root/profiles/neutral-profile/manifest.toml"
     );
@@ -1878,15 +1854,14 @@ fn gui_server_revalidates_the_workspace_before_dispatch() {
 #[cfg(unix)]
 #[test]
 fn gui_stop_is_generation_bound_idempotent_and_records_cli_interruption() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("interruptible-commandagent");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        r#"#!/bin/sh
+        Some(
+            r#"#!/bin/sh
 if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
 trap 'sleep 0.5; printf "%s\n" "{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
 printf '%s\n' '{"event":"tui_command_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
@@ -1895,11 +1870,9 @@ child=$!
 printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
 wait "$child"
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        ),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
     let created = launch_fixture_session(&server);
     let id = created["id"].as_str().unwrap();
@@ -2016,9 +1989,10 @@ fn gui_stop_resets_inherited_ignored_sigint_for_the_delegated_cli() {
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("inherited-ignored-sigint-commandagent");
-    write_executable_script(
+    exec_fixture::stage(
         &cli,
-        r#"#!/bin/sh
+        Some(
+            r#"#!/bin/sh
 if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
 trap 'printf "%s\n" "{\"event\":\"tui_command_stop\",\"status\":\"interrupted\",\"task_status\":\"interrupted\",\"command_completion_state\":\"interrupted\",\"ok\":false,\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
 printf '%s\n' '{"event":"tui_command_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
@@ -2027,6 +2001,8 @@ child=$!
 printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
 wait "$child"
 "#,
+        ),
+        "755",
     );
     let mut server = Server::start_with_ignored_sigint(&workspace, &cli);
     let created = launch_fixture_session(&server);
@@ -2078,15 +2054,14 @@ wait "$child"
 #[cfg(unix)]
 #[test]
 fn gui_stop_force_kills_the_exact_process_group_without_false_success() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("ignores-sigint-commandagent");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        r#"#!/bin/sh
+        Some(
+            r#"#!/bin/sh
 if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
 trap '' INT
 printf '%s\n' '{"event":"tui_command_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
@@ -2095,11 +2070,9 @@ child=$!
 printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/descendant.pid"
 wait "$child"
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        ),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
     let created = launch_fixture_session(&server);
     let id = created["id"].as_str().unwrap();
@@ -2155,8 +2128,6 @@ wait "$child"
 #[cfg(unix)]
 #[test]
 fn gui_stop_targets_the_confirmed_directive_process_generation() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -2179,10 +2150,7 @@ esac
 "#,
         initial_events
     );
-    std::fs::write(&cli, script).unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+    exec_fixture::stage(&cli, Some(&script), "755");
     let mut server = Server::start(&workspace, &cli);
     let created = launch_fixture_session(&server);
     let id = created["id"].as_str().unwrap();
@@ -2301,20 +2269,17 @@ fn spawn_failure_reports_the_binary_and_releases_the_workspace() {
 #[cfg(unix)]
 #[test]
 fn later_gate_one_ignores_products_from_an_isolated_session_workspace() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("session-workspace-commandagent");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nrun_directory=${COMMANDAGENT_EVAL_EVENTS%/*}\npwd -P > \"$run_directory/delegated-cwd.txt\"\nprintf '%s\\n' \"$@\" > \"$run_directory/delegated-args.txt\"\nmkdir -p .commandagent/plans .commandagent/evidence .commandagent/repairs\nprintf 'first-session route residue\\n' > events-list.html\nprintf 'plan\\n' > .commandagent/plans/plan.yaml\nprintf 'evidence\\n' > .commandagent/evidence/result.txt\nprintf 'repair\\n' > .commandagent/repairs/repair.md\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        Some(
+            "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nrun_directory=${COMMANDAGENT_EVAL_EVENTS%/*}\npwd -P > \"$run_directory/delegated-cwd.txt\"\nprintf '%s\\n' \"$@\" > \"$run_directory/delegated-args.txt\"\nmkdir -p .commandagent/plans .commandagent/evidence .commandagent/repairs\nprintf 'first-session route residue\\n' > events-list.html\nprintf 'plan\\n' > .commandagent/plans/plan.yaml\nprintf 'evidence\\n' > .commandagent/evidence/result.txt\nprintf 'repair\\n' > .commandagent/repairs/repair.md\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
 
     let first = serde_json::json!({
@@ -2869,8 +2834,6 @@ fn recovery_documents_are_readable_when_trial_token_auth_is_off() {
 #[cfg(unix)]
 #[test]
 fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(workspace.join("cli")).unwrap();
@@ -2883,15 +2846,12 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
         fixture.replace('\'', "'\\''"),
         fixture.replace('\'', "'\\''")
     );
-    std::fs::write(&cli, script).unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+    exec_fixture::stage(&cli, Some(&script), "755");
 
     let direct_events = temp.path().join("direct-events.jsonl");
     let mut direct_command = Command::new(&cli);
     direct_command.env("COMMANDAGENT_EVAL_EVENTS", &direct_events);
-    assert!(run_fixture_command(&mut direct_command).unwrap().success());
+    assert!(direct_command.status().unwrap().success());
     let direct_bytes = std::fs::read(&direct_events).unwrap();
     let mut server = Server::start_with_delegate_env(
         &workspace,
@@ -3457,7 +3417,7 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
 #[cfg(unix)]
 #[test]
 fn selected_working_directory_is_hash_bound_persisted_and_reused_after_restart() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
@@ -3468,10 +3428,8 @@ fn selected_working_directory_is_hash_bound_persisted_and_reused_after_restart()
     std::fs::write(selected.join("existing.txt"), "preserve me\n").unwrap();
     let cli = temp.path().join("selected-workspace-commandagent");
     let fixture = include_str!("fixtures/gui_cli_events.jsonl");
-    std::fs::write(
-        &cli,
-        format!(
-            r#"#!/bin/sh
+    let script = format!(
+        r#"#!/bin/sh
 pwd -P > "${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-cwd.txt"
 printf '%s\n' "$@" > "${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-args.txt"
 case " $* " in
@@ -3479,14 +3437,10 @@ case " $* " in
   *) printf '%s' '{}' > "$COMMANDAGENT_EVAL_EVENTS" ;;
 esac
 "#,
-            fixture.replace('\'', "'\\''"),
-            fixture.replace('\'', "'\\''"),
-        ),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        fixture.replace('\'', "'\\''"),
+        fixture.replace('\'', "'\\''"),
+    );
+    exec_fixture::stage(&cli, Some(&script), "755");
     let mut server = Server::start(&workspace, &cli);
 
     let mut selected_spec = session_spec();
@@ -3626,18 +3580,17 @@ esac
 #[cfg(unix)]
 #[test]
 fn selected_working_directory_survives_spawn_rollback() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     let selected = workspace.join("existing-project");
     std::fs::create_dir_all(&selected).unwrap();
     std::fs::write(selected.join("keep.txt"), "keep\n").unwrap();
     let cli = temp.path().join("removed-before-spawn-commandagent");
-    std::fs::write(&cli, "#!/bin/sh\nprintf 'commandagent test\\n'\n").unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+    exec_fixture::stage(
+        &cli,
+        Some("#!/bin/sh\nprintf 'commandagent test\\n'\n"),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
     let mut spec = session_spec();
     spec["working_directory"] = serde_json::json!("existing-project");
@@ -3658,20 +3611,17 @@ fn selected_working_directory_survives_spawn_rollback() {
 #[cfg(unix)]
 #[test]
 fn typed_trial_intents_are_validated_frozen_and_delegated() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("intent-commandagent");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        "#!/bin/sh\nargs_path=\"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\n: > \"$args_path\"\nsleep 0.1\nprintf '%s\\n' \"$@\" > \"$args_path\"\nprofile=unknown\nprevious=\nfor argument in \"$@\"; do\n  if [ \"$previous\" = \"--profile\" ]; then profile=$argument; fi\n  previous=$argument\ndone\nprintf '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"effective_profile\":\"%s\",\"assurance_level\":\"full\"}\\n' \"$profile\" > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        Some(
+            "#!/bin/sh\nargs_path=\"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\n: > \"$args_path\"\nsleep 0.1\nprintf '%s\\n' \"$@\" > \"$args_path\"\nprofile=unknown\nprevious=\nfor argument in \"$@\"; do\n  if [ \"$previous\" = \"--profile\" ]; then profile=$argument; fi\n  previous=$argument\ndone\nprintf '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"effective_profile\":\"%s\",\"assurance_level\":\"full\"}\\n' \"$profile\" > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
 
     let automatic = session_spec();
@@ -3783,20 +3733,17 @@ fn typed_trial_intents_are_validated_frozen_and_delegated() {
 #[cfg(unix)]
 #[test]
 fn unclassified_nextjs_create_is_unmeasured_confirmed_and_delegated() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("unmeasured-nextjs-commandagent");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\nsleep 0.1\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"effective_profile\":\"nextjs\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        Some(
+            "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\nsleep 0.1\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"effective_profile\":\"nextjs\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
     let spec = serde_json::json!({
         "goal": "・あなたが考える最高にかっこいいToDoアプリを60302ポートで起動可能なnext.jsアプリとして開発してください。",
@@ -3962,20 +3909,17 @@ fn unclassified_nextjs_create_is_unmeasured_confirmed_and_delegated() {
 #[cfg(unix)]
 #[test]
 fn selected_think_is_confirmed_and_delegated_only_for_an_ollama_role() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("think-commandagent");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        Some(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
 
     let mut spec = session_spec();
@@ -4025,20 +3969,17 @@ fn selected_think_is_confirmed_and_delegated_only_for_an_ollama_role() {
 #[cfg(unix)]
 #[test]
 fn recovery_auto_run_limit_is_hash_bound_validated_and_delegated() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let cli = temp.path().join("recovery-limit-commandagent");
-    std::fs::write(
+    exec_fixture::stage(
         &cli,
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\nprintf '%s\\n' '{\"event\":\"recovery_plan_auto_run_complete\",\"effective_profile\":\"python-cli\",\"recovery_plan_auto_run_current\":1,\"recovery_plan_auto_runs_used\":1,\"recovery_plan_auto_runs\":1,\"recovery_plan_auto_run_stop_reason\":\"recovery_succeeded\"}' '{\"event\":\"tui_command_stop\",\"effective_profile\":\"python-cli\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&cli).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&cli, permissions).unwrap();
+        Some(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-args.txt\"\nprintf '%s\\n' '{\"event\":\"recovery_plan_auto_run_complete\",\"effective_profile\":\"python-cli\",\"recovery_plan_auto_run_current\":1,\"recovery_plan_auto_runs_used\":1,\"recovery_plan_auto_runs\":1,\"recovery_plan_auto_run_stop_reason\":\"recovery_succeeded\"}' '{\"event\":\"tui_command_stop\",\"effective_profile\":\"python-cli\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
     let mut server = Server::start(&workspace, &cli);
 
     let spec = session_spec();
@@ -6180,62 +6121,48 @@ fn session_spec() -> serde_json::Value {
     })
 }
 
-fn write_executable_script(path: &std::path::Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(path, script).unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
-}
-
+#[cfg(unix)]
 fn write_terminal_cli(path: &std::path::Path) {
-    write_executable_script(
+    exec_fixture::stage(
         path,
-        "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"assurance_level\":\"none\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        Some(
+            "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"assurance_level\":\"none\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
     );
 }
 
 #[cfg(unix)]
 fn write_failure_projection_cli(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/corpus/apps/issue377-gui-failure-explanations/fixtures/failure.jsonl");
-    std::fs::write(
+    exec_fixture::stage(
         path,
-        format!(
+        Some(&format!(
             "#!/bin/sh\nmkdir -p .anvil/repairs .anvil/plans\nprintf '%s\\n' 'Repair the typed build failure.' > .anvil/repairs/repair-build.md\nprintf '%s\\n' 'name: Recovery Plan' > .anvil/plans/recovery-build.yaml\ncp '{}' \"$COMMANDAGENT_EVAL_EVENTS\"\n",
             fixture.display()
-        ),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+        )),
+        "755",
+    );
 }
 
 #[cfg(unix)]
 fn write_pack_capture_cli(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(
+    exec_fixture::stage(
         path,
-        "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nenv | sort > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-env.txt\"\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"assurance_level\":\"none\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+        Some(
+            "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nenv | sort > \"${COMMANDAGENT_EVAL_EVENTS%/*}/delegated-env.txt\"\nprintf '%s\\n' '{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"assurance_level\":\"none\"}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        ),
+        "755",
+    );
 }
 
 #[cfg(unix)]
 fn write_recovery_run_cli(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::write(
+    exec_fixture::stage(
         path,
-        r#"#!/bin/sh
+        Some(
+            r#"#!/bin/sh
 if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
 case " $* " in
   *" --run-ultra-plan "*)
@@ -6259,11 +6186,9 @@ case " $* " in
     ;;
 esac
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+        ),
+        "755",
+    );
 }
 
 // Issue #506 — symlink and race coverage for the fd-relative no-follow reads.

@@ -854,7 +854,7 @@ fn final_phase_profile_dependency_repair_runs_in_final_acceptance() {
     let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let dir = tempfile::tempdir().unwrap();
     let events = dir.path().join("events.jsonl");
-    let mut cfg = config(dir.path().to_path_buf());
+    let mut cfg = config(write_passing_next_build_shim(dir.path()).to_path_buf());
     cfg.eval_events_path = Some(events.clone());
     let scaffold_plan = generated_nextjs_fixture_plan_json_with_kind(
         "Scaffold interactive app",

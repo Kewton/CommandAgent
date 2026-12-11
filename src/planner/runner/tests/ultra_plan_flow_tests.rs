@@ -2020,6 +2020,7 @@ if __name__ == "__main__":
     #[test]
     fn ultra_final_acceptance_failure_runs_bounded_repair() {
         let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+        write_passing_next_build_shim(dir.path());
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2148,6 +2149,7 @@ if __name__ == "__main__":
     #[test]
     fn ultra_final_acceptance_repair_failure_saves_recovery_handoff() {
         let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+        write_passing_next_build_shim(dir.path());
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2829,6 +2831,7 @@ if __name__ == "__main__":
     #[test]
     fn ultra_plan_final_profile_failure_runs_repair() {
         let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+        write_passing_next_build_shim(dir.path());
         let step_json = generated_nextjs_artifact_plan_json("Scaffold project");
         let mut planner = FakeClient::new(
             (0..6)
