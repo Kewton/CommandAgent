@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-11
+
+### Changed
+
+- Contributor tooling: the planner runner phase and acceptance library tests
+  take the sandbox test guard before they touch the shared sandbox state, so 45
+  more tests no longer read it outside a guard. Enforcement stays off. (#1047,
+  stage 2 PR 2)
+
 ### Fixed
 
 - `Grep`, `Glob`, and a `Read` directory listing no longer enter, report, or
