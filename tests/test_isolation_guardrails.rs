@@ -296,7 +296,6 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     ("tests/final_repair_early_completion.rs", Env, 1),
     ("tests/gui_read_only_guard.rs", ExecMode, 1),
     ("tests/gui_server.rs", FsCopy, 2),
-    ("tests/gui_server.rs", ExecMode, 24),
     ("tests/issue228_plan_yaml.rs", FsCopy, 1),
     ("tests/issue428_bash_path_tokens.rs", FsCopy, 1),
     ("tests/issue441_placeholder.rs", ExecMode, 1),
