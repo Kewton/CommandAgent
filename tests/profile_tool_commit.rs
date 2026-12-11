@@ -669,6 +669,16 @@ fn pinned_shell() -> PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
+/// The pinned shell's digest, read and hashed once per process. Every descriptor writes the
+/// same shell, and hashing it for each cell was the largest single cost of the refusal test.
+/// Only [`pinned_shell`] is cached: a case that points a descriptor at another executable
+/// writes that file's digest where it copies the executable, so a rewritten executable never
+/// reuses this value.
+fn pinned_shell_sha256() -> &'static str {
+    static SHA256: OnceLock<String> = OnceLock::new();
+    SHA256.get_or_init(|| sha256(&std::fs::read(pinned_shell()).unwrap()))
+}
+
 /// Whether the strict backend must work here: always on macOS, never on an OS without one, and
 /// on Linux what `COMMANDAGENT_TEST_LINUX_STRICT` says. Unset there, the test fails.
 fn strict_available() -> bool {
@@ -883,7 +893,7 @@ impl Env {
                 "protocol": "profile-tool.process/v1",
                 "executable": {
                     "path": shell,
-                    "sha256": sha256(&std::fs::read(&shell).unwrap()),
+                    "sha256": pinned_shell_sha256(),
                 },
                 "dependency_directories": [{
                     "path": directory,
@@ -1982,11 +1992,110 @@ fn install_dummy_secret(root: &Path, config: &Config) {
     install_scope(catalog, Some(root), config.eval_events_path.as_deref());
 }
 
+/// How many deterministic shards the start-refusal test runs as. The shard index is the
+/// position in `START_REFUSAL_SHARD_INDICES`; every shard covers all entries.
+const REFUSAL_SHARDS: usize = 8;
+
+/// The `START_REFUSALS` positions in shard `shard`, from the declaration order.
+fn refusal_shard_positions(shard: usize) -> Vec<usize> {
+    assert!(
+        shard < REFUSAL_SHARDS,
+        "shard {shard} is not one of {REFUSAL_SHARDS}"
+    );
+    (shard..START_REFUSALS.len())
+        .step_by(REFUSAL_SHARDS)
+        .collect()
+}
+
+/// The shard tests and the shard index list are generated together: deleting a shard test
+/// deletes its index, so [`start_refusal_shards_cover_every_refusal_once`] fails instead of
+/// passing with a shard no test runs.
+macro_rules! start_refusal_shard_tests {
+    ($(($name:ident, $index:expr)),+ $(,)?) => {
+        const START_REFUSAL_SHARD_INDICES: &[usize] = &[$($index),+];
+
+        $(
+            #[test]
+            fn $name() {
+                run_start_refusal_shard($index);
+            }
+        )+
+    };
+}
+
+start_refusal_shard_tests! {
+    (start_refusal_shard_0, 0),
+    (start_refusal_shard_1, 1),
+    (start_refusal_shard_2, 2),
+    (start_refusal_shard_3, 3),
+    (start_refusal_shard_4, 4),
+    (start_refusal_shard_5, 5),
+    (start_refusal_shard_6, 6),
+    (start_refusal_shard_7, 7),
+}
+
+/// Every refusal runs against every entry in exactly one shard, and no shard is empty. A
+/// refusal no shard claims would never run, and one two shards claim would run twice; both
+/// are invisible in the shard tests themselves.
 #[test]
-fn every_entry_refuses_before_any_provider_classifier_process_or_save() {
+fn start_refusal_shards_cover_every_refusal_once() {
+    let expected = (0..REFUSAL_SHARDS).collect::<Vec<_>>();
+    assert_eq!(
+        START_REFUSAL_SHARD_INDICES,
+        expected.as_slice(),
+        "the shard tests and their indices disagree"
+    );
+    assert!(
+        START_REFUSALS.len() >= REFUSAL_SHARDS,
+        "{} refusals do not fill {REFUSAL_SHARDS} shards",
+        START_REFUSALS.len()
+    );
+    let entries = SESSION_ENTRIES
+        .iter()
+        .chain(OTHER_ENTRIES)
+        .collect::<Vec<_>>();
+    assert!(!entries.is_empty(), "no entry would be exercised");
+    for (index, entry) in entries.iter().enumerate() {
+        assert!(
+            !entries[index + 1..].contains(entry),
+            "{entry} is listed as an entry twice, so its cells would run twice"
+        );
+    }
+    let ids = START_REFUSALS
+        .iter()
+        .map(|refusal| refusal.id)
+        .collect::<Vec<_>>();
+    for (index, id) in ids.iter().enumerate() {
+        assert!(
+            !ids[index + 1..].contains(id),
+            "{id} is declared as a refusal twice"
+        );
+    }
+    let mut runs = vec![0usize; START_REFUSALS.len()];
+    for &shard in START_REFUSAL_SHARD_INDICES {
+        let positions = refusal_shard_positions(shard);
+        assert!(
+            !positions.is_empty(),
+            "shard {shard} is empty, so a missing refusal would not be noticed"
+        );
+        for index in positions {
+            runs[index] += 1;
+        }
+    }
+    for (refusal, runs) in START_REFUSALS.iter().zip(&runs) {
+        assert_eq!(
+            *runs, 1,
+            "{} ran {runs} times across the refusal shards",
+            refusal.id
+        );
+    }
+}
+
+fn run_start_refusal_shard(shard: usize) {
     let _guard = lock();
     let mut failures = Vec::new();
-    for refusal in START_REFUSALS {
+    for index in refusal_shard_positions(shard) {
+        let refusal = &START_REFUSALS[index];
         for entry in SESSION_ENTRIES.iter().chain(OTHER_ENTRIES) {
             let env = Env::new();
             write_plans(&env, CONFIG_PROFILE);
@@ -2880,15 +2989,82 @@ mod strict {
         })
     }
 
-    /// Each session entry reaches a commit: what the run concludes after that is its own.
+    /// How many deterministic shards the commit-reach test runs as. The shard index is the
+    /// position in `SESSION_ENTRY_SHARD_INDICES`.
+    const SESSION_ENTRY_SHARDS: usize = 4;
+
+    fn session_entry_shard_positions(shard: usize) -> Vec<usize> {
+        assert!(
+            shard < SESSION_ENTRY_SHARDS,
+            "shard {shard} is not one of {SESSION_ENTRY_SHARDS}"
+        );
+        (shard..SESSION_ENTRIES.len())
+            .step_by(SESSION_ENTRY_SHARDS)
+            .collect()
+    }
+
+    /// The shard tests and the shard index list are generated together: deleting a shard test
+    /// deletes its index, so [`session_entry_shards_cover_every_entry_once`] fails instead of
+    /// passing with a shard no test runs.
+    macro_rules! session_entry_shard_tests {
+        ($(($name:ident, $index:expr)),+ $(,)?) => {
+            const SESSION_ENTRY_SHARD_INDICES: &[usize] = &[$($index),+];
+
+            $(
+                #[test]
+                fn $name() {
+                    run_session_entry_shard($index);
+                }
+            )+
+        };
+    }
+
+    session_entry_shard_tests! {
+        (session_entry_shard_0, 0),
+        (session_entry_shard_1, 1),
+        (session_entry_shard_2, 2),
+        (session_entry_shard_3, 3),
+    }
+
+    /// Every entry reaches the commit in exactly one shard, and no shard is empty.
     #[test]
-    fn every_session_entry_reaches_the_commit() {
+    fn session_entry_shards_cover_every_entry_once() {
+        let expected = (0..SESSION_ENTRY_SHARDS).collect::<Vec<_>>();
+        assert_eq!(
+            SESSION_ENTRY_SHARD_INDICES,
+            expected.as_slice(),
+            "the shard tests and their indices disagree"
+        );
+        assert!(
+            SESSION_ENTRIES.len() >= SESSION_ENTRY_SHARDS,
+            "{} entries do not fill {SESSION_ENTRY_SHARDS} shards",
+            SESSION_ENTRIES.len()
+        );
+        let mut runs = vec![0usize; SESSION_ENTRIES.len()];
+        for &shard in SESSION_ENTRY_SHARD_INDICES {
+            let positions = session_entry_shard_positions(shard);
+            assert!(
+                !positions.is_empty(),
+                "shard {shard} is empty, so a missing entry would not be noticed"
+            );
+            for index in positions {
+                runs[index] += 1;
+            }
+        }
+        for (entry, runs) in SESSION_ENTRIES.iter().zip(&runs) {
+            assert_eq!(*runs, 1, "{entry} ran {runs} times across the entry shards");
+        }
+    }
+
+    /// Each session entry reaches a commit: what the run concludes after that is its own.
+    fn run_session_entry_shard(shard: usize) {
         let _guard = lock();
         if !strict_ready() {
             return;
         }
         let mut failures = Vec::new();
-        for entry in SESSION_ENTRIES {
+        for index in session_entry_shard_positions(shard) {
+            let entry = &SESSION_ENTRIES[index];
             let env = Env::new();
             write_plans(&env, CONFIG_PROFILE);
             env.write_tool(&Fake::default());

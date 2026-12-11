@@ -8,6 +8,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Contributor tooling: the corpus regression and the profile-tool start-refusal
+  and commit-reach tests run as deterministic shards, so no single test holds
+  the nextest run. Every corpus directory, refusal-by-entry cell, and session
+  entry still runs exactly once, and new completeness tests fail if a shard
+  misses or duplicates one. The pinned shell is hashed once per process. No
+  assertion, case, time bound, retry, or growth baseline changed. (#1282)
+
 ## [0.1.14] - 2026-12-11
 
 ### Changed
