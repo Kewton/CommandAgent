@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy)]
 struct ProtectionRule {
@@ -11,8 +12,17 @@ struct ProtectionRule {
     audit: fn(&AuditCorpus, &ProtectionRule) -> Vec<String>,
 }
 
+/// Whether [`AuditCorpus`] reuses per-file transforms. The rules never read this: the
+/// equivalence test runs the same files both ways and compares the violations.
+#[derive(Clone, Copy)]
+enum Memoization {
+    Memoized,
+    Unmemoized,
+}
+
 struct AuditCorpus {
-    files: BTreeMap<String, String>,
+    files: BTreeMap<String, Arc<str>>,
+    memoization: Memoization,
 }
 
 const PROTECTION_RULES: &[ProtectionRule] = &[
@@ -250,18 +260,30 @@ fn send_code(code: &str) -> String {
     code.split_whitespace().collect()
 }
 
-/// [`code_only`] of each text, read once in a test run: the audit reads the whole tree once for
-/// each weakened variant, and every file but the changed one is the same.
-fn code_once(text: &str) -> String {
-    type Read = std::sync::Mutex<std::collections::HashMap<String, String>>;
-    static READ: std::sync::OnceLock<Read> = std::sync::OnceLock::new();
-    let read = READ.get_or_init(Default::default);
-    if let Some(code) = read.lock().unwrap().get(text) {
-        return code.clone();
+/// One pure per-file transform's results, keyed by the file's text: the audit reads the whole
+/// tree once for each weakened variant, and every file but the changed one is the same text.
+fn cached<T: Clone>(
+    cache: &Mutex<HashMap<String, T>>,
+    text: &str,
+    transform: impl FnOnce() -> T,
+) -> T {
+    if let Some(value) = cache.lock().unwrap().get(text) {
+        return value.clone();
     }
-    let code = code_only(text);
-    read.lock().unwrap().insert(text.to_string(), code.clone());
-    code
+    let value = transform();
+    cache
+        .lock()
+        .unwrap()
+        .insert(text.to_string(), value.clone());
+    value
+}
+
+/// [`code_only`] of each text, shared by every corpus of a test run.
+fn code_once(text: &str) -> Arc<str> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<str>>>> = OnceLock::new();
+    cached(CACHE.get_or_init(Default::default), text, || {
+        Arc::from(code_only(text))
+    })
 }
 
 /// Every known way a request is made a POST: `.post(`, `Client::post(` (and its `put` and `patch`),
@@ -297,11 +319,12 @@ fn audit_run_budget_provider_send(corpus: &AuditCorpus, rule: &ProtectionRule) -
         files: corpus
             .files
             .iter()
-            .map(|(path, text)| (path.clone(), code_once(text)))
+            .map(|(path, text)| (path.clone(), corpus.code_only(text)))
             .collect(),
+        memoization: corpus.memoization,
     };
     // Not `production_text`: it stops at a `mod tests;` near the top of a file.
-    let production = |path: &str| without_test_items(corpus.file(path));
+    let production = |path: &str| corpus.without_test_items(corpus.file(path));
     let factory = function_body(
         &production(rule.allowlist[0]),
         "client_from_config_for_role",
@@ -342,7 +365,7 @@ fn audit_run_budget_provider_send(corpus: &AuditCorpus, rule: &ProtectionRule) -
     }
     let test_only = test_only_files(corpus);
     for (path, text) in corpus.src_rust_files() {
-        let posts = post_marks(&path, &send_code(&without_test_items(text))).to_string();
+        let posts = post_marks(&path, &send_code(&corpus.without_test_items(text))).to_string();
         if posts == "0"
             || test_only.contains(&path)
             || path.ends_with("_tests.rs")
@@ -473,10 +496,11 @@ fn run_budget_provider_send_rejects_each_weakened_variant() {
             .map_or(path, |index: usize| rule.allowlist[index]);
         let mut changed = AuditCorpus {
             files: real.files.clone(),
+            memoization: real.memoization,
         };
         let text = real.file(path).replacen(from, to, 1);
         assert_ne!(text, real.file(path), "{name}: the change did not apply");
-        changed.files.insert(path.to_string(), text);
+        changed.files.insert(path.to_string(), Arc::from(text));
         assert!(!(rule.audit)(&changed, rule).is_empty(), "{name} passed");
     }
 }
@@ -538,9 +562,10 @@ fn structured_stage_completion_rejects_each_weakened_variant() {
         let path = rule.allowlist[*index];
         let mut changed = AuditCorpus {
             files: real.files.clone(),
+            memoization: real.memoization,
         };
         let text = real.file(path).replace(required, "");
-        changed.files.insert(path.to_string(), text);
+        changed.files.insert(path.to_string(), Arc::from(text));
         assert!(
             !(rule.audit)(&changed, rule).is_empty(),
             "{path} without `{required}` passed"
@@ -549,13 +574,14 @@ fn structured_stage_completion_rejects_each_weakened_variant() {
     let repair = rule.allowlist[7];
     let mut changed = AuditCorpus {
         files: real.files.clone(),
+        memoization: real.memoization,
     };
     changed.files.insert(
         repair.to_string(),
-        format!(
+        Arc::from(format!(
             "{}\nuse crate::planner::structured_stages::StageRun;\n",
             real.file(repair)
-        ),
+        )),
     );
     assert!(
         !(rule.audit)(&changed, rule).is_empty(),
@@ -679,8 +705,9 @@ fn a_direct_credential_read_fails_the_startup_rule() {
     let with_file = |path: &str, text: &str| {
         let mut changed = AuditCorpus {
             files: real.files.clone(),
+            memoization: real.memoization,
         };
-        changed.files.insert(path.to_string(), text.to_string());
+        changed.files.insert(path.to_string(), Arc::from(text));
         (rule.audit)(&changed, rule)
     };
     assert!((rule.audit)(&real, rule).is_empty(), "the tree");
@@ -792,6 +819,7 @@ fn a_direct_credential_read_fails_the_startup_rule() {
     // A file only a test build compiles, and one it brings in.
     let mut changed = AuditCorpus {
         files: real.files.clone(),
+        memoization: real.memoization,
     };
     for (path, text) in [
         ("src/holder.rs", "#[cfg(test)]\nmod holder_tests;\n"),
@@ -804,13 +832,15 @@ fn a_direct_credential_read_fails_the_startup_rule() {
             "fn g() { let _ = std::env::var(\"OPENAI_API_KEY\"); }\n",
         ),
     ] {
-        changed.files.insert(path.to_string(), text.to_string());
+        changed
+            .files
+            .insert(path.to_string(), Arc::from(text.to_string()));
     }
     assert!(!direct(&(rule.audit)(&changed, rule)), "a test-only file");
     // The same file, brought in by production, counts.
     changed.files.insert(
         "src/holder.rs".to_string(),
-        "mod holder_tests;\n".to_string(),
+        Arc::from("mod holder_tests;\n"),
     );
     assert!(direct(&(rule.audit)(&changed, rule)), "a production file");
     // A file under `tests/` is not production.
@@ -971,12 +1001,153 @@ fn startup_credential_boundary_rejects_each_weakened_variant() {
         assert!(text.contains(from), "{label}: the variant does not apply");
         let mut changed = AuditCorpus {
             files: real.files.clone(),
+            memoization: real.memoization,
         };
         changed
             .files
-            .insert(path.to_string(), text.replacen(from, to, 1));
+            .insert(path.to_string(), Arc::from(text.replacen(from, to, 1)));
         assert!(!(rule.audit)(&changed, rule).is_empty(), "{label}");
     }
+}
+
+/// The memoized audit must see exactly what an audit that recomputes every per-file transform
+/// sees: on the real tree, across files whose declarations move them into or out of the test
+/// build, with identical content at two paths, after one file's content changes, and from
+/// several threads at once.
+#[test]
+fn memoized_audit_matches_unmemoized_on_real_and_mutated_corpora() {
+    let real = AuditCorpus::from_manifest_dir();
+    let rule = |category: &str| {
+        PROTECTION_RULES
+            .iter()
+            .find(|rule| rule.category == category)
+            .expect("the rule is registered")
+    };
+    let startup = rule("startup_credential_boundary");
+    let budget = rule("run_budget_provider_send");
+    let read = "fn f() { let _ = std::env::var(\"OPENAI_API_KEY\"); }\n";
+    let compare_startup = |corpus: &AuditCorpus| {
+        let memoized = (startup.audit)(corpus, startup);
+        assert_eq!(memoized, (startup.audit)(&corpus.unmemoized(), startup));
+        memoized
+    };
+    let compare_budget = |corpus: &AuditCorpus| {
+        let memoized = (budget.audit)(corpus, budget);
+        assert_eq!(memoized, (budget.audit)(&corpus.unmemoized(), budget));
+        memoized
+    };
+
+    // Each corpus carries every cross-file shape at once: a module item (under `#[cfg(test)]` in
+    // one corpus, plain in the other) that decides whether a file is test code, a constant
+    // declared in one file and read in another, two files with identical content at different
+    // paths, and a file whose content changes between the corpora.
+    let changes = |module: &'static str, changing: &'static str| {
+        with_files(
+            &real,
+            &[
+                ("src/memo_holder.rs", module),
+                ("src/memo_tests.rs", read),
+                ("src/memo_twin.rs", read),
+                (
+                    "src/memo_names.rs",
+                    "const MEMO_KEY_NAME: &str = \"OPENAI_API_KEY\";\n",
+                ),
+                (
+                    "src/memo_reader.rs",
+                    "fn f() { let _ = std::env::var(MEMO_KEY_NAME); }\n",
+                ),
+                ("src/memo_changing.rs", changing),
+            ],
+        )
+    };
+    let as_test = changes(
+        "#[cfg(test)]\nmod memo_tests;\n",
+        "fn send() { http.post(url).send(); }\n",
+    );
+    let as_production = changes("mod memo_tests;\n", "fn send() {}\n");
+    // The real tree and both mutation corpora by the startup rule, whose test-only set is the
+    // cross-file result the memo must not carry. The budget rule runs, both ways, on the corpus
+    // whose changed file posts; on the same path after its content changed, only the memoized
+    // audit runs and must be empty, which a stale old answer would fail.
+    let real_startup = compare_startup(&real);
+    let real_budget = (budget.audit)(&real, budget);
+    assert!(
+        real_startup.is_empty() && real_budget.is_empty(),
+        "the real tree"
+    );
+    let test_startup = compare_startup(&as_test);
+    let production_startup = compare_startup(&as_production);
+    let test_budget = compare_budget(&as_test);
+    let production_budget = (budget.audit)(&as_production, budget);
+
+    // A `#[cfg(test)] mod` brings `memo_tests` into the test build; a plain `mod` does not. The
+    // same content is also at `memo_twin`, which stays production either way.
+    assert!(test_only_files(&as_test).contains("src/memo_tests.rs"));
+    assert!(!test_only_files(&as_production).contains("src/memo_tests.rs"));
+    assert!(!violations_contain(&test_startup, "src/memo_tests.rs"));
+    assert!(violations_contain(&production_startup, "src/memo_tests.rs"));
+    for startup_violations in [&test_startup, &production_startup] {
+        assert!(violations_contain(
+            startup_violations,
+            "src/memo_reader.rs reads `MEMO_KEY_NAME` from the environment"
+        ));
+        assert!(violations_contain(startup_violations, "src/memo_twin.rs"));
+    }
+
+    // The changed file's old content (a POST) must not stand in for its new content (quiet).
+    assert!(!test_budget.is_empty(), "the POST at the changed path");
+    assert!(
+        production_budget.is_empty(),
+        "the quiet content at the changed path"
+    );
+
+    // Several threads, with an unmemoized audit running beside them: the process-wide caches
+    // must not carry one corpus's answer into another.
+    let corpora = [&real, &as_test, &as_production];
+    let expected = [
+        (real_startup, real_budget),
+        (test_startup, test_budget),
+        (production_startup, production_budget),
+    ];
+    std::thread::scope(|scope| {
+        let plain = scope.spawn(|| {
+            let corpus = as_production.unmemoized();
+            (startup.audit)(&corpus, startup)
+        });
+        let handles = corpora
+            .iter()
+            .map(|corpus| {
+                scope.spawn(move || {
+                    (
+                        (startup.audit)(corpus, startup),
+                        (budget.audit)(corpus, budget),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        for (handle, expected) in handles.into_iter().zip(&expected) {
+            assert_eq!(&handle.join().unwrap(), expected);
+        }
+        assert_eq!(plain.join().unwrap(), expected[2].0);
+    });
+}
+
+/// `real` with each path replaced or added.
+fn with_files(real: &AuditCorpus, changes: &[(&str, &str)]) -> AuditCorpus {
+    let mut corpus = AuditCorpus {
+        files: real.files.clone(),
+        memoization: real.memoization,
+    };
+    for (path, text) in changes {
+        corpus.files.insert((*path).to_string(), Arc::from(*text));
+    }
+    corpus
+}
+
+fn violations_contain(violations: &[String], needle: &str) -> bool {
+    violations
+        .iter()
+        .any(|violation| violation.contains(needle))
 }
 
 /// Each bypass of the G3 boundary fails the rule, one file changed at a time.
@@ -1242,13 +1413,14 @@ fn profile_tool_effect_boundary_rejects_each_weakened_variant() {
     ] {
         let mut mutated = AuditCorpus {
             files: real.files.clone(),
+            memoization: real.memoization,
         };
         let path = rule.allowlist[index];
         let text = real.file(path);
         assert!(text.contains(from), "{label}: `{from}` is not in {path}");
         mutated
             .files
-            .insert(path.to_string(), text.replacen(from, to, 1));
+            .insert(path.to_string(), Arc::from(text.replacen(from, to, 1)));
         assert!(
             !(rule.audit)(&mutated, rule).is_empty(),
             "the rule did not see: {label}"
@@ -1639,7 +1811,7 @@ fn audit_startup_credential_boundary(corpus: &AuditCorpus, rule: &ProtectionRule
         // The one place a received value goes to a child: this function's body, as fixed above,
         // and nowhere else in its file.
         let without_restore = text.replacen(DELEGATE_RESTORE_FIXED, "", 1);
-        let text = if path == delegate {
+        let text: &str = if path == delegate {
             &without_restore
         } else {
             text
@@ -1716,12 +1888,12 @@ fn direct_credential_reads(corpus: &AuditCorpus, store: &str) -> Vec<String> {
         .files
         .iter()
         .filter(|(path, _)| path.starts_with("src/") && !test_files.contains(*path))
-        .map(|(path, text)| (path, statements(&without_test_items(text))))
+        .map(|(path, text)| (path, corpus.statements(&corpus.without_test_items(text))))
         .collect::<Vec<_>>();
     let mut names = BUILT_IN_CREDENTIALS.map(str::to_string).to_vec();
     names.push("api_key_env".to_string());
     for (_, statements) in &production {
-        for statement in statements {
+        for statement in statements.iter() {
             for built_in in BUILT_IN_CREDENTIALS {
                 let value = format!(":&str=\"{built_in}\"");
                 if let Some(constant) = statement.strip_suffix(&value)
@@ -1737,7 +1909,7 @@ fn direct_credential_reads(corpus: &AuditCorpus, store: &str) -> Vec<String> {
         if path.as_str() == store {
             continue;
         }
-        for statement in statements {
+        for statement in statements.iter() {
             let reads = ENVIRONMENT_READS
                 .iter()
                 .any(|read| statement.contains(read));
@@ -1753,41 +1925,68 @@ fn direct_credential_reads(corpus: &AuditCorpus, store: &str) -> Vec<String> {
     violations
 }
 
-/// Files only a test build compiles, followed through the modules they declare.
+/// A `mod` item in a file, and whether a test attribute was open at its line.
+struct ModItem {
+    name: String,
+    under_test_attribute: bool,
+}
+
+/// The `mod` items of one file, in order: the pure per-file half of [`test_only_files`].
+fn mod_items(text: &str) -> Vec<ModItem> {
+    let mut items = Vec::new();
+    let mut under_attribute = false;
+    for line in text.lines().map(str::trim) {
+        let declared = line
+            .strip_prefix("pub ")
+            .or_else(|| line.strip_prefix("pub(crate) "))
+            .or_else(|| line.strip_prefix("pub(super) "))
+            .unwrap_or(line)
+            .strip_prefix("mod ")
+            .and_then(|rest| rest.strip_suffix(';'));
+        if let Some(name) = declared {
+            items.push(ModItem {
+                name: name.to_string(),
+                under_test_attribute: under_attribute,
+            });
+        }
+        under_attribute = is_test_attribute(line) || (under_attribute && line.starts_with("#["));
+    }
+    items
+}
+
+fn mod_items_once(text: &str) -> Arc<[ModItem]> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<[ModItem]>>>> = OnceLock::new();
+    cached(CACHE.get_or_init(Default::default), text, || {
+        Arc::from(mod_items(text))
+    })
+}
+
+/// Files only a test build compiles, followed through the modules they declare. Which file a
+/// declaration brings in depends on the paths around it, so this runs again for every audit.
 fn test_only_files(corpus: &AuditCorpus) -> std::collections::BTreeSet<String> {
     let mut found = std::collections::BTreeSet::new();
     loop {
         let before = found.len();
         for (path, text) in &corpus.files {
             let in_test_file = found.contains(path);
-            let mut under_attribute = false;
-            for line in text.lines().map(str::trim) {
-                let declared = line
-                    .strip_prefix("pub ")
-                    .or_else(|| line.strip_prefix("pub(crate) "))
-                    .or_else(|| line.strip_prefix("pub(super) "))
-                    .unwrap_or(line)
-                    .strip_prefix("mod ")
-                    .and_then(|rest| rest.strip_suffix(';'));
-                if let Some(name) = declared
-                    && (under_attribute || in_test_file)
-                {
-                    let directory = Path::new(path).parent().unwrap();
-                    let own = Path::new(path).with_extension("");
-                    for candidate in [
-                        directory.join(format!("{name}.rs")),
-                        directory.join(name).join("mod.rs"),
-                        own.join(format!("{name}.rs")),
-                        own.join(name).join("mod.rs"),
-                    ] {
-                        let candidate = candidate.to_string_lossy().replace('\\', "/");
-                        if corpus.files.contains_key(&candidate) {
-                            found.insert(candidate);
-                        }
+            for item in corpus.mod_items(text).iter() {
+                if !item.under_test_attribute && !in_test_file {
+                    continue;
+                }
+                let name = item.name.as_str();
+                let directory = Path::new(path).parent().unwrap();
+                let own = Path::new(path).with_extension("");
+                for candidate in [
+                    directory.join(format!("{name}.rs")),
+                    directory.join(name).join("mod.rs"),
+                    own.join(format!("{name}.rs")),
+                    own.join(name).join("mod.rs"),
+                ] {
+                    let candidate = candidate.to_string_lossy().replace('\\', "/");
+                    if corpus.files.contains_key(&candidate) {
+                        found.insert(candidate);
                     }
                 }
-                under_attribute =
-                    is_test_attribute(line) || (under_attribute && line.starts_with("#["));
             }
         }
         if found.len() == before {
@@ -1816,6 +2015,13 @@ fn without_test_items(text: &str) -> String {
         }
     }
     kept
+}
+
+fn without_test_items_once(text: &str) -> Arc<str> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<str>>>> = OnceLock::new();
+    cached(CACHE.get_or_init(Default::default), text, || {
+        Arc::from(without_test_items(text))
+    })
 }
 
 /// How far the first item in `text` reaches.
@@ -1903,6 +2109,13 @@ fn statements(text: &str) -> Vec<String> {
         .filter(|character| !character.is_whitespace())
         .collect::<String>();
     joined.split(';').map(str::to_string).collect()
+}
+
+fn statements_once(text: &str) -> Arc<[String]> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<[String]>>>> = OnceLock::new();
+    cached(CACHE.get_or_init(Default::default), text, || {
+        Arc::from(statements(text))
+    })
 }
 
 /// The text of a file above its test module: a unit test may start what production must not.
@@ -2444,23 +2657,73 @@ impl AuditCorpus {
                     .replace('\\', "/");
                 let text = fs::read_to_string(&path)
                     .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
-                files.insert(relative, text);
+                files.insert(relative, Arc::from(text));
             }
         }
-        Self { files }
+        Self {
+            files,
+            memoization: Memoization::Memoized,
+        }
     }
 
     fn from_pairs<const N: usize>(pairs: [(&str, &str); N]) -> Self {
         Self {
             files: pairs
                 .into_iter()
-                .map(|(path, text)| (path.to_string(), text.to_string()))
+                .map(|(path, text)| (path.to_string(), Arc::from(text)))
                 .collect(),
+            memoization: Memoization::Memoized,
+        }
+    }
+
+    /// The same files, recomputing every per-file transform instead of reusing one. The rules
+    /// do not read this; `memoized_audit_matches_unmemoized_on_real_and_mutated_corpora`
+    /// compares both ways.
+    fn unmemoized(&self) -> Self {
+        Self {
+            files: self.files.clone(),
+            memoization: Memoization::Unmemoized,
+        }
+    }
+
+    fn is_memoized(&self) -> bool {
+        matches!(self.memoization, Memoization::Memoized)
+    }
+
+    fn code_only(&self, text: &str) -> Arc<str> {
+        if self.is_memoized() {
+            code_once(text)
+        } else {
+            Arc::from(code_only(text))
+        }
+    }
+
+    fn without_test_items(&self, text: &str) -> Arc<str> {
+        if self.is_memoized() {
+            without_test_items_once(text)
+        } else {
+            Arc::from(without_test_items(text))
+        }
+    }
+
+    fn statements(&self, text: &str) -> Arc<[String]> {
+        if self.is_memoized() {
+            statements_once(text)
+        } else {
+            Arc::from(statements(text))
+        }
+    }
+
+    fn mod_items(&self, text: &str) -> Arc<[ModItem]> {
+        if self.is_memoized() {
+            mod_items_once(text)
+        } else {
+            Arc::from(mod_items(text))
         }
     }
 
     fn file(&self, path: &str) -> &str {
-        self.files.get(path).map(String::as_str).unwrap_or("")
+        self.files.get(path).map(|text| &**text).unwrap_or("")
     }
 
     fn rust_files(&self) -> impl Iterator<Item = (String, &str)> {
@@ -2469,7 +2732,7 @@ impl AuditCorpus {
             .filter(|(path, _)| {
                 path.ends_with(".rs") && path.as_str() != "tests/protection_coverage_audit.rs"
             })
-            .map(|(path, text)| (path.clone(), text.as_str()))
+            .map(|(path, text)| (path.clone(), &**text))
     }
 
     fn src_rust_files(&self) -> impl Iterator<Item = (String, &str)> {
