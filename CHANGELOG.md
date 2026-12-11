@@ -10,6 +10,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Contributor tooling: the OpenAI run-budget test fake stops when a test calls
+  `finish()` instead of idling for 2.5 seconds after the last request, so the
+  24-row replay-refusal test no longer pays a fixed wait per row. Every case
+  and assertion is kept. (#1258)
 - Contributor tooling: the protection coverage audit shares each source file's
   immutable text and reuses its per-file transforms (comment and string
   elision, test-item removal, statement splitting, module declarations) by file
