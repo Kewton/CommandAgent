@@ -1,0 +1,350 @@
+//! Issue #1258 (part 1, B) — real-execution coverage for the Next.js final
+//! acceptance path that the four slow `planner::runner` tests (T1-T4) used to
+//! cover only as a side effect: dependency reconciliation (`npm install
+//! --ignore-scripts`) followed by the completion contract's build verification
+//! (`npm run build`, which runs `next build`).
+//!
+//! The planner and the executor are scripted fake clients, so no real provider
+//! is reached. The package manager, the registry, and the build are real: the
+//! test fails, it does not skip, when `npm` is missing, the registry is
+//! unreachable, or the build fails. It is a normal integration test: nextest
+//! runs it with no path filter, it is not `#[ignore]`d, it does not return
+//! early, and it uses no shim.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use commandagent::config::{
+    Action, Config, ConfigFieldSources, NarrationMode, OpenAiApi, PlanPreset, PromptLayout,
+    Provider,
+};
+use commandagent::planner::runner::run_ultra_plan;
+use commandagent::planner::step_plan::{PlanStep, StepPlan};
+use commandagent::planner::ultra_plan::{UltraPhase, UltraPlan};
+use commandagent::providers::{AssistantReply, ChatClient};
+use commandagent::state::{ConversationMessage, ToolCall};
+use commandagent::tools::registry::ToolSpec;
+use serde_json::{Value, json};
+
+const PORT: u16 = 3011;
+
+fn package_json() -> String {
+    format!(
+        r#"{{"dependencies":{{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}},"devDependencies":{{"typescript":"^5.5.0","@types/node":"^20.14.0","@types/react":"^18.3.0","@types/react-dom":"^18.3.0","tailwindcss":"^3.4.19","postcss":"^8.5.15","autoprefixer":"^10.4.20"}},"scripts":{{"build":"next build","dev":"next dev -p {PORT}","start":"next start -p {PORT}"}}}}"#
+    )
+}
+
+fn tsconfig_json() -> &'static str {
+    r#"{"compilerOptions":{"target":"ES2017","lib":["dom","dom.iterable","esnext"],"allowJs":true,"skipLibCheck":true,"strict":true,"noEmit":true,"esModuleInterop":true,"module":"esnext","moduleResolution":"bundler","resolveJsonModule":true,"isolatedModules":true,"jsx":"preserve","incremental":true,"plugins":[{"name":"next"}],"baseUrl":".","paths":{"@/*":["./src/*"]}},"include":["next-env.d.ts","**/*.ts","**/*.tsx",".next/types/**/*.ts"],"exclude":["node_modules"]}"#
+}
+
+fn layout_source() -> &'static str {
+    "import './globals.css';\nexport default function Layout({children}:{children:React.ReactNode}){return <html><body>{children}</body></html>;}"
+}
+
+fn globals_css() -> &'static str {
+    "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n"
+}
+
+fn tailwind_config() -> &'static str {
+    "import type { Config } from 'tailwindcss';\nconst config: Config = { content: ['./src/pages/**/*.{js,ts,jsx,tsx,mdx}', './src/components/**/*.{js,ts,jsx,tsx,mdx}', './src/app/**/*.{js,ts,jsx,tsx,mdx}'], theme: { extend: {} }, plugins: [] };\nexport default config;\n"
+}
+
+fn postcss_config() -> &'static str {
+    "module.exports = { plugins: { tailwindcss: {}, autoprefixer: {} } };\n"
+}
+
+fn page_source() -> &'static str {
+    "export default function Page(){return <main>Static Next.js page</main>;}\n"
+}
+
+fn config(root: PathBuf) -> Config {
+    Config {
+        workspace_root: root.clone(),
+        state_dir: root.join("state"),
+        eval_events_path: None,
+        completion_contract_path: None,
+        yes: true,
+        offline: false,
+        context_budget: 1000,
+        model: "m".to_string(),
+        provider: Provider::Ollama,
+        tool_protocol: None,
+        openai_api: OpenAiApi::ChatCompletions,
+        prompt_layout: PromptLayout::Stable,
+        plan_preset: PlanPreset::None,
+        intent_override: None,
+        planner_model: "pm".to_string(),
+        planner_provider: Provider::Ollama,
+        planner_think: None,
+        classifier_model: "cm".to_string(),
+        classifier_provider: Provider::Ollama,
+        openai_compatible: None,
+        ollama_host: "http://localhost:11434".to_string(),
+        ollama_think: None,
+        lm_studio_host: "http://localhost:1234".to_string(),
+        num_predict: 100,
+        max_iterations: 6,
+        recovery_plan_auto_runs: 0,
+        chat_timeout_secs: 1,
+        chat_timeout_source: "override:test".to_string(),
+        field_sources: ConfigFieldSources::default(),
+        chat_retries: 1,
+        stream: false,
+        resume: None,
+        fresh_session: false,
+        no_footer: false,
+        narration: NarrationMode::Normal,
+        profile: "generic".to_string(),
+        profile_explicit: false,
+        profile_inference: None,
+        style: "default".to_string(),
+        action: Action::Repl,
+    }
+}
+
+#[derive(Clone)]
+struct ScriptedClient {
+    label: &'static str,
+    state: Arc<Mutex<ScriptedState>>,
+}
+
+struct ScriptedState {
+    replies: Vec<AssistantReply>,
+}
+
+impl ScriptedClient {
+    fn new(label: &'static str, replies: Vec<AssistantReply>) -> Self {
+        Self {
+            label,
+            state: Arc::new(Mutex::new(ScriptedState { replies })),
+        }
+    }
+}
+
+impl ChatClient for ScriptedClient {
+    fn label(&self) -> &str {
+        self.label
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        let mut state = self.state.lock().unwrap();
+        if state.replies.is_empty() {
+            anyhow::bail!("{} fake replies exhausted", self.label);
+        }
+        Ok(state.replies.remove(0))
+    }
+}
+
+fn write_tool(path: &str, content: &str) -> ToolCall {
+    ToolCall::new("Write", json!({"path": path, "content": content}))
+}
+
+fn setup_step_plan(goal: &str, check_path: &str) -> String {
+    let mut expected_paths = vec![
+        "package.json".to_string(),
+        "tsconfig.json".to_string(),
+        "postcss.config.js".to_string(),
+        "tailwind.config.ts".to_string(),
+        "src/app/layout.tsx".to_string(),
+        "src/app/page.tsx".to_string(),
+        "src/app/globals.css".to_string(),
+        "src/app/global.d.ts".to_string(),
+    ];
+    expected_paths.push(check_path.to_string());
+    serde_json::to_string(&StepPlan {
+        goal: goal.to_string(),
+        steps: vec![PlanStep {
+            id: "create-and-check-artifacts".to_string(),
+            kind: "setup".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: format!(
+                "Create the declared artifacts including {check_path} and keep the Next.js files coherent"
+            ),
+            expected_paths,
+            verify: Vec::new(),
+        }],
+    })
+    .unwrap()
+}
+
+/// The final acceptance runs the real dependency reconciliation and the real
+/// build verification. A missing `npm`, an unreachable registry, or a failing
+/// build fails this test through the assertions below.
+#[test]
+fn final_acceptance_reconciles_dependencies_and_runs_the_real_next_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let events_path = dir.path().join("events.jsonl");
+    let mut cfg = config(dir.path().to_path_buf());
+    cfg.eval_events_path = Some(events_path.clone());
+
+    let package = package_json();
+    let goal = "Create a static Next.js page";
+    let mut planner = ScriptedClient::new(
+        "planner",
+        vec![
+            AssistantReply::text(setup_step_plan(goal, "check_scaffold.py")),
+            AssistantReply::text(setup_step_plan(goal, "check_finish.py")),
+        ],
+    );
+    let mut execution = ScriptedClient::new(
+        "executor",
+        vec![
+            AssistantReply {
+                content: String::new(),
+                tool_calls: vec![
+                    write_tool("package.json", &package),
+                    write_tool("tsconfig.json", tsconfig_json()),
+                    write_tool("postcss.config.js", postcss_config()),
+                    write_tool("tailwind.config.ts", tailwind_config()),
+                    write_tool("src/app/page.tsx", page_source()),
+                    write_tool("src/app/layout.tsx", layout_source()),
+                    write_tool("src/app/globals.css", globals_css()),
+                    write_tool("src/app/global.d.ts", "declare module \"*.css\";\n"),
+                    write_tool("check_scaffold.py", "x = 1\n"),
+                ],
+                prompt_tokens: None,
+                completion_tokens: None,
+            },
+            AssistantReply {
+                content: String::new(),
+                tool_calls: vec![write_tool("check_finish.py", "x = 2\n")],
+                prompt_tokens: None,
+                completion_tokens: None,
+            },
+        ],
+    );
+    let plan = UltraPlan {
+        goal: goal.to_string(),
+        profile: "nextjs".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: vec![
+            UltraPhase {
+                id: "scaffold".to_string(),
+                prompt: "Scaffold the static page".to_string(),
+            },
+            UltraPhase {
+                id: "finish".to_string(),
+                prompt: "Finish the static page".to_string(),
+            },
+        ],
+    };
+
+    let result = run_ultra_plan(&mut planner, &mut execution, &plan, &cfg).map_err(|err| {
+        format!(
+            "{err:#}\nevents:\n{}",
+            std::fs::read_to_string(&events_path).unwrap_or_default()
+        )
+    });
+
+    // The real install and build left their artifacts in the workspace.
+    assert!(
+        dir.path().join("node_modules/next/package.json").is_file(),
+        "npm install did not create node_modules/next"
+    );
+    assert!(
+        dir.path().join("node_modules/.bin/next").is_file(),
+        "npm install did not create node_modules/.bin/next"
+    );
+    assert!(
+        dir.path().join(".next").is_dir(),
+        "next build did not create .next"
+    );
+
+    let event_text = std::fs::read_to_string(&events_path).unwrap();
+    let events = event_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+
+    // The final acceptance before the reconciliation saw the build verification
+    // fail only because the dependencies were missing.
+    let blocked = events
+        .iter()
+        .find(|event| {
+            event["event"] == "ultra_final_acceptance"
+                && event["external_contract_checked"] == true
+                && event["external_contract_ok"] == false
+        })
+        .unwrap_or_else(|| panic!("no dependency-blocked acceptance in:\n{event_text}"));
+    assert_eq!(
+        blocked["final_acceptance_status"], "incomplete",
+        "{blocked:#?}"
+    );
+    assert!(
+        blocked["primary_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("dependency_setup_missing")),
+        "{blocked:#?}"
+    );
+
+    // The dependency reconciliation ran the real npm install and passed.
+    let reconciliation = events
+        .iter()
+        .find(|event| event["event"] == "dependency_setup_reconciliation")
+        .unwrap_or_else(|| panic!("no dependency reconciliation in:\n{event_text}"));
+    assert_eq!(reconciliation["status"], "passed", "{reconciliation:#?}");
+    assert_eq!(reconciliation["attempted"], true, "{reconciliation:#?}");
+    assert_eq!(
+        reconciliation["command"], "npm install --ignore-scripts",
+        "{reconciliation:#?}"
+    );
+    assert!(
+        reconciliation["added"]
+            .as_array()
+            .is_some_and(|added| added.iter().any(|path| path == "node_modules/next")),
+        "{reconciliation:#?}"
+    );
+
+    // The completion contract's build verification passed after the install.
+    let accepted = events
+        .iter()
+        .find(|event| {
+            event["event"] == "ultra_final_acceptance"
+                && event["external_contract_checked"] == true
+                && event["external_contract_ok"] == true
+        })
+        .unwrap_or_else(|| panic!("no passed build verification in:\n{event_text}"));
+    assert_eq!(
+        accepted["final_acceptance_status"], "full_success",
+        "{accepted:#?}"
+    );
+    assert_eq!(accepted["release_gate_status"], "pass", "{accepted:#?}");
+    let build_diagnosis = accepted["command_diagnoses"]
+        .as_array()
+        .and_then(|diagnoses| {
+            diagnoses
+                .iter()
+                .find(|diagnosis| diagnosis["command"] == "npm run build")
+        })
+        .unwrap_or_else(|| panic!("no npm run build diagnosis in:\n{accepted:#?}"));
+    assert_eq!(build_diagnosis["kind"], "build", "{build_diagnosis:#?}");
+    assert!(
+        build_diagnosis["execution_failure"].is_null(),
+        "{build_diagnosis:#?}"
+    );
+
+    assert_eq!(
+        result.unwrap(),
+        "ultra-plan-run complete: 2 phases",
+        "final acceptance must pass after the real install and build"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "ultra_plan_complete"),
+        "run did not complete:\n{event_text}"
+    );
+}
