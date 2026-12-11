@@ -137,7 +137,7 @@ fn plan_final_contract_fails_for_a_missing_final_artifact_alone() {
 // kills: acceptance.rs:2355 delete ! (the external report supplies the primary reason)
 #[test]
 fn plan_final_contract_fails_when_only_the_external_contract_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let result = run_plan_final(
         dir.path(),
         Some((json!({"verify_commands": ["false"]}), false)),
@@ -271,7 +271,7 @@ fn plan_final_contract_requires_runtime_acceptance_for_obligations_alone() {
 // kills: acceptance.rs:2352 delete ! (the runtime report wins over a failing external report)
 #[test]
 fn plan_final_contract_reports_the_runtime_failure_before_the_external_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let result = run_plan_final(
         dir.path(),
         Some((

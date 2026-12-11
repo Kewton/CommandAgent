@@ -38,10 +38,24 @@ fn write_files(root: &Path, files: &serde_json::Value) {
     }
 }
 
+/// A temp dir that keeps the sandbox guard alive for the whole test.
+struct Workspace {
+    _sandbox: crate::tools::os_sandbox::SandboxTestState,
+    dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Workspace {
+    type Target = tempfile::TempDir;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dir
+    }
+}
+
 /// The recorded G1 cli-q workspace; the compatibility shim is optional.
-fn workspace(shim: bool) -> tempfile::TempDir {
+fn workspace(shim: bool) -> Workspace {
     let corpus = corpus();
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     write_files(dir.path(), &corpus["files"]);
     if shim {
         write_files(dir.path(), &corpus["shim"]);
@@ -50,7 +64,7 @@ fn workspace(shim: bool) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let entrypoint = dir.path().join("src/csv_stats/main.py");
     std::fs::set_permissions(entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
-    dir
+    Workspace { _sandbox, dir }
 }
 
 fn goal() -> String {

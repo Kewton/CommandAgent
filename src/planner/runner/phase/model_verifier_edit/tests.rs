@@ -44,12 +44,26 @@ fn write_file(root: &Path, path: &str, content: &str) {
     std::fs::write(target, content).unwrap();
 }
 
+/// A temp dir that keeps the sandbox guard alive for the whole test.
+struct Workspace {
+    _sandbox: crate::tools::os_sandbox::SandboxTestState,
+    dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for Workspace {
+    type Target = tempfile::TempDir;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dir
+    }
+}
+
 /// The recorded G1 cli-q workspace without the compatibility shim.
-fn cli_workspace() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn cli_workspace() -> Workspace {
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     write_files(dir.path(), &recorded_cli_q()["files"]);
     make_entrypoint_executable(dir.path());
-    dir
+    Workspace { _sandbox, dir }
 }
 
 fn make_entrypoint_executable(root: &Path) {
@@ -257,10 +271,10 @@ fn cli_verifier_rewrite() -> Vec<ToolCall> {
     )]
 }
 
-fn ambig_workspace() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn ambig_workspace() -> Workspace {
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     write_files(dir.path(), &corpus()["ambig_g"]["files"]);
-    dir
+    Workspace { _sandbox, dir }
 }
 
 fn ambig_plan(producer_path: &str) -> StepPlan {
