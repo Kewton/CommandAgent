@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn issue439_real_smoke_failure_remains_a_command_failure() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let original = contract("r0");
         materialize(root.path(), "r0", &original);
         let plan = step(vec!["node smoke-check.js".into()]);
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn issue439_final_event_identifies_weak_contract_commands() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         write(root.path(), "app.js", "console.log('ok');\n");
         let mut config = config(root.path());
         config.profile = "generic".into();
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn issue439_retained_hook_final_verifier_checks_the_exact_source_path() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let original = contract("s1");
         materialize(root.path(), "s1", &original);
         let command = original

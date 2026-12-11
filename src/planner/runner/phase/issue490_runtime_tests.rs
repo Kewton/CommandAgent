@@ -32,7 +32,7 @@ fn issue490_runtime_metadata_precheck_pass_fail_missing() {
     let reader = &first.steps[0];
     assert_eq!(proposed.steps[0], *reader);
     assert_eq!(proposed.steps[5].verify, reader.verify);
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(FIXTURE)

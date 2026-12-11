@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::planner::plan_yaml_extract::extract_yaml;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UltraPlan {
     pub goal: String,
@@ -115,17 +117,6 @@ pub fn parse_ultra_plan(text: &str) -> anyhow::Result<UltraPlan> {
     })
 }
 
-fn extract_yaml(text: &str) -> &str {
-    if let Some(start) = text.find("```") {
-        let after = &text[start + 3..];
-        let after = after.strip_prefix("yaml").unwrap_or(after);
-        if let Some(end) = after.find("```") {
-            return &after[..end];
-        }
-    }
-    text
-}
-
 fn unquote(value: &str) -> String {
     let value = value.trim();
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
@@ -180,5 +171,108 @@ mod tests {
         let plan = UltraPlan::deterministic("goal", "nextjs", "default", "create");
         let text = format!("```yaml\n{}\n```", render_ultra_plan(&plan));
         assert_eq!(parse_ultra_plan(&text).unwrap(), plan);
+    }
+
+    #[test]
+    fn fenced_goal_and_prompt_round_trip() {
+        let fenced = "Fix the failure:\r\n```python\r\nprint('hello')\r\n```\r\nand:\r\n```\r\nsecond\r\n```";
+        let plan = UltraPlan {
+            goal: fenced.to_string(),
+            profile: "generic".to_string(),
+            style: "default".to_string(),
+            intent: "recover".to_string(),
+            phases: vec![UltraPhase {
+                id: "repair-failure".to_string(),
+                prompt: format!("Repair:\r\n```\r\n{fenced}\r\n```"),
+            }],
+        };
+        assert_eq!(parse_ultra_plan(&render_ultra_plan(&plan)).unwrap(), plan);
+    }
+
+    #[test]
+    fn host_rendered_recovery_header_with_fenced_original_goal_round_trips() {
+        let plan = UltraPlan::deterministic("goal", "generic", "default", "recover");
+        let rendered = format!(
+            "# Recovery diff summary\n# anvil-recovery-ultra-plan\nrecovery_schema_version: \"1\"\nrecovery_original_goal: {}\n{}",
+            quote_yaml_string("Original:\r\n```\r\ncode\r\n```"),
+            render_ultra_plan(&plan)
+        );
+        assert_eq!(parse_ultra_plan(&rendered).unwrap(), plan);
+    }
+
+    #[test]
+    fn fenced_wrapper_with_block_scalar_fences_still_parses() {
+        let text = "Here is the plan:\n```yaml\n# comment\ngoal: \"goal\"\nprofile: \"generic\"\nstyle: \"default\"\nintent: \"create\"\nnotes: |\n  ```\n  nested fence\n  ```\nphases:\n  - id: \"verify\"\n    prompt: \"run checks\"\n```\nDone.\n";
+        let plan = UltraPlan {
+            goal: "goal".to_string(),
+            profile: "generic".to_string(),
+            style: "default".to_string(),
+            intent: "create".to_string(),
+            phases: vec![UltraPhase {
+                id: "verify".to_string(),
+                prompt: "run checks".to_string(),
+            }],
+        };
+        assert_eq!(parse_ultra_plan(text).unwrap(), plan);
+    }
+
+    #[test]
+    fn fenced_wrapper_with_fenced_goal_round_trips() {
+        let plan = UltraPlan {
+            goal: "x:\r\n```yaml\r\n```".to_string(),
+            ..UltraPlan::deterministic("goal", "generic", "default", "create")
+        };
+        let text = format!("```yaml\n{}\n```", render_ultra_plan(&plan));
+        assert_eq!(parse_ultra_plan(&text).unwrap(), plan);
+    }
+
+    #[test]
+    fn unclosed_fence_and_empty_replies_keep_the_missing_goal_contract() {
+        let plan = UltraPlan::deterministic("goal", "generic", "default", "create");
+        let unclosed = format!("```yaml\n{}", render_ultra_plan(&plan));
+        assert_eq!(parse_ultra_plan(&unclosed).unwrap(), plan);
+        assert!(parse_ultra_plan("").is_err());
+        assert!(parse_ultra_plan("   \n").is_err());
+    }
+
+    #[test]
+    fn fence_atom_goals_round_trip_deterministically() {
+        let atoms = [
+            "```",
+            "```yaml",
+            ":",
+            "\"",
+            "'",
+            "#",
+            "\r\n",
+            "\n",
+            "日本語",
+            "goal:",
+        ];
+        let mut cases = 0;
+        for first in atoms {
+            for second in atoms {
+                for third in atoms {
+                    let goal = format!("{first}{second}{third}");
+                    let plan = UltraPlan {
+                        goal: goal.clone(),
+                        profile: "generic".to_string(),
+                        style: "default".to_string(),
+                        intent: "recover".to_string(),
+                        phases: vec![UltraPhase {
+                            id: "repair".to_string(),
+                            prompt: format!("Repair {goal}"),
+                        }],
+                    };
+                    assert_eq!(
+                        parse_ultra_plan(&render_ultra_plan(&plan)).unwrap(),
+                        plan,
+                        "goal {goal:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, atoms.len() * atoms.len() * atoms.len());
     }
 }

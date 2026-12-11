@@ -26,7 +26,22 @@ pub fn run(root: &Path, pattern: &str, policy: WorkspacePolicy) -> anyhow::Resul
             excluded += 1;
             continue;
         }
-        if path == root || should_skip_path(root, path, policy) || path.is_dir() {
+        if path == root || should_skip_path(root, path, policy) {
+            continue;
+        }
+        // Issue #1332: an ordinary-named file link was listed even when it
+        // resolved to hidden metadata. Resolve it and apply the same policy to
+        // the resolved path; a link that cannot be resolved is skipped. The
+        // walker's own entry type decides whether to look.
+        let symlink_or_unknown = match entry.file_type() {
+            Some(kind) => kind.is_symlink(),
+            None => true,
+        };
+        if symlink_or_unknown && super::symlink_walk_guard::resolved_hidden_skip(root, path, policy)
+        {
+            continue;
+        }
+        if path.is_dir() {
             continue;
         }
         let rel = path.strip_prefix(root).unwrap_or(path);

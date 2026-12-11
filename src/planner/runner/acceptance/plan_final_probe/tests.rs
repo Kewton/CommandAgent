@@ -41,7 +41,7 @@ impl ChatClient for NoChatClient {
 
 #[test]
 fn python_cli_src_package_plan_run_binds_full_probe_to_terminal_summaries() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     write_src_cli_fixture(dir.path(), passing_src_cli());
     let cfg = cli_config(dir.path());
     let mut client = NoChatClient;
@@ -121,7 +121,7 @@ fn python_cli_src_package_plan_run_binds_full_probe_to_terminal_summaries() {
 
 #[test]
 fn python_cli_plan_run_failed_probe_cannot_earn_full_assurance() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     write_cli_fixture(dir.path(), "print('value=7')\n");
     let cfg = cli_config(dir.path());
     let mut client = NoChatClient;

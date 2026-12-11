@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::planner::plan_yaml_extract::extract_yaml;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepPlan {
     pub goal: String,
@@ -582,17 +584,6 @@ fn normalize_legacy_step(mut step: PlanStep) -> PlanStep {
     step
 }
 
-fn extract_yaml(text: &str) -> &str {
-    if let Some(start) = text.find("```") {
-        let after = &text[start + 3..];
-        let after = after.strip_prefix("yaml").unwrap_or(after);
-        if let Some(end) = after.find("```") {
-            return &after[..end];
-        }
-    }
-    text
-}
-
 fn unquote(value: &str) -> String {
     let value = value.trim();
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
@@ -615,6 +606,17 @@ mod tests {
             .push("package.json".to_string());
         let parsed = parse_step_plan(&render_step_plan(&plan)).unwrap();
         assert_eq!(parsed, plan);
+    }
+
+    #[test]
+    fn yaml_round_trip_preserves_fenced_instruction() {
+        let mut plan = StepPlan::single("fix the failure");
+        plan.steps[0].kind = "implement".to_string();
+        plan.steps[0].instruction =
+            "Repair:\r\n```python\r\nprint('x')\r\n```\r\nand:\r\n```\r\ndone\r\n```".to_string();
+        plan.steps[0].expected_paths = vec!["src/lib.rs".to_string()];
+        plan.steps[0].verify = vec!["cargo test".to_string()];
+        assert_eq!(parse_step_plan(&render_step_plan(&plan)).unwrap(), plan);
     }
 
     #[test]
