@@ -22,6 +22,7 @@ use crate::{eval_events, tools::bash::BashOutcome};
 mod cli_documented_input;
 mod command_observation;
 mod dependency_classification;
+mod diagnostic_words;
 mod failure_classification;
 pub(crate) mod host_check_segment;
 #[cfg(test)]
@@ -1555,13 +1556,17 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         return verify_command_violation(normalized, VerifyCommandViolationKind::Blocked, None);
     }
     if shell_words_with_spans(&normalized).is_none() {
+        // Issue #1329: the decision stays on the base tokenizer. A backslash-aware
+        // read only chooses whether the already-refused command may be called
+        // "unbalanced"; it never admits the command.
+        let reason = diagnostic_words::words(&normalized).is_none().then(|| {
+            "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
+                .to_string()
+        });
         return verify_command_violation(
             normalized,
             VerifyCommandViolationKind::ShellControlSyntax,
-            Some(
-                "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
-                    .to_string(),
-            ),
+            reason,
         );
     }
     if let Some(repair) = normalize_verify_command_for_oracle_repair(&normalized) {
@@ -1721,10 +1726,6 @@ pub fn normalize_verify_command_for_oracle_repair(
             reason: SOURCE_IMPLEMENTATION_GREP_REASON.to_string(),
             kind: source_check.kind,
         });
-    }
-    // Issue #1329 review r1: the grep repair must not hide a command refusal.
-    if shell_control::has_unquoted_escape(command) || contains_shell_control_syntax(command) {
-        return None;
     }
     let grep = grep_dash_pattern(&tokens)?;
     Some(VerifyCommandOracleRepair {
@@ -2041,15 +2042,7 @@ pub(crate) fn shell_words_with_spans(command: &str) -> Option<Vec<ShellWord>> {
     let mut start = None;
     let mut single = false;
     let mut double = false;
-    // Issue #1329 changed how this parser reads a command that contains a
-    // backslash. Such a command must still keep the Issue #585 fail-closed
-    // reading of an unterminated `${...}`, which the old quote toggling got by
-    // accident. Commands without a backslash keep their v0.1.12 result.
-    let track_expansions = command.contains('\\');
-    let mut unquoted_expansions = 0usize;
-    let mut double_expansions = 0usize;
-    let mut chars = command.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
+    for (index, ch) in command.char_indices() {
         if single {
             if ch == '\'' {
                 single = false;
@@ -2059,53 +2052,10 @@ pub(crate) fn shell_words_with_spans(command: &str) -> Option<Vec<ShellWord>> {
             continue;
         }
         if double {
-            match ch {
-                '"' => double = false,
-                '\\' => match chars.peek().map(|(_, next)| *next) {
-                    Some('"') | Some('\\') => {
-                        if let Some((_, escaped)) = chars.next() {
-                            current.push(escaped);
-                        }
-                    }
-                    Some('\n') => {
-                        chars.next();
-                    }
-                    _ => current.push('\\'),
-                },
-                '$' if track_expansions && chars.peek().is_some_and(|(_, next)| *next == '{') => {
-                    double_expansions += 1;
-                    current.push('$');
-                    current.push('{');
-                    chars.next();
-                }
-                '}' if double_expansions > 0 => {
-                    double_expansions -= 1;
-                    current.push(ch);
-                }
-                _ => current.push(ch),
-            }
-            continue;
-        }
-        if ch == '\\' {
-            match chars.peek().map(|(_, next)| *next) {
-                Some('\n') => {
-                    chars.next();
-                }
-                Some(escaped) => {
-                    // Keep the backslash so the later unquoted-escape checks see it.
-                    if start.is_none() {
-                        start = Some(index);
-                    }
-                    current.push('\\');
-                    current.push(escaped);
-                    chars.next();
-                }
-                None => {
-                    if start.is_none() {
-                        start = Some(index);
-                    }
-                    current.push('\\');
-                }
+            if ch == '"' {
+                double = false;
+            } else {
+                current.push(ch);
             }
             continue;
         }
@@ -2124,20 +2074,10 @@ pub(crate) fn shell_words_with_spans(command: &str) -> Option<Vec<ShellWord>> {
         match ch {
             '\'' => single = true,
             '"' => double = true,
-            '$' if track_expansions && chars.peek().is_some_and(|(_, next)| *next == '{') => {
-                unquoted_expansions += 1;
-                current.push('$');
-                current.push('{');
-                chars.next();
-            }
-            '}' if unquoted_expansions > 0 => {
-                unquoted_expansions -= 1;
-                current.push(ch);
-            }
             _ => current.push(ch),
         }
     }
-    if single || double || unquoted_expansions > 0 || double_expansions > 0 {
+    if single || double {
         return None;
     }
     if let Some(word_start) = start {

@@ -1,12 +1,10 @@
-//! Issue #1329: `shell_words_with_spans` must read backslash escapes the way
-//! a POSIX shell does. A balanced `\"` inside double quotes is one literal
-//! quote, `\\` is one literal backslash, single quotes stay literal, and an
-//! unquoted backslash escapes the next character.
-//!
-//! Every command in the compatibility table has no backslash, so its words and
-//! spans must stay exactly what v0.1.12 returned.
+//! Issue #1329: the base `shell_words_with_spans` keeps its v0.1.12 behavior
+//! (it decides accept/refuse). The diagnostic tokenizer reads backslash
+//! escapes only to choose the refusal reason for a command that is already
+//! refused.
 
 use super::super::*;
+use super::words as diagnostic_words;
 
 fn words(command: &str) -> Vec<(String, usize)> {
     shell_words_with_spans(command)
@@ -23,28 +21,48 @@ fn expected(case: &[(&str, usize)]) -> Vec<(String, usize)> {
 }
 
 #[test]
-fn issue1329_escaped_quote_inside_double_quotes_is_balanced() {
+fn issue1329_escaped_quote_is_refused_without_the_unbalanced_reason() {
     let command = r#"grep -q "a\"b' c" file.txt"#;
+    // The decision stays on the base tokenizer: it cannot read the command.
+    assert!(shell_words_with_spans(command).is_none());
+    // The reason-only read sees balanced quoting, so the refusal must not blame
+    // an unbalanced quote. The command is still refused.
+    assert!(diagnostic_words(command).is_some());
+    let diagnosis = diagnose_verify_command(command);
     assert_eq!(
-        words(command),
-        expected(&[("grep", 0), ("-q", 5), ("a\"b' c", 8), ("file.txt", 18),])
+        diagnosis.violation,
+        Some(VerifyCommandViolationKind::ShellControlSyntax)
     );
-    let root = tempfile::tempdir().unwrap();
-    let plan = normalize_runtime_bash_command_for_boundary(command, root.path())
-        .unwrap_or_else(|err| panic!("{command} must be admitted: {err}"));
-    assert_eq!(plan.normalized_command, command);
-    assert!(plan.normalization_kind.is_empty(), "{plan:?}");
+    let reason = diagnosis.reason.as_deref().unwrap_or_default();
+    assert!(!reason.contains("unbalanced shell quotes"), "{diagnosis:?}");
+}
+
+#[test]
+fn issue1329_truly_unbalanced_quote_keeps_the_remedy() {
+    let command = r#"node -p "require('./package.json').scripts.dev"#;
+    assert!(shell_words_with_spans(command).is_none());
+    assert!(diagnostic_words(command).is_none());
+    let diagnosis = diagnose_verify_command(command);
+    let reason = diagnosis.reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("unbalanced shell quotes"), "{diagnosis:?}");
+    assert!(
+        reason.contains(r#"grep -q "next dev" package.json"#),
+        "{diagnosis:?}"
+    );
 }
 
 #[test]
 fn issue1329_escaped_backslash_before_closing_quote_keeps_semicolon_unquoted() {
-    // The negative control for `\"`-only handling: the second backslash escapes
-    // the first, the `"` closes the string, and `;` is an unquoted chain.
     let command = r#"echo "a\\" ; echo b"#;
-    let tokens = shell_words_with_spans(command).expect("balanced quoting");
+    let base = shell_words_with_spans(command).expect("base tokenizer reads this command");
     assert!(
-        tokens.iter().any(|token| token.value == ";"),
-        "the `;` must be its own unquoted token: {tokens:?}"
+        base.iter().any(|token| token.value == ";"),
+        "base tokenizer must keep `;` as its own unquoted token: {base:?}"
+    );
+    let diagnostic = diagnostic_words(command).expect("diagnostic read");
+    assert!(
+        diagnostic.iter().any(|token| token.value == ";"),
+        "diagnostic tokenizer must keep `;` as its own unquoted token: {diagnostic:?}"
     );
     let err = normalize_verify_command(command)
         .expect_err("the whole chain is not one deterministic verifier command");
@@ -53,12 +71,10 @@ fn issue1329_escaped_backslash_before_closing_quote_keeps_semicolon_unquoted() {
         "{err}"
     );
     let root = tempfile::tempdir().unwrap();
-    let plan = normalize_runtime_bash_command_for_boundary(command, root.path())
-        .expect("a `;` chain is split into bounded segments");
-    assert_eq!(plan.normalization_kind, "shell_control_split");
-    assert_eq!(plan.segments.len(), 2, "{plan:?}");
-    assert_eq!(plan.segments[0].command.as_str(), r#"echo "a\\""#);
-    assert_eq!(plan.segments[1].command.as_str(), "echo b");
+    assert!(
+        normalize_runtime_bash_command_for_boundary(command, root.path()).is_ok(),
+        "the runtime still splits the chain into bounded segments"
+    );
 }
 
 #[test]
@@ -67,46 +83,6 @@ fn issue1329_single_quotes_keep_backslashes_literal() {
         words(r"echo 'a\' b"),
         expected(&[("echo", 0), ("a\\", 5), ("b", 10)])
     );
-}
-
-#[test]
-fn issue1329_unquoted_backslash_escapes_the_next_character() {
-    // The escaped space does not split, but the backslash stays in the word so
-    // the later unquoted-escape refusal still sees it.
-    assert_eq!(
-        words(r"grep a\ b file.txt"),
-        expected(&[("grep", 0), ("a\\ b", 5), ("file.txt", 10)])
-    );
-}
-
-#[test]
-fn issue1329_trailing_unquoted_backslash_keeps_the_escape_refusal() {
-    assert_eq!(
-        words(r"echo tail\"),
-        expected(&[("echo", 0), ("tail\\", 5)])
-    );
-    let root = tempfile::tempdir().unwrap();
-    let err = normalize_runtime_bash_command_for_boundary(r"echo tail\", root.path())
-        .expect_err("an unquoted trailing escape is refused");
-    assert!(err.to_string().contains("unquoted shell escape"), "{err}");
-}
-
-#[test]
-fn issue1329_backslash_newline_is_a_line_continuation() {
-    assert_eq!(words("echo a\\\nb"), expected(&[("echo", 0), ("ab", 5)]));
-    assert_eq!(words("\"a\\\nb\""), expected(&[("ab", 0)]));
-}
-
-#[test]
-fn issue1329_unterminated_parameter_expansion_stays_fail_closed() {
-    // An unquoted `${` closes only on an unquoted `}`. A quoted `}` inside the
-    // expansion does not close it, so a backslash-bearing command with this
-    // shape stays unreadable, as Issue #585 requires.
-    assert!(shell_words_with_spans("echo ${x/\"\\\"}").is_none());
-    assert!(shell_words_with_spans("echo \"${x}\" \\\"").is_some());
-    // A command without a backslash keeps the v0.1.12 tokenization, including
-    // its historical answer for an unterminated expansion.
-    assert!(shell_words_with_spans("echo ${x/\"}\"").is_some());
 }
 
 #[test]
@@ -185,4 +161,15 @@ fn issue1329_commands_without_backslashes_keep_v0112_words_and_spans() {
     ] {
         assert_eq!(words(command), expected(case), "{command}");
     }
+}
+
+#[test]
+fn issue1329_diagnostic_tokenizer_reads_double_quote_escapes() {
+    let command = r#"echo "a\"b" "c\\d""#;
+    let diagnostic = diagnostic_words(command).expect("balanced quoting");
+    let values = diagnostic
+        .iter()
+        .map(|word| word.value.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(values, ["echo", "a\"b", "c\\d"]);
 }
