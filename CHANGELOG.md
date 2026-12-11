@@ -51,6 +51,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `terminal_report` summary it does not own, so the existing-body masking test
   is deterministic under parallel load. No timeout, retry, case, assertion, or
   guardrail baseline changed. (#1197)
+- Contributor tooling: `docs/dev/perf-notes.md` records the build- and
+  test-stage memory measurements for the `test-all-targets` verify gate under
+  the 12,288 MB process-tree cap, including the worst-case peaks, the processes
+  at the peak, and ranked headroom proposals. The cap, gates, tests, and
+  assertions are unchanged. (#1294)
 
 ## [0.1.14] - 2026-12-11
 
