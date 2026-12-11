@@ -1250,3 +1250,249 @@ restored byte-for-byte (SHA-256
 `b34c91ec92005c2adb0e0d8907177c535f5c946c56353a5657363f3dc23cee42`, identical
 before and after) and `git status --porcelain src/lib.rs` is empty. No probe
 change was committed.
+
+## Build and Test Memory Headroom (Issue #1294, measured 2026-12-11/12)
+
+### Scope and method
+
+This study measures the build stage and the test stage of the
+`test-all-targets` verify gate separately, on a pinned head, and records the
+headroom against the maintainers' 12,288 MB process-tree RSS limit. The limit,
+every gate, every test and every assertion are unchanged.
+
+- Pinned heads: baseline `b9b52b50` (one reference repetition), M1 `9f723e49`
+  (3 repetitions), M2 `e2e3ccb8` (3 repetitions).
+- Method: a disposable clone checked out at the pinned head. One parent-side
+  sampler polls the measured command's whole process tree every 0.5 s and sums
+  resident set size. The measured command runs under the heavy-lock wrapper
+  (process-tree cap 12,288 MB, never raised or bypassed).
+- Settings: `build.jobs = 8` (default), incremental off, `-D warnings`, no
+  compiler wrapper. Host: 28 cores.
+- Cache state: every row in the matrix tables is `cold`, meaning the target
+  directory was removed before the step.
+- Build step: `cargo nextest run --all-targets --no-run`.
+- Test step: `cargo nextest run --all-targets --profile ci --no-fail-fast`
+  with the default test threads.
+- Repetitions: 3 for M1 and M2 unless a row says otherwise. The additional
+  arms are one repetition each and are marked as such.
+- Each row's peak is the maximum summed RSS of the sampled tree in MB; `t` is
+  the seconds from the start of the step, `n` the process count at the peak,
+  and load is the 1/5/15-minute load average at the start of the step. A row
+  whose start load5 is 14 or higher is invalid for timing and stays in the
+  table marked `invalid`.
+- Reference run: baseline `b9b52b50`, one repetition, 1-minute load about 22
+  during the run: build 75.2 s / 8,837 MB (rustc 4,388 MB plus linker
+  processes); test 189 s / 10,230 MB at t about 75 s, 216 processes, mostly
+  `node` / `next build`.
+
+### Results
+
+#### M1 (head `9f723e49`, cold, 3 repetitions)
+
+Command: `cargo nextest run --all-targets --no-run` (build) and
+`cargo nextest run --all-targets --profile ci --no-fail-fast` (test), default
+test threads, `build.jobs = 8`.
+
+| step | wall s | peak MB | t s | n | top process at peak (MB) | start load 1/5/15 | valid for timing (start load5 < 14) |
+| --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| rep1 build | 66.7 | 6218 | 46.4 | 25 | rustc:commandagent 3977 | 14.97 / 9.76 / 9.02 | yes |
+| rep1 test | 268.2 | 9985 | 166.2 | 219 | node 310 | 17.21 / 11.72 / 9.83 | yes |
+| rep2 build | 71.5 | 7131 | 47.8 | 22 | rustc:commandagent 3988 | 28.36 / 22.97 / 15.37 | invalid (kept) |
+| rep2 test | 197.5 | 9964 | 105.4 | 220 | node 345 | 23.29 / 22.70 / 15.88 | invalid (kept) |
+| rep3 build | 70.9 | 6725 | 47.3 | 22 | rustc:commandagent 4112 | 18.62 / 23.73 / 17.93 | invalid (kept) |
+| rep3 test | 187.3 | 12588 | 74.4 | 274 | node 294 | 14.59 / 21.36 / 17.52 | invalid (kept) |
+
+Worst-case peaks across the repetitions: build 7,131 MB (rep2) and test
+12,588 MB (rep3). The test value is the sampler's summed process-tree RSS; it
+is the one observation that exceeded the 12,288 MB figure. The sampler's step
+summary records that this step kept running to its wall end (187.3 s) after
+the peak at t = 74.4 s and exited 0 under `--no-fail-fast`, so the heavy-lock
+wrapper did not stop it. M1's nextest `Summary` text was not kept, so "all
+tests passed" is not available for M1; the recorded basis is the exit code 0
+of that `--no-fail-fast` step. That repetition is invalid for timing and is
+kept only as an observed sampler sum.
+
+M1's nextest `Summary` values were not kept from the logs. The step wall times
+above include process start-up, and an external load (peak 1-minute load about
+30) overlapped M1 rep1.
+
+#### M2 (head `e2e3ccb8`, cold, 3 repetitions)
+
+The command, settings, cache state and repetition count are the same as M1.
+
+| step | wall s | peak MB | t s | n | top process at peak (MB) | start load 1/5/15 | valid for timing (start load5 < 14) |
+| --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| rep1 build | 100.7 | 9141 | 66.6 | 26 | rustc:commandagent 4464 | 15.51 / 13.39 / 13.37 | yes |
+| rep1 test | 256.4 | 6921 | 43.8 | 24 | rustc:commandagent 3778 | 22.95 / 16.55 / 14.60 | invalid (kept) |
+| rep2 build | 94.9 | 8881 | 70.5 | 26 | rustc:commandagent 4400 | 24.04 / 20.19 / 18.85 | invalid (kept) |
+| rep2 test | 194.6 | 2246 | 137.1 | 34 | npm 807 | 27.48 / 22.40 / 19.84 | invalid (kept) |
+| rep3 build | 77.1 | 6737 | 46.2 | 24 | rustc:commandagent 3302 | 34.28 / 32.12 / 24.68 | invalid (kept) |
+| rep3 test | 196.3 | 2988 | 150.5 | 64 | node 197 | 30.69 / 31.54 / 25.12 | invalid (kept) |
+
+Worst-case peaks across the repetitions: build 9,141 MB (rep1) and test
+2,988 MB (rep3). M2 rep1 test began with a 58 s recompile of the library crate
+(a first-step artifact), so its sampled peak (6,921 MB, rustc) is a compile
+peak; the test-execution-only peak of that step was 2,710 MB, the maximum over
+the 30-second window after the compile. The M2 nextest `Summary` times were
+185.1 / 193.0 / 193.6 s with 8,248 tests each, all passed.
+
+The load5 gate could not be met for M2 reps 2 and 3 because an unrelated
+virtual-machine process outside the repository kept the host busy for more than
+40 minutes; those repetitions were run anyway, are invalid for timing and are
+listed as such. Their memory peaks are still reported as observed worst cases,
+but their times are not used as timing verdicts.
+
+#### Additional arms (head `9f723e49`, one repetition each)
+
+| arm | command change | wall s | peak MB | note |
+| --- | --- | ---: | ---: | --- |
+| T1 alone (pre-built, one run) | one nextest run of the single T1 test (it ran a real `next build`) | 18.8 | 2385 | peak at t=16.0 s, top: node 132 MB |
+| T1 x2 concurrently | two concurrent runs of that test | 20.2 | 5672 | peak at t=10.4 s, top: node 143 MB |
+| T1 x4 concurrently | four concurrent runs | 26.3 | 10783 | peak at t=15.3 s, top: node 226 MB |
+| cold build, jobs 4 | `CARGO_BUILD_JOBS=4` | 85.1 | 6216 | peak at t=66.7 s, top: rustc:commandagent 4498 MB |
+| cold build, jobs 2 | `CARGO_BUILD_JOBS=2` | 146.8 | 7088 | peak at t=74.0 s, top: rustc:commandagent 4393 MB |
+| test step, threads 8 | `--test-threads 8` (after the jobs-4 build) | 324.7 | 5330 | peak at t=109.9 s, top: npm 857 MB |
+| test step, threads 4 | `--test-threads 4` (after the jobs-2 build) | 546.5 | 3697 | peak at t=219.2 s, top: node 373 MB |
+
+`T1` here is
+`planner::runner::tests::ultra_plan_flow_tests::moved::ultra_final_acceptance_failure_runs_bounded_repair`
+before it was changed to a shim. The build arms are `cold`; each thread arm
+ran on the target directory left by the preceding build. Each arm is one
+repetition, not three; the build arms and the thread arms were not repeated,
+so they are indicative only and their times are reference values, not timing
+verdicts. The thread arms ran on `9f723e49` before the shim change and
+describe the old peak.
+
+#### Per-test times from the nextest junit inside a full run
+
+Seconds; inflated by whole-suite contention.
+
+| test | M1 rep1 | M2 rep1 / rep2 / rep3 |
+| --- | ---: | --- |
+| T1 ultra_final_acceptance_failure_runs_bounded_repair | 76.6 | 2.8 / 3.4 / 3.1 |
+| T2 final_phase_profile_dependency_repair_runs_in_final_acceptance | 70.2 | 1.8 / 2.1 / 2.0 |
+| T3 ultra_final_acceptance_repair_failure_saves_recovery_handoff | 67.9 | 2.0 / 2.4 / 2.3 |
+| T4 ultra_plan_final_profile_failure_runs_repair | 67.0 | 1.5 / 1.8 / 1.8 |
+| replay each_undocumented_or_still_refused_shape_sends_no_replay | 20.1 | 19.6 / 18.5 / 19.1 |
+| real_nextjs_final_acceptance (new) | not present | 25.2 / 26.3 / 27.8 |
+
+Case counts in the junit reports: M1 rep1 8,315; M2 8,316 (one new test). The
+sum of the per-test times is 4,044 s for M1 rep1 and 3,808 / 4,018 / 4,038 s
+for M2 reps 1/2/3. T1-T4 assertions are 56 before and after (15 / 9 / 27 / 5),
+and replay rows are 24 before and after. Single-test runs (alone, median of
+three, before -> after): replay 78.3 -> 2.66 s; `protection_coverage_audit`
+binary 27.4 -> 13.57 s; `corpus_regression` binary 20.8 -> 3.18 s;
+`profile_tool_commit` binary 71.5 -> 7.62 s.
+
+#### CI (job `CommandAgent Test and Guardrails`, Linux, nextest)
+
+The same job before and after the change:
+
+| run | head | Summary | slow (> 30 s) |
+| --- | --- | --- | --- |
+| 48725570327 (pull_request) | `b9b52b50` | 511.3 s, 8,149 tests | 10: T1, T2, T3, T4, replay, `corpus_regression`, `profile_tool_commit` (`every_entry_refuses...`), 3 `protection_coverage_audit` tests |
+| 48806151912 (push to develop) | `7b02ead6` | 502.2 s, 8,174 tests | 3: `streaming read_sse_with_done...` (38.2 s), `memoized_audit_matches_unmemoized...` (34.2 s), `real_nextjs_final_acceptance` (36.6 s) |
+
+The CI total changed by about -9 s (-1.8 %).
+
+### Attribution
+
+- Test stage: the peak is the concurrent `next build` of T1-T4, not one large
+  process. Running T1 alone, two at a time and four at a time produced
+  2,385 / 5,672 / 10,783 MB, while the top single process stayed at
+  132 / 143 / 226 MB (`node`); the aggregate of many `node` / `next` children
+  is what reaches the limit. The `structured_budget` test does not appear
+  among the top processes at the peak.
+- Build stage: the peak is `rustc` (about 4.4 GB, up to 4,464 MB in the M2
+  rows) overlapping with linker (`ld`) processes, as the baseline note records
+  for its 4,388 MB rustc plus linker peak.
+
+### What changed since (#1258)
+
+The four slow runner tests T1-T4 were replaced by a passing shim, and one real
+end-to-end test (`real_nextjs_final_acceptance`) keeps the real install and
+build coverage. The test-stage peak moved from 9,964-12,588 MB in M1 to
+2,246-2,988 MB in M2. The full-run wall time stayed near 190 s (M2 nextest
+`Summary` 185.1 / 193.0 / 193.6 s versus the baseline's 189 s; all three M2
+test rows are timing-invalid by the load gate, so these are observed values,
+not a timing verdict), and CI moved from 511.3 s to 502.2 s. The T1-T4 junit
+times moved from 67-77 s to 1.5-3.4 s.
+
+As an observation, not a measured cause and not a timing verdict: the
+full-run wall time appears to follow the total CPU work of all tests rather
+than the longest single test. No full-run wall comparison in this study is
+timing-valid: the M2 rep1 test step started at load5 16.55 and began with a
+58 s recompile, the other M2 test rows are load-invalid too, and M1 rep1
+overlapped an external load of about 30. The per-test sum fell by only about
+6 % between M1 rep1 and M2 rep1 while the wall stayed near 190 s, but this was
+not isolated by a controlled experiment.
+
+### Headroom proposals (ranked)
+
+1. **Keep the four slow runner tests as shims with one real end-to-end test
+   (done in #1258).** Measured: test-stage worst 2,988 MB after the change
+   versus 12,588 MB before; nextest `Summary` 185.1-193.6 s versus the 189 s
+   baseline (observed; the M2 rows are timing-invalid); CI 511.3 -> 502.2 s.
+   Non-weakening check: T1-T4 assertions are 56 before and after, replay rows
+   are 24 before and after, `real_nextjs_final_acceptance` asserts that the
+   install and build pass, and no gate, test or assertion was removed, skipped
+   or weakened.
+2. **Keep the current settings (cap, build jobs, test threads).** Measured:
+   the build-stage worst case of 9,141 MB (M2 rep1) is about 74 % of the
+   12,288 MB cap, and the test-stage worst case of 2,988 MB is about 24 %; no
+   wall-clock or configuration change is proposed. Non-weakening check: no
+   gate, test, assertion, `-D warnings` flag or `retries = 0` policy changes.
+3. **Lower `--test-threads`.** Single arms on the old head `9f723e49`:
+   8 -> 5,330 MB / 324.7 s; 4 -> 3,697 MB / 546.5 s. The default-arm walls in
+   the same tables are 187-198 s at about 10-12.6 GB peak; those default rows
+   are reference values only, invalid for timing by the load gate. Against the
+   fastest observed default wall (187.3 s, the invalid M1 rep3 row with start
+   load5 21.36), the lower-thread arms cost about 1.7-2.9x; against the
+   timing-valid M1 rep1 (268.2 s, which overlapped an external load of about
+   30) they cost about 1.2-2.0x (324.7 / 268.2 and 546.5 / 268.2). The peak
+   falls, but the time grows, so this is not recommended now that the peak is
+   far from the cap. Non-weakening check: coverage is unchanged, and no cap,
+   gate, test or assertion changes. These are single-repetition, old-head
+   measurements.
+4. **Lower `CARGO_BUILD_JOBS`.** Single arms on the old head `9f723e49`:
+   `jobs = 4` -> 6,216 MB / 85.1 s; `jobs = 2` -> 7,088 MB / 146.8 s. The M1
+   default arms are 66.7-71.5 s at 6,218-7,131 MB (reference values; the
+   71.5 s and 70.9 s rows are invalid for timing). The build peak stays in the
+   default range (6,216-7,088 MB) and the time only grows, so this is not
+   recommended. Non-weakening check: no cap, gate, test, assertion,
+   `-D warnings` flag or `retries = 0` policy changes. These are
+   single-repetition, old-head measurements.
+5. **Reduce the build-stage peak by separating the single large lib test
+   `rustc` (about 4.4 GB) from the integration-test fan-out, for example by
+   running `cargo test --lib --no-run` first as a two-stage build.** Not
+   measured. The measured build worst case it would have to improve on is
+   9,141 MB; its wall-clock delta is not measured. Non-weakening check: not
+   measured, and no cap, gate, test, assertion or `retries = 0` policy would
+   be weakened.
+6. **Clippy-warmed build, warm no-op, warm touch, `sccache`,
+   `CARGO_PROFILE_DEV_CODEGEN_UNITS`, and nextest test-groups.** Not measured;
+   these are matrix arms this study did not run. Non-weakening check: not
+   measured, and no cap, gate, test or assertion changes.
+
+The 12,288 MB cap is not raised, disabled or bypassed in any proposal, and no
+gate, test, assertion, `-D warnings` flag or `retries = 0` policy is weakened
+by any of them. Proposals 3 and 4 describe measured behavior only; they do not
+propose a change.
+
+### Gaps
+
+- The Issue matrix arms not run this time: clippy-warmed build, warm no-op,
+  warm touch, two-stage `cargo test --lib --no-run` (proposal 5), `sccache`
+  warm, `CARGO_PROFILE_DEV_CODEGEN_UNITS`, and nextest test-groups.
+- The additional arms are single repetitions, so they have no median or
+  spread.
+- Only M1 rep1 (build and test) and the M2 rep1 build met the start-load gate.
+  The other rows are invalid for timing by the start-load gate or the M2 host
+  load; their peaks are kept as observed worst cases, and their times are not
+  used as timing verdicts.
+- M1 nextest `Summary` values were not kept; M1 step walls include process
+  start-up.
+- The `structured_budget` test's isolated peak was measured separately (head
+  `b9b52b50`, one repetition, the ledger tests): wall 9.7 s, peak 88 MB, exit
+  0, so it is not the source of the test-stage peak and is absent from the top
+  processes at the peak.
