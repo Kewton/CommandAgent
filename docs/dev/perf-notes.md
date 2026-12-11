@@ -1304,9 +1304,13 @@ test threads, `build.jobs = 8`.
 
 Worst-case peaks across the repetitions: build 7,131 MB (rep2) and test
 12,588 MB (rep3). The test value is the sampler's summed process-tree RSS; it
-is the one observation that exceeded the 12,288 MB figure, while the
-heavy-lock wrapper did not stop the command and all tests passed. That
-repetition is invalid for timing and is kept only as an observed sampler sum.
+is the one observation that exceeded the 12,288 MB figure. The sampler's step
+summary records that this step kept running to its wall end (187.3 s) after
+the peak at t = 74.4 s and exited 0 under `--no-fail-fast`, so the heavy-lock
+wrapper did not stop it. M1's nextest `Summary` text was not kept, so "all
+tests passed" is not available for M1; the recorded basis is the exit code 0
+of that `--no-fail-fast` step. That repetition is invalid for timing and is
+kept only as an observed sampler sum.
 
 M1's nextest `Summary` values were not kept from the logs. The step wall times
 above include process start-up, and an external load (peak 1-minute load about
@@ -1336,7 +1340,7 @@ The load5 gate could not be met for M2 reps 2 and 3 because an unrelated
 virtual-machine process outside the repository kept the host busy for more than
 40 minutes; those repetitions were run anyway, are invalid for timing and are
 listed as such. Their memory peaks are still reported as observed worst cases,
-but their times are not used.
+but their times are not used as timing verdicts.
 
 #### Additional arms (head `9f723e49`, one repetition each)
 
@@ -1355,8 +1359,9 @@ but their times are not used.
 before it was changed to a shim. The build arms are `cold`; each thread arm
 ran on the target directory left by the preceding build. Each arm is one
 repetition, not three; the build arms and the thread arms were not repeated,
-so they are indicative only. The thread arms ran on `9f723e49` before the shim
-change and describe the old peak.
+so they are indicative only and their times are reference values, not timing
+verdicts. The thread arms ran on `9f723e49` before the shim change and
+describe the old peak.
 
 #### Per-test times from the nextest junit inside a full run
 
@@ -1413,11 +1418,14 @@ test rows are timing-invalid by the load gate, so these are observed values,
 not a timing verdict), and CI moved from 511.3 s to 502.2 s. The T1-T4 junit
 times moved from 67-77 s to 1.5-3.4 s.
 
-As an observation, not a measured cause: the full-run wall time appears to
-follow the total CPU work of all tests rather than the longest single test.
-The one valid-comparison pair dropped the per-test sum by only about 6 % while
-the wall stayed near 190 s, but this was not isolated by a controlled
-experiment.
+As an observation, not a measured cause and not a timing verdict: the
+full-run wall time appears to follow the total CPU work of all tests rather
+than the longest single test. No full-run wall comparison in this study is
+timing-valid: the M2 rep1 test step started at load5 16.55 and began with a
+58 s recompile, the other M2 test rows are load-invalid too, and M1 rep1
+overlapped an external load of about 30. The per-test sum fell by only about
+6 % between M1 rep1 and M2 rep1 while the wall stayed near 190 s, but this was
+not isolated by a controlled experiment.
 
 ### Headroom proposals (ranked)
 
@@ -1430,24 +1438,30 @@ experiment.
    install and build pass, and no gate, test or assertion was removed, skipped
    or weakened.
 2. **Keep the current settings (cap, build jobs, test threads).** Measured:
-   the test-stage worst case of 2,988 MB is about 24 % of the 12,288 MB cap;
-   no wall-clock or configuration change is proposed. Non-weakening check: no
+   the build-stage worst case of 9,141 MB (M2 rep1) is about 74 % of the
+   12,288 MB cap, and the test-stage worst case of 2,988 MB is about 24 %; no
+   wall-clock or configuration change is proposed. Non-weakening check: no
    gate, test, assertion, `-D warnings` flag or `retries = 0` policy changes.
-3. **Lower `--test-threads`.** Single arms on the old head: 8 -> 5,330 MB /
-   324.7 s; 4 -> 3,697 MB / 546.5 s. The default-arm walls in the same tables
-   are 187-198 s at about 10-12.6 GB peak; those default rows are invalid for
-   timing by the load gate, so the lower-thread arms cost about 1.7-2.9x the
-   fastest observed 187.3 s default wall. The peak falls, but the time grows,
-   so this is not recommended now that the peak is far from the cap.
-   Non-weakening check: coverage is unchanged, and no cap, gate, test or
-   assertion changes. These are single-repetition, old-head measurements.
-4. **Lower `CARGO_BUILD_JOBS`.** `jobs = 4` -> 6,216 MB / 85.1 s;
-   `jobs = 2` -> 7,088 MB / 146.8 s. The M1 default arms are 66.7-71.5 s at
-   6,218-7,131 MB (the 71.5 s and 70.9 s rows are invalid for timing). The
-   build peak stays in the default range (6,216-7,088 MB) and the time only
-   grows, so this is not recommended. Non-weakening check: no cap, gate, test,
-   assertion, `-D warnings` flag or `retries = 0` policy changes. These are
-   single-repetition measurements.
+3. **Lower `--test-threads`.** Single arms on the old head `9f723e49`:
+   8 -> 5,330 MB / 324.7 s; 4 -> 3,697 MB / 546.5 s. The default-arm walls in
+   the same tables are 187-198 s at about 10-12.6 GB peak; those default rows
+   are reference values only, invalid for timing by the load gate. Against the
+   fastest observed default wall (187.3 s, the invalid M1 rep3 row with start
+   load5 21.36), the lower-thread arms cost about 1.7-2.9x; against the
+   timing-valid M1 rep1 (268.2 s, which overlapped an external load of about
+   30) they cost about 1.2-2.0x (324.7 / 268.2 and 546.5 / 268.2). The peak
+   falls, but the time grows, so this is not recommended now that the peak is
+   far from the cap. Non-weakening check: coverage is unchanged, and no cap,
+   gate, test or assertion changes. These are single-repetition, old-head
+   measurements.
+4. **Lower `CARGO_BUILD_JOBS`.** Single arms on the old head `9f723e49`:
+   `jobs = 4` -> 6,216 MB / 85.1 s; `jobs = 2` -> 7,088 MB / 146.8 s. The M1
+   default arms are 66.7-71.5 s at 6,218-7,131 MB (reference values; the
+   71.5 s and 70.9 s rows are invalid for timing). The build peak stays in the
+   default range (6,216-7,088 MB) and the time only grows, so this is not
+   recommended. Non-weakening check: no cap, gate, test, assertion,
+   `-D warnings` flag or `retries = 0` policy changes. These are
+   single-repetition, old-head measurements.
 5. **Reduce the build-stage peak by separating the single large lib test
    `rustc` (about 4.4 GB) from the integration-test fan-out, for example by
    running `cargo test --lib --no-run` first as a two-stage build.** Not
@@ -1475,9 +1489,10 @@ propose a change.
 - Only M1 rep1 (build and test) and the M2 rep1 build met the start-load gate.
   The other rows are invalid for timing by the start-load gate or the M2 host
   load; their peaks are kept as observed worst cases, and their times are not
-  used.
+  used as timing verdicts.
 - M1 nextest `Summary` values were not kept; M1 step walls include process
   start-up.
-- The `structured_budget` test's isolated peak is not in the curated data
-  package, so this note states only that it is absent from the top processes
-  at the peak.
+- The `structured_budget` test's isolated peak was measured separately (head
+  `b9b52b50`, one repetition, the ledger tests): wall 9.7 s, peak 88 MB, exit
+  0, so it is not the source of the test-stage peak and is absent from the top
+  processes at the peak.
