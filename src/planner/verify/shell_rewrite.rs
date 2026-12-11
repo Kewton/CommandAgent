@@ -1,5 +1,9 @@
 use super::{NormalizedVerifyCommand, VerifyCommandOracleRepair, VerifyCommandViolationKind};
 
+#[cfg(test)]
+#[path = "shell_words_tests.rs"]
+mod shell_words_tests;
+
 const FALLBACK_ECHO_REASON: &str =
     "fallback_echo_stripped: trailing echo fallback masks the base command exit status";
 const STDERR_SUPPRESSION_REASON: &str = "stderr_suppression_stripped: trailing 2>/dev/null suppresses verifier diagnostics; stderr is captured by the verifier";

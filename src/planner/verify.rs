@@ -28,8 +28,6 @@ pub(crate) mod host_check_segment;
 mod issue832_tests;
 mod shell_control;
 mod shell_rewrite;
-#[cfg(test)]
-mod shell_words_tests;
 
 pub use crate::verification::report::{
     CommandFailure, VerificationReport, VerifierCommandFalseNegative,
@@ -1724,6 +1722,10 @@ pub fn normalize_verify_command_for_oracle_repair(
             kind: source_check.kind,
         });
     }
+    // Issue #1329 review r1: the grep repair must not hide a command refusal.
+    if shell_control::has_unquoted_escape(command) || contains_shell_control_syntax(command) {
+        return None;
+    }
     let grep = grep_dash_pattern(&tokens)?;
     Some(VerifyCommandOracleRepair {
         normalized: insert_grep_separator(command, tokens[grep.pattern_index].start),
@@ -2090,9 +2092,11 @@ pub(crate) fn shell_words_with_spans(command: &str) -> Option<Vec<ShellWord>> {
                     chars.next();
                 }
                 Some(escaped) => {
+                    // Keep the backslash so the later unquoted-escape checks see it.
                     if start.is_none() {
                         start = Some(index);
                     }
+                    current.push('\\');
                     current.push(escaped);
                     chars.next();
                 }
@@ -3408,6 +3412,23 @@ mod tests {
                 .unwrap_or_default()
                 .contains("split multiple checks into separate verify commands"),
             "{pipe:?}"
+        );
+    }
+
+    #[test]
+    fn verify_command_diagnoses_node_print_unbalanced_quote_with_remedy() {
+        let diagnosis =
+            diagnose_verify_command(r#"node -p "require('./package.json').scripts.dev"#);
+
+        assert_eq!(
+            diagnosis.violation,
+            Some(VerifyCommandViolationKind::ShellControlSyntax)
+        );
+        let reason = diagnosis.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("unbalanced shell quotes"), "{diagnosis:?}");
+        assert!(
+            reason.contains(r#"grep -q "next dev" package.json"#),
+            "{diagnosis:?}"
         );
     }
 

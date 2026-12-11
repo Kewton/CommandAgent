@@ -6,7 +6,7 @@
 //! Every command in the compatibility table has no backslash, so its words and
 //! spans must stay exactly what v0.1.12 returned.
 
-use super::*;
+use super::super::*;
 
 fn words(command: &str) -> Vec<(String, usize)> {
     shell_words_with_spans(command)
@@ -71,9 +71,11 @@ fn issue1329_single_quotes_keep_backslashes_literal() {
 
 #[test]
 fn issue1329_unquoted_backslash_escapes_the_next_character() {
+    // The escaped space does not split, but the backslash stays in the word so
+    // the later unquoted-escape refusal still sees it.
     assert_eq!(
         words(r"grep a\ b file.txt"),
-        expected(&[("grep", 0), ("a b", 5), ("file.txt", 10)])
+        expected(&[("grep", 0), ("a\\ b", 5), ("file.txt", 10)])
     );
 }
 
@@ -183,17 +185,4 @@ fn issue1329_commands_without_backslashes_keep_v0112_words_and_spans() {
     ] {
         assert_eq!(words(command), expected(case), "{command}");
     }
-}
-
-#[test]
-fn verify_command_diagnoses_node_print_unbalanced_quote_with_remedy() {
-    let command = r#"node -p "require('./package.json').scripts.dev"#;
-    let err =
-        normalize_verify_command(command).expect_err("an unterminated double quote is refused");
-    let reason = err.to_string();
-    assert!(reason.contains("unbalanced shell quotes"), "{reason}");
-    assert!(
-        reason.contains(r#"grep -q "next dev" package.json"#),
-        "{reason}"
-    );
 }
