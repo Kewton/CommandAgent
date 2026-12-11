@@ -27,6 +27,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entry still runs exactly once, and new completeness tests fail if a shard
   misses or duplicates one. The pinned shell is hashed once per process. No
   assertion, case, time bound, retry, or growth baseline changed. (#1282)
+- Contributor tooling: a new integration test drives the real Next.js final
+  acceptance path end to end (dependency reconciliation with
+  `npm install --ignore-scripts`, then the completion contract's
+  `npm run build`/`next build`) and fails, rather than skips, when `npm`, the
+  registry, or the build is unavailable. With that coverage in place, the four
+  slow runner tests use a passing `npm run build` shim that exits 2 on any
+  other argument, so they keep every assertion and case without spawning npm
+  or Next. (#1258)
 
 ## [0.1.14] - 2026-12-11
 

@@ -1,3 +1,26 @@
+/// Writes `script` at `path` and makes it executable.
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) {
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// A passing `npm run build` shim (every other argument exits 2) plus the
+/// dependency files the Next.js checks require, so no `npm install` is asked of it.
+#[cfg(unix)]
+fn write_passing_next_build_shim(root: &Path) -> &Path {
+    let bin = root.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_executable(&bin.join("npm"), "#!/bin/sh\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"build\" ]; then\n  echo 'fake build ok'\n  exit 0\nfi\necho \"unexpected fake npm args: $*\" >&2\nexit 2\n");
+    write_executable(&bin.join("next"), "#!/bin/sh\nexit 0\n");
+    for package in ["next", "tailwindcss", "postcss", "autoprefixer"] {
+        let dir = root.join("node_modules").join(package);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+    }
+    root
+}
+
 #[cfg(unix)]
 fn write_compile_error_nextjs_workspace(root: &Path, port: u16) -> PathBuf {
     std::fs::create_dir_all(root.join("src/app")).unwrap();
@@ -63,15 +86,8 @@ echo \"unexpected fake npm args: $*\" >&2\n\
 exit 2\n"
     );
     let npm = root.join("node_modules/.bin/npm");
-    std::fs::write(&npm, script).unwrap();
-    let mut permissions = std::fs::metadata(&npm).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&npm, permissions).unwrap();
-    let next_path = root.join("node_modules/.bin/next");
-    std::fs::write(&next_path, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut permissions = std::fs::metadata(&next_path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(next_path, permissions).unwrap();
+    write_executable(&npm, &script);
+    write_executable(&root.join("node_modules/.bin/next"), "#!/bin/sh\nexit 0\n");
     let contract_path = root.join("completion-contract.json");
     std::fs::write(
         &contract_path,
@@ -111,15 +127,8 @@ fi\n\
 echo \"unexpected fake npm args: $*\" >&2\n\
 exit 2\n";
     let npm = root.join("node_modules/.bin/npm");
-    std::fs::write(&npm, script).unwrap();
-    let mut permissions = std::fs::metadata(&npm).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&npm, permissions).unwrap();
-    let next_path = root.join("node_modules/.bin/next");
-    std::fs::write(&next_path, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut permissions = std::fs::metadata(&next_path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(next_path, permissions).unwrap();
+    write_executable(&npm, script);
+    write_executable(&root.join("node_modules/.bin/next"), "#!/bin/sh\nexit 0\n");
 }
 
 fn api_mismatch_step_plan() -> StepPlan {
@@ -356,15 +365,8 @@ exit 2\n",
         page_path.display()
     );
     let npm = root.join("node_modules/.bin/npm");
-    std::fs::write(&npm, script).unwrap();
-    let mut permissions = std::fs::metadata(&npm).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&npm, permissions).unwrap();
-    let next = root.join("node_modules/.bin/next");
-    std::fs::write(&next, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut permissions = std::fs::metadata(&next).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(next, permissions).unwrap();
+    write_executable(&npm, &script);
+    write_executable(&root.join("node_modules/.bin/next"), "#!/bin/sh\nexit 0\n");
 }
 
 fn write_static_build_contract(root: &Path) -> PathBuf {

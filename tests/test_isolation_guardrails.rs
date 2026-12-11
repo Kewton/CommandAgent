@@ -266,7 +266,7 @@ const LIMITS: &[(&str, Rule, usize)] = &[
         2,
     ),
     ("src/planner/runner/tests/support/browser.rs", ExecMode, 4),
-    ("src/planner/runner/tests/support/build.rs", ExecMode, 6),
+    ("src/planner/runner/tests/support/build.rs", ExecMode, 1),
     ("src/planner/verify.rs", ExecMode, 1),
     ("src/planner/verify_command_shape/tests.rs", ExecMode, 2),
     ("src/startup_credentials.rs", Env, 9),
