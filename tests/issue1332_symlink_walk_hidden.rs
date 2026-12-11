@@ -13,21 +13,25 @@
 //!
 //! - a directory or file symlink whose resolved location is hidden
 //!   (`.git`, `.commandagent`, `.anvil`, an untracked build directory) is
-//!   skipped by both walkers;
+//!   skipped by both walkers and by a `Read` directory listing;
 //! - a link that resolves outside the workspace, or cannot be resolved at
 //!   all (a broken link), is skipped (fail-closed);
 //! - an ordinary symlink to ordinary workspace source keeps its behavior:
 //!   `Grep` follows directory and file links, `Glob` lists a file link by name
-//!   and, because it never follows directory links, lists nothing below one.
+//!   and, because it never follows directory links, lists nothing below one,
+//!   and a `Read` listing names a directory link with its trailing `/`.
 //!
 //! Every workspace is a disposable temporary directory; no provider is
 //! reached and no `Bash` tool runs.
 
 use std::path::{Path, PathBuf};
 
+use commandagent::mode::ExecutionMode;
 use commandagent::tools::glob;
 use commandagent::tools::grep;
+use commandagent::tools::registry::{ToolContext, ToolRegistry};
 use commandagent::tools::workspace_policy::WorkspacePolicy;
+use serde_json::json;
 
 const SECRET: &str = "issue1332_hidden_secret_marker";
 const PUBLIC: &str = "issue1332_public_marker";
@@ -54,6 +58,23 @@ fn grep_tool(root: &Path, pattern: &str) -> String {
 
 fn glob_tool(root: &Path, pattern: &str) -> String {
     glob::run(root, pattern, WorkspacePolicy::NormalTask).unwrap()
+}
+
+fn read_tool(root: &Path, path: &str) -> String {
+    let context = ToolContext {
+        root: root.to_path_buf(),
+        mode: ExecutionMode::Act,
+        auto_approve: true,
+        interactive_approval: false,
+        offline: false,
+        workspace_policy: WorkspacePolicy::NormalTask,
+        eval_events_path: None,
+        expected_paths: Vec::new(),
+        protected_paths: Vec::new(),
+    };
+    ToolRegistry::default()
+        .execute("Read", &json!({ "path": path }), &context)
+        .unwrap()
 }
 
 fn write(root: &Path, relative: &str, content: &str) -> PathBuf {
@@ -168,6 +189,38 @@ fn glob_does_not_follow_a_directory_symlink_into_hidden_targets() {
             "{target}: the walk must still list ordinary files: {visible}"
         );
     }
+}
+
+/// Issue #1332 review B1: a `Read` directory listing must resolve a symlink
+/// like the walkers do, or the same input lists names that `Glob` skips. The
+/// five hidden kinds are absent; an ordinary directory link keeps its trailing
+/// slash and an ordinary file is still listed.
+#[test]
+fn a_read_directory_listing_skips_symlinks_into_hidden_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, ".git/config", &secret_content());
+    write(&root, ".commandagent/state.json", &secret_content());
+    write(&root, "target/secret.txt", &secret_content());
+    write(&root, "lib/real.txt", &format!("{PUBLIC}\n"));
+    write(&root, "src/visible.txt", &format!("{PUBLIC}\n"));
+    symlink("../.git", &root.join("src/foo"));
+    symlink("../.git/config", &root.join("src/cfg"));
+    symlink("../.commandagent", &root.join("src/ca"));
+    symlink("../target", &root.join("src/buildout"));
+    symlink(root.join("missing-target"), &root.join("src/broken_out"));
+    symlink("../lib", &root.join("src/alias"));
+
+    let listing = read_tool(&root, "src");
+    let labels: Vec<&str> = listing.lines().collect();
+    for hidden in ["foo/", "cfg", "ca/", "buildout/", "broken_out"] {
+        assert!(
+            !labels.contains(&hidden),
+            "{hidden} must not be listed: {listing}"
+        );
+    }
+    assert!(labels.contains(&"alias/"), "{listing}");
+    assert!(labels.contains(&"visible.txt"), "{listing}");
 }
 
 /// Acceptance 2: a link that resolves outside the workspace is not followed or
@@ -288,18 +341,25 @@ fn broken_symlinks_are_skipped() {
 /// still followed.
 #[test]
 fn a_non_canonical_root_still_skips_hidden_symlink_targets() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    write(root, ".git/config", &secret_content());
-    write(root, "lib/real.txt", &format!("{PUBLIC}\n"));
-    symlink("../.git", &root.join("src/foo"));
-    symlink("../lib", &root.join("src/alias"));
+    let real_dir = tempfile::tempdir().unwrap();
+    let real_root = real_dir.path().canonicalize().unwrap();
+    write(&real_root, ".git/config", &secret_content());
+    write(&real_root, "lib/real.txt", &format!("{PUBLIC}\n"));
+    symlink("../.git", &real_root.join("src/foo"));
+    symlink("../lib", &real_root.join("src/alias"));
 
-    let hidden = grep_tool(root, SECRET);
+    // The root passed to the tools is itself a symlink to the real root. This
+    // is non-canonical on every OS, not only where the temporary directory
+    // already has an alias (`/var` -> `/private/var` on macOS).
+    let link_dir = tempfile::tempdir().unwrap();
+    let root = link_dir.path().join("workspace");
+    symlink(&real_root, &root);
+
+    let hidden = grep_tool(&root, SECRET);
     assert_no_secret(&hidden, "non-canonical root");
     assert!(!hidden.contains("src/foo"), "{hidden}");
 
-    let ordinary = grep_tool(root, PUBLIC);
+    let ordinary = grep_tool(&root, PUBLIC);
     assert!(
         ordinary.contains("src/alias/real.txt:1:"),
         "the guard must not refuse ordinary links under a non-canonical root: {ordinary}"
