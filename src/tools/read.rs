@@ -136,6 +136,21 @@ fn list_directory(
         if should_skip_path(root, &child, policy) {
             continue;
         }
+        // Issue #1332 review B1: the listing must resolve a symlink like the
+        // `Grep` and `Glob` walkers do, so the same input names the same set.
+        // A hidden, outside, or unresolvable target is skipped silently (the
+        // exclusion count is not a hidden-path signal). The entry's own type
+        // decides whether to look; an unreadable type still takes the
+        // fail-closed resolution.
+        let symlink_or_unknown = match entry.file_type() {
+            Ok(kind) => kind.is_symlink(),
+            Err(_) => true,
+        };
+        if symlink_or_unknown
+            && super::symlink_walk_guard::resolved_hidden_skip(root, &child, policy)
+        {
+            continue;
+        }
         let mut label = entry.file_name().to_string_lossy().to_string();
         if child.is_dir() {
             label.push('/');
