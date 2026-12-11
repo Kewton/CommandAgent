@@ -10,6 +10,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Contributor tooling: the `gui_server` integration tests stage every
+  executable fixture (and the extension-root modes) through one helper that
+  writes in a separate process, the `copy_a_program_elsewhere` shape from
+  Issue #1025, so no descriptor open for writing reaches a fork and an exec of
+  the fixture can no longer fail with `ETXTBSY`; the `#338` retry
+  (`run_fixture_command` and its `ETXTBSY`-only bounded retry) is gone, and the
+  isolation guardrail's `gui_server` exec-mode limit only went down (24 to 0).
+  Every test case and assertion is kept, and a new test holds the helper to
+  reporting a failed stage. The product copies in `recovery_snapshot.rs` were
+  checked, not changed. (#1045, PR 1)
 - Contributor tooling: the OpenAI run-budget test fake stops when a test calls
   `finish()` instead of idling for 2.5 seconds after the last request, so the
   24-row replay-refusal test no longer pays a fixed wait per row. Every case
