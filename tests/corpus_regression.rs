@@ -71,8 +71,14 @@ struct ReleaseQualificationExpectation {
     reasons: Vec<String>,
 }
 
-#[test]
-fn generated_app_corpus_matches_detector_and_probe_expectations() {
+/// How many deterministic shards the corpus runs as. Each directory is assigned to exactly
+/// one shard by its position in the sorted list, so a directory added later lands in a shard
+/// and no directory ever runs twice.
+const CORPUS_SHARDS: usize = 8;
+
+/// The corpus directories, sorted, read the same way by every shard and by the completeness
+/// test.
+fn corpus_case_dirs() -> Vec<std::path::PathBuf> {
     let corpus_root = Path::new("tests/corpus/apps");
     let mut case_dirs = std::fs::read_dir(corpus_root)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", corpus_root.display()))
@@ -82,197 +88,278 @@ fn generated_app_corpus_matches_detector_and_probe_expectations() {
         .collect::<Vec<_>>();
     case_dirs.sort();
     assert!(!case_dirs.is_empty(), "corpus has no cases");
+    case_dirs
+}
 
-    for case_dir in case_dirs {
-        assert_source_only_snapshot(&case_dir);
-        let expectations_path = case_dir.join("expectations.toml");
-        let expectations = parse_expectations(&expectations_path);
-        let display = expectations.case_id.as_str();
-        assert_nextjs_profile_matches_direct_impl(&case_dir, display);
+/// The sorted positions in shard `shard`. `count` names the list the positions index, so a
+/// caller cannot count one list and run another.
+fn corpus_shard_positions(count: usize, shard: usize) -> Vec<usize> {
+    assert!(
+        shard < CORPUS_SHARDS,
+        "shard {shard} is not one of {CORPUS_SHARDS}"
+    );
+    (shard..count).step_by(CORPUS_SHARDS).collect()
+}
 
-        let closure = route_bound_closure(&case_dir, "nextjs")
-            .into_iter()
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .collect::<Vec<_>>();
-        for expected in &expectations.route_closure_include {
-            assert!(
-                closure.iter().any(|path| path == expected),
-                "{display}: route closure missing {expected}; closure={closure:?}"
-            );
-        }
-        for expected in &expectations.route_closure_exclude {
-            assert!(
-                !closure.iter().any(|path| path == expected),
-                "{display}: route closure unexpectedly includes {expected}; closure={closure:?}"
-            );
-        }
+fn run_corpus_shard(shard: usize) {
+    let case_dirs = corpus_case_dirs();
+    for index in corpus_shard_positions(case_dirs.len(), shard) {
+        run_corpus_case(&case_dirs[index]);
+    }
+}
 
-        let report = verify_runtime_acceptance_with_hints(
-            &case_dir,
-            &expectations.required_paths,
-            &expectations.verify_commands,
-            &expectations.required_capabilities,
-            &expectations.required_evidence,
-            &expectations.required_obligations,
-            &expectations.deferred_verify_requirements,
-            &expectations.evidence_hint_tokens,
-        );
-        if let Some(expected) = expectations.acceptance_passed {
-            assert_eq!(
-                report.passed, expected,
-                "{display}: acceptance outcome mismatch; report={report:?}"
-            );
-        }
-        if let Some(expected) = &expectations.primary_reason {
-            assert_eq!(
-                &report.primary_reason, expected,
-                "{display}: primary reason mismatch; report={report:?}"
-            );
-        }
-        for (evidence, expected) in &expectations.evidence_tiers {
-            let actual = report
-                .evidence_tiers
-                .get(evidence)
-                .map(String::as_str)
-                .unwrap_or("absent");
-            assert_eq!(
-                actual, expected,
-                "{display}: evidence tier mismatch for {evidence}; report={report:?}"
-            );
-        }
-        for expected in &expectations.weak_evidence_contains {
-            assert!(
-                report.weak_evidence.iter().any(|item| item == expected),
-                "{display}: weak evidence missing {expected}; weak={:?}; report={report:?}",
-                report.weak_evidence
-            );
-        }
-        for absent in &expectations.weak_evidence_absent {
-            assert!(
-                report
-                    .weak_evidence
-                    .iter()
-                    .all(|item| !item.contains(absent)),
-                "{display}: weak evidence unexpectedly contained {absent}; weak={:?}; report={report:?}",
-                report.weak_evidence
-            );
-        }
-        for expected in &expectations.diagnostics_contains {
-            assert!(
-                report.diagnostics.iter().any(|item| item == expected),
-                "{display}: diagnostic missing {expected}; diagnostics={:?}; report={report:?}",
-                report.diagnostics
-            );
-        }
-        for absent in &expectations.diagnostics_absent {
-            assert!(
-                report.diagnostics.iter().all(|item| !item.contains(absent)),
-                "{display}: diagnostic unexpectedly contained {absent}; diagnostics={:?}; report={report:?}",
-                report.diagnostics
-            );
-        }
+/// The shard tests and the shard index list are generated together: deleting a shard test
+/// deletes its index, so [`corpus_shards_cover_every_app_once`] fails instead of passing with
+/// a shard no test runs.
+macro_rules! corpus_shard_tests {
+    ($(($name:ident, $index:expr)),+ $(,)?) => {
+        const CORPUS_SHARD_INDICES: &[usize] = &[$($index),+];
+
+        $(
+            #[test]
+            fn $name() {
+                run_corpus_shard($index);
+            }
+        )+
+    };
+}
+
+corpus_shard_tests! {
+    (corpus_shard_0, 0),
+    (corpus_shard_1, 1),
+    (corpus_shard_2, 2),
+    (corpus_shard_3, 3),
+    (corpus_shard_4, 4),
+    (corpus_shard_5, 5),
+    (corpus_shard_6, 6),
+    (corpus_shard_7, 7),
+}
+
+/// Every corpus directory runs in exactly one shard, and no shard is empty. Both failures
+/// this guards are silent in the shard tests: a directory no shard claims would never run,
+/// and a directory two shards claim would just run twice.
+#[test]
+fn corpus_shards_cover_every_app_once() {
+    let dirs = corpus_case_dirs();
+    let expected = (0..CORPUS_SHARDS).collect::<Vec<_>>();
+    assert_eq!(
+        CORPUS_SHARD_INDICES,
+        expected.as_slice(),
+        "the shard tests and their indices disagree"
+    );
+    assert!(
+        dirs.len() >= CORPUS_SHARDS,
+        "{} directories do not fill {CORPUS_SHARDS} shards",
+        dirs.len()
+    );
+    let mut runs = vec![0usize; dirs.len()];
+    for &shard in CORPUS_SHARD_INDICES {
+        let positions = corpus_shard_positions(dirs.len(), shard);
         assert!(
-            matches!(
-                expectations.compile_expect.as_str(),
-                "not_checked" | "build_passed" | "build_failed"
-            ),
-            "{display}: unsupported compile expectation {:?}",
-            expectations.compile_expect
+            !positions.is_empty(),
+            "shard {shard} is empty, so a missing case would not be noticed"
         );
-
-        if let Some(probe) = expectations.probe {
-            let html_path = case_dir.join(&probe.html_fixture);
-            let html = std::fs::read_to_string(&html_path).unwrap_or_else(|err| {
-                panic!("{display}: failed to read {}: {err}", html_path.display())
-            });
-            let observation = static_html_probe_selection(&html);
-            if let Some(expected) = probe.probe_mode {
-                assert_eq!(observation.probe_mode, expected, "{display}: probe mode");
-            }
-            if let Some(expected) = probe.contract_hook_status {
-                assert_eq!(
-                    observation.contract_hook_status, expected,
-                    "{display}: contract hook status"
-                );
-            }
-            if let Some(expected) = probe.primary_present {
-                assert_eq!(
-                    observation.primary_present, expected,
-                    "{display}: primary hook"
-                );
-            }
-            if let Some(expected) = probe.restart_present {
-                assert_eq!(
-                    observation.restart_present, expected,
-                    "{display}: restart hook"
-                );
-            }
-            if let Some(expected) = probe.first_candidate_text {
-                let first = observation
-                    .candidate_table
-                    .first()
-                    .unwrap_or_else(|| panic!("{display}: empty candidate table"));
-                assert_eq!(
-                    first.text_excerpt, expected,
-                    "{display}: first candidate text"
-                );
-            }
-            if let Some(expected) = probe.first_candidate_index {
-                let first = observation
-                    .candidate_table
-                    .first()
-                    .unwrap_or_else(|| panic!("{display}: empty candidate table"));
-                assert_eq!(first.index, expected, "{display}: first candidate index");
-            }
-            if !probe.candidate_texts.is_empty() {
-                let actual = observation
-                    .candidate_table
-                    .iter()
-                    .map(|candidate| candidate.text_excerpt.clone())
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    actual
-                        .iter()
-                        .take(probe.candidate_texts.len())
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    probe.candidate_texts,
-                    "{display}: candidate text prefix; full={actual:?}"
-                );
-            }
+        for index in positions {
+            runs[index] += 1;
         }
+    }
+    for (dir, runs) in dirs.iter().zip(&runs) {
+        assert_eq!(
+            *runs,
+            1,
+            "{} ran {runs} times across the corpus shards",
+            dir.display()
+        );
+    }
+}
 
-        if let Some(expected) = expectations.release_qualification {
-            let evidence_path = case_dir.join(&expected.evidence_fixture);
-            let value: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(&evidence_path).unwrap_or_else(|err| {
-                    panic!(
-                        "{display}: failed to read {}: {err}",
-                        evidence_path.display()
-                    )
-                }),
-            )
-            .unwrap_or_else(|err| {
-                panic!("{display}: invalid JSON {}: {err}", evidence_path.display())
-            });
-            let actual = qualify_interaction_evidence(&value, expected.restart_required);
-            assert_eq!(actual.full_eligible, expected.full_eligible, "{display}");
+fn run_corpus_case(case_dir: &Path) {
+    assert_source_only_snapshot(case_dir);
+    let expectations_path = case_dir.join("expectations.toml");
+    let expectations = parse_expectations(&expectations_path);
+    let display = expectations.case_id.as_str();
+    assert_nextjs_profile_matches_direct_impl(case_dir, display);
+
+    let closure = route_bound_closure(case_dir, "nextjs")
+        .into_iter()
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>();
+    for expected in &expectations.route_closure_include {
+        assert!(
+            closure.iter().any(|path| path == expected),
+            "{display}: route closure missing {expected}; closure={closure:?}"
+        );
+    }
+    for expected in &expectations.route_closure_exclude {
+        assert!(
+            !closure.iter().any(|path| path == expected),
+            "{display}: route closure unexpectedly includes {expected}; closure={closure:?}"
+        );
+    }
+
+    let report = verify_runtime_acceptance_with_hints(
+        case_dir,
+        &expectations.required_paths,
+        &expectations.verify_commands,
+        &expectations.required_capabilities,
+        &expectations.required_evidence,
+        &expectations.required_obligations,
+        &expectations.deferred_verify_requirements,
+        &expectations.evidence_hint_tokens,
+    );
+    if let Some(expected) = expectations.acceptance_passed {
+        assert_eq!(
+            report.passed, expected,
+            "{display}: acceptance outcome mismatch; report={report:?}"
+        );
+    }
+    if let Some(expected) = &expectations.primary_reason {
+        assert_eq!(
+            &report.primary_reason, expected,
+            "{display}: primary reason mismatch; report={report:?}"
+        );
+    }
+    for (evidence, expected) in &expectations.evidence_tiers {
+        let actual = report
+            .evidence_tiers
+            .get(evidence)
+            .map(String::as_str)
+            .unwrap_or("absent");
+        assert_eq!(
+            actual, expected,
+            "{display}: evidence tier mismatch for {evidence}; report={report:?}"
+        );
+    }
+    for expected in &expectations.weak_evidence_contains {
+        assert!(
+            report.weak_evidence.iter().any(|item| item == expected),
+            "{display}: weak evidence missing {expected}; weak={:?}; report={report:?}",
+            report.weak_evidence
+        );
+    }
+    for absent in &expectations.weak_evidence_absent {
+        assert!(
+            report
+                .weak_evidence
+                .iter()
+                .all(|item| !item.contains(absent)),
+            "{display}: weak evidence unexpectedly contained {absent}; weak={:?}; report={report:?}",
+            report.weak_evidence
+        );
+    }
+    for expected in &expectations.diagnostics_contains {
+        assert!(
+            report.diagnostics.iter().any(|item| item == expected),
+            "{display}: diagnostic missing {expected}; diagnostics={:?}; report={report:?}",
+            report.diagnostics
+        );
+    }
+    for absent in &expectations.diagnostics_absent {
+        assert!(
+            report.diagnostics.iter().all(|item| !item.contains(absent)),
+            "{display}: diagnostic unexpectedly contained {absent}; diagnostics={:?}; report={report:?}",
+            report.diagnostics
+        );
+    }
+    assert!(
+        matches!(
+            expectations.compile_expect.as_str(),
+            "not_checked" | "build_passed" | "build_failed"
+        ),
+        "{display}: unsupported compile expectation {:?}",
+        expectations.compile_expect
+    );
+
+    if let Some(probe) = expectations.probe {
+        let html_path = case_dir.join(&probe.html_fixture);
+        let html = std::fs::read_to_string(&html_path).unwrap_or_else(|err| {
+            panic!("{display}: failed to read {}: {err}", html_path.display())
+        });
+        let observation = static_html_probe_selection(&html);
+        if let Some(expected) = probe.probe_mode {
+            assert_eq!(observation.probe_mode, expected, "{display}: probe mode");
+        }
+        if let Some(expected) = probe.contract_hook_status {
             assert_eq!(
-                actual.evidence_status, expected.evidence_status,
-                "{display}"
+                observation.contract_hook_status, expected,
+                "{display}: contract hook status"
             );
-            assert_eq!(actual.release_gate_reasons, expected.reasons, "{display}");
         }
+        if let Some(expected) = probe.primary_present {
+            assert_eq!(
+                observation.primary_present, expected,
+                "{display}: primary hook"
+            );
+        }
+        if let Some(expected) = probe.restart_present {
+            assert_eq!(
+                observation.restart_present, expected,
+                "{display}: restart hook"
+            );
+        }
+        if let Some(expected) = probe.first_candidate_text {
+            let first = observation
+                .candidate_table
+                .first()
+                .unwrap_or_else(|| panic!("{display}: empty candidate table"));
+            assert_eq!(
+                first.text_excerpt, expected,
+                "{display}: first candidate text"
+            );
+        }
+        if let Some(expected) = probe.first_candidate_index {
+            let first = observation
+                .candidate_table
+                .first()
+                .unwrap_or_else(|| panic!("{display}: empty candidate table"));
+            assert_eq!(first.index, expected, "{display}: first candidate index");
+        }
+        if !probe.candidate_texts.is_empty() {
+            let actual = observation
+                .candidate_table
+                .iter()
+                .map(|candidate| candidate.text_excerpt.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                actual
+                    .iter()
+                    .take(probe.candidate_texts.len())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                probe.candidate_texts,
+                "{display}: candidate text prefix; full={actual:?}"
+            );
+        }
+    }
 
-        for (selector, expected) in &expectations.json_fields {
-            assert_json_field(&case_dir, display, selector, expected);
-        }
-        for (fixture, expected_lines) in &expectations.fixture_contains {
-            assert_fixture_contains(&case_dir, display, fixture, expected_lines);
-        }
-        for (fixture, ordered_tokens) in &expectations.fixture_ordered {
-            assert_fixture_ordered(&case_dir, display, fixture, ordered_tokens);
-        }
+    if let Some(expected) = expectations.release_qualification {
+        let evidence_path = case_dir.join(&expected.evidence_fixture);
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&evidence_path).unwrap_or_else(|err| {
+                panic!(
+                    "{display}: failed to read {}: {err}",
+                    evidence_path.display()
+                )
+            }),
+        )
+        .unwrap_or_else(|err| panic!("{display}: invalid JSON {}: {err}", evidence_path.display()));
+        let actual = qualify_interaction_evidence(&value, expected.restart_required);
+        assert_eq!(actual.full_eligible, expected.full_eligible, "{display}");
+        assert_eq!(
+            actual.evidence_status, expected.evidence_status,
+            "{display}"
+        );
+        assert_eq!(actual.release_gate_reasons, expected.reasons, "{display}");
+    }
+
+    for (selector, expected) in &expectations.json_fields {
+        assert_json_field(case_dir, display, selector, expected);
+    }
+    for (fixture, expected_lines) in &expectations.fixture_contains {
+        assert_fixture_contains(case_dir, display, fixture, expected_lines);
+    }
+    for (fixture, ordered_tokens) in &expectations.fixture_ordered {
+        assert_fixture_ordered(case_dir, display, fixture, ordered_tokens);
     }
 }
 
