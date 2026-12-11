@@ -19,12 +19,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   follows directory and file links, `Glob` lists a file link by name and does
   not follow directory links, and the listing names a directory link with its
   trailing `/`. (#1332)
-
 - A recovery plan whose goal, original goal, or phase prompt contains a Markdown
   code fence no longer fails its own parse check and is no longer saved with
   `recovery_needs_review: true`. A YAML code fence is now unwrapped only when it
   is an outer wrapper, so fences inside quoted scalars or YAML block scalars stay
   in the body while a ```` ```yaml ```` wrapper still parses as before. (#1327)
+- A verify-step `Bash` refusal now names the real cause instead of blaming
+  correct escaping. When the base verify tokenizer cannot read a command but a
+  backslash-aware read shows balanced quotes, the refusal no longer says
+  "unbalanced shell quotes"; the command is still refused, and every
+  accept/refuse decision is unchanged from 0.1.13. A leading
+  `cd <workspace root> &&` is dropped before the refusal reason is chosen (the
+  remainder is still refused for its own reason, and a real absolute or
+  escaping `cd` stays refused), and the inline-body refusal names writing the
+  check to a file under `evidence/` with Write and running that file. (#1329)
 
 ## [0.1.13] - 2026-12-10
 

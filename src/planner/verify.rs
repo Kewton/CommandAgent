@@ -22,6 +22,7 @@ use crate::{eval_events, tools::bash::BashOutcome};
 mod cli_documented_input;
 mod command_observation;
 mod dependency_classification;
+mod diagnostic_words;
 mod failure_classification;
 pub(crate) mod host_check_segment;
 #[cfg(test)]
@@ -1555,13 +1556,17 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         return verify_command_violation(normalized, VerifyCommandViolationKind::Blocked, None);
     }
     if shell_words_with_spans(&normalized).is_none() {
+        // Issue #1329: the decision stays on the base tokenizer. A backslash-aware
+        // read only chooses whether the already-refused command may be called
+        // "unbalanced"; it never admits the command.
+        let reason = diagnostic_words::words(&normalized).is_none().then(|| {
+            "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
+                .to_string()
+        });
         return verify_command_violation(
             normalized,
             VerifyCommandViolationKind::ShellControlSyntax,
-            Some(
-                "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
-                    .to_string(),
-            ),
+            reason,
         );
     }
     if let Some(repair) = normalize_verify_command_for_oracle_repair(&normalized) {
@@ -1634,6 +1639,19 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         violation: None,
         reason: None,
     }
+}
+
+/// Issue #1329: the runtime caller knows the workspace root, so a leading
+/// `cd <root> &&` is dropped before the diagnosis names a reason. Only the
+/// leading root `cd` is dropped; a real absolute or escaping target stays
+/// `WorkspaceEscape`.
+pub(crate) fn diagnose_verify_command_in_root(
+    command: &str,
+    root: &Path,
+) -> VerifyCommandDiagnosis {
+    let stripped = crate::tools::bash::strip_workspace_root_cd_prefix(command, root)
+        .map(|normalization| normalization.normalized_command);
+    diagnose_verify_command(stripped.as_deref().unwrap_or(command))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
