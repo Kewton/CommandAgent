@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Contributor tooling: the OpenAI run-budget test fake stops when a test calls
+  `finish()` instead of idling for 2.5 seconds after the last request, so the
+  24-row replay-refusal test no longer pays a fixed wait per row. Every case
+  and assertion is kept. (#1258)
+
 ## [0.1.14] - 2026-12-11
 
 ### Changed
