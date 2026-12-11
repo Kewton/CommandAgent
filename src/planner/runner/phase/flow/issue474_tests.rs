@@ -29,7 +29,7 @@ mod tests {
 
     #[test]
     fn issue474_admission_refresh_and_recovery_preserve_the_original_registry() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let mut config =
             Config::from_cli(crate::cli::Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
         config.workspace_root = root.path().to_owned();

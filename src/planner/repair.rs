@@ -969,7 +969,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handoff = RecoveryHandoff {
             profile: "nextjs".to_string(),
-            original_goal: "Build an interactive web game".to_string(),
+            original_goal:
+                "Build an interactive web game:\r\n```html\r\n<button>Start</button>\r\n```\r\n```\r\n```"
+                    .to_string(),
             failed_phase: Some("web-audio-synth-and-ui".to_string()),
             failed_step: None,
             failure_kind: "phase_scaffold_error".to_string(),
@@ -990,6 +992,7 @@ mod tests {
         );
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# Recovery diff summary"));
+        assert!(!text.contains("recovery_needs_review"), "{text}");
         assert!(text.contains("# - retained changed paths: src/app/page.tsx"));
         assert!(text.contains("# - missing paths: src/app/page.tsx"));
         assert!(text.contains("# - missing capabilities: interactive_ui"));
