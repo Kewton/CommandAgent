@@ -29,8 +29,11 @@ fn issue1329_escaped_quote_inside_double_quotes_is_balanced() {
         words(command),
         expected(&[("grep", 0), ("-q", 5), ("a\"b' c", 8), ("file.txt", 18),])
     );
-    let diagnosis = diagnose_verify_command(command);
-    assert_eq!(diagnosis.violation, None, "{diagnosis:?}");
+    let root = tempfile::tempdir().unwrap();
+    let plan = normalize_runtime_bash_command_for_boundary(command, root.path())
+        .unwrap_or_else(|err| panic!("{command} must be admitted: {err}"));
+    assert_eq!(plan.normalized_command, command);
+    assert!(plan.normalization_kind.is_empty(), "{plan:?}");
 }
 
 #[test]
@@ -43,13 +46,19 @@ fn issue1329_escaped_backslash_before_closing_quote_keeps_semicolon_unquoted() {
         tokens.iter().any(|token| token.value == ";"),
         "the `;` must be its own unquoted token: {tokens:?}"
     );
-    let diagnosis = diagnose_verify_command(command);
-    assert_eq!(
-        diagnosis.violation,
-        Some(VerifyCommandViolationKind::ShellControlSyntax)
+    let err = normalize_verify_command(command)
+        .expect_err("the whole chain is not one deterministic verifier command");
+    assert!(
+        !err.to_string().contains("unbalanced shell quotes"),
+        "{err}"
     );
-    let reason = diagnosis.reason.as_deref().unwrap_or_default();
-    assert!(!reason.contains("unbalanced shell quotes"), "{diagnosis:?}");
+    let root = tempfile::tempdir().unwrap();
+    let plan = normalize_runtime_bash_command_for_boundary(command, root.path())
+        .expect("a `;` chain is split into bounded segments");
+    assert_eq!(plan.normalization_kind, "shell_control_split");
+    assert_eq!(plan.segments.len(), 2, "{plan:?}");
+    assert_eq!(plan.segments[0].command.as_str(), r#"echo "a\\""#);
+    assert_eq!(plan.segments[1].command.as_str(), "echo b");
 }
 
 #[test]
@@ -74,10 +83,10 @@ fn issue1329_trailing_unquoted_backslash_keeps_the_escape_refusal() {
         words(r"echo tail\"),
         expected(&[("echo", 0), ("tail\\", 5)])
     );
-    assert_eq!(
-        diagnose_verify_command(r"echo tail\").violation,
-        Some(VerifyCommandViolationKind::Blocked)
-    );
+    let root = tempfile::tempdir().unwrap();
+    let err = normalize_runtime_bash_command_for_boundary(r"echo tail\", root.path())
+        .expect_err("an unquoted trailing escape is refused");
+    assert!(err.to_string().contains("unquoted shell escape"), "{err}");
 }
 
 #[test]
@@ -178,16 +187,13 @@ fn issue1329_commands_without_backslashes_keep_v0112_words_and_spans() {
 
 #[test]
 fn verify_command_diagnoses_node_print_unbalanced_quote_with_remedy() {
-    let diagnosis = diagnose_verify_command(r#"node -p "require('./package.json').scripts.dev"#);
-
-    assert_eq!(
-        diagnosis.violation,
-        Some(VerifyCommandViolationKind::ShellControlSyntax)
-    );
-    let reason = diagnosis.reason.as_deref().unwrap_or_default();
-    assert!(reason.contains("unbalanced shell quotes"), "{diagnosis:?}");
+    let command = r#"node -p "require('./package.json').scripts.dev"#;
+    let err =
+        normalize_verify_command(command).expect_err("an unterminated double quote is refused");
+    let reason = err.to_string();
+    assert!(reason.contains("unbalanced shell quotes"), "{reason}");
     assert!(
         reason.contains(r#"grep -q "next dev" package.json"#),
-        "{diagnosis:?}"
+        "{reason}"
     );
 }

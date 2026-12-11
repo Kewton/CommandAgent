@@ -1638,6 +1638,19 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
     }
 }
 
+/// Issue #1329: the runtime caller knows the workspace root, so a leading
+/// `cd <root> &&` is dropped before the diagnosis names a reason. Only the
+/// leading root `cd` is dropped; a real absolute or escaping target stays
+/// `WorkspaceEscape`.
+pub(crate) fn diagnose_verify_command_in_root(
+    command: &str,
+    root: &Path,
+) -> VerifyCommandDiagnosis {
+    let stripped = crate::tools::bash::strip_workspace_root_cd_prefix(command, root)
+        .map(|normalization| normalization.normalized_command);
+    diagnose_verify_command(stripped.as_deref().unwrap_or(command))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyCommandOracleRepair {
     pub normalized: String,

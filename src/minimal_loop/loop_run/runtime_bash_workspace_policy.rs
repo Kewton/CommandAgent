@@ -1,23 +1,8 @@
 use std::path::Path;
 
 use super::RuntimeBashPolicyDecision;
-use crate::planner::verify::{
-    VerifyCommandDiagnosis, VerifyCommandViolationKind, diagnose_verify_command,
-};
+use crate::planner::verify::VerifyCommandViolationKind;
 use crate::tools::bash_write_guard::verifier_mutation;
-
-/// Issue #1329: a leading `cd <workspace root> &&` is not part of the command
-/// the verifier judges, so drop it before naming the refusal reason. The root
-/// comparison comes from the Bash tool's existing normalizer; only the leading
-/// root `cd` is dropped, and a real absolute or escaping target stays refused.
-pub(super) fn diagnose_runtime_verify_command(
-    command: &str,
-    root: &Path,
-) -> VerifyCommandDiagnosis {
-    let stripped = crate::tools::bash::strip_workspace_root_cd_prefix(command, root)
-        .map(|normalization| normalization.normalized_command);
-    diagnose_verify_command(stripped.as_deref().unwrap_or(command))
-}
 
 pub(super) fn apply(
     mut decision: RuntimeBashPolicyDecision,
@@ -987,7 +972,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().canonicalize().unwrap();
         let command = format!("cd {} && pytest tests/test_x.py", root_path.display());
-        let diagnosis = super::diagnose_runtime_verify_command(&command, &root_path);
+        let diagnosis =
+            crate::planner::verify::diagnose_verify_command_in_root(&command, &root_path);
         assert_eq!(diagnosis.violation, None, "{diagnosis:?}");
         assert_eq!(diagnosis.normalized, "pytest tests/test_x.py");
     }
@@ -1000,7 +986,7 @@ mod tests {
         let root = workspace.canonicalize().unwrap();
 
         let trailing = format!("cd {}/ && pytest tests/test_x.py", root.display());
-        let diagnosis = super::diagnose_runtime_verify_command(&trailing, &root);
+        let diagnosis = crate::planner::verify::diagnose_verify_command_in_root(&trailing, &root);
         assert_eq!(
             diagnosis.normalized, "pytest tests/test_x.py",
             "{diagnosis:?}"
@@ -1011,7 +997,8 @@ mod tests {
             let link = container.path().join("root-link");
             std::os::unix::fs::symlink(&workspace, &link).unwrap();
             let command = format!("cd {} && pytest tests/test_x.py", link.display());
-            let diagnosis = super::diagnose_runtime_verify_command(&command, &root);
+            let diagnosis =
+                crate::planner::verify::diagnose_verify_command_in_root(&command, &root);
             assert_eq!(
                 diagnosis.normalized, "pytest tests/test_x.py",
                 "{diagnosis:?}"
@@ -1024,7 +1011,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().canonicalize().unwrap();
         for command in ["cd /etc && cat passwd", "cd ../.. && cat passwd"] {
-            let diagnosis = super::diagnose_runtime_verify_command(command, &root_path);
+            let diagnosis =
+                crate::planner::verify::diagnose_verify_command_in_root(command, &root_path);
             assert_eq!(
                 diagnosis.violation,
                 Some(crate::planner::verify::VerifyCommandViolationKind::WorkspaceEscape),
@@ -1065,7 +1053,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().canonicalize().unwrap();
         let command = format!("cd {} && cd ../.. && cat passwd", root_path.display());
-        let diagnosis = super::diagnose_runtime_verify_command(&command, &root_path);
+        let diagnosis =
+            crate::planner::verify::diagnose_verify_command_in_root(&command, &root_path);
         assert_eq!(
             diagnosis.violation,
             Some(crate::planner::verify::VerifyCommandViolationKind::WorkspaceEscape),
