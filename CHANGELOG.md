@@ -45,6 +45,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   slow runner tests use a passing `npm run build` shim that exits 2 on any
   other argument, so they keep every assertion and case without spawning npm
   or Next. (#1258)
+- Contributor tooling: the process-global secret-scope registry records the
+  thread that installed each scope, and the test-only reset removes only the
+  caller's registrations. A sibling library test's reset no longer unmasks the
+  `terminal_report` summary it does not own, so the existing-body masking test
+  is deterministic under parallel load. No timeout, retry, case, assertion, or
+  guardrail baseline changed. (#1197)
 
 ## [0.1.14] - 2026-12-11
 

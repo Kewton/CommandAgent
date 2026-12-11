@@ -627,9 +627,8 @@ mod tests {
         );
         assert!(summary.contains("- scaffold"), "{summary}");
 
-        // Only this test's scope is restored: drop its thread-local scope and
-        // leave unregistered keys untouched, because `reset_scopes_for_tests`
-        // would clear scopes other lib tests registered in this process.
+        // Only this test's scope is restored: drop its thread-local scope. The
+        // registry entry stays, and the summary writer resolves it by path.
         crate::sensitive_data::set_current(None);
     }
 
@@ -1057,6 +1056,108 @@ mod tests {
         );
 
         crate::sensitive_data::set_current(None);
+    }
+
+    /// Issue #1197: the scope registry is process-global, so a sibling test's
+    /// `reset_scopes_for_tests` used to delete this thread's registration while
+    /// the summary writer still needed it. `append_run_summary` resolves the
+    /// scope by events path after the thread-local one is dropped, so the body
+    /// came back unmasked under parallel load. The reproduction is
+    /// deterministic: install, drop the thread-local scope, reset on another
+    /// thread, then append.
+    #[test]
+    fn a_reset_on_another_thread_keeps_this_threads_masked_scope() {
+        crate::eval_events::summary_language::with_language_for_test(
+            crate::eval_events::summary_language::SummaryLanguage::English,
+            cross_thread_reset_keeps_the_scope,
+        );
+    }
+
+    fn cross_thread_reset_keeps_the_scope() {
+        let secret = "SYNTHETIC_CROSS_THREAD_SECRET_42";
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .join(".commandagent/runs/cross-thread/events.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let event = json!({
+            "event": "run_stop", "ok": false, "status": "failed",
+            "stop_reason": "verification failed",
+            "next_action": "resume_or_rerun_command",
+        });
+        std::fs::write(&path, format!("{event}\n")).unwrap();
+        // A body already on disk that carries the registered value.
+        std::fs::write(
+            path.parent().unwrap().join("summary.md"),
+            format!("Status: failed\nOld detail: {secret}\n"),
+        )
+        .unwrap();
+
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register(secret);
+        crate::sensitive_data::install_scope(catalog, Some(root.path()), Some(&path));
+        // Only the path scope is registered: the body must still be masked.
+        crate::sensitive_data::set_current(None);
+
+        // A sibling test's reset runs on its own thread before the append.
+        std::thread::spawn(crate::sensitive_data::reset_scopes_for_tests)
+            .join()
+            .unwrap();
+
+        crate::eval_events::append_run_summary(Some(&path), "TUI command failed: phase failed");
+        let summary = std::fs::read_to_string(path.parent().unwrap().join("summary.md")).unwrap();
+        assert!(!summary.contains(secret), "{summary}");
+        assert!(summary.contains("Old detail: <redacted>"), "{summary}");
+        assert!(
+            summary.contains("---\n\nTUI command failed: phase failed"),
+            "{summary}"
+        );
+
+        // The registration belongs to this thread, so its own reset removes it.
+        crate::sensitive_data::reset_scopes_for_tests();
+    }
+
+    /// The per-thread reset keeps its original meaning for its own thread: it
+    /// still removes every scope the calling thread installed and drops the
+    /// thread-local one, so a test that starts from "reset leaves nothing I
+    /// installed" is not weakened by the cross-thread isolation above.
+    #[test]
+    fn a_reset_on_the_calling_thread_removes_its_own_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .join(".commandagent/runs/own-reset/events.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register("SYNTHETIC_OWN_RESET_SECRET_42");
+        crate::sensitive_data::install_scope(catalog, Some(root.path()), Some(&path));
+        assert!(
+            crate::sensitive_data::registered_for(Some(root.path())).is_some(),
+            "the install registered the workspace root"
+        );
+        assert!(
+            crate::sensitive_data::registered_for(Some(&path)).is_some(),
+            "the install registered the events path"
+        );
+        assert!(
+            crate::sensitive_data::current().is_some(),
+            "the install set the thread-local scope"
+        );
+
+        crate::sensitive_data::reset_scopes_for_tests();
+
+        assert!(
+            crate::sensitive_data::registered_for(Some(root.path())).is_none(),
+            "reset left this thread's workspace scope registered"
+        );
+        assert!(
+            crate::sensitive_data::registered_for(Some(&path)).is_none(),
+            "reset left this thread's events scope registered"
+        );
+        assert!(
+            crate::sensitive_data::current().is_none(),
+            "reset left the thread-local scope installed"
+        );
     }
 
     #[test]
