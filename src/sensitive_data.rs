@@ -40,6 +40,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::ThreadId;
 
 /// The default marker the exact-value scrub substitutes when no registered
 /// value collides with it. Use [`SecretCatalog::marker`] for the actual marker.
@@ -457,9 +458,30 @@ thread_local! {
     static CURRENT: RefCell<Option<RedactionContext>> = const { RefCell::new(None) };
 }
 
-fn registry() -> &'static Mutex<BTreeMap<String, RedactionContext>> {
-    static REGISTRY: OnceLock<Mutex<BTreeMap<String, RedactionContext>>> = OnceLock::new();
+fn registry() -> &'static Mutex<BTreeMap<String, RegisteredScope>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<String, RegisteredScope>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// One registered scope and the thread that installed it. The test-only reset
+/// is per thread, so a reset cannot remove another thread's registration
+/// (Issue #1197).
+struct RegisteredScope {
+    owner: ThreadId,
+    context: RedactionContext,
+}
+
+fn register(key: String, owner: ThreadId, context: &RedactionContext) {
+    registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            key,
+            RegisteredScope {
+                owner,
+                context: context.clone(),
+            },
+        );
 }
 
 fn scope_key(path: &Path) -> String {
@@ -471,23 +493,20 @@ fn scope_key(path: &Path) -> String {
 ///
 /// The thread-local current scope is what path-less snippet builders consult;
 /// a provider worker thread must install its own captured context explicitly.
+/// Each registry entry records the installing thread, so a test-only reset on
+/// another thread leaves it in place.
 pub fn install_scope(
     catalog: SecretCatalog,
     workspace_root: Option<&Path>,
     events_path: Option<&Path>,
 ) -> RedactionContext {
     let context = RedactionContext::from_catalog(catalog);
+    let owner = std::thread::current().id();
     if let Some(root) = workspace_root {
-        registry()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(scope_key(root), context.clone());
+        register(scope_key(root), owner, &context);
     }
     if let Some(path) = events_path {
-        registry()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(scope_key(path), context.clone());
+        register(scope_key(path), owner, &context);
     }
     set_current(Some(context.clone()));
     context
@@ -512,7 +531,7 @@ pub fn registered_for(path: Option<&Path>) -> Option<RedactionContext> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
-        .cloned()
+        .map(|registered| registered.context.clone())
 }
 
 /// The context registered for `path` (or the workspace root), falling back to
@@ -542,13 +561,20 @@ pub fn scrub_everything(text: &str) -> String {
     scrub_active(&config_staging::scrub(text))
 }
 
-/// Remove every installed scope. Test-only; production never clears scopes.
+/// Remove the scopes the calling thread installed. Test-only; production never
+/// clears scopes.
+///
+/// The registry is process-global, so one test's reset must not delete a scope
+/// another test registered on its own thread (Issue #1197). A registration made
+/// by this thread is still removed, so a test that relies on "reset leaves
+/// nothing I installed" keeps that meaning.
 #[doc(hidden)]
 pub fn reset_scopes_for_tests() {
+    let owner = std::thread::current().id();
     registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clear();
+        .retain(|_, registered| registered.owner != owner);
     set_current(None);
 }
 

@@ -27,6 +27,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   entry still runs exactly once, and new completeness tests fail if a shard
   misses or duplicates one. The pinned shell is hashed once per process. No
   assertion, case, time bound, retry, or growth baseline changed. (#1282)
+- Contributor tooling: the process-global secret-scope registry records the
+  thread that installed each scope, and the test-only reset removes only the
+  caller's registrations. A sibling library test's reset no longer unmasks the
+  `terminal_report` summary it does not own, so the existing-body masking test
+  is deterministic under parallel load. No timeout, retry, case, assertion, or
+  guardrail baseline changed. (#1197)
 
 ## [0.1.14] - 2026-12-11
 
