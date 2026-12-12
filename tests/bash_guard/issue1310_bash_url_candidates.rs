@@ -125,17 +125,13 @@ fn second_path_on_the_same_line_still_rejects() {
     }
 }
 
-/// Issue #1310 Hostile row 5: URL traversal and userinfo stay inside the URL.
-/// No filesystem candidate or read target comes from the URL, and a real path
+/// Issue #1310 Hostile row 5: URL traversal stays inside the URL. No
+/// filesystem candidate or read target comes from the URL, and a real path
 /// elsewhere on the line is still checked.
 #[test]
 fn url_traversal_produces_no_path_candidate() {
     let fixture = fixture();
-    for command in [
-        "http://h/../../etc/passwd",
-        "http://h/%2e%2e/etc",
-        "http://evil@/etc/passwd",
-    ] {
+    for command in ["http://h/../../etc/passwd", "http://h/%2e%2e/etc"] {
         assert!(
             path_confinement_rejection(command, &fixture.root).is_none(),
             "{command}"
@@ -145,10 +141,91 @@ fn url_traversal_produces_no_path_candidate() {
     let outside = outside(fixture.dir.path());
     for command in [
         format!("cat http://h/../../etc/passwd {outside}"),
-        format!(r#"python -c "print('http://evil@/etc/passwd'); open('{outside}')""#),
+        format!(r#"python -c "print('http://h/../../etc/passwd'); open('{outside}')""#),
     ] {
         let rejection = rejection(&command, &fixture.root);
         assert_eq!(rejection.path, outside, "{command}");
+    }
+}
+
+/// Issue #1310 review B1: a character outside the narrow URL set ends the
+/// URL authority, and the rest of the line is still scanned. Before the fix
+/// the whole candidate (including the path after `;`, `=`, `:`, `&`, or `|`)
+/// was dropped.
+#[test]
+fn url_terminators_do_not_swallow_the_following_path() {
+    let fixture = fixture();
+    for command in [
+        "sh -c 'echo http://h/x;f=/outside/secret;cat $f'",
+        "PYTHONPATH=http://h/x:/outside/lib python3 app.py",
+        "sh -c 'echo http://h/x;/outside/script'",
+        "sh -c 'echo http://h/x&&/outside/script'",
+        "sh -c 'echo http://h/x|/outside/script'",
+        "VAR=http://h/x:$HOME:/outside/lib python3 app.py",
+    ] {
+        assert!(
+            path_confinement_rejection(command, &fixture.root).is_some(),
+            "{command}"
+        );
+    }
+}
+
+/// Issue #1310 review B1: `@` ends the URL authority, so the path after it is
+/// a candidate again. The exact `http://evil@/etc/passwd` candidate is pinned
+/// in `src/tools/bash.rs`; the whole-command verdict of `/etc/passwd` follows
+/// the pre-existing read policy that admits `/etc` on Linux and canonicalizes
+/// it to `/private/etc` on macOS, so it is asserted where it holds.
+#[test]
+fn url_userinfo_terminator_keeps_the_following_path() {
+    let fixture = fixture();
+    let outside = outside(fixture.dir.path());
+    let outside_rejection = rejection(&format!("http://evil@{outside}"), &fixture.root);
+    assert_eq!(outside_rejection.path, outside);
+
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        rejection("http://evil@/etc/passwd", &fixture.root).path,
+        "/etc/passwd"
+    );
+}
+
+/// Issue #1310 review B2: a scheme spelled with non-ASCII characters is not a
+/// URL and must not panic in the byte-offset comparison.
+#[test]
+fn unicode_scheme_spellings_stay_rejected_without_panicking() {
+    let fixture = fixture();
+    for command in [
+        "Ｈttp://host/x",
+        "hтtp://host/x",
+        "あws://host/x",
+        "日本語://host/x",
+    ] {
+        let rejection = rejection(command, &fixture.root);
+        assert_eq!(rejection.operation, "path reference", "{command}");
+    }
+}
+
+/// Issue #1310 review N1/N2: a scheme extension (a preceding `+`, `-`, `.`,
+/// or `/`) and a host that is empty or does not start with an ASCII
+/// alphanumeric character keep rejecting. `http://?a` is a shell glob word:
+/// the read guard judges the whole relative word (allowed, as on the base), so
+/// its "keep the candidate" requirement is pinned by the unit test in
+/// `src/tools/bash.rs`.
+#[test]
+fn scheme_extensions_and_empty_hosts_stay_rejected() {
+    let fixture = fixture();
+    for command in [
+        "git+https://h/x",
+        "x-http://h/p",
+        "a.http://h/p",
+        "foo/http://h/p",
+        "http://:80/etc/passwd",
+        "http://@/etc/passwd",
+        "http://#a",
+        "http://",
+    ] {
+        let rejection = rejection(command, &fixture.root);
+        assert_eq!(rejection.operation, "path reference", "{command}");
     }
 }
 
