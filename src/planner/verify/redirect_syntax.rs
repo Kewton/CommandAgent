@@ -10,6 +10,81 @@ enum Quote {
     Double,
 }
 
+/// Entry point used by the verifier diagnosis. The raw command (before
+/// newlines are collapsed) is checked for constructs the precise scanner does
+/// not model; any of them fails safe to "writes". Otherwise the normalized
+/// command is scanned as before.
+pub(super) fn contains_file_writing_redirect(raw: &str, normalized: &str) -> bool {
+    if raw_needs_write_fallback(raw) {
+        return true;
+    }
+    scan_file_writing_redirect(normalized)
+}
+
+/// Constructs we do not parse precisely: ANSI-C quotes, backticks,
+/// `${...}`, line continuations, comments after a newline, and an unbalanced
+/// quote that also contains a redirect character. A bare unbalanced quote
+/// without a redirect keeps the existing unbalanced-quote refusal message.
+fn raw_needs_write_fallback(command: &str) -> bool {
+    command.contains("$'")
+        || command.contains('`')
+        || command.contains("${")
+        || has_line_continuation(command)
+        || has_comment_after_newline(command)
+        || (!quotes_balanced(command) && (command.contains('>') || command.contains('<')))
+}
+
+fn has_line_continuation(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    bytes.windows(2).any(|window| window == b"\\\n")
+        || bytes.windows(3).any(|window| window == b"\\\r\n")
+}
+
+fn has_comment_after_newline(command: &str) -> bool {
+    command
+        .find('\n')
+        .is_some_and(|newline| command[newline..].contains('#'))
+}
+
+fn quotes_balanced(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut quote = Quote::Unquoted;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match quote {
+            Quote::Unquoted => match bytes[index] {
+                b'\\' => index += escaped_width(bytes, index),
+                b'\'' => {
+                    quote = Quote::Single;
+                    index += 1;
+                }
+                b'"' => {
+                    quote = Quote::Double;
+                    index += 1;
+                }
+                _ => index += 1,
+            },
+            Quote::Single => {
+                if bytes[index] == b'\'' {
+                    quote = Quote::Unquoted;
+                }
+                index += 1;
+            }
+            Quote::Double => match bytes[index] {
+                b'"' => {
+                    quote = Quote::Unquoted;
+                    index += 1;
+                }
+                b'\\' if double_quote_escape(bytes.get(index + 1).copied()) => {
+                    index += escaped_width(bytes, index);
+                }
+                _ => index += 1,
+            },
+        }
+    }
+    quote == Quote::Unquoted
+}
+
 /// True when at least one unquoted redirect writes a file: `>`, `>>`, `>|`,
 /// `&>`, `&>>` with a target other than an FD duplication/close or the exact
 /// `/dev/null` discard, or a heredoc (`<<` / `<<-`). Input redirects
@@ -17,7 +92,7 @@ enum Quote {
 /// nothing and do not count. Redirects inside a double-quoted `$(...)` or
 /// backtick substitution count; an unsupported or unterminated substitution
 /// fails safe to "writes".
-pub(super) fn contains_file_writing_redirect(command: &str) -> bool {
+fn scan_file_writing_redirect(command: &str) -> bool {
     let bytes = command.as_bytes();
     let mut quote = Quote::Unquoted;
     let mut index = 0usize;
@@ -81,7 +156,7 @@ pub(super) fn contains_file_writing_redirect(command: &str) -> bool {
                     let Some(end) = command_substitution_end(bytes, index + 2) else {
                         return true;
                     };
-                    if contains_file_writing_redirect(&command[index + 2..end]) {
+                    if scan_file_writing_redirect(&command[index + 2..end]) {
                         return true;
                     }
                     index = end + 1;
@@ -90,7 +165,7 @@ pub(super) fn contains_file_writing_redirect(command: &str) -> bool {
                     let Some(end) = backtick_end(bytes, index + 1) else {
                         return true;
                     };
-                    if contains_file_writing_redirect(&command[index + 1..end]) {
+                    if scan_file_writing_redirect(&command[index + 1..end]) {
                         return true;
                     }
                     index = end + 1;
@@ -275,7 +350,7 @@ mod tests {
             r#"python3 -c "print(\"a > b\")" | head -3"#,
             r#"python3 -c 'print("a > b")' | head -3"#,
         ] {
-            assert!(!contains_file_writing_redirect(command), "{command}");
+            assert!(!scan_file_writing_redirect(command), "{command}");
         }
     }
 
@@ -298,20 +373,20 @@ mod tests {
             "pytest -q >/dev/null/sub",
             "pytest -q > /dev/nullx",
         ] {
-            assert!(contains_file_writing_redirect(command), "{command}");
+            assert!(scan_file_writing_redirect(command), "{command}");
         }
     }
 
     #[test]
     fn quotes_and_escapes_hide_redirect_characters() {
-        assert!(!contains_file_writing_redirect(
+        assert!(!scan_file_writing_redirect(
             r#"python3 -c "print(\"a > b\")""#
         ));
-        assert!(!contains_file_writing_redirect(
+        assert!(!scan_file_writing_redirect(
             r#"python3 -c 'print("a > b")'"#
         ));
-        assert!(!contains_file_writing_redirect(r"printf \>"));
-        assert!(contains_file_writing_redirect(r#"echo "a" > out.log"#));
+        assert!(!scan_file_writing_redirect(r"printf \>"));
+        assert!(scan_file_writing_redirect(r#"echo "a" > out.log"#));
     }
 
     #[test]
@@ -320,7 +395,7 @@ mod tests {
         for command in [
             "cmd >&1", "cmd >& 1", "cmd >&2", "cmd >&2-", "cmd >&-", "cmd >&10",
         ] {
-            assert!(!contains_file_writing_redirect(command), "{command}");
+            assert!(!scan_file_writing_redirect(command), "{command}");
         }
         for command in [
             "cmd >&1.log",
@@ -330,7 +405,7 @@ mod tests {
             "cmd >>&1",
             "cmd &>&1",
         ] {
-            assert!(contains_file_writing_redirect(command), "{command}");
+            assert!(scan_file_writing_redirect(command), "{command}");
         }
     }
 
@@ -344,14 +419,14 @@ mod tests {
             r#"echo "$(echo a > out.log""#,
             "echo \"`echo a > out.log\"",
         ] {
-            assert!(contains_file_writing_redirect(command), "{command}");
+            assert!(scan_file_writing_redirect(command), "{command}");
         }
         for command in [
             r#"echo "$(echo a)""#,
             r#"echo "a > b""#,
             "echo \"`echo a`\"",
         ] {
-            assert!(!contains_file_writing_redirect(command), "{command}");
+            assert!(!scan_file_writing_redirect(command), "{command}");
         }
     }
 
@@ -362,7 +437,7 @@ mod tests {
             r#"echo "`echo \\' > out.log`""#,
             r#"echo "`echo \"'\" > out.log`""#,
         ] {
-            assert!(contains_file_writing_redirect(command), "{command}");
+            assert!(scan_file_writing_redirect(command), "{command}");
         }
     }
 
@@ -373,10 +448,49 @@ mod tests {
             r#"echo "$(cat <(echo a) > out.log)""#,
             r#"echo "$(case x in x) echo a > out.log;; esac)""#,
         ] {
-            assert!(contains_file_writing_redirect(command), "{command}");
+            assert!(scan_file_writing_redirect(command), "{command}");
         }
         // The simple substitution still writes nothing.
-        assert!(!contains_file_writing_redirect(r#"echo "$(echo a)""#));
-        assert!(!contains_file_writing_redirect(r#"echo "a > b""#));
+        assert!(!scan_file_writing_redirect(r#"echo "$(echo a)""#));
+        assert!(!scan_file_writing_redirect(r#"echo "a > b""#));
+    }
+
+    #[test]
+    fn raw_ambiguous_forms_fail_safe_to_writes() {
+        for command in [
+            r#"echo $'a\'b' > out.log"#,
+            r#"echo `echo \\' > out.log`"#,
+            r#"echo "${x:-"'"}" > out.log"#,
+            "echo \"$\\\n(echo a > out.log)\"",
+            "cat <\\\n<EOF > out.log",
+            "ca\\\nse",
+            "echo a\n# don't )",
+            r#"echo "a > b"#,
+            "echo 'a > b",
+        ] {
+            assert!(
+                contains_file_writing_redirect(command, command),
+                "{command}"
+            );
+        }
+        // Bare unbalanced quotes without a redirect keep the #1329 message.
+        assert!(!contains_file_writing_redirect(
+            r#"grep -q "next dev package.json"#,
+            r#"grep -q "next dev package.json"#,
+        ));
+        // The simple non-writing forms stay false through the entry.
+        for command in [
+            "pytest -q 2>&1",
+            "pytest -q 2>/dev/null",
+            "pytest -q >/dev/null",
+            "pytest -q 2>&1 | grep x | head -3",
+            "python3 app.py < input.csv",
+            r#"python3 -c "print(\"a > b\")""#,
+        ] {
+            assert!(
+                !contains_file_writing_redirect(command, command),
+                "{command}"
+            );
+        }
     }
 }

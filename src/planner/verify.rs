@@ -1565,15 +1565,19 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
     if shell_words_with_spans(&normalized).is_none() {
         // Issue #1329: the decision stays on the base tokenizer. A backslash-aware
         // read only chooses whether the already-refused command may be called
-        // "unbalanced"; it never admits the command. Issue #1346: a balanced read
-        // still lets the file-writing scan choose the Write-tool reason.
-        let reason = if diagnostic_words::words(&normalized).is_none() {
+        // "unbalanced"; it never admits the command. Issue #1346: a raw form the
+        // scanner does not model, or a balanced read with a file write, still
+        // chooses the Write-tool reason.
+        let write_reason = file_write_redirect_reason(command, &normalized);
+        let reason = if write_reason.is_some() {
+            write_reason
+        } else if diagnostic_words::words(&normalized).is_none() {
             Some(
                 "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
                     .to_string(),
             )
         } else {
-            file_write_redirect_reason(&normalized)
+            None
         };
         return verify_command_violation(
             normalized,
@@ -1619,7 +1623,7 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         // base value. The new scanner only picks the reason once refusal is
         // already decided.
         if contains_unquoted_redirect_syntax(&normalized) {
-            let reason = file_write_redirect_reason(&normalized);
+            let reason = file_write_redirect_reason(command, &normalized);
             return verify_command_violation(
                 normalized,
                 VerifyCommandViolationKind::ShellControlSyntax,
@@ -1629,7 +1633,7 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         if let Some(diagnosis) = diagnose_leading_cd_verify_command(&normalized) {
             return diagnosis;
         }
-        let reason = file_write_redirect_reason(&normalized);
+        let reason = file_write_redirect_reason(command, &normalized);
         return verify_command_violation(
             normalized,
             VerifyCommandViolationKind::ShellControlSyntax,
@@ -2849,9 +2853,11 @@ fn contains_shell_control_syntax(command: &str) -> bool {
 }
 
 /// The Write-tool reason when the refusal was caused by a file-writing
-/// redirect, and the general `ShellControlSyntax` message otherwise.
-fn file_write_redirect_reason(command: &str) -> Option<String> {
-    redirect_syntax::contains_file_writing_redirect(command)
+/// redirect, and the general `ShellControlSyntax` message otherwise. The raw
+/// command is passed too because the scanner's entry sees pre-normalization
+/// forms (`\` + newline, comments, ANSI-C quotes) that `normalized` lost.
+fn file_write_redirect_reason(raw: &str, normalized: &str) -> Option<String> {
+    redirect_syntax::contains_file_writing_redirect(raw, normalized)
         .then_some(FILE_WRITE_REDIRECT_REASON.to_string())
 }
 

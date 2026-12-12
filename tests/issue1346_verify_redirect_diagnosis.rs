@@ -24,6 +24,16 @@ const R2_PROCESS_SUB: &str = r#"echo "$(cat <(echo a) > out.log)""#;
 const R2_CASE: &str = r#"echo "$(case x in x) echo a > out.log;; esac)""#;
 const R3_ESCAPED_QUOTES: &str = r#"echo "a\"b" > out.log "c\"d""#;
 
+const F3_ANSI_C: &str = r#"echo $'a\'b' > out.log"#;
+const F3_UNQUOTED_BACKTICK: &str = r#"echo `echo \\' > out.log`"#;
+const F3_BRACED: &str = r#"echo "${x:-"'"}" > out.log"#;
+const F3_CONTINUATION_SUB: &str = "echo \"$\\\n(echo a > out.log)\"";
+const F3_CONTINUATION_HEREDOC: &str = "cat <\\\n<EOF > out.log";
+const F3_CONTINUATION_CASE: &str = "ca\\\nse";
+const F3_COMMENT: &str = "echo a\n# don't )";
+const F3_UNBALANCED_DOUBLE: &str = r#"echo "a > b"#;
+const F3_UNBALANCED_SINGLE: &str = "echo 'a > b";
+
 /// The accept/refuse decision and diagnosis kind measured at base 9eadb072
 /// for every corpus entry. Produced by checking out `9eadb072:src/planner/verify.rs`
 /// and running the probe against the five public gates and the diagnosis.
@@ -721,6 +731,51 @@ const BASE_DECISION_TABLE: &[(&str, [bool; 5], Option<&str>)] = &[
         [false, false, false, false, false],
         Some("shell_control_syntax"),
     ),
+    (
+        "echo $'a\\'b' > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo `echo \\\\' > out.log`",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"${x:-\"'\"}\" > out.log",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "echo \"$\\\n(echo a > out.log)\"",
+        [true, true, false, true, false],
+        None,
+    ),
+    (
+        "cat <\\\n<EOF > out.log",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "ca\\\nse",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "echo a\n# don't )",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"a > b",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo 'a > b",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
 ];
 
 /// The command is refused, and not because it was read as a file write. A
@@ -1007,6 +1062,15 @@ fn corpus() -> Vec<String> {
             R2_PROCESS_SUB,
             R2_CASE,
             R3_ESCAPED_QUOTES,
+            F3_ANSI_C,
+            F3_UNQUOTED_BACKTICK,
+            F3_BRACED,
+            F3_CONTINUATION_SUB,
+            F3_CONTINUATION_HEREDOC,
+            F3_CONTINUATION_CASE,
+            F3_COMMENT,
+            F3_UNBALANCED_DOUBLE,
+            F3_UNBALANCED_SINGLE,
         ]
         .map(str::to_string),
     );
@@ -1130,6 +1194,41 @@ fn ambiguous_quoted_writes_keep_the_write_reason() {
             "{command}"
         );
     }
+}
+
+#[test]
+fn raw_ambiguous_forms_keep_the_write_reason() {
+    for command in [
+        F3_ANSI_C,
+        F3_UNQUOTED_BACKTICK,
+        F3_COMMENT,
+        F3_UNBALANCED_DOUBLE,
+        F3_UNBALANCED_SINGLE,
+    ] {
+        let diagnosis = diagnose_verify_command(command);
+        assert_eq!(
+            diagnosis.violation,
+            Some(VerifyCommandViolationKind::ShellControlSyntax),
+            "{command}: {diagnosis:?}"
+        );
+        assert!(
+            diagnosis
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains(REDIRECT_REASON),
+            "{command}: {diagnosis:?}"
+        );
+    }
+    // These are refused (or admitted) before the reason branch; the scanner
+    // unit test carries their write classification and the base decision stays.
+    for command in [F3_BRACED, F3_CONTINUATION_HEREDOC, F3_CONTINUATION_CASE] {
+        assert!(
+            diagnose_verify_command(command).violation.is_some(),
+            "{command}"
+        );
+    }
+    assert_eq!(diagnose_verify_command(F3_CONTINUATION_SUB).violation, None);
 }
 
 #[test]
