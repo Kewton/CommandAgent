@@ -24,6 +24,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   assertions are kept; tests hold the copy to leaving no writing descriptor in
   this process and to the `NotFound`-only fallback. (#1045, PR 2a)
 
+### Fixed
+
+- A verify-step `Bash` refusal no longer calls `2>&1`, `2>/dev/null`, a pure
+  input redirect or a here-string a file-writing redirect; a file-writing
+  redirect or heredoc keeps the Write-tool guidance, every accept/refuse
+  decision is unchanged from 0.1.15, and the duplicated python-fixture clause
+  is gone. (#1346)
+
 ## [0.1.15] - 2026-12-12
 
 ### Changed

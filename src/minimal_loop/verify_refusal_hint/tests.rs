@@ -341,6 +341,75 @@ fn a_base_whose_quoted_whitespace_would_be_collapsed_is_not_named() {
     }
 }
 
+fn three_refusals(command: &str) -> Run {
+    let run = run(RunSessionStepKind::Verify, &vec![command.to_string(); 3]);
+    assert_eq!(
+        run.error.as_deref(),
+        Some("recoverable tool error repeated: verify_command_policy_error"),
+        "{command}: {:?}",
+        run.bash_results
+    );
+    run
+}
+
+fn queued_guidance(run: &Run) -> Vec<(u64, String)> {
+    run.events
+        .iter()
+        .filter(|event| event["event"] == "verify_refusal_feedback_queued")
+        .map(|event| {
+            (
+                event["repeat_count"].as_u64().unwrap(),
+                event["guidance_kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn non_writing_redirects_get_no_write_tool_guidance() {
+    for command in [
+        r#"python3 -m pytest tests/test_domain_py.py -q 2>&1 | grep -E "passed|failed|error" | head -3"#,
+        "pytest -q 2>&1 | grep x | head -3",
+        "pytest -q >|/dev/null | head -3",
+        "python3 app.py < input.csv",
+        r#"python3 -c "print(\"a > b\")" | grep a | head -3"#,
+    ] {
+        let run = three_refusals(command);
+        assert_eq!(
+            queued_guidance(&run),
+            vec![(1, "none".to_string()), (2, "none".to_string())],
+            "{command}"
+        );
+        for result in &run.bash_results {
+            assert!(!result.contains("shell redirects"), "{command}: {result}");
+            assert!(!result.contains(WRITE_HINT), "{command}: {result}");
+        }
+    }
+}
+
+#[test]
+fn file_writing_redirects_keep_the_write_tool_guidance() {
+    for command in [
+        r#"echo "a,b" > fixture.csv"#,
+        "cat <<EOF > fixture.csv",
+        "pytest -q 2>&1 > out.log",
+        r#"echo "a,b" > fixture.csv 2>&1 && npm run build"#,
+        r#"echo "a\"b" > out.log "c\"d""#,
+        "echo a\n# don't )",
+    ] {
+        let run = three_refusals(command);
+        assert_eq!(
+            queued_guidance(&run),
+            vec![
+                (1, "write_tool".to_string()),
+                (2, "repeat_write_then_verifier".to_string())
+            ],
+            "{command}"
+        );
+        assert!(run.bash_results[0].contains(WRITE_HINT), "{command}");
+    }
+}
+
 #[test]
 fn a_base_the_shared_diagnosis_flags_is_not_named_though_the_runtime_checks_admit_it() {
     let base = "npm install";
