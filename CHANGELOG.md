@@ -8,6 +8,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Recovery: the treatment/observation workspace copy (`copy_source_tree`) and
+  the promotion/restore copy into the live workspace (`sync_source_tree`) copy
+  an executable file in a `/bin/cp` process of its own, now started through the
+  shared bounded child-process runner (a fixed 120-second bound, the child
+  environment allowlist and session apply, and the TUI status shows the command
+  while it runs), so no descriptor open for writing on the copy lives in the
+  commandagent process, where a child forked in that window could carry it to
+  an exec of the copy and fail with `ETXTBSY`. A host without `/bin/cp`
+  (`NotFound`) falls back to `fs::copy`; a non-zero status, a timeout, or any
+  other start error still fails. `capture` is unchanged: its boundary snapshot
+  is never exec'd in place. Content, mode, error context, and the existing
+  assertions are kept; tests hold the copy to leaving no writing descriptor in
+  this process and to the `NotFound`-only fallback. (#1045, PR 2a)
+
 ### Fixed
 
 - A verify-step `Bash` refusal no longer calls `2>&1`, `2>/dev/null`, a pure
