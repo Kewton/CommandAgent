@@ -9,12 +9,676 @@
 use std::path::Path;
 
 use commandagent::planner::verify::{
-    VerifyCommandViolationKind, dependency_install_verify_segment, diagnose_verify_command,
-    normalize_planner_verify_command, normalize_runtime_bash_command_for_boundary,
-    normalize_verify_command, validate_verify_command,
+    VerifyCommandViolationKind, contains_unquoted_redirect_syntax,
+    dependency_install_verify_segment, diagnose_verify_command, normalize_planner_verify_command,
+    normalize_runtime_bash_command_for_boundary, normalize_verify_command, validate_verify_command,
 };
 
 const REDIRECT_REASON: &str = "create or write files with shell redirects";
+
+/// The accept/refuse decision and diagnosis kind measured at base 9eadb072
+/// for every corpus entry. Produced by checking out `9eadb072:src/planner/verify.rs`
+/// and running the probe against the five public gates and the diagnosis.
+const BASE_DECISION_TABLE: &[(&str, [bool; 5], Option<&str>)] = &[
+    (
+        "python3 -m pytest tests/test_domain_py.py -q 2>&1 | grep -E \"passed|failed|error\" | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>&1 && npm run build",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>/dev/null && npm test",
+        [false, false, false, true, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"a,b\" > fixture.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cat <<EOF > fixture.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cat <<-EOF > fixture.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd &> out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd >| out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd 2> err.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>&1 > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>/dev/null > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"a,b\" > fixture.csv 2>&1",
+        [true, true, false, false, false],
+        Some("stderr_merge_stripped"),
+    ),
+    (
+        "pytest -q >/dev/null.txt",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>/dev/null2",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q >/dev/null/sub",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(\\\"a > b\\\")\" | grep a | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm install 2>&1 && npm test",
+        [false, false, false, false, true],
+        Some("setup_or_dev_server"),
+    ),
+    (
+        "cd sub && pytest -q -k \"a\\\" > \\\"b\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cd sub && pytest -q -k \"a\\\" < \\\"b\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cd ../escape && python3 app.py < input.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd >&1.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd >&2026.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd >&-out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd >&2",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cmd >&2-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"$(echo a > out.log)\"",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "echo \"`echo a > out.log`\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"$(cat <<EOF > fixture.csv)\"",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "echo \"$(echo a)\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    ("\"a\\\" > \\\"b\"", [true, true, true, true, false], None),
+    ("'a > b'", [true, true, true, true, false], None),
+    ("\\>", [false, false, false, false, false], Some("blocked")),
+    (
+        "\"a\\\\\" > f",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "a\\\"b > c",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>&1",
+        [true, true, true, true, false],
+        Some("stderr_merge_stripped"),
+    ),
+    (
+        "npm test 1>&2",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test >&1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>& 1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test <&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>&1 | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "npm test 2>&1 | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>/dev/null",
+        [true, true, true, true, false],
+        Some("stderr_suppression_stripped"),
+    ),
+    (
+        "npm test 2>/dev/null | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "npm test 2>/dev/null | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test < input.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test <<< \"data\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test >/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test >> /dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test >|/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test &>/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test >/dev/null.txt",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test >> out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>&1 > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test 2>/dev/null > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test && npm run build",
+        [false, false, true, true, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test | grep passed",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "npm test <<EOF > fixture.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>&1",
+        [true, true, true, true, false],
+        Some("stderr_merge_stripped"),
+    ),
+    (
+        "pytest -q 1>&2",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q >&1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>& 1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q <&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>&1 | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "pytest -q 2>&1 | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>/dev/null",
+        [true, true, true, true, false],
+        Some("stderr_suppression_stripped"),
+    ),
+    (
+        "pytest -q 2>/dev/null | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "pytest -q 2>/dev/null | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q < input.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q <<< \"data\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q >/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q >> /dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q >|/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q &>/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q >/dev/null.txt",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q >> out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>&1 > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q 2>/dev/null > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q && npm run build",
+        [false, false, true, true, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q | grep passed",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "pytest -q <<EOF > fixture.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py 2>&1",
+        [true, true, true, true, false],
+        Some("stderr_merge_stripped"),
+    ),
+    (
+        "python3 app.py 1>&2",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py >&1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py 2>& 1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py 2>&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py <&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py 2>&1 | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "python3 app.py 2>&1 | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py 2>/dev/null",
+        [true, true, true, true, false],
+        Some("stderr_suppression_stripped"),
+    ),
+    (
+        "python3 app.py 2>/dev/null | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "python3 app.py 2>/dev/null | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py < input.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py <<< \"data\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py >/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py >> /dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py >|/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py &>/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py >/dev/null.txt",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py >> out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py 2>&1 > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py 2>/dev/null > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py && npm run build",
+        [false, false, false, true, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py | grep passed",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 app.py <<EOF > fixture.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>&1",
+        [true, true, true, true, false],
+        Some("stderr_merge_stripped"),
+    ),
+    (
+        "python3 -c \"print(1)\" 1>&2",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" >&1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>& 1",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" <&-",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>&1 | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>&1 | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>/dev/null",
+        [true, true, true, true, false],
+        Some("stderr_suppression_stripped"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>/dev/null | head -3",
+        [true, true, true, true, false],
+        Some("output_pipe_stripped"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>/dev/null | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" < input.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" <<< \"data\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" >/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" >> /dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" >|/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" &>/dev/null",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" >/dev/null.txt",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" >> out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>&1 > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" 2>/dev/null > out.log",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" && npm run build",
+        [false, false, false, true, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" | grep passed",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "python3 -c \"print(1)\" <<EOF > fixture.csv",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+];
 
 /// The command is refused, and not because it was read as a file write. A
 /// trailing `2>&1`, `2>/dev/null` or `| head` is repaired before the
@@ -172,10 +836,9 @@ fn redirect_reason_names_the_python_fixture_guidance_once() {
     );
 }
 
-/// The exact base predicate (`find_outside_quotes` in `verify.rs` at base): it
-/// knows quotes but not `\"` escapes, and treats every unquoted `<` or `>` as a
-/// redirect. Kept in the test as the decision oracle, never called by product
-/// code.
+/// The base `find_outside_quotes` redirect predicate, copied verbatim as the
+/// Issue #1346 B3 reference: it knows quotes but not `\"` escapes, and treats
+/// every unquoted `<` or `>` as a redirect. Never called by product code.
 fn old_contains_file_redirect_syntax(text: &str) -> bool {
     fn find_outside_quotes(text: &str, needle: &str) -> Option<usize> {
         let needle_bytes = needle.as_bytes();
@@ -204,112 +867,11 @@ fn old_contains_file_redirect_syntax(text: &str) -> bool {
     find_outside_quotes(text, ">").is_some() || find_outside_quotes(text, "<").is_some()
 }
 
-/// The base `shell_control::contains`, copied as a test oracle.
-fn old_contains_shell_control_syntax(command: &str) -> bool {
-    #[derive(Clone, Copy)]
-    enum Quote {
-        Unquoted,
-        Single,
-        Double,
-    }
-    let bytes = command.as_bytes();
-    let mut quote = Quote::Unquoted;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match quote {
-            Quote::Unquoted => match bytes[index] {
-                b'\\' => index += if index + 1 < bytes.len() { 2 } else { 1 },
-                b'\'' => {
-                    quote = Quote::Single;
-                    index += 1;
-                }
-                b'"' => {
-                    quote = Quote::Double;
-                    index += 1;
-                }
-                b'$' if bytes.get(index + 1) == Some(&b'(') => return true,
-                b';' | b'&' | b'|' | b'<' | b'>' | b'`' | b'\n' | b'\r' => return true,
-                _ => index += 1,
-            },
-            Quote::Single => {
-                if bytes[index] == b'\'' {
-                    quote = Quote::Unquoted;
-                }
-                index += 1;
-            }
-            Quote::Double => match bytes[index] {
-                b'"' => {
-                    quote = Quote::Unquoted;
-                    index += 1;
-                }
-                b'\\'
-                    if bytes
-                        .get(index + 1)
-                        .is_some_and(|byte| matches!(byte, b'$' | b'`' | b'"' | b'\\' | b'\n')) =>
-                {
-                    index += if index + 1 < bytes.len() { 2 } else { 1 };
-                }
-                b'$' if bytes.get(index + 1) == Some(&b'(') => return true,
-                b'`' => return true,
-                _ => index += 1,
-            },
-        }
-    }
-    false
-}
-
 fn decisions(command: &str, root: &Path) -> [bool; 5] {
     [
         normalize_verify_command(command).is_ok(),
         validate_verify_command(command).is_ok(),
         normalize_planner_verify_command(command).is_ok(),
-        normalize_runtime_bash_command_for_boundary(command, root).is_ok(),
-        dependency_install_verify_segment(command).is_some(),
-    ]
-}
-
-/// The base planner admission, mirroring base `normalize_planner_verify_command`
-/// with the old predicates. Only the fall-through split result is taken from the
-/// current code because the patch does not touch it; the branch the patch could
-/// move is decided by the old predicate here.
-fn base_planner_decision(command: &str) -> bool {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let lines = trimmed
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    if lines.len() > 1 {
-        return lines.iter().all(|line| base_planner_decision(line));
-    }
-    match normalize_verify_command(trimmed) {
-        Ok(normalized) => {
-            let normalized = normalized.as_str();
-            if normalized != trimmed && old_contains_shell_control_syntax(normalized) {
-                return base_planner_decision(normalized);
-            }
-            true
-        }
-        Err(_) => {
-            if old_contains_file_redirect_syntax(trimmed)
-                || !old_contains_shell_control_syntax(trimmed)
-            {
-                return false;
-            }
-            // The split path is unchanged by this patch.
-            normalize_planner_verify_command(trimmed).is_ok()
-        }
-    }
-}
-
-fn base_decisions(command: &str, root: &Path) -> [bool; 5] {
-    [
-        normalize_verify_command(command).is_ok(),
-        validate_verify_command(command).is_ok(),
-        base_planner_decision(command),
         normalize_runtime_bash_command_for_boundary(command, root).is_ok(),
         dependency_install_verify_segment(command).is_some(),
     ]
@@ -335,6 +897,27 @@ fn corpus() -> Vec<String> {
         "pytest -q >/dev/null/sub".to_string(),
         r#"python3 -c "print(\"a > b\")" | grep a | head -3"#.to_string(),
         "npm install 2>&1 && npm test".to_string(),
+        // B1: the base admission predicate must still decide these.
+        r#"cd sub && pytest -q -k "a\" > \"b""#.to_string(),
+        r#"cd sub && pytest -q -k "a\" < \"b""#.to_string(),
+        "cd ../escape && python3 app.py < input.csv".to_string(),
+        // B2(a): only a whole-token fd number, `-`, or `digits-` is a dup/close.
+        "cmd >&1.log".to_string(),
+        "cmd >&2026.csv".to_string(),
+        "cmd >&-out.log".to_string(),
+        "cmd >&2".to_string(),
+        "cmd >&2-".to_string(),
+        // B2(b): substitutions inside double quotes and backticks stay visible.
+        r#"echo "$(echo a > out.log)""#.to_string(),
+        "echo \"`echo a > out.log`\"".to_string(),
+        r#"echo "$(cat <<EOF > fixture.csv)""#.to_string(),
+        r#"echo "$(echo a)""#.to_string(),
+        // Quote and escape boundaries.
+        r#""a\" > \"b""#.to_string(),
+        r#"'a > b'"#.to_string(),
+        r#"\>"#.to_string(),
+        r#""a\\" > f"#.to_string(),
+        r#"a\"b > c"#.to_string(),
     ];
     for base in [
         "npm test",
@@ -379,13 +962,85 @@ fn corpus() -> Vec<String> {
 fn five_gates_keep_the_base_decision_across_the_corpus() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
+    for (command, expected_decisions, expected_kind) in BASE_DECISION_TABLE {
+        assert_eq!(
+            decisions(command, &root),
+            *expected_decisions,
+            "{command}: decisions"
+        );
+        let kind = diagnose_verify_command(command)
+            .violation
+            .map(|violation| violation.as_str());
+        assert_eq!(kind, *expected_kind, "{command}: diagnosis kind");
+    }
+}
+
+#[test]
+fn the_pinned_table_covers_the_whole_corpus() {
+    let corpus = corpus();
+    assert_eq!(BASE_DECISION_TABLE.len(), corpus.len());
+    for (index, command) in corpus.iter().enumerate() {
+        assert_eq!(
+            BASE_DECISION_TABLE[index].0, command,
+            "table row {index} is out of corpus order"
+        );
+    }
+}
+
+#[test]
+fn base_admission_predicate_matches_the_reference_on_the_corpus() {
     for command in corpus() {
         assert_eq!(
-            decisions(&command, &root),
-            base_decisions(&command, &root),
+            contains_unquoted_redirect_syntax(&command),
+            old_contains_file_redirect_syntax(&command),
             "{command}"
         );
     }
+}
+
+#[test]
+fn base_redirect_branch_keeps_its_refusal_and_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // The base predicate decides the branch even when the new scanner sees no
+    // file write; the reason is the general shell-control message.
+    for command in [
+        r#"cd sub && pytest -q -k "a\" > \"b""#,
+        r#"cd sub && pytest -q -k "a\" < \"b""#,
+        "cd ../escape && python3 app.py < input.csv",
+        "pytest -q 2>&1 | grep x | head -3",
+    ] {
+        assert_eq!(decisions(command, &root), [false; 5], "{command}");
+        let diagnosis = diagnose_verify_command(command);
+        assert_eq!(
+            diagnosis.violation,
+            Some(VerifyCommandViolationKind::ShellControlSyntax),
+            "{command}: {diagnosis:?}"
+        );
+        let reason = diagnosis.reason.as_deref().unwrap_or_default();
+        assert!(!reason.contains(REDIRECT_REASON), "{command}: {reason}");
+        assert!(
+            reason.contains("verify command may not use shell control syntax"),
+            "{command}: {reason}"
+        );
+    }
+    // Inside the same branch, a real file write keeps the Write-tool reason.
+    let command = r#"cd sub && pytest -q -k "a\" > \"b" > out.log"#;
+    assert_eq!(decisions(command, &root), [false; 5]);
+    let diagnosis = diagnose_verify_command(command);
+    assert_eq!(
+        diagnosis.violation,
+        Some(VerifyCommandViolationKind::ShellControlSyntax),
+        "{command}: {diagnosis:?}"
+    );
+    assert!(
+        diagnosis
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains(REDIRECT_REASON),
+        "{command}: {diagnosis:?}"
+    );
 }
 
 #[test]

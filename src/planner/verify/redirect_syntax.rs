@@ -14,7 +14,9 @@ enum Quote {
 /// `&>`, `&>>` with a target other than an FD duplication/close or the exact
 /// `/dev/null` discard, or a heredoc (`<<` / `<<-`). Input redirects
 /// (`< path`, `0< path`, `<&<digits>`, `<&-`) and here-strings (`<<<`) write
-/// nothing and do not count.
+/// nothing and do not count. Redirects inside a double-quoted `$(...)` or
+/// backtick substitution count; an unsupported or unterminated substitution
+/// fails safe to "writes".
 pub(super) fn contains_file_writing_redirect(command: &str) -> bool {
     let bytes = command.as_bytes();
     let mut quote = Quote::Unquoted;
@@ -46,13 +48,13 @@ pub(super) fn contains_file_writing_redirect(command: &str) -> bool {
                     }
                 }
                 b'>' => {
-                    if output_redirect_writes_file(bytes, index + 1) {
+                    if output_redirect_writes_file(bytes, index + 1, true) {
                         return true;
                     }
                     index += 1;
                 }
                 b'&' if bytes.get(index + 1) == Some(&b'>') => {
-                    if output_redirect_writes_file(bytes, index + 2) {
+                    if output_redirect_writes_file(bytes, index + 2, false) {
                         return true;
                     }
                     index += 2;
@@ -73,6 +75,26 @@ pub(super) fn contains_file_writing_redirect(command: &str) -> bool {
                 b'\\' if double_quote_escape(bytes.get(index + 1).copied()) => {
                     index += escaped_width(bytes, index);
                 }
+                b'$' if bytes.get(index + 1) == Some(&b'(') => {
+                    // Command substitution inside double quotes still runs its
+                    // redirects. Unsupported nesting fails safe to "writes".
+                    let Some(end) = command_substitution_end(bytes, index + 2) else {
+                        return true;
+                    };
+                    if contains_file_writing_redirect(&command[index + 2..end]) {
+                        return true;
+                    }
+                    index = end + 1;
+                }
+                b'`' => {
+                    let Some(end) = backtick_end(bytes, index + 1) else {
+                        return true;
+                    };
+                    if contains_file_writing_redirect(&command[index + 1..end]) {
+                        return true;
+                    }
+                    index = end + 1;
+                }
                 _ => index += 1,
             },
         }
@@ -81,26 +103,23 @@ pub(super) fn contains_file_writing_redirect(command: &str) -> bool {
 }
 
 /// `index` points just after the `>` that opened the output redirect. The
-/// `[>]` and `[>|]` forms are consumed first, then the target decides.
-fn output_redirect_writes_file(bytes: &[u8], index: usize) -> bool {
+/// `[>]` and `[>|]` forms are consumed first, then the target decides. Only the
+/// single `>` form (and not `>>`, `>|`, or `&>`) can carry an FD duplication.
+fn output_redirect_writes_file(bytes: &[u8], index: usize, mut allow_fd: bool) -> bool {
     let mut after = index;
     if matches!(bytes.get(after), Some(&b'>') | Some(&b'|')) {
         after += 1;
+        allow_fd = false;
     }
-    if bytes.get(after) == Some(&b'&') {
+    if allow_fd && bytes.get(after) == Some(&b'&') {
         let mut target = after + 1;
         while bytes.get(target).is_some_and(u8::is_ascii_whitespace) {
             target += 1;
         }
-        // `2>&1`, `2>& 1`, `>&2`, `2>&-`: duplication or close, no file.
-        if bytes
-            .get(target)
-            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'-')
-        {
-            return false;
-        }
-        // `>& out.log` is the `&> out.log` spelling: a file target.
-        return !is_dev_null_target(bytes, target);
+        // Only a whole-token number, `-`, or `digits-` is FD duplication or a
+        // close (`2>&1`, `2>& 1`, `2>&-`, `2>&2-`). `>&1.log`, `>&2026.csv`
+        // and `>&-out.log` write a file.
+        return !is_fd_duplication_or_close(bytes, target);
     }
     let mut target = after;
     while bytes.get(target).is_some_and(u8::is_ascii_whitespace) {
@@ -124,6 +143,86 @@ fn is_dev_null_target(bytes: &[u8], index: usize) -> bool {
                 || matches!(byte, b'|' | b';' | b'&' | b')' | b'(' | b'<' | b'>')
         }
     }
+}
+
+/// A whole-token FD duplication/close target: a non-empty digit run, `-`, or
+/// a digit run followed by `-`. Everything else is a file target (fail-safe).
+fn is_fd_duplication_or_close(bytes: &[u8], index: usize) -> bool {
+    let mut end = index;
+    while let Some(byte) = bytes.get(end) {
+        if is_redirect_token_end(*byte) {
+            break;
+        }
+        end += 1;
+    }
+    let target = &bytes[index..end];
+    if target == b"-" {
+        return true;
+    }
+    let digits = target.strip_suffix(b"-").unwrap_or(target);
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
+fn is_redirect_token_end(byte: u8) -> bool {
+    byte.is_ascii_whitespace() || matches!(byte, b';' | b'|' | b'&' | b')' | b'(' | b'<' | b'>')
+}
+
+/// The `)` closing a `$(` whose body starts at `start`. Nested `$(` or an
+/// unterminated substitution is unsupported, and the caller fails safe to
+/// "writes".
+fn command_substitution_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut quote = Quote::Unquoted;
+    let mut index = start;
+    while index < bytes.len() {
+        match quote {
+            Quote::Unquoted => match bytes[index] {
+                b'\\' => index += escaped_width(bytes, index),
+                b'\'' => {
+                    quote = Quote::Single;
+                    index += 1;
+                }
+                b'"' => {
+                    quote = Quote::Double;
+                    index += 1;
+                }
+                b'$' if bytes.get(index + 1) == Some(&b'(') => return None,
+                b')' => return Some(index),
+                _ => index += 1,
+            },
+            Quote::Single => {
+                if bytes[index] == b'\'' {
+                    quote = Quote::Unquoted;
+                }
+                index += 1;
+            }
+            Quote::Double => match bytes[index] {
+                b'"' => {
+                    quote = Quote::Unquoted;
+                    index += 1;
+                }
+                b'\\' if double_quote_escape(bytes.get(index + 1).copied()) => {
+                    index += escaped_width(bytes, index);
+                }
+                b'$' if bytes.get(index + 1) == Some(&b'(') => return None,
+                b'`' => return None,
+                _ => index += 1,
+            },
+        }
+    }
+    None
+}
+
+/// The backtick closing a substitution whose body starts at `start`.
+fn backtick_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += escaped_width(bytes, index),
+            b'`' => return Some(index),
+            _ => index += 1,
+        }
+    }
+    None
 }
 
 fn escaped_width(bytes: &[u8], index: usize) -> usize {
@@ -198,5 +297,46 @@ mod tests {
         ));
         assert!(!contains_file_writing_redirect(r"printf \>"));
         assert!(contains_file_writing_redirect(r#"echo "a" > out.log"#));
+    }
+
+    #[test]
+    fn fd_duplication_needs_the_whole_target_token() {
+        // Only a whole-token number, `-`, or `digits-` is a dup/close.
+        for command in [
+            "cmd >&1", "cmd >& 1", "cmd >&2", "cmd >&2-", "cmd >&-", "cmd >&10",
+        ] {
+            assert!(!contains_file_writing_redirect(command), "{command}");
+        }
+        for command in [
+            "cmd >&1.log",
+            "cmd >&2026.csv",
+            "cmd >&-out.log",
+            "cmd >&1.log 2>/dev/null",
+            "cmd >>&1",
+            "cmd &>&1",
+        ] {
+            assert!(contains_file_writing_redirect(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn quoted_command_substitutions_are_scanned_for_writes() {
+        for command in [
+            r#"echo "$(echo a > out.log)""#,
+            "echo \"`echo a > out.log`\"",
+            r#"echo "$(cat <<EOF > fixture.csv)""#,
+            r#"echo "$(echo $(date) > out.log)""#,
+            r#"echo "$(echo a > out.log""#,
+            "echo \"`echo a > out.log\"",
+        ] {
+            assert!(contains_file_writing_redirect(command), "{command}");
+        }
+        for command in [
+            r#"echo "$(echo a)""#,
+            r#"echo "a > b""#,
+            "echo \"`echo a`\"",
+        ] {
+            assert!(!contains_file_writing_redirect(command), "{command}");
+        }
     }
 }
