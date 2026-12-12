@@ -8,6 +8,57 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-12
+
+### Changed
+
+- Contributor tooling: the `gui_server` integration tests stage every
+  executable fixture (and the extension-root modes) through one helper that
+  writes in a separate process, the `copy_a_program_elsewhere` shape from
+  Issue #1025, so no descriptor open for writing reaches a fork and an exec of
+  the fixture can no longer fail with `ETXTBSY`; the `#338` retry
+  (`run_fixture_command` and its `ETXTBSY`-only bounded retry) is gone, and the
+  isolation guardrail's `gui_server` exec-mode limit only went down (24 to 0).
+  Every test case and assertion is kept, and a new test holds the helper to
+  reporting a failed stage. The product copies in `recovery_snapshot.rs` were
+  checked, not changed. (#1045, PR 1)
+- Contributor tooling: the OpenAI run-budget test fake stops when a test calls
+  `finish()` instead of idling for 2.5 seconds after the last request, so the
+  24-row replay-refusal test no longer pays a fixed wait per row. Every case
+  and assertion is kept. (#1258)
+- Contributor tooling: the protection coverage audit shares each source file's
+  immutable text and reuses its per-file transforms (comment and string
+  elision, test-item removal, statement splitting, module declarations) by file
+  content, so the three weakened-variant tests no longer copy and re-lex the
+  whole tree for every variant; every variant, assertion, and violation text is
+  unchanged, and a new test compares the memoized audit with an unmemoized one
+  on the real tree and cross-file mutations. (#1281)
+- Contributor tooling: the corpus regression and the profile-tool start-refusal
+  and commit-reach tests run as deterministic shards, so no single test holds
+  the nextest run. Every corpus directory, refusal-by-entry cell, and session
+  entry still runs exactly once, and new completeness tests fail if a shard
+  misses or duplicates one. The pinned shell is hashed once per process. No
+  assertion, case, time bound, retry, or growth baseline changed. (#1282)
+- Contributor tooling: a new integration test drives the real Next.js final
+  acceptance path end to end (dependency reconciliation with
+  `npm install --ignore-scripts`, then the completion contract's
+  `npm run build`/`next build`) and fails, rather than skips, when `npm`, the
+  registry, or the build is unavailable. With that coverage in place, the four
+  slow runner tests use a passing `npm run build` shim that exits 2 on any
+  other argument, so they keep every assertion and case without spawning npm
+  or Next. (#1258)
+- Contributor tooling: the process-global secret-scope registry records the
+  thread that installed each scope, and the test-only reset removes only the
+  caller's registrations. A sibling library test's reset no longer unmasks the
+  `terminal_report` summary it does not own, so the existing-body masking test
+  is deterministic under parallel load. No timeout, retry, case, assertion, or
+  guardrail baseline changed. (#1197)
+- Contributor tooling: `docs/dev/perf-notes.md` records the build- and
+  test-stage memory measurements for the `test-all-targets` verify gate under
+  the 12,288 MB process-tree cap, including the worst-case peaks, the processes
+  at the peak, and ranked headroom proposals. The cap, gates, tests, and
+  assertions are unchanged. (#1294)
+
 ## [0.1.14] - 2026-12-11
 
 ### Changed

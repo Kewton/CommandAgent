@@ -5,6 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -99,6 +100,7 @@ fn last_attempt(ledger_file: &Path) -> Option<Value> {
 }
 
 struct Fake {
+    stop: Arc<AtomicBool>,
     server: std::thread::JoinHandle<Vec<Received>>,
 }
 
@@ -108,21 +110,30 @@ impl Fake {
         TcpListener::bind("127.0.0.1:0").unwrap()
     }
 
-    /// Answers each POST in turn with `replies`, reading `ledger_file` as each arrives, and stops
-    /// once nobody connects for a while.
+    /// Answers each POST in turn with `replies`, reading `ledger_file` as each arrives. Once
+    /// `finish` asks it to stop, it first records every connection already waiting, then
+    /// returns.
     fn serve(listener: TcpListener, replies: Vec<Reply>, ledger_file: Option<PathBuf>) -> Self {
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
         let server = std::thread::spawn(move || {
             let mut received = Vec::new();
             let mut replies = replies.into_iter();
             let mut idle = Duration::ZERO;
-            while idle < Duration::from_millis(2_500) {
+            loop {
+                // Accept before looking at the stop flag, so a request already queued when
+                // `finish` set it is recorded; only an empty queue ends the loop.
                 let (mut stream, _) = match listener.accept() {
                     Ok(accepted) => accepted,
+                    Err(_) if stopping.load(Ordering::SeqCst) => break,
                     Err(_) => {
                         std::thread::sleep(Duration::from_millis(10));
                         idle += Duration::from_millis(10);
+                        if idle >= Duration::from_millis(2_500) {
+                            break;
+                        }
                         continue;
                     }
                 };
@@ -173,10 +184,11 @@ impl Fake {
             }
             received
         });
-        Self { server }
+        Self { stop, server }
     }
 
     fn finish(self) -> Vec<Received> {
+        self.stop.store(true, Ordering::SeqCst);
         self.server.join().unwrap()
     }
 }
@@ -512,6 +524,46 @@ fn a_wallet_whose_endpoint_is_not_where_the_client_posts_sends_nothing() {
     assert_eq!(fake.finish().len(), 0);
     assert!(world.attempts().is_empty());
     let _ = world.workspace;
+}
+
+/// Issue #1258: `finish` stops the fake without waiting out the idle period, and a request
+/// already queued when it asks to stop is still recorded.
+#[test]
+fn fake_finish_drains_unexpected_request_without_idle_wait() {
+    // The first reply is held back, so the second connection is still queued when `finish`
+    // asks the fake to stop.
+    let listener = Fake::bind();
+    let address = listener.local_addr().unwrap();
+    let fake = Fake::serve(
+        listener,
+        vec![Reply::Silent(Duration::from_millis(300))],
+        None,
+    );
+    let mut first = TcpStream::connect(address).unwrap();
+    write!(first, "POST /first HTTP/1.1\r\nContent-Length: 0\r\n\r\n").unwrap();
+    let mut second = TcpStream::connect(address).unwrap();
+    write!(second, "POST /second HTTP/1.1\r\nContent-Length: 0\r\n\r\n").unwrap();
+    let started = std::time::Instant::now();
+    let received = fake.finish();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "finish() waited out the idle period: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0].line, "POST /first HTTP/1.1");
+    assert_eq!(received[1].line, "POST /second HTTP/1.1");
+
+    // A fake whose request never came records none, so a test that expects one still fails
+    // instead of waiting for it.
+    let fake = Fake::serve(Fake::bind(), vec![], None);
+    let started = std::time::Instant::now();
+    assert!(fake.finish().is_empty());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "finish() waited for a request that was never sent: {:?}",
+        started.elapsed()
+    );
 }
 
 /// The factory, in a child whose environment holds a key and the selection. A `tests` module
