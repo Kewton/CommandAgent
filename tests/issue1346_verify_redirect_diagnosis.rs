@@ -34,6 +34,14 @@ const F3_COMMENT: &str = "echo a\n# don't )";
 const F3_UNBALANCED_DOUBLE: &str = r#"echo "a > b"#;
 const F3_UNBALANCED_SINGLE: &str = "echo 'a > b";
 
+const F4_LEADING_CD_PIPE: &str = "cd sub && echo \"$\\\n(echo a > out.log)\" | grep x | head -3";
+const F4_LEADING_CD_ONLY: &str = "cd sub && echo \"$\\\n(echo a > out.log)\"";
+const F4_LEADING_CD_COMMENT: &str =
+    "cd sub && echo a\n# '\necho b > out.log\necho \\' | grep x | head -3";
+const F4_COMMENT_FIRST_LINE: &str = "# '\necho a > out.log\necho \\' | grep x | head -3";
+const F4_COMMENT_IN_SUB: &str = "echo \"$(echo a # )\necho b > out.log\n)\"";
+const F4_PIPE_CONTINUATION: &str = "echo \"$\\\n(echo a > out.log)\" | grep x | head -3";
+
 /// The accept/refuse decision and diagnosis kind measured at base 9eadb072
 /// for every corpus entry. Produced by checking out `9eadb072:src/planner/verify.rs`
 /// and running the probe against the five public gates and the diagnosis.
@@ -776,6 +784,36 @@ const BASE_DECISION_TABLE: &[(&str, [bool; 5], Option<&str>)] = &[
         [false, false, false, false, false],
         Some("shell_control_syntax"),
     ),
+    (
+        "cd sub && echo \"$\\\n(echo a > out.log)\" | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cd sub && echo \"$\\\n(echo a > out.log)\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "cd sub && echo a\n# '\necho b > out.log\necho \\' | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "# '\necho a > out.log\necho \\' | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"$(echo a # )\necho b > out.log\n)\"",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "echo \"$\\\n(echo a > out.log)\" | grep x | head -3",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
 ];
 
 /// The command is refused, and not because it was read as a file write. A
@@ -1071,6 +1109,12 @@ fn corpus() -> Vec<String> {
             F3_COMMENT,
             F3_UNBALANCED_DOUBLE,
             F3_UNBALANCED_SINGLE,
+            F4_LEADING_CD_PIPE,
+            F4_LEADING_CD_ONLY,
+            F4_LEADING_CD_COMMENT,
+            F4_COMMENT_FIRST_LINE,
+            F4_COMMENT_IN_SUB,
+            F4_PIPE_CONTINUATION,
         ]
         .map(str::to_string),
     );
@@ -1229,6 +1273,39 @@ fn raw_ambiguous_forms_keep_the_write_reason() {
         );
     }
     assert_eq!(diagnose_verify_command(F3_CONTINUATION_SUB).violation, None);
+}
+
+#[test]
+fn leading_cd_and_multiline_comments_keep_the_write_reason() {
+    for command in [
+        F4_LEADING_CD_PIPE,
+        F4_LEADING_CD_ONLY,
+        F4_LEADING_CD_COMMENT,
+        F4_COMMENT_FIRST_LINE,
+        F4_PIPE_CONTINUATION,
+    ] {
+        let diagnosis = diagnose_verify_command(command);
+        assert_eq!(
+            diagnosis.violation,
+            Some(VerifyCommandViolationKind::ShellControlSyntax),
+            "{command}: {diagnosis:?}"
+        );
+        assert!(
+            diagnosis
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains(REDIRECT_REASON),
+            "{command}: {diagnosis:?}"
+        );
+    }
+    // The `$()` form is refused earlier as blocked; the scanner unit test
+    // carries its write classification.
+    assert!(
+        diagnose_verify_command(F4_COMMENT_IN_SUB)
+            .violation
+            .is_some()
+    );
 }
 
 #[test]

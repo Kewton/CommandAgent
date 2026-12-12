@@ -30,7 +30,7 @@ fn raw_needs_write_fallback(command: &str) -> bool {
         || command.contains('`')
         || command.contains("${")
         || has_line_continuation(command)
-        || has_comment_after_newline(command)
+        || has_multiline_comment(command)
         || (!quotes_balanced(command) && (command.contains('>') || command.contains('<')))
 }
 
@@ -40,10 +40,11 @@ fn has_line_continuation(command: &str) -> bool {
         || bytes.windows(3).any(|window| window == b"\\\r\n")
 }
 
-fn has_comment_after_newline(command: &str) -> bool {
-    command
-        .find('\n')
-        .is_some_and(|newline| command[newline..].contains('#'))
+fn has_multiline_comment(command: &str) -> bool {
+    // Any `#` on any line of a multi-line command may start a comment; we do
+    // not parse comments, so the whole command fails safe to "writes". A `#`
+    // on a single line (e.g. `grep '#'`) does not.
+    command.contains('\n') && command.contains('#')
 }
 
 fn quotes_balanced(command: &str) -> bool {
@@ -465,11 +466,20 @@ mod tests {
             "cat <\\\n<EOF > out.log",
             "ca\\\nse",
             "echo a\n# don't )",
+            "# '\necho a > out.log\necho \\' | grep x | head -3",
+            "echo \"$(echo a # )\necho b > out.log\n)\"",
             r#"echo "a > b"#,
             "echo 'a > b",
         ] {
             assert!(
                 contains_file_writing_redirect(command, command),
+                "{command}"
+            );
+        }
+        // A `#` on a single line is not a comment shape.
+        for command in ["grep '#' file | head -3", "echo '# no newline'"] {
+            assert!(
+                !contains_file_writing_redirect(command, command),
                 "{command}"
             );
         }

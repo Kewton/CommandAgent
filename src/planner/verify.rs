@@ -1630,7 +1630,16 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
                 reason,
             );
         }
-        if let Some(diagnosis) = diagnose_leading_cd_verify_command(&normalized) {
+        if let Some(mut diagnosis) = diagnose_leading_cd_verify_command(&normalized) {
+            // Issue #1346 r4: the recursive diagnosis only sees the
+            // newline-collapsed command, so the raw form cannot reach its
+            // reason selection. Keep its verdict and violation, and promote
+            // the reason when the raw scan says "writes".
+            if diagnosis.violation == Some(VerifyCommandViolationKind::ShellControlSyntax)
+                && let Some(reason) = file_write_redirect_reason(command, &normalized)
+            {
+                diagnosis.reason = Some(reason);
+            }
             return diagnosis;
         }
         let reason = file_write_redirect_reason(command, &normalized);
