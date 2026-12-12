@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Recovery: the treatment/observation workspace copy (`copy_source_tree`) and
+  the promotion/restore copy into the live workspace (`sync_source_tree`) copy
+  an executable file in a process of its own (`/bin/cp`), so no descriptor open
+  for writing on the copy lives in the commandagent process, where a child
+  forked in that window could carry it to an exec of the copy and fail with
+  `ETXTBSY`. `capture` is unchanged: its boundary snapshot is never exec'd in
+  place. Content, mode, error context, and the existing assertions are kept; a
+  new test holds the copy to leaving no writing descriptor in this process.
+  (#1045, PR 2a)
+
 ## [0.1.15] - 2026-12-12
 
 ### Changed
