@@ -248,3 +248,56 @@ fn existing_required_rejections_stay_rejected() {
         assert_eq!(rejection.operation, "path reference", "{command}");
     }
 }
+
+/// Issue #1310 review R1: every `/` after a URL in the same token is checked,
+/// even when `{`, `$`, `:`, `?`, `#`, `@`, `,`, or `\` comes first.
+#[test]
+fn url_remainder_paths_stay_rejected() {
+    let fixture = fixture();
+    for command in [
+        "bash -c 'cat http://h/x{,/outside/s}'",
+        "sh -c 'cat http://h/x$IFS/outside/s'",
+        "sh -c 'cat http://h/x${IFS}/outside/s'",
+        "VAR=http://h/x${IFS}/outside/s",
+        "sh -c 'echo https://example.com:8080/x;/outside/script'",
+        "sh -c 'echo https://example.com/x?a=1;/outside/script'",
+        "sh -c 'echo https://example.com/x#frag;/outside/script'",
+        "http://user:pass@example.com;/outside/script",
+        "http://h/x;true;/outside/script",
+        "http://h/x\\;/outside/script",
+        "http://user:pass@/outside/secret",
+        "http://h:80/x,/outside/s",
+    ] {
+        assert!(
+            path_confinement_rejection(command, &fixture.root).is_some(),
+            "{command}"
+        );
+    }
+}
+
+/// Issue #1310 review R2: the candidate after a URL ends at its own delimiter,
+/// so a `/usr`, `/bin`, or `/tmp` prefix cannot admit the outside path that
+/// follows it.
+#[test]
+fn url_remnant_system_prefixes_do_not_swallow_the_following_path() {
+    let fixture = fixture();
+    for command in [
+        "PYTHONPATH=http://h/x:/usr/lib:/outside/lib python3 app.py",
+        "sh -c 'echo http://h/x;/bin/true;f=/outside/secret;cat $f'",
+        "sh -c 'echo http://h/x;/tmp/a;/outside/secret'",
+    ] {
+        let rejection = rejection(command, &fixture.root);
+        assert_eq!(rejection.operation, "path reference", "{command}");
+    }
+}
+
+/// Issue #1310 Antigravity non-blockers: a `file:` URL still names a path, and
+/// a scheme preceded by `_` is not a URL.
+#[test]
+fn file_urls_and_underscore_schemes_stay_rejected() {
+    let fixture = fixture();
+    for command in ["file://host/outside", "_http://h/x"] {
+        let rejection = rejection(command, &fixture.root);
+        assert_eq!(rejection.operation, "path reference", "{command}");
+    }
+}
