@@ -1201,37 +1201,19 @@ fn push_url_remainder_candidates<'a>(
     }
 }
 
-/// The end of a candidate found after a URL (Issue #1310 review R2). It stops
-/// at `: ; & | = , { } $ @ ? # \`, whitespace, quotes, and brackets, so a path
-/// after a system-prefix-looking prefix is checked on its own instead of being
-/// swallowed by that prefix.
+/// The end of a candidate found after a URL (Issue #1310 rounds 3-4). It
+/// stops only at shell separators — whitespace, `; & | : = , < > ( )` — so
+/// `\ ? { } $ " ' [ ] @ # ~ *` stay path text and a candidate can never be
+/// truncated to `/` and admitted by the root allowance. Quotes and brackets
+/// that the base `normal_candidate_end` cuts stay in the candidate here: that
+/// is the longer (stricter) side of the two rules.
 fn url_remainder_candidate_end(line: &str, start: usize) -> usize {
     line[start..]
         .find(|ch: char| {
             ch.is_whitespace()
                 || matches!(
                     ch,
-                    ':' | ';'
-                        | '&'
-                        | '|'
-                        | '='
-                        | ','
-                        | '{'
-                        | '}'
-                        | '$'
-                        | '@'
-                        | '?'
-                        | '#'
-                        | '\\'
-                        | '"'
-                        | '\''
-                        | '`'
-                        | '<'
-                        | '>'
-                        | '('
-                        | ')'
-                        | '['
-                        | ']'
+                    ';' | '&' | '|' | ':' | '=' | ',' | '<' | '>' | '(' | ')'
                 )
         })
         .map(|offset| start + offset)
@@ -1299,6 +1281,16 @@ fn allowlisted_url_region(line: &str, start: usize) -> Option<(usize, usize)> {
         return None;
     }
     let host_end = host_start + host_len;
+    // Issue #1310 round 4: the host must be followed by `/` or a URL end.
+    // `_`, `~`, and `%` are URL-path characters that the host rule does not
+    // accept, so a spelling such as `http://h_foo/outside` keeps the whole
+    // path candidate instead of losing it as URL text.
+    if let Some(next) = line.get(host_end..).and_then(|tail| tail.chars().next())
+        && next != '/'
+        && is_url_path_character(next)
+    {
+        return None;
+    }
     let mut region_end = host_end;
     for (offset, ch) in line.get(host_end..)?.char_indices() {
         if !is_url_path_character(ch) {
@@ -1850,15 +1842,15 @@ mod tests {
             ),
             (
                 "sh -c 'echo http://h/x;/outside/script'",
-                vec!["/outside/script"],
+                vec!["/outside/script'"],
             ),
             (
                 "sh -c 'echo http://h/x&&/outside/script'",
-                vec!["/outside/script"],
+                vec!["/outside/script'"],
             ),
             (
                 "sh -c 'echo http://h/x|/outside/script'",
-                vec!["/outside/script"],
+                vec!["/outside/script'"],
             ),
             (
                 "VAR=http://h/x:$HOME:/outside/lib python3 app.py",
@@ -1898,21 +1890,27 @@ mod tests {
     #[test]
     fn bash_absolute_path_candidates_see_every_path_in_a_url_token() {
         for (line, expected) in [
-            ("bash -c 'cat http://h/x{,/outside/s}'", vec!["/outside/s"]),
-            ("sh -c 'cat http://h/x$IFS/outside/s'", vec!["/outside/s"]),
-            ("sh -c 'cat http://h/x${IFS}/outside/s'", vec!["/outside/s"]),
+            (
+                "bash -c 'cat http://h/x{,/outside/s}'",
+                vec!["/outside/s}'"],
+            ),
+            ("sh -c 'cat http://h/x$IFS/outside/s'", vec!["/outside/s'"]),
+            (
+                "sh -c 'cat http://h/x${IFS}/outside/s'",
+                vec!["/outside/s'"],
+            ),
             ("VAR=http://h/x${IFS}/outside/s", vec!["/outside/s"]),
             (
                 "sh -c 'echo https://example.com:8080/x;/outside/script'",
-                vec!["/x", "/outside/script"],
+                vec!["/x", "/outside/script'"],
             ),
             (
                 "sh -c 'echo https://example.com/x?a=1;/outside/script'",
-                vec!["/outside/script"],
+                vec!["/outside/script'"],
             ),
             (
                 "sh -c 'echo https://example.com/x#frag;/outside/script'",
-                vec!["/outside/script"],
+                vec!["/outside/script'"],
             ),
             (
                 "http://user:pass@example.com;/outside/script",
@@ -1947,7 +1945,7 @@ mod tests {
             ),
             (
                 "sh -c 'echo http://h/x;/tmp/a;/outside/secret'",
-                vec!["/tmp/a", "/outside/secret"],
+                vec!["/tmp/a", "/outside/secret'"],
             ),
         ] {
             assert_eq!(
@@ -1962,6 +1960,81 @@ mod tests {
             "http://h/x:/usr/lib:/outside/secret",
             &root
         ));
+    }
+
+    /// Issue #1310 round 4: a candidate after a URL ends only at a shell
+    /// separator. `\ ? { } $ " ' [ ]` stay path text, so `/\outside` can no
+    /// longer be truncated to `/` and admitted by the root allowance.
+    #[test]
+    fn bash_absolute_path_candidates_do_not_truncate_url_remnants_to_the_root() {
+        for (line, expected) in [
+            (
+                "sh -c 'echo http://h/x;cat</\\outside/\\secret'",
+                "/\\outside/\\secret'",
+            ),
+            (
+                "sh -c 'echo http://h/x;cat$IFS/\\outside/\\secret'",
+                "/\\outside/\\secret'",
+            ),
+            (
+                r#"echo "echo http://h/x;cat$IFS/\outside/\secret" | sh"#,
+                "/\\outside/\\secret\"",
+            ),
+            (
+                "sh -c 'echo http://h/x;cat</?utside/?ecret'",
+                "/?utside/?ecret'",
+            ),
+            (
+                "sh -c 'echo http://h/x;cat</${X}outside/${X}secret'",
+                "/${X}outside/${X}secret'",
+            ),
+            (
+                r#"sh -c 'echo http://h/x;cat</"outside"/"secret"'"#,
+                "/\"outside\"/\"secret\"'",
+            ),
+            (
+                "sh -c 'echo http://h/x;cat</[o]utside/[s]ecret'",
+                "/[o]utside/[s]ecret'",
+            ),
+        ] {
+            assert_eq!(
+                absolute_path_candidates(line).collect::<Vec<_>>(),
+                vec![expected],
+                "{line}"
+            );
+        }
+        // Both `/` runs in the brace spelling are separate candidates and
+        // both stop at the comma, not at `{` or `}`.
+        assert_eq!(
+            absolute_path_candidates(
+                "bash -c 'echo http://h/x;cat$IFS/{outside,outside}/{secret,secret}'"
+            )
+            .collect::<Vec<_>>(),
+            vec!["/{outside", "/{secret"]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(line_references_outside_workspace(
+            "sh -c 'echo http://h/x;cat</\\outside/\\secret'",
+            &root
+        ));
+    }
+
+    /// Issue #1310 round 4 non-blockers: the character after a host must be
+    /// `/` or a URL end; `_` and `~` keep the whole spelling a normal path
+    /// candidate.
+    #[test]
+    fn bash_absolute_path_candidates_keep_host_extensions_as_normal_candidates() {
+        for (line, expected) in [
+            ("http://h_foo/outside/s", "//h_foo/outside/s"),
+            ("http://h~foo/outside/s", "//h~foo/outside/s"),
+        ] {
+            assert_eq!(
+                absolute_path_candidates(line).collect::<Vec<_>>(),
+                vec![expected],
+                "{line}"
+            );
+        }
     }
 
     /// Issue #1310 Antigravity non-blockers: a `file:` URL still names a path,

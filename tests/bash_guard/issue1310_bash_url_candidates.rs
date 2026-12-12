@@ -301,3 +301,37 @@ fn file_urls_and_underscore_schemes_stay_rejected() {
         assert_eq!(rejection.operation, "path reference", "{command}");
     }
 }
+
+/// Issue #1310 round 4: a candidate after a URL ends only at a shell
+/// separator. `\ ? { } $ " ' [ ]` stay path text, so `/\outside` can no longer
+/// be truncated to `/` and admitted by the root allowance.
+#[test]
+fn url_remnants_are_not_truncated_to_the_root() {
+    let fixture = fixture();
+    for command in [
+        "sh -c 'echo http://h/x;cat</\\outside/\\secret'",
+        "sh -c 'echo http://h/x;cat$IFS/\\outside/\\secret'",
+        r#"echo "echo http://h/x;cat$IFS/\outside/\secret" | sh"#,
+        "sh -c 'echo http://h/x;cat</?utside/?ecret'",
+        "bash -c 'echo http://h/x;cat$IFS/{outside,outside}/{secret,secret}'",
+        "sh -c 'echo http://h/x;cat</${X}outside/${X}secret'",
+        r#"sh -c 'echo http://h/x;cat</"outside"/"secret"'"#,
+        "sh -c 'echo http://h/x;cat</[o]utside/[s]ecret'",
+    ] {
+        assert!(
+            path_confinement_rejection(command, &fixture.root).is_some(),
+            "{command}"
+        );
+    }
+}
+
+/// Issue #1310 round 4 non-blockers: the character after a host must be `/`
+/// or a URL end; `_` and `~` keep the whole spelling a normal path candidate.
+#[test]
+fn host_extensions_stay_rejected() {
+    let fixture = fixture();
+    for command in ["http://h_foo/outside/s", "http://h~foo/outside/s"] {
+        let rejection = rejection(command, &fixture.root);
+        assert_eq!(rejection.operation, "path reference", "{command}");
+    }
+}
