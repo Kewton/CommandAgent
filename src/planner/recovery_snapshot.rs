@@ -42,6 +42,8 @@ const SENSITIVE_NAMES: &[&str] = &[
     "credentials",
     "credentials.json",
 ];
+/// A fixed bound for copying one executable; the bounded runner stops the child at it.
+const COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoveryBoundarySnapshot {
@@ -332,9 +334,9 @@ fn display_relative(path: &Path) -> String {
 ///
 /// This process starts children; a child forked while such a descriptor is open inherits it until
 /// its own exec, and an exec of `target` in that window fails with `ETXTBSY` (Issue #1045, as
-/// #1025 and #1029). An executable is therefore copied by `/bin/cp` in a process of its own; a
-/// file without an execute bit is never exec'd, so `fs::copy` is enough for it. The caller sets the
-/// mode and the error context exactly as before.
+/// #1025 and #1029). An executable is therefore copied by `/bin/cp`, through the shared bounded
+/// runner, in a process of its own; a file without an execute bit is never exec'd, so `fs::copy`
+/// is enough for it. The caller sets the mode and the error context exactly as before.
 fn copy_file(source: &Path, target: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
@@ -355,19 +357,53 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(unix)]
 fn copy_executable_outside_process(source: &Path, target: &Path) -> anyhow::Result<()> {
-    let output = std::process::Command::new("/bin/cp")
+    copy_executable_with(Path::new("/bin/cp"), source, target)
+}
+
+/// Copies an executable with `cp`, started through the shared bounded child-process runner.
+///
+/// `bounded_process::run_with_timeout` applies the child environment allowlist and its own
+/// session, and the TUI status shows the command while it runs. Only a `cp` that cannot be
+/// started because it is not there (`NotFound`) falls back to `fs::copy`; every other failure
+/// (a non-zero status, a timeout, or a start error that is not `NotFound`) is an error.
+#[cfg(unix)]
+fn copy_executable_with(cp: &Path, source: &Path, target: &Path) -> anyhow::Result<()> {
+    let mut command = std::process::Command::new(cp);
+    command
         .arg("--")
         .arg(source)
         .arg(target)
         .env_clear()
         .stdin(std::process::Stdio::null())
-        .output()
-        .with_context(|| format!("start /bin/cp for {}", source.display()))?;
-    if !output.status.success() {
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let outcome = match crate::bounded_process::run_with_timeout(&mut command, COPY_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::copy(source, target)?;
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("start {} for {}", cp.display(), source.display()));
+        }
+    };
+    if outcome.kind != crate::bounded_process::BoundedProcessOutcomeKind::Exited {
         bail!(
-            "/bin/cp exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "{} did not finish ({:?}): {}",
+            cp.display(),
+            outcome.kind,
+            String::from_utf8_lossy(&outcome.stderr).trim()
+        );
+    }
+    if !outcome.success() {
+        let status = outcome
+            .status
+            .map_or_else(|| "no status".to_string(), |status| status.to_string());
+        bail!(
+            "{} exited with {status}: {}",
+            cp.display(),
+            String::from_utf8_lossy(&outcome.stderr).trim()
         );
     }
     Ok(())
@@ -894,6 +930,45 @@ mod tests {
         let ran = std::process::Command::new(&restored).output().unwrap();
         assert!(ran.status.success(), "restored executable: {ran:?}");
         assert_eq!(ran.stdout, b"ran\n");
+    }
+
+    /// A host without `/bin/cp` (`NotFound`) falls back to `fs::copy`; the copy keeps its bytes
+    /// and mode and still runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_cp_falls_back_to_fs_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool.sh");
+        write_executable(&source, "#!/bin/sh\nprintf 'fallback\\n'\n");
+        let mode = std::fs::metadata(&source).unwrap().permissions();
+        let target = dir.path().join("copied.sh");
+
+        copy_executable_with(&dir.path().join("no-such-cp"), &source, &target).unwrap();
+
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions(), mode);
+        let ran = std::process::Command::new(&target).output().unwrap();
+        assert!(ran.status.success(), "fallback copy: {ran:?}");
+        assert_eq!(ran.stdout, b"fallback\n");
+    }
+
+    /// Only a `cp` that cannot be started (`NotFound`) falls back. A `cp` that starts and fails
+    /// (here: the copy's parent directory is missing) is reported, and nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_cp_failure_that_is_not_missing_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool.sh");
+        write_executable(&source, "#!/bin/sh\nexit 0\n");
+        let target = dir.path().join("missing-parent/copied.sh");
+
+        let error = copy_executable_with(Path::new("/bin/cp"), &source, &target).unwrap_err();
+
+        assert!(!target.exists(), "{error:#}");
+        assert!(format!("{error:#}").contains("cp"), "{error:#}");
     }
 
     /// `fs::copy` keeps the destination open for writing in this process while it copies, and a
