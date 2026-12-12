@@ -27,6 +27,7 @@ mod failure_classification;
 pub(crate) mod host_check_segment;
 #[cfg(test)]
 mod issue832_tests;
+mod redirect_syntax;
 mod shell_control;
 mod shell_rewrite;
 
@@ -1461,7 +1462,7 @@ pub fn normalize_planner_verify_command(command: &str) -> anyhow::Result<Vec<Str
         }
         Err(error) => error,
     };
-    if contains_file_redirect_syntax(trimmed) || !contains_shell_control_syntax(trimmed) {
+    if contains_unquoted_redirect_syntax(trimmed) || !contains_shell_control_syntax(trimmed) {
         return Err(error);
     }
     normalize_planner_shell_and_verify_command(trimmed)
@@ -1602,11 +1603,11 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         );
     }
     if contains_shell_control_syntax(&normalized) {
-        if contains_file_redirect_syntax(&normalized) {
+        if redirect_syntax::contains_file_writing_redirect(&normalized) {
             return verify_command_violation(
                 normalized,
                 VerifyCommandViolationKind::ShellControlSyntax,
-                Some("verify command may not create or write files with shell redirects; create files with the Write tool; keep verify to one deterministic command. For python-cli behavior probes, fixture CSVs already exist when required; python-cli behavior-probe fixture CSVs already exist; verify should run the deterministic python command against those fixtures.".to_string()),
+                Some("verify command may not create or write files with shell redirects; create files with the Write tool; keep verify to one deterministic command. For python-cli behavior probes, fixture CSVs already exist when required; verify should run the deterministic python command against those fixtures.".to_string()),
             );
         }
         if let Some(diagnosis) = diagnose_leading_cd_verify_command(&normalized) {
@@ -2648,7 +2649,11 @@ fn contains_single_ampersand(command: &str) -> bool {
     false
 }
 
-fn contains_file_redirect_syntax(command: &str) -> bool {
+/// The base admission predicate: any unquoted `<` or `>` keeps the base
+/// refusal in `normalize_planner_verify_command`. Issue #1346 keeps it
+/// unchanged on purpose; only the refusal reason uses the file-writing scan in
+/// `redirect_syntax`.
+fn contains_unquoted_redirect_syntax(command: &str) -> bool {
     find_outside_quotes(command, ">").is_some() || find_outside_quotes(command, "<").is_some()
 }
 
