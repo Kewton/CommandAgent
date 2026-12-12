@@ -1151,13 +1151,48 @@ fn absolute_path_candidates(line: &str) -> impl Iterator<Item = &str> {
             })
             .map(|offset| start + offset)
             .unwrap_or(line.len());
-        candidates.push(&line[start..end]);
+        // Issue #1310: a `//host` run that is a URL authority is not a path.
+        // Every other candidate on the line is still pushed and checked.
+        if !is_allowlisted_url_authority(line, start, end) {
+            candidates.push(&line[start..end]);
+        }
         index = end.saturating_add(1);
         if index >= line.len() {
             break;
         }
     }
     candidates.into_iter()
+}
+
+/// URL schemes whose `//host` run is an authority, not a filesystem path
+/// (Issue #1310). `file:` is deliberately absent: `file://` still names a
+/// path. The list is fixed; widening it is a confinement change.
+const URL_AUTHORITY_SCHEMES: [&str; 5] = ["http:", "https:", "ftp:", "ws:", "wss:"];
+
+/// Whether `line[start..end]` is the `//host` authority of an allowlisted URL
+/// rather than an absolute path candidate (Issue #1310). The rule is narrow:
+/// the candidate must start with `//`, name a non-empty host (so `///` stays a
+/// path), and be immediately preceded by an allowlisted scheme that is not
+/// itself preceded by an identifier character (`xhttp://` and `ahttps://`
+/// stay path candidates).
+fn is_allowlisted_url_authority(line: &str, start: usize, end: usize) -> bool {
+    let Some(authority) = line[start..end].strip_prefix("//") else {
+        return false;
+    };
+    if authority.is_empty() || authority.starts_with('/') {
+        return false;
+    }
+    let prefix = &line[..start];
+    URL_AUTHORITY_SCHEMES.iter().any(|scheme| {
+        let Some(scheme_start) = prefix.len().checked_sub(scheme.len()) else {
+            return false;
+        };
+        prefix[scheme_start..].eq_ignore_ascii_case(scheme)
+            && !prefix[..scheme_start]
+                .chars()
+                .next_back()
+                .is_some_and(|previous| previous.is_alphanumeric() || previous == '_')
+    })
 }
 
 fn is_absolute_path_candidate_start(line: &str, start: usize) -> bool {
@@ -1595,6 +1630,107 @@ mod tests {
         assert!(
             !inside_line.contains(OUTSIDE_WORKSPACE_MARKER),
             "{inside_line}"
+        );
+    }
+
+    /// Issue #1310: a `//host/...` run immediately after an allowlisted
+    /// non-file URL scheme is the URL's authority, not an absolute path.
+    #[test]
+    fn bash_absolute_path_candidates_skip_allowlisted_url_authorities() {
+        for line in [
+            r#"python -c "print('http://user:pass@example.com')""#,
+            "curl https://example.com/a",
+            "HTTP://EXAMPLE.COM/x",
+            "wss://h/x",
+            "ftp://h/x",
+            "ws://h/x",
+        ] {
+            assert_eq!(
+                absolute_path_candidates(line).collect::<Vec<_>>(),
+                Vec::<&str>::new(),
+                "{line}"
+            );
+        }
+        // The rule does not depend on quoting.
+        assert_eq!(
+            absolute_path_candidates(r#"python -c "print('https://h/x')""#).collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        // Dropping the URL never stops the scan of the same line.
+        for line in [
+            "echo http://h/a /etc/passwd",
+            r#"python -c "print('http://h/x'); open('/etc/passwd')""#,
+        ] {
+            assert_eq!(
+                absolute_path_candidates(line).collect::<Vec<_>>(),
+                vec!["/etc/passwd"],
+                "{line}"
+            );
+        }
+        // URL traversal and userinfo are part of the skipped authority.
+        for line in [
+            "http://h/../../etc/passwd",
+            "http://h/%2e%2e/etc",
+            "http://evil@/etc/passwd",
+        ] {
+            assert_eq!(
+                absolute_path_candidates(line).collect::<Vec<_>>(),
+                Vec::<&str>::new(),
+                "{line}"
+            );
+        }
+    }
+
+    /// Issue #1310: `file:`, empty-host, spoofed-scheme, and no-`//` spellings
+    /// keep producing the absolute path candidate.
+    #[test]
+    fn bash_absolute_path_candidates_keep_file_and_spoofed_url_spellings() {
+        for (line, expected) in [
+            (r#"python -c "open('file:///etc/passwd')""#, "///etc/passwd"),
+            ("http:///etc/passwd", "///etc/passwd"),
+            ("file:/etc/passwd", "/etc/passwd"),
+            ("xhttp://host/p", "//host/p"),
+            ("ahttps://h/x", "//h/x"),
+            ("xftp://h/p", "//h/p"),
+            ("http:/etc/passwd", "/etc/passwd"),
+            ("cat </outside/route.ts", "/outside/route.ts"),
+            (
+                r#"python -c "paths=['/outside/route.ts']""#,
+                "/outside/route.ts",
+            ),
+            ("cat ]/outside/route.ts", "/outside/route.ts"),
+            ("/etc/passwd", "/etc/passwd"),
+            ("/root/.ssh", "/root/.ssh"),
+            ("/tmp/x", "/tmp/x"),
+            ("</tag>", "/tag"),
+            ("Unit('/s')", "/s"),
+        ] {
+            assert_eq!(
+                absolute_path_candidates(line).collect::<Vec<_>>(),
+                vec![expected],
+                "{line}"
+            );
+        }
+    }
+
+    /// Issue #1310: the outside-workspace annotation stops marking a line whose
+    /// only candidate was an allowlisted URL, but still marks a `file:` URL.
+    #[test]
+    fn bash_output_marks_file_urls_but_not_allowlisted_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let outside = Path::new("/issue1310-uncreated/outside.txt");
+
+        let url_line = format!("GET https://example.com{}\n", outside.display());
+        assert!(
+            !annotate_outside_workspace_output(&url_line, &root).contains(OUTSIDE_WORKSPACE_MARKER),
+            "{url_line}"
+        );
+
+        let file_line = format!("open file://{}\n", outside.display());
+        assert!(
+            annotate_outside_workspace_output(&file_line, &root).contains(OUTSIDE_WORKSPACE_MARKER),
+            "{file_line}"
         );
     }
 

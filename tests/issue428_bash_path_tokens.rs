@@ -203,3 +203,31 @@ fn path_boundary_fix_does_not_grant_write_approval() {
     assert!(error.to_string().contains("approval"), "{error}");
     assert!(!root.path().join("[id].txt").exists());
 }
+
+/// Issue #1310: an allowlisted URL authority is not an absolute path, while a
+/// `file:` URL, an empty host, and a scheme without `//` still are.
+#[test]
+fn url_authorities_are_not_path_candidates_but_file_urls_are() {
+    let root = tempfile::tempdir().unwrap();
+    for command in [
+        r#"python -c "print('http://user:pass@example.com')""#,
+        "curl https://example.com/a",
+        "HTTP://EXAMPLE.COM/x",
+        "wss://h/x",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root.path()).is_none(),
+            "{command}"
+        );
+    }
+    for command in [
+        "cat file:///outside/route.ts",
+        "cat http:///outside/route.ts",
+        "cat http:/outside/route.ts",
+        "cat xhttp://outside/route.ts",
+    ] {
+        let rejection = path_confinement_rejection(command, root.path())
+            .unwrap_or_else(|| panic!("allowed {command}"));
+        assert_eq!(rejection.operation, "path reference", "{command}");
+    }
+}

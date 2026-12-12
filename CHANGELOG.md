@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Bash path confinement no longer reads the `//host` authority of an allowlisted non-file URL scheme (`http:`, `https:`, `ftp:`, `ws:`, `wss:`, ASCII case-insensitive) as an absolute filesystem path, while `file:` URLs, empty hosts, a scheme preceded by an identifier character, and every other path on the same line keep rejecting. (#1310)
+
 ## [0.1.15] - 2026-12-12
 
 ### Changed
