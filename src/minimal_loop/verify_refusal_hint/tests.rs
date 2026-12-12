@@ -394,6 +394,7 @@ fn file_writing_redirects_keep_the_write_tool_guidance() {
         "cat <<EOF > fixture.csv",
         "pytest -q 2>&1 > out.log",
         r#"echo "a,b" > fixture.csv 2>&1 && npm run build"#,
+        r#"echo "a\"b" > out.log "c\"d""#,
     ] {
         let run = three_refusals(command);
         assert_eq!(

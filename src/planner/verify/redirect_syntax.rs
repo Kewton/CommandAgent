@@ -167,9 +167,9 @@ fn is_redirect_token_end(byte: u8) -> bool {
     byte.is_ascii_whitespace() || matches!(byte, b';' | b'|' | b'&' | b')' | b'(' | b'<' | b'>')
 }
 
-/// The `)` closing a `$(` whose body starts at `start`. Nested `$(` or an
-/// unterminated substitution is unsupported, and the caller fails safe to
-/// "writes".
+/// The `)` closing a `$(` whose body starts at `start`. Nested parentheses,
+/// process substitution, a backtick, or a `case` pattern's `)` are not parsed
+/// precisely; they make the caller fail safe to "writes".
 fn command_substitution_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut quote = Quote::Unquoted;
     let mut index = start;
@@ -185,8 +185,14 @@ fn command_substitution_end(bytes: &[u8], start: usize) -> Option<usize> {
                     quote = Quote::Double;
                     index += 1;
                 }
+                b'(' | b'`' => return None,
                 b'$' if bytes.get(index + 1) == Some(&b'(') => return None,
-                b')' => return Some(index),
+                b')' => {
+                    if contains_case_keyword(&bytes[start..index]) {
+                        return None;
+                    }
+                    return Some(index);
+                }
                 _ => index += 1,
             },
             Quote::Single => {
@@ -212,12 +218,21 @@ fn command_substitution_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// The backtick closing a substitution whose body starts at `start`.
+/// A `case` word in the body means a `)` may close a pattern, not the
+/// substitution; the caller fails safe to "writes".
+fn contains_case_keyword(body: &[u8]) -> bool {
+    body.split(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+        .any(|word| word == b"case")
+}
+
+/// The backtick closing a substitution whose body starts at `start`. Any
+/// backslash in the body is unsupported (escaping inside backticks has its own
+/// rules), so the caller fails safe to "writes".
 fn backtick_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut index = start;
     while index < bytes.len() {
         match bytes[index] {
-            b'\\' => index += escaped_width(bytes, index),
+            b'\\' => return None,
             b'`' => return Some(index),
             _ => index += 1,
         }
@@ -338,5 +353,30 @@ mod tests {
         ] {
             assert!(!contains_file_writing_redirect(command), "{command}");
         }
+    }
+
+    #[test]
+    fn backticks_with_backslashes_fail_safe_to_writes() {
+        for command in [
+            r#"pytest -q 2>&1 "`echo \\' > out.log`" | grep x"#,
+            r#"echo "`echo \\' > out.log`""#,
+            r#"echo "`echo \"'\" > out.log`""#,
+        ] {
+            assert!(contains_file_writing_redirect(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_substitution_parentheses_fail_safe_to_writes() {
+        for command in [
+            r#"echo "$( (echo a) > out.log )""#,
+            r#"echo "$(cat <(echo a) > out.log)""#,
+            r#"echo "$(case x in x) echo a > out.log;; esac)""#,
+        ] {
+            assert!(contains_file_writing_redirect(command), "{command}");
+        }
+        // The simple substitution still writes nothing.
+        assert!(!contains_file_writing_redirect(r#"echo "$(echo a)""#));
+        assert!(!contains_file_writing_redirect(r#"echo "a > b""#));
     }
 }

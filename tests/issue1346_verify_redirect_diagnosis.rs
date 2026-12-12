@@ -16,6 +16,14 @@ use commandagent::planner::verify::{
 
 const REDIRECT_REASON: &str = "create or write files with shell redirects";
 
+const R1_BACKTICK_PIPE: &str = r#"pytest -q 2>&1 "`echo \\' > out.log`" | grep x"#;
+const R1_BACKTICK_ONLY: &str = r#"echo "`echo \\' > out.log`""#;
+const R1_BACKTICK_ESCAPED_QUOTE: &str = r#"echo "`echo \"'\" > out.log`""#;
+const R2_GROUP: &str = r#"echo "$( (echo a) > out.log )""#;
+const R2_PROCESS_SUB: &str = r#"echo "$(cat <(echo a) > out.log)""#;
+const R2_CASE: &str = r#"echo "$(case x in x) echo a > out.log;; esac)""#;
+const R3_ESCAPED_QUOTES: &str = r#"echo "a\"b" > out.log "c\"d""#;
+
 /// The accept/refuse decision and diagnosis kind measured at base 9eadb072
 /// for every corpus entry. Produced by checking out `9eadb072:src/planner/verify.rs`
 /// and running the probe against the five public gates and the diagnosis.
@@ -678,6 +686,41 @@ const BASE_DECISION_TABLE: &[(&str, [bool; 5], Option<&str>)] = &[
         [false, false, false, false, false],
         Some("shell_control_syntax"),
     ),
+    (
+        "pytest -q 2>&1 \"`echo \\\\' > out.log`\" | grep x",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"`echo \\\\' > out.log`\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"`echo \\\"'\\\" > out.log`\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"$( (echo a) > out.log )\"",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "echo \"$(cat <(echo a) > out.log)\"",
+        [false, false, false, false, false],
+        Some("blocked"),
+    ),
+    (
+        "echo \"$(case x in x) echo a > out.log;; esac)\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
+    (
+        "echo \"a\\\"b\" > out.log \"c\\\"d\"",
+        [false, false, false, false, false],
+        Some("shell_control_syntax"),
+    ),
 ];
 
 /// The command is refused, and not because it was read as a file write. A
@@ -955,6 +998,18 @@ fn corpus() -> Vec<String> {
             out.push(format!("{base} {suffix}"));
         }
     }
+    out.extend(
+        [
+            R1_BACKTICK_PIPE,
+            R1_BACKTICK_ONLY,
+            R1_BACKTICK_ESCAPED_QUOTE,
+            R2_GROUP,
+            R2_PROCESS_SUB,
+            R2_CASE,
+            R3_ESCAPED_QUOTES,
+        ]
+        .map(str::to_string),
+    );
     out
 }
 
@@ -1041,6 +1096,40 @@ fn base_redirect_branch_keeps_its_refusal_and_kind() {
             .contains(REDIRECT_REASON),
         "{command}: {diagnosis:?}"
     );
+}
+
+#[test]
+fn ambiguous_quoted_writes_keep_the_write_reason() {
+    for command in [
+        R1_BACKTICK_PIPE,
+        R1_BACKTICK_ONLY,
+        R1_BACKTICK_ESCAPED_QUOTE,
+        R2_CASE,
+        R3_ESCAPED_QUOTES,
+    ] {
+        let diagnosis = diagnose_verify_command(command);
+        assert_eq!(
+            diagnosis.violation,
+            Some(VerifyCommandViolationKind::ShellControlSyntax),
+            "{command}: {diagnosis:?}"
+        );
+        assert!(
+            diagnosis
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains(REDIRECT_REASON),
+            "{command}: {diagnosis:?}"
+        );
+    }
+    // The group and process-substitution forms are refused earlier as blocked;
+    // the scanner unit test carries their write classification.
+    for command in [R2_GROUP, R2_PROCESS_SUB] {
+        assert!(
+            diagnose_verify_command(command).violation.is_some(),
+            "{command}"
+        );
+    }
 }
 
 #[test]

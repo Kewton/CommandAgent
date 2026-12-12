@@ -39,6 +39,12 @@ pub use crate::verification::report::{
 pub const OUTPUT_PIPE_STRIPPED_REASON: &str = "output_pipe_stripped: verifier output is already captured and excerpted; trailing head/tail pipes mask the base command exit status";
 const STDERR_MERGE_STRIPPED_REASON: &str =
     "stderr_merge_stripped: verifier output already captures stderr; trailing 2>&1 is redundant";
+const FILE_WRITE_REDIRECT_REASON: &str = concat!(
+    "verify command may not create or write files with shell redirects; ",
+    "create files with the Write tool; keep verify to one deterministic command. ",
+    "For python-cli behavior probes, fixture CSVs already exist when required; ",
+    "verify should run the deterministic python command against those fixtures."
+);
 const EXIT_CODE_ECHO_STRIPPED_REASON: &str = "exit_code_echo_stripped: trailing exit-code echo masks the base command exit status; verifier already records status";
 const FALLBACK_TRUE_STRIPPED_REASON: &str =
     "fallback_true_stripped: trailing `|| true` masks the base command exit status";
@@ -1559,11 +1565,16 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
     if shell_words_with_spans(&normalized).is_none() {
         // Issue #1329: the decision stays on the base tokenizer. A backslash-aware
         // read only chooses whether the already-refused command may be called
-        // "unbalanced"; it never admits the command.
-        let reason = diagnostic_words::words(&normalized).is_none().then(|| {
-            "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
-                .to_string()
-        });
+        // "unbalanced"; it never admits the command. Issue #1346: a balanced read
+        // still lets the file-writing scan choose the Write-tool reason.
+        let reason = if diagnostic_words::words(&normalized).is_none() {
+            Some(
+                "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
+                    .to_string(),
+            )
+        } else {
+            file_write_redirect_reason(&normalized)
+        };
         return verify_command_violation(
             normalized,
             VerifyCommandViolationKind::ShellControlSyntax,
@@ -1608,8 +1619,7 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         // base value. The new scanner only picks the reason once refusal is
         // already decided.
         if contains_unquoted_redirect_syntax(&normalized) {
-            let reason = redirect_syntax::contains_file_writing_redirect(&normalized)
-                .then_some("verify command may not create or write files with shell redirects; create files with the Write tool; keep verify to one deterministic command. For python-cli behavior probes, fixture CSVs already exist when required; verify should run the deterministic python command against those fixtures.".to_string());
+            let reason = file_write_redirect_reason(&normalized);
             return verify_command_violation(
                 normalized,
                 VerifyCommandViolationKind::ShellControlSyntax,
@@ -1619,10 +1629,11 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         if let Some(diagnosis) = diagnose_leading_cd_verify_command(&normalized) {
             return diagnosis;
         }
+        let reason = file_write_redirect_reason(&normalized);
         return verify_command_violation(
             normalized,
             VerifyCommandViolationKind::ShellControlSyntax,
-            None,
+            reason,
         );
     }
     if is_lone_cd_command(&normalized) {
@@ -2835,6 +2846,13 @@ fn find_outside_quotes(text: &str, needle: &str) -> Option<usize> {
 
 fn contains_shell_control_syntax(command: &str) -> bool {
     shell_control::contains(command)
+}
+
+/// The Write-tool reason when the refusal was caused by a file-writing
+/// redirect, and the general `ShellControlSyntax` message otherwise.
+fn file_write_redirect_reason(command: &str) -> Option<String> {
+    redirect_syntax::contains_file_writing_redirect(command)
+        .then_some(FILE_WRITE_REDIRECT_REASON.to_string())
 }
 
 fn build_verifier_profile<'a>(profile: Option<&'a str>, command: &str) -> Option<&'a str> {
