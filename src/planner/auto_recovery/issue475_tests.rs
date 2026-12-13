@@ -46,20 +46,27 @@ mod tests {
         ] {
             let dest = root.path().join(p);
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::copy(Path::new(FIXTURE).join("historical").join(p), dest).unwrap();
+            crate::exec_fixture::stage(
+                &dest,
+                Some(
+                    &std::fs::read_to_string(Path::new(FIXTURE).join("historical").join(p))
+                        .unwrap(),
+                ),
+                "644",
+            );
         }
-        for p in ["probe.mjs", "observer.mjs", "interaction.sh"] {
-            std::fs::copy(Path::new(FIXTURE).join(p), root.path().join(p)).unwrap();
+        for p in ["probe.mjs", "observer.mjs"] {
+            crate::exec_fixture::stage(
+                &root.path().join(p),
+                Some(&std::fs::read_to_string(Path::new(FIXTURE).join(p)).unwrap()),
+                "644",
+            );
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                root.path().join("interaction.sh"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .unwrap();
-        }
+        crate::exec_fixture::stage(
+            &root.path().join("interaction.sh"),
+            Some(&std::fs::read_to_string(Path::new(FIXTURE).join("interaction.sh")).unwrap()),
+            "755",
+        );
         std::fs::write(root.path().join("package.json"), r#"{"type":"module","scripts":{"build":"node observer.mjs build","start":"node observer.mjs start"}}"#).unwrap();
         std::fs::write(root.path().join("control.txt"), "original").unwrap();
         let contract = root.path().join("completion-contract.json");

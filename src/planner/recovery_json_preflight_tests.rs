@@ -14,7 +14,11 @@ mod lazy_json_preflight {
         ] {
             let destination = root.path().join(path);
             std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-            std::fs::copy(fixture.join(path), destination).unwrap();
+            crate::exec_fixture::stage(
+                &destination,
+                Some(&std::fs::read_to_string(fixture.join(path)).unwrap()),
+                "644",
+            );
         }
         if existing {
             std::fs::create_dir(root.path().join("data")).unwrap();
@@ -303,7 +307,13 @@ mod reopened_json_preflight {
                     for path in manifest[run].as_object().unwrap().keys() {
                         let destination = root.path().join(path);
                         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-                        std::fs::copy(fixture.join(run).join(path), destination).unwrap();
+                        crate::exec_fixture::stage(
+                            &destination,
+                            Some(
+                                &std::fs::read_to_string(fixture.join(run).join(path)).unwrap(),
+                            ),
+                            "644",
+                        );
                     }
                     std::fs::write(root.path().join("package.json"), "{}").unwrap();
                     if existing {

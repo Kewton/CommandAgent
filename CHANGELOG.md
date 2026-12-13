@@ -19,6 +19,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the rows removed). Every test case, expectation, and exec mode is kept; the
   copies of data, settings, and golden files are staged the same way. (#1045,
   PR 2b-ii)
+- Contributor tooling: the planner unit tests named in PR 2b-iii (recovery,
+  profile, acceptance, supply and runner) now write executables and copy
+  fixtures through the shared helper that stages in a separate process, so no
+  descriptor open for writing on the file can reach a forked child and an exec
+  of the same file can no longer fail with `ETXTBSY`; every fixture and
+  assertion is kept, and the isolation guardrail's per-file limits for these
+  files only went down (to 0, rows removed). (#1045, PR 2b-iii)
 - Recovery: the treatment/observation workspace copy (`copy_source_tree`) and
   the promotion/restore copy into the live workspace (`sync_source_tree`) copy
   an executable file in a `/bin/cp` process of its own, now started through the

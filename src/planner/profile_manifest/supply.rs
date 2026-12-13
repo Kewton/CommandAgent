@@ -577,10 +577,7 @@ mod tests {
     fn root() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        crate::exec_fixture::stage(root.path(), None, "700");
         root
     }
 
@@ -669,11 +666,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn managed_symlinks_never_redirect_profile_writes() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
         let profiles_root = root();
         let outside = tempfile::tempdir().unwrap();
-        fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::exec_fixture::stage(outside.path(), None, "700");
         symlink(outside.path(), profiles_root.path().join("profiles")).unwrap();
         let supply = ProfileSupplyRoot::open(profiles_root.path()).unwrap();
         let result = supply.preview(
