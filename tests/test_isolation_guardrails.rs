@@ -127,33 +127,8 @@ const LIMITS: &[(&str, Rule, usize)] = &[
         2,
     ),
     (
-        "src/planner/auto_recovery/issue448_contract_tests/runtime_transport.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/auto_recovery/issue448_contract_tests/runtime_transport.rs",
-        ExecMode,
-        1,
-    ),
-    (
         "src/planner/auto_recovery/issue458_safety_tests.rs",
         FsCopy,
-        1,
-    ),
-    (
-        "src/planner/auto_recovery/issue458_safety_tests.rs",
-        ExecMode,
-        1,
-    ),
-    (
-        "src/planner/auto_recovery/issue475_tests/runtime_transport.rs",
-        ExecMode,
-        1,
-    ),
-    (
-        "src/planner/final_acceptance/issue507_tests.rs",
-        ExecMode,
         1,
     ),
     (
@@ -164,11 +139,6 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     (
         "src/planner/profiles/nextjs/response_shape/local_flow/tests.rs",
         FsCopy,
-        1,
-    ),
-    (
-        "src/planner/profiles/python_cli/entry_cardinality.rs",
-        ExecMode,
         1,
     ),
     (
@@ -198,16 +168,6 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     ),
     ("src/planner/runner/acceptance/issue507_tests.rs", Env, 1),
     (
-        "src/planner/runner/phase/model_verifier_disagreement/tests.rs",
-        ExecMode,
-        1,
-    ),
-    (
-        "src/planner/runner/phase/model_verifier_edit/tests.rs",
-        ExecMode,
-        1,
-    ),
-    (
         "src/planner/runner/tests/data_pre_satisfied_tests.rs",
         FsCopy,
         1,
@@ -215,11 +175,6 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     (
         "src/planner/runner/tests/issue420_step_completion_tests.rs",
         FsCopy,
-        1,
-    ),
-    (
-        "src/planner/runner/tests/phase_runtime_tests.rs",
-        ExecMode,
         1,
     ),
     (

@@ -68,9 +68,8 @@ fn cli_workspace() -> Workspace {
 
 fn make_entrypoint_executable(root: &Path) {
     // The profile's post-step repair makes the entrypoint executable in a real run.
-    use std::os::unix::fs::PermissionsExt;
     let entrypoint = root.join("src/csv_stats/main.py");
-    std::fs::set_permissions(entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_fixture::stage(&entrypoint, None, "755");
 }
 
 fn config(root: &Path, profile: &str) -> Config {

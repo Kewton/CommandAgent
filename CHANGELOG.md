@@ -58,6 +58,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   could carry it to an exec and fail with `ETXTBSY`; every fixture, mode, and
   assertion is kept, and the isolation guard's R3 limits for the seven changed
   files are gone (all to 0, the rows removed). (#1045, PR 2c)
+- Contributor tooling: the last tests that wrote an executable with
+  `std::fs::write` plus `set_permissions`, or copied an executable fixture with
+  `std::fs::copy`, stage it through the shared separate-process helpers, so no
+  descriptor open for writing on a fixture lives in this process where a fork
+  could carry it to an exec and fail with `ETXTBSY`; every fixture, mode, and
+  assertion is kept, and the isolation guard's R3 limits for the eight changed
+  files only went down (nine rows to 0, removed; the data copy in
+  `issue458_safety_tests.rs` keeps its `fs::copy` row). (#1045, PR 2d)
 
 ### Fixed
 

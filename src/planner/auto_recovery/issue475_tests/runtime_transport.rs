@@ -15,8 +15,7 @@ const ISSUE475_HOOK_RELATIVE: &str = "node_modules/.issue475/transport-ready.cjs
 
 #[cfg(unix)]
 fn issue475_set_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_fixture::stage(path, None, "755");
 }
 
 /// Install the transport adapter into a disposable workspace before the Recovery

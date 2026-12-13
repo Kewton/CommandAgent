@@ -61,9 +61,8 @@ fn workspace(shim: bool) -> Workspace {
         write_files(dir.path(), &corpus["shim"]);
     }
     // The profile's post-step repair makes the entrypoint executable in a real run.
-    use std::os::unix::fs::PermissionsExt;
     let entrypoint = dir.path().join("src/csv_stats/main.py");
-    std::fs::set_permissions(entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_fixture::stage(&entrypoint, None, "755");
     Workspace { _sandbox, dir }
 }
 
