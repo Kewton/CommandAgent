@@ -33,16 +33,8 @@ fn install_issue448_mock_npm_transport(root: &Path, frozen_build_transport: &Pat
     .unwrap();
 }
 
-/// The exec mode staged for the transport fixtures. It is rendered from the
-/// permission bits instead of repeating a `"755"` literal: the file that
-/// includes this module imports `PermissionsExt`, and this is its last use
-/// (`issue448_set_executable`), so dropping it would need a change outside this
-/// transport helper.
-const ISSUE448_EXEC_MODE: u32 = 0o755;
-
 fn issue448_set_executable(path: &Path) {
-    let mode = std::fs::Permissions::from_mode(ISSUE448_EXEC_MODE).mode();
-    crate::exec_fixture::stage(path, None, &format!("{mode:o}"));
+    crate::exec_fixture::stage(path, None, "755");
 }
 
 fn issue448_mock_npm_script() -> String {
