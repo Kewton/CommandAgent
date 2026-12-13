@@ -809,7 +809,7 @@ mod tests {
         });
         let target = stage.root.join("out/settings.json");
         std::fs::write(&target, OLD).unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o6755)).unwrap();
+        crate::exec_fixture::stage(&target, None, "6755");
         attempt(&stage, "out/settings.json").unwrap();
         assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o7777, 0o755);
         std::fs::remove_file(&target).unwrap();

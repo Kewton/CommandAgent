@@ -320,13 +320,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bounded_child_transport_uses_a_config_path_not_a_url_argument() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let fake = root.path().join("fake-curl.sh");
-        fs::write(
-            &fake,
-            r#"#!/bin/sh
+        let script = r#"#!/bin/sh
 set -eu
 test "$1" = "--disable"
 test "$2" = "--config"
@@ -339,10 +335,8 @@ headers=$(sed -n 's/^dump-header = "\(.*\)"$/\1/p' "$cfg")
 printf '<h1>fixture</h1>' > "$body"
 printf 'HTTP/1.1 200 OK\r\n\r\n' > "$headers"
 printf '200\n192.0.2.1\n16\n'
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+"#;
+        crate::exec_fixture::stage(&fake, Some(script), "755");
         let transport = BoundedCurlTransport {
             program: fake.display().to_string(),
         };

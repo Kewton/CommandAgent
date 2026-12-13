@@ -397,14 +397,13 @@ fn an_open_refuses_what_it_cannot_vouch_for_child() {
             |world| {
                 let inside = world.config.workspace_root.join("operator");
                 std::fs::create_dir_all(inside.join("run-budgets")).unwrap();
-                std::fs::copy(
-                    world
+                crate::exec_fixture_copy::copy_via_stage(
+                    &world
                         .operator
                         .join("run-budgets")
                         .join(format!("{WALLET}.json")),
-                    inside.join("run-budgets").join(format!("{WALLET}.json")),
-                )
-                .unwrap();
+                    &inside.join("run-budgets").join(format!("{WALLET}.json")),
+                );
                 point_root(&inside);
             },
             Err(EntryRefusal::PolicyInCommandReach),

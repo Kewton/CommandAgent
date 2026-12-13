@@ -1577,15 +1577,10 @@ dependencies = ["requests"]
     #[test]
     #[cfg(unix)]
     fn dependency_setup_timeout_classifies_hanging_child() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new().unwrap();
         write_package(dir.path(), r#"{"dependencies":{"left-pad":"^1.3.0"}}"#);
         let fake_npm = dir.path().join("fake-npm");
-        fs::write(&fake_npm, "#!/bin/sh\nsleep 5\n").unwrap();
-        let mut permissions = fs::metadata(&fake_npm).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_npm, permissions).unwrap();
+        crate::exec_fixture::stage(&fake_npm, Some("#!/bin/sh\nsleep 5\n"), "755");
         let requirement = requirement_for_node_declared_dependencies(
             dir.path(),
             None,
@@ -1634,19 +1629,16 @@ dependencies = ["requests"]
     #[ignore]
     #[cfg(unix)]
     fn npm_dependency_setup_unsets_inherited_node_env_child() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new().unwrap();
         write_package(dir.path(), r#"{"devDependencies":{"typescript":"^5.5.0"}}"#);
         let fake_npm = dir.path().join("fake-npm");
-        fs::write(
+        crate::exec_fixture::stage(
             &fake_npm,
-            "#!/bin/sh\nprintf '%s' \"${NODE_ENV-unset}\" > node-env.txt\nmkdir -p node_modules\n",
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&fake_npm).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_npm, permissions).unwrap();
+            Some(
+                "#!/bin/sh\nprintf '%s' \"${NODE_ENV-unset}\" > node-env.txt\nmkdir -p node_modules\n",
+            ),
+            "755",
+        );
         let requirement = requirement_for_node_declared_dependencies(
             dir.path(),
             Some("nextjs"),

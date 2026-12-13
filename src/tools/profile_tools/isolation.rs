@@ -221,9 +221,8 @@ pub(crate) mod probe_area {
     fn remove(area: tempfile::TempDir) -> bool {
         #[cfg(test)]
         if super::test_hook::is_cleanup_fault() {
-            use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::write(area.path().join(super::test_hook::STUCK), b"");
-            let _ = std::fs::set_permissions(area.path(), std::fs::Permissions::from_mode(0o500));
+            crate::exec_fixture::stage(area.path(), None, "500");
         }
         area.close().is_ok()
     }
@@ -887,8 +886,7 @@ mod tests {
             );
             // The real `close()` failed on the file the fault put there; the probe's own write
             // was refused, so that file is all the area holds.
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(left, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::exec_fixture::stage(left, None, "700");
             std::fs::remove_file(left.join(super::test_hook::STUCK)).unwrap();
             std::fs::remove_dir(left).unwrap();
         }
