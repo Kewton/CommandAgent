@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use commandagent::fetch_probe::{FETCH_EVIDENCE_PATH, FETCH_FRESHNESS_PATH};
 use commandagent::planner::profiles::ingest::{runtime, stage2};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const FIXTURE_WORKSPACE: &str = "tests/fixtures/fetch-probe/stage2-workspace";
 const CONTRACT: &str = "tests/fixtures/fetch-probe/contracts/valid.toml";
 const RECORDING: &str = "tests/fixtures/fetch-probe/recordings/success.json";
@@ -20,14 +23,14 @@ fn copy_tree(source: &Path, destination: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &target);
         } else {
-            fs::copy(entry.path(), target).unwrap();
+            exec_fixture::copy(&entry.path(), &target);
         }
     }
 }
 
 fn prepare(root: &Path) {
     copy_tree(&repository_path(FIXTURE_WORKSPACE), root);
-    fs::copy(repository_path(CONTRACT), root.join("fetch.toml")).unwrap();
+    exec_fixture::copy(&repository_path(CONTRACT), &root.join("fetch.toml"));
 }
 
 fn run_one(root: &Path, run_id: &str) -> stage2::Stage2Summary {

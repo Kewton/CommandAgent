@@ -8,6 +8,10 @@ use commandagent::planner::profiles::python_cli::entry_identity::{EntryIdentity,
 use commandagent::planner::step_plan::{PlanStep, StepPlan};
 use serde_json::Value;
 
+#[cfg(unix)]
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const CORPUS: &str = "tests/corpus/apps/python-cli-phase-entry-identity/fixtures/cases.json";
 const ISSUE811: &str =
     "tests/corpus/apps/issue811-python-cli-single-entrypoint/fixtures/cases.json";
@@ -43,12 +47,10 @@ fn phase_prompt(case: &Value) -> String {
 fn write_main(root: &Path, rel: &str) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, "print('ok')\n").unwrap();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    exec_fixture::stage(&path, Some("print('ok')\n"), "755");
+    #[cfg(not(unix))]
+    std::fs::write(&path, "print('ok')\n").unwrap();
 }
 
 fn write_pyproject(root: &Path, scripts: &serde_json::Map<String, Value>) {

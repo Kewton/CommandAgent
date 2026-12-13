@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 use commandagent::fetch_probe::{FETCH_EVIDENCE_PATH, FetchOutcome, run_recorded_contract};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const CONTRACT_ROOT: &str = "tests/fixtures/fetch-probe/contracts";
 const RECORDING_ROOT: &str = "tests/fixtures/fetch-probe/recordings";
 
@@ -12,11 +15,10 @@ fn repository_path(relative: &str) -> PathBuf {
 
 fn workspace_with_contract(name: &str) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    fs::copy(
-        repository_path(&format!("{CONTRACT_ROOT}/{name}")),
-        root.path().join("fetch.toml"),
-    )
-    .unwrap();
+    exec_fixture::copy(
+        &repository_path(&format!("{CONTRACT_ROOT}/{name}")),
+        &root.path().join("fetch.toml"),
+    );
     root
 }
 

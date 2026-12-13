@@ -62,6 +62,9 @@ use commandagent::tui::slash::handle_command;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const OFF_GOLDEN: &str = include_str!("corpus/apps/profile-tool-commit/fixtures/off-golden.json");
 const CASES: &str = include_str!("corpus/apps/profile-tool-commit/fixtures/cases.json");
 const REGISTRY_ENV: &str = "COMMANDAGENT_ADAPTER_CONFIG_ROOT";
@@ -1594,7 +1597,7 @@ const START_REFUSALS: &[StartRefusal] = &[
         prepare: |env, _| {
             let copy = env.tools.join("shell-copy");
             copy_a_program_elsewhere(&pinned_shell(), &copy);
-            set_mode(&copy, 0o775);
+            set_fixture_mode(&copy, 0o775);
             let digest = sha256(&std::fs::read(&copy).unwrap());
             env.write_changed(&Fake::default(), &|descriptor| {
                 descriptor["process"]["executable"] = json!({"path": copy, "sha256": digest});
@@ -1607,7 +1610,7 @@ const START_REFUSALS: &[StartRefusal] = &[
         after_probe: false,
         prepare: |env, _| {
             env.write_tool(&Fake::default());
-            set_mode(&env.tools.join(CONFIG_TOOL_ID).join("tool.sh"), 0o646);
+            set_fixture_mode(&env.tools.join(CONFIG_TOOL_ID).join("tool.sh"), 0o646);
         },
     },
     StartRefusal {
@@ -1619,8 +1622,8 @@ const START_REFUSALS: &[StartRefusal] = &[
             std::fs::create_dir_all(&directory).unwrap();
             let copy = directory.join("shell-copy");
             copy_a_program_elsewhere(&pinned_shell(), &copy);
-            set_mode(&copy, 0o755);
-            set_mode(&directory, 0o775);
+            set_fixture_mode(&copy, 0o755);
+            set_fixture_mode(&directory, 0o775);
             let digest = sha256(&std::fs::read(&copy).unwrap());
             env.write_changed(&Fake::default(), &|descriptor| {
                 descriptor["process"]["executable"] = json!({"path": copy, "sha256": digest});
@@ -1635,26 +1638,11 @@ const START_REFUSALS: &[StartRefusal] = &[
 /// in that window fails with `ETXTBSY` (Issue #1029, as #1025). The `cp` has ended before this
 /// returns; the mode is set by path, as `std::fs::copy` sets it.
 fn copy_a_program_elsewhere(source: &Path, target: &Path) {
-    #[cfg(unix)]
-    {
-        let copied = std::process::Command::new("/bin/cp")
-            .arg("--")
-            .arg(source)
-            .arg(target)
-            .env_clear()
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(copied.status.success(), "{copied:?}");
-        let source_metadata = std::fs::metadata(source).unwrap();
-        std::fs::set_permissions(target, source_metadata.permissions()).unwrap();
-        let metadata = std::fs::symlink_metadata(target).unwrap();
-        assert!(metadata.is_file(), "{metadata:?}");
-        assert_eq!(metadata.permissions(), source_metadata.permissions());
-    }
-    // No `ETXTBSY` and no `/bin/cp` here.
-    #[cfg(not(unix))]
-    std::fs::copy(source, target).unwrap();
+    exec_fixture::copy(source, target);
+    let source_metadata = std::fs::metadata(source).unwrap();
+    let metadata = std::fs::symlink_metadata(target).unwrap();
+    assert!(metadata.is_file(), "{metadata:?}");
+    assert_eq!(metadata.permissions(), source_metadata.permissions());
     assert!(
         std::fs::read(target).unwrap() == std::fs::read(source).unwrap(),
         "{} is not a copy of {}",
@@ -1663,12 +1651,9 @@ fn copy_a_program_elsewhere(source: &Path, target: &Path) {
     );
 }
 
-fn set_mode(path: &Path, mode: u32) {
+fn set_fixture_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    }
+    exec_fixture::stage(path, None, &format!("{mode:o}"));
     #[cfg(not(unix))]
     {
         let _ = (path, mode);

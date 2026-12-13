@@ -39,6 +39,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is never exec'd in place. Content, mode, error context, and the existing
   assertions are kept; tests hold the copy to leaving no writing descriptor in
   this process and to the `NotFound`-only fallback. (#1045, PR 2a)
+- Contributor tooling: the tests that wrote an executable or copied a fixture
+  with `std::fs::copy` stage it through the shared
+  `tests/support/exec_fixture.rs` helpers (`stage`, `copy`) instead, so no
+  descriptor open for writing on a fixture lives in this process where a fork
+  could carry it to an exec and fail with `ETXTBSY`; `stage` also tolerates a
+  child that stops reading stdin, passes `--` to `chmod`, and its failure message
+  is asserted. The Recovery executable copy refuses an existing directory
+  destination and falls back to `fs::copy` only when `/bin/cp` is missing (tests
+  fix the `PermissionDenied` and timeout paths). The isolation guard's R3 limits
+  for the changed files are lowered; `tests/issue459_recovery.rs` and
+  `tests/support/issue459_replay.rs` keep theirs because a hash-bound corpus
+  input covers them. (#1045, PR 2b-i)
 
 ### Fixed
 

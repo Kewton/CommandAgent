@@ -7,6 +7,9 @@ use commandagent::planner::plan::{
 };
 use commandagent::planner::step_plan::{PlanStep, StepPlan};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 fn commandagent(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_commandagent"))
         .args(args)
@@ -100,7 +103,7 @@ fn validate_plan_cli_summarizes_recovery_diff_and_ultra_next_command() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/corpus/apps/issue228-plan-yaml/fixtures/recovery-ultra-plan.yaml");
     let path = workspace.path().join("recovery.yaml");
-    fs::copy(source, &path).unwrap();
+    exec_fixture::copy(&source, &path);
 
     let output = commandagent(&["--validate-plan", path.to_str().unwrap()]);
     let stdout = String::from_utf8(output.stdout).unwrap();

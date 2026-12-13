@@ -6,6 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 struct SetupFixture {
     _temp: tempfile::TempDir,
     root: PathBuf,
@@ -28,11 +31,10 @@ impl SetupFixture {
         fs::create_dir_all(&fake_bin).unwrap();
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&state).unwrap();
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/setup.sh"),
-            root.join("scripts/setup.sh"),
-        )
-        .unwrap();
+        exec_fixture::copy(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/setup.sh"),
+            &root.join("scripts/setup.sh"),
+        );
         fs::write(
             root.join("Cargo.toml"),
             "[package]\nname = \"commandagent\"\nversion = \"0.1.0\"\nrust-version = \"1.88\"\n",
@@ -222,10 +224,7 @@ esac
 }
 
 fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
+    exec_fixture::stage(path, Some(contents), "755");
 }
 
 fn combined(output: &Output) -> String {
