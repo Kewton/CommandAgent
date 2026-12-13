@@ -8,6 +8,9 @@ use commandagent::tools::registry::{ToolContext, ToolRegistry, tool_error_kind};
 use commandagent::tools::workspace_policy::WorkspacePolicy;
 use serde_json::{Value, json};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const FIXTURE: &str = "tests/corpus/apps/issue428-bash-dynamic-route";
 
 fn context(root: &Path, events: &Path) -> ToolContext {
@@ -32,7 +35,7 @@ fn copy_tree(source: &Path, target: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &destination);
         } else {
-            std::fs::copy(entry.path(), destination).unwrap();
+            exec_fixture::copy(&entry.path(), &destination);
         }
     }
 }

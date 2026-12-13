@@ -35,10 +35,8 @@ fn offenses(plan: &StepPlan, root: &Path, path_var: Option<&OsStr>) -> Vec<Strin
 
 #[cfg(unix)]
 fn fake_executable(dir: &Path, name: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_fixture::stage(&path, Some("#!/bin/sh\nexit 0\n"), "755");
 }
 
 #[test]
@@ -239,14 +237,12 @@ fn ordered_plan(steps: Vec<PlanStep>) -> StepPlan {
 
 #[cfg(unix)]
 fn marker_executable(dir: &Path, name: &str, marker: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(
+    crate::exec_fixture::stage(
         &path,
-        format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(&format!("#!/bin/sh\necho ran > '{}'\n", marker.display())),
+        "755",
+    );
 }
 
 #[test]

@@ -1244,13 +1244,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ensure_bash_write_target_rejects_unreadable_parent() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let locked = root.join("locked");
         std::fs::create_dir_all(&locked).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        crate::exec_fixture::stage(&locked, None, "000");
 
         let probe = std::fs::read_dir(&locked);
         let result = ensure_bash_write_target(&root, "locked/f.txt");
@@ -1259,7 +1257,7 @@ mod tests {
         let long = "a".repeat(300);
         let long_write = ensure_bash_write_target(&root, &format!("locked/{long}"));
         let long_read = ensure_bash_read_target(&root, &format!("locked/{long}"));
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_fixture::stage(&locked, None, "755");
 
         assert_eq!(
             probe.as_ref().err().map(|e| e.kind()),
