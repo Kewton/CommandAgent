@@ -250,7 +250,6 @@ mod safety {
 
     #[test]
     fn issue458_real_nextjs_readiness_early_exit_is_unavailable() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let mut config = setup(dir.path(), 2, Some(CHECK));
         config.offline = false;
@@ -258,8 +257,8 @@ mod safety {
         std::fs::create_dir_all(dir.path().join("node_modules/.bin")).unwrap();
         std::fs::create_dir_all(dir.path().join("node_modules/next")).unwrap();
         let npm = dir.path().join("node_modules/.bin/npm");
-        std::fs::write(&npm, "#!/bin/sh\nif [ \"$2\" = build ]; then exit 0; fi\nprintf 'Operation not permitted\\n' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_script = "#!/bin/sh\nif [ \"$2\" = build ]; then exit 0; fi\nprintf 'Operation not permitted\\n' >&2\nexit 1\n";
+        crate::exec_fixture::stage(&npm, Some(npm_script), "755");
         std::os::unix::fs::symlink("npm", dir.path().join("node_modules/.bin/next")).unwrap();
         let contract =
             crate::minimal_loop::completion::CompletionContract::load_for_config(&config)

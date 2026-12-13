@@ -229,8 +229,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("node_modules/next")).unwrap();
         std::fs::create_dir_all(root.path().join("node_modules/.bin")).unwrap();
         let next = root.path().join("node_modules/.bin/next");
-        std::fs::write(&next, "#!/bin/sh\nexit 98\n").unwrap();
-        issue475_set_executable(&next);
+        crate::exec_fixture::stage(&next, Some("#!/bin/sh\nexit 98\n"), "755");
         if existing {
             std::fs::create_dir(root.path().join("data")).unwrap();
             for p in ["projects", "tasks"] {
