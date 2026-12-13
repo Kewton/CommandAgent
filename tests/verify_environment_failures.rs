@@ -13,6 +13,9 @@ use commandagent::providers::{AssistantReply, ChatClient};
 use commandagent::state::{ConversationMessage, ToolCall};
 use commandagent::tools::registry::ToolSpec;
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 #[derive(Clone)]
 struct CountingClient(Arc<AtomicUsize>);
 
@@ -94,15 +97,15 @@ fn ordinary_test_failure_remains_an_artifact_failure() {
 #[test]
 #[cfg(unix)]
 fn permission_and_missing_interpreter_failures_are_not_artifact_failures() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let denied = dir.path().join("permission-denied.sh");
-    std::fs::write(&denied, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o644)).unwrap();
+    exec_fixture::stage(&denied, Some("#!/bin/sh\nexit 0\n"), "644");
     let missing_interpreter = dir.path().join("missing-interpreter.sh");
-    std::fs::write(&missing_interpreter, "#!/issue-236-missing-interpreter\n").unwrap();
-    std::fs::set_permissions(&missing_interpreter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    exec_fixture::stage(
+        &missing_interpreter,
+        Some("#!/issue-236-missing-interpreter\n"),
+        "755",
+    );
 
     for command in ["./permission-denied.sh", "./missing-interpreter.sh"] {
         let report = verify_step(dir.path(), &step("environment", Vec::new(), command));

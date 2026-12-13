@@ -51,6 +51,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for the changed files are lowered; `tests/issue459_recovery.rs` and
   `tests/support/issue459_replay.rs` keep theirs because a hash-bound corpus
   input covers them. (#1045, PR 2b-i)
+- Contributor tooling: the remaining tests that wrote an executable with
+  `std::fs::write` plus `set_permissions`, or copied a fixture tree with
+  `std::fs::copy`, stage it through the shared separate-process helpers, so no
+  descriptor open for writing on a fixture lives in this process where a fork
+  could carry it to an exec and fail with `ETXTBSY`; every fixture, mode, and
+  assertion is kept, and the isolation guard's R3 limits for the seven changed
+  files are gone (all to 0, the rows removed). (#1045, PR 2c)
 
 ### Fixed
 

@@ -227,11 +227,8 @@ const LIMITS: &[(&str, Rule, usize)] = &[
         FsCopy,
         2,
     ),
-    ("src/planner/verify.rs", ExecMode, 1),
-    ("src/planner/verify_command_shape/tests.rs", ExecMode, 2),
     ("src/startup_credentials.rs", Env, 9),
     ("src/structured_budget/entry_tests.rs", Env, 2),
-    ("src/tools/path_guard.rs", ExecMode, 1),
     ("src/tools/profile_tools/effects.rs", Env, 55),
     ("src/tui/presentation.rs", TuiGlobal, 5),
     ("tests/artifact_check_diagnostics.rs", Env, 6),
@@ -241,11 +238,9 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     ("tests/completion_obligation_review.rs", Env, 3),
     ("tests/conformance/mod.rs", Env, 1),
     ("tests/final_repair_early_completion.rs", Env, 1),
-    ("tests/issue428_bash_path_tokens.rs", FsCopy, 1),
     ("tests/issue459_recovery.rs", FsCopy, 3),
     ("tests/issue502_os_sandbox_read.rs", Env, 3),
     ("tests/issue521_config_resolution.rs", Env, 5),
-    ("tests/issue585_bash_quoted_expansion.rs", ExecMode, 1),
     ("tests/operator_check.rs", Env, 2),
     ("tests/output_limit_feedback.rs", Env, 2),
     ("tests/profile_tool_commit.rs", Env, 2),
@@ -258,8 +253,6 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     ("tests/requirement_plan.rs", Env, 3),
     ("tests/structured_stage_receipts.rs", Env, 5),
     ("tests/support/issue459_replay.rs", FsCopy, 1),
-    ("tests/verify_command_admission.rs", ExecMode, 1),
-    ("tests/verify_environment_failures.rs", ExecMode, 1),
 ];
 
 /// Which test-code additions run outside `classified_rust_lines`. The real
