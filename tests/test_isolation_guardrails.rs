@@ -126,7 +126,6 @@ const LIMITS: &[(&str, Rule, usize)] = &[
     ("src/completion_metadata/data.rs", FsCopy, 2),
     ("src/completion_metadata/intent.rs", FsCopy, 2),
     ("src/fetch_probe/transport.rs", ExecMode, 1),
-    ("src/headless_summary/golden_tests.rs", FsCopy, 2),
     ("src/minimal_loop/build_verifier.rs", ExecMode, 3),
     ("src/minimal_loop/completion.rs", ExecMode, 1),
     ("src/minimal_loop/completion/issue508_tests.rs", ExecMode, 1),

@@ -42,9 +42,17 @@ fn copy_fixture(case: &str, root: &Path, with_summary: bool) -> PathBuf {
     let source = corpus().join("fixtures").join(case);
     let run = root.join(case);
     std::fs::create_dir_all(&run).unwrap();
-    std::fs::copy(source.join("events.jsonl"), run.join("events.jsonl")).unwrap();
+    crate::exec_fixture::stage(
+        &run.join("events.jsonl"),
+        Some(&std::fs::read_to_string(source.join("events.jsonl")).unwrap()),
+        "644",
+    );
     if with_summary {
-        std::fs::copy(source.join("summary.md"), run.join("summary.md")).unwrap();
+        crate::exec_fixture::stage(
+            &run.join("summary.md"),
+            Some(&std::fs::read_to_string(source.join("summary.md")).unwrap()),
+            "644",
+        );
     }
     run.join("events.jsonl")
 }

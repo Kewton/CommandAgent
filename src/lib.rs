@@ -24,6 +24,9 @@ pub mod doctor;
 pub mod env_compat;
 pub mod eval_events;
 mod evidence_envelope;
+#[cfg(test)]
+#[path = "../tests/support/exec_fixture.rs"]
+pub(crate) mod exec_fixture;
 mod extension_inventory;
 pub mod fetch_probe;
 #[cfg(test)]
