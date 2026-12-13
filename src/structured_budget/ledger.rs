@@ -4337,10 +4337,9 @@ mod tests {
         let mut ledger = world.open(LedgerEntry::Fresh).unwrap();
         let copy = made(world.ledgers.join("copy"));
         for name in [LEDGER_FILE, LOCK_FILE] {
-            crate::exec_fixture::stage(
+            crate::exec_fixture_copy::copy_via_stage(
+                &world.wallet_dir().join(name),
                 &copy.join(name),
-                Some(&std::fs::read_to_string(world.wallet_dir().join(name)).unwrap()),
-                "644",
             );
         }
         fs::rename(world.wallet_dir(), world.ledgers.join("away")).unwrap();

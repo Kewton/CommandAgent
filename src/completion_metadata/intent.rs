@@ -108,18 +108,13 @@ mod tests {
             let events = root.path().join("events.jsonl");
             let fixture = Path::new(FIXTURE_ROOT).join(case);
             if fixture.join("events.jsonl").is_file() {
-                crate::exec_fixture::stage(
-                    &events,
-                    Some(&std::fs::read_to_string(fixture.join("events.jsonl")).unwrap()),
-                    "644",
-                );
+                crate::exec_fixture_copy::copy_via_stage(&fixture.join("events.jsonl"), &events);
             }
             if fixture.join("investigation-run.json").is_file() {
                 std::fs::create_dir_all(root.path().join("evidence")).unwrap();
-                crate::exec_fixture::stage(
+                crate::exec_fixture_copy::copy_via_stage(
+                    &fixture.join("investigation-run.json"),
                     &root.path().join("evidence/investigation-run.json"),
-                    Some(&std::fs::read_to_string(fixture.join("investigation-run.json")).unwrap()),
-                    "644",
                 );
             }
             let config = investigation_config(root.path(), events);

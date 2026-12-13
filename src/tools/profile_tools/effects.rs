@@ -10728,10 +10728,9 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                     let tools = root.join("profile-tools");
                     std::fs::create_dir_all(&tools).unwrap();
                     for tool in [UPPER, LOWER] {
-                        crate::exec_fixture::stage(
+                        crate::exec_fixture_copy::copy_via_stage(
+                            &self.descriptor_file(tool),
                             &tools.join(format!("{tool}.json")),
-                            Some(&std::fs::read_to_string(self.descriptor_file(tool)).unwrap()),
-                            "644",
                         );
                     }
                     root

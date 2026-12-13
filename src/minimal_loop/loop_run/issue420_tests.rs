@@ -16,11 +16,7 @@ mod issue420 {
         for path in [PAGE, API, "package.json"] {
             let target = dir.path().join(path);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            crate::exec_fixture::stage(
-                &target,
-                Some(&std::fs::read_to_string(fixture().join(path)).unwrap()),
-                "644",
-            );
+            crate::exec_fixture_copy::copy_via_stage(&fixture().join(path), &target);
         }
         let contract: CompletionContract = serde_json::from_value(json!({
             "required_paths": [PAGE, API],
