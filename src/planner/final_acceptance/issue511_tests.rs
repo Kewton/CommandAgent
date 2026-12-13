@@ -462,7 +462,11 @@ mod tests {
             if entry.file_type().unwrap().is_dir() {
                 copy_tree(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), target).unwrap();
+                crate::exec_fixture::stage(
+                    &target,
+                    Some(&std::fs::read_to_string(entry.path()).unwrap()),
+                    "644",
+                );
             }
         }
     }
@@ -593,10 +597,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path, text: &str) {
-        std::fs::write(path, text).unwrap();
-        let mut permissions = std::fs::metadata(path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(path, permissions).unwrap();
+        crate::exec_fixture::stage(path, Some(text), "755");
     }
 
     /// A Next.js workspace whose fake `npm run build` fails with a parsable

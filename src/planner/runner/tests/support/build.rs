@@ -1,8 +1,7 @@
 /// Writes `script` at `path` and makes it executable.
 #[cfg(unix)]
 fn write_executable(path: &Path, script: &str) {
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    crate::exec_fixture::stage(path, Some(script), "755");
 }
 
 /// A passing `npm run build` shim (every other argument exits 2) plus the

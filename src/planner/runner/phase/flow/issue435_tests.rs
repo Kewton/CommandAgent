@@ -60,7 +60,11 @@ mod cases {
         for rel in &original.required_paths {
             let target = root.path().join(rel);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(fixture().join(rel), target).unwrap();
+            crate::exec_fixture::stage(
+                &target,
+                Some(&std::fs::read_to_string(fixture().join(rel)).unwrap()),
+                "644",
+            );
         }
         let before = acceptance(root.path(), &original);
         assert!(!before.passed);

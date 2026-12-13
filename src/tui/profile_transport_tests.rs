@@ -77,8 +77,6 @@ export default function Page() {
     /// test transports.
     #[cfg(unix)]
     fn write_fake_dev_server_package_manager(root: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
         let bin = root.join("node_modules/.bin");
         std::fs::create_dir_all(&bin).unwrap();
         for package in ["next", "tailwindcss", "postcss", "autoprefixer"] {
@@ -102,16 +100,10 @@ echo \"unexpected fake npm args: $*\" >&2\n\
 exit 2\n"
         );
         let npm_path = bin.join("npm");
-        std::fs::write(&npm_path, npm).unwrap();
-        let mut permissions = std::fs::metadata(&npm_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&npm_path, permissions).unwrap();
+        crate::exec_fixture::stage(&npm_path, Some(&npm), "755");
 
         let next_path = bin.join("next");
-        std::fs::write(&next_path, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut permissions = std::fs::metadata(&next_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&next_path, permissions).unwrap();
+        crate::exec_fixture::stage(&next_path, Some("#!/bin/sh\nexit 0\n"), "755");
     }
 
     /// The test-owned fake dev child. It works only through the same file contract
