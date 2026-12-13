@@ -4,6 +4,9 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Mutex;
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 use commandagent::mode::ExecutionMode;
 use commandagent::planner::repair::{
     RecoveryHandoff, RepairContext, save_recovery_ultra_plan, save_repair_report_with_context,
@@ -623,7 +626,7 @@ fn private_evidence_cannot_follow_symlinked_ancestors_or_public_directories() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join(".commandagent/evidence/bash-placeholders");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    exec_fixture::stage(&dir, None, "755");
     assert!(
         bash::run("echo <user>", root.path(), true)
             .unwrap_err()

@@ -10,8 +10,10 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
+
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
 
 use commandagent::minimal_loop::interaction_probe::{
     BrowserInteractionObservation, InteractionProbeOutcome,
@@ -49,8 +51,7 @@ fn run_probe(fixture: Option<&str>, exit_code: i32) -> Run {
         "#!/bin/sh\nif [ \"$1\" = \"-e\" ]; then\n  printf '%s\\n' '{{\"path\":\"/fake/node_modules/playwright/index.js\",\"version\":\"0.0.0-fake\"}}'\n  exit 0\nfi\n{copy}exit {exit_code}\n"
     );
     let node = bin.join("node");
-    std::fs::write(&node, script).expect("fake node");
-    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    exec_fixture::stage(&node, Some(&script), "755");
 
     let outcome = probe_browser_interaction_against_running_server(
         &root,

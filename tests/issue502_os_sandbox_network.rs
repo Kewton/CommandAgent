@@ -30,6 +30,9 @@ use commandagent::minimal_loop::dependency_setup::{
 };
 use commandagent::tools::os_sandbox::{self, SandboxAvailability, SandboxMode, SandboxPolicy};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// `192.0.2.0/24` is TEST-NET-1 (RFC 5737): a reserved address that is never
 /// routed, so a connect to it only fails when the OS refuses it.
@@ -998,12 +1001,8 @@ exit 0
 const FAKE_NPM_CLEAN: &str = "#!/bin/sh\nmkdir -p node_modules\nexit 0\n";
 
 fn write_executable(root: &Path, name: &str, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = root.join(name);
-    std::fs::write(&path, body).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    exec_fixture::stage(&path, Some(body), "755");
     path
 }
 

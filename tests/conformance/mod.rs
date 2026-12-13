@@ -12,6 +12,10 @@ use commandagent::tui::status::UiStatus;
 use commandagent::tui::{InteractionUi, UiGuard};
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+#[path = "../support/exec_fixture.rs"]
+mod exec_fixture;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MatrixScenario {
     Nextjs,
@@ -2273,8 +2277,6 @@ if __name__ == "__main__":
 
 #[cfg(unix)]
 fn write_fake_npm_dependency_installer(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
     let bin = root.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
     let exe = shell_quote(&std::env::current_exe().unwrap().display().to_string());
@@ -2327,16 +2329,11 @@ exit 2
 "#
     .replace("__CONFORMANCE_TEST_EXE__", &exe);
     let path = bin.join("npm");
-    std::fs::write(&path, script).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+    exec_fixture::stage(&path, Some(&script), "755");
 }
 
 #[cfg(unix)]
 fn write_fake_nextjs_dependencies_ready(root: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
     let bin = root.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
     for package in [
@@ -2356,10 +2353,7 @@ fn write_fake_nextjs_dependencies_ready(root: &Path) {
         std::fs::write(package_dir.join("package.json"), "{}\n").unwrap();
     }
     let next_path = bin.join("next");
-    std::fs::write(&next_path, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut permissions = std::fs::metadata(&next_path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(next_path, permissions).unwrap();
+    exec_fixture::stage(&next_path, Some("#!/bin/sh\nexit 0\n"), "755");
 }
 
 #[cfg(unix)]

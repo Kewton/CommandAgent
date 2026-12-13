@@ -4,6 +4,9 @@ use commandagent::planner::profile_manifest::ManifestStatus;
 use commandagent::planner::profiles::python_cli::{argv_probe, manifest, runtime};
 use serde::Deserialize;
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const FIXTURE: &str = "tests/corpus/apps/test0725_cli_profile_contract/fixtures/conformance.jsonl";
 const MEASURED_ELEV_003: &str = "tests/corpus/apps/test0725_cli_elev_003/fixtures";
 
@@ -122,7 +125,7 @@ fn measured_elev_003_executes_c1_c2_c4_and_rejects_two_c3_claims() {
     for relative in ["README.md", "cli/main.py", "data/sample.txt"] {
         let target = dir.path().join(relative);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::copy(Path::new(MEASURED_ELEV_003).join(relative), target).unwrap();
+        exec_fixture::copy(&Path::new(MEASURED_ELEV_003).join(relative), &target);
     }
 
     let summary = runtime::run_manifest_checks(dir.path()).unwrap();

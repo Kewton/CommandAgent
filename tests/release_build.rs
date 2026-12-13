@@ -2,11 +2,14 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
+
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
 
 const RELEASE_SCRIPT: &str = include_str!("../scripts/build-release.sh");
 const BUILD_SCRIPT: &str = include_str!("../build.rs");
@@ -282,12 +285,7 @@ fn build_fixture_version(root: &Path, target: &Path) -> String {
 }
 
 fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).expect("write executable fixture");
-    let mut permissions = fs::metadata(path)
-        .expect("read fixture metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).expect("set executable fixture permissions");
+    exec_fixture::stage(path, Some(contents), "755");
 }
 
 fn run_checked<const N: usize>(root: &Path, program: &str, args: [&str; N]) -> Output {

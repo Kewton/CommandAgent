@@ -12,6 +12,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const DUMMY: &str = "fake-startup-credential-974-not-a-real-key";
 
 fn command(workspace: &Path) -> Command {
@@ -1482,20 +1485,18 @@ mod gui_delegation {
     /// ordinary names and no credential.
     #[test]
     fn a_version_check_gets_no_credential() {
-        use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let recorded = root.join("recorded-env");
         let program = root.join("recording-commandagent");
-        std::fs::write(
+        exec_fixture::stage(
             &program,
-            format!(
+            Some(&format!(
                 "#!/bin/sh\nenv > '{}'\nprintf 'commandagent 0.1.0 test\\n'\n",
                 recorded.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            )),
+            "755",
+        );
         let statics = root.join("out");
         std::fs::create_dir_all(&statics).unwrap();
         let _output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
@@ -1707,15 +1708,11 @@ fn the_reporters_compiler_has_nothing_of_the_tests_environment_child() {
     let seen = directory.join("seen");
     std::fs::create_dir(&seen).unwrap();
     let observer = seen.join("observer.pl");
-    std::fs::write(
+    exec_fixture::stage(
         &observer,
-        OBSERVER.replace("<SEEN>", seen.to_str().unwrap()),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&observer, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        Some(&OBSERVER.replace("<SEEN>", seen.to_str().unwrap())),
+        "755",
+    );
     let library = reporter_built_by(observer.to_str().unwrap(), directory);
     assert!(library.is_file(), "the observer made no library");
 }

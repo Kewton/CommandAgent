@@ -18,6 +18,10 @@ use commandagent::planner::verify::{
     verify_step_with_profile_setup_observed_with_offline,
 };
 
+#[cfg(unix)]
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Required,
@@ -133,12 +137,12 @@ fn write_files(root: &std::path::Path, files: &[(&str, &str)]) {
     for (path, body) in files {
         let target = root.join(path);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, body).unwrap();
         #[cfg(unix)]
         if path.ends_with("main.py") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            exec_fixture::stage(&target, Some(body), "755");
+            continue;
         }
+        std::fs::write(&target, body).unwrap();
     }
 }
 

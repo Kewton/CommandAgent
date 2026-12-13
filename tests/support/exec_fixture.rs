@@ -8,9 +8,17 @@
 //! `copy_a_program_elsewhere` uses in
 //! `src/tools/profile_tools/isolation/linux/kernel_tests.rs` (Issue #1025).
 //!
-//! One helper stages both the contents and the mode. A failed stage is never
-//! swallowed: it panics with the child's status and stderr, so a fixture that
-//! was not written names itself instead of failing later at exec time.
+//! One helper stages both the contents and the mode, and one copies a file that
+//! is already there. A failed stage or copy is never swallowed: it panics with
+//! the child's status and stderr, so a fixture that was not written names
+//! itself instead of failing later at exec time.
+
+// A test binary includes this module for the helpers it uses; the others are
+// legitimately unused there.
+#![allow(
+    dead_code,
+    reason = "each test binary includes this module for the helpers it uses"
+)]
 
 use std::io::Write as _;
 use std::path::Path;
@@ -29,7 +37,7 @@ pub fn stage(path: &Path, contents: Option<&str>, mode: &str) {
         .arg(
             "set -e\n\
              if [ \"${WRITE-}\" = 1 ]; then cat > \"$TARGET\"; fi\n\
-             chmod \"$MODE\" \"$TARGET\"",
+             chmod -- \"$MODE\" \"$TARGET\"",
         )
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -46,17 +54,21 @@ pub fn stage(path: &Path, contents: Option<&str>, mode: &str) {
         .spawn()
         .unwrap_or_else(|error| panic!("stage {}: cannot start /bin/sh: {error}", path.display()));
     if let Some(contents) = contents {
-        child
+        let mut stdin = child
             .stdin
             .take()
-            .expect("stage pipes stdin when contents are given")
-            .write_all(contents.as_bytes())
-            .unwrap_or_else(|error| {
+            .expect("stage pipes stdin when contents are given");
+        if let Err(error) = stdin.write_all(contents.as_bytes()) {
+            // The child can stop reading before the write ends (its `cat` or
+            // `chmod` failed first). The status and stderr below are the failure
+            // to report, so a broken pipe here is not one; anything else is.
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
                 panic!(
                     "stage {}: cannot write the fixture contents: {error}",
                     path.display()
-                )
-            });
+                );
+            }
+        }
     }
     let output = child.wait_with_output().unwrap_or_else(|error| {
         panic!("stage {}: cannot wait for /bin/sh: {error}", path.display())
@@ -68,4 +80,63 @@ pub fn stage(path: &Path, contents: Option<&str>, mode: &str) {
         output.status,
         String::from_utf8_lossy(&output.stderr).trim_end()
     );
+}
+
+/// Copies `source` to `target` in a child process, so no descriptor open for
+/// writing on `target` lives in this process. The destination's parent must
+/// exist, as `std::fs::copy` requires.
+///
+/// A non-zero child status panics with the status and the child's stderr. On a
+/// platform without `ETXTBSY` the copy is made here instead.
+pub fn copy(source: &Path, target: &Path) {
+    #[cfg(unix)]
+    {
+        let output = Command::new("/bin/cp")
+            .arg("--")
+            .arg(source)
+            .arg(target)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "copy {} to {}: cannot start /bin/cp: {error}",
+                    source.display(),
+                    target.display()
+                )
+            });
+        assert!(
+            output.status.success(),
+            "copy {} to {} failed: {}; stderr: {}",
+            source.display(),
+            target.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+        // `cp` creates the file under the process umask; `std::fs::copy` keeps
+        // the source mode exactly, so restore it here.
+        let permissions = std::fs::metadata(source)
+            .unwrap_or_else(|error| panic!("copy {}: cannot stat: {error}", source.display()))
+            .permissions();
+        std::fs::set_permissions(target, permissions).unwrap_or_else(|error| {
+            panic!("copy {}: cannot set permissions: {error}", target.display())
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        // `ETXTBSY` is a Unix failure; the copy stays in this process here.
+        let bytes = std::fs::read(source)
+            .unwrap_or_else(|error| panic!("copy {}: cannot read: {error}", source.display()));
+        let permissions = std::fs::metadata(source)
+            .unwrap_or_else(|error| panic!("copy {}: cannot stat: {error}", source.display()))
+            .permissions();
+        std::fs::write(target, bytes)
+            .unwrap_or_else(|error| panic!("copy {}: cannot write: {error}", target.display()));
+        std::fs::set_permissions(target, permissions).unwrap_or_else(|error| {
+            panic!("copy {}: cannot set permissions: {error}", target.display())
+        });
+    }
 }

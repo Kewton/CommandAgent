@@ -33,6 +33,9 @@ use commandagent::tui::NOOP_UI;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const CASES: &str = include_str!("corpus/apps/profile-tool-registration/fixtures/cases.json");
 const OFF_GOLDEN: &str =
     include_str!("corpus/apps/profile-tool-registration/fixtures/off-golden.json");
@@ -1726,7 +1729,7 @@ fn copy_tree(from: &Path, to: &Path) {
         if entry.path().is_dir() {
             copy_tree(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).unwrap();
+            exec_fixture::copy(&entry.path(), &target);
         }
     }
 }
@@ -3154,7 +3157,7 @@ impl MovablePack {
                 if entry.file_type().unwrap().is_dir() {
                     copy(&entry.path(), &target);
                 } else {
-                    std::fs::copy(entry.path(), target).unwrap();
+                    exec_fixture::copy(&entry.path(), &target);
                 }
             }
         }

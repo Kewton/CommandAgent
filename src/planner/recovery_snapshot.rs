@@ -222,7 +222,7 @@ fn prepare_runtime_workspace(
         if root.join(relative).is_file() {
             let target = treatment.join(relative);
             std::fs::create_dir_all(target.parent().expect("probe input parent"))?;
-            std::fs::copy(root.join(relative), target)?;
+            copy_file(&root.join(relative), &target)?;
         }
     }
     Ok(treatment)
@@ -362,12 +362,33 @@ fn copy_executable_outside_process(source: &Path, target: &Path) -> anyhow::Resu
 
 /// Copies an executable with `cp`, started through the shared bounded child-process runner.
 ///
-/// `bounded_process::run_with_timeout` applies the child environment allowlist and its own
-/// session, and the TUI status shows the command while it runs. Only a `cp` that cannot be
-/// started because it is not there (`NotFound`) falls back to `fs::copy`; every other failure
-/// (a non-zero status, a timeout, or a start error that is not `NotFound`) is an error.
+/// `bounded_process::run_with_timeout` applies the child environment allowlist, which replaces the
+/// `env_clear` below (the allowlist clears the environment and re-adds only the variables a child
+/// may see), and its own session; the TUI status shows the command while it runs. Only a `cp` that
+/// cannot be started because it is not there (`NotFound`) falls back to `fs::copy`; every other
+/// failure (a non-zero status, a timeout, or a start error that is not `NotFound`) is an error.
+///
+/// `cp` treats an existing destination directory as "copy inside it"; `fs::copy` fails instead, so
+/// the directory is refused here before `cp` runs.
 #[cfg(unix)]
 fn copy_executable_with(cp: &Path, source: &Path, target: &Path) -> anyhow::Result<()> {
+    copy_executable_with_timeout(cp, source, target, COPY_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn copy_executable_with_timeout(
+    cp: &Path,
+    source: &Path,
+    target: &Path,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    if target.is_dir() {
+        bail!(
+            "cannot copy {} to {}: the destination is a directory",
+            source.display(),
+            target.display()
+        );
+    }
     let mut command = std::process::Command::new(cp);
     command
         .arg("--")
@@ -377,7 +398,7 @@ fn copy_executable_with(cp: &Path, source: &Path, target: &Path) -> anyhow::Resu
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let outcome = match crate::bounded_process::run_with_timeout(&mut command, COPY_TIMEOUT) {
+    let outcome = match crate::bounded_process::run_with_timeout(&mut command, timeout) {
         Ok(outcome) => outcome,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::copy(source, target)?;
@@ -845,8 +866,39 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        make_executable(path);
+        use std::io::Write as _;
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$TARGET\" && chmod -- 755 \"$TARGET\"")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("TARGET", path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("write executable {}: {error}", path.display()));
+        let written = child
+            .stdin
+            .take()
+            .expect("write_executable pipes stdin")
+            .write_all(body.as_bytes());
+        if let Err(error) = written {
+            if error.kind() != std::io::ErrorKind::BrokenPipe {
+                panic!("write executable {}: {error}", path.display());
+            }
+        }
+        let output = child.wait_with_output().unwrap_or_else(|error| {
+            panic!("write executable {}: cannot wait: {error}", path.display())
+        });
+        assert!(
+            output.status.success(),
+            "write executable {} with mode 755 failed: {}; stderr: {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
     }
 
     /// The targets this process holds open for writing, read from its own descriptor table.
@@ -950,7 +1002,15 @@ mod tests {
             std::fs::read(&source).unwrap()
         );
         assert_eq!(std::fs::metadata(&target).unwrap().permissions(), mode);
-        let ran = std::process::Command::new(&target).output().unwrap();
+        // This fallback is the one copy that runs in this process, so another test
+        // thread forked during it can still hold the destination open for writing
+        // when it is exec'd. The script runs through `sh` here, which reads it
+        // rather than exec'ing it; the bytes and the mode above already hold the
+        // copy, and this holds that it still runs.
+        let ran = std::process::Command::new("/bin/sh")
+            .arg(&target)
+            .output()
+            .unwrap();
         assert!(ran.status.success(), "fallback copy: {ran:?}");
         assert_eq!(ran.stdout, b"fallback\n");
     }
@@ -969,6 +1029,70 @@ mod tests {
 
         assert!(!target.exists(), "{error:#}");
         assert!(format!("{error:#}").contains("cp"), "{error:#}");
+    }
+
+    /// `fs::copy` fails when the destination is an existing directory; `cp` would copy inside
+    /// it. The executable copy refuses the directory before `cp` starts, and nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_onto_an_existing_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool.sh");
+        write_executable(&source, "#!/bin/sh\nexit 0\n");
+        let target = dir.path().join("existing");
+        std::fs::create_dir(&target).unwrap();
+
+        let error = copy_executable_with(Path::new("/bin/cp"), &source, &target).unwrap_err();
+
+        assert!(format!("{error:#}").contains("directory"), "{error:#}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// Only `NotFound` falls back: a `cp` that is there but cannot be started
+    /// (`PermissionDenied`) is an error, and the source is not copied here.
+    #[cfg(unix)]
+    #[test]
+    fn a_cp_that_cannot_start_is_reported_and_does_not_fall_back() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool.sh");
+        write_executable(&source, "#!/bin/sh\nexit 0\n");
+        let cp = dir.path().join("not-executable-cp");
+        std::fs::write(&cp, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let target = dir.path().join("copied.sh");
+
+        let error = copy_executable_with(&cp, &source, &target).unwrap_err();
+
+        assert!(!target.exists(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("not-executable-cp"),
+            "{error:#}"
+        );
+    }
+
+    /// A `cp` that starts and runs past the bound is reported, and nothing falls back.
+    #[cfg(unix)]
+    #[test]
+    fn a_cp_that_times_out_is_reported_and_does_not_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool.sh");
+        write_executable(&source, "#!/bin/sh\nexit 0\n");
+        let cp = dir.path().join("hanging-cp");
+        write_executable(&cp, "#!/bin/sh\nsleep 30\n");
+        let target = dir.path().join("copied.sh");
+
+        let error = copy_executable_with_timeout(
+            &cp,
+            &source,
+            &target,
+            std::time::Duration::from_millis(100),
+        )
+        .unwrap_err();
+
+        assert!(!target.exists(), "{error:#}");
+        assert!(format!("{error:#}").contains("did not finish"), "{error:#}");
     }
 
     /// `fs::copy` keeps the destination open for writing in this process while it copies, and a

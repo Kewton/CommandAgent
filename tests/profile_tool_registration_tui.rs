@@ -46,6 +46,10 @@ use commandagent::tui::slash::handle_command;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(unix)]
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const OFF_GOLDEN: &str =
     include_str!("corpus/apps/profile-tool-registration/fixtures/off-golden.json");
 const REGISTRY_ENV: &str = "COMMANDAGENT_ADAPTER_CONFIG_ROOT";
@@ -1641,17 +1645,12 @@ fn the_workflow_cli_path_is_admitted_repeatedly_with_one_refusal_and_a_stable_of
 #[cfg(unix)]
 #[test]
 fn a_slash_refusal_comes_before_the_port_preflight() {
-    use std::os::unix::fs::PermissionsExt;
     let private = tempfile::tempdir().unwrap();
     let bin = private.path().join("bin");
     let marker = private.path().join("lsof-ran");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(
-        bin.join("lsof"),
-        format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(bin.join("lsof"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display());
+    exec_fixture::stage(&bin.join("lsof"), Some(&script), "755");
     let mut path = std::ffi::OsString::from(&bin);
     path.push(":");
     path.push(std::env::var_os("PATH").unwrap_or_default());

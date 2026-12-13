@@ -81,6 +81,61 @@ fn exec_fixture_reports_a_stage_that_fails() {
     );
 }
 
+/// The stage failure the test above sees names the path and the mode; the
+/// message is part of the helper's contract, not incidental text.
+#[cfg(unix)]
+#[test]
+fn exec_fixture_names_the_failed_stage_and_mode() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("absent/fixture.sh");
+    let message = stage_panic_message(&fixture, Some("#!/bin/sh\nexit 0\n"));
+    assert!(
+        message.contains(&format!(
+            "stage {} with mode 755 failed:",
+            fixture.display()
+        )),
+        "{message}"
+    );
+}
+
+/// A child can stop reading stdin before the write ends (here its `cat` cannot
+/// create the fixture). The child's status and stderr are still the failure the
+/// helper reports; the broken pipe is not a second panic.
+#[cfg(unix)]
+#[test]
+fn exec_fixture_reports_a_child_that_stops_reading_stdin() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory.path().join("absent/fixture.sh");
+    let contents = "#!/bin/sh\n".repeat(1 << 18);
+    let message = stage_panic_message(&fixture, Some(&contents));
+    assert!(
+        message.contains(&format!(
+            "stage {} with mode 755 failed:",
+            fixture.display()
+        )),
+        "{message}"
+    );
+    assert!(
+        message.contains("No such file or directory") || message.contains("not a directory"),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+fn stage_panic_message(fixture: &std::path::Path, contents: Option<&str>) -> String {
+    let staged = std::panic::catch_unwind(|| exec_fixture::stage(fixture, contents, "755"));
+    let payload = staged.expect_err("a failed stage must panic");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+        })
+        .expect("the stage panic carries a message")
+}
+
 #[test]
 fn gui_server_help_exposes_only_serving_inputs() {
     let output = Command::new(env!("CARGO_BIN_EXE_gui_server"))
@@ -1017,16 +1072,14 @@ fn extension_catalog_classifies_supply_and_warns_on_stale_local_pins() {
 
     let shadow = extension.path().join("packs/cli-assist/1.0.0");
     std::fs::create_dir_all(&shadow).unwrap();
-    std::fs::copy(
-        "packs/cli-assist/1.0.0/assist.yaml",
-        shadow.join("assist.yaml"),
-    )
-    .unwrap();
-    std::fs::copy(
-        "packs/cli-assist/1.0.0/pack.sha256",
-        shadow.join("pack.sha256"),
-    )
-    .unwrap();
+    exec_fixture::copy(
+        std::path::Path::new("packs/cli-assist/1.0.0/assist.yaml"),
+        &shadow.join("assist.yaml"),
+    );
+    exec_fixture::copy(
+        std::path::Path::new("packs/cli-assist/1.0.0/pack.sha256"),
+        &shadow.join("pack.sha256"),
+    );
 
     let incompatible = extension.path().join("packs/incompatible-pack/1.0.0");
     std::fs::create_dir_all(&incompatible).unwrap();
