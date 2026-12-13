@@ -10,6 +10,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Contributor tooling: unit tests under `src/` stage their fixture writes and
+  copies through the same separate-process helper the integration tests use
+  (`tests/support/exec_fixture.rs`, declared under `cfg(test)` in `src/lib.rs`),
+  so no descriptor open for writing on a fixture lives in the test process and
+  an exec of it can no longer fail with `ETXTBSY`; the isolation guardrail's
+  R3 exec-mode and `fs::copy` limits for the 19 files only went down (all to 0,
+  the rows removed). Every test case, expectation, and exec mode is kept; the
+  copies of data, settings, and golden files are staged the same way. (#1045,
+  PR 2b-ii)
 - Contributor tooling: the planner unit tests named in PR 2b-iii (recovery,
   profile, acceptance, supply and runner) now write executables and copy
   fixtures through the shared helper that stages in a separate process, so no

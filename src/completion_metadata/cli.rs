@@ -408,7 +408,10 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("evidence")).unwrap();
-        std::fs::copy(LUNA_CLAIMS_ABSENT_FIXTURE, root.path().join(EVIDENCE_PATH)).unwrap();
+        crate::exec_fixture_copy::copy_via_stage(
+            Path::new(LUNA_CLAIMS_ABSENT_FIXTURE),
+            &root.path().join(EVIDENCE_PATH),
+        );
         let mut snapshot = cli_snapshot();
 
         apply_snapshot(root.path(), &mut snapshot);

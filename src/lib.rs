@@ -27,6 +27,8 @@ mod evidence_envelope;
 #[cfg(test)]
 #[path = "../tests/support/exec_fixture.rs"]
 pub(crate) mod exec_fixture;
+#[cfg(test)]
+pub(crate) mod exec_fixture_copy;
 mod extension_inventory;
 pub mod fetch_probe;
 #[cfg(test)]
