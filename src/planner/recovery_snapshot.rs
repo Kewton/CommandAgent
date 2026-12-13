@@ -884,10 +884,10 @@ mod tests {
             .take()
             .expect("write_executable pipes stdin")
             .write_all(body.as_bytes());
-        if let Err(error) = written {
-            if error.kind() != std::io::ErrorKind::BrokenPipe {
-                panic!("write executable {}: {error}", path.display());
-            }
+        if let Err(error) = written
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write executable {}: {error}", path.display());
         }
         let output = child.wait_with_output().unwrap_or_else(|error| {
             panic!("write executable {}: cannot wait: {error}", path.display())
