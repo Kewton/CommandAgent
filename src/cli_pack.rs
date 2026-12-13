@@ -780,7 +780,11 @@ pub mod tests {
             if entry.file_type().unwrap().is_dir() {
                 copy_directory(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), target).unwrap();
+                crate::exec_fixture::stage(
+                    &target,
+                    Some(&std::fs::read_to_string(entry.path()).unwrap()),
+                    "644",
+                );
             }
         }
     }

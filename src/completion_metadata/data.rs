@@ -136,20 +136,20 @@ mod tests {
     fn copy_fixture(source: &Path, target: &Path, omitted: Option<&str>) {
         std::fs::create_dir_all(target.join("pipeline")).unwrap();
         std::fs::create_dir_all(target.join("evidence")).unwrap();
-        std::fs::copy(
-            source.join("pipeline/main.py"),
-            target.join("pipeline/main.py"),
-        )
-        .unwrap();
+        crate::exec_fixture::stage(
+            &target.join("pipeline/main.py"),
+            Some(&std::fs::read_to_string(source.join("pipeline/main.py")).unwrap()),
+            "644",
+        );
         for name in EVIDENCE_FILES {
             if omitted == Some(name) {
                 continue;
             }
-            std::fs::copy(
-                source.join("evidence").join(name),
-                target.join("evidence").join(name),
-            )
-            .unwrap();
+            crate::exec_fixture::stage(
+                &target.join("evidence").join(name),
+                Some(&std::fs::read_to_string(source.join("evidence").join(name)).unwrap()),
+                "644",
+            );
         }
     }
 }

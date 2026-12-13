@@ -221,12 +221,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn locator_selects_an_exact_local_pin_and_rejects_it_after_retirement() {
-        use std::os::unix::fs::PermissionsExt;
-
         use crate::planner::pack::{Actor, StagedFile, SupplyRoot};
 
         let extension = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(extension.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::exec_fixture::stage(extension.path(), None, "700");
         let supply = SupplyRoot::open(extension.path()).unwrap();
         let assist = std::fs::read_to_string("packs/cli-assist/1.0.0/assist.yaml")
             .unwrap()
