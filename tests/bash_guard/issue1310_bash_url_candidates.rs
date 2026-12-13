@@ -125,17 +125,25 @@ fn second_path_on_the_same_line_still_rejects() {
     }
 }
 
-/// Issue #1310 Hostile row 5: URL traversal stays inside the URL. No
-/// filesystem candidate or read target comes from the URL, and a real path
-/// elsewhere on the line is still checked.
+/// Issue #1310 Hostile row 5, revised by round 5: a literal `..` path segment
+/// fails the strict URL grammar, so the candidate is kept and rejected (the
+/// stricter direction). `%2e%2e` is URL text, not a dot segment, and stays
+/// allowed. A real path elsewhere on the line is still checked.
 #[test]
-fn url_traversal_produces_no_path_candidate() {
+fn url_traversal_is_rejected_but_percent_encoding_stays_url_text() {
     let fixture = fixture();
-    for command in ["http://h/../../etc/passwd", "http://h/%2e%2e/etc"] {
-        assert!(
-            path_confinement_rejection(command, &fixture.root).is_none(),
-            "{command}"
-        );
+    assert!(
+        path_confinement_rejection("http://h/%2e%2e/etc", &fixture.root).is_none(),
+        "percent-encoded dots are URL text"
+    );
+
+    for (command, expected) in [
+        ("http://h/../../etc/passwd", "//h/../../etc/passwd"),
+        ("http://h/a/../b", "//h/a/../b"),
+        ("http://h/./x", "//h/./x"),
+    ] {
+        let rejection = rejection(command, &fixture.root);
+        assert_eq!(rejection.path, expected, "{command}");
     }
 
     let outside = outside(fixture.dir.path());
@@ -144,7 +152,7 @@ fn url_traversal_produces_no_path_candidate() {
         format!(r#"python -c "print('http://h/../../etc/passwd'); open('{outside}')""#),
     ] {
         let rejection = rejection(&command, &fixture.root);
-        assert_eq!(rejection.path, outside, "{command}");
+        assert_eq!(rejection.path, "//h/../../etc/passwd", "{command}");
     }
 }
 
@@ -170,23 +178,29 @@ fn url_terminators_do_not_swallow_the_following_path() {
     }
 }
 
-/// Issue #1310 review B1: `@` ends the URL authority, so the path after it is
-/// a candidate again. The exact `http://evil@/etc/passwd` candidate is pinned
-/// in `src/tools/bash.rs`; the whole-command verdict of `/etc/passwd` follows
-/// the pre-existing read policy that admits `/etc` on Linux and canonicalizes
-/// it to `/private/etc` on macOS, so it is asserted where it holds.
+/// Issue #1310 round 5: userinfo without a host fails the strict grammar, so
+/// the whole spelling stays a base path candidate and rejects.
 #[test]
-fn url_userinfo_terminator_keeps_the_following_path() {
+fn url_userinfo_without_a_host_stays_rejected() {
     let fixture = fixture();
     let outside = outside(fixture.dir.path());
-    let outside_rejection = rejection(&format!("http://evil@{outside}"), &fixture.root);
-    assert_eq!(outside_rejection.path, outside);
-
-    #[cfg(target_os = "macos")]
-    assert_eq!(
-        rejection("http://evil@/etc/passwd", &fixture.root).path,
-        "/etc/passwd"
-    );
+    for (command, expected) in [
+        (
+            format!("http://evil@{outside}"),
+            format!("//evil@{outside}"),
+        ),
+        (
+            "http://evil@/etc/passwd".to_string(),
+            "//evil@/etc/passwd".to_string(),
+        ),
+        (
+            "http://user:pass@/outside/secret".to_string(),
+            "//user:pass@/outside/secret".to_string(),
+        ),
+    ] {
+        let rejection = rejection(&command, &fixture.root);
+        assert_eq!(rejection.path, expected, "{command}");
+    }
 }
 
 /// Issue #1310 review B2: a scheme spelled with non-ASCII characters is not a
@@ -333,5 +347,24 @@ fn host_extensions_stay_rejected() {
     for command in ["http://h_foo/outside/s", "http://h~foo/outside/s"] {
         let rejection = rejection(command, &fixture.root);
         assert_eq!(rejection.operation, "path reference", "{command}");
+    }
+}
+
+/// Issue #1310 round 5: the two new bypass shapes (a system prefix after
+/// `$IFS`/quotes, and a `/` truncated before `, ; & | : =`) keep the base URL
+/// candidate and reject.
+#[test]
+fn new_url_tail_forms_stay_rejected() {
+    let fixture = fixture();
+    for command in [
+        "sh -c 'echo http://h/x;cat$IFS/usr/x$IFS/outside/secret'",
+        "sh -c 'echo http://h/x;/tmp/a\"/outside/s\"'",
+        "sh -c 'echo http://h/x;s=/;cat$IFS${s}outside${s}secret'",
+        "bash -c 'echo http://h/x;cat$IFS{/,x}outside{/,x}secret'",
+    ] {
+        assert!(
+            path_confinement_rejection(command, &fixture.root).is_some(),
+            "{command}"
+        );
     }
 }

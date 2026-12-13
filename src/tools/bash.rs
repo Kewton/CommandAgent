@@ -1144,20 +1144,13 @@ fn absolute_path_candidates(line: &str) -> impl Iterator<Item = &str> {
             index = start.saturating_add(1);
             continue;
         }
-        if let Some((url_end, token_end)) = allowlisted_url_region(line, start) {
-            // Issue #1310 review R1: remove only the scheme, `//`, host, and
-            // URL path, then check every later `/` in the same token. Review
-            // R2: those candidates end at their own delimiters, so a
-            // system-prefix-looking prefix cannot swallow the path after it.
-            push_url_remainder_candidates(line, url_end, token_end, &mut candidates);
-            index = token_end;
-            if index >= line.len() {
-                break;
-            }
-            continue;
-        }
         let end = normal_candidate_end(line, start);
-        candidates.push(&line[start..end]);
+        // Issue #1310 round 5: drop only a candidate that is exactly an
+        // allowlisted URL. Every other candidate is cut and checked as on the
+        // base, so shell punctuation after a URL keeps its path candidate.
+        if !is_allowlisted_url_candidate(line, start, end) {
+            candidates.push(&line[start..end]);
+        }
         index = end.saturating_add(1);
         if index >= line.len() {
             break;
@@ -1166,55 +1159,12 @@ fn absolute_path_candidates(line: &str) -> impl Iterator<Item = &str> {
     candidates.into_iter()
 }
 
-/// The end of an ordinary absolute-path candidate (unchanged from the base):
-/// whitespace, quotes, backticks, and the shell's grouping brackets.
+/// The base candidate end (unchanged from 9eadb072): whitespace, quotes,
+/// backticks, and the shell's grouping brackets.
 fn normal_candidate_end(line: &str, start: usize) -> usize {
     line[start..]
         .find(|ch: char| {
             ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']')
-        })
-        .map(|offset| start + offset)
-        .unwrap_or(line.len())
-}
-
-/// Scans the rest of a token that held a URL (Issue #1310 review R1). Every
-/// `/` is a candidate start, whatever its preceding character, and a following
-/// allowlisted URL is skipped as a whole so adjacent URLs stay one flow.
-fn push_url_remainder_candidates<'a>(
-    line: &'a str,
-    mut cursor: usize,
-    token_end: usize,
-    candidates: &mut Vec<&'a str>,
-) {
-    while cursor < token_end {
-        let Some(offset) = line[cursor..token_end].find('/') else {
-            return;
-        };
-        let start = cursor + offset;
-        if let Some((url_end, _)) = allowlisted_url_region(line, start) {
-            cursor = url_end;
-            continue;
-        }
-        let end = url_remainder_candidate_end(line, start);
-        candidates.push(&line[start..end]);
-        cursor = end.max(start.saturating_add(1));
-    }
-}
-
-/// The end of a candidate found after a URL (Issue #1310 rounds 3-4). It
-/// stops only at shell separators — whitespace, `; & | : = , < > ( )` — so
-/// `\ ? { } $ " ' [ ] @ # ~ *` stay path text and a candidate can never be
-/// truncated to `/` and admitted by the root allowance. Quotes and brackets
-/// that the base `normal_candidate_end` cuts stay in the candidate here: that
-/// is the longer (stricter) side of the two rules.
-fn url_remainder_candidate_end(line: &str, start: usize) -> usize {
-    line[start..]
-        .find(|ch: char| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    ';' | '&' | '|' | ':' | '=' | ',' | '<' | '>' | '(' | ')'
-                )
         })
         .map(|offset| start + offset)
         .unwrap_or(line.len())
@@ -1249,60 +1199,76 @@ fn allowlisted_url_scheme_precedes(line: &str, start: usize) -> bool {
     })
 }
 
-/// The URL path characters removed together with the authority (Issue #1310
-/// review R1): ASCII letters and digits plus `._~/%‑`.
-fn is_url_path_character(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '~' | '/' | '%' | '-')
+/// Whether the base candidate at `line[start..end]` is exactly an allowlisted
+/// URL and nothing else (Issue #1310 round 5). The whole candidate must match
+/// `//` authority [path]; shell punctuation, an extra character, or a dot path
+/// segment keeps it a normal path candidate.
+fn is_allowlisted_url_candidate(line: &str, start: usize, end: usize) -> bool {
+    let Some(rest) = line[start..end].strip_prefix("//") else {
+        return false;
+    };
+    allowlisted_url_scheme_precedes(line, start) && is_strict_url_authority_and_path(rest)
 }
 
-/// The end of the region removed for an allowlisted URL at `start`, plus the
-/// end of the whitespace-delimited token that holds it (Issue #1310 review
-/// R1/R2). Only the scheme, `//`, the host (`[A-Za-z0-9.-]`, starting with an
-/// ASCII alphanumeric), and the URL path are removed. The port, userinfo,
-/// query, and every other character stay in the token so each later `/` is
-/// checked as a candidate.
-fn allowlisted_url_region(line: &str, start: usize) -> Option<(usize, usize)> {
-    if !line.get(start..)?.starts_with("//") || !allowlisted_url_scheme_precedes(line, start) {
-        return None;
-    }
-    let host_start = start + 2;
-    let host_tail = line.get(host_start..)?;
-    let mut host_len = 0;
-    for (offset, ch) in host_tail.char_indices() {
-        if offset == 0 && !ch.is_ascii_alphanumeric() {
-            return None;
+/// The strict `authority [path]` grammar of Issue #1310 round 5. `rest` is the
+/// candidate text after `//`: `[userinfo@] host [:port] [/path]`.
+fn is_strict_url_authority_and_path(rest: &str) -> bool {
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], Some(&rest[index..])),
+        None => (rest, None),
+    };
+    let host_port = match authority.split_once('@') {
+        Some((userinfo, host_port)) => {
+            if !is_valid_userinfo(userinfo) {
+                return false;
+            }
+            host_port
         }
-        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-')) {
-            break;
-        }
-        host_len = offset + ch.len_utf8();
-    }
-    if host_len == 0 {
-        return None;
-    }
-    let host_end = host_start + host_len;
-    // Issue #1310 round 4: the host must be followed by `/` or a URL end.
-    // `_`, `~`, and `%` are URL-path characters that the host rule does not
-    // accept, so a spelling such as `http://h_foo/outside` keeps the whole
-    // path candidate instead of losing it as URL text.
-    if let Some(next) = line.get(host_end..).and_then(|tail| tail.chars().next())
-        && next != '/'
-        && is_url_path_character(next)
-    {
-        return None;
-    }
-    let mut region_end = host_end;
-    for (offset, ch) in line.get(host_end..)?.char_indices() {
-        if !is_url_path_character(ch) {
-            break;
-        }
-        region_end = host_end + offset + ch.len_utf8();
-    }
-    let token_end = line[region_end..]
-        .find(|ch: char| ch.is_whitespace())
-        .map(|offset| region_end + offset)
-        .unwrap_or(line.len());
-    Some((region_end, token_end))
+        None => authority,
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (host_port, None),
+    };
+    is_valid_host(host)
+        && port
+            .is_none_or(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+        && path.is_none_or(is_valid_url_path)
+}
+
+fn is_valid_userinfo(value: &str) -> bool {
+    let (name, password) = match value.split_once(':') {
+        Some((name, password)) => (name, Some(password)),
+        None => (value, None),
+    };
+    !name.is_empty()
+        && name.bytes().all(is_url_userinfo_byte)
+        && password.is_none_or(|password| password.bytes().all(is_url_userinfo_byte))
+}
+
+fn is_url_userinfo_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'%' | b'-')
+}
+
+fn is_valid_host(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+fn is_valid_url_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value.bytes().all(is_url_path_byte)
+        && !value
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+}
+
+fn is_url_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'%' | b'/' | b'-')
 }
 
 fn is_absolute_path_candidate_start(line: &str, start: usize) -> bool {
@@ -1777,19 +1743,22 @@ mod tests {
                 "{line}"
             );
         }
-        // URL traversal stays inside the skipped authority. Userinfo does
-        // not: `@` ends the URL and the path after it is a candidate again
-        // (Issue #1310 review B1).
-        for line in ["http://h/../../etc/passwd", "http://h/%2e%2e/etc"] {
-            assert_eq!(
-                absolute_path_candidates(line).collect::<Vec<_>>(),
-                Vec::<&str>::new(),
-                "{line}"
-            );
-        }
+        // A `..` path segment fails the strict grammar, so the candidate is
+        // kept and rejected (stricter than the Issue table). `%2e%2e` is URL
+        // text, not a literal dot segment, and stays allowed.
+        assert_eq!(
+            absolute_path_candidates("http://h/../../etc/passwd").collect::<Vec<_>>(),
+            vec!["//h/../../etc/passwd"]
+        );
+        assert_eq!(
+            absolute_path_candidates("http://h/%2e%2e/etc").collect::<Vec<_>>(),
+            Vec::<&str>::new()
+        );
+        // Userinfo without a host fails the grammar, so the whole spelling is
+        // a path candidate.
         assert_eq!(
             absolute_path_candidates("http://evil@/etc/passwd").collect::<Vec<_>>(),
-            vec!["/etc/passwd"]
+            vec!["//evil@/etc/passwd"]
         );
     }
 
@@ -1825,39 +1794,131 @@ mod tests {
         }
     }
 
-    /// Issue #1310 review B1: only the URL itself is removed. A character
-    /// outside the narrow URL set ends it, and the rest of the candidate is
-    /// still scanned, including a `/` right after `;`, `=`, `:`, `&`, `|`, or
-    /// `@`.
+    /// Issue #1310 round 5: the candidate list is the base slice; only a
+    /// candidate that is exactly a strict URL is dropped. Shell punctuation
+    /// after a URL keeps the whole (rejected) path candidate.
     #[test]
-    fn bash_absolute_path_candidates_resume_after_a_url_terminator() {
+    fn bash_absolute_path_candidates_keep_base_slices_for_url_tails() {
         for (line, expected) in [
             (
                 "sh -c 'echo http://h/x;f=/outside/secret;cat $f'",
-                vec!["/outside/secret"],
+                vec!["//h/x;f=/outside/secret;cat"],
             ),
             (
                 "PYTHONPATH=http://h/x:/outside/lib python3 app.py",
-                vec!["/outside/lib"],
+                vec!["//h/x:/outside/lib"],
             ),
             (
                 "sh -c 'echo http://h/x;/outside/script'",
-                vec!["/outside/script'"],
+                vec!["//h/x;/outside/script"],
             ),
             (
                 "sh -c 'echo http://h/x&&/outside/script'",
-                vec!["/outside/script'"],
+                vec!["//h/x&&/outside/script"],
             ),
             (
                 "sh -c 'echo http://h/x|/outside/script'",
-                vec!["/outside/script'"],
+                vec!["//h/x|/outside/script"],
             ),
             (
                 "VAR=http://h/x:$HOME:/outside/lib python3 app.py",
-                vec!["/outside/lib"],
+                vec!["//h/x:$HOME:/outside/lib"],
             ),
-            ("http://h/x;/outside/secret", vec!["/outside/secret"]),
-            ("http://evil@/etc/passwd", vec!["/etc/passwd"]),
+            ("http://h/x;/outside/secret", vec!["//h/x;/outside/secret"]),
+            ("http://evil@/etc/passwd", vec!["//evil@/etc/passwd"]),
+            (
+                "bash -c 'cat http://h/x{,/outside/s}'",
+                vec!["//h/x{,/outside/s}"],
+            ),
+            (
+                "sh -c 'cat http://h/x$IFS/outside/s'",
+                vec!["//h/x$IFS/outside/s"],
+            ),
+            (
+                "sh -c 'cat http://h/x${IFS}/outside/s'",
+                vec!["//h/x${IFS}/outside/s"],
+            ),
+            (
+                "VAR=http://h/x${IFS}/outside/s",
+                vec!["//h/x${IFS}/outside/s"],
+            ),
+            (
+                "sh -c 'echo https://example.com:8080/x;/outside/script'",
+                vec!["//example.com:8080/x;/outside/script"],
+            ),
+            (
+                "sh -c 'echo https://example.com/x?a=1;/outside/script'",
+                vec!["//example.com/x?a=1;/outside/script"],
+            ),
+            (
+                "sh -c 'echo https://example.com/x#frag;/outside/script'",
+                vec!["//example.com/x#frag;/outside/script"],
+            ),
+            (
+                "http://user:pass@example.com;/outside/script",
+                vec!["//user:pass@example.com;/outside/script"],
+            ),
+            (
+                "http://h/x;true;/outside/script",
+                vec!["//h/x;true;/outside/script"],
+            ),
+            (
+                "http://h/x\\;/outside/script",
+                vec!["//h/x\\;/outside/script"],
+            ),
+            (
+                "http://user:pass@/outside/secret",
+                vec!["//user:pass@/outside/secret"],
+            ),
+            ("http://h:80/x,/outside/s", vec!["//h:80/x,/outside/s"]),
+            (
+                "PYTHONPATH=http://h/x:/usr/lib:/outside/lib python3 app.py",
+                vec!["//h/x:/usr/lib:/outside/lib"],
+            ),
+            (
+                "sh -c 'echo http://h/x;/bin/true;f=/outside/secret;cat $f'",
+                vec!["//h/x;/bin/true;f=/outside/secret;cat"],
+            ),
+            (
+                "sh -c 'echo http://h/x;/tmp/a;/outside/secret'",
+                vec!["//h/x;/tmp/a;/outside/secret"],
+            ),
+            (
+                r#"echo "echo http://h/x;cat$IFS/\outside/\secret" | sh"#,
+                vec!["//h/x;cat$IFS/\\outside/\\secret"],
+            ),
+            (
+                "sh -c 'echo http://h/x;cat$IFS/\\outside/\\secret'",
+                vec!["//h/x;cat$IFS/\\outside/\\secret"],
+            ),
+            (
+                "sh -c 'echo http://h/x;cat</?utside/?ecret'",
+                vec!["//h/x;cat", "/?utside/?ecret"],
+            ),
+            (
+                "bash -c 'echo http://h/x;cat$IFS/{outside,outside}/{secret,secret}'",
+                vec!["//h/x;cat$IFS/{outside,outside}/{secret,secret}"],
+            ),
+            (
+                "sh -c 'echo http://h/x;cat</${X}outside/${X}secret'",
+                vec!["//h/x;cat", "/${X}outside/${X}secret"],
+            ),
+            (
+                "sh -c 'echo http://h/x;s=/;cat$IFS${s}outside${s}secret'",
+                vec!["//h/x;s=/;cat$IFS${s}outside${s}secret"],
+            ),
+            (
+                "bash -c 'echo http://h/x;cat$IFS{/,x}outside{/,x}secret'",
+                vec!["//h/x;cat$IFS{/,x}outside{/,x}secret"],
+            ),
+            (
+                "sh -c 'echo http://h/x;cat$IFS/usr/x$IFS/outside/secret'",
+                vec!["//h/x;cat$IFS/usr/x$IFS/outside/secret"],
+            ),
+            (
+                "sh -c 'echo http://h/x;/tmp/a\"/outside/s\"'",
+                vec!["//h/x;/tmp/a", "/outside/s"],
+            ),
         ] {
             assert_eq!(
                 absolute_path_candidates(line).collect::<Vec<_>>(),
@@ -1865,16 +1926,24 @@ mod tests {
                 "{line}"
             );
         }
-        // A colon inside the URL does not turn the remainder into a path when
-        // no `/` follows it; a port keeps its later path visible (review R2
-        // leans reject, and the port is not an Issue allowed row).
+        // The base end still cuts at `<`; the URL candidate is kept because it
+        // holds `;`, and the next path is a separate base candidate.
         assert_eq!(
-            absolute_path_candidates("http://user:pass@example.com").collect::<Vec<_>>(),
-            Vec::<&str>::new()
+            absolute_path_candidates("sh -c 'echo http://h/x;cat</\\outside/\\secret'")
+                .collect::<Vec<_>>(),
+            vec!["//h/x;cat", "/\\outside/\\secret"]
+        );
+        // Quotes and brackets cut the base candidate; the first kept URL
+        // candidate already rejects the command.
+        assert_eq!(
+            absolute_path_candidates(r#"sh -c 'echo http://h/x;cat</"outside"/"secret"'"#)
+                .collect::<Vec<_>>(),
+            vec!["//h/x;cat", "/", "/"]
         );
         assert_eq!(
-            absolute_path_candidates("https://example.com:8080/path").collect::<Vec<_>>(),
-            vec!["/path"]
+            absolute_path_candidates("sh -c 'echo http://h/x;cat</[o]utside/[s]ecret'")
+                .collect::<Vec<_>>(),
+            vec!["//h/x;cat", "/"]
         );
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1884,118 +1953,46 @@ mod tests {
         );
     }
 
-    /// Issue #1310 review R1: every `/` in the rest of a URL's token is a
-    /// candidate start, whatever character precedes it, and only the
-    /// scheme/`//`/host/URL-path run is removed.
+    /// Issue #1310 round 5: only a complete strict URL is dropped. Shell
+    /// punctuation, a bad authority, a non-numeric port, and a `.`/`..` path
+    /// segment keep the candidate.
     #[test]
-    fn bash_absolute_path_candidates_see_every_path_in_a_url_token() {
-        for (line, expected) in [
-            (
-                "bash -c 'cat http://h/x{,/outside/s}'",
-                vec!["/outside/s}'"],
-            ),
-            ("sh -c 'cat http://h/x$IFS/outside/s'", vec!["/outside/s'"]),
-            (
-                "sh -c 'cat http://h/x${IFS}/outside/s'",
-                vec!["/outside/s'"],
-            ),
-            ("VAR=http://h/x${IFS}/outside/s", vec!["/outside/s"]),
-            (
-                "sh -c 'echo https://example.com:8080/x;/outside/script'",
-                vec!["/x", "/outside/script'"],
-            ),
-            (
-                "sh -c 'echo https://example.com/x?a=1;/outside/script'",
-                vec!["/outside/script'"],
-            ),
-            (
-                "sh -c 'echo https://example.com/x#frag;/outside/script'",
-                vec!["/outside/script'"],
-            ),
-            (
-                "http://user:pass@example.com;/outside/script",
-                vec!["/outside/script"],
-            ),
-            ("http://h/x;true;/outside/script", vec!["/outside/script"]),
-            ("http://h/x\\;/outside/script", vec!["/outside/script"]),
-            ("http://user:pass@/outside/secret", vec!["/outside/secret"]),
-            ("http://h:80/x,/outside/s", vec!["/x", "/outside/s"]),
+    fn bash_absolute_path_candidates_require_a_strict_url_grammar() {
+        for line in [
+            "http://h",
+            "http://h/",
+            "http://h/x",
+            "HTTP://EXAMPLE.COM/x",
+            "wss://h/x",
+            "ftp://h/x",
+            "https://example.com:8080/path",
+            "http://user:pass@example.com",
+            "http://user:@example.com/x",
+            "http://h/%2e%2e/etc",
+            "http://h/a//b",
         ] {
             assert_eq!(
                 absolute_path_candidates(line).collect::<Vec<_>>(),
-                expected,
+                Vec::<&str>::new(),
                 "{line}"
             );
         }
-    }
-
-    /// Issue #1310 review R2: a candidate after a URL ends at `:`, `;`, and
-    /// the rest of the URL-remainder delimiters, so a `/usr`, `/bin`, or
-    /// `/tmp` prefix cannot admit the outside path that follows it.
-    #[test]
-    fn bash_absolute_path_candidates_do_not_let_system_prefixes_swallow_url_remnants() {
         for (line, expected) in [
-            (
-                "PYTHONPATH=http://h/x:/usr/lib:/outside/lib python3 app.py",
-                vec!["/usr/lib", "/outside/lib"],
-            ),
-            (
-                "sh -c 'echo http://h/x;/bin/true;f=/outside/secret;cat $f'",
-                vec!["/bin/true", "/outside/secret"],
-            ),
-            (
-                "sh -c 'echo http://h/x;/tmp/a;/outside/secret'",
-                vec!["/tmp/a", "/outside/secret'"],
-            ),
-        ] {
-            assert_eq!(
-                absolute_path_candidates(line).collect::<Vec<_>>(),
-                expected,
-                "{line}"
-            );
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        assert!(line_references_outside_workspace(
-            "http://h/x:/usr/lib:/outside/secret",
-            &root
-        ));
-    }
-
-    /// Issue #1310 round 4: a candidate after a URL ends only at a shell
-    /// separator. `\ ? { } $ " ' [ ]` stay path text, so `/\outside` can no
-    /// longer be truncated to `/` and admitted by the root allowance.
-    #[test]
-    fn bash_absolute_path_candidates_do_not_truncate_url_remnants_to_the_root() {
-        for (line, expected) in [
-            (
-                "sh -c 'echo http://h/x;cat</\\outside/\\secret'",
-                "/\\outside/\\secret'",
-            ),
-            (
-                "sh -c 'echo http://h/x;cat$IFS/\\outside/\\secret'",
-                "/\\outside/\\secret'",
-            ),
-            (
-                r#"echo "echo http://h/x;cat$IFS/\outside/\secret" | sh"#,
-                "/\\outside/\\secret\"",
-            ),
-            (
-                "sh -c 'echo http://h/x;cat</?utside/?ecret'",
-                "/?utside/?ecret'",
-            ),
-            (
-                "sh -c 'echo http://h/x;cat</${X}outside/${X}secret'",
-                "/${X}outside/${X}secret'",
-            ),
-            (
-                r#"sh -c 'echo http://h/x;cat</"outside"/"secret"'"#,
-                "/\"outside\"/\"secret\"'",
-            ),
-            (
-                "sh -c 'echo http://h/x;cat</[o]utside/[s]ecret'",
-                "/[o]utside/[s]ecret'",
-            ),
+            ("http://h/./x", "//h/./x"),
+            ("http://h/a/../b", "//h/a/../b"),
+            ("http://h/..", "//h/.."),
+            ("http://h/.", "//h/."),
+            ("http://h:80:90/x", "//h:80:90/x"),
+            ("http://h:abc/x", "//h:abc/x"),
+            ("http://h:/x", "//h:/x"),
+            ("http://:80/etc/passwd", "//:80/etc/passwd"),
+            ("http://@/etc/passwd", "//@/etc/passwd"),
+            ("http://user@@host/x", "//user@@host/x"),
+            ("http://h_foo/outside/s", "//h_foo/outside/s"),
+            ("http://h~foo/outside/s", "//h~foo/outside/s"),
+            ("http://h/x;true", "//h/x;true"),
+            ("http://h/x$IFS", "//h/x$IFS"),
+            ("http://h/x,/,", "//h/x,/,"),
         ] {
             assert_eq!(
                 absolute_path_candidates(line).collect::<Vec<_>>(),
@@ -2003,21 +2000,6 @@ mod tests {
                 "{line}"
             );
         }
-        // Both `/` runs in the brace spelling are separate candidates and
-        // both stop at the comma, not at `{` or `}`.
-        assert_eq!(
-            absolute_path_candidates(
-                "bash -c 'echo http://h/x;cat$IFS/{outside,outside}/{secret,secret}'"
-            )
-            .collect::<Vec<_>>(),
-            vec!["/{outside", "/{secret"]
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        assert!(line_references_outside_workspace(
-            "sh -c 'echo http://h/x;cat</\\outside/\\secret'",
-            &root
-        ));
     }
 
     /// Issue #1310 round 4 non-blockers: the character after a host must be
