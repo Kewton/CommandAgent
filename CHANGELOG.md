@@ -8,8 +8,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Recovery: the treatment/observation workspace copy (`copy_source_tree`) and
+  the promotion/restore copy into the live workspace (`sync_source_tree`) copy
+  an executable file in a `/bin/cp` process of its own, now started through the
+  shared bounded child-process runner (a fixed 120-second bound, the child
+  environment allowlist and session apply, and the TUI status shows the command
+  while it runs), so no descriptor open for writing on the copy lives in the
+  commandagent process, where a child forked in that window could carry it to
+  an exec of the copy and fail with `ETXTBSY`. A host without `/bin/cp`
+  (`NotFound`) falls back to `fs::copy`; a non-zero status, a timeout, or any
+  other start error still fails. `capture` is unchanged: its boundary snapshot
+  is never exec'd in place. Content, mode, error context, and the existing
+  assertions are kept; tests hold the copy to leaving no writing descriptor in
+  this process and to the `NotFound`-only fallback. (#1045, PR 2a)
+
 ### Fixed
 
+- A verify-step `Bash` refusal no longer calls `2>&1`, `2>/dev/null`, a pure
+  input redirect or a here-string a file-writing redirect; a file-writing
+  redirect or heredoc keeps the Write-tool guidance, every accept/refuse
+  decision is unchanged from 0.1.15, and the duplicated python-fixture clause
+  is gone. (#1346)
 - Bash path confinement no longer reads the `//host` authority of an allowlisted non-file URL scheme (`http:`, `https:`, `ftp:`, `ws:`, `wss:`, ASCII case-insensitive) as an absolute filesystem path, while `file:` URLs, empty hosts, a scheme preceded by an identifier character, and every other path on the same line keep rejecting. (#1310)
 
 ## [0.1.15] - 2026-12-12

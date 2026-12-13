@@ -42,6 +42,8 @@ const SENSITIVE_NAMES: &[&str] = &[
     "credentials",
     "credentials.json",
 ];
+/// A fixed bound for copying one executable; the bounded runner stops the child at it.
+const COPY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoveryBoundarySnapshot {
@@ -328,6 +330,85 @@ fn display_relative(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Copies one file without keeping a descriptor open for writing on `target` in this process.
+///
+/// This process starts children; a child forked while such a descriptor is open inherits it until
+/// its own exec, and an exec of `target` in that window fails with `ETXTBSY` (Issue #1045, as
+/// #1025 and #1029). An executable is therefore copied by `/bin/cp`, through the shared bounded
+/// runner, in a process of its own; a file without an execute bit is never exec'd, so `fs::copy`
+/// is enough for it. The caller sets the mode and the error context exactly as before.
+fn copy_file(source: &Path, target: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        if is_executable(source) {
+            return copy_executable_outside_process(source, target);
+        }
+    }
+    std::fs::copy(source, target)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(unix)]
+fn copy_executable_outside_process(source: &Path, target: &Path) -> anyhow::Result<()> {
+    copy_executable_with(Path::new("/bin/cp"), source, target)
+}
+
+/// Copies an executable with `cp`, started through the shared bounded child-process runner.
+///
+/// `bounded_process::run_with_timeout` applies the child environment allowlist and its own
+/// session, and the TUI status shows the command while it runs. Only a `cp` that cannot be
+/// started because it is not there (`NotFound`) falls back to `fs::copy`; every other failure
+/// (a non-zero status, a timeout, or a start error that is not `NotFound`) is an error.
+#[cfg(unix)]
+fn copy_executable_with(cp: &Path, source: &Path, target: &Path) -> anyhow::Result<()> {
+    let mut command = std::process::Command::new(cp);
+    command
+        .arg("--")
+        .arg(source)
+        .arg(target)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let outcome = match crate::bounded_process::run_with_timeout(&mut command, COPY_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::copy(source, target)?;
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("start {} for {}", cp.display(), source.display()));
+        }
+    };
+    if outcome.kind != crate::bounded_process::BoundedProcessOutcomeKind::Exited {
+        bail!(
+            "{} did not finish ({:?}): {}",
+            cp.display(),
+            outcome.kind,
+            String::from_utf8_lossy(&outcome.stderr).trim()
+        );
+    }
+    if !outcome.success() {
+        let status = outcome
+            .status
+            .map_or_else(|| "no status".to_string(), |status| status.to_string());
+        bail!(
+            "{} exited with {status}: {}",
+            cp.display(),
+            String::from_utf8_lossy(&outcome.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn sync_source_tree(
     destination_root: &Path,
     source_root: &Path,
@@ -356,7 +437,7 @@ fn sync_source_tree(
             ))
             .with_context(|| format!("restore Recovery control artifact {}", relative.display()));
         }
-        std::fs::copy(source, &target)
+        copy_file(source, &target)
             .with_context(|| format!("restore Recovery control artifact {}", relative.display()))?;
         if let Ok(metadata) = std::fs::metadata(source) {
             let _ = std::fs::set_permissions(&target, metadata.permissions());
@@ -383,7 +464,7 @@ fn copy_source_tree(source_root: &Path, destination_root: &Path) -> anyhow::Resu
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&source, &destination)
+        copy_file(&source, &destination)
             .with_context(|| format!("copy Recovery treatment artifact {}", relative.display()))?;
         if let Ok(metadata) = std::fs::metadata(source) {
             let _ = std::fs::set_permissions(&destination, metadata.permissions());
@@ -741,6 +822,248 @@ mod tests {
             std::fs::read_to_string(dir.path().join("app.py")).unwrap(),
             "print('control')\n"
         );
+    }
+
+    /// Makes a fixture executable without opening it for writing in this process, the shape
+    /// `tests/support/exec_fixture.rs::stage` uses (Issue #1045).
+    #[cfg(unix)]
+    fn make_executable(path: &Path) {
+        let output = std::process::Command::new("/bin/chmod")
+            .arg("755")
+            .arg(path)
+            .env_clear()
+            .output()
+            .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+        assert!(
+            output.status.success(),
+            "chmod {} failed: {}; stderr: {}",
+            path.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        make_executable(path);
+    }
+
+    /// The targets this process holds open for writing, read from its own descriptor table.
+    /// A copy made here appears; a copy made by a child of its own does not.
+    #[cfg(target_os = "linux")]
+    fn writing_descriptor_targets() -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let fd = entry.file_name().to_str()?.parse::<i32>().ok()?;
+                // SAFETY: F_GETFL reads a flag from a descriptor number and takes no pointer.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags == -1 || (flags & libc::O_ACCMODE) == libc::O_RDONLY {
+                    return None;
+                }
+                std::fs::read_link(entry.path()).ok()
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn writing_descriptor_targets() -> Vec<PathBuf> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let Ok(entries) = std::fs::read_dir("/dev/fd") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let fd = entry.file_name().to_str()?.parse::<i32>().ok()?;
+                // SAFETY: F_GETFL reads a flag from a descriptor number and takes no pointer.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags == -1 || (flags & libc::O_ACCMODE) == libc::O_RDONLY {
+                    return None;
+                }
+                let mut path = [0i8; libc::PATH_MAX as usize];
+                // SAFETY: F_GETPATH writes at most PATH_MAX bytes, and `path` is that long.
+                if unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+                    return None;
+                }
+                // SAFETY: the kernel wrote a NUL-terminated path into the buffer.
+                let path = unsafe { std::ffi::CStr::from_ptr(path.as_ptr()) };
+                Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
+            })
+            .collect()
+    }
+
+    /// The treatment and observation workspaces (`copy_source_tree`) and the promoted or restored
+    /// live workspace (`sync_source_tree`) are roots a later command runs in, so their executables
+    /// are exec'd. The copy keeps the bytes and the mode, and the destination really runs.
+    #[cfg(unix)]
+    #[test]
+    fn copied_and_synced_executables_keep_their_mode_and_run() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(source.path().join("scripts")).unwrap();
+        let tool = source.path().join("scripts/run.sh");
+        write_executable(&tool, "#!/bin/sh\nprintf 'ran\\n'\n");
+        let mode = std::fs::metadata(&tool).unwrap().permissions();
+        let bytes = std::fs::read(&tool).unwrap();
+
+        let treatment = tempfile::tempdir().unwrap();
+        copy_source_tree(source.path(), treatment.path()).unwrap();
+        let copied = treatment.path().join("scripts/run.sh");
+        assert_eq!(std::fs::read(&copied).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&copied).unwrap().permissions(), mode);
+        let ran = std::process::Command::new(&copied).output().unwrap();
+        assert!(ran.status.success(), "copied executable: {ran:?}");
+        assert_eq!(ran.stdout, b"ran\n");
+
+        let live = tempfile::tempdir().unwrap();
+        std::fs::write(live.path().join("stale.txt"), "old\n").unwrap();
+        sync_source_tree(live.path(), source.path()).unwrap();
+        let restored = live.path().join("scripts/run.sh");
+        assert_eq!(std::fs::read(&restored).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&restored).unwrap().permissions(), mode);
+        assert!(!live.path().join("stale.txt").exists());
+        let ran = std::process::Command::new(&restored).output().unwrap();
+        assert!(ran.status.success(), "restored executable: {ran:?}");
+        assert_eq!(ran.stdout, b"ran\n");
+    }
+
+    /// A host without `/bin/cp` (`NotFound`) falls back to `fs::copy`; the copy keeps its bytes
+    /// and mode and still runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_cp_falls_back_to_fs_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool.sh");
+        write_executable(&source, "#!/bin/sh\nprintf 'fallback\\n'\n");
+        let mode = std::fs::metadata(&source).unwrap().permissions();
+        let target = dir.path().join("copied.sh");
+
+        copy_executable_with(&dir.path().join("no-such-cp"), &source, &target).unwrap();
+
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions(), mode);
+        let ran = std::process::Command::new(&target).output().unwrap();
+        assert!(ran.status.success(), "fallback copy: {ran:?}");
+        assert_eq!(ran.stdout, b"fallback\n");
+    }
+
+    /// Only a `cp` that cannot be started (`NotFound`) falls back. A `cp` that starts and fails
+    /// (here: the copy's parent directory is missing) is reported, and nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_cp_failure_that_is_not_missing_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool.sh");
+        write_executable(&source, "#!/bin/sh\nexit 0\n");
+        let target = dir.path().join("missing-parent/copied.sh");
+
+        let error = copy_executable_with(Path::new("/bin/cp"), &source, &target).unwrap_err();
+
+        assert!(!target.exists(), "{error:#}");
+        assert!(format!("{error:#}").contains("cp"), "{error:#}");
+    }
+
+    /// `fs::copy` keeps the destination open for writing in this process while it copies, and a
+    /// child forked in that window keeps the descriptor until its own exec, so an exec of the copy
+    /// then fails with `ETXTBSY`. The executable copy must not appear in this process's descriptor
+    /// table at all: the scanner reads the table while the copy runs, and the copy's own process
+    /// (a `/bin/cp` child) is not this one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_executable_copy_keeps_no_writing_descriptor_in_this_process() {
+        const ROUNDS: usize = 4;
+        const FILES: usize = 8;
+        const BYTES: usize = 4 << 20;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut payload = Vec::with_capacity(BYTES);
+        payload.extend_from_slice(b"#!/bin/sh\nexit 0\n");
+        payload.resize(BYTES, b'#');
+        for index in 0..FILES {
+            let path = source.path().join(format!("tool-{index}.sh"));
+            std::fs::write(&path, &payload).unwrap();
+            make_executable(&path);
+        }
+
+        for round in 0..ROUNDS {
+            let destination = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(destination.path()).unwrap();
+
+            // A destination that already holds the file (the restore/promote case) makes
+            // `fs::copy` open it for writing on every platform, not clone it.
+            for index in 0..FILES {
+                std::fs::write(root.join(format!("tool-{index}.sh")), b"old\n").unwrap();
+            }
+
+            // Positive control: the scanner sees a descriptor this test opened for writing.
+            let probe_path = root.join("scanner-probe");
+            let probe_file = std::fs::File::create(&probe_path).unwrap();
+            let probe = std::fs::canonicalize(&probe_path).unwrap();
+            assert!(
+                writing_descriptor_targets()
+                    .iter()
+                    .filter_map(|path| std::fs::canonicalize(path).ok())
+                    .any(|path| path == probe),
+                "the scanner does not see a descriptor this process opened for writing"
+            );
+            drop(probe_file);
+            std::fs::remove_file(&probe_path).unwrap();
+
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hit = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+            let scanner = {
+                let started = std::sync::Arc::clone(&started);
+                let ready = std::sync::Arc::clone(&ready);
+                let done = std::sync::Arc::clone(&done);
+                let hit = std::sync::Arc::clone(&hit);
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    while !started.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    ready.store(true, std::sync::atomic::Ordering::Release);
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        for path in writing_descriptor_targets() {
+                            let Ok(path) = std::fs::canonicalize(&path) else {
+                                continue;
+                            };
+                            if path.starts_with(&root)
+                                && std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_file())
+                            {
+                                *hit.lock().unwrap() = Some(path);
+                            }
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            started.store(true, std::sync::atomic::Ordering::Release);
+            while !ready.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            if round % 2 == 0 {
+                copy_source_tree(source.path(), &root).unwrap();
+            } else {
+                sync_source_tree(&root, source.path()).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            scanner.join().unwrap();
+            let hit = hit.lock().unwrap();
+            assert!(
+                hit.is_none(),
+                "round {round}: the executable copy was open for writing in this process: {hit:?}"
+            );
+        }
     }
 
     #[test]

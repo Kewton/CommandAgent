@@ -27,6 +27,7 @@ mod failure_classification;
 pub(crate) mod host_check_segment;
 #[cfg(test)]
 mod issue832_tests;
+mod redirect_syntax;
 mod shell_control;
 mod shell_rewrite;
 
@@ -38,6 +39,12 @@ pub use crate::verification::report::{
 pub const OUTPUT_PIPE_STRIPPED_REASON: &str = "output_pipe_stripped: verifier output is already captured and excerpted; trailing head/tail pipes mask the base command exit status";
 const STDERR_MERGE_STRIPPED_REASON: &str =
     "stderr_merge_stripped: verifier output already captures stderr; trailing 2>&1 is redundant";
+const FILE_WRITE_REDIRECT_REASON: &str = concat!(
+    "verify command may not create or write files with shell redirects; ",
+    "create files with the Write tool; keep verify to one deterministic command. ",
+    "For python-cli behavior probes, fixture CSVs already exist when required; ",
+    "verify should run the deterministic python command against those fixtures."
+);
 const EXIT_CODE_ECHO_STRIPPED_REASON: &str = "exit_code_echo_stripped: trailing exit-code echo masks the base command exit status; verifier already records status";
 const FALLBACK_TRUE_STRIPPED_REASON: &str =
     "fallback_true_stripped: trailing `|| true` masks the base command exit status";
@@ -1461,7 +1468,7 @@ pub fn normalize_planner_verify_command(command: &str) -> anyhow::Result<Vec<Str
         }
         Err(error) => error,
     };
-    if contains_file_redirect_syntax(trimmed) || !contains_shell_control_syntax(trimmed) {
+    if contains_unquoted_redirect_syntax(trimmed) || !contains_shell_control_syntax(trimmed) {
         return Err(error);
     }
     normalize_planner_shell_and_verify_command(trimmed)
@@ -1558,11 +1565,20 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
     if shell_words_with_spans(&normalized).is_none() {
         // Issue #1329: the decision stays on the base tokenizer. A backslash-aware
         // read only chooses whether the already-refused command may be called
-        // "unbalanced"; it never admits the command.
-        let reason = diagnostic_words::words(&normalized).is_none().then(|| {
-            "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
-                .to_string()
-        });
+        // "unbalanced"; it never admits the command. Issue #1346: a raw form the
+        // scanner does not model, or a balanced read with a file write, still
+        // chooses the Write-tool reason.
+        let write_reason = file_write_redirect_reason(command, &normalized);
+        let reason = if write_reason.is_some() {
+            write_reason
+        } else if diagnostic_words::words(&normalized).is_none() {
+            Some(
+                "verify command has unbalanced shell quotes; fix quoting by closing the quoted pattern, e.g. `grep -q \"next dev\" package.json`"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         return verify_command_violation(
             normalized,
             VerifyCommandViolationKind::ShellControlSyntax,
@@ -1602,20 +1618,35 @@ pub fn diagnose_verify_command(command: &str) -> VerifyCommandDiagnosis {
         );
     }
     if contains_shell_control_syntax(&normalized) {
-        if contains_file_redirect_syntax(&normalized) {
+        // Issue #1346: the base predicate decides the branch, so every
+        // accept/refuse path (including the leading-cd diagnosis) stays at its
+        // base value. The new scanner only picks the reason once refusal is
+        // already decided.
+        if contains_unquoted_redirect_syntax(&normalized) {
+            let reason = file_write_redirect_reason(command, &normalized);
             return verify_command_violation(
                 normalized,
                 VerifyCommandViolationKind::ShellControlSyntax,
-                Some("verify command may not create or write files with shell redirects; create files with the Write tool; keep verify to one deterministic command. For python-cli behavior probes, fixture CSVs already exist when required; python-cli behavior-probe fixture CSVs already exist; verify should run the deterministic python command against those fixtures.".to_string()),
+                reason,
             );
         }
-        if let Some(diagnosis) = diagnose_leading_cd_verify_command(&normalized) {
+        if let Some(mut diagnosis) = diagnose_leading_cd_verify_command(&normalized) {
+            // Issue #1346 r4: the recursive diagnosis only sees the
+            // newline-collapsed command, so the raw form cannot reach its
+            // reason selection. Keep its verdict and violation, and promote
+            // the reason when the raw scan says "writes".
+            if diagnosis.violation == Some(VerifyCommandViolationKind::ShellControlSyntax)
+                && let Some(reason) = file_write_redirect_reason(command, &normalized)
+            {
+                diagnosis.reason = Some(reason);
+            }
             return diagnosis;
         }
+        let reason = file_write_redirect_reason(command, &normalized);
         return verify_command_violation(
             normalized,
             VerifyCommandViolationKind::ShellControlSyntax,
-            None,
+            reason,
         );
     }
     if is_lone_cd_command(&normalized) {
@@ -2648,7 +2679,12 @@ fn contains_single_ampersand(command: &str) -> bool {
     false
 }
 
-fn contains_file_redirect_syntax(command: &str) -> bool {
+/// The base admission predicate: any unquoted `<` or `>` keeps the base
+/// refusal in `normalize_planner_verify_command` and, after Issue #1346, also
+/// decides the `diagnose_verify_command` branch. Only the refusal reason uses
+/// the file-writing scan in `redirect_syntax`.
+#[doc(hidden)]
+pub fn contains_unquoted_redirect_syntax(command: &str) -> bool {
     find_outside_quotes(command, ">").is_some() || find_outside_quotes(command, "<").is_some()
 }
 
@@ -2823,6 +2859,15 @@ fn find_outside_quotes(text: &str, needle: &str) -> Option<usize> {
 
 fn contains_shell_control_syntax(command: &str) -> bool {
     shell_control::contains(command)
+}
+
+/// The Write-tool reason when the refusal was caused by a file-writing
+/// redirect, and the general `ShellControlSyntax` message otherwise. The raw
+/// command is passed too because the scanner's entry sees pre-normalization
+/// forms (`\` + newline, comments, ANSI-C quotes) that `normalized` lost.
+fn file_write_redirect_reason(raw: &str, normalized: &str) -> Option<String> {
+    redirect_syntax::contains_file_writing_redirect(raw, normalized)
+        .then_some(FILE_WRITE_REDIRECT_REASON.to_string())
 }
 
 fn build_verifier_profile<'a>(profile: Option<&'a str>, command: &str) -> Option<&'a str> {
