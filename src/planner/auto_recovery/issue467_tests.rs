@@ -14,7 +14,11 @@ fn workspace(mode: &str) -> (tempfile::TempDir, Config) {
     ] {
         let dest = root.path().join(path);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(Path::new(FIXTURE).join(path), dest).unwrap();
+        crate::exec_fixture::stage(
+            &dest,
+            Some(&std::fs::read_to_string(Path::new(FIXTURE).join(path)).unwrap()),
+            "644",
+        );
     }
     std::fs::write(root.path().join("control.txt"), "original").unwrap();
     let mut config = config(root.path(), 1);

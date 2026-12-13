@@ -2057,7 +2057,11 @@ mod tests {
             if entry.file_type().unwrap().is_dir() {
                 copy_fixture_tree(&entry.path(), &destination);
             } else {
-                std::fs::copy(entry.path(), destination).unwrap();
+                crate::exec_fixture::stage(
+                    &destination,
+                    Some(&std::fs::read_to_string(entry.path()).unwrap()),
+                    "644",
+                );
             }
         }
     }

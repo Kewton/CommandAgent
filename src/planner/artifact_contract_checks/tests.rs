@@ -847,8 +847,7 @@ fn workspace_node_modules_and_self_approved_registry_cannot_create_a_pass() {
     let fake = format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display());
     fs::create_dir_all(harness.workspace.join("node_modules/.bin")).unwrap();
     for path in ["node", "node_modules/.bin/node", "node_modules/.bin/sh"] {
-        fs::write(harness.workspace.join(path), &fake).unwrap();
-        make_executable(&harness.workspace.join(path));
+        crate::exec_fixture::stage(&harness.workspace.join(path), Some(&fake), "755");
     }
     let check = harness.ledger("ledger", "normal", "pass-all", 0);
     assert_verified(&harness.run(&check), true, DomainVerdict::Partial);
@@ -884,11 +883,11 @@ fn workspace_node_modules_and_self_approved_registry_cannot_create_a_pass() {
     // A registry inside the workspace is self-approval.
     let planted = harness.workspace.join("registry");
     fs::create_dir_all(planted.join("adapters")).unwrap();
-    fs::copy(
-        harness.config.join("adapters/ledger.json"),
-        planted.join("adapters/ledger.json"),
-    )
-    .unwrap();
+    crate::exec_fixture::stage(
+        &planted.join("adapters/ledger.json"),
+        Some(&fs::read_to_string(harness.config.join("adapters/ledger.json")).unwrap()),
+        "644",
+    );
     let receipt = run_check(
         &harness.workspace,
         &ArtifactContractCheck {
@@ -1085,18 +1084,6 @@ fn receipt_failures_never_turn_a_domain_outcome_into_native_success() {
     // The registry is checked again at run time; an unset root fails honestly.
     let receipt = run_check(&harness.workspace, &check, None, || false);
     assert_failed_at(&receipt, "registry", "is not set");
-}
-
-fn make_executable(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
 }
 
 /// `CatalogError` Display moved from a hand-written `impl Display` to

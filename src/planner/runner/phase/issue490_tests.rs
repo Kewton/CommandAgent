@@ -239,7 +239,11 @@ fn copy_tree(source: &Path, target: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &dest);
         } else {
-            std::fs::copy(entry.path(), dest).unwrap();
+            crate::exec_fixture::stage(
+                &dest,
+                Some(&std::fs::read_to_string(entry.path()).unwrap()),
+                "644",
+            );
         }
     }
 }

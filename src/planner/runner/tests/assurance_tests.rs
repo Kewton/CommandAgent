@@ -351,9 +351,10 @@ csv-stats = "anvil_app.main:main"
         )
         .unwrap();
         let entrypoint = dir.path().join("src/anvil_app/main.py");
-        std::fs::write(
+        crate::exec_fixture::stage(
             &entrypoint,
-            r#"#!/usr/bin/env python3
+            Some(
+                r#"#!/usr/bin/env python3
 import sys
 
 def main() -> None:
@@ -363,14 +364,9 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 "#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            let mut permissions = std::fs::metadata(&entrypoint).unwrap().permissions();
-            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-            std::fs::set_permissions(&entrypoint, permissions).unwrap();
-        }
+            ),
+            "755",
+        );
         let plan = UltraPlan {
             goal: "Build a Python CLI that reads a CSV file path argument and prints sum, average, max, and min for numeric columns.".to_string(),
             profile: "python-cli".to_string(),

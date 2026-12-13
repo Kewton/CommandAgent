@@ -11,9 +11,7 @@ fn extension_root() -> (tempfile::TempDir, SupplyRoot) {
 
 #[cfg(unix)]
 fn private_directory(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::exec_fixture::stage(path, None, "700");
 }
 
 #[cfg(not(unix))]
@@ -334,16 +332,14 @@ fn journal_detail_is_credential_scrubbed_and_bounded() {
 #[cfg(unix)]
 #[test]
 fn a_group_readable_or_missing_root_is_not_a_supply_root() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_fixture::stage(temp.path(), None, "755");
     assert!(matches!(
         SupplyRoot::open(temp.path()),
         Err(SupplyError::Root { .. })
     ));
 
-    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::exec_fixture::stage(temp.path(), None, "700");
     let file = temp.path().join("not-a-directory");
     std::fs::write(&file, b"x").unwrap();
     assert!(matches!(
@@ -367,13 +363,13 @@ fn a_group_readable_or_missing_root_is_not_a_supply_root() {
 #[cfg(unix)]
 #[test]
 fn managed_symlinks_and_a_symlinked_journal_never_redirect_supply_writes() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     let (temp, root) = extension_root();
     let outside = tempfile::tempdir().unwrap();
     let packs = temp.path().join("packs");
     std::fs::create_dir(&packs).unwrap();
-    std::fs::set_permissions(&packs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::exec_fixture::stage(&packs, None, "700");
     symlink(outside.path(), packs.join("local-supply")).unwrap();
     assert!(matches!(
         root.stage(

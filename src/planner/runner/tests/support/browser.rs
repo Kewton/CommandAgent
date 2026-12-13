@@ -106,15 +106,9 @@ echo \"unexpected fake npm args: $*\" >&2\n\
 exit 2\n"
     );
     let path = bin.join("npm");
-    std::fs::write(&path, script).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    crate::exec_fixture::stage(&path, Some(&script), "755");
     let next_path = bin.join("next");
-    std::fs::write(&next_path, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut permissions = std::fs::metadata(&next_path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(next_path, permissions).unwrap();
+    crate::exec_fixture::stage(&next_path, Some("#!/bin/sh\nexit 0\n"), "755");
 }
 
 #[cfg(unix)]
@@ -163,10 +157,7 @@ echo "unexpected fake npm args: $*" >&2
 exit 2
 "#;
     let path = bin.join("npm");
-    std::fs::write(&path, script).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+    crate::exec_fixture::stage(&path, Some(script), "755");
 }
 
 #[cfg(unix)]
@@ -221,10 +212,7 @@ echo "unexpected fake npm args: $*" >&2
 exit 2
 "#;
     let path = bin.join("npm");
-    std::fs::write(&path, script).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+    crate::exec_fixture::stage(&path, Some(script), "755");
 }
 
 fn write_nextjs_dual_blocker_workspace(root: &Path) {
