@@ -61,9 +61,13 @@ pub fn stage(path: &Path, contents: Option<&str>, mode: &str) {
         if let Err(error) = stdin.write_all(contents.as_bytes())
             && error.kind() != std::io::ErrorKind::BrokenPipe
         {
-            // The child can stop reading before the write ends (its `cat` or
-            // `chmod` failed first). The status and stderr below are the failure
-            // to report, so a broken pipe here is not one; anything else is.
+            // A broken pipe is the child that stopped reading (its `cat` or
+            // `chmod` failed first); its status and stderr below are the failure
+            // to report. Any other write error closes the pipe, stops and reaps
+            // the child, then panics: no running or zombie child is left behind.
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
             panic!(
                 "stage {}: cannot write the fixture contents: {error}",
                 path.display()

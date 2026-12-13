@@ -115,10 +115,12 @@ fn exec_fixture_reports_a_child_that_stops_reading_stdin() {
         )),
         "{message}"
     );
-    assert!(
-        message.contains("No such file or directory") || message.contains("not a directory"),
-        "{message}"
-    );
+    let stderr = message
+        .split_once("stderr:")
+        .map(|(_, stderr)| stderr.trim())
+        .expect("the stage failure reports the child's stderr");
+    assert!(!stderr.is_empty(), "{message}");
+    assert!(stderr.contains("absent"), "{message}");
 }
 
 #[cfg(unix)]

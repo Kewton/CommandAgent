@@ -887,6 +887,10 @@ mod tests {
         if let Err(error) = written
             && error.kind() != std::io::ErrorKind::BrokenPipe
         {
+            // The pipe is closed (the handle above was dropped); stop and reap
+            // the child before panicking, so no running or zombie child remains.
+            let _ = child.kill();
+            let _ = child.wait();
             panic!("write executable {}: {error}", path.display());
         }
         let output = child.wait_with_output().unwrap_or_else(|error| {
