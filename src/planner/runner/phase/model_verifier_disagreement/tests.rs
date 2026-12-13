@@ -14,6 +14,7 @@ use crate::tools::registry::ToolSpec;
 use crate::verification::diagnostics::CompileError;
 
 const UNCHANGED: &str = "verify_repair_progress_unchanged";
+const ENTRYPOINT: &str = "src/csv_stats/main.py";
 const FAIL_REASON: &str = "command failed: python3 verify_output.py outcome: CommandFailed \
      status: exit status: 1 summary: 8 assertion(s) failed stdout: FAIL: no table row for \
      column 'price' FAIL: no table row for column 'qty'";
@@ -32,10 +33,31 @@ fn text(value: &serde_json::Value, key: &str) -> String {
 
 fn write_files(root: &Path, files: &serde_json::Value) {
     for (path, content) in files.as_object().unwrap() {
+        if path == ENTRYPOINT {
+            continue;
+        }
         let target = root.join(path);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         std::fs::write(target, content.as_str().unwrap()).unwrap();
     }
+}
+
+/// Writes the CLI entrypoint with its contents and exec mode in one child
+/// process, so no descriptor open for writing on it lives in this process. The
+/// profile's post-step repair makes the entrypoint executable in a real run.
+fn stage_entrypoint(root: &Path, content: &str) {
+    let entrypoint = root.join(ENTRYPOINT);
+    std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+    crate::exec_fixture::stage(&entrypoint, Some(content), "755");
+}
+
+/// The entrypoint's final contents: a shim entry overwrites the base file, as
+/// the write order in `workspace` would.
+fn entrypoint_contents(corpus: &serde_json::Value, shim: bool) -> String {
+    if shim && let Some(content) = corpus["shim"].get(ENTRYPOINT) {
+        return content.as_str().unwrap().to_string();
+    }
+    text(&corpus["files"], ENTRYPOINT)
 }
 
 /// A temp dir that keeps the sandbox guard alive for the whole test.
@@ -60,9 +82,7 @@ fn workspace(shim: bool) -> Workspace {
     if shim {
         write_files(dir.path(), &corpus["shim"]);
     }
-    // The profile's post-step repair makes the entrypoint executable in a real run.
-    let entrypoint = dir.path().join("src/csv_stats/main.py");
-    crate::exec_fixture::stage(&entrypoint, None, "755");
+    stage_entrypoint(dir.path(), &entrypoint_contents(&corpus, shim));
     Workspace { _sandbox, dir }
 }
 
@@ -272,11 +292,7 @@ fn dependency_or_compile_entries_stay_progress_unchanged() {
 #[test]
 fn failing_behavior_probe_stays_progress_unchanged() {
     let dir = workspace(false);
-    std::fs::write(
-        dir.path().join("src/csv_stats/main.py"),
-        "import sys\nsys.exit(3)\n",
-    )
-    .unwrap();
+    stage_entrypoint(dir.path(), "import sys\nsys.exit(3)\n");
     let final_report = resolve_profile_runtime("python-cli").verify_final(dir.path(), &goal());
     assert!(
         final_report.is_pass(),
