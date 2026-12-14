@@ -1167,7 +1167,7 @@ SyntaxError: invalid syntax
     #[ignore = "spawned by python_cli_plan_run_passes_with_python3_only_path"]
     #[cfg(unix)]
     fn python_cli_plan_run_python3_only_path_child() {
-        let fallback_root = tempfile::tempdir().unwrap();
+        let (_sandbox, fallback_root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let root = std::env::var_os("COMMANDAGENT_TEST_PYTHON3_ONLY_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| fallback_root.path().to_path_buf());

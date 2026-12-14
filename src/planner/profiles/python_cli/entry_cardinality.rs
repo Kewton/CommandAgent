@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn single_package_passes_final_acceptance() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         write_package(dir.path(), "csv_summarizer");
         write_pyproject(dir.path(), "csv-summarizer", "csv_summarizer.main:main");
 
@@ -170,7 +170,7 @@ mod tests {
         );
         let cases: serde_json::Value = serde_json::from_str(raw).unwrap();
         for case in cases["cases"].as_array().unwrap() {
-            let dir = tempfile::tempdir().unwrap();
+            let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
             for file in case["files"].as_array().unwrap() {
                 let rel = file.as_str().unwrap();
                 if rel.ends_with("main.py") {

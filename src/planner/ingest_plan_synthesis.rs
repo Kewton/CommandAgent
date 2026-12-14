@@ -595,6 +595,7 @@ mod tests {
 
     #[test]
     fn elev_004_runtime_outputs_are_checked_only_after_pipeline_execution() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for measured in [
             "uat-test0726-ingest-elev-004",
             "7f9101db36a4172e781125790dd69fd4573769564d32625eccc2e77fdc9df548",

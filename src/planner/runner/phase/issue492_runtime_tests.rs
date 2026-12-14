@@ -3,7 +3,6 @@ use super::*;
 use crate::planner::profile_descriptor::NEXTJS_PROFILE_ID;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-
 #[derive(Clone)]
 struct FixedPlanner(StepPlan);
 impl ChatClient for FixedPlanner {
@@ -93,6 +92,7 @@ impl ChatClient for FixedOperations {
 #[test]
 #[ignore = "requires prepared real Next.js controls; see corpus README"]
 fn issue492_real_nextjs_good_broken_missing_and_profile_controls() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let apps = std::path::PathBuf::from(std::env::var("ISSUE492_APPS_DIR").expect("prepared apps"));
     let logs = std::path::PathBuf::from(std::env::var("ISSUE492_LOG_ROOT").expect("raw log root"));
     let fixture_root =

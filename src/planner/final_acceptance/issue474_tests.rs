@@ -73,7 +73,7 @@ pub(super) mod tests {
 
     #[test]
     fn issue474_three_predicates_fail_in_final_execution_and_repair_targets_the_source() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let command = command();
         let (config, plan) = setup(root.path(), &command);
         assert!(
@@ -163,7 +163,7 @@ pub(super) mod tests {
 
     #[test]
     fn issue474_unrelated_api_edits_do_not_clear_the_same_weak_command() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         // Equivalent executable predicates, deliberately outside the closed spelling.
         let unsupported = command().replace("const fs=", "const fs = ");
         let (config, plan) = setup(root.path(), &unsupported);
@@ -241,7 +241,7 @@ pub(super) mod tests {
 
     #[test]
     fn issue474_failure_masks_and_removed_predicates_do_not_unlock_final_acceptance() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         write(root.path(), "src/app/page.tsx", PAGE);
         let cases: Vec<Value> = serde_json::from_str(include_str!(
         "../../../tests/corpus/apps/issue474-compound-node-hooks/fixtures/negative-commands.json"
@@ -261,7 +261,7 @@ pub(super) mod tests {
             "../../../tests/corpus/apps/issue474-compound-node-hooks/fixtures/diagnostic-handoff.json"
         )).unwrap();
         for case in cases {
-            let root = tempfile::tempdir().unwrap();
+            let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
             let command = command();
             let (config, plan) = setup(root.path(), &command);
             write(

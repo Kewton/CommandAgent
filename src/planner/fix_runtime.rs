@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn admitted_cli_runtime_preserves_full_after_failed_before_and_newer_passing_after() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let mut config = config(dir.path());
         let mut plan = fix_plan();
         bind_python_cli_profile(dir.path(), &mut config, &mut plan);
@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn dropped_runtime_projects_an_honest_failed_terminal_after_before() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let config = config(dir.path());
         let plan = fix_plan();
         let mut runtime = FixRuntime::for_plan(&plan, &config).unwrap();
@@ -822,7 +822,7 @@ mod tests {
 
     #[test]
     fn runtime_stops_before_repair_when_baseline_already_passes() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::write(dir.path().join("fixed.marker"), "already fixed\n").unwrap();
         let config = config(dir.path());
         let plan = fix_plan();

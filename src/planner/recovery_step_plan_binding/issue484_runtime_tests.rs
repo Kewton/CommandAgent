@@ -34,7 +34,7 @@ fn raw(root: &Path, command: &str) -> crate::bounded_process::BoundedProcessOutp
 
 #[test]
 fn issue484_real_node_preserves_stdout_and_propagates_every_runtime_failure() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let original = saved(false).steps[4].verify[0].clone();
     let command = check();
     let package = root.path().join("package.json");
@@ -90,7 +90,7 @@ fn issue484_real_node_preserves_stdout_and_propagates_every_runtime_failure() {
 
 #[test]
 fn issue484_allowed_literal_characters_survive_shell_and_node_unchanged() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let c = config(root.path());
     // Exercise every accepted punctuation, including JSON-independent shell
     // boundaries. Characters outside this ASCII grammar are refusal fixtures.
@@ -123,7 +123,7 @@ fn issue484_allowed_literal_characters_survive_shell_and_node_unchanged() {
 
 #[test]
 fn issue484_structural_check_cannot_supply_test_or_implementation_credit() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     std::fs::write(root.path().join("package.json"), fixture("package.json")).unwrap();
     let command = check();
     assert_eq!(
@@ -156,7 +156,7 @@ fn issue484_structural_check_cannot_supply_test_or_implementation_credit() {
 
 #[test]
 fn issue484_registered_contract_conflicts_and_frozen_hash_are_preserved() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let mut c = config(root.path());
     let guard = authority::begin_run(&c);
     let path = generated_contract(&c);

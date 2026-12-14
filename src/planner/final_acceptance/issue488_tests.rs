@@ -74,7 +74,7 @@ mod tests {
                 "snapshot",
                 "file_missing",
             ] {
-                let root = tempfile::tempdir().unwrap();
+                let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
                 let (c, p) = setup(root.path(), name, variant);
                 let bytes = std::fs::read(root.path().join("contract.json")).unwrap();
                 let report = ultra_final_acceptance_report(&p, &c).unwrap();
@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn issue488_other_requirements_compile_and_business_failure_remain_independent() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let (c, p) = setup(root.path(), "O", "normal");
         let path = root.path().join("contract.json");
         let mut contract: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

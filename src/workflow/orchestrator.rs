@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn workflow_node_execution_seam_uses_ultra_plan_run_and_reaches_investigation_synthesis() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::create_dir_all(root.path().join("pipeline")).unwrap();
         std::fs::write(
             root.path().join("pipeline/main.py"),

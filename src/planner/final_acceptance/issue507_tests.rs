@@ -150,7 +150,7 @@ exit 2\n",
     #[test]
     #[cfg(unix)]
     fn rollback_applies_when_snapshot_static_and_build_all_pass() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let root = dir.path();
         write_nextjs_workspace(root);
         write_snapshot(root, GOOD_PAGE);
@@ -256,7 +256,7 @@ exit 2\n",
     #[test]
     #[cfg(unix)]
     fn rollback_is_rejected_when_build_fails_but_static_verification_passes() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let root = dir.path();
         write_nextjs_workspace(root);
         write_snapshot(root, BROKEN_PAGE);

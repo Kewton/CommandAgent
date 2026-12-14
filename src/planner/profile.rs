@@ -2221,7 +2221,7 @@ mod tests {
 
     #[test]
     fn data_fix_regressions_execute_registered_verify_commands() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::write(dir.path().join("verify.py"), "raise SystemExit(0)\n").unwrap();
         let bindings = [
             ProfileFixRegressionBinding {
@@ -2256,7 +2256,7 @@ mod tests {
 
     #[test]
     fn data_fix_regressions_preserve_registered_verify_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::write(dir.path().join("verify.py"), "raise SystemExit(7)\n").unwrap();
         let bindings = [ProfileFixRegressionBinding {
             id: "completion_contract_verify_2".to_string(),
