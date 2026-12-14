@@ -10,6 +10,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Tests: the isolation ratchet's R3 detector now catches an exec mode held in
+  a test-code `const`/`static` and a `stage(path, None, <exec mode>)` chmod
+  paired with an in-process write to the same path, and the one existing test
+  of that shape stages its fixture in the separate process; limits are
+  unchanged. (#1387)
 - Contributor tooling: `scripts/measure_test_memory.py` measures the build
   stage (`--no-run`) and the test stage with separate process-tree samplers
   under one heavy-lock wrapper session, and reports each stage's peak, the
