@@ -18,16 +18,23 @@
 //!   string (`"755"`, `"6755"`) in one of those calls (the declaration line is
 //!   not counted); a `stage(path, None, <exec mode>)` line (literal or that
 //!   kind of constant) inside a test `fn` that also writes the same path
-//!   expression in-process with `fs::write`, `File::create`, or
-//!   `OpenOptions::new().write(true)...open`; and a line naming `fs::copy`.
-//!   Whether a copy is an executable cannot be told from the line, so every
-//!   `fs::copy` line in test code is counted (stricter than the Issue's text).
+//!   expression in-process with `fs::write`, `File::create`, or a chained
+//!   `OpenOptions::new()`/`File::options()` with `.write(true)` and `.open`
+//!   (`File::options()` is treated the same as `OpenOptions::new()`); and a
+//!   line naming `fs::copy`. Whether a copy is an executable cannot be told
+//!   from the line, so every `fs::copy` line in test code is counted (stricter
+//!   than the Issue's text).
 //!   S2 pairs paths by identifier spelling only (after direct `&` and
 //!   `.as_path()` normalization): aliases, `clone()`, `join()`, a path or
-//!   mode returned by another function, a computed mode (`format!`), and an
-//!   `OpenOptions` builder kept in a variable instead of chained to `.open`
-//!   are not caught. A `const` or `static` whose exec-mode literal is off its
-//!   declaration line or defined outside test code is not collected either.
+//!   mode returned by another function, a computed mode (`format!`), an
+//!   `OpenOptions` builder kept in a variable instead of chained to `.open`,
+//!   and `.append(true)` without `.write(true)` are not caught. A `const` or
+//!   `static` is collected only when its declaration line is test code and
+//!   holds an exec-mode literal (`0o...`) or quoted mode (`"755"`): a
+//!   constant defined outside test code, with its literal on another line, or
+//!   derived from another constant is not caught (its use in S1 must be the
+//!   name itself on the same line as the mode call, and in S2 the mode must be
+//!   the constant name directly or after `&`).
 //! - R4: in test code, a line naming a test entry into the TUI global state
 //!   (`render_current_plan`, `render_status_card`, `set_plan_for_test`).
 //!
@@ -337,6 +344,15 @@ fn r3_catches_a_stage_chmod_after_an_in_process_write_to_the_same_path() {
     let with_const = count_one(path, &sample_source(&[const_mode, writes[0], stage_const]));
     assert_eq!(count_of(&with_const, path, ExecMode), 1);
 
+    let multiline_stage = "\
+        exec_fixture::stage(
+            &script,
+            None,
+            \"755\",
+        );";
+    let multiline = count_one(path, &sample_source(&[writes[0], multiline_stage]));
+    assert_eq!(count_of(&multiline, path, ExecMode), 1, "{multiline:?}");
+
     let different_path = count_one(
         path,
         &sample_source(&[
@@ -361,7 +377,10 @@ fn runner() {
 
     let separate_process = count_one(
         path,
-        &sample_source(&["        exec_fixture::stage(&script, Some(\"body\"), \"755\");"]),
+        &sample_source(&[
+            writes[0],
+            "        exec_fixture::stage(&script, Some(\"body\"), \"755\");",
+        ]),
     );
     assert_eq!(count_of(&separate_process, path, ExecMode), 0);
 
@@ -833,8 +852,9 @@ fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Replaces comments (and, when asked, string/char literals) with spaces while
-/// keeping every byte offset and newline in place.
+/// Replaces comments with spaces and, when asked, string/char literals with
+/// non-whitespace placeholders while keeping every byte offset and newline in
+/// place.
 fn mask_source(text: &str, blank_literals: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
@@ -876,7 +896,7 @@ fn mask_source(text: &str, blank_literals: bool) -> String {
             if blank_literals {
                 for byte in &mut out[i..end] {
                     if *byte != b'\n' {
-                        *byte = b' ';
+                        *byte = b'x';
                     }
                 }
             }
@@ -1280,9 +1300,9 @@ fn call_args(masked: &str, open: usize, close: usize) -> Vec<(usize, usize)> {
     if start < close || !args.is_empty() {
         args.push((start, close));
     }
-    if args
-        .last()
-        .is_some_and(|(start, end)| start == end && args.len() > 1)
+    if args.len() > 1
+        && let Some((start, end)) = args.last().copied()
+        && masked[start..end].trim().is_empty()
     {
         args.pop();
     }

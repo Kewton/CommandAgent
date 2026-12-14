@@ -182,11 +182,16 @@ file goes over its limit, or when a file without a limit has such a line:
   declaration line) whose name appears with word boundaries in one of those
   calls (not its declaration line); a `stage(path, None, <exec mode>)` line in
   a test `fn` that also writes the same path expression in-process (`fs::write`,
-  `File::create`, `OpenOptions` `.write(true)`); and every `fs::copy` line,
-  since whether a copy is an executable cannot be told from the line. Not
-  caught: aliases, `clone()`/`join()`, a path or mode from another function, a
-  computed mode, an `OpenOptions` builder kept in a variable, and constants
-  whose literal is off their declaration line or outside test code.
+  `File::create`, or a chained `OpenOptions::new()`/`File::options()` with
+  `.write(true)` and `.open`; `File::options()` is treated like
+  `OpenOptions::new()`); and every `fs::copy` line, since whether a copy is an
+  executable cannot be told from the line. Not caught: aliases,
+  `clone()`/`join()`, a path or mode from another function, a computed mode,
+  an `OpenOptions` builder kept in a variable, `.append(true)` without
+  `.write(true)`, and a `const`/`static` defined outside test code, whose
+  literal is off its declaration line, or derived from another constant; a
+  collected constant is matched by name directly on the S1 line and directly
+  (or after `&`) as the S2 `stage` mode.
 - R4: in test code, `render_current_plan`, `render_status_card` or
   `set_plan_for_test` (test entries into the TUI global state).
 
