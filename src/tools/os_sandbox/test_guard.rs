@@ -19,7 +19,7 @@
 //! `COMMANDAGENT_SANDBOX_GUARD_REPORT` when that variable is set, so a panic
 //! swallowed on a worker thread still leaves a record outside the process.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +37,9 @@ thread_local! {
     /// Non-zero while this thread runs a scope that intentionally reads the
     /// shared state without a guard (the #992 negative control).
     static SUSPEND_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Test-only pause point after a valid ownership check, for ordering a
+    /// lock recheck test without sleeping.
+    static AFTER_ASSERT_OWNED: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -57,11 +60,64 @@ pub(super) struct Violation {
 /// and, because [`ENFORCE`] is true, panics.
 pub(super) fn assert_owned(entry: &'static str) {
     let Some(violation) = violation(entry) else {
+        run_after_assert_owned_hook();
         return;
     };
     record(&violation);
     if ENFORCE {
         panic!("{}", message(&violation));
+    }
+}
+
+/// Recheck ownership after taking a process-wide state lock. On a violation
+/// the lock guard is dropped first, so the panic cannot poison the mutex.
+pub(super) fn recheck_owned_after_lock<'a, T>(
+    entry: &'static str,
+    guard: std::sync::MutexGuard<'a, T>,
+) -> std::sync::MutexGuard<'a, T> {
+    let Some(violation) = violation(entry) else {
+        return guard;
+    };
+    if ENFORCE {
+        drop(guard);
+        record(&violation);
+        panic!("{}", message(&violation));
+    }
+    record(&violation);
+    guard
+}
+
+/// A runtime-true predicate for the cfg(test) checked-lock path that replaces
+/// an inline lock expression without changing the non-test fallback source.
+pub(super) fn uses_checked_lock_path() -> bool {
+    std::hint::black_box(true)
+}
+
+/// Run `f` with `hook` called once after this thread's next valid ownership
+/// check. Only tests use it, to order the lock recheck without sleeping.
+pub(super) fn with_after_assert_owned_hook<R>(
+    hook: impl FnOnce() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_ASSERT_OWNED.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    AFTER_ASSERT_OWNED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let restore = Restore;
+    let value = f();
+    drop(restore);
+    value
+}
+
+fn run_after_assert_owned_hook() {
+    let hook = AFTER_ASSERT_OWNED.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
     }
 }
 
@@ -192,7 +248,8 @@ fn record(violation: &Violation) {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_generation, assert_owned, current_generation, violation, without_ownership_check,
+        adopt_generation, assert_owned, current_generation, violation,
+        with_after_assert_owned_hook, without_ownership_check,
     };
     use crate::tools::os_sandbox::SandboxTestState;
 
@@ -290,16 +347,20 @@ mod tests {
     #[test]
     fn an_adopted_worker_generation_panics_after_the_parent_guard_drops() {
         let state = SandboxTestState::acquire();
-        let generation = current_generation();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let generation = crate::tools::os_sandbox::current_test_sandbox_generation();
+        let (live_tx, live_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            adopt_generation(generation);
-            ready_tx.send(()).unwrap();
+            crate::tools::os_sandbox::adopt_test_sandbox_generation(generation);
+            let live = std::panic::catch_unwind(|| assert_owned("live_adopted_worker_probe"));
+            live_tx.send(live.is_ok()).unwrap();
             go_rx.recv().unwrap();
             std::panic::catch_unwind(|| assert_owned("expired_adopted_worker_probe"))
         });
-        ready_rx.recv().expect("worker adopted the generation");
+        assert!(
+            live_rx.recv().expect("worker checked the live generation"),
+            "the adopted generation must be valid while the parent guard lives"
+        );
         drop(state);
         go_tx.send(()).expect("release the worker");
         let caught = worker.join().expect("worker");
@@ -307,6 +368,81 @@ mod tests {
             caught.is_err(),
             "an adopted generation must expire when the parent guard drops"
         );
+    }
+
+    #[test]
+    fn a_zero_generation_token_does_not_make_an_unguarded_entry_pass() {
+        let (token_tx, token_rx) = std::sync::mpsc::channel();
+        let panicked = std::thread::spawn(move || {
+            let token = crate::tools::os_sandbox::current_test_sandbox_generation();
+            token_tx.send(token.0).unwrap();
+            crate::tools::os_sandbox::adopt_test_sandbox_generation(token);
+            std::panic::catch_unwind(|| assert_owned("zero_adopted_worker_probe")).is_err()
+        })
+        .join()
+        .expect("worker");
+        assert_eq!(token_rx.recv().expect("token"), 0);
+        assert!(
+            panicked,
+            "a zero token must not make an unguarded entry pass"
+        );
+    }
+
+    #[test]
+    fn adopting_does_not_overwrite_a_generation_the_thread_already_owns() {
+        let first = {
+            let state = SandboxTestState::acquire();
+            let token = crate::tools::os_sandbox::current_test_sandbox_generation();
+            drop(state);
+            token
+        };
+        let _state = SandboxTestState::acquire();
+        crate::tools::os_sandbox::adopt_test_sandbox_generation(first);
+        assert_eq!(
+            violation("probe"),
+            None,
+            "an older token must not overwrite the owned generation"
+        );
+        let zero = std::thread::spawn(crate::tools::os_sandbox::current_test_sandbox_generation)
+            .join()
+            .expect("unguarded thread");
+        crate::tools::os_sandbox::adopt_test_sandbox_generation(zero);
+        assert_eq!(
+            violation("probe"),
+            None,
+            "a zero token must not overwrite the owned generation"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_takes_the_lock_after_the_parent_guard_drops_panics_without_poisoning() {
+        let state = SandboxTestState::acquire();
+        let generation = crate::tools::os_sandbox::current_test_sandbox_generation();
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crate::tools::os_sandbox::adopt_test_sandbox_generation(generation);
+            with_after_assert_owned_hook(
+                move || {
+                    checked_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                },
+                || std::panic::catch_unwind(|| crate::tools::os_sandbox::status()),
+            )
+        });
+        checked_rx
+            .recv()
+            .expect("worker passed the check before the lock");
+        drop(state);
+        let next = SandboxTestState::acquire();
+        go_tx.send(()).expect("release the worker");
+        let outcome = worker.join().expect("worker");
+        assert!(
+            outcome.is_err(),
+            "a worker that took the lock after the parent guard dropped must panic"
+        );
+        drop(next);
+        let _after = SandboxTestState::acquire();
     }
 
     #[test]

@@ -27,6 +27,18 @@ impl EventsScope {
     pub fn enter(path: Option<PathBuf>) -> Self {
         #[cfg(test)]
         super::test_guard::assert_owned("os_sandbox::events_scope::EventsScope::enter");
+        #[cfg(test)]
+        if super::test_guard::uses_checked_lock_path() {
+            let mut slot = EVENTS_PATH
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot = super::test_guard::recheck_owned_after_lock(
+                "os_sandbox::events_scope::EventsScope::enter",
+                slot,
+            );
+            let previous = std::mem::replace(&mut *slot, path.clone());
+            return Self { previous };
+        }
         let previous = replace(path);
         Self { previous }
     }
@@ -55,6 +67,17 @@ fn replace(path: Option<PathBuf>) -> Option<PathBuf> {
 pub(crate) fn current_path() -> Option<PathBuf> {
     #[cfg(test)]
     super::test_guard::assert_owned("os_sandbox::events_scope::current_path");
+    #[cfg(test)]
+    if super::test_guard::uses_checked_lock_path() {
+        let slot = EVENTS_PATH
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = super::test_guard::recheck_owned_after_lock(
+            "os_sandbox::events_scope::current_path",
+            slot,
+        );
+        return slot.clone();
+    }
     EVENTS_PATH
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

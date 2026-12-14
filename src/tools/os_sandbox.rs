@@ -711,6 +711,10 @@ fn store(
 ) -> SandboxStatus {
     let status = status_of(mode, policy.as_ref(), &availability);
     let mut installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    {
+        installed = test_guard::recheck_owned_after_lock("os_sandbox::install_for_test", installed);
+    }
     *installed = Some(Installed {
         policy,
         mode,
@@ -746,6 +750,13 @@ static EVENTS_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 pub fn set_events_path(path: Option<PathBuf>) {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::set_events_path");
+    #[cfg(test)]
+    if test_guard::uses_checked_lock_path() {
+        let slot = EVENTS_PATH.lock().expect("sandbox events path");
+        let mut slot = test_guard::recheck_owned_after_lock("os_sandbox::set_events_path", slot);
+        *slot = path.clone();
+        return;
+    }
     set_events_path_unchecked(path);
 }
 
@@ -881,15 +892,24 @@ impl Drop for SandboxTestState {
     }
 }
 
+/// A test guard generation token; its private field is only made by the guard.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestSandboxGeneration(u64);
+
 /// The live generation this test thread's guard owns, for a worker thread.
 #[cfg(test)]
-pub(crate) fn current_test_sandbox_generation() -> u64 {
-    test_guard::current_generation()
+pub(crate) fn current_test_sandbox_generation() -> TestSandboxGeneration {
+    TestSandboxGeneration(test_guard::current_generation())
 }
 
 /// Adopt the test guard's generation on a worker thread; it expires with the guard.
 #[cfg(test)]
-pub(crate) fn adopt_test_sandbox_generation(generation: u64) {
+pub(crate) fn adopt_test_sandbox_generation(generation: TestSandboxGeneration) {
+    let generation = generation.0;
+    if generation == 0 || test_guard::current_generation() != 0 {
+        return;
+    }
     test_guard::adopt_generation(generation);
 }
 
@@ -903,6 +923,10 @@ pub fn cleanup() {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::cleanup");
     let mut installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    {
+        installed = test_guard::recheck_owned_after_lock("os_sandbox::cleanup", installed);
+    }
     let Some(state) = installed.as_mut() else {
         return;
     };
@@ -949,6 +973,8 @@ pub fn status() -> Option<SandboxStatus> {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::status");
     let installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    let installed = test_guard::recheck_owned_after_lock("os_sandbox::status", installed);
     installed.as_ref().map(|installed| {
         let read = read_isolation(installed.policy.as_ref());
         let offline = installed
@@ -974,6 +1000,9 @@ pub(crate) fn installed_workspace_root() -> Option<PathBuf> {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::installed_workspace_root");
     let installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    let installed =
+        test_guard::recheck_owned_after_lock("os_sandbox::installed_workspace_root", installed);
     installed
         .as_ref()?
         .policy
@@ -987,6 +1016,8 @@ pub(crate) fn applied_policy() -> Option<SandboxPolicy> {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::applied_policy");
     let installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    let installed = test_guard::recheck_owned_after_lock("os_sandbox::applied_policy", installed);
     let state = installed.as_ref()?;
     if !backend_applied(state.mode, &state.availability) {
         return None;
@@ -1017,6 +1048,8 @@ pub fn wrap_command(command: Command) -> Result<Command, SandboxRefusal> {
     test_guard::assert_owned("os_sandbox::wrap_command");
     let (mode, availability) = {
         let installed = INSTALLED.lock().expect("sandbox state");
+        #[cfg(test)]
+        let installed = test_guard::recheck_owned_after_lock("os_sandbox::wrap_command", installed);
         match installed.as_ref() {
             Some(installed) => (installed.mode, installed.availability.clone()),
             None => return Ok(command),
@@ -1036,6 +1069,9 @@ pub fn wrap_command(command: Command) -> Result<Command, SandboxRefusal> {
         SandboxAvailability::Available => {
             let policy = {
                 let installed = INSTALLED.lock().expect("sandbox state");
+                #[cfg(test)]
+                let installed =
+                    test_guard::recheck_owned_after_lock("os_sandbox::wrap_command", installed);
                 installed
                     .as_ref()
                     .and_then(|installed| installed.policy.clone())
