@@ -34,6 +34,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Bash path confinement: a command line that ends inside an unclosed `${` no
+  longer panics the path tokenizer; the trailing `${` is read as a dynamic,
+  non-simple expansion exactly as `${}` is, so an unclosed expansion never
+  admits a path a closed one refuses, and every input that did not panic keeps
+  its decision. (#1390)
 - Bash path confinement: the embedded absolute-path scan advances past the character that ended a candidate by its UTF-8 length instead of one byte, so a no-break space (U+00A0), em space (U+2003), or ideographic space (U+3000) after an absolute path no longer panics; every path decision is unchanged. (#1386)
 
 ## [0.1.16] - 2026-12-14
