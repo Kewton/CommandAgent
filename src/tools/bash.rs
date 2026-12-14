@@ -1151,7 +1151,15 @@ fn absolute_path_candidates(line: &str) -> impl Iterator<Item = &str> {
         if !is_allowlisted_url_candidate(line, start, end) {
             candidates.push(&line[start..end]);
         }
-        index = end.saturating_add(1);
+        // Issue #1386: advance past the character that ended the candidate by
+        // its UTF-8 length. Adding one byte would slice inside a multi-byte
+        // whitespace character (U+00A0, U+2003, U+3000) on the next iteration.
+        // The character is a boundary by construction (`find` on `char`), so
+        // every other decision is unchanged.
+        let Some(terminator) = line[end..].chars().next() else {
+            break;
+        };
+        index = end + terminator.len_utf8();
         if index >= line.len() {
             break;
         }
