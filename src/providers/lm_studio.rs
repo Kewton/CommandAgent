@@ -6476,6 +6476,12 @@ mod stream_tests {
                         }
                         Err(_) => break,
                     };
+                    // On macOS an accepted socket inherits the listener's
+                    // non-blocking flag, so a read before the client has sent its
+                    // request returns WouldBlock. Make the accepted stream block
+                    // so it waits for the request bytes instead of recording an
+                    // empty connection as a POST.
+                    stream.set_nonblocking(false).expect("blocking stream");
                     stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .expect("read timeout");
@@ -6507,6 +6513,10 @@ mod stream_tests {
                                 }
                             }
                         }
+                    }
+                    if data.is_empty() {
+                        // A bare connect with no request bytes is not a POST.
+                        continue;
                     }
                     thread_requests
                         .lock()
