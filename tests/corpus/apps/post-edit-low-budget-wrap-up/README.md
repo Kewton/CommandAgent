@@ -34,9 +34,10 @@ edits. The notice states the exact remaining count and is guidance only.
 - `late-first-edit-at-remaining-two` / `late-first-edit-at-remaining-one`: the
   first live edit arrives after the three-call threshold. The notice fires on
   the next request and states the accurate count (`2`, then `1`).
-- `zero-edit-silence`, `preexisting-dirty-silence`, `failed-writes-silence`: no
-  live edit means no notice. Untouched pre-existing dirty files, rejected
-  `.env` and outside-workspace writes, and tool-free turns never trigger it.
+- `zero-edit-silence`, `preexisting-dirty-silence`, `failed-writes-silence`,
+  `cache-only-silence`: no live edit means no notice. Untouched pre-existing
+  dirty files, rejected `.env` and outside-workspace writes, tool-free turns,
+  and cache-only additions (`__pycache__`, `.pytest_cache`) never trigger it.
 - `reverted-write-in-git-silence`: a `Write` is reverted with
   `git checkout -- <path>` before the threshold; the Git snapshot equals the
   start snapshot, so no notice appears even though a `Write` had succeeded.
