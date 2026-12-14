@@ -3,6 +3,7 @@ mod bash_literal_argument_roles;
 mod bash_literal_heredoc_data;
 mod bash_workspace_confinement;
 mod issue1310_bash_url_candidates;
+mod issue1386_bash_multibyte_whitespace;
 mod issue501_sensitive_paths;
 mod issue536_path_guard_lints;
 mod issue566_bash_command_prefix_write_targets;

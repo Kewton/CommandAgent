@@ -17,6 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   assertions are unchanged. (#1380)
 - Tests: the low-budget wrap-up corpus README names every scenario, the contract-silence test pins the stop, the error flag and a threshold run, the compaction-on-notice-turn test records that compaction ran on that turn, and the budget-closing mode is restored through a drop guard even on panic. (#1300)
 
+### Fixed
+
+- Bash path confinement: the embedded absolute-path scan advances past the character that ended a candidate by its UTF-8 length instead of one byte, so a no-break space (U+00A0), em space (U+2003), or ideographic space (U+3000) after an absolute path no longer panics; every path decision is unchanged. (#1386)
+
 ## [0.1.16] - 2026-12-14
 
 ### Changed
