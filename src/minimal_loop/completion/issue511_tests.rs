@@ -1323,6 +1323,7 @@ fn real_dash_missing_executable_is_dependency_missing_not_success() {
 
 #[test]
 fn missing_executable_verify_command_reports_dependency_missing() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let root = tempfile::tempdir().unwrap();
     let mut c = contract();
     c.verify_commands = vec![s("commandagent-missing-executable-776 --version")];

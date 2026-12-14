@@ -310,6 +310,7 @@ impl Trace {
 }
 
 fn run(row: &Value) -> Trace {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
     let dir = tempfile::tempdir().unwrap();
     // A canonical root keeps tool output the same on macOS (symlinked temp
     // directory) and Linux; see the public-entry test for the details.

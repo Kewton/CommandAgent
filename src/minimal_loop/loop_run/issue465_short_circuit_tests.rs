@@ -3,6 +3,7 @@ use crate::planner::recovery_repair_obligation::tests::{options, plan, setup};
 
 #[test]
 fn issue465_iteration_short_circuit_requires_fresh_target_confirmation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup();
     let options = options(&config, &plan(), 0);
     let paths = vec!["src/api.js".to_string()];

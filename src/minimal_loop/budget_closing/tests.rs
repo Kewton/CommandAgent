@@ -986,6 +986,7 @@ struct RunTrace {
 
 /// Runs write → failed check → finals with the mode set for this thread.
 fn run_with_options(setting: Option<&str>, options: RunSessionOptions) -> RunTrace {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
     TEST_ENV.with(|value| *value.borrow_mut() = setting.map(OsString::from));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

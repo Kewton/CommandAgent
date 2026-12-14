@@ -284,6 +284,7 @@ if (value !== null) throw new Error('expected null, got ' + value);\n";
     }
 
     fn verify_storage(root: &Path) -> crate::planner::verify::VerificationReport {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
         let step = crate::planner::step_plan::PlanStep {
             id: "verify-storage".to_string(),
             kind: "verify".to_string(),

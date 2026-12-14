@@ -44,6 +44,7 @@ mod tests {
     }
 
     fn input(root: &Path, case: &Value) -> (Config, VerificationReport, RepairContext) {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
         copy_tree(&Path::new(FIXTURE).join("original"), root);
         for overlay in case["overlays"].as_array().unwrap() {
             copy_tree(

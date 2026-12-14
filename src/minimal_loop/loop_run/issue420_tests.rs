@@ -275,6 +275,7 @@ mod issue420 {
 
     #[test]
     fn existing_non_placeholder_with_failed_contract_cannot_short_circuit() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let (_dir, cfg, mut contract) = setup();
         std::fs::write(cfg.workspace_root.join(PAGE), IMPLEMENTED).unwrap();
         contract.verify_commands = vec!["test -f missing-proof.txt".to_string()];

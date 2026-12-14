@@ -2133,6 +2133,7 @@ Error:
 
     #[test]
     fn dependency_missing_setup_allowed_then_build_rerun_records_lifecycle() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("package.json"),
@@ -2279,6 +2280,7 @@ Error:
 
     #[test]
     fn node_test_runner_setup_allowed_then_test_rerun_records_lifecycle() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join("tests")).unwrap();
         std::fs::write(

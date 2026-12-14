@@ -847,6 +847,7 @@ mod tests {
 
     #[test]
     fn every_out_of_scope_run_is_silent() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         let defaults = RunSessionOptions::default();
@@ -1144,6 +1145,7 @@ mod tests {
 
     #[test]
     fn the_early_notice_is_silent_in_every_out_of_scope_run() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let _early = EarlySwitch::on();
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());

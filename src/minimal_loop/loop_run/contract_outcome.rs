@@ -246,6 +246,7 @@ mod tests {
         enforcement: Option<ContractEnforcement>,
         replies: Vec<AssistantReply>,
     ) -> Run {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
         let dir = tempfile::tempdir().unwrap();
         if let Some(content) = existing {
             std::fs::write(dir.path().join("a.py"), content).unwrap();

@@ -226,6 +226,7 @@ fn a_recovery_obligation_keeps_the_issue465_decision() {
     use crate::planner::recovery_repair_obligation::tests::{
         options, plan, require_node_checker, setup,
     };
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     require_node_checker(Path::new("."));
     let (_root, config) = setup();
     let options = bound(

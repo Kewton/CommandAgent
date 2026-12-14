@@ -16,6 +16,7 @@ mod regression {
     #[test]
     #[ignore = "requires an isolated archived-source workspace with the frozen Node toolchain"]
     fn issue457_installed_toolchain_reaches_repair_context() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = std::path::PathBuf::from(
             std::env::var("ISSUE457_TOOLCHAIN_ROOT").expect("set isolated original workspace"),
         );
