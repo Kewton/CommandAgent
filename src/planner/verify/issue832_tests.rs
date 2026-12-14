@@ -168,6 +168,7 @@ fn issue832_catalog_command_is_static_syntax_without_an_immutable_failure() {
 
 #[test]
 fn issue832_dev_required_strictness_table() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let command = package_json_port_script_check_command("3011");
     // Token logic holds without node: dev is the only script that is checked.
     assert_eq!(command, DEV_TOKEN_3011);

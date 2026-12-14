@@ -57,6 +57,7 @@ fn audit(events: &[Value]) -> &Value {
 
 #[test]
 fn issue467_real_preflight_audits_every_exit_and_actual_restore() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let cases: Value = serde_json::from_str(include_str!(
         "../../../tests/corpus/apps/issue467-json-control/audit-cases.json"
     ))
@@ -148,6 +149,7 @@ fn issue467_real_preflight_audits_every_exit_and_actual_restore() {
 
 #[test]
 fn issue467_generated_json_delta_is_exact_and_business_failure_stays_failed() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for existing in [false, true] {
         for mode in ["business-failure", "extra"] {
             let (root, config) = workspace(mode);
@@ -222,6 +224,7 @@ fn issue467_prepare_failure_still_audits_control() {
 
 #[test]
 fn issue467_browser_observer_error_cannot_skip_control_audit_or_grant_success() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, mut config) = workspace("pass");
     let path = config.completion_contract_path.as_ref().unwrap();
     let mut contract: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -250,6 +253,7 @@ fn issue467_browser_observer_error_cannot_skip_control_audit_or_grant_success() 
 
 #[test]
 fn issue467_equal_control_hashes_keep_pre_continuation_and_post_observations_distinct() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (root, config) = workspace("business-failure");
     let before = current_source_sha256(root.path()).unwrap();
     let cases: Value = serde_json::from_str(include_str!(

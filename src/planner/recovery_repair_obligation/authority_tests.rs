@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn issue465_tool_write_cannot_replace_host_record_and_repair_can_still_proceed() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup();
     let record = std::fs::read(config.workspace_root.join(RECORD)).unwrap();
     let mut replay = Replay::new(vec![
@@ -72,6 +73,7 @@ fn issue465_tool_write_cannot_replace_host_record_and_repair_can_still_proceed()
 
 #[test]
 fn issue465_bash_record_removal_cannot_turn_recovery_into_unbound_completion() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup();
     let result = run(
         &config,
@@ -113,6 +115,7 @@ fn issue465_bash_record_removal_cannot_turn_recovery_into_unbound_completion() {
 
 #[test]
 fn issue465_runner_handoff_rejects_deleted_replaced_and_foreign_attempt_records() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for mutation in ["deleted", "replaced", "foreign", "both-records-deleted"] {
         let (_root, config) = setup();
         let (_other_root, other) = setup();
@@ -164,6 +167,7 @@ fn issue465_runner_handoff_rejects_deleted_replaced_and_foreign_attempt_records(
 
 #[test]
 fn issue465_captured_continuation_retains_original_obligation_with_new_attempt() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup();
     let original = load(&config).unwrap().unwrap();
     let context = crate::planner::recovery_inspection::load(&config)

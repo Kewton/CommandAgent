@@ -269,6 +269,7 @@ fn run(
 
 #[test]
 fn issue465_replays_old_failed_edit_cat_completion_and_blocks_bound_control() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for bound in [false, true] {
         let (_root, config) = setup();
         let mut options = options(&config, &plan(), 0);
@@ -311,6 +312,7 @@ fn issue465_replays_old_failed_edit_cat_completion_and_blocks_bound_control() {
 
 #[test]
 fn issue465_non_repairs_cannot_discharge_and_feedback_allows_real_repair() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for non_repair in [
         cat("cat src/api.js"),
         cat("cat ./src/store.js"),
@@ -356,6 +358,7 @@ fn issue465_non_repairs_cannot_discharge_and_feedback_allows_real_repair() {
 
 #[test]
 fn issue465_related_store_bash_edit_and_fresh_no_edit_confirmation_pass() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for repair in [
         fix_store(),
         cat(
@@ -387,6 +390,7 @@ fn issue465_related_store_bash_edit_and_fresh_no_edit_confirmation_pass() {
 
 #[test]
 fn issue465_stale_pass_and_preservation_bypasses_fail() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let alterations = [
         (API, "export function POST(input) { return true; }"),
         (
@@ -436,6 +440,7 @@ fn issue465_stale_pass_and_preservation_bypasses_fail() {
 
 #[test]
 fn issue465_dependency_group_carries_pending_to_finite_boundary() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup();
     let plan = StepPlan {
         goal: "Repair dependent API and store".into(),
@@ -471,6 +476,7 @@ fn issue465_dependency_group_carries_pending_to_finite_boundary() {
 
 #[test]
 fn issue465_runner_cannot_complete_before_real_target_repair() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup();
     let mut replay = Replay::new(vec![
         failed_edit(),
