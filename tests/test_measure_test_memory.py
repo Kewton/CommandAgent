@@ -631,12 +631,17 @@ class MainTest(unittest.TestCase):
 
 class WrapperGuardTest(unittest.TestCase):
     def test_a_missing_wrapper_stops_before_measuring(self) -> None:
-        original = measure.DEFAULT_WRAPPER
-        measure.DEFAULT_WRAPPER = Path("/nonexistent/with-heavy-lock")
-        try:
+        # Pin the opt-in variable to empty: a value inherited from the
+        # environment would override DEFAULT_WRAPPER and launch that wrapper.
+        with (
+            mock.patch.dict(os.environ, {"COMMANDAGENT_HEAVY_LOCK": ""}),
+            mock.patch.object(
+                measure, "DEFAULT_WRAPPER", Path("/nonexistent/with-heavy-lock")
+            ),
+            mock.patch.object(measure, "measure_stages") as measure_stages,
+        ):
             self.assertEqual(measure.main(["--lib"]), measure.EXIT_USAGE)
-        finally:
-            measure.DEFAULT_WRAPPER = original
+            measure_stages.assert_not_called()
 
 
 if __name__ == "__main__":
