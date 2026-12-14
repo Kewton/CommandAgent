@@ -10,6 +10,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Tests: the `minimal_loop` lib tests now take the `SandboxTestState` guard
+  through their shared fixtures (or one line-neutral guard and temp dir per test
+  in `loop_run.rs` and `completion.rs`), so the #1047 detector records no
+  unguarded read of the process-wide sandbox state from `minimal_loop`; test
+  bodies and assertions are unchanged and the stage 2 `ENFORCE` flag stays off.
+  (#1047, stage 2 PR b)
 - Tests: the five runner test modules outside the aggregate budget
   (`issue420_step_completion_tests.rs`, `issue424_compile_rollback_tests.rs`,
   `issue442_preset_routing_tests.rs`, `recovery_acceptance_contract_tests.rs`,

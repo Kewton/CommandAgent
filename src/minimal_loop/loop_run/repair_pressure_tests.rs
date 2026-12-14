@@ -1047,6 +1047,7 @@ mod moved {
 
     #[test]
     fn verify_repair_progress_unchanged_after_edit_still_exhausts() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let contract = dir.path().join("contract.json");
         std::fs::write(
@@ -1092,6 +1093,7 @@ mod moved {
 
     #[test]
     fn identical_failure_without_file_changes_stops_with_progress_reason() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         std::fs::write(dir.path().join("a.py"), "def broken(:\n    pass\n").unwrap();
@@ -1412,6 +1414,7 @@ export default function Page(){
 
     #[test]
     fn implement_no_progress_feedback_uses_pressure_state_and_declared_verification() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("package.json"),

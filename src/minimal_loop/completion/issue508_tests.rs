@@ -460,6 +460,7 @@ fn bucket(report: &VerificationReport) -> Bucket {
 // observations), 354:48 replace && with ||, 362:29 match guard -> true/false
 #[test]
 fn verify_commands_are_classified_by_their_outcome() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let rows = [
         ("true", Bucket::Pass, None),
         // `npm` in the command alone does not reject the output.
@@ -504,6 +505,7 @@ fn verify_commands_are_classified_by_their_outcome() {
 // 304:39 replace != with ==
 #[test]
 fn build_verify_command_outcome_decides_the_report_and_records_a_lifecycle() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let rows = [(0, true), (1, false)];
     for (build_exit, passes) in rows {
         let dir = next_workspace_with_build_exit(build_exit);
@@ -547,6 +549,7 @@ fn build_verify_command_outcome_decides_the_report_and_records_a_lifecycle() {
 // kills: completion.rs:425:21 replace && with ||, 425:43 replace != with ==
 #[test]
 fn deferred_build_requirement_blocks_only_when_required_and_not_passing() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     // (status, build exit code, blocks completion)
     let rows = [
         ("pending", 0, false),
@@ -632,6 +635,7 @@ fn only_a_non_generic_profile_runs_the_profile_check() {
 // the report when the report does not already hold them)
 #[test]
 fn profile_compile_errors_are_copied_into_the_report() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("pyproject.toml"),
@@ -684,6 +688,7 @@ fn gate_keys(report: &VerificationReport) -> Vec<&'static str> {
 // 518:16 delete !
 #[test]
 fn runtime_acceptance_failures_are_reported_per_kind() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "x").unwrap();
     let rows: Vec<(&str, CompletionContract, Vec<&str>)> = vec![

@@ -482,6 +482,7 @@ mod tests {
 
     #[test]
     fn verify_failure_emits_extraction_and_attaches_traceback() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         std::fs::write(dir.path().join("verify.py"), "raise KeyError('amount')\n").unwrap();
