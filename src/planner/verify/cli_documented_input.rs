@@ -78,6 +78,7 @@ mod tests {
 
     #[test]
     fn restores_measured_cli_input_binding_without_dropping_semantics() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let fixture: MeasuredFixture = serde_json::from_str(include_str!(
             "../../../tests/corpus/apps/test0725_cli_elev_004/fixtures/uat-test0801-cli-luna-007/verify-input-binding.json"
         ))

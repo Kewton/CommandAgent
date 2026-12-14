@@ -18,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `src/planner/runner/tests/` that is in neither list fails the guardrail; the
   aggregate baseline and the existing 22-file list are unchanged. (#1060)
 - Tests: the R4-I/O cleanup notice's caller now has a `#[cfg(test)]` per-call seam over the G4 save, and three caller tests hold that a refused bind with an unsaved cleanup is told exactly once while a held bind and a run with no wallet are not; the B7 limit in `docs/dev/structured-run-budget.md` is closed. (#1068)
+- Tests: the planner `auto_recovery`, `recovery_repair_obligation` and `verify`
+  lib tests now take the `SandboxTestState` guard, so the #1047 detector no
+  longer records unguarded reads of the process-wide sandbox state from these
+  modules; test bodies and assertions are unchanged and the stage 2 `ENFORCE`
+  flag stays off. (#1047, stage 2 PR a)
 - Contributor tooling: the remaining test fixture copies of data, settings and
   golden files (the 12 files named in #1380) also go through the shared
   separate-process `copy_via_stage` helper now, so the isolation guardrail's R3

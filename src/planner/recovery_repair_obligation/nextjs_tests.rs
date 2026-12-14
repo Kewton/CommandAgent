@@ -4,6 +4,7 @@ use super::*;
 #[cfg(unix)]
 #[ignore = "requires installed Next.js/React/TypeScript; required Issue #465 verification"]
 fn issue465_nextjs_new_ignore_build_errors_config_cannot_discharge_the_obligation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let root = tempfile::tempdir().unwrap();
     let modules = std::env::var_os("ISSUE465_NEXT_NODE_MODULES").expect(
         "set ISSUE465_NEXT_NODE_MODULES to installed Next.js/React/TypeScript dependencies",

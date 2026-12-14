@@ -215,6 +215,7 @@ mod tests {
 
     #[test]
     fn issue458_production_finish_corpus_bounds_retry_cycles_and_success() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
         for case in fixture["sequences"].as_array().unwrap() {
             let dir = tempfile::tempdir().unwrap();
@@ -314,6 +315,7 @@ mod tests {
 
     #[test]
     fn issue458_real_post_observation_cycles_despite_timing_path_and_output_noise() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let config = setup(dir.path(), 4, Some("python3 check.py"));
         std::fs::write(dir.path().join("check.py"), "import os, time, sys\nprint('latest diagnosis', os.getcwd(), flush=True)\ntime.sleep(0.01 if 'attempt-1/' in os.getcwd() else 0.03)\nsys.exit(1)\n").unwrap();
@@ -363,6 +365,7 @@ mod tests {
 
     #[test]
     fn issue458_changed_real_command_diagnosis_can_reach_the_next_attempt() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let config = setup(dir.path(), 3, Some("python3 check.py"));
         std::fs::write(dir.path().join("check.py"), "from pathlib import Path\nimport sys\nvalue = Path('app.txt').read_text().strip()\nprint('diagnosis:', value)\nsys.exit(0 if value == 'good' else 1)\n").unwrap();
@@ -393,6 +396,7 @@ mod tests {
 
     #[test]
     fn issue458_finish_terminal_observation_and_transaction_matrix() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for mode in [
             "verification",
             "not_configured",

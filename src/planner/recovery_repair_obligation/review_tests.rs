@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn issue465_post_step_verification_cannot_lose_a_resolved_obligation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup_with(|config| {
         std::fs::write(config.workspace_root.join("checks/regress.js"),
             "import {readFileSync,writeFileSync} from 'node:fs';\nconst path='src/api.js';\nwriteFileSync(path,readFileSync(path,'utf8').replace('validateShift(input, policy)','validateShift(input)'));\n").unwrap();
@@ -31,6 +32,7 @@ fn issue465_post_step_verification_cannot_lose_a_resolved_obligation() {
 
 #[test]
 fn issue465_runner_existing_verifier_and_path_precheck_preserve_repair_obligation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for repaired in [false, true] {
         let (_root, config) = setup();
         if repaired {
@@ -66,6 +68,7 @@ fn issue465_runner_existing_verifier_and_path_precheck_preserve_repair_obligatio
 
 #[test]
 fn issue465_distinct_cats_do_not_resolve_but_then_correct_edit_proceeds() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup();
     let result = run(
         &config,
@@ -100,6 +103,7 @@ pub(super) fn edit_contract(config: &Config, change: impl FnOnce(&mut serde_json
 
 #[test]
 fn issue465_missing_verifier_producer_has_a_finite_runner_confirmation_boundary() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for fix in [true, false] {
         let (_root, config) = setup_with(|config| {
             edit_contract(config, |contract| {
@@ -166,6 +170,7 @@ fn issue465_missing_verifier_producer_has_a_finite_runner_confirmation_boundary(
 
 #[test]
 fn issue465_missing_verifier_without_confirmation_boundary_is_rejected() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup_with(|config| {
         edit_contract(config, |contract| {
             contract["required_paths"]
@@ -186,6 +191,7 @@ fn issue465_missing_verifier_without_confirmation_boundary_is_rejected() {
 
 #[test]
 fn issue465_owner_alias_and_omitted_paths_cannot_drop_the_obligation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for paths in [
         vec!["./src/api.js".into()],
         vec![],
@@ -207,6 +213,7 @@ fn issue465_owner_alias_and_omitted_paths_cannot_drop_the_obligation() {
 
 #[test]
 fn issue465_fresh_confirmation_reads_generated_json_even_with_unchanged_source_hash() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup_with(|config| {
         std::fs::create_dir_all(config.workspace_root.join("evidence")).unwrap();
         std::fs::write(
@@ -243,6 +250,7 @@ fn issue465_fresh_confirmation_reads_generated_json_even_with_unchanged_source_h
 
 #[test]
 fn issue465_preserves_target_calls_without_rejecting_aliases_and_function_cleanup() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup_with(|config| {
         let path = config.workspace_root.join(STORE);
         let source = std::fs::read_to_string(&path).unwrap();
@@ -282,6 +290,7 @@ fn issue465_preserves_target_calls_without_rejecting_aliases_and_function_cleanu
 
 #[test]
 fn issue465_const_assertion_is_allowed_while_asserted_types_and_exclusions_are_not() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup_with(|config| {
         std::fs::write(
             config.workspace_root.join("tsconfig.json"),
@@ -315,6 +324,7 @@ fn issue465_const_assertion_is_allowed_while_asserted_types_and_exclusions_are_n
 
 #[test]
 fn issue465_artifact_only_confirmation_and_changed_contract_are_not_success() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, config) = setup_with(|config| {
         edit_contract(config, |contract| {
             contract["verify_commands"] = json!(["test -f src/api.js"])

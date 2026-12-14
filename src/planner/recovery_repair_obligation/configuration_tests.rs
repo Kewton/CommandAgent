@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn issue465_new_build_config_cannot_hide_the_defect_even_when_registered_check_passes() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for repair in [false, true] {
         let (_root, config) = setup_with(|config| {
             crate::exec_fixture_copy::copy_via_stage(
@@ -60,6 +61,7 @@ fn issue465_new_build_config_cannot_hide_the_defect_even_when_registered_check_p
 
 #[test]
 fn issue465_new_ignored_nested_and_symlinked_configuration_is_not_an_unchecked_input() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for path in [
         "next.config.js",
         "tsconfig.build.json",
