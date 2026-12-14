@@ -4,11 +4,10 @@ use super::*;
 fn issue465_new_build_config_cannot_hide_the_defect_even_when_registered_check_passes() {
     for repair in [false, true] {
         let (_root, config) = setup_with(|config| {
-            std::fs::copy(
-                Path::new(FIXTURE).join("config-sensitive-check.js"),
-                config.workspace_root.join("checks/config-sensitive.js"),
-            )
-            .unwrap();
+            crate::exec_fixture_copy::copy_via_stage(
+                &Path::new(FIXTURE).join("config-sensitive-check.js"),
+                &config.workspace_root.join("checks/config-sensitive.js"),
+            );
             super::review::edit_contract(config, |contract| {
                 contract["verify_commands"] = json!(["node checks/config-sensitive.js"]);
             });

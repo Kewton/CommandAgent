@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- Contributor tooling: the remaining test fixture copies of data, settings and
+  golden files (the 12 files named in #1380) also go through the shared
+  separate-process `copy_via_stage` helper now, so the isolation guardrail's R3
+  `fs::copy` rows for those files are gone; fixture contents, modes and
+  assertions are unchanged. (#1380)
+
 ## [0.1.16] - 2026-12-14
 
 ### Changed

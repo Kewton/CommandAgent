@@ -19,7 +19,7 @@ mod tests {
         ] {
             let dest = root.path().join(p);
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::copy(Path::new(FIXTURE).join(p), dest).unwrap();
+            crate::exec_fixture_copy::copy_via_stage(&Path::new(FIXTURE).join(p), &dest);
         }
         std::fs::write(root.path().join("src/lib/store.ts"), writer).unwrap();
         std::fs::write(root.path().join("package.json"), r#"{"type":"module"}"#).unwrap();
