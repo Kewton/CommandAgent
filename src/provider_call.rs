@@ -730,7 +730,11 @@ where
     // worker's HTTP request is dropped and its connection closes.
     let cancel_on_exit = CancelOnDrop(CancelToken::default());
     worker_client.set_cancel_token(cancel_on_exit.0.clone());
+    #[cfg(test)]
+    let worker_sandbox_generation = crate::tools::os_sandbox::current_test_sandbox_generation();
     std::thread::spawn(move || {
+        #[cfg(test)]
+        crate::tools::os_sandbox::adopt_test_sandbox_generation(worker_sandbox_generation);
         // Provider worker threads have no thread-local scope; install the
         // captured one so snippets they build are scrubbed before truncation.
         crate::sensitive_data::set_current(worker_redaction);

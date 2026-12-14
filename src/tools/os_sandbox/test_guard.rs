@@ -14,9 +14,8 @@
 //! is an `AtomicU64` so a worker thread can only ever be valid while the
 //! parent's guard is still alive (see [`adopt_generation`]).
 //!
-//! Stage 1 (this change, user decision of 2026-12-05) records violations
-//! without failing the test: [`ENFORCE`] is false until the measured list is
-//! closed in stage 2. A violation is always written to the file named by
+//! Stage 2 (PR d) enforces the check: [`ENFORCE`] is true, so a violation is
+//! recorded and then panics. A violation is always written to the file named by
 //! `COMMANDAGENT_SANDBOX_GUARD_REPORT` when that variable is set, so a panic
 //! swallowed on a worker thread still leaves a record outside the process.
 
@@ -25,9 +24,9 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Fail a violation instead of only recording it. Stage 1 records; the stage 2
-/// change flips this to true together with the guards it adds.
-const ENFORCE: bool = false;
+/// Fail a violation after recording it. Stage 2 (PR d) turns this on now that
+/// every measured lib test takes the guard.
+const ENFORCE: bool = true;
 
 /// The report the measurement runs read. Unset in a normal test run.
 const REPORT_ENV: &str = "COMMANDAGENT_SANDBOX_GUARD_REPORT";
@@ -38,9 +37,6 @@ thread_local! {
     /// Non-zero while this thread runs a scope that intentionally reads the
     /// shared state without a guard (the #992 negative control).
     static SUSPEND_DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// Non-zero while this thread runs a scope that forces the stage 2 failure
-    /// even though [`ENFORCE`] is still false.
-    static FORCED_ENFORCEMENT: Cell<u32> = const { Cell::new(0) };
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -57,15 +53,14 @@ pub(super) struct Violation {
     pub(super) active_generation: u64,
 }
 
-/// Check that the calling thread holds the live guard. Returns the violation
-/// instead of panicking when [`ENFORCE`] is false.
+/// Check that the calling thread holds the live guard. Records the violation
+/// and, because [`ENFORCE`] is true, panics.
 pub(super) fn assert_owned(entry: &'static str) {
     let Some(violation) = violation(entry) else {
         return;
     };
     record(&violation);
-    let enforced = ENFORCE || FORCED_ENFORCEMENT.with(Cell::get) > 0;
-    if enforced {
+    if ENFORCE {
         panic!("{}", message(&violation));
     }
 }
@@ -120,7 +115,7 @@ pub(super) fn unregister_owned() {
 }
 
 /// A same-thread second `acquire` would deadlock on the shared lock. Detect it
-/// before taking the lock and fail at once; this applies in both stages.
+/// before taking the lock and fail at once; this applies in every stage.
 pub(super) fn assert_not_nested() {
     let generation = OWNED_GENERATION.with(Cell::get);
     if generation != 0 {
@@ -136,9 +131,8 @@ pub(super) fn assert_not_nested() {
 
 /// Adopt the generation a guarded parent captured before it spawned this
 /// thread. The check still compares it with the live generation, so the token
-/// stops working the moment the parent's guard drops. Stage 1 has no worker
-/// boundary to propagate through; the stage 2 change uses this only if its
-/// measurement finds one.
+/// stops working the moment the parent's guard drops. The provider worker
+/// adopts it through the `#[cfg(test)]` entry on `os_sandbox`.
 pub(super) fn adopt_generation(generation: u64) {
     OWNED_GENERATION.with(|owned| owned.set(generation));
 }
@@ -162,25 +156,6 @@ pub(super) fn without_ownership_check<R>(f: impl FnOnce() -> R) -> R {
     }
 
     SUSPEND_DEPTH.with(|depth| depth.set(depth.get() + 1));
-    let restore = Restore;
-    let value = f();
-    drop(restore);
-    value
-}
-
-/// Run `f` with the stage 2 failure forced on this thread. Stage 1 keeps
-/// [`ENFORCE`] false for the suite; a test that needs the panic can force it
-/// here without changing the default for any other test.
-pub(super) fn with_forced_enforcement<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore;
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            FORCED_ENFORCEMENT.with(|depth| depth.set(depth.get().saturating_sub(1)));
-        }
-    }
-
-    FORCED_ENFORCEMENT.with(|depth| depth.set(depth.get() + 1));
     let restore = Restore;
     let value = f();
     drop(restore);
@@ -217,8 +192,7 @@ fn record(violation: &Violation) {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_generation, current_generation, violation, with_forced_enforcement,
-        without_ownership_check,
+        adopt_generation, assert_owned, current_generation, violation, without_ownership_check,
     };
     use crate::tools::os_sandbox::SandboxTestState;
 
@@ -228,6 +202,16 @@ mod tests {
             .join()
             .expect("probe thread");
         assert!(seen, "a thread with no guard must be reported");
+    }
+
+    #[test]
+    fn the_default_enforcement_panics_an_unguarded_entry_without_forcing() {
+        let panicked =
+            std::panic::catch_unwind(|| assert_owned("default_enforcement_probe")).is_err();
+        assert!(
+            panicked,
+            "an unguarded entry must panic without with_forced_enforcement"
+        );
     }
 
     #[test]
@@ -285,15 +269,13 @@ mod tests {
         let inner_scope = EventsScope::enter(Some(inner_path));
 
         let dropped = std::thread::spawn(move || {
-            with_forced_enforcement(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(inner_scope)))
-            })
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(inner_scope)))
         })
         .join()
         .expect("the scope's drop thread");
         assert!(
             dropped.is_err(),
-            "an unguarded drop must fail when enforcement is forced"
+            "an unguarded drop must fail under the default enforcement"
         );
         assert_eq!(
             current_path(),
@@ -303,6 +285,28 @@ mod tests {
 
         drop(outer_scope);
         assert_eq!(current_path(), None);
+    }
+
+    #[test]
+    fn an_adopted_worker_generation_panics_after_the_parent_guard_drops() {
+        let state = SandboxTestState::acquire();
+        let generation = current_generation();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            adopt_generation(generation);
+            ready_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            std::panic::catch_unwind(|| assert_owned("expired_adopted_worker_probe"))
+        });
+        ready_rx.recv().expect("worker adopted the generation");
+        drop(state);
+        go_tx.send(()).expect("release the worker");
+        let caught = worker.join().expect("worker");
+        assert!(
+            caught.is_err(),
+            "an adopted generation must expire when the parent guard drops"
+        );
     }
 
     #[test]

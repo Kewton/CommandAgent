@@ -881,6 +881,18 @@ impl Drop for SandboxTestState {
     }
 }
 
+/// The live generation this test thread's guard owns, for a worker thread.
+#[cfg(test)]
+pub(crate) fn current_test_sandbox_generation() -> u64 {
+    test_guard::current_generation()
+}
+
+/// Adopt the test guard's generation on a worker thread; it expires with the guard.
+#[cfg(test)]
+pub(crate) fn adopt_test_sandbox_generation(generation: u64) {
+    test_guard::adopt_generation(generation);
+}
+
 /// Remove the installed run temp directory and end the run's sandbox. After this
 /// the sandbox is no longer reported as applied and `required` refuses instead of
 /// passing a command through, so a child spawned while shutting down never runs
