@@ -42,6 +42,39 @@ mod tests {
         events.iter().filter(|entry| entry["event"] == event).count()
     }
 
+    /// The control: with no refusal, the same recoverable first attempt is run again once, and
+    /// the recovery's success is the command's. `contract_bound_candidate` is the shape a
+    /// completed first attempt hands on, and it skips the preflight's command binding.
+    #[test]
+    fn a_recoverable_failure_without_a_refusal_is_run_again_once() {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path(), 3);
+        let mut driver = driver(vec![success("recovered")]);
+        let result = drive(
+            &config,
+            failed(recoverable(contract_bound_candidate("first"))),
+            &mut driver,
+        )
+        .unwrap();
+        assert_eq!(result, "recovered");
+        assert_eq!(driver.starts, vec![1], "one recovery run started");
+        let events = events(&config);
+        assert_eq!(
+            count(&events, "recovery_plan_auto_run_complete"),
+            1,
+            "the recovery's success was said once"
+        );
+        let complete = events
+            .iter()
+            .find(|entry| entry["event"] == "recovery_plan_auto_run_complete")
+            .unwrap();
+        assert_eq!(
+            complete["recovery_plan_auto_run_stop_reason"], "recovery_succeeded",
+            "{complete}"
+        );
+        assert_eq!(complete["recovery_plan_auto_runs_used"], 1);
+    }
+
     /// T-RERUN: auto recovery reads the command's refusal before it reads the attempt's shape. A
     /// first attempt that failed recoverably is not run again once the wallet refused a send of the
     /// command: `drive` starts no flow and says `not_recoverable`. A second run of the command is

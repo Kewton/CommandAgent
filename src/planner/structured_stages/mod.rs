@@ -1013,7 +1013,7 @@ mod resume_entry_tests {
 }
 
 #[cfg(test)]
-mod test_support {
+pub(crate) mod test_support {
     //! Synthetic stage sets and a fake byte source. The IDs and paths mean nothing to the host.
 
     use std::collections::BTreeMap;
@@ -1025,6 +1025,7 @@ mod test_support {
         ContractRefusal, HostToolFacts, NarrowedStageLimits, StageContract, StageDeclaration,
         StageLimits, StageRunFacts, StageSetDeclaration, TargetDeclaration, TargetKey, admit,
     };
+    use super::ledger::{WorkspaceBytes, record_intent};
     use super::receipt::{CheckResult, CheckStatus, InputDigest, ReceiptParts, ToolPins};
     use super::state::{
         AttemptRequest, BeginDecision, BytesSource, CommitDecision, CommitObservation,
@@ -1324,7 +1325,7 @@ mod test_support {
         clippy::too_many_arguments,
         reason = "a test helper that spells out each value a call varies"
     )]
-    pub(crate) fn seal(
+    pub(super) fn seal(
         machine: &mut StageMachine,
         target: &TargetKey,
         content: &[u8],
@@ -1422,5 +1423,72 @@ mod test_support {
                 status: CheckStatus::Passed,
             }],
         }
+    }
+
+    /// The whole path of one good submission through a bound run's own ledger, the same one the
+    /// run is judged on. The file is written where a rename would be, so the run's later
+    /// `WorkspaceBytes` reading sees what the record says. Panics on anything but a seal.
+    pub(crate) fn seal_run(
+        run: &super::StageRun,
+        target: &TargetKey,
+        content: &[u8],
+        now_ms: u64,
+    ) -> CommitDecision {
+        let workspace = run.workspace.clone();
+        let (held, contract) = run
+            .open_ledger(now_ms, &WorkspaceBytes::new(&workspace))
+            .expect("the run's ledger opens");
+        let admitted = contract.target(target).expect("the target").clone();
+        let mut bytes = FakeBytes::default();
+        let revision = held
+            .lock()
+            .expect("the ledger lock")
+            .revision_of(target)
+            .expect("a revision");
+        let output = bytes.observe(&admitted.output_path);
+        let request = request_for(
+            &contract, target, &revision, &bytes, 1, now_ms, "sealed", &output,
+        );
+        let pins = request.pins.clone();
+        let schema = request.schema_sha256.clone();
+        let input_revision = request.input_revision.clone();
+        let candidate = sha_of(content);
+        let ticket = {
+            let mut ledger = held.lock().expect("the ledger lock");
+            let decision = ledger.begin(target, request).expect("the attempt");
+            let BeginDecision::Proceed(ticket) = decision else {
+                panic!("the attempt on {target:?} did not start: {decision:?}");
+            };
+            let decision = ledger
+                .record_local_result(
+                    &ticket,
+                    &candidate,
+                    passed_checks(&contract, target),
+                    &output,
+                )
+                .expect("the local result");
+            assert_eq!(decision, LocalDecision::ReadyToCommit);
+            ticket
+        };
+        let permit = record_intent(&held, &ticket, output.sha256())
+            .expect("the intent")
+            .expect("a permit");
+        let commit = commit_for(
+            &contract,
+            target,
+            &pins,
+            &schema,
+            &input_revision,
+            &candidate,
+        );
+        let decision = permit
+            .answer(CommitObservation::Stood(Box::new(commit)))
+            .expect("the commit")
+            .expect("a decision");
+        let file = workspace.join(&admitted.output_path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content).unwrap();
+        bytes.put(&admitted.output_path, content);
+        decision
     }
 }

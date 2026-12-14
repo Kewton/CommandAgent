@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::super::identity::SendPurpose;
 use super::super::ledger::LedgerFailure;
@@ -199,9 +200,8 @@ fn a_refusal_passed_over_leaves_the_command_no_success() {
 /// C4 (b) at a second boundary: the command's refusal answers before a stage judgment can. A
 /// profile that declares stages gives G4 a judge to ask; with no session and no refusal the answer
 /// is the stage gate's, and with the refusal it is the refusal. The declared stages are the example
-/// operator root's. A genuinely sealed run would need the stage module's own test support and an
-/// operator registry for its descriptors, neither of which this Issue's files reach; this observes
-/// the precedence at the boundary it can reach.
+/// operator root's; the sealed case is `a_sealed_stage_is_no_success_once_the_wallet_refused`
+/// below, which binds a run and seals every target.
 #[test]
 fn a_refusal_answers_before_the_stages_a_profile_declares() {
     let test = "a_refusal_answers_before_the_stages_a_profile_declares";
@@ -262,6 +262,405 @@ fn a_refusal_answers_before_the_stages_a_profile_declares_body() {
         crate::planner::structured_stages::final_gate_failure(&declaring),
         Some(expected.to_string()),
         "G5 answers before G4's stage gate"
+    );
+}
+
+/// The operator root and extension profile the sealed-run test needs. The parent writes them,
+/// the child process reads them through the environment `own_process::run_with_env` passes.
+fn stage_fixture() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let tools = base.join("operator/tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("seal.sh"), "#!/bin/bash\n").unwrap();
+    let descriptors = base.join("operator/profile-tools");
+    std::fs::create_dir_all(&descriptors).unwrap();
+    std::fs::write(
+        descriptors.join("stage-1061-tool.json"),
+        serde_json::to_string_pretty(&stage_descriptor("stage-1061-tool", &tools)).unwrap(),
+    )
+    .unwrap();
+    let profile = base.join("extension/profiles/stage-1061");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("manifest.toml"), STAGE_MANIFEST).unwrap();
+    std::fs::create_dir_all(base.join("workspace/out")).unwrap();
+    (temp, base)
+}
+
+/// A pinned process descriptor for the one stage target: no inputs, one output, a schema that
+/// takes the revision argument a stage target must take.
+fn stage_descriptor(tool: &str, tools: &Path) -> Value {
+    let schema = json!({
+        "protocol": "profile-tool.schema/v1",
+        "root": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["expected_revision"],
+            "properties": {"expected_revision": {"type": "string"}}
+        },
+        "inputs": []
+    });
+    let schema_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&schema).unwrap()));
+    let bash = std::fs::canonicalize("/bin/bash").unwrap();
+    let bash_sha256 = format!("{:x}", Sha256::digest(std::fs::read(&bash).unwrap()));
+    let tools_pin = crate::tools::profile_tools::directory_pin(tools).unwrap();
+    json!({
+        "protocol": "profile-tool.descriptor/v1",
+        "tool_id": tool,
+        "name": "Stage1061Tool",
+        "version": "1.0.0",
+        "description": "Propose out/report.json.",
+        "effect": "propose-artifacts",
+        "parameters": [],
+        "schema": schema,
+        "schema_sha256": schema_sha256,
+        "runtime": {"kind": "pinned_process", "id": "stage-1061-runtime"},
+        "process": {
+            "protocol": "profile-tool.process/v1",
+            "executable": {"path": bash, "sha256": bash_sha256},
+            "dependency_directories": [{"path": tools, "sha256": tools_pin}],
+            "argv": [tools.join("seal.sh")],
+            "cwd": tools,
+            "env": {"LC_ALL": "C"},
+            "limits": {"timeout_ms": 20000, "max_result_bytes": 65536},
+            "outputs": [{"id": "artifact", "path": "out/report.json"}]
+        },
+        "limits": {"max_input_bytes": 16384, "max_output_bytes": 16384},
+        "stage": {
+            "required_checks": ["shape"],
+            "attempts_per_target": 3,
+            "attempts_per_run": 8,
+            "deadline_seconds": 600
+        }
+    })
+}
+
+const STAGE_MANIFEST: &str = r#"[metadata]
+id = "stage-1061"
+display_name = "Stage 1061"
+schema_version = "v2"
+task_family = "generic"
+
+[plan]
+intent = "create"
+phases = [{ id = "implementation", prompt = "Produce out/report.json." }]
+
+[artifacts]
+required = ["out/report.json"]
+
+[guidance.variants.contract]
+triggers = [{ condition = "always" }]
+messages = { instruction = "Call Stage1061Tool once." }
+
+[[checks.final]]
+id = "scaffold_files_present"
+params = { files = ["out/report.json"] }
+
+[profile_tools]
+schema_version = "profile-tool.declaration/v2"
+builtin_tools = ["Read", "Write"]
+tools = [{ id = "stage-1061-tool", effect = "propose-artifacts" }]
+
+[profile_tools.stages]
+stages = [{ id = "only", targets = [{ id = "main", tool_id = "stage-1061-tool" }] }]
+"#;
+
+/// C4 (b) at the boundary the earlier test could not reach: a run the admission built, every
+/// declared target sealed, bound for the final gate. Without a refusal G5 has nothing to say and
+/// the sealed stage is the answer; with one, G5 answers — the sealed set may not hide it.
+///
+/// Registering an extension root and reading an operator registry are process-wide, so the body
+/// runs in a process of its own, with the registry root passed by `own_process::run_with_env`.
+#[test]
+fn a_sealed_stage_is_no_success_once_the_wallet_refused() {
+    let test = "a_sealed_stage_is_no_success_once_the_wallet_refused";
+    let module = module_path!().split_once("::").unwrap().1;
+    let (_fixture, base) = stage_fixture();
+    let operator = base.join("operator");
+    let env = [
+        (
+            "COMMANDAGENT_ADAPTER_CONFIG_ROOT",
+            operator.to_str().unwrap(),
+        ),
+        ("COMMANDAGENT_TEST_STAGE_ROOT", base.to_str().unwrap()),
+    ];
+    crate::cli_pack::tests::own_process::run_with_env(
+        &format!("{module}::{test}"),
+        a_sealed_stage_is_no_success_once_the_wallet_refused_body,
+        &env,
+        &[],
+    );
+}
+
+fn a_sealed_stage_is_no_success_once_the_wallet_refused_body() {
+    use crate::planner::structured_stages::contract::{StageRunFacts, TargetKey};
+    use crate::planner::structured_stages::ledger::LedgerEntry;
+    use crate::planner::structured_stages::state::CommitDecision;
+    use crate::planner::structured_stages::{self, StageScope};
+
+    let base = PathBuf::from(std::env::var("COMMANDAGENT_TEST_STAGE_ROOT").unwrap());
+    let workspace = base.join("workspace");
+    let extension = base.join("extension");
+    let parsed = crate::provider_cli::parse_from([
+        "commandagent",
+        "--cwd",
+        workspace.to_str().unwrap(),
+        "--state-dir",
+        base.join("state").to_str().unwrap(),
+        "--extension-root",
+        extension.to_str().unwrap(),
+        "--profile",
+        "stage-1061",
+    ])
+    .unwrap();
+    let mut config =
+        Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
+    config.yes = true;
+    config.eval_events_path = None;
+
+    let admitted =
+        crate::tools::profile_tools::admit_selected(&config.workspace_root, &config.profile, None)
+            .unwrap()
+            .expect("the profile declares a stage");
+    let run = admitted.stage_run().expect("a stage run");
+    run.bind_session(
+        StageRunFacts::for_test(true, false),
+        &config.state_dir,
+        LedgerEntry::Fresh,
+    )
+    .unwrap();
+    run.remember_bound();
+
+    let key = TargetKey {
+        stage: "only".to_string(),
+        target: "main".to_string(),
+    };
+    let now = crate::tools::profile_tools::effects::now_ms();
+    let decision = structured_stages::test_support::seal_run(&run, &key, b"sealed report\n", now);
+    assert!(
+        matches!(decision, CommitDecision::Sealed { .. }),
+        "{decision:?}"
+    );
+    assert_eq!(
+        run.judge(StageScope::All),
+        None,
+        "every declared target is sealed"
+    );
+
+    // The control: with no refusal, the sealed set is what G4 answers and the plan passes.
+    assert_eq!(
+        structured_stages::final_gate_failure(&config),
+        None,
+        "the sealed set needs no repair"
+    );
+    structured_stages::refuse_unmet_plan(&config).unwrap();
+
+    // The same sealed state, under a wallet whose command it refused: G5 answers.
+    let wallet = TestWallet::open(cheap);
+    wallet.send(BIG, None).unwrap_err();
+    config.field_sources.run_budget = Some(wallet.handle.clone());
+    let expected = CommandRefusal::SendRefused(limit(BudgetRefusal::CostExceeded));
+    assert_eq!(
+        structured_stages::final_gate_failure(&config),
+        Some(expected.to_string()),
+        "G5 answers before the sealed stage"
+    );
+    let plan = structured_stages::refuse_unmet_plan(&config).unwrap_err();
+    assert_eq!(
+        command_refusal(&plan),
+        Some(expected),
+        "the plan's own gate answers before the sealed stage"
+    );
+}
+
+/// The session entry the funnel stands at the end of. A client of this one seals the bound stage
+/// on its first call, so the funnel meets a sealed run — the state the earlier tests could not
+/// put in front of it.
+#[derive(Clone)]
+struct SealingClient {
+    config: Config,
+    sealed: bool,
+    reply: AssistantReply,
+}
+
+impl ChatClient for SealingClient {
+    fn label(&self) -> &str {
+        "sealing-1061"
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn profile_tool_schema_wire(
+        &self,
+    ) -> crate::providers::profile_tool_schema::ProfileToolSchemaWire {
+        crate::providers::profile_tool_schema::ProfileToolSchemaWire::ChatCompletions
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        if !self.sealed {
+            self.sealed = true;
+            seal_the_stage(&self.config)?;
+        }
+        Ok(self.reply.clone())
+    }
+}
+
+fn seal_the_stage(config: &Config) -> anyhow::Result<()> {
+    use crate::planner::structured_stages::StageScope;
+    use crate::planner::structured_stages::contract::{StageRunFacts, TargetKey};
+    use crate::planner::structured_stages::ledger::LedgerEntry;
+
+    let admitted =
+        crate::tools::profile_tools::admit_selected(&config.workspace_root, &config.profile, None)?
+            .expect("the profile declares a stage");
+    let run = admitted.stage_run().expect("a stage run");
+    run.bind_session(
+        StageRunFacts::for_test(true, false),
+        &config.state_dir,
+        LedgerEntry::Fresh,
+    )?;
+    if run.judge(StageScope::All).is_none() {
+        return Ok(());
+    }
+    let key = TargetKey {
+        stage: "only".to_string(),
+        target: "main".to_string(),
+    };
+    crate::planner::structured_stages::test_support::seal_run(
+        &run,
+        &key,
+        b"sealed report\n",
+        crate::tools::profile_tools::effects::now_ms(),
+    );
+    Ok(())
+}
+
+fn stage_session(
+    config: &Config,
+    client: &mut dyn ChatClient,
+) -> anyhow::Result<RunSessionOutcome> {
+    run_session_with_outcome_with_options(
+        client,
+        &mut SessionSnapshot::new(),
+        "Repair final acceptance.\n\nRequired final artifacts:\n- target.txt",
+        &["target.txt".to_string()],
+        config,
+        &NOOP_UI,
+        RunSessionOptions::final_acceptance_repair(),
+    )
+}
+
+/// The same sealed stage at the session's own end: `StageFunnel::finish` must let a sealed run
+/// succeed, and must still answer a wallet refusal first. Without the funnel's G5 check the
+/// sealed run would be a success, so this is the observation the unsealed funnel tests lacked.
+#[test]
+fn a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused() {
+    let test = "a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused";
+    let module = module_path!().split_once("::").unwrap().1;
+    let (_fixture, base) = stage_fixture();
+    let operator = base.join("operator");
+    let env = [
+        (
+            "COMMANDAGENT_ADAPTER_CONFIG_ROOT",
+            operator.to_str().unwrap(),
+        ),
+        ("COMMANDAGENT_TEST_STAGE_ROOT", base.to_str().unwrap()),
+    ];
+    crate::cli_pack::tests::own_process::run_with_env(
+        &format!("{module}::{test}"),
+        a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused_body,
+        &env,
+        &[],
+    );
+}
+
+fn a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused_body() {
+    use crate::planner::structured_stages::StageScope;
+    use crate::planner::structured_stages::contract::StageRunFacts;
+    use crate::planner::structured_stages::ledger::LedgerEntry;
+    use crate::tools::os_sandbox::{SandboxAvailability, SandboxMode, SandboxPolicy};
+
+    let base = PathBuf::from(std::env::var("COMMANDAGENT_TEST_STAGE_ROOT").unwrap());
+    let workspace = base.join("workspace");
+    let extension = base.join("extension");
+    let parsed = crate::provider_cli::parse_from([
+        "commandagent",
+        "--cwd",
+        workspace.to_str().unwrap(),
+        "--state-dir",
+        base.join("state").to_str().unwrap(),
+        "--extension-root",
+        extension.to_str().unwrap(),
+        "--profile",
+        "stage-1061",
+    ])
+    .unwrap();
+    let mut config =
+        Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
+    config.yes = true;
+    config.max_iterations = 4;
+    config.eval_events_path = Some(base.join("events.jsonl"));
+
+    // The session's own stage facts ask for the applied sandbox; this process installs one.
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+    let run_tmp = base.join("run-tmp");
+    std::fs::create_dir_all(&run_tmp).unwrap();
+    std::fs::create_dir_all(base.join("home")).unwrap();
+    crate::tools::os_sandbox::install_for_test(
+        SandboxMode::Auto,
+        SandboxPolicy::with_home(&workspace, &run_tmp, base.join("home")),
+        SandboxAvailability::Available,
+    );
+
+    let reply = write("target.txt", "done\n");
+    let mut client = SealingClient {
+        config: config.clone(),
+        sealed: false,
+        reply: reply.clone(),
+    };
+    let outcome = stage_session(&config, &mut client);
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+
+    // The stage itself is sealed, so the next session meets a sealed run.
+    let admitted =
+        crate::tools::profile_tools::admit_selected(&config.workspace_root, &config.profile, None)
+            .unwrap()
+            .expect("the profile declares a stage");
+    let run = admitted.stage_run().expect("a stage run");
+    run.bind_session(
+        StageRunFacts::for_test(true, false),
+        &config.state_dir,
+        LedgerEntry::Fresh,
+    )
+    .unwrap();
+    assert_eq!(
+        run.judge(StageScope::All),
+        None,
+        "the session sealed every declared target"
+    );
+
+    let wallet = TestWallet::open(cheap);
+    wallet.send(BIG, None).unwrap_err();
+    config.field_sources.run_budget = Some(wallet.handle.clone());
+    let mut refused = SealingClient {
+        config: config.clone(),
+        sealed: false,
+        reply,
+    };
+    let error = stage_session(&config, &mut refused).unwrap_err();
+    let expected = CommandRefusal::SendRefused(limit(BudgetRefusal::CostExceeded));
+    assert_eq!(
+        command_refusal(&error),
+        Some(expected),
+        "the funnel answers G5 before the sealed stage: {error:#}"
     );
 }
 
@@ -503,11 +902,28 @@ fn code_only(source: &str) -> String {
     code
 }
 
+/// The reading removes what is written in a comment or a literal, so neither can pass for code.
+#[test]
+fn code_only_reads_no_comment_and_no_literal_as_code() {
+    let source = "let call = begin_command(&config);\n\
+                  // begin_command(&config);\n\
+                  let text = \"begin_command(&config);\";\n\
+                  /* begin_command(&config); */\n";
+    assert_eq!(source.matches("begin_command(&config);").count(), 4);
+    let code = code_only(source);
+    assert_eq!(code.matches("begin_command(&config);").count(), 1);
+    assert!(
+        code.contains("let text = \"\";"),
+        "the literal is left empty: {code}"
+    );
+}
+
 /// The REPL begins each command where the line it read is one: once in its loop, after an empty
 /// line goes back to the prompt and before anything the line asks for runs. The loop reads a
 /// terminal, which no test has, so this is a reading of its source — of its code alone: a call
 /// written in a comment or in a string literal is not a beginning, so neither can stand in for
-/// one, and moving the call out of the loop, past the dispatch, or away turns this red.
+/// one, and moving the call out of the loop, past the dispatch, inside the empty-line block, or
+/// away turns this red.
 #[test]
 fn the_repl_begins_each_command_with_no_refusal_of_the_last() {
     let source = code_only(include_str!("../tui/repl.rs"));
@@ -515,17 +931,28 @@ fn the_repl_begins_each_command_with_no_refusal_of_the_last() {
     assert_eq!(source.matches(call).count(), 1, "one beginning in code");
     let at = source.find(call).unwrap();
     let loop_at = source.find("\n    loop {\n").expect("the command loop");
-    let empty_at = source[loop_at..]
-        .find("if line.is_empty() {")
-        .map(|offset| loop_at + offset)
-        .expect("the empty line");
+    // The end of the empty-line block, so a beginning put inside it is not after the check.
+    let empty_at = {
+        let start = source[loop_at..]
+            .find("if line.is_empty() {")
+            .map(|offset| loop_at + offset)
+            .expect("the empty line");
+        let continued = source[start..]
+            .find("continue;")
+            .map(|offset| start + offset)
+            .expect("the empty line's continue");
+        source[continued..]
+            .find('}')
+            .map(|offset| continued + offset)
+            .expect("the empty line's end")
+    };
     let dispatch_at = source[loop_at..]
         .find("let words = crate::tui::slash::parse_words(line);")
         .map(|offset| loop_at + offset)
         .expect("the dispatch");
     assert!(
         empty_at < at && at < dispatch_at,
-        "inside the loop, before the line runs"
+        "inside the loop, after the empty line's block, before the line runs"
     );
 }
 
