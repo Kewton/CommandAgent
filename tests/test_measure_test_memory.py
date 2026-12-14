@@ -1,19 +1,29 @@
 """Unit cases for scripts/measure_test_memory.py (Issue #1353).
 
-Every case works on synthetic ``ps -axo pid,ppid,rss,comm`` text. No real
-process is measured and the heavy-lock wrapper is never started, so the suite is
-safe to run next to other work. The pure functions under test are the process
-tree walk, the RSS sum, the per-stage peak selection, the top-N rendering, the
-stage table and the ratio to the unchanged 12,288 MB cap.
+Every case works on synthetic ``ps -axo pid,ppid,rss,comm`` text or a fake
+child and sampler. No real process is measured and the heavy-lock wrapper is
+never started, so the suite is safe to run next to other work. The pure
+functions under test are the process tree walk, the RSS sum, the per-stage
+peak selection, the top-N rendering, the stage table and the ratio to the
+unchanged 12,288 MB cap; the measurement loop itself is driven with mocked
+``Popen``/``sampled_snapshot`` so a missing stage and a boundary-crossing
+sample are covered without cargo.
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
+import os
+import shlex
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "measure_test_memory.py"
@@ -74,6 +84,38 @@ def stage_result(
         peak=peak(total_kb, elapsed_s),
         wall_s=wall_s,
     )
+
+
+def tree(total_kb: int) -> measure.TreeSnapshot:
+    return measure.TreeSnapshot(total_kb=total_kb, count=1, top=())
+
+
+class FakeChild:
+    """A Popen stand-in whose poll ends the loop after ``iterations`` calls."""
+
+    def __init__(self, iterations: int, return_code: int = 0, on_poll=None):
+        self.pid = 4242
+        self.return_code = return_code
+        self.iterations = iterations
+        self.polls = 0
+        self.on_poll = on_poll
+        self.terminated = False
+
+    def poll(self):
+        self.polls += 1
+        done = self.polls >= self.iterations
+        if not done and self.on_poll is not None:
+            self.on_poll(self.polls)
+        return self.return_code if done else None
+
+    def wait(self, timeout=None):
+        return self.return_code
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.terminated = True
 
 
 class ParsePsTest(unittest.TestCase):
@@ -244,6 +286,11 @@ class CommandTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 measure.parse_args(argv)
 
+    def test_interval_must_be_finite(self) -> None:
+        for value in ("nan", "inf", "-inf"):
+            with self.assertRaises(SystemExit):
+                measure.parse_args(["--lib", "--interval", value])
+
 
 class StageTest(unittest.TestCase):
     def test_each_stage_keeps_its_own_peak(self) -> None:
@@ -372,6 +419,214 @@ class StageRenderTest(unittest.TestCase):
         self.assertEqual(record["worst"]["peak_mb"], 6144)
         self.assertEqual(record["start_load"], [1.0, 2.0, 3.0])
         self.assertEqual(record["exit_code"], 0)
+
+
+class MeasureStagesTest(unittest.TestCase):
+    """Drive ``measure_stages`` with a fake child and sampler (no real cargo)."""
+
+    def run_measure(self, sampler, child, captured=None):
+        if captured is None:
+            captured = {}
+
+        def fake_popen(argv, env=None):
+            tokens = shlex.split(argv[3])
+            captured["marker"] = Path(tokens[tokens.index(">") + 1])
+            captured["env"] = env
+            return child
+
+        with (
+            mock.patch.object(
+                measure.subprocess, "Popen", side_effect=fake_popen
+            ),
+            mock.patch.object(
+                measure, "sampled_snapshot", side_effect=sampler
+            ),
+            mock.patch.object(measure.time, "sleep", return_value=None),
+        ):
+            result = measure.measure_stages(
+                True, Path("/fake/with-heavy-lock"), 0.0, 3
+            )
+        return result, captured
+
+    def test_both_stages_are_sampled_separately(self) -> None:
+        captured = {}
+        samples = iter([tree(1024 * 1024), tree(2048 * 1024)])
+
+        def sampler(pid, top_n):
+            return next(samples)
+
+        def on_poll(polls):
+            if polls == 1:
+                captured["marker"].touch()
+
+        child = FakeChild(iterations=2, on_poll=on_poll)
+        result, run_captured = self.run_measure(sampler, child, captured)
+        self.assertEqual([stage.name for stage in result.stages], ["build", "test"])
+        self.assertEqual(result.stages[0].peak.total_kb, 1024 * 1024)
+        self.assertEqual(result.stages[1].peak.total_kb, 2048 * 1024)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(run_captured["env"]["HEAVY_LOCK_CLASS"], "cargo")
+
+    def test_a_test_stage_with_no_valid_sample_is_an_error(self) -> None:
+        def sampler(pid, top_n):
+            return tree(1024 * 1024)
+
+        child = FakeChild(iterations=1)
+        with self.assertRaises(measure.MeasureError) as caught:
+            self.run_measure(sampler, child)
+        self.assertIn("test", str(caught.exception))
+        self.assertIn("--interval", str(caught.exception))
+
+    def test_a_warm_build_with_no_valid_sample_is_an_error(self) -> None:
+        captured = {}
+
+        def sampler(pid, top_n):
+            captured["marker"].touch()
+            return tree(2048 * 1024)
+
+        child = FakeChild(iterations=1)
+        with self.assertRaises(measure.MeasureError) as caught:
+            self.run_measure(sampler, child, captured)
+        self.assertIn("build", str(caught.exception))
+
+    def test_a_boundary_crossing_sample_never_reaches_the_build_peak(self) -> None:
+        captured = {}
+        calls = {"count": 0}
+
+        def sampler(pid, top_n):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return tree(1024 * 1024)
+            if calls["count"] == 2:
+                captured["marker"].touch()
+                return tree(9000 * 1024)
+            return tree(3000 * 1024)
+
+        child = FakeChild(iterations=2)
+        result, _ = self.run_measure(sampler, child, captured)
+        build = next(stage for stage in result.stages if stage.name == "build")
+        test = next(stage for stage in result.stages if stage.name == "test")
+        self.assertEqual(build.peak.total_kb, 1024 * 1024)
+        self.assertEqual(test.peak.total_kb, 3000 * 1024)
+
+
+class SampledSnapshotTest(unittest.TestCase):
+    def test_a_ps_failure_is_a_measure_error(self) -> None:
+        completed = subprocess.CompletedProcess(
+            args=["ps"], returncode=1, stdout="", stderr="ps broke"
+        )
+        with mock.patch.object(measure.subprocess, "run", return_value=completed):
+            with self.assertRaises(measure.MeasureError) as caught:
+                measure.sampled_snapshot(1, 1)
+        self.assertIn("ps failed", str(caught.exception))
+
+
+class ReturnCodeTest(unittest.TestCase):
+    def test_a_signal_death_is_128_plus_the_signal(self) -> None:
+        self.assertEqual(measure.normalize_return_code(-15), 143)
+        self.assertEqual(measure.normalize_return_code(-9), 137)
+
+    def test_an_exit_code_is_unchanged(self) -> None:
+        for code in (0, 2, 101, 137):
+            self.assertEqual(measure.normalize_return_code(code), code)
+
+
+class WrapperPathTest(unittest.TestCase):
+    def test_the_default_path_is_used_when_unset_or_empty(self) -> None:
+        self.assertEqual(measure.wrapper_path({}), measure.DEFAULT_WRAPPER)
+        self.assertEqual(
+            measure.wrapper_path({"COMMANDAGENT_HEAVY_LOCK": " "}),
+            measure.DEFAULT_WRAPPER,
+        )
+
+    def test_the_opt_in_variable_names_the_wrapper(self) -> None:
+        self.assertEqual(
+            measure.wrapper_path({"COMMANDAGENT_HEAVY_LOCK": "/tmp/lock"}),
+            Path("/tmp/lock"),
+        )
+
+
+class MainTest(unittest.TestCase):
+    def measurement(self, *, exit_code=0, missing=(), test_started=True):
+        return measure.Measurement(
+            stages=(
+                stage_result("build", 1024 * 1024),
+                stage_result("test", 2048 * 1024),
+            ),
+            start_load=(1.0, 2.0, 3.0),
+            exit_code=exit_code,
+            missing_stages=tuple(missing),
+            test_started=test_started,
+        )
+
+    def run_main(self, argv, measurement=None, error=None):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            wrapper = Path(temp_dir) / "with-heavy-lock"
+            wrapper.write_text("#!/bin/sh\n", encoding="utf-8")
+            wrapper.chmod(0o755)
+            stack = contextlib.ExitStack()
+            with stack:
+                stack.enter_context(
+                    mock.patch.dict(
+                        os.environ, {"COMMANDAGENT_HEAVY_LOCK": str(wrapper)}
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(measure, "read_cap_mb", return_value=12288)
+                )
+                stack.enter_context(contextlib.redirect_stdout(stdout))
+                stack.enter_context(contextlib.redirect_stderr(stderr))
+                if error is not None:
+                    stack.enter_context(
+                        mock.patch.object(
+                            measure, "measure_stages", side_effect=error
+                        )
+                    )
+                else:
+                    stack.enter_context(
+                        mock.patch.object(
+                            measure, "measure_stages", return_value=measurement
+                        )
+                    )
+                return_code = measure.main(argv)
+        return return_code, stdout.getvalue(), stderr.getvalue()
+
+    def test_the_command_exit_code_is_propagated(self) -> None:
+        for code in (101, 137):
+            return_code, _, _ = self.run_main(
+                ["--lib"], measurement=self.measurement(exit_code=code)
+            )
+            self.assertEqual(return_code, code)
+
+    def test_a_measure_error_is_exit_2(self) -> None:
+        return_code, _, stderr = self.run_main(
+            ["--lib"], error=measure.MeasureError("boom")
+        )
+        self.assertEqual(return_code, 2)
+        self.assertIn("boom", stderr)
+
+    def test_a_missing_stage_is_reported_next_to_the_command_code(self) -> None:
+        return_code, _, stderr = self.run_main(
+            ["--lib"],
+            measurement=self.measurement(
+                exit_code=137, missing=("test",), test_started=False
+            ),
+        )
+        self.assertEqual(return_code, 137)
+        self.assertIn("stage not measured: test", stderr)
+
+    def test_json_lists_every_stage(self) -> None:
+        _, stdout, _ = self.run_main(
+            ["--lib", "--json"], measurement=self.measurement()
+        )
+        record = json.loads(stdout.strip().splitlines()[-1])
+        self.assertEqual(
+            [entry["name"] for entry in record["stages"]], ["build", "test"]
+        )
+        self.assertEqual(record["worst"]["name"], "test")
+        self.assertEqual(record["missing_stages"], [])
 
 
 class WrapperGuardTest(unittest.TestCase):

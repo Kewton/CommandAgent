@@ -16,15 +16,25 @@ reported as a test peak:
   (``--nextest``: ``cargo nextest run --all-targets``).
 
 Both stages run inside one
-``/Volumes/SSD_NX/tmp/heavy-lock/with-heavy-lock`` session, so no other
-worktree's cargo can interleave between them. The wrapper wraps
+``/Volumes/SSD_NX/tmp/heavy-lock/with-heavy-lock`` session, so the lock is
+taken once and not released between the stages. The wrapper's cargo class
+still allows one other cargo slot to run elsewhere, so start the measurement
+when the host is otherwise quiet. The wrapper wraps
 ``sh -c 'build && marker && exec test'`` and the parent sampler switches
-trackers when the marker appears; each stage's wall time carries up to one
-sampling interval of boundary error. The wrapper runs in its cargo class
+trackers when the marker appears; a sample that crosses the boundary is
+dropped and taken again, and each stage's wall time carries up to one sampling
+interval of boundary error. The wrapper runs in its cargo class
 (``HEAVY_LOCK_CLASS=cargo``) so the cargo test runner's nested
 ``with-cargo-slot`` does not wait for the exclusive lock, and the wrapper's
 process-tree limit still applies. A missing wrapper is an error, not a reason
-to measure without it.
+to measure without it. The path can be pointed elsewhere only through
+``COMMANDAGENT_HEAVY_LOCK`` (the same opt-in variable
+``scripts/verify-rust-tests.sh`` uses); the default path above is never
+changed.
+
+A stage with no valid sample is an error (exit 2) when the command itself
+succeeded; naming the stage beats silently reporting only the other one. A
+short stage can be sampled more often with ``--interval``.
 
 The cap is read from ``HEAVY_LOCK_RSS_LIMIT_MB`` for the report only; the
 wrapper applies the same variable. This script never raises or removes the cap
@@ -32,10 +42,12 @@ and never writes gate configuration.
 
 Exit codes:
 
-* ``0`` -- the measured command succeeded.
-* ``2`` -- usage, missing wrapper, or sampler error (nothing was measured).
+* ``0`` -- the measured command succeeded and both stages were sampled.
+* ``2`` -- usage, missing wrapper, sampler error, or a stage that produced no
+  valid sample while the command succeeded (nothing was measured for it).
 * any other value -- the measured command's exit code, including 137 when the
-  wrapper stopped it for exceeding the cap.
+  wrapper stopped it for exceeding the cap. A command killed by a signal is
+  reported as 128 plus the signal number.
 
 Examples::
 
@@ -47,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -114,11 +127,23 @@ class StageResult:
 
 @dataclass(frozen=True)
 class Measurement:
-    """The measured stages, the start load and the wrapper's exit code."""
+    """The measured stages, the start load and the wrapper's exit code.
+
+    ``missing_stages`` names a stage that produced no positive RSS sample;
+    ``test_started`` says whether the build stage reached the marker, which
+    changes the wording of that report.
+    """
 
     stages: tuple[StageResult, ...]
     start_load: tuple[float, ...]
     exit_code: int
+    missing_stages: tuple[str, ...] = ()
+    test_started: bool = False
+
+
+def normalize_return_code(return_code: int) -> int:
+    """Report a signal death as 128 plus the signal number."""
+    return 128 - return_code if return_code < 0 else return_code
 
 
 def parse_ps(text: str) -> dict[int, Process]:
@@ -255,6 +280,12 @@ def read_cap_mb(environ: Mapping[str, str]) -> int:
     return cap_mb
 
 
+def wrapper_path(environ: Mapping[str, str]) -> Path:
+    """The wrapper path; only ``COMMANDAGENT_HEAVY_LOCK`` may override it."""
+    override = environ.get("COMMANDAGENT_HEAVY_LOCK", "").strip()
+    return Path(override) if override else DEFAULT_WRAPPER
+
+
 def process_name(process: Process) -> str:
     return Path(process.comm).name or process.comm
 
@@ -355,6 +386,30 @@ def sampled_snapshot(root_pid: int, top_n: int) -> TreeSnapshot:
     return tree_snapshot(parse_ps(completed.stdout), root_pid, top_n)
 
 
+def stage_not_measured_message(missing: Sequence[str], test_started: bool) -> str:
+    """Name every stage that produced no valid sample, with its reason."""
+    reasons: list[str] = []
+    for name in missing:
+        if name == STAGE_BUILD:
+            reason = (
+                "no valid sample before the test stage started"
+                if test_started
+                else "no valid sample before the command exited"
+            )
+        else:
+            reason = (
+                "no valid sample while it ran"
+                if test_started
+                else "the test stage did not start"
+            )
+        reasons.append(f"{name} ({reason})")
+    return (
+        "stage not measured: "
+        + ", ".join(reasons)
+        + "; lower --interval to sample a short stage"
+    )
+
+
 def measure_stages(
     lib: bool,
     wrapper: Path,
@@ -363,10 +418,12 @@ def measure_stages(
 ) -> Measurement:
     """Run the build and test stages under one wrapper session and sample both.
 
-    The wrapper holds one cargo slot for the whole ``sh -c`` script, so no
-    other worktree's cargo can start between the two stages. The parent
-    sampler switches trackers when the stage marker appears; each stage's
-    wall time therefore carries up to one sampling interval of boundary error.
+    The wrapper holds one cargo slot for the whole ``sh -c`` script, so the
+    lock is not released between the stages (another cargo-class slot can
+    still run elsewhere). The parent sampler switches trackers when the stage
+    marker appears. If the marker appears while ``ps`` runs, that sample can
+    mix the two stages, so it is dropped and taken again; each stage's wall
+    time therefore carries up to one sampling interval of boundary error.
     """
     environment = dict(os.environ)
     # The wrapper's cargo class takes a cargo slot; the exclusive class would
@@ -391,15 +448,22 @@ def measure_stages(
         try:
             while True:
                 now = time.monotonic() - start
-                if stage == STAGE_BUILD and marker.exists():
+                marker_before = marker.exists()
+                if stage == STAGE_BUILD and marker_before:
                     stage = STAGE_TEST
                     build_wall = now
                     stage_start = now
-                tracker.observe(
-                    stage,
-                    sampled_snapshot(child.pid, top_n),
-                    now - stage_start,
-                )
+                snapshot = sampled_snapshot(child.pid, top_n)
+                if not marker_before and marker.exists():
+                    # The build stage ended while ps ran, so this sample can
+                    # hold test-stage processes. Drop it and take one clean
+                    # sample in the stage the marker now names.
+                    now = time.monotonic() - start
+                    stage = STAGE_TEST
+                    build_wall = now
+                    stage_start = now
+                    snapshot = sampled_snapshot(child.pid, top_n)
+                tracker.observe(stage, snapshot, now - stage_start)
                 if child.poll() is not None:
                     break
                 time.sleep(interval_s)
@@ -412,10 +476,12 @@ def measure_stages(
                 child.wait()
             raise
         total_wall = time.monotonic() - start
-        return_code = child.wait()
+        return_code = normalize_return_code(child.wait())
+    test_started = build_wall is not None
     if build_wall is None:
         build_wall = total_wall
     stages: list[StageResult] = []
+    missing: list[str] = []
     build_peak = tracker.peak(STAGE_BUILD)
     if build_peak is not None and build_peak.total_kb > 0:
         stages.append(
@@ -426,6 +492,8 @@ def measure_stages(
                 wall_s=build_wall,
             )
         )
+    else:
+        missing.append(STAGE_BUILD)
     test_peak = tracker.peak(STAGE_TEST)
     if test_peak is not None and test_peak.total_kb > 0:
         stages.append(
@@ -436,9 +504,17 @@ def measure_stages(
                 wall_s=total_wall - build_wall,
             )
         )
-    if not stages:
-        raise MeasureError("no sample was taken")
-    return Measurement(stages=tuple(stages), start_load=start_load, exit_code=return_code)
+    else:
+        missing.append(STAGE_TEST)
+    if missing and return_code == EXIT_OK:
+        raise MeasureError(stage_not_measured_message(missing, test_started))
+    return Measurement(
+        stages=tuple(stages),
+        start_load=start_load,
+        exit_code=return_code,
+        missing_stages=tuple(missing),
+        test_started=test_started,
+    )
 
 
 def json_record(
@@ -477,6 +553,7 @@ def json_record_stages(measurement: Measurement, cap_mb: int) -> str:
     record = {
         "cap_mb": cap_mb,
         "exit_code": measurement.exit_code,
+        "missing_stages": list(measurement.missing_stages),
         "stages": [
             {
                 "cap_percent": round(
@@ -548,14 +625,14 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.top < 1:
         parser.error("--top must be at least 1")
-    if args.interval <= 0:
-        parser.error("--interval must be positive")
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        parser.error("--interval must be a finite positive number")
     return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    wrapper = DEFAULT_WRAPPER
+    wrapper = wrapper_path(os.environ)
     if not wrapper.is_file():
         print(
             f"measure_test_memory: {wrapper} is missing; refusing to measure "
@@ -574,19 +651,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     except MeasureError as exc:
         print(f"measure_test_memory: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    print(
-        "Command: "
-        f"{wrapper} sh -c '{shlex.join(build_stage_command(args.lib))} "
-        f"&& : > <marker> && exec {shlex.join(build_command(args.lib))}'"
-    )
-    print(f"Cap: {cap_mb} MB (HEAVY_LOCK_RSS_LIMIT_MB)")
-    print(f"Start load 1/5/15: {format_load(measurement.start_load)}")
-    print()
-    print(format_stage_table(measurement.stages, cap_mb))
-    print()
-    print(format_worst_case(measurement.stages, cap_mb))
-    if args.json:
-        print(json_record_stages(measurement, cap_mb))
+    if measurement.stages:
+        print(
+            "Command: "
+            f"{wrapper} sh -c '{shlex.join(build_stage_command(args.lib))} "
+            f"&& : > <marker> && exec {shlex.join(build_command(args.lib))}'"
+        )
+        print(f"Cap: {cap_mb} MB (HEAVY_LOCK_RSS_LIMIT_MB)")
+        print(f"Start load 1/5/15: {format_load(measurement.start_load)}")
+        print()
+        print(format_stage_table(measurement.stages, cap_mb))
+        print()
+        print(format_worst_case(measurement.stages, cap_mb))
+        if args.json:
+            print(json_record_stages(measurement, cap_mb))
+    if measurement.missing_stages:
+        print(
+            "measure_test_memory: "
+            + stage_not_measured_message(
+                measurement.missing_stages, measurement.test_started
+            ),
+            file=sys.stderr,
+        )
     if measurement.exit_code != EXIT_OK:
         print(
             "measure_test_memory: the measured command exited "
