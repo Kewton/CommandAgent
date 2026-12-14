@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-14
+
 ### Changed
 
 - Contributor tooling: unit tests under `src/` stage their fixture writes and
