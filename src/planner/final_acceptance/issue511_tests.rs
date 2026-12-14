@@ -679,8 +679,8 @@ exit 2
     #[cfg(unix)]
     fn regeneration_scenario(
         replies: Vec<Result<AssistantReply, String>>,
-    ) -> (tempfile::TempDir, Outcome) {
-        let dir = tempfile::tempdir().unwrap();
+    ) -> (impl Sized, tempfile::TempDir, Outcome) {
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         write_nextjs_workspace(dir.path());
         let config = config_for(dir.path(), PromptLayout::Stable);
         let mut client = Scripted::new(replies);
@@ -691,7 +691,7 @@ exit 2
             broken_report(2),
             &["src/app/page.tsx".to_string()],
         );
-        (dir, outcome)
+        (_sandbox, dir, outcome)
     }
 
     #[cfg(unix)]
@@ -705,7 +705,7 @@ exit 2
         // kills: final_acceptance.rs:700 -> Ok(false)
         // kills: final_acceptance.rs:821 - -> + / - -> / (error delta is before minus after)
         // kills: final_acceptance.rs:822 > -> == / > -> < (a positive delta is accepted)
-        let (dir, outcome) =
+        let (_sandbox, dir, outcome) =
             regeneration_scenario(vec![write_reply("src/app/page.tsx", GOOD_PAGE)]);
         assert!(outcome.accepted, "{:?}", outcome.report);
         assert!(outcome.report.compile_errors.is_empty());
@@ -727,7 +727,7 @@ exit 2
         // kills: final_acceptance.rs:821 - -> + / - -> / (unchanged count is not an improvement)
         // kills: final_acceptance.rs:822 > -> >= (a zero delta is rejected)
         let still_broken = "export default function Page(){\nBROKEN_SYNTAX // rewritten\n}\n";
-        let (dir, outcome) =
+        let (_sandbox, dir, outcome) =
             regeneration_scenario(vec![write_reply("src/app/page.tsx", still_broken)]);
         assert!(!outcome.accepted);
         assert_eq!(outcome.report.compile_errors.len(), 1);
@@ -748,7 +748,7 @@ exit 2
             "Write",
             json!({"path": "src/app/extra.ts", "content": "export const extra = 1;\n"}),
         ));
-        let (dir, outcome) = regeneration_scenario(vec![Ok(both)]);
+        let (_sandbox, dir, outcome) = regeneration_scenario(vec![Ok(both)]);
         assert!(!outcome.accepted, "{:?}", outcome.report);
         assert_eq!(page_text(dir.path()), BROKEN_PAGE);
         assert!(outcome.context.created_or_changed_paths.is_empty());

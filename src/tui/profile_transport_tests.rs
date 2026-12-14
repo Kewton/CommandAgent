@@ -306,6 +306,7 @@ exit 2\n"
         {
             return;
         }
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         // Target-anchored workspace: never under a read-restricted system prefix.
         let exe = std::env::current_exe().unwrap();
         let dir = tempfile::Builder::new()

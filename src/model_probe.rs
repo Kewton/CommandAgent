@@ -1538,7 +1538,7 @@ mod tests {
 
     #[test]
     fn scripted_probe_run_computes_metrics_card_and_cleans_scratch() {
-        let cwd = tempfile::tempdir().unwrap();
+        let (_sandbox, cwd) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let output = tempfile::tempdir().unwrap();
         let cwd_arg = cwd.path().to_string_lossy().into_owned();
         let mut config = Config::from_cli(Cli::parse_from([

@@ -62,7 +62,7 @@ mod cases {
     }
 
     fn synthesize_case(goal: &str, pipeline: &str) -> SynthesizedCase {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         workspace(root.path(), pipeline);
         let config = config(root.path(), "data", "fix", goal);
         let plan = crate::planner::intent::explicit_fix_plan(goal, "data", "default");

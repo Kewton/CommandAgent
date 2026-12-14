@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn empty_verify_scaffold_config_synthesizes_profile_file_checks() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         write_scaffold(dir.path());
         let step = PlanStep {
             id: "scaffold-config".to_string(),

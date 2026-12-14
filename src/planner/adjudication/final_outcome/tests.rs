@@ -198,7 +198,7 @@ fn recorded_cli_q_run_maps_failed_report_to_incomplete() {
 
 #[test]
 fn plan_run_external_contract_failure_reports_incomplete_status() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let contract = dir.path().join("contract.json");
     std::fs::write(&contract, r#"{"verify_commands": ["false"]}"#).unwrap();
     let mut cfg = config(dir.path(), "generic");

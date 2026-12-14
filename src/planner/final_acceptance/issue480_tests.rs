@@ -58,7 +58,7 @@ fn issue480_ordered_missing_unicode_long_source_and_checked_path_reach_prompts()
     ))
     .unwrap();
     for case in cases {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let path = case["path"].as_str().unwrap();
         let length = case["prefix_chars"].as_u64().unwrap() as usize;
         let mut command = command().replace("src/app/page.tsx", path);
@@ -147,7 +147,7 @@ fn issue480_unknown_printed_swallowed_import_and_test_failures_keep_generic_guid
     ))
     .unwrap();
     for case in cases {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let source = case["source"].as_str().unwrap();
         let command = format!(
             "node -e \"{}\"",
@@ -202,7 +202,7 @@ fn issue480_unknown_printed_swallowed_import_and_test_failures_keep_generic_guid
 
 #[test]
 fn issue480_single_node_print_requires_observed_closed_predicate_failure() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let command = r#"node -p 'String(require("fs").readFileSync("src/app/page.tsx")).includes("data-anvil-state") ? true : process.exit(1)'"#;
     let (config, plan) = setup(root.path(), command);
     assert!(raw(root.path(), command).success());

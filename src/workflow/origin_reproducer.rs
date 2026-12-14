@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn production_prevalidation_executes_and_records_the_bound_pipeline_r() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::create_dir_all(root.path().join("pipeline")).unwrap();
         std::fs::write(
             root.path().join("pipeline/main.py"),

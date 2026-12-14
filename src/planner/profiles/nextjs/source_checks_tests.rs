@@ -561,6 +561,7 @@ fn issue881_the_rust_judgement_matches_the_table() {
 
 #[test]
 fn issue881_the_rust_judgement_is_the_former_node_check_or_stricter() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     if !node_available() {
         eprintln!("SKIPPED: node is not available, so the former `node -p` table was not compared");
         return;

@@ -10,6 +10,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Tests: the remaining lib tests across the planner, workflow, TUI,
+  headless_summary and model_probe modules now take the `SandboxTestState`
+  guard (through their shared fixtures or a line-neutral guard and temp dir),
+  and the ignored tests that reach the sandbox state carry the guard too, so
+  the #1047 detector records no unguarded read outside its own negative-control
+  tests; test bodies and assertions are unchanged and the stage 2 `ENFORCE`
+  flag stays off. (#1047, stage 2 PR c)
 - Tests: the isolation ratchet's R3 detector now catches an exec mode held in
   a test-code `const`/`static` and a `stage(path, None, <exec mode>)` chmod
   paired with an in-process write to the same path, and the one existing test
@@ -73,6 +80,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Tests: the LM Studio review-stream fake makes accepted sockets blocking and no longer counts a bare connection with no request bytes as a POST, so `a_stream_enabled_run_still_sends_one_non_streaming_review_post` no longer flakes under heavy parallel load; product behavior is unchanged. (#1392)
 - Bash path confinement: a command line that ends inside an unclosed `${` no
   longer panics the path tokenizer; the trailing `${` is read as a dynamic,
   non-simple expansion exactly as `${}` is, so an unclosed expansion never

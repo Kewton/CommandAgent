@@ -1297,6 +1297,7 @@ mod tests {
     /// secret's mark would all be gone.
     #[test]
     fn no_contract_comes_out_of_a_run_that_may_recover_by_itself() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let declaration = set(vec![one_target("s", "t")]);
         let tools = [facts("t", "out/a", &[])];
         let recovering = StageRunFacts {
