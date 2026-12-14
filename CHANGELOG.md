@@ -32,6 +32,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer records unguarded reads of the process-wide sandbox state from these
   modules; test bodies and assertions are unchanged and the stage 2 `ENFORCE`
   flag stays off. (#1047, stage 2 PR a)
+- Tests: the H6 weaknesses from #976 are observed at their boundaries now. The REPL's one
+  `begin_command` call is read from code alone, with comments and string literals removed, and
+  still held inside the loop after the empty-line block and before the dispatch; auto recovery's
+  decision not to run a refused command again goes through `drive` and records
+  `recovery_plan_auto_run_stopped` / `not_recoverable`, no start, no send and no completion, with
+  a no-refusal control that does start one; the final-repair marker's request line, headers and
+  body are held, marked and plain, with and without a wallet, to a recorded plain golden byte for
+  byte. For C4 the existing "G5 answers before the plan" test is kept unchanged and a second one
+  holds G5 before the stages a profile declares; a third binds a run the admission built, sealed
+  every declared target through its own ledger, and shows G5 answering before the sealed set at
+  the final gate. The session funnel is also observed at `StageScope::All`: an unsealed run is
+  refused, a sealed run passes, and the same sealed run with a wallet refusal answers G5's
+  `CommandRefusal` first; the `Touched` case is kept. The stage module's test-only seal helper is
+  the only change under `src/planner/structured_stages/`; product behavior is unchanged. (#1061)
 - Contributor tooling: the remaining test fixture copies of data, settings and
   golden files (the 12 files named in #1380) also go through the shared
   separate-process `copy_via_stage` helper now, so the isolation guardrail's R3
