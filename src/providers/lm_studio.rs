@@ -4070,8 +4070,12 @@ mod run_budget_tests {
         }
 
         /// What leaves: one final-repair session's requests, with its marker and without, under a
-        /// wallet and with none.
-        fn requests(world: &World, budgeted: bool, marked: bool) -> Vec<(Vec<String>, String)> {
+        /// wallet and with none. The request line comes with them, so the whole request is held.
+        fn requests(
+            world: &World,
+            budgeted: bool,
+            marked: bool,
+        ) -> Vec<(String, Vec<String>, String)> {
             let _ = std::fs::remove_file(world.workspace.join("target.txt"));
             let fake = Fake::spawn(vec![write("target.txt", "done\n")]);
             let config = config_of(world, &fake.url(), budgeted, 4);
@@ -4087,22 +4091,56 @@ mod run_budget_tests {
             received
                 .iter()
                 .map(|request: &Received| {
+                    let line = request.head.lines().next().unwrap_or_default().to_string();
                     let headers = request.headers().into_iter().map(str::to_string).collect();
-                    (headers, String::from_utf8_lossy(&request.body).into_owned())
+                    (
+                        line,
+                        headers,
+                        String::from_utf8_lossy(&request.body).into_owned(),
+                    )
                 })
                 .collect()
         }
 
-        /// A marker changes no byte that leaves, with a wallet or without one. What a send is for
-        /// is the ledger's record, not the wire's.
+        /// The plain request of one final-repair session, recorded once from this build's plain
+        /// path (the fallback the Issue allows: the bytes before the marker's commit, 6de51f83,
+        /// cannot be run from here, and that commit put the marker in the ledger's record only).
+        /// The session names its workspace, which is a fresh temporary directory each run, so that
+        /// one value is written as `{WORKSPACE}` and put back before the comparison, and the
+        /// length is derived from it for the same reason. Every other byte is fixed: a marker byte
+        /// added to the request, with a wallet or without one, no longer matches this.
+        const PLAIN_REQUEST_LINE: &str = "post /v1/chat/completions http/1.1";
+        const PLAIN_HEADERS: [&str; 3] = [
+            "accept: */*",
+            "content-length: {LENGTH}",
+            "content-type: application/json",
+        ];
+        const PLAIN_BODY: &str = r#"{"max_tokens":50,"messages":[{"content":"You are commandagent, a local coding agent. Work only inside workspace `{WORKSPACE}`.\nUse tools for file changes, repository facts, file inspection, build/test checks, and any action that changes the workspace.\nDo not end with planned future work. Do not claim files, tests, or builds succeeded unless you observed them with tools.\nUse workspace-relative paths only, and do not read or write outside the workspace.\nDo not claim completion until requested files and evidence are present.","role":"system"},{"content":"Repair final acceptance.\n\nRequired final artifacts:\n- target.txt","role":"user"}],"model":"m-1","provider":{"allow_fallbacks":false,"only":["u"]},"reasoning_effort":"low","tools":[{"function":{"description":"Run a local build/test/read-only shell command in the workspace. Under an explicit --allow policy, bash:verify never permits mutation; use Write or Edit instead, and Write creates parent directories automatically.","name":"Bash","parameters":{"properties":{"command":{"type":"string"}},"required":["command"],"type":"object"}},"type":"function"},{"function":{"description":"Read a workspace-relative file path.","name":"Read","parameters":{"properties":{"end_line":{"type":"integer"},"path":{"type":"string"},"start_line":{"type":"integer"}},"required":["path"],"type":"object"}},"type":"function"},{"function":{"description":"Write a workspace-relative file path. Parent directories are created automatically.","name":"Write","parameters":{"properties":{"content":{"type":"string"},"path":{"type":"string"}},"required":["path","content"],"type":"object"}},"type":"function"},{"function":{"description":"Replace an exact string in a workspace-relative file path.","name":"Edit","parameters":{"properties":{"new_string":{"type":"string"},"old_string":{"type":"string"},"path":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"],"type":"object"}},"type":"function"},{"function":{"description":"List files matching a workspace-relative glob pattern.","name":"Glob","parameters":{"properties":{"pattern":{"type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"},{"function":{"description":"Search text in workspace files.","name":"Grep","parameters":{"properties":{"case_sensitive":{"type":"boolean"},"glob":{"type":"string"},"pattern":{"type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"}]}"#;
+
+        fn plain_golden(world: &World) -> (String, Vec<String>, String) {
+            let body = PLAIN_BODY.replace("{WORKSPACE}", world.workspace.to_str().unwrap());
+            let headers = PLAIN_HEADERS
+                .iter()
+                .map(|header| header.replace("{LENGTH}", &body.len().to_string()))
+                .collect();
+            (PLAIN_REQUEST_LINE.to_string(), headers, body)
+        }
+
+        /// A marker changes no byte that leaves, with a wallet or without one: marked and plain
+        /// are both the recorded plain request, byte for byte. What a send is for is the ledger's
+        /// record, not the wire's.
         #[test]
         fn a_marker_changes_no_byte_that_leaves() {
             let world = World::with(roomy);
+            let golden = plain_golden(&world);
             for budgeted in [false, true] {
-                let marked = requests(&world, budgeted, true);
-                let plain = requests(&world, budgeted, false);
-                assert_eq!(marked.len(), 1);
-                assert_eq!(marked, plain, "budgeted: {budgeted}");
+                for (what, request) in [
+                    ("marked", requests(&world, budgeted, true)),
+                    ("plain", requests(&world, budgeted, false)),
+                ] {
+                    assert_eq!(request.len(), 1, "{what}");
+                    assert_eq!(request[0], golden, "{what}, budgeted: {budgeted}");
+                }
             }
             assert_eq!(
                 attempts(&world),
