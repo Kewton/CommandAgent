@@ -127,7 +127,7 @@ fn issue465_runner_handoff_rejects_deleted_replaced_and_foreign_attempt_records(
                 std::fs::write(&path, value.to_string()).unwrap();
             }
             "foreign" => {
-                std::fs::copy(other.workspace_root.join(RECORD), &path).unwrap();
+                crate::exec_fixture_copy::copy_via_stage(&other.workspace_root.join(RECORD), &path);
             }
             "both-records-deleted" => {
                 std::fs::remove_file(
@@ -180,7 +180,7 @@ fn issue465_captured_continuation_retains_original_obligation_with_new_attempt()
     ] {
         let destination = next_root.path().join(path);
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        std::fs::copy(config.workspace_root.join(path), destination).unwrap();
+        crate::exec_fixture_copy::copy_via_stage(&config.workspace_root.join(path), &destination);
     }
     let mut next = config.clone();
     next.workspace_root = next_root.path().to_path_buf();

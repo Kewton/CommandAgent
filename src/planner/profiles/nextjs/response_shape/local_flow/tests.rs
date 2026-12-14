@@ -30,7 +30,7 @@ fn copy(from: &Path, to: &Path) {
         if item.file_type().unwrap().is_dir() {
             copy(&item.path(), &to.join(item.file_name()));
         } else {
-            std::fs::copy(item.path(), to.join(item.file_name())).unwrap();
+            crate::exec_fixture_copy::copy_via_stage(&item.path(), &to.join(item.file_name()));
         }
     }
 }

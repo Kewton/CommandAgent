@@ -15,7 +15,10 @@ fn copy_run1_fixture(root: &Path) {
     ] {
         let target = root.join(relative);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::copy(Path::new(RUN1_FIXTURE_ROOT).join(relative), target).unwrap();
+        crate::exec_fixture_copy::copy_via_stage(
+            &Path::new(RUN1_FIXTURE_ROOT).join(relative),
+            &target,
+        );
     }
 }
 
