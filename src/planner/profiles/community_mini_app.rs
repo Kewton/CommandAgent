@@ -1081,7 +1081,11 @@ mod tests {
         ] {
             let destination = root.join(relative);
             std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-            std::fs::copy(sealed_l3_base.join(relative), destination).unwrap();
+            crate::exec_fixture::stage(
+                &destination,
+                Some(&std::fs::read_to_string(sealed_l3_base.join(relative)).unwrap()),
+                "644",
+            );
         }
     }
 

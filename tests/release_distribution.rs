@@ -5,6 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const VERSION: &str = "1.2.3";
 const TARGET: &str = "x86_64-apple-darwin";
 
@@ -32,12 +35,10 @@ impl InstallFixture {
         fs::create_dir_all(&assets).unwrap();
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&temp_root).unwrap();
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"),
+        exec_fixture::copy(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"),
             &script,
-        )
-        .unwrap();
-
+        );
         write_executable(
             &fake_bin.join("uname"),
             r#"#!/bin/sh
@@ -161,10 +162,7 @@ esac
 }
 
 fn write_executable(path: &Path, contents: &str) {
-    fs::write(path, contents).unwrap();
-    let mut permissions = fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions).unwrap();
+    exec_fixture::stage(path, Some(contents), "755");
 }
 
 fn sha256(path: &Path) -> String {

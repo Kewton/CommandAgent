@@ -141,7 +141,11 @@ fn setup_with(customize: impl FnOnce(&Config)) -> (tempfile::TempDir, Config) {
     ] {
         let dest = root.path().join(path);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-        std::fs::copy(Path::new(FIXTURE).join("original").join(path), dest).unwrap();
+        crate::exec_fixture::stage(
+            &dest,
+            Some(&std::fs::read_to_string(Path::new(FIXTURE).join("original").join(path)).unwrap()),
+            "644",
+        );
     }
     let mut config =
         Config::from_cli(crate::cli::Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();

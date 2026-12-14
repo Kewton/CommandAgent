@@ -9,11 +9,10 @@ fn install_issue448_mock_npm_transport(root: &Path, frozen_build_transport: &Pat
     let bin = root.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
     let transport = bin.join("npm-build-transport");
-    std::fs::copy(frozen_build_transport, &transport).unwrap();
+    crate::exec_fixture_copy::copy_via_stage(frozen_build_transport, &transport);
     issue448_set_executable(&transport);
     let npm = bin.join("npm");
-    std::fs::write(&npm, issue448_mock_npm_script()).unwrap();
-    issue448_set_executable(&npm);
+    crate::exec_fixture::stage(&npm, Some(&issue448_mock_npm_script()), "755");
     let command_path = root.join(".anvil/evidence/browser-probe-command.json");
     if let Some(parent) = command_path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -35,7 +34,7 @@ fn install_issue448_mock_npm_transport(root: &Path, frozen_build_transport: &Pat
 }
 
 fn issue448_set_executable(path: &Path) {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::exec_fixture::stage(path, None, "755");
 }
 
 fn issue448_mock_npm_script() -> String {

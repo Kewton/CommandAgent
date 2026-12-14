@@ -30,6 +30,9 @@ use commandagent::tools::registry::ToolSpec;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const CORPUS: &str = "tests/corpus/apps/verify-command-admission";
 const CATEGORY: &str = "verify_command_shape";
 /// Set in the child copy of this binary; holds its pinned PATH directory.
@@ -233,10 +236,8 @@ fn case_plan(case: &Value, command: &str) -> StepPlan {
 
 #[cfg(unix)]
 fn executable(dir: &Path, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    exec_fixture::stage(&path, Some(&format!("#!/bin/sh\n{body}\n")), "755");
 }
 
 /// Links one system tool into the pinned PATH directory.

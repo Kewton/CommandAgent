@@ -8,6 +8,76 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-14
+
+### Changed
+
+- Contributor tooling: unit tests under `src/` stage their fixture writes and
+  copies through the same separate-process helper the integration tests use
+  (`tests/support/exec_fixture.rs`, declared under `cfg(test)` in `src/lib.rs`),
+  so no descriptor open for writing on a fixture lives in the test process and
+  an exec of it can no longer fail with `ETXTBSY`; the isolation guardrail's
+  R3 exec-mode and `fs::copy` limits for the 19 files only went down (all to 0,
+  the rows removed). Every test case, expectation, and exec mode is kept; the
+  copies of data, settings, and golden files are staged the same way. (#1045,
+  PR 2b-ii)
+- Contributor tooling: the planner unit tests named in PR 2b-iii (recovery,
+  profile, acceptance, supply and runner) now write executables and copy
+  fixtures through the shared helper that stages in a separate process, so no
+  descriptor open for writing on the file can reach a forked child and an exec
+  of the same file can no longer fail with `ETXTBSY`; every fixture and
+  assertion is kept, and the isolation guardrail's per-file limits for these
+  files only went down (to 0, rows removed). (#1045, PR 2b-iii)
+- Recovery: the treatment/observation workspace copy (`copy_source_tree`) and
+  the promotion/restore copy into the live workspace (`sync_source_tree`) copy
+  an executable file in a `/bin/cp` process of its own, now started through the
+  shared bounded child-process runner (a fixed 120-second bound, the child
+  environment allowlist and session apply, and the TUI status shows the command
+  while it runs), so no descriptor open for writing on the copy lives in the
+  commandagent process, where a child forked in that window could carry it to
+  an exec of the copy and fail with `ETXTBSY`. A host without `/bin/cp`
+  (`NotFound`) falls back to `fs::copy`; a non-zero status, a timeout, or any
+  other start error still fails. `capture` is unchanged: its boundary snapshot
+  is never exec'd in place. Content, mode, error context, and the existing
+  assertions are kept; tests hold the copy to leaving no writing descriptor in
+  this process and to the `NotFound`-only fallback. (#1045, PR 2a)
+- Contributor tooling: the tests that wrote an executable or copied a fixture
+  with `std::fs::copy` stage it through the shared
+  `tests/support/exec_fixture.rs` helpers (`stage`, `copy`) instead, so no
+  descriptor open for writing on a fixture lives in this process where a fork
+  could carry it to an exec and fail with `ETXTBSY`; `stage` also tolerates a
+  child that stops reading stdin, passes `--` to `chmod`, and its failure message
+  is asserted. The Recovery executable copy refuses an existing directory
+  destination and falls back to `fs::copy` only when `/bin/cp` is missing (tests
+  fix the `PermissionDenied` and timeout paths). The isolation guard's R3 limits
+  for the changed files are lowered; `tests/issue459_recovery.rs` and
+  `tests/support/issue459_replay.rs` keep theirs because a hash-bound corpus
+  input covers them. (#1045, PR 2b-i)
+- Contributor tooling: the remaining tests that wrote an executable with
+  `std::fs::write` plus `set_permissions`, or copied a fixture tree with
+  `std::fs::copy`, stage it through the shared separate-process helpers, so no
+  descriptor open for writing on a fixture lives in this process where a fork
+  could carry it to an exec and fail with `ETXTBSY`; every fixture, mode, and
+  assertion is kept, and the isolation guard's R3 limits for the seven changed
+  files are gone (all to 0, the rows removed). (#1045, PR 2c)
+- Contributor tooling: the last tests that wrote an executable with
+  `std::fs::write` plus `set_permissions`, or copied an executable fixture with
+  `std::fs::copy`, stage it through the shared separate-process helpers, so no
+  descriptor open for writing on a fixture lives in this process where a fork
+  could carry it to an exec and fail with `ETXTBSY`; every fixture, mode, and
+  assertion is kept, and the isolation guard's R3 limits for the eight changed
+  files only went down (nine rows to 0, removed; the data copy in
+  `issue458_safety_tests.rs` keeps its `fs::copy` row). (#1045, PR 2d)
+
+### Fixed
+
+- A verify-step `Bash` refusal no longer calls `2>&1`, `2>/dev/null`, a pure
+  input redirect or a here-string a file-writing redirect; a file-writing
+  redirect or heredoc keeps the Write-tool guidance, every accept/refuse
+  decision is unchanged from 0.1.15, and the duplicated python-fixture clause
+  is gone. (#1346)
+- Bash path confinement no longer reads the `//host` authority of an allowlisted non-file URL scheme (`http:`, `https:`, `ftp:`, `ws:`, `wss:`, ASCII case-insensitive) as an absolute filesystem path, while `file:` URLs, empty hosts, a scheme preceded by an identifier character, and every other path on the same line keep rejecting. (#1310)
+
 ## [0.1.15] - 2026-12-12
 
 ### Changed

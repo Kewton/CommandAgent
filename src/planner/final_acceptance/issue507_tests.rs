@@ -45,10 +45,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path, text: &str) {
-        std::fs::write(path, text).unwrap();
-        let mut permissions = std::fs::metadata(path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(path, permissions).unwrap();
+        crate::exec_fixture::stage(path, Some(text), "755");
     }
 
     #[cfg(unix)]

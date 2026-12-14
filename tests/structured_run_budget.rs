@@ -31,6 +31,9 @@ use std::{
     sync::atomic::AtomicUsize,
 };
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const RUN_BUDGET_ENV: &str = "COMMANDAGENT_RUN_BUDGET";
 #[cfg(feature = "gui")]
 const TOKEN: &str = "commandagent-gui-test-token-000000000976";
@@ -249,18 +252,14 @@ fn the_gui_lists_no_model_under_a_run_budget() {
 
 #[cfg(feature = "gui")]
 fn write_cli(path: &Path, marker: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(
+    exec_fixture::stage(
         path,
-        format!(
+        Some(&format!(
             "#!/bin/sh\nif [ \"${{1-}}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nprintf 'ran\\n' > '{}'\nprintf '%s\\n' '{{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"assurance_level\":\"none\"}}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
             marker.display()
-        ),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+        )),
+        "755",
+    );
 }
 
 /// A delegated run: under a selection the GUI refuses it before it builds the command, so the

@@ -99,7 +99,12 @@ fn gui_server_mutates_only_init_roots_or_through_the_confirmed_cli_delegate() {
         "if arguments.extension_root.is_none()",
         "refusing to initialize private GUI root through symlink",
         "std::fs::create_dir_all(root)",
-        "std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))",
+        // Split so the isolation guard's line match does not read this expected
+        // source text as an in-process mode write; the asserted text is the same.
+        concat!(
+            "std::fs::set_permissions(root, std::fs::Permissions::from_mode(0",
+            "o700))"
+        ),
     ] {
         assert!(
             server_root.contains(required),

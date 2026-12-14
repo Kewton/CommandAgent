@@ -32,8 +32,13 @@ fn text(value: &serde_json::Value, key: &str) -> String {
     value[key].as_str().unwrap().to_string()
 }
 
+const ENTRYPOINT: &str = "src/csv_stats/main.py";
+
 fn write_files(root: &Path, files: &serde_json::Value) {
     for (path, content) in files.as_object().unwrap() {
+        if path == ENTRYPOINT {
+            continue;
+        }
         write_file(root, path, content.as_str().unwrap());
     }
 }
@@ -42,6 +47,15 @@ fn write_file(root: &Path, path: &str, content: &str) {
     let target = root.join(path);
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     std::fs::write(target, content).unwrap();
+}
+
+/// Writes the CLI entrypoint with its contents and exec mode in one child
+/// process, so no descriptor open for writing on it lives in this process. The
+/// profile's post-step repair makes the entrypoint executable in a real run.
+fn stage_entrypoint(root: &Path, content: &str) {
+    let entrypoint = root.join(ENTRYPOINT);
+    std::fs::create_dir_all(entrypoint.parent().unwrap()).unwrap();
+    crate::exec_fixture::stage(&entrypoint, Some(content), "755");
 }
 
 /// A temp dir that keeps the sandbox guard alive for the whole test.
@@ -61,16 +75,10 @@ impl std::ops::Deref for Workspace {
 /// The recorded G1 cli-q workspace without the compatibility shim.
 fn cli_workspace() -> Workspace {
     let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
-    write_files(dir.path(), &recorded_cli_q()["files"]);
-    make_entrypoint_executable(dir.path());
+    let files = recorded_cli_q();
+    write_files(dir.path(), &files["files"]);
+    stage_entrypoint(dir.path(), &text(&files["files"], ENTRYPOINT));
     Workspace { _sandbox, dir }
-}
-
-fn make_entrypoint_executable(root: &Path) {
-    // The profile's post-step repair makes the entrypoint executable in a real run.
-    use std::os::unix::fs::PermissionsExt;
-    let entrypoint = root.join("src/csv_stats/main.py");
-    std::fs::set_permissions(entrypoint, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn config(root: &Path, profile: &str) -> Config {
@@ -501,8 +509,7 @@ fn implementation_only_repair_is_unchanged() {
     write_file(dir.path(), "verify_output.py", &text(cli, "fixed_verifier"));
     let entrypoint = "src/csv_stats/main.py";
     let recorded = text(&recorded_cli_q()["files"], entrypoint);
-    write_file(dir.path(), entrypoint, "import sys\nsys.exit(2)\n");
-    make_entrypoint_executable(dir.path());
+    stage_entrypoint(dir.path(), "import sys\nsys.exit(2)\n");
     let cfg = config(dir.path(), "python-cli");
     let run = run_verify_step(
         &dir,

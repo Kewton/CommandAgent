@@ -7,6 +7,10 @@ use commandagent::tools::registry::{
 use commandagent::tools::workspace_policy::WorkspacePolicy;
 use serde_json::json;
 
+#[cfg(unix)]
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const MISSING: &str = "read_path_missing";
 
 fn context(root: &Path) -> ToolContext {
@@ -367,14 +371,13 @@ fn missing_through_symlinks_is_excluded_including_absolute_normalization() {
 #[cfg(unix)]
 #[test]
 fn actual_permission_denial_is_not_ordinary_missing() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let private = root.path().join("private");
     std::fs::create_dir(&private).unwrap();
-    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+    exec_fixture::stage(&private, None, "000");
     let probe = std::fs::symlink_metadata(private.join("missing"));
     let result = read_error(&context(root.path()), "private/missing");
-    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+    exec_fixture::stage(&private, None, "700");
     assert_eq!(
         probe.as_ref().err().map(|e| e.kind()),
         Some(std::io::ErrorKind::PermissionDenied),

@@ -14,7 +14,6 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,6 +23,9 @@ use serde::Deserialize;
 use commandagent::tools::allow_policy::bash_verify_command_is_auto_approvable;
 use commandagent::tools::bash::path_confinement_rejection;
 use commandagent::tools::sensitive_path::command_references_secret;
+
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
 
 /// The operation the fail-closed rejection carries. The unit tests in
 /// `bash_write_guard.rs` and `quoted_expansion.rs` pin the same literal.
@@ -602,8 +604,7 @@ fn quoted_expansion_representative_forms_match_shell_execution() {
     let mark_dir = dir.path().join("bin");
     std::fs::create_dir_all(&mark_dir).unwrap();
     let mark = mark_dir.join("mark");
-    std::fs::write(&mark, "#!/bin/sh\nprintf 'H585_EXEC\\n' >&2\n").unwrap();
-    std::fs::set_permissions(&mark, std::fs::Permissions::from_mode(0o755)).unwrap();
+    exec_fixture::stage(&mark, Some("#!/bin/sh\nprintf 'H585_EXEC\\n' >&2\n"), "755");
     let cwd = dir.path().join("cwd");
     std::fs::create_dir_all(&cwd).unwrap();
     let restricted_path = format!("{}:/usr/bin:/bin", mark_dir.display());

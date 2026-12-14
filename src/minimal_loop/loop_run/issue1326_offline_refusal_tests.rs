@@ -373,9 +373,10 @@ mod issue1326 {
         cfg.max_iterations = 8;
 
         let mut fake = Fake::new(vec![
-            // A URL is read as an absolute path by the pre-check: path refusal.
+            // An absolute path outside the workspace and a network command:
+            // the path refusal answers first (Issue #1310).
             Ok(bash_reply(&format!(
-                "curl -s https://example.com && touch {path_marker}"
+                "curl -s -o /issue1326-outside/x https://example.com && touch {path_marker}"
             ))),
             // No scheme: the path check passes, the tool sees the offline block.
             Ok(bash_reply(&format!(

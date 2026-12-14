@@ -3610,8 +3610,6 @@ module.exports = {
     #[test]
     #[cfg(unix)]
     fn setup_interaction_probe_provisions_managed_dir_and_is_idempotent() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("workspace");
         let home = dir.path().join("home");
@@ -3622,10 +3620,8 @@ module.exports = {
         let capture = dir.path().join("commands.log");
 
         let fake_npm = dir.path().join("fake-npm.sh");
-        std::fs::write(
-            &fake_npm,
-            format!(
-                r#"#!/bin/sh
+        let npm_script = format!(
+            r#"#!/bin/sh
 echo "npm|$(pwd)|$*" >> "{capture}"
 if [ "$1" = "install" ] && [ "$2" = "playwright" ]; then
   mkdir -p node_modules/playwright
@@ -3639,15 +3635,12 @@ if [ "$1" = "root" ] && [ "$2" = "-g" ]; then
 fi
 exit 2
 "#,
-                capture = capture.display(),
-            ),
-        )
-        .unwrap();
+            capture = capture.display(),
+        );
+        crate::exec_fixture::stage(&fake_npm, Some(&npm_script), "755");
         let fake_npx = dir.path().join("fake-npx.sh");
-        std::fs::write(
-            &fake_npx,
-            format!(
-                r#"#!/bin/sh
+        let npx_script = format!(
+            r#"#!/bin/sh
 echo "npx|$(pwd)|$*" >> "{capture}"
 if [ "$1" = "playwright" ] && [ "$2" = "install" ] && [ "$3" = "chromium" ]; then
   printf 'chromium\n' > chromium-installed
@@ -3655,15 +3648,12 @@ if [ "$1" = "playwright" ] && [ "$2" = "install" ] && [ "$3" = "chromium" ]; the
 fi
 exit 2
 "#,
-                capture = capture.display(),
-            ),
-        )
-        .unwrap();
+            capture = capture.display(),
+        );
+        crate::exec_fixture::stage(&fake_npx, Some(&npx_script), "755");
         let fake_node = dir.path().join("fake-node.sh");
-        std::fs::write(
-            &fake_node,
-            format!(
-                r#"#!/bin/sh
+        let node_script = format!(
+            r#"#!/bin/sh
 echo "node|$(pwd)|NODE_PATH=${{NODE_PATH}}|$*" >> "{capture}"
 if [ "$1" = "-e" ] && [ -f "${{NODE_PATH}}/playwright/index.js" ]; then
   echo '{{"path":"'{managed}'/playwright/index.js","version":"29.1.0"}}'
@@ -3671,16 +3661,10 @@ if [ "$1" = "-e" ] && [ -f "${{NODE_PATH}}/playwright/index.js" ]; then
 fi
 exit 1
 "#,
-                capture = capture.display(),
-                managed = managed_node_modules.display(),
-            ),
-        )
-        .unwrap();
-        for path in [&fake_npm, &fake_npx, &fake_node] {
-            let mut permissions = std::fs::metadata(path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(path, permissions).unwrap();
-        }
+            capture = capture.display(),
+            managed = managed_node_modules.display(),
+        );
+        crate::exec_fixture::stage(&fake_node, Some(&node_script), "755");
 
         let mut progress = Vec::new();
         let report = setup_interaction_probe_with_programs(
@@ -3796,13 +3780,12 @@ exit 1
     #[test]
     #[cfg(unix)]
     fn script_exit_failure_merges_stdout_json_error_and_stderr_tail() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_node = dir.path().join("fake-node.sh");
-        std::fs::write(
+        crate::exec_fixture::stage(
             &fake_node,
-            r#"#!/bin/sh
+            Some(
+                r#"#!/bin/sh
 echo '{"stage":"resolving"}' >&2
 echo '{"stage":"launching"}' >&2
 echo '{"stage":"navigating"}' >&2
@@ -3810,11 +3793,9 @@ for i in $(seq 1 25); do echo "stderr line $i" >&2; done
 printf '%s\n' '{"ok":false,"status":"failed","stage":"navigating","failure_kind":"probe_script_error","error":"page.goto: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:34001/","before_marker":"menu","after_marker":"menu","duration_ms":13}'
 exit 1
 "#,
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_node).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_node, permissions).unwrap();
+            ),
+            "755",
+        );
 
         write_test_availability_override(dir.path(), true);
         write_test_node_program_override(dir.path(), &fake_node);
@@ -3851,17 +3832,13 @@ exit 1
     #[test]
     #[cfg(unix)]
     fn resolved_node_path_is_reused_by_probe_child() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let tool_dir = dir.path().join("tools-node-path");
         std::fs::create_dir_all(&tool_dir).unwrap();
         let capture = dir.path().join("node-env.log");
         let fake_node = dir.path().join("fake-node.sh");
-        std::fs::write(
-            &fake_node,
-            format!(
-                r#"#!/bin/sh
+        let node_script = format!(
+            r#"#!/bin/sh
 echo "NODE_PATH=${{NODE_PATH}}" >> "{capture}"
 if [ "$1" = "-e" ]; then
   if [ "${{NODE_PATH}}" = "{tool_dir}" ]; then
@@ -3875,14 +3852,10 @@ cat > "$3" <<'JSON'
 JSON
 exit 0
 "#,
-                capture = capture.display(),
-                tool_dir = tool_dir.display(),
-            ),
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&fake_node).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_node, permissions).unwrap();
+            capture = capture.display(),
+            tool_dir = tool_dir.display(),
+        );
+        crate::exec_fixture::stage(&fake_node, Some(&node_script), "755");
 
         let availability = playwright_availability_from_programs(
             dir.path(),

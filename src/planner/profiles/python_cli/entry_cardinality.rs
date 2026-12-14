@@ -96,8 +96,6 @@ fn script_packages(root: &Path) -> Vec<(String, String)> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use crate::planner::profile::DomainProfile;
     use crate::planner::profiles::python_cli::PythonCliProfile;
 
@@ -105,8 +103,7 @@ mod tests {
         let dir = root.join("src").join(package);
         std::fs::create_dir_all(&dir).unwrap();
         let main = dir.join("main.py");
-        std::fs::write(&main, "print('ok')\n").unwrap();
-        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::exec_fixture::stage(&main, Some("print('ok')\n"), "755");
     }
 
     fn write_pyproject(root: &std::path::Path, name: &str, script_target: &str) {

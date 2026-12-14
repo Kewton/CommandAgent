@@ -281,7 +281,11 @@ mod tests {
         for relative in ["cli/main.py", "data/sample.txt"] {
             let target = dir.path().join(relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(Path::new(MEASURED_FIXTURE).join(relative), target).unwrap();
+            crate::exec_fixture::stage(
+                &target,
+                Some(&std::fs::read_to_string(Path::new(MEASURED_FIXTURE).join(relative)).unwrap()),
+                "644",
+            );
         }
         let normal_args = [
             "data/sample.txt".to_string(),

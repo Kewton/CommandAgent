@@ -26,6 +26,9 @@ use commandagent::tui::{InteractionUi, UiGuard};
 use serde_json::{Value, json};
 use sha2::Digest;
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 const CORPUS: &str = "tests/corpus/apps/artifact-contract-check";
 const DRAFT: &str = "contract-draft";
 const ENV_DRAFT: &str = "contract-env";
@@ -604,7 +607,7 @@ fn preflight_is_bound_to_the_selected_profile_and_pack() {
     // with no CLI choice) declares the adapter.
     let copy = tempfile::tempdir().unwrap();
     for file in ["eval.yaml", "pack.sha256"] {
-        std::fs::copy(fixture.pack.join(file), copy.path().join(file)).unwrap();
+        exec_fixture::copy(&fixture.pack.join(file), &copy.path().join(file));
     }
     let selection = PackSelection::install_at(copy.path(), &fixture.pack_hash);
     let error = preflight(&fixture.root, "generic").unwrap_err();
@@ -791,7 +794,7 @@ fn inherited_pack_members_that_are_special_or_oversized_are_refused() {
     for case in ["eval-fifo", "eval-oversize", "pin-symlink", "pin-fifo"] {
         let copy = tempfile::tempdir().unwrap();
         for file in ["eval.yaml", "pack.sha256"] {
-            std::fs::copy(fixture.pack.join(file), copy.path().join(file)).unwrap();
+            exec_fixture::copy(&fixture.pack.join(file), &copy.path().join(file));
         }
         let target = copy.path().join(if case.starts_with("eval") {
             "eval.yaml"
@@ -805,7 +808,7 @@ fn inherited_pack_members_that_are_special_or_oversized_are_refused() {
                     "{}-pin",
                     copy.path().file_name().unwrap().to_string_lossy()
                 ));
-                std::fs::copy(&target, &elsewhere).unwrap();
+                exec_fixture::copy(&target, &elsewhere);
                 std::fs::remove_file(&target).unwrap();
                 std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
             }

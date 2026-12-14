@@ -13,12 +13,6 @@ const ISSUE475_READY_RELATIVE: &str = ".anvil/evidence/browser-probe-mock-port.t
 #[cfg(unix)]
 const ISSUE475_HOOK_RELATIVE: &str = "node_modules/.issue475/transport-ready.cjs";
 
-#[cfg(unix)]
-fn issue475_set_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 /// Install the transport adapter into a disposable workspace before the Recovery
 /// snapshot: a workspace `npm` shim that keeps the original observer
 /// authoritative, the readiness hook, and the browser-probe command override.
@@ -27,8 +21,7 @@ fn install_issue475_observer_transport(root: &Path, logical_port: u16) {
     let bin = root.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).unwrap();
     let npm = bin.join("npm");
-    std::fs::write(&npm, issue475_mock_npm_script(logical_port)).unwrap();
-    issue475_set_executable(&npm);
+    crate::exec_fixture::stage(&npm, Some(&issue475_mock_npm_script(logical_port)), "755");
 
     let hook = root.join(ISSUE475_HOOK_RELATIVE);
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();

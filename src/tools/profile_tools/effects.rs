@@ -10728,11 +10728,10 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                     let tools = root.join("profile-tools");
                     std::fs::create_dir_all(&tools).unwrap();
                     for tool in [UPPER, LOWER] {
-                        std::fs::copy(
-                            self.descriptor_file(tool),
-                            tools.join(format!("{tool}.json")),
-                        )
-                        .unwrap();
+                        crate::exec_fixture_copy::copy_via_stage(
+                            &self.descriptor_file(tool),
+                            &tools.join(format!("{tool}.json")),
+                        );
                     }
                     root
                 }
@@ -11005,7 +11004,6 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                 /// The lower tool runs an executable of its own, whose bytes a test can change. A
                 /// script: a system may kill a copy of its own shell.
                 fn with_an_executable_of_its_own(&self) -> PathBuf {
-                    use std::os::unix::fs::PermissionsExt as _;
                     let directory = self.base.join("lower-tool-bin");
                     std::fs::create_dir_all(&directory).unwrap();
                     let executable = directory.join("run-the-script");
@@ -11013,8 +11011,7 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                     let written = self.base.join("run-the-script.written");
                     std::fs::write(&written, "#!/bin/sh\nexec /bin/sh \"$@\"\n").unwrap();
                     super::super::copy_a_program_elsewhere(&written, &executable);
-                    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
+                    crate::exec_fixture::stage(&executable, None, "755");
                     let pin = sha256(&std::fs::read(&executable).unwrap());
                     self.edit_descriptor(LOWER, |descriptor| {
                         descriptor["process"]["executable"] =
@@ -11918,7 +11915,7 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
             assert_eq!(bench.saved(), None, "{mode:o}");
         }
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&bench.tool_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        crate::exec_fixture::stage(&bench.tool_dir, None, "775");
         let error = bench.call().unwrap_err();
         assert_eq!(
             kind(&error),
@@ -11931,7 +11928,6 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
     /// The directory that holds the executable, too, right before the exec.
     #[test]
     fn an_executable_directory_someone_else_can_write_after_admission_never_starts() {
-        use std::os::unix::fs::PermissionsExt as _;
         let bench = bench_with(
             &good_script(),
             Options {
@@ -11940,7 +11936,7 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
             },
         );
         let directory = bench.workspace.parent().unwrap().join("executable");
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o775)).unwrap();
+        crate::exec_fixture::stage(&directory, None, "775");
         let error = bench.call().unwrap_err();
         assert_eq!(kind(&error), RefusalKind::EffectUnavailable, "{error:#}");
         assert_eq!(bench.starts(), 0);

@@ -4,7 +4,7 @@ mod tests {
     use super::super::*;
     use crate::planner::recovery_snapshot::{self, current_source_sha256};
     use serde_json::Value;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     include!("issue448_contract_tests/runtime_transport.rs");
 

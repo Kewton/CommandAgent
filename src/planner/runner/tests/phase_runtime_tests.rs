@@ -479,14 +479,8 @@ fn side_effect_expected_paths_are_sanitized_before_dependency_lifecycle_setup() 
     )
     .unwrap();
     let fake_npm = dir.path().join("fake-npm.sh");
-    std::fs::write(
-        &fake_npm,
-        "#!/bin/sh\nmkdir -p node_modules/next node_modules/react node_modules/react-dom\necho '{\"version\":\"14.2.0\"}' > node_modules/next/package.json\ntouch package-lock.json\nexit 0\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&fake_npm).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&fake_npm, permissions).unwrap();
+    let fake_npm_script = "#!/bin/sh\nmkdir -p node_modules/next node_modules/react node_modules/react-dom\necho '{\"version\":\"14.2.0\"}' > node_modules/next/package.json\ntouch package-lock.json\nexit 0\n";
+    crate::exec_fixture::stage(&fake_npm, Some(fake_npm_script), "755");
     let (dependency_report, build_lifecycles) =
         verify_setup_dependency_state_with_setup_observed_with_options(
             dir.path(),

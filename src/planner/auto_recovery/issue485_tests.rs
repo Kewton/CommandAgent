@@ -4,7 +4,7 @@ mod tests {
     use crate::minimal_loop::evidence::RuntimeAcceptanceReport;
     use crate::planner::recovery_snapshot::current_source_sha256;
     use serde_json::Value;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     const FIXTURE: &str = "tests/corpus/apps/issue485-scaffold-completion";
     const PAGE: &str = "src/app/page.tsx";
@@ -161,12 +161,12 @@ mod tests {
             }
         }
         let npm = modules.join(".bin/npm");
-        write(
-            &modules,
-            ".bin/npm",
-            std::fs::read(Path::new(FIXTURE).join("runtime.sh")).unwrap(),
+        std::fs::create_dir_all(modules.join(".bin")).unwrap();
+        crate::exec_fixture::stage(
+            &npm,
+            Some(&std::fs::read_to_string(Path::new(FIXTURE).join("runtime.sh")).unwrap()),
+            "755",
         );
-        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
         symlink("npm", modules.join(".bin/next")).unwrap();
     }
 

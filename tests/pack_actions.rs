@@ -2,6 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/exec_fixture.rs"]
+mod exec_fixture;
+
 fn repository_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -19,7 +22,7 @@ fn copy_pack(source: &Path, destination: &Path) {
     for name in ["assist.yaml", "eval.yaml"] {
         let source_file = source.join(name);
         if source_file.is_file() {
-            fs::copy(source_file, destination.join(name)).unwrap();
+            exec_fixture::copy(&source_file, &destination.join(name));
         }
     }
 }
@@ -79,12 +82,11 @@ fn co_located_profiles_and_packs_remain_independently_usable() {
     let extension = temp.path().join("extensions");
     let profile = extension.join("profiles/static-site");
     fs::create_dir_all(&profile).unwrap();
-    fs::copy(
-        repository_root()
+    exec_fixture::copy(
+        &repository_root()
             .join("tests/corpus/apps/issue117-draft-profile/extension-root/profiles/static-site/manifest.toml"),
-        profile.join("manifest.toml"),
-    )
-    .unwrap();
+        &profile.join("manifest.toml"),
+    );
     write_named_cli_pack(&extension.join("packs/my-cli-pack/1.0.0"), "my-cli-pack");
 
     let listed = commandagent(&[

@@ -654,12 +654,23 @@ mod tests {
         for relative in ["README.md", "cli/main.py"] {
             let target = dir.path().join(relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(Path::new(MEASURED_FIXTURE).join(relative), target).unwrap();
+            crate::exec_fixture::stage(
+                &target,
+                Some(&std::fs::read_to_string(Path::new(MEASURED_FIXTURE).join(relative)).unwrap()),
+                "644",
+            );
         }
         if include_sample {
             let target = dir.path().join("data/sample.txt");
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(Path::new(MEASURED_FIXTURE).join("data/sample.txt"), target).unwrap();
+            crate::exec_fixture::stage(
+                &target,
+                Some(
+                    &std::fs::read_to_string(Path::new(MEASURED_FIXTURE).join("data/sample.txt"))
+                        .unwrap(),
+                ),
+                "644",
+            );
         }
         dir
     }

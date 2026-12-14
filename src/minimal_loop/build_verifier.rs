@@ -1616,14 +1616,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn write_executable(path: &Path, contents: &str) {
-        std::fs::write(path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
-        }
+        crate::exec_fixture::stage(path, Some(contents), "755");
     }
 
     #[test]
@@ -2147,18 +2140,13 @@ Error:
         )
         .unwrap();
         let fake_npm = dir.path().join("fake-npm.sh");
-        std::fs::write(
+        crate::exec_fixture::stage(
             &fake_npm,
-            "#!/bin/sh\nmkdir -p node_modules/.bin node_modules/next\ncat > node_modules/next/package.json <<'EOF'\n{\"version\":\"14.2.0\"}\nEOF\ncat > node_modules/.bin/next <<'EOF'\n#!/bin/sh\nexit 0\nEOF\nchmod +x node_modules/.bin/next\ntouch package-lock.json\nexit 0\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&fake_npm).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_npm, perms).unwrap();
-        }
+            Some(
+                "#!/bin/sh\nmkdir -p node_modules/.bin node_modules/next\ncat > node_modules/next/package.json <<'EOF'\n{\"version\":\"14.2.0\"}\nEOF\ncat > node_modules/.bin/next <<'EOF'\n#!/bin/sh\nexit 0\nEOF\nchmod +x node_modules/.bin/next\ntouch package-lock.json\nexit 0\n",
+            ),
+            "755",
+        );
         let requirement = requirement_from_deferred(
             "node_modules/.bin/next build",
             Some("nextjs"),
@@ -2205,14 +2193,11 @@ Error:
         )
         .unwrap();
         let fake_npm = dir.path().join("fake-npm-fail.sh");
-        std::fs::write(&fake_npm, "#!/bin/sh\necho install failed >&2\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&fake_npm).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_npm, perms).unwrap();
-        }
+        crate::exec_fixture::stage(
+            &fake_npm,
+            Some("#!/bin/sh\necho install failed >&2\nexit 1\n"),
+            "755",
+        );
         let requirement = requirement_from_deferred(
             "npm run build",
             Some("nextjs"),

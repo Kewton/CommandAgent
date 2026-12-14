@@ -1806,14 +1806,7 @@ mod tests {
     use std::path::Path;
 
     fn write_executable(path: &Path, contents: &str) {
-        std::fs::write(path, contents).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(path, perms).unwrap();
-        }
+        crate::exec_fixture::stage(path, Some(contents), "755");
     }
 
     #[test]

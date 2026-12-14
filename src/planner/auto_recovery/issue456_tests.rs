@@ -68,7 +68,13 @@ mod tests {
         for path in [API, "src/lib/store.ts", "src/lib/types.ts", "package.json"] {
             let dest = root.join(path);
             std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
-            std::fs::copy(Path::new(FIXTURE).join("original").join(path), dest).unwrap();
+            crate::exec_fixture::stage(
+                &dest,
+                Some(
+                    &std::fs::read_to_string(Path::new(FIXTURE).join("original").join(path)).unwrap(),
+                ),
+                "644",
+            );
         }
         for path in ["src/app/page.tsx", "src/app/layout.tsx", "tsconfig.json"] {
             std::fs::write(root.join(path), "{}\n").unwrap();
