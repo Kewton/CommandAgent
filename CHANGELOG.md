@@ -24,6 +24,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   groups, and the long line in the English configuration guide is wrapped.
   (#1301)
 
+### Fixed
+
+- Bash path confinement: the embedded absolute-path scan advances past the character that ended a candidate by its UTF-8 length instead of one byte, so a no-break space (U+00A0), em space (U+2003), or ideographic space (U+3000) after an absolute path no longer panics; every path decision is unchanged. (#1386)
+
 ## [0.1.16] - 2026-12-14
 
 ### Changed
