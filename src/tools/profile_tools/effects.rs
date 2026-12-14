@@ -12,6 +12,8 @@
 use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -257,6 +259,10 @@ pub(crate) struct ProposalTool {
     /// The stage of the target this tool was admitted for, which a run's wallet counts its calls
     /// against (Issue #976).
     stage_name: OnceLock<String>,
+    /// Issue #1068: what the cleanup after a failed attempt answers in place of G4's save, when a
+    /// test makes one call's save fail. Nothing in a product build sets it.
+    #[cfg(test)]
+    cleanup: Mutex<Option<CleanupSeam>>,
 }
 
 impl fmt::Debug for ProposalTool {
@@ -333,6 +339,8 @@ impl ProposalTool {
             compatible: OnceLock::new(),
             stage: OnceLock::new(),
             stage_name: OnceLock::new(),
+            #[cfg(test)]
+            cleanup: Mutex::new(None),
         })
     }
 
@@ -857,8 +865,8 @@ impl ProposalTool {
         if let Err(error) = &outcome {
             // Past the intent the permit has answered already, and this is refused as stale.
             let failure = terminal_failure(error.kind, notes.secret_in_output);
-            let recorded = locked(&ledger)
-                .map(|mut held| held.record_failure(&ticket, AttemptFailure::Terminal(failure)));
+            let recorded =
+                self.save_attempt_failure(&ledger, &ticket, AttemptFailure::Terminal(failure));
             if let Some(unrecorded) =
                 unrecorded_cleanup(recorded, notes.secret_in_output, bind_refused)?
             {
@@ -866,6 +874,44 @@ impl ProposalTool {
             }
         }
         outcome
+    }
+
+    /// G4's answer to saving that a failed attempt ended. A test can make this one call's save
+    /// answer as a record it could not write (Issue #1068); a product build reaches the record,
+    /// with the same arguments as before.
+    fn save_attempt_failure(
+        &self,
+        ledger: &HeldLedger,
+        ticket: &AttemptTicket,
+        failure: AttemptFailure,
+    ) -> Result<Result<FailureDecision, LedgerRefusal>, ProfileToolRefusal> {
+        #[cfg(test)]
+        if let Some(seam) = self
+            .cleanup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return seam.save();
+        }
+        locked(ledger).map(|mut held| held.record_failure(ticket, failure))
+    }
+
+    /// Issue #1068: the cleanup after this tool's failed attempts answers as a save G4 could not
+    /// make, and counts each attempt that reached it. Only a test arms this.
+    #[cfg(test)]
+    pub(crate) fn fail_cleanup_for_test(&self) {
+        *self.cleanup.lock().unwrap_or_else(PoisonError::into_inner) = Some(CleanupSeam::default());
+    }
+
+    /// Issue #1068: how many failed attempts asked the seam `fail_cleanup_for_test` armed.
+    #[cfg(test)]
+    pub(crate) fn cleanups_reached_for_test(&self) -> usize {
+        self.cleanup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, CleanupSeam::reached)
     }
 
     /// R4-I/O: the attempt failed and G4 could not save that it ended, so the record may still
@@ -1350,6 +1396,28 @@ pub(crate) fn now_ms() -> u64 {
 /// words, and a word in a name could make this end look like something to retry.
 fn stage_ended(code: &str) -> ProfileToolRefusal {
     refusal(RefusalKind::StageRunEnded, code)
+}
+
+/// Issue #1068: one tool's cleanup seam. A test makes the save after a failed attempt answer as a
+/// record G4 could not write, and each attempt that reached it is counted. A product build has no
+/// value of this type.
+#[cfg(test)]
+#[derive(Default)]
+struct CleanupSeam {
+    reached: AtomicUsize,
+}
+
+#[cfg(test)]
+impl CleanupSeam {
+    /// The answer of a record that changed under the call, counted once.
+    fn save(&self) -> Result<Result<FailureDecision, LedgerRefusal>, ProfileToolRefusal> {
+        self.reached.fetch_add(1, Ordering::SeqCst);
+        Ok(Err(LedgerRefusal::Diverged))
+    }
+
+    fn reached(&self) -> usize {
+        self.reached.load(Ordering::SeqCst)
+    }
 }
 
 /// A secret's unsaved mark is the call's failure. After a bind the wallet refused, an unsaved
@@ -3607,8 +3675,8 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
             /// R4-I/O (B7, by its decision): after a refused bind, a record G4 could not save and
             /// a lock it lost go to the operator, and the call keeps its own refusal. After a
             /// bind that held they do not, and a secret's record failing is the call's, as it was.
-            /// A refused bind with an unsaved record cannot be made here: between `begin` and the
-            /// cleanup only the wallet's bind runs, and no seam reaches G4's file there.
+            /// A refused bind with an unsaved record is made through the caller's seam in the
+            /// tests below; this holds the decision alone.
             #[test]
             fn after_a_refused_bind_only_an_unsaved_record_is_told() {
                 use crate::planner::structured_stages::ledger::LedgerRefusal;
@@ -3648,6 +3716,77 @@ printf '{{"protocol":"profile-tool.result/v1","request_id":"%s","tool_id":"%s","
                 assert_eq!(code(decide(unsaved(), false, false).unwrap()), None);
                 let secret = decide(unsaved(), true, false).unwrap_err();
                 assert_eq!(secret.kind, RefusalKind::StageLedgerRefused);
+            }
+
+            /// Issue #1068 (B7, by its caller): through the real begin and a real refused bind,
+            /// a cleanup G4 could not save is told once, the call keeps the refused bind's own
+            /// error, and the process does not start.
+            #[test]
+            fn a_refused_bind_tells_an_unsaved_cleanup_once_through_the_caller() {
+                // No admission names the tools' stages, so the wallet has no attempt to tie.
+                let bench = stage_bench();
+                bench.upper.fail_cleanup_for_test();
+                let counted = Counted::new(|_| {});
+                let (context, events) = with_events(&bench);
+                let error = counted
+                    .call_in(
+                        &context,
+                        &bench.upper,
+                        &json!({"mode": "fast", EXPECTED_REVISION_ARGUMENT: "initial"}),
+                    )
+                    .unwrap_err();
+                assert_eq!(kind(&error), RefusalKind::StageRunEnded, "{error:#}");
+                assert!(
+                    error.to_string().contains("run_budget_refused"),
+                    "the call keeps its own error: {error:#}"
+                );
+                assert_eq!(bench.starts(UPPER), 0, "no process");
+                assert_eq!(bench.upper.cleanups_reached_for_test(), 1);
+                assert_eq!(refused_codes(&events), vec!["diverged".to_string()]);
+            }
+
+            /// Issue #1068 (B7, by its caller): after a bind that held, a cleanup G4 could not
+            /// save is not told: the caller reaches the seam and the notice stays for the refused
+            /// bind only.
+            #[test]
+            fn a_held_bind_does_not_tell_an_unsaved_cleanup_through_the_caller() {
+                let bench = admitted(stage_bench());
+                bench.upper.fail_cleanup_for_test();
+                bench.mark("broken", "");
+                let counted = Counted::new(|_| {});
+                let (context, events) = with_events(&bench);
+                let error = counted
+                    .call_in(
+                        &context,
+                        &bench.upper,
+                        &json!({"mode": "fast", EXPECTED_REVISION_ARGUMENT: "initial"}),
+                    )
+                    .unwrap_err();
+                assert_eq!(kind(&error), RefusalKind::ResultRejected, "{error:#}");
+                assert_eq!(bench.starts(UPPER), 1);
+                assert_eq!(bench.upper.cleanups_reached_for_test(), 1);
+                assert_eq!(refused_codes(&events), Vec::<String>::new());
+            }
+
+            /// Issue #1068 (B7, by its caller): with no wallet no bind is refused, and a cleanup
+            /// G4 could not save is not told: the caller reaches the seam and nothing follows.
+            #[test]
+            fn no_wallet_does_not_tell_an_unsaved_cleanup_through_the_caller() {
+                let bench = admitted(stage_bench());
+                bench.upper.fail_cleanup_for_test();
+                bench.mark("broken", "");
+                let (context, events) = with_events(&bench);
+                let error = bench
+                    .upper
+                    .execute(
+                        &json!({"mode": "fast", EXPECTED_REVISION_ARGUMENT: "initial"}),
+                        &context,
+                        &|| false,
+                    )
+                    .unwrap_err();
+                assert_eq!(kind(&error), RefusalKind::ResultRejected, "{error:#}");
+                assert_eq!(bench.upper.cleanups_reached_for_test(), 1);
+                assert_eq!(refused_codes(&events), Vec::<String>::new());
             }
         }
 
