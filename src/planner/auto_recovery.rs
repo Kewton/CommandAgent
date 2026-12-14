@@ -2971,4 +2971,8 @@ mod tests {
                 .exists()
         );
     }
+
+    mod issue1061 {
+        include!("auto_recovery/issue1061_tests.rs");
+    }
 }

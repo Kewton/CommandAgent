@@ -196,6 +196,75 @@ fn a_refusal_passed_over_leaves_the_command_no_success() {
     );
 }
 
+/// C4 (b) at a second boundary: the command's refusal answers before a stage judgment can. A
+/// profile that declares stages gives G4 a judge to ask; with no session and no refusal the answer
+/// is the stage gate's, and with the refusal it is the refusal. The declared stages are the example
+/// operator root's. A genuinely sealed run would need the stage module's own test support and an
+/// operator registry for its descriptors, neither of which this Issue's files reach; this observes
+/// the precedence at the boundary it can reach.
+#[test]
+fn a_refusal_answers_before_the_stages_a_profile_declares() {
+    let test = "a_refusal_answers_before_the_stages_a_profile_declares";
+    let module = module_path!().split_once("::").unwrap().1;
+    crate::cli_pack::tests::own_process::run(
+        &format!("{module}::{test}"),
+        a_refusal_answers_before_the_stages_a_profile_declares_body,
+    );
+}
+
+fn a_refusal_answers_before_the_stages_a_profile_declares_body() {
+    let command = Command::under(cheap);
+    let refused = command.session(vec![turn(BIG, write("target.txt", "big\n"))]);
+    assert_eq!(
+        transport::budget_refusal(refused.as_ref().unwrap_err()),
+        Some(BudgetRefusal::CostExceeded)
+    );
+    let expected = CommandRefusal::SendRefused(limit(BudgetRefusal::CostExceeded));
+
+    // Registering an extension root is process-wide, so this test runs in a process of its own.
+    let extension = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/operator-root/extension");
+    let state_dir = command.wallet.workspace.parent().unwrap().join("state");
+    let parsed = crate::provider_cli::parse_from([
+        "commandagent",
+        "--cwd",
+        command.wallet.workspace.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--extension-root",
+        extension.to_str().unwrap(),
+        "--profile",
+        "two-stage-example",
+    ])
+    .unwrap();
+    let mut declaring =
+        Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
+    declaring.yes = true;
+    declaring.eval_events_path = None;
+
+    // The control: without the refusal, the declared stages are what answers, so the refusal
+    // below is G5 answering before them and not a run with nothing for G4 to ask.
+    let stage_answer = crate::planner::structured_stages::final_gate_failure(&declaring);
+    assert!(
+        stage_answer.as_deref().is_some_and(
+            |answer| answer.contains("stage_incomplete: no_session_bound_the_declared_stages")
+        ),
+        "the declared stages are what G4 would answer: {stage_answer:?}"
+    );
+
+    declaring.field_sources.run_budget = Some(command.wallet.handle.clone());
+    let plan = crate::planner::structured_stages::refuse_unmet_plan(&declaring).unwrap_err();
+    assert_eq!(
+        command_refusal(&plan),
+        Some(expected),
+        "G5 answers before the declared stages"
+    );
+    assert_eq!(
+        crate::planner::structured_stages::final_gate_failure(&declaring),
+        Some(expected.to_string()),
+        "G5 answers before G4's stage gate"
+    );
+}
+
 /// C4 (a), mended: a wallet that stopped on a bill it could not read lets no command succeed,
 /// even one whose session needed no more.
 #[test]
@@ -374,14 +443,76 @@ fn each_command_of_a_repl_is_judged_by_its_own_refusals() {
     );
 }
 
+/// `source` as code alone: comments (line and block, nested) gone, and each string, byte string,
+/// raw string and character literal left empty, as `""` or `'_'`, so nothing written in one reads
+/// as code.
+///
+/// The two implementations of this in `tests/` (protection_coverage_audit.rs, startup_credentials.rs)
+/// are integration-test crates, which a library test cannot import; this is the same handling,
+/// kept minimal for this one reading rather than a third implementation by choice.
+fn code_only(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(first) = rest.chars().next() {
+        let after_ident = code.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let raw = ["br", "cr", "r"]
+            .iter()
+            .find_map(|prefix| rest.strip_prefix(prefix))
+            .map(|after| (after, after.len() - after.trim_start_matches('#').len()))
+            .filter(|(after, hashes)| !after_ident && after[*hashes..].starts_with('"'));
+        let (length, kept) = if rest.starts_with("//") {
+            (rest.find('\n').unwrap_or(rest.len()), "")
+        } else if rest.starts_with("/*") {
+            let (mut depth, mut at) = (0usize, 0);
+            while at < rest.len() {
+                let opens = rest[at..].starts_with("/*");
+                if opens || rest[at..].starts_with("*/") {
+                    depth = if opens { depth + 1 } else { depth - 1 };
+                    at += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    at += rest[at..].chars().next().unwrap().len_utf8();
+                }
+            }
+            (at, " ")
+        } else if let Some((after, hashes)) = raw {
+            let open = rest.len() - after.len() + hashes + 1;
+            let close = ["\"", &"#".repeat(hashes)].concat();
+            let end = rest[open..].find(&close).map(|at| open + at + close.len());
+            (end.unwrap_or(rest.len()), "\"\"")
+        } else if first == '"' {
+            let mut escaped = false;
+            let end = rest[1..].find(|c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            });
+            (end.map_or(rest.len(), |at| at + 2), "\"\"")
+        } else if first == '\'' && rest[1..].starts_with('\\') {
+            (rest[3..].find('\'').map_or(rest.len(), |at| at + 4), "'_'")
+        } else if first == '\'' && rest[1..].chars().nth(1) == Some('\'') {
+            (2 + rest[1..].chars().next().unwrap().len_utf8(), "'_'")
+        } else {
+            (first.len_utf8(), &rest[..first.len_utf8()])
+        };
+        code.push_str(kept);
+        rest = &rest[length..];
+    }
+    code
+}
+
 /// The REPL begins each command where the line it read is one: once in its loop, after an empty
 /// line goes back to the prompt and before anything the line asks for runs. The loop reads a
-/// terminal, which no test has, so this is a reading of its source.
+/// terminal, which no test has, so this is a reading of its source — of its code alone: a call
+/// written in a comment or in a string literal is not a beginning, so neither can stand in for
+/// one, and moving the call out of the loop, past the dispatch, or away turns this red.
 #[test]
 fn the_repl_begins_each_command_with_no_refusal_of_the_last() {
-    let source = include_str!("../tui/repl.rs");
+    let source = code_only(include_str!("../tui/repl.rs"));
     let call = "crate::structured_budget::outcome::begin_command(&config);";
-    assert_eq!(source.matches(call).count(), 1, "one beginning");
+    assert_eq!(source.matches(call).count(), 1, "one beginning in code");
     let at = source.find(call).unwrap();
     let loop_at = source.find("\n    loop {\n").expect("the command loop");
     let empty_at = source[loop_at..]
