@@ -427,7 +427,7 @@ mod tests {
                     checked_tx.send(()).unwrap();
                     go_rx.recv().unwrap();
                 },
-                || std::panic::catch_unwind(|| crate::tools::os_sandbox::status()),
+                || std::panic::catch_unwind(crate::tools::os_sandbox::status),
             )
         });
         checked_rx
