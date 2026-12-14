@@ -10,6 +10,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Tests: the five runner test modules outside the aggregate budget
+  (`issue420_step_completion_tests.rs`, `issue424_compile_rollback_tests.rs`,
+  `issue442_preset_routing_tests.rs`, `recovery_acceptance_contract_tests.rs`,
+  `recovery_host_verification_tests.rs`) now have a second list that holds each
+  file at its current line count with no slack, and any `.rs` under
+  `src/planner/runner/tests/` that is in neither list fails the guardrail; the
+  aggregate baseline and the existing 22-file list are unchanged. (#1060)
 - Contributor tooling: the remaining test fixture copies of data, settings and
   golden files (the 12 files named in #1380) also go through the shared
   separate-process `copy_via_stage` helper now, so the isolation guardrail's R3

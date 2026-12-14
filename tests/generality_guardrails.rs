@@ -1220,6 +1220,137 @@ fn runner_test_modules_do_not_grow_past_transferred_budget() {
     );
 }
 
+// Issue #1060: five runner test modules were outside the aggregate above. They
+// stay out of it because adding them (1,265 lines) would exceed
+// AGGREGATE_BASELINE, but each is held at its current line count with no slack,
+// so one added line fails. The counts were measured on origin/develop 25f96275
+// (after #1380); take them again before touching a baseline.
+const UNLISTED_RUNNER_TEST_MODULES: [TestModuleBudget; 5] = [
+    TestModuleBudget {
+        path: "src/planner/runner/tests/issue420_step_completion_tests.rs",
+        line_baseline: 141,
+    },
+    TestModuleBudget {
+        path: "src/planner/runner/tests/issue424_compile_rollback_tests.rs",
+        line_baseline: 341,
+    },
+    TestModuleBudget {
+        path: "src/planner/runner/tests/issue442_preset_routing_tests.rs",
+        line_baseline: 307,
+    },
+    TestModuleBudget {
+        path: "src/planner/runner/tests/recovery_acceptance_contract_tests.rs",
+        line_baseline: 120,
+    },
+    TestModuleBudget {
+        path: "src/planner/runner/tests/recovery_host_verification_tests.rs",
+        line_baseline: 356,
+    },
+];
+
+// Mirror of the 22 modules registered by
+// `runner_test_modules_do_not_grow_past_transferred_budget`, repeated because
+// Issue #1060 must not edit that list or its test. Keep both lists in sync.
+const AGGREGATE_RUNNER_TEST_MODULES: [&str; 22] = [
+    "src/planner/runner/tests/acceptance_boundary_tests.rs",
+    "src/planner/runner/tests/assurance_tests.rs",
+    "src/planner/runner/tests/cli_runtime_dispatch_tests.rs",
+    "src/planner/runner/tests/compile_repair_tests.rs",
+    "src/planner/runner/tests/data_pre_satisfied_tests.rs",
+    "src/planner/runner/tests/driver_tests.rs",
+    "src/planner/runner/tests/final_acceptance_tests.rs",
+    "src/planner/runner/tests/mod.rs",
+    "src/planner/runner/tests/phase_runtime_tests.rs",
+    "src/planner/runner/tests/profile_runtime_tests.rs",
+    "src/planner/runner/tests/requested_port_tests.rs",
+    "src/planner/runner/tests/step_repair_tests.rs",
+    "src/planner/runner/tests/support/browser.rs",
+    "src/planner/runner/tests/support/build.rs",
+    "src/planner/runner/tests/support/client.rs",
+    "src/planner/runner/tests/support/evidence.rs",
+    "src/planner/runner/tests/support/nextjs.rs",
+    "src/planner/runner/tests/support/plan.rs",
+    "src/planner/runner/tests/support/process.rs",
+    "src/planner/runner/tests/support/text.rs",
+    "src/planner/runner/tests/ultra_plan_flow_tests.rs",
+    "src/planner/runner/acceptance/test_transport.rs",
+];
+
+#[test]
+fn runner_test_modules_outside_the_aggregate_stay_at_exact_baselines() {
+    let mut exact_budgets = Vec::new();
+    for budget in UNLISTED_RUNNER_TEST_MODULES {
+        let text = std::fs::read_to_string(budget.path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", budget.path));
+        exact_budgets.push((
+            budget.path,
+            code_line_counts(&text).total(),
+            budget.line_baseline,
+        ));
+    }
+
+    // `src/planner/runner/acceptance/test_transport.rs` is outside this prefix,
+    // so the existing aggregate list keeps watching it and it is not rechecked
+    // here. `mod.rs` is already registered in the aggregate list above.
+    let registered = registered_runner_test_modules();
+    let discovered: Vec<String> = rust_source_files(Path::new("src/planner/runner/tests"))
+        .into_iter()
+        .filter(|path| is_runner_test_source(path))
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect();
+
+    let violations = runner_test_surface_violations(&exact_budgets, &discovered, &registered);
+    assert!(
+        violations.is_empty(),
+        "runner test modules outside the aggregate budget moved: {violations:?}. Move new test bodies into a registered module or land a shrinking refactor first; do not raise AGGREGATE_BASELINE."
+    );
+}
+
+#[test]
+fn runner_test_surface_check_accepts_the_exact_limit() {
+    let violations = runner_test_surface_violations(
+        &[("src/planner/runner/tests/registered_tests.rs", 141, 141)],
+        &["src/planner/runner/tests/registered_tests.rs".to_string()],
+        &["src/planner/runner/tests/registered_tests.rs"],
+    );
+    assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn runner_test_surface_check_rejects_one_line_over_the_exact_limit() {
+    let violations = runner_test_surface_violations(
+        &[("src/planner/runner/tests/registered_tests.rs", 142, 141)],
+        &["src/planner/runner/tests/registered_tests.rs".to_string()],
+        &["src/planner/runner/tests/registered_tests.rs"],
+    );
+    assert_eq!(
+        violations,
+        vec![RunnerTestSurfaceViolation::OverExactLimit {
+            path: "src/planner/runner/tests/registered_tests.rs".to_string(),
+            current: 142,
+            limit: 141,
+        }]
+    );
+}
+
+#[test]
+fn runner_test_surface_check_rejects_an_unlisted_module() {
+    let violations = runner_test_surface_violations(
+        &[("src/planner/runner/tests/registered_tests.rs", 141, 141)],
+        &[
+            "src/planner/runner/tests/registered_tests.rs".to_string(),
+            "src/planner/runner/tests/zz_unlisted_tests.rs".to_string(),
+        ],
+        &["src/planner/runner/tests/registered_tests.rs"],
+    );
+    assert_eq!(
+        violations,
+        vec![RunnerTestSurfaceViolation::UnlistedModule {
+            path: "src/planner/runner/tests/zz_unlisted_tests.rs".to_string(),
+        }]
+    );
+}
+
 #[test]
 fn code_line_counts_separate_cfg_test_blocks_and_items() {
     let source = "\
@@ -1269,6 +1400,52 @@ fn assert_line_budget(path: &str, kind: &str, current: usize, baseline: usize) {
 
 fn allowed_line_count(baseline: usize) -> usize {
     baseline + ((baseline * 2).div_ceil(100))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunnerTestSurfaceViolation {
+    OverExactLimit {
+        path: String,
+        current: usize,
+        limit: usize,
+    },
+    UnlistedModule {
+        path: String,
+    },
+}
+
+fn registered_runner_test_modules() -> Vec<&'static str> {
+    AGGREGATE_RUNNER_TEST_MODULES
+        .into_iter()
+        .chain(
+            UNLISTED_RUNNER_TEST_MODULES
+                .iter()
+                .map(|budget| budget.path),
+        )
+        .collect()
+}
+
+fn runner_test_surface_violations(
+    exact_budgets: &[(&str, usize, usize)],
+    discovered_modules: &[String],
+    registered_modules: &[&str],
+) -> Vec<RunnerTestSurfaceViolation> {
+    let mut violations = Vec::new();
+    for &(path, current, limit) in exact_budgets {
+        if current > limit {
+            violations.push(RunnerTestSurfaceViolation::OverExactLimit {
+                path: path.to_string(),
+                current,
+                limit,
+            });
+        }
+    }
+    for path in discovered_modules {
+        if !registered_modules.contains(&path.as_str()) {
+            violations.push(RunnerTestSurfaceViolation::UnlistedModule { path: path.clone() });
+        }
+    }
+    violations
 }
 
 fn nextjs_literal_counts_outside_profiles() -> BTreeMap<String, usize> {
