@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Tests: the R4-I/O cleanup notice's caller now has a `#[cfg(test)]` per-call seam over the G4 save, and three caller tests hold that a refused bind with an unsaved cleanup is told exactly once while a held bind and a run with no wallet are not; the B7 limit in `docs/dev/structured-run-budget.md` is closed. (#1068)
 - Contributor tooling: the remaining test fixture copies of data, settings and
   golden files (the 12 files named in #1380) also go through the shared
   separate-process `copy_via_stage` helper now, so the isolation guardrail's R3
