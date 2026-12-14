@@ -3,6 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires an installed TypeScript compiler; required Issue #465 verification"]
 fn issue465_typescript_real_runner_replay_accepts_related_const_fix_and_rejects_bypasses() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for variant in [
         "store-const",
         "api-alias",
