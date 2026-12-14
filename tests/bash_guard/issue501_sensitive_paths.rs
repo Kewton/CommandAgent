@@ -331,6 +331,52 @@ fn bash_direct_references_are_denied_before_execution() {
 }
 
 #[test]
+fn bash_moving_copying_or_linking_a_credential_is_denied_before_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_canary(root);
+    std::fs::write(root.join(".env.example"), "PLACEHOLDER=1\n").unwrap();
+    let registry = ToolRegistry::default();
+    let ctx = context(root, ExecutionMode::Act, WorkspacePolicy::NormalTask, true);
+    let original = std::fs::read_to_string(root.join(".env")).unwrap();
+
+    for command in ["mv .env x", "cp .env x", "ln -s .env x"] {
+        let error = registry
+            .execute("Bash", &json!({"command": command}), &ctx)
+            .unwrap_err();
+        assert_eq!(
+            tool_error_kind(&error),
+            "workspace_policy_blocked",
+            "{command}: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("`.env` is a protected credential path"),
+            "{command}: {error}"
+        );
+        assert!(!error.to_string().contains(CANARY), "{command}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".env")).unwrap(),
+            original,
+            "{command} changed .env"
+        );
+        assert!(
+            !root.join("x").exists(),
+            "{command} created x after refusal"
+        );
+    }
+
+    registry
+        .execute("Bash", &json!({"command": "cp .env.example y"}), &ctx)
+        .unwrap_or_else(|error| panic!("template copy refused: {error}"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("y")).unwrap(),
+        "PLACEHOLDER=1\n"
+    );
+}
+
+#[test]
 fn bash_broad_recursive_grep_and_listing_prune_credentials() {
     let dir = tempfile::tempdir().unwrap();
     write_canary(dir.path());
