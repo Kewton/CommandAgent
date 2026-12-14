@@ -17,6 +17,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the #1047 detector records no unguarded read outside its own negative-control
   tests; test bodies and assertions are unchanged and the stage 2 `ENFORCE`
   flag stays off. (#1047, stage 2 PR c)
+- Tests: the isolation ratchet's R3 detector now catches an exec mode held in
+  a test-code `const`/`static` and a `stage(path, None, <exec mode>)` chmod
+  paired with an in-process write to the same path, and the one existing test
+  of that shape stages its fixture in the separate process; limits are
+  unchanged. (#1387)
 - Contributor tooling: `scripts/measure_test_memory.py` measures the build
   stage (`--no-run`) and the test stage with separate process-tree samplers
   under one heavy-lock wrapper session, and reports each stage's peak, the

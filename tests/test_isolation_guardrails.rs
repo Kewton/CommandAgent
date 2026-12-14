@@ -13,9 +13,28 @@
 //!   naming `RuntimeEnvironmentGuard::install` (the three production calls are
 //!   production code, so they are not counted).
 //! - R3: in test code, a line passing an exec mode (`0o[0-7]?[157][0-7][0-7]`)
-//!   to `set_mode`/`from_mode`/`set_permissions`, and a line naming `fs::copy`.
-//!   Whether a copy is an executable cannot be told from the line, so every
-//!   `fs::copy` line in test code is counted (stricter than the Issue's text).
+//!   to `set_mode`/`from_mode`/`set_permissions`; a line using a `const` or
+//!   `static` whose declaration line has an exec-mode literal (`0o...`) or
+//!   string (`"755"`, `"6755"`) in one of those calls (the declaration line is
+//!   not counted); a `stage(path, None, <exec mode>)` line (literal or that
+//!   kind of constant) inside a test `fn` that also writes the same path
+//!   expression in-process with `fs::write`, `File::create`, or a chained
+//!   `OpenOptions::new()`/`File::options()` with `.write(true)` and `.open`
+//!   (`File::options()` is treated the same as `OpenOptions::new()`); and a
+//!   line naming `fs::copy`. Whether a copy is an executable cannot be told
+//!   from the line, so every `fs::copy` line in test code is counted (stricter
+//!   than the Issue's text).
+//!   S2 pairs paths by identifier spelling only (after direct `&` and
+//!   `.as_path()` normalization): aliases, `clone()`, `join()`, a path or
+//!   mode returned by another function, a computed mode (`format!`), an
+//!   `OpenOptions` builder kept in a variable instead of chained to `.open`,
+//!   and `.append(true)` without `.write(true)` are not caught. A `const` or
+//!   `static` is collected only when its declaration line is test code and
+//!   holds an exec-mode literal (`0o...`) or quoted mode (`"755"`): a
+//!   constant defined outside test code, with its literal on another line, or
+//!   derived from another constant is not caught (its use in S1 must be the
+//!   name itself on the same line as the mode call, and in S2 the mode must be
+//!   the constant name directly or after `&`).
 //! - R4: in test code, a line naming a test entry into the TUI global state
 //!   (`render_current_plan`, `render_status_card`, `set_plan_for_test`).
 //!
@@ -240,6 +259,143 @@ fn each_rule_turns_red_when_a_line_is_added_and_green_when_it_is_removed() {
         let commented = violations(&count_one(path, &commented), &limits);
         assert!(commented.is_empty(), "{rule:?} comment: {commented:?}");
     }
+}
+
+#[test]
+fn r3_catches_an_exec_mode_constant_at_its_use_not_its_definition() {
+    let definition = "        const EXEC_MODE: u32 = 0o755;";
+    let use_line =
+        "        std::fs::set_permissions(&path, Permissions::from_mode(EXEC_MODE)).unwrap();";
+    let path = "src/sample.rs";
+    let limits = limit_map(&[(path, ExecMode, 1)]);
+
+    let definition_only = count_one(path, &sample_source(&[definition]));
+    assert_eq!(count_of(&definition_only, path, ExecMode), 0);
+    assert!(violations(&definition_only, &limits).is_empty());
+
+    let one_use = count_one(path, &sample_source(&[definition, use_line]));
+    assert_eq!(count_of(&one_use, path, ExecMode), 1, "{one_use:?}");
+    assert!(violations(&one_use, &limits).is_empty(), "{one_use:?}");
+
+    let static_definition = "        static EXEC_STATIC: u32 = 0o755;";
+    let static_use =
+        "        std::fs::set_permissions(&path, Permissions::from_mode(EXEC_STATIC)).unwrap();";
+    let one_static = count_one(path, &sample_source(&[static_definition, static_use]));
+    assert_eq!(count_of(&one_static, path, ExecMode), 1, "{one_static:?}");
+
+    let two_uses = count_one(path, &sample_source(&[definition, use_line, use_line]));
+    assert_eq!(count_of(&two_uses, path, ExecMode), 2);
+    let red = violations(&two_uses, &limits);
+    assert_eq!(red.len(), 1, "{red:?}");
+    assert!(red[0].contains(ExecMode.id()));
+
+    let other_name = "        const EXEC_MODE_OTHER: u32 = 0o755;";
+    let near_miss = count_one(path, &sample_source(&[other_name, use_line]));
+    assert_eq!(
+        count_of(&near_miss, path, ExecMode),
+        0,
+        "an identifier that only shares a prefix is not the constant"
+    );
+
+    let comment = format!("        // {}", use_line.trim());
+    let commented = count_one(path, &sample_source(&[definition, comment.as_str()]));
+    assert_eq!(count_of(&commented, path, ExecMode), 0);
+
+    let no_exec_mode =
+        "        std::fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();";
+    let fixed = count_one(path, &sample_source(&[definition, no_exec_mode]));
+    assert_eq!(count_of(&fixed, path, ExecMode), 0);
+    assert!(violations(&fixed, &limits).is_empty());
+}
+
+#[test]
+fn r3_catches_a_stage_chmod_after_an_in_process_write_to_the_same_path() {
+    let path = "src/sample.rs";
+    let limits = limit_map(&[(path, ExecMode, 1)]);
+    let writes = [
+        "        std::fs::write(&script, \"body\").unwrap();",
+        "        std::fs::File::create(&script).unwrap();",
+        "        std::fs::OpenOptions::new().write(true).open(&script).unwrap();",
+    ];
+    let stage = "        exec_fixture::stage(&script, None, \"755\");";
+    for write in writes {
+        let source = sample_source(&[write, stage]);
+        let counted = count_one(path, &source);
+        assert_eq!(
+            count_of(&counted, path, ExecMode),
+            1,
+            "write {write:?}: {counted:?}"
+        );
+        assert!(
+            violations(&counted, &limits).is_empty(),
+            "write {write:?}: {:?}",
+            violations(&counted, &limits)
+        );
+
+        let over = count_one(path, &sample_source(&[write, stage, stage]));
+        assert_eq!(count_of(&over, path, ExecMode), 2, "{over:?}");
+        let red = violations(&over, &limits);
+        assert_eq!(red.len(), 1, "{red:?}");
+        assert!(red[0].contains(ExecMode.id()));
+    }
+
+    let const_mode = "        const MODE: &str = \"755\";";
+    let stage_const = "        exec_fixture::stage(&script, None, MODE);";
+    let with_const = count_one(path, &sample_source(&[const_mode, writes[0], stage_const]));
+    assert_eq!(count_of(&with_const, path, ExecMode), 1);
+
+    let multiline_stage = "\
+        exec_fixture::stage(
+            &script,
+            None,
+            \"755\",
+        );";
+    let multiline = count_one(path, &sample_source(&[writes[0], multiline_stage]));
+    assert_eq!(count_of(&multiline, path, ExecMode), 1, "{multiline:?}");
+
+    let different_path = count_one(
+        path,
+        &sample_source(&[
+            writes[0],
+            "        exec_fixture::stage(&other, None, \"755\");",
+        ]),
+    );
+    assert_eq!(count_of(&different_path, path, ExecMode), 0);
+
+    let different_fn = count_one(
+        "tests/sample.rs",
+        "\
+fn writer() {
+    std::fs::write(&script, \"body\").unwrap();
+}
+fn runner() {
+    exec_fixture::stage(&script, None, \"755\");
+}
+",
+    );
+    assert_eq!(count_of(&different_fn, "tests/sample.rs", ExecMode), 0);
+
+    let separate_process = count_one(
+        path,
+        &sample_source(&[
+            writes[0],
+            "        exec_fixture::stage(&script, Some(\"body\"), \"755\");",
+        ]),
+    );
+    assert_eq!(count_of(&separate_process, path, ExecMode), 0);
+
+    let no_exec_mode = count_one(
+        path,
+        &sample_source(&[
+            writes[0],
+            "        exec_fixture::stage(&script, None, \"644\");",
+        ]),
+    );
+    assert_eq!(count_of(&no_exec_mode, path, ExecMode), 0);
+
+    let comment = format!("        // {}", stage.trim());
+    let commented = count_one(path, &sample_source(&[writes[0], comment.as_str()]));
+    assert_eq!(count_of(&commented, path, ExecMode), 0);
 }
 
 #[test]
@@ -487,13 +643,21 @@ fn count_tree(tree: &BTreeMap<String, String>, boundary: Boundary) -> (Counts, B
     let mut counts = Counts::new();
     for (path, text) in tree {
         let whole_file = path.starts_with("tests/") || declared.contains(path);
-        for (line, class) in boundary_lines(text, boundary) {
+        let lines: Vec<(&str, bool)> = boundary_lines(text, boundary)
+            .into_iter()
+            .map(|(line, class)| (line, whole_file || class == RustLineClass::Test))
+            .collect();
+        let findings = analyze_file(text, &lines, &exec_mode);
+        for (index, (line, test_code)) in lines.iter().enumerate() {
             if line.trim_start().starts_with("//") {
                 continue;
             }
-            let test_code = whole_file || class == RustLineClass::Test;
             for rule in Rule::ALL {
-                if rule.matches(line, test_code, &exec_mode) {
+                let matched = rule.matches(line, *test_code, &exec_mode)
+                    || (*test_code
+                        && rule == ExecMode
+                        && findings.extra_exec_mode_lines.contains(&index));
+                if matched {
                     *counts.entry((path.clone(), rule)).or_default() += 1;
                 }
             }
@@ -529,6 +693,700 @@ fn is_cfg_all_test(trimmed: &str) -> bool {
         .strip_prefix("#[cfg(all(")
         .and_then(|rest| rest.strip_suffix("))]"))
         .is_some_and(|args| args.split(',').any(|arg| arg.trim() == "test"))
+}
+
+/// Lines that R3 catches beyond the ordinary per-line literal match: uses of
+/// an exec-mode constant, and stage chmod calls paired with an in-process
+/// write to the same path expression in the same test function.
+#[derive(Debug, Default)]
+struct FileFindings {
+    extra_exec_mode_lines: BTreeSet<usize>,
+}
+
+fn analyze_file(text: &str, lines: &[(&str, bool)], exec_mode: &regex::Regex) -> FileFindings {
+    let mut findings = FileFindings::default();
+    let (consts, definitions) = exec_mode_constants(lines, exec_mode);
+    note_exec_mode_constant_uses(lines, &consts, &definitions, &mut findings);
+    if !lines.iter().any(|(_, test_code)| *test_code) {
+        return findings;
+    }
+    let masked = mask_source(text, true);
+    let comment_free = mask_source(text, false);
+    note_same_fn_stage_writes(text, &masked, &comment_free, lines, &consts, &mut findings);
+    findings
+}
+
+fn exec_mode_constants(
+    lines: &[(&str, bool)],
+    exec_mode: &regex::Regex,
+) -> (BTreeSet<String>, BTreeSet<usize>) {
+    let mut names = BTreeSet::new();
+    let mut definitions = BTreeSet::new();
+    for (index, (line, test_code)) in lines.iter().enumerate() {
+        if !*test_code || line.trim_start().starts_with("//") {
+            continue;
+        }
+        let Some(name) = const_or_static_name(line) else {
+            continue;
+        };
+        if exec_mode.is_match(line) || contains_exec_mode_string(line) {
+            names.insert(name.to_string());
+            definitions.insert(index);
+        }
+    }
+    (names, definitions)
+}
+
+fn const_or_static_name(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    for keyword in ["const", "static"] {
+        let pattern = keyword.as_bytes();
+        let mut i = 0;
+        while i + pattern.len() <= bytes.len() {
+            if &bytes[i..i + pattern.len()] == pattern && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+                let mut j = i + pattern.len();
+                if j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let start = j;
+                    while j < bytes.len() && is_ident_byte(bytes[j]) {
+                        j += 1;
+                    }
+                    if j > start {
+                        let mut k = j;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b':' {
+                            return Some(&line[start..j]);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn contains_exec_mode_string(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'"' {
+                if bytes[j] == b'\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j < bytes.len() {
+                if is_exec_mode_digits(&line[start..j]) {
+                    return true;
+                }
+                i = j + 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The same set of modes as `0o[0-7]?[157][0-7][0-7]`, for text without `0o`.
+fn is_exec_mode_digits(text: &str) -> bool {
+    let digits = text.strip_prefix("0o").unwrap_or(text);
+    let bytes = digits.as_bytes();
+    if bytes.len() != 3 && bytes.len() != 4 {
+        return false;
+    }
+    if !bytes.iter().all(|byte| (b'0'..=b'7').contains(byte)) {
+        return false;
+    }
+    let owner = if bytes.len() == 4 { bytes[1] } else { bytes[0] };
+    matches!(owner, b'1' | b'5' | b'7')
+}
+
+fn note_exec_mode_constant_uses(
+    lines: &[(&str, bool)],
+    consts: &BTreeSet<String>,
+    definitions: &BTreeSet<usize>,
+    findings: &mut FileFindings,
+) {
+    if consts.is_empty() {
+        return;
+    }
+    for (index, (line, test_code)) in lines.iter().enumerate() {
+        if !*test_code
+            || definitions.contains(&index)
+            || line.trim_start().starts_with("//")
+            || !["set_mode", "from_mode", "set_permissions"]
+                .iter()
+                .any(|name| line.contains(name))
+        {
+            continue;
+        }
+        if consts.iter().any(|name| contains_identifier(line, name)) {
+            findings.extra_exec_mode_lines.insert(index);
+        }
+    }
+}
+
+fn contains_identifier(line: &str, name: &str) -> bool {
+    line.match_indices(name).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + name.len()..].chars().next();
+        !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+    })
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// Replaces comments with spaces and, when asked, string/char literals with
+/// non-whitespace placeholders while keeping every byte offset and newline in
+/// place.
+fn mask_source(text: &str, blank_literals: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let mut j = i;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                out[j] = b' ';
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < bytes.len() && depth > 0 {
+                if j + 1 < bytes.len() && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if j + 1 < bytes.len() && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            let end = j.min(bytes.len());
+            for byte in &mut out[i..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            i = end;
+            continue;
+        }
+        if let Some(end) = literal_end(text, i) {
+            if blank_literals {
+                for byte in &mut out[i..end] {
+                    if *byte != b'\n' {
+                        *byte = b'x';
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).expect("masked source remains valid UTF-8")
+}
+
+fn literal_end(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let byte = *bytes.get(i)?;
+    let raw_start = if byte == b'r'
+        && bytes
+            .get(i + 1)
+            .is_some_and(|next| *next == b'"' || *next == b'#')
+    {
+        Some(i + 1)
+    } else if byte == b'b'
+        && bytes.get(i + 1) == Some(&b'r')
+        && bytes
+            .get(i + 2)
+            .is_some_and(|next| *next == b'"' || *next == b'#')
+    {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = raw_start {
+        let mut hashes = 0usize;
+        while j < bytes.len() && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'"' {
+            j += 1;
+            while j < bytes.len() {
+                if bytes[j] == b'"' {
+                    let mut k = j + 1;
+                    let mut matched = 0usize;
+                    while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                        matched += 1;
+                        k += 1;
+                    }
+                    if matched == hashes {
+                        return Some(k);
+                    }
+                }
+                j += 1;
+            }
+            return Some(bytes.len());
+        }
+    }
+    if byte == b'"' || (byte == b'b' && bytes.get(i + 1) == Some(&b'"')) {
+        let mut j = if byte == b'b' { i + 2 } else { i + 1 };
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(bytes.len());
+    }
+    if byte == b'\'' || (byte == b'b' && bytes.get(i + 1) == Some(&b'\'')) {
+        let quote = if byte == b'b' { i + 1 } else { i };
+        return char_literal_end(bytes, quote);
+    }
+    None
+}
+
+fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    let mut j = quote + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    if bytes[j] == b'\\' {
+        j += 1;
+        if j >= bytes.len() {
+            return None;
+        }
+        if bytes[j] == b'u' && bytes.get(j + 1) == Some(&b'{') {
+            j += 2;
+            while j < bytes.len() && bytes[j] != b'}' {
+                j += 1;
+            }
+            if j < bytes.len() {
+                j += 1;
+            }
+        } else if bytes[j] == b'x' {
+            j = (j + 3).min(bytes.len());
+        } else {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'\'') {
+            Some(j + 1)
+        } else {
+            None
+        }
+    } else {
+        let char_len = match bytes[j] {
+            0x00..=0x7f => 1,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            _ => 4,
+        };
+        j += char_len;
+        if bytes.get(j) == Some(&b'\'') {
+            Some(j + 1)
+        } else {
+            None
+        }
+    }
+}
+
+fn fn_bodies(masked: &str) -> Vec<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut bodies = Vec::new();
+    for (at, _) in masked.match_indices("fn") {
+        let before_ok = at == 0 || !is_ident_byte(bytes[at - 1]);
+        let after_ok = bytes
+            .get(at + 2)
+            .is_some_and(|byte| byte.is_ascii_whitespace());
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let mut i = at + 2;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut open = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => paren += 1,
+                b')' => paren -= 1,
+                b'[' => bracket += 1,
+                b']' => bracket -= 1,
+                b';' if paren == 0 && bracket == 0 => break,
+                b'{' if paren == 0 && bracket == 0 => {
+                    open = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(open) = open else {
+            continue;
+        };
+        let mut depth = 0i32;
+        let mut close = None;
+        for (j, byte) in bytes.iter().enumerate().skip(open) {
+            if *byte == b'{' {
+                depth += 1;
+            } else if *byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(j);
+                    break;
+                }
+            }
+        }
+        if let Some(close) = close {
+            bodies.push((open, close));
+        }
+    }
+    bodies
+}
+
+fn enclosing_fn(bodies: &[(usize, usize)], pos: usize) -> Option<(usize, usize)> {
+    bodies
+        .iter()
+        .copied()
+        .filter(|(open, close)| *open < pos && pos < *close)
+        .min_by_key(|(open, close)| close - open)
+}
+
+fn note_same_fn_stage_writes(
+    text: &str,
+    masked: &str,
+    comment_free: &str,
+    lines: &[(&str, bool)],
+    consts: &BTreeSet<String>,
+    findings: &mut FileFindings,
+) {
+    let starts = line_starts(text);
+    let bodies = fn_bodies(masked);
+    let writes = collect_in_process_writes(masked, comment_free, lines, &starts);
+    if writes.is_empty() {
+        return;
+    }
+    for_each_call(masked, "stage", true, |at, open, close| {
+        let args = call_args(masked, open, close);
+        if args.len() != 3 || masked[args[1].0..args[1].1].trim() != "None" {
+            return;
+        }
+        let mode = comment_free[args[2].0..args[2].1].trim();
+        if !is_exec_mode_arg(mode, consts) {
+            return;
+        }
+        let line = line_of(&starts, at);
+        if !lines.get(line).is_some_and(|(_, test_code)| *test_code) {
+            return;
+        }
+        let Some(body) = enclosing_fn(&bodies, at) else {
+            return;
+        };
+        let path = normalize_path_expr(&comment_free[args[0].0..args[0].1]);
+        let paired = writes
+            .iter()
+            .any(|write| write.path == path && enclosing_fn(&bodies, write.pos) == Some(body));
+        if paired {
+            findings.extra_exec_mode_lines.insert(line);
+        }
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InProcessWrite {
+    pos: usize,
+    path: String,
+}
+
+fn collect_in_process_writes(
+    masked: &str,
+    comment_free: &str,
+    lines: &[(&str, bool)],
+    starts: &[usize],
+) -> Vec<InProcessWrite> {
+    let mut writes = Vec::new();
+    for token in ["fs::write", "File::create"] {
+        for_each_call(masked, token, false, |at, open, close| {
+            let line = line_of(starts, at);
+            if !lines.get(line).is_some_and(|(_, test_code)| *test_code) {
+                return;
+            }
+            let args = call_args(masked, open, close);
+            let Some((start, end)) = args.first().copied() else {
+                return;
+            };
+            let path = normalize_path_expr(&comment_free[start..end]);
+            if !path.is_empty() {
+                writes.push(InProcessWrite { pos: at, path });
+            }
+        });
+    }
+    let bytes = masked.as_bytes();
+    for token in ["OpenOptions::new", "File::options"] {
+        for (at, _) in masked.match_indices(token) {
+            if token_boundary_breaks(masked, at, token.len(), false) {
+                continue;
+            }
+            let Some((open, close)) = call_after_token(masked, at, token.len()) else {
+                continue;
+            };
+            if !masked[open + 1..close].trim().is_empty() {
+                continue;
+            }
+            let line = line_of(starts, at);
+            if !lines.get(line).is_some_and(|(_, test_code)| *test_code) {
+                continue;
+            }
+            let mut limit = close + 1;
+            while limit < bytes.len() && bytes[limit] != b';' && bytes[limit] != b'}' {
+                limit += 1;
+            }
+            let chain = &masked[close + 1..limit];
+            if !chain_has_write_true(chain) {
+                continue;
+            }
+            let mut search = 0;
+            while let Some(offset) = chain[search..].find(".open") {
+                let open_at = search + offset + ".open".len();
+                let paren = skip_whitespace(chain.as_bytes(), open_at);
+                if chain.as_bytes().get(paren) == Some(&b'(') {
+                    let global_open = close + 1 + paren;
+                    if let Some(global_close) = matching_paren(masked, global_open) {
+                        let args = call_args(masked, global_open, global_close);
+                        if let Some((start, end)) = args.first().copied() {
+                            let path = normalize_path_expr(&comment_free[start..end]);
+                            if !path.is_empty() {
+                                writes.push(InProcessWrite { pos: at, path });
+                            }
+                        }
+                        break;
+                    }
+                }
+                search = open_at;
+            }
+        }
+    }
+    writes
+}
+
+fn chain_has_write_true(chain: &str) -> bool {
+    let bytes = chain.as_bytes();
+    for (at, _) in chain.match_indices(".write") {
+        let mut i = skip_whitespace(bytes, at + ".write".len());
+        if bytes.get(i) != Some(&b'(') {
+            continue;
+        }
+        i = skip_whitespace(bytes, i + 1);
+        if !chain[i..].starts_with("true") {
+            continue;
+        }
+        i += 4;
+        i = skip_whitespace(bytes, i);
+        if bytes.get(i) == Some(&b')') {
+            return true;
+        }
+    }
+    false
+}
+
+fn token_boundary_breaks(masked: &str, at: usize, len: usize, reject_dot: bool) -> bool {
+    let bytes = masked.as_bytes();
+    let before = at
+        .checked_sub(1)
+        .and_then(|index| bytes.get(index))
+        .copied();
+    let after = bytes.get(at + len).copied();
+    let before_breaks =
+        before.is_some_and(|byte| is_ident_byte(byte) || (reject_dot && byte == b'.'));
+    let after_breaks = after.is_some_and(is_ident_byte);
+    before_breaks || after_breaks
+}
+
+fn for_each_call<F>(masked: &str, token: &str, reject_dot_before: bool, mut visit: F)
+where
+    F: FnMut(usize, usize, usize),
+{
+    for (at, _) in masked.match_indices(token) {
+        if token_boundary_breaks(masked, at, token.len(), reject_dot_before) {
+            continue;
+        }
+        let Some((open, close)) = call_after_token(masked, at, token.len()) else {
+            continue;
+        };
+        visit(at, open, close);
+    }
+}
+
+fn call_after_token(masked: &str, at: usize, token_len: usize) -> Option<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let open = skip_whitespace(bytes, at + token_len);
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_paren(masked, open)?;
+    Some((open, close))
+}
+
+fn skip_whitespace(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn matching_paren(masked: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, byte) in masked.as_bytes().iter().enumerate().skip(open) {
+        if *byte == b'(' {
+            depth += 1;
+        } else if *byte == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn call_args(masked: &str, open: usize, close: usize) -> Vec<(usize, usize)> {
+    let bytes = masked.as_bytes();
+    let mut args = Vec::new();
+    let mut start = open + 1;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    for (i, byte) in bytes.iter().enumerate().take(close).skip(open + 1) {
+        match byte {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' => bracket -= 1,
+            b'{' => brace += 1,
+            b'}' => brace -= 1,
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                args.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < close || !args.is_empty() {
+        args.push((start, close));
+    }
+    if args.len() > 1
+        && let Some((start, end)) = args.last().copied()
+        && masked[start..end].trim().is_empty()
+    {
+        args.pop();
+    }
+    args
+}
+
+fn is_exec_mode_arg(arg: &str, consts: &BTreeSet<String>) -> bool {
+    let trimmed = arg.trim();
+    if let Some(inner) = trimmed.strip_prefix('&') {
+        let candidate = inner.trim();
+        return string_content(candidate).is_some_and(is_exec_mode_digits)
+            || (is_identifier(candidate) && consts.contains(candidate));
+    }
+    string_content(trimmed).is_some_and(is_exec_mode_digits)
+        || (is_identifier(trimmed) && consts.contains(trimmed))
+}
+
+fn string_content(arg: &str) -> Option<&str> {
+    arg.strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            arg.strip_prefix("r\"")
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+}
+
+fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn normalize_path_expr(raw: &str) -> String {
+    let mut trimmed = raw.trim();
+    while let Some(rest) = trimmed.strip_prefix('&') {
+        trimmed = rest.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("mut")
+            && rest.starts_with(char::is_whitespace)
+        {
+            trimmed = rest.trim_start();
+        }
+    }
+    if let Some(rest) = trimmed.strip_suffix(".as_path()") {
+        trimmed = rest.trim_end();
+    }
+    let mut out = String::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+fn line_of(starts: &[usize], pos: usize) -> usize {
+    starts
+        .partition_point(|start| *start <= pos)
+        .saturating_sub(1)
 }
 
 /// Files in `src/` that are test code as a whole: declared by a module item
