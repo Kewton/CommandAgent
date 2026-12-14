@@ -62,7 +62,8 @@ overage is reported as `over_budget`. The previous character rule
 provider that reports nothing or under-reports is never compacted later than
 before; on a character overage the loop may still remove protected history as
 before, and an overage it cannot remove prints the same warning as before. When
-the fixed overhead alone reaches the budget the loop keeps its previous behavior. A reply whose prompt-token count is absent or zero
+the fixed overhead alone reaches the budget the loop keeps its previous
+behavior. A reply whose prompt-token count is absent or zero
 drops the anchor, so the next turn falls back to the estimate instead of firing
 on a stale count. Every compaction that the token trigger runs records one
 `compaction_applied` event with `trigger_basis` (`actual_usage`,

@@ -119,8 +119,17 @@ These are records of what the wallet does not cover.
   `planner/runner/driver.rs`), its fixed type is lost on the way. G5 reads the handle's own record
   of the refusal, so none is missed, and no production code downcasts to find it. A reader of the
   error text sees the words, not the type.
-- **B7:** the decision of the R4-I/O notice (`unrecorded_cleanup`) is covered by tests. Its caller,
-  which passes `bind_refused`, has no seam and is not covered by a test.
+- **B7 (closed, Issue #1068):** the decision of the R4-I/O notice (`unrecorded_cleanup`) and
+  its caller, which passes `bind_refused`, are covered by tests. The caller's only fault is
+  injected at the call unit: `ProposalTool`'s `#[cfg(test)]` `CleanupSeam`, armed by
+  `fail_cleanup_for_test`, answers in place of `record_failure`'s save after a failed attempt, so
+  the real `begin` and the real bind run. Three caller tests in
+  `src/tools/profile_tools/effects.rs` hold the contract: a refused bind with an unsaved cleanup
+  starts no process, keeps its own `run_budget_refused` error, and is told exactly once; a held
+  bind and a call with no wallet reach the seam with the same unsaved cleanup and are told
+  nothing. Passing `bind_refused` as `false` or removing the `tell_unrecorded` call makes the
+  first test fail. A product build has no seam and saves through `record_failure` as before; the
+  event name, its schema and the output with no wallet are unchanged.
 - **B3:** the 240-second limit of a final repair is the host's own judgement
   (`FINAL_ACCEPTANCE_REPAIR_WALL_CLOCK_CAP` in `src/planner/final_acceptance.rs`, compared with
   `Instant::elapsed()` in `src/planner/runner/phase/flow.rs`). The wallet has no entry that widens
