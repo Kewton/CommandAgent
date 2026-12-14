@@ -241,16 +241,14 @@ fn recovery_fix_repairs_removed_caller_api_once_inside_same_recovery() {
         .join("tests/corpus/apps/issue399-phase6-ab-uat/fixtures/recovery-api-preservation");
     std::fs::create_dir_all(dir.path().join("pipeline")).unwrap();
     std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
-    std::fs::copy(
-        fixture.join("pipeline/main.py"),
-        dir.path().join("pipeline/main.py"),
-    )
-    .unwrap();
-    std::fs::copy(
-        fixture.join("scripts/repro.py"),
-        dir.path().join("scripts/repro.py"),
-    )
-    .unwrap();
+    crate::exec_fixture_copy::copy_via_stage(
+        &fixture.join("pipeline/main.py"),
+        &dir.path().join("pipeline/main.py"),
+    );
+    crate::exec_fixture_copy::copy_via_stage(
+        &fixture.join("scripts/repro.py"),
+        &dir.path().join("scripts/repro.py"),
+    );
     let contract_path = dir.path().join("completion-contract.json");
     std::fs::write(
         &contract_path,
