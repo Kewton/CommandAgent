@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 const FIXTURE: &str =
     include_str!("../corpus/apps/post-edit-low-budget-wrap-up/fixtures/events.jsonl");
+const CORPUS_README: &str = include_str!("../corpus/apps/post-edit-low-budget-wrap-up/README.md");
 const PROMPT: &str = "Edit the workspace file and check it with shell commands.";
 const EVENT: &str = "post_edit_low_budget_wrap_up";
 const STEP1_MARKER: &str = "does not complete the run";
@@ -674,6 +675,16 @@ fn every_fixture_row_has_a_test() {
 }
 
 #[test]
+fn every_fixture_scenario_is_named_in_the_readme() {
+    for id in ROW_IDS {
+        assert!(
+            CORPUS_README.contains(&format!("`{id}`")),
+            "the corpus README does not name the {id} scenario"
+        );
+    }
+}
+
+#[test]
 fn fires_once_at_threshold_with_max_iterations_four() {
     let row = row("threshold-fires-once-with-edits");
     assert_eq!(iteration_limit(&row), 7);
@@ -788,11 +799,62 @@ fn does_not_relax_gates_or_dangerous_cap() {
 
 #[test]
 fn silent_on_contract_and_non_generic() {
-    for id in ["contract-silence", "non-generic-silence"] {
-        let trace = check_row(&row(id));
-        assert_eq!(notices(&trace).len(), 0, "{id}");
-        assert_eq!(trace.event_count(EVENT), 0, "{id}");
-    }
+    // The corpus row stops on its first contract repair attempt: the verify
+    // command fails on the first write, and the following Bash turn changes no
+    // file, so the run ends after two requests. Pin that stop and the error
+    // flag first.
+    let contract = check_row(&row("contract-silence"));
+    assert!(
+        contract.outcome.is_none(),
+        "the contract run stops on an error, not on a final"
+    );
+    let error = contract
+        .error
+        .as_deref()
+        .expect("the contract repair stops the run");
+    assert!(
+        error.contains("completion contract verify repair made no file changes"),
+        "{error}"
+    );
+
+    // The same contract scope must also stay silent once the run reaches the
+    // notice threshold. The fixture's verify command stops the run before that
+    // point, and the fixture is outside this issue's scope, so this test
+    // derives the same row with the verify command removed: the contract is
+    // still present, which is what excludes the notice.
+    let mut threshold_row = row("contract-silence");
+    threshold_row["contract"]
+        .as_object_mut()
+        .unwrap()
+        .remove("verify_commands");
+    let trace = check_row(&threshold_row);
+    assert_eq!(notices(&trace).len(), 0);
+    assert_eq!(trace.event_count(EVENT), 0);
+    assert!(
+        trace.outcome.is_none(),
+        "the threshold run stops on an error, not on a final"
+    );
+    let error = trace
+        .error
+        .as_deref()
+        .expect("the derived contract run ends with a budget error");
+    assert!(
+        error.starts_with("budget_exhausted:workspace_progress_recorded:"),
+        "{error}"
+    );
+    assert_eq!(
+        trace.remaining_replies, 0,
+        "the threshold run left scripted replies unused"
+    );
+    assert!(
+        trace.requests.len() >= 6,
+        "the threshold run made only {} requests",
+        trace.requests.len()
+    );
+
+    let trace = check_row(&row("non-generic-silence"));
+    assert_eq!(notices(&trace).len(), 0);
+    assert_eq!(trace.event_count(EVENT), 0);
 }
 
 #[test]
@@ -837,6 +899,22 @@ fn survives_compaction_on_same_turn() {
     // The notice is in the final message of the request that compaction fed.
     let last = trace.requests[4].last().expect("a final user message");
     assert!(last.content.contains(notice(3)), "{}", last.content);
+    // Compaction must be recorded on that turn, not only the notice survive:
+    // the one-token budget records one over-budget compaction before every
+    // request, so the notice turn carries its own record.
+    let notice_index = trace
+        .events
+        .iter()
+        .position(|event| event["event"] == EVENT)
+        .expect("the notice event");
+    let compactions_before = trace.events[..notice_index]
+        .iter()
+        .filter(|event| event["event"] == "compaction_over_budget")
+        .count();
+    assert_eq!(
+        compactions_before, found[0].request,
+        "every request, including the notice turn, records its compaction"
+    );
 }
 
 #[test]

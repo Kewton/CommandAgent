@@ -8,11 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
 - Contributor tooling: the remaining test fixture copies of data, settings and
   golden files (the 12 files named in #1380) also go through the shared
   separate-process `copy_via_stage` helper now, so the isolation guardrail's R3
   `fs::copy` rows for those files are gone; fixture contents, modes and
   assertions are unchanged. (#1380)
+- Tests: the low-budget wrap-up corpus README names every scenario, the contract-silence test pins the stop, the error flag and a threshold run, the compaction-on-notice-turn test records that compaction ran on that turn, and the budget-closing mode is restored through a drop guard even on panic. (#1300)
 
 ## [0.1.16] - 2026-12-14
 
