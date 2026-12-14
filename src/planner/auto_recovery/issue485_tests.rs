@@ -270,6 +270,7 @@ mod tests {
 
     #[test]
     fn issue485_saved_scaffold_stops_real_recovery_and_process_without_restore() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         let (config, candidate) = configure(root.path(), "scaffold");
         assert!(
@@ -370,6 +371,7 @@ mod tests {
 
     #[test]
     fn issue485_business_artifact_and_remaining_completion_gates_are_independent() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for case in [
             "business-all",
             "business-missing-interaction",

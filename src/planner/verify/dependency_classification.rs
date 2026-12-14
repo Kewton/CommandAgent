@@ -36,6 +36,7 @@ mod tests {
 
     #[test]
     fn measured_workspace_python_script_failure_is_not_dependency_setup() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("verify_pipeline.py"),
@@ -215,6 +216,7 @@ mod tests {
 
     #[test]
     fn node_relative_module_missing_does_not_run_dependency_lifecycle() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("smoke-check.js"),

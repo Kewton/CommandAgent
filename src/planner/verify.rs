@@ -3664,7 +3664,7 @@ mod tests {
     #[test]
     #[ignore]
     fn raw_verify_command_uses_normalized_env_child() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         let checker = dir.path().join("check-env.sh");
         write_executable(
             &checker,
@@ -3772,7 +3772,7 @@ mod tests {
 
     #[test]
     fn nextjs_type_error_build_failure_is_implementation_compile_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         write_fake_next_build_workspace(
             dir.path(),
             "#!/bin/sh\n\
@@ -3840,7 +3840,7 @@ mod tests {
 
     #[test]
     fn nextjs_swc_lifecycle_frame_is_compile_error_not_dependency_lifecycle_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         write_fake_next_build_workspace(
             dir.path(),
             "#!/bin/sh\n\
@@ -3911,7 +3911,7 @@ EOF\n\
 
     #[test]
     fn nextjs_cannot_find_module_build_failure_stays_dependency_missing() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         write_fake_next_build_workspace(
             dir.path(),
             "#!/bin/sh\n\
@@ -3942,7 +3942,7 @@ EOF\n\
 
     #[test]
     fn setup_authority_dependency_probe_installs_before_raw_verify_command() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,
@@ -3993,7 +3993,7 @@ EOF\n\
 
     #[test]
     fn verify_install_segment_substitutes_reconcile_then_runs_remaining_verify() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test/events.jsonl");
         std::fs::write(
             dir.path().join("package.json"),
@@ -4049,7 +4049,7 @@ EOF\n\
 
     #[test]
     fn pip_install_segment_substitutes_before_remaining_python_verify() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(dir.path().join("src/main.py"), "print('ok')\n").unwrap();
         std::fs::write(
@@ -4098,7 +4098,7 @@ EOF\n\
 
     #[test]
     fn setup_step_empty_verify_declared_dependencies_runs_state_install_lifecycle() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"dependencies":{"left-pad":"^1.3.0"}}"#,
@@ -4151,7 +4151,7 @@ EOF\n\
 
     #[test]
     fn raw_cannot_find_module_routes_to_dependency_setup_target() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         let failing = dir.path().join("missing-module.sh");
         write_executable(
             &failing,
@@ -4234,7 +4234,7 @@ EOF\n\
 
     #[test]
     fn runtime_oracle_repairs_grep_dash_pattern_false_negative_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         std::fs::write(
             dir.path().join("package.json"),
@@ -4267,7 +4267,7 @@ EOF\n\
 
     #[test]
     fn runtime_oracle_keeps_normalized_grep_no_match_as_artifact_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"scripts":{"dev":"next dev -p 3000","build":"next build"}}"#,
@@ -4448,7 +4448,7 @@ EOF\n\
 
     #[test]
     fn python_cli_pytest_timeout_uses_compileall_substitution_when_available() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         std::fs::create_dir_all(dir.path().join("src/anvil_app")).unwrap();
         std::fs::write(dir.path().join("src/anvil_app/main.py"), "print('ok')\n").unwrap();

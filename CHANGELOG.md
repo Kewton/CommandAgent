@@ -10,6 +10,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Contributor tooling: `scripts/measure_test_memory.py` measures the build
+  stage (`--no-run`) and the test stage with separate process-tree samplers
+  under one heavy-lock wrapper session, and reports each stage's peak, the
+  processes at the peak, the wall time and the ratio to the unchanged
+  12,288 MB cap, plus the overall worst case; a stage that yields no valid
+  sample fails with exit 2 instead of being silently omitted, and a sample
+  that crosses the stage boundary is discarded and retaken. `--nextest`
+  measures the full nextest run on demand, and the unit tests cover the
+  sampler's pure functions with synthetic `ps` output. (#1353)
+- Tests: the five runner test modules outside the aggregate budget
+  (`issue420_step_completion_tests.rs`, `issue424_compile_rollback_tests.rs`,
+  `issue442_preset_routing_tests.rs`, `recovery_acceptance_contract_tests.rs`,
+  `recovery_host_verification_tests.rs`) now have a second list that holds each
+  file at its current line count with no slack, and any `.rs` under
+  `src/planner/runner/tests/` that is in neither list fails the guardrail; the
+  aggregate baseline and the existing 22-file list are unchanged. (#1060)
+- Tests: the R4-I/O cleanup notice's caller now has a `#[cfg(test)]` per-call seam over the G4 save, and three caller tests hold that a refused bind with an unsaved cleanup is told exactly once while a held bind and a run with no wallet are not; the B7 limit in `docs/dev/structured-run-budget.md` is closed. (#1068)
+- Tests: the planner `auto_recovery`, `recovery_repair_obligation` and `verify`
+  lib tests now take the `SandboxTestState` guard, so the #1047 detector no
+  longer records unguarded reads of the process-wide sandbox state from these
+  modules; test bodies and assertions are unchanged and the stage 2 `ENFORCE`
+  flag stays off. (#1047, stage 2 PR a)
 - Tests: the H6 weaknesses from #976 are observed at their boundaries now. The REPL's one
   `begin_command` call is read from code alone, with comments and string literals removed, and
   still held inside the loop after the empty-line block and before the dispatch; auto recovery's
@@ -37,6 +59,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reaches the low watermark, the corpus README says `removed_groups` counts
   groups, and the long line in the English configuration guide is wrapped.
   (#1301)
+
+### Fixed
+
+- Bash path confinement: a command line that ends inside an unclosed `${` no
+  longer panics the path tokenizer; the trailing `${` is read as a dynamic,
+  non-simple expansion exactly as `${}` is, so an unclosed expansion never
+  admits a path a closed one refuses, and every input that did not panic keeps
+  its decision. (#1390)
+- Bash path confinement: the embedded absolute-path scan advances past the character that ended a candidate by its UTF-8 length instead of one byte, so a no-break space (U+00A0), em space (U+2003), or ideographic space (U+3000) after an absolute path no longer panics; every path decision is unchanged. (#1386)
 
 ## [0.1.16] - 2026-12-14
 

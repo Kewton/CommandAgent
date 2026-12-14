@@ -383,11 +383,13 @@ mod tests {
 
     #[test]
     fn issue456_create_driver_binds_inspection_then_reaches_real_edit_and_registered_verify() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         driver_replay(true);
     }
 
     #[test]
     fn issue456_create_failed_registered_check_rejects_candidate_promotion() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         driver_replay(false);
     }
 

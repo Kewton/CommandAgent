@@ -20,6 +20,7 @@ fn with_inline_command(command: &str) -> (tempfile::TempDir, Config) {
 
 #[test]
 fn issue479_attached_frozen_inline_refuses_app_only_repair() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     for command in [
         "node --eval=\"console.log(1)\"",
         "node -e\"console.log(1)\"",
@@ -52,6 +53,7 @@ fn issue479_attached_frozen_inline_refuses_app_only_repair() {
 
 #[test]
 fn issue479_frozen_inline_stops_admission_without_app_worker_or_contract_mutation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (root, c) = with_inline();
     let before = std::fs::read(c.completion_contract_path.as_ref().unwrap()).unwrap();
     let raw = plan();
@@ -83,6 +85,7 @@ fn issue479_frozen_inline_stops_admission_without_app_worker_or_contract_mutatio
 
 #[test]
 fn issue479_inline_diagnosis_blocks_pending_and_unrelated_edits_but_keeps_preservation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, c) = with_inline();
     let mut group = plan();
     group.steps.push(step("remaining-store", STORE));
@@ -117,6 +120,7 @@ fn issue479_inline_diagnosis_blocks_pending_and_unrelated_edits_but_keeps_preser
 
 #[test]
 fn issue479_frozen_file_backed_weak_verifier_is_identified_without_granting_write_authority() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (_root, c) = setup_with(|c| {
         std::fs::write(
             c.workspace_root.join("checks/target.js"),
