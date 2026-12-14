@@ -20,8 +20,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   byte. For C4 the existing "G5 answers before the plan" test is kept unchanged and a second one
   holds G5 before the stages a profile declares; a third binds a run the admission built, sealed
   every declared target through its own ledger, and shows G5 answering before the sealed set at
-  the final gate and at the session funnel. The stage module's test-only seal helper is the only
-  change under `src/planner/structured_stages/`; product behavior is unchanged. (#1061)
+  the final gate. The session funnel is also observed at `StageScope::All`: an unsealed run is
+  refused, a sealed run passes, and the same sealed run with a wallet refusal answers G5's
+  `CommandRefusal` first; the `Touched` case is kept. The stage module's test-only seal helper is
+  the only change under `src/planner/structured_stages/`; product behavior is unchanged. (#1061)
 - Contributor tooling: the remaining test fixture copies of data, settings and
   golden files (the 12 files named in #1380) also go through the shared
   separate-process `copy_via_stage` helper now, so the isolation guardrail's R3

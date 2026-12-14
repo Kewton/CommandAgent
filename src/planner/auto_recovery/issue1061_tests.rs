@@ -84,8 +84,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (config, wallet) = refused_command(root.path(), 3);
 
-        let mut first = driver(Vec::new());
-        let error = drive(&config, failed(recoverable(candidate("first"))), &mut first).unwrap_err();
+        let mut first = driver(vec![success("recovered")]);
+        let error = drive(
+            &config,
+            failed(recoverable(contract_bound_candidate("first"))),
+            &mut first,
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("scripted honest failure"),
             "the attempt's own error is returned: {error:#}"
@@ -107,10 +112,10 @@ mod tests {
         );
         assert_eq!(stopped["recovery_plan_auto_runs_used"], 0);
 
-        let mut second = driver(Vec::new());
+        let mut second = driver(vec![success("recovered")]);
         let again = drive(
             &config,
-            failed(recoverable(candidate("second"))),
+            failed(recoverable(contract_bound_candidate("second"))),
             &mut second,
         );
         assert!(again.is_err(), "the command is still no success");
@@ -122,10 +127,15 @@ mod tests {
             0,
             "nothing completed"
         );
+        let stops = after_second
+            .iter()
+            .filter(|entry| entry["event"] == "recovery_plan_auto_run_stopped")
+            .collect::<Vec<_>>();
+        assert_eq!(stops.len(), 2, "each run said why it stopped");
         assert_eq!(
-            count(&after_second, "recovery_plan_auto_run_stopped"),
-            2,
-            "each run said why it stopped"
+            stops[1]["recovery_plan_auto_run_stop_reason"], "not_recoverable",
+            "the second run stopped for the refusal: {}",
+            stops[1]
         );
         assert!(
             crate::structured_budget::outcome::refusal(&config).is_some(),

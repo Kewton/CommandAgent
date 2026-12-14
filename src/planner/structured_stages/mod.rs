@@ -1439,7 +1439,7 @@ pub(crate) mod test_support {
             .open_ledger(now_ms, &WorkspaceBytes::new(&workspace))
             .expect("the run's ledger opens");
         let admitted = contract.target(target).expect("the target").clone();
-        let mut bytes = FakeBytes::default();
+        let bytes = FakeBytes::default();
         let revision = held
             .lock()
             .expect("the ledger lock")
@@ -1485,10 +1485,13 @@ pub(crate) mod test_support {
             .answer(CommitObservation::Stood(Box::new(commit)))
             .expect("the commit")
             .expect("a decision");
+        assert!(
+            matches!(decision, CommitDecision::Sealed { .. }),
+            "{decision:?}"
+        );
         let file = workspace.join(&admitted.output_path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, content).unwrap();
-        bytes.put(&admitted.output_path, content);
         decision
     }
 }

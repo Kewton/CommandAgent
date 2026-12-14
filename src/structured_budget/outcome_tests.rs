@@ -474,12 +474,14 @@ fn a_sealed_stage_is_no_success_once_the_wallet_refused_body() {
 }
 
 /// The session entry the funnel stands at the end of. A client of this one seals the bound stage
-/// on its first call, so the funnel meets a sealed run — the state the earlier tests could not
-/// put in front of it.
+/// on its first call when `seal` is set, writes the required artifact, and says it is done on the
+/// calls after that so the session can end.
 #[derive(Clone)]
 struct SealingClient {
     config: Config,
-    sealed: bool,
+    seal: bool,
+    sealed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     reply: AssistantReply,
 }
 
@@ -505,11 +507,15 @@ impl ChatClient for SealingClient {
         _tools: &[ToolSpec],
         _native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
-        if !self.sealed {
-            self.sealed = true;
+        use std::sync::atomic::Ordering;
+        if self.seal && !self.sealed.swap(true, Ordering::SeqCst) {
             seal_the_stage(&self.config)?;
         }
-        Ok(self.reply.clone())
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(self.reply.clone())
+        } else {
+            Ok(AssistantReply::text("done"))
+        }
     }
 }
 
@@ -543,6 +549,74 @@ fn seal_the_stage(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The fixture's parent half: one operator root and extension profile, and a child process that
+/// reads them through `own_process::run_with_env` (no process environment is changed here).
+fn run_stage_child(test: &str, body: fn()) {
+    let (_fixture, base) = stage_fixture();
+    let operator = base.join("operator");
+    let env = [
+        (
+            "COMMANDAGENT_ADAPTER_CONFIG_ROOT",
+            operator.to_str().unwrap(),
+        ),
+        ("COMMANDAGENT_TEST_STAGE_ROOT", base.to_str().unwrap()),
+    ];
+    let module = module_path!().split_once("::").unwrap().1;
+    crate::cli_pack::tests::own_process::run_with_env(
+        &format!("{module}::{test}"),
+        body,
+        &env,
+        &[],
+    );
+}
+
+/// A config on a workspace of its own under the fixture. Its sandbox facts are installed by
+/// [`install_stage_sandbox`].
+fn stage_config(base: &Path, name: &str) -> Config {
+    let root = base.join(name);
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(workspace.join("out")).unwrap();
+    let parsed = crate::provider_cli::parse_from([
+        "commandagent",
+        "--cwd",
+        workspace.to_str().unwrap(),
+        "--state-dir",
+        root.join("state").to_str().unwrap(),
+        "--extension-root",
+        base.join("extension").to_str().unwrap(),
+        "--profile",
+        "stage-1061",
+    ])
+    .unwrap();
+    let mut config =
+        Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
+    config.yes = true;
+    config.max_iterations = 20;
+    config.eval_events_path = Some(root.join("events.jsonl"));
+    config
+}
+
+/// The session's own stage facts ask for the applied sandbox. The guard holds it for the body.
+fn install_stage_sandbox(
+    base: &Path,
+    workspace: &Path,
+) -> crate::tools::os_sandbox::SandboxTestState {
+    use crate::tools::os_sandbox::{SandboxAvailability, SandboxMode, SandboxPolicy};
+
+    let sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+    let run_tmp = base.join("run-tmp");
+    std::fs::create_dir_all(&run_tmp).unwrap();
+    std::fs::create_dir_all(base.join("home")).unwrap();
+    crate::tools::os_sandbox::install_for_test(
+        SandboxMode::Auto,
+        SandboxPolicy::with_home(workspace, &run_tmp, base.join("home")),
+        SandboxAvailability::Available,
+    );
+    sandbox
+}
+
+/// The final-acceptance-repair entry: its scope is `RunSessionScope::PlanRunStep`, so the funnel
+/// judges `StageScope::Touched`. Kept as it was; the `All` observations are below.
 fn stage_session(
     config: &Config,
     client: &mut dyn ChatClient,
@@ -558,101 +632,78 @@ fn stage_session(
     )
 }
 
-/// The same sealed stage at the session's own end: `StageFunnel::finish` must let a sealed run
-/// succeed, and must still answer a wallet refusal first. Without the funnel's G5 check the
-/// sealed run would be a success, so this is the observation the unsealed funnel tests lacked.
-#[test]
-fn a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused() {
-    let test = "a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused";
-    let module = module_path!().split_once("::").unwrap().1;
-    let (_fixture, base) = stage_fixture();
-    let operator = base.join("operator");
-    let env = [
-        (
-            "COMMANDAGENT_ADAPTER_CONFIG_ROOT",
-            operator.to_str().unwrap(),
-        ),
-        ("COMMANDAGENT_TEST_STAGE_ROOT", base.to_str().unwrap()),
-    ];
-    crate::cli_pack::tests::own_process::run_with_env(
-        &format!("{module}::{test}"),
-        a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused_body,
-        &env,
-        &[],
-    );
+/// The minimal-loop entry: `RunSessionOptions::default()` is `RunSessionScope::MinimalLoop`, so
+/// the funnel judges `StageScope::All`.
+fn stage_session_all(
+    config: &Config,
+    client: &mut dyn ChatClient,
+) -> anyhow::Result<RunSessionOutcome> {
+    run_session_with_outcome_with_options(
+        client,
+        &mut SessionSnapshot::new(),
+        "Repair final acceptance.\n\nRequired final artifacts:\n- target.txt",
+        &["target.txt".to_string()],
+        config,
+        &NOOP_UI,
+        RunSessionOptions::default(),
+    )
 }
 
-fn a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused_body() {
-    use crate::planner::structured_stages::StageScope;
-    use crate::planner::structured_stages::contract::StageRunFacts;
-    use crate::planner::structured_stages::ledger::LedgerEntry;
-    use crate::tools::os_sandbox::{SandboxAvailability, SandboxMode, SandboxPolicy};
-
-    let base = PathBuf::from(std::env::var("COMMANDAGENT_TEST_STAGE_ROOT").unwrap());
-    let workspace = base.join("workspace");
-    let extension = base.join("extension");
-    let parsed = crate::provider_cli::parse_from([
-        "commandagent",
-        "--cwd",
-        workspace.to_str().unwrap(),
-        "--state-dir",
-        base.join("state").to_str().unwrap(),
-        "--extension-root",
-        extension.to_str().unwrap(),
-        "--profile",
-        "stage-1061",
-    ])
-    .unwrap();
-    let mut config =
-        Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
-    config.yes = true;
-    config.max_iterations = 4;
-    config.eval_events_path = Some(base.join("events.jsonl"));
-
-    // The session's own stage facts ask for the applied sandbox; this process installs one.
-    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
-    let run_tmp = base.join("run-tmp");
-    std::fs::create_dir_all(&run_tmp).unwrap();
-    std::fs::create_dir_all(base.join("home")).unwrap();
-    crate::tools::os_sandbox::install_for_test(
-        SandboxMode::Auto,
-        SandboxPolicy::with_home(&workspace, &run_tmp, base.join("home")),
-        SandboxAvailability::Available,
-    );
-
-    let reply = write("target.txt", "done\n");
-    let mut client = SealingClient {
-        config: config.clone(),
-        sealed: false,
-        reply: reply.clone(),
-    };
-    let outcome = stage_session(&config, &mut client);
-    assert!(outcome.is_ok(), "{:?}", outcome.err());
-
-    // The stage itself is sealed, so the next session meets a sealed run.
+fn stage_run_of(config: &Config) -> std::sync::Arc<crate::planner::structured_stages::StageRun> {
     let admitted =
         crate::tools::profile_tools::admit_selected(&config.workspace_root, &config.profile, None)
             .unwrap()
             .expect("the profile declares a stage");
     let run = admitted.stage_run().expect("a stage run");
     run.bind_session(
-        StageRunFacts::for_test(true, false),
+        crate::planner::structured_stages::contract::StageRunFacts::for_test(true, false),
         &config.state_dir,
-        LedgerEntry::Fresh,
+        crate::planner::structured_stages::ledger::LedgerEntry::Fresh,
     )
     .unwrap();
+    run
+}
+
+/// The same sealed stage at the session's own end, in a final-acceptance repair (`Touched`): the
+/// funnel must let a sealed run succeed, and must still answer a wallet refusal first.
+#[test]
+fn a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused() {
+    run_stage_child(
+        "a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused",
+        a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused_body,
+    );
+}
+
+fn a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused_body() {
+    let base = PathBuf::from(std::env::var("COMMANDAGENT_TEST_STAGE_ROOT").unwrap());
+    let config = stage_config(&base, "touched");
+    let _sandbox = install_stage_sandbox(&base, &config.workspace_root);
+
+    let reply = write("target.txt", "done\n");
+    let mut client = SealingClient {
+        config: config.clone(),
+        seal: true,
+        sealed: Default::default(),
+        calls: Default::default(),
+        reply: reply.clone(),
+    };
+    let outcome = stage_session(&config, &mut client);
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
     assert_eq!(
-        run.judge(StageScope::All),
+        stage_run_of(&config).judge(crate::planner::structured_stages::StageScope::All),
         None,
         "the session sealed every declared target"
     );
 
     let wallet = TestWallet::open(cheap);
     wallet.send(BIG, None).unwrap_err();
+    let mut config = config;
     config.field_sources.run_budget = Some(wallet.handle.clone());
     let mut refused = SealingClient {
         config: config.clone(),
-        sealed: false,
+        seal: true,
+        sealed: Default::default(),
+        calls: Default::default(),
         reply,
     };
     let error = stage_session(&config, &mut refused).unwrap_err();
@@ -661,6 +712,103 @@ fn a_session_with_a_sealed_stage_is_no_success_once_the_wallet_refused_body() {
         command_refusal(&error),
         Some(expected),
         "the funnel answers G5 before the sealed stage: {error:#}"
+    );
+}
+
+/// `StageScope::All`, no seal: the funnel opens the ledger and refuses the session's success.
+#[test]
+fn an_unsealed_stage_at_the_session_funnel_is_no_success() {
+    run_stage_child(
+        "an_unsealed_stage_at_the_session_funnel_is_no_success",
+        an_unsealed_stage_at_the_session_funnel_is_no_success_body,
+    );
+}
+
+fn an_unsealed_stage_at_the_session_funnel_is_no_success_body() {
+    let base = PathBuf::from(std::env::var("COMMANDAGENT_TEST_STAGE_ROOT").unwrap());
+    let config = stage_config(&base, "unsealed");
+    let _sandbox = install_stage_sandbox(&base, &config.workspace_root);
+
+    let mut client = SealingClient {
+        config: config.clone(),
+        seal: false,
+        sealed: Default::default(),
+        calls: Default::default(),
+        reply: write("target.txt", "done\n"),
+    };
+    let error = stage_session_all(&config, &mut client).unwrap_err();
+    assert!(
+        error.to_string().contains("stage_incomplete"),
+        "the funnel refuses the unsealed stage: {error:#}"
+    );
+}
+
+/// `StageScope::All`, every declared target sealed, no refusal: the funnel passes.
+#[test]
+fn a_sealed_stage_at_the_session_funnel_succeeds() {
+    run_stage_child(
+        "a_sealed_stage_at_the_session_funnel_succeeds",
+        a_sealed_stage_at_the_session_funnel_succeeds_body,
+    );
+}
+
+fn a_sealed_stage_at_the_session_funnel_succeeds_body() {
+    let base = PathBuf::from(std::env::var("COMMANDAGENT_TEST_STAGE_ROOT").unwrap());
+    let config = stage_config(&base, "sealed");
+    let _sandbox = install_stage_sandbox(&base, &config.workspace_root);
+
+    let mut client = SealingClient {
+        config: config.clone(),
+        seal: true,
+        sealed: Default::default(),
+        calls: Default::default(),
+        reply: write("target.txt", "done\n"),
+    };
+    let outcome = stage_session_all(&config, &mut client);
+    assert!(outcome.is_ok(), "{:?}", outcome.err());
+    assert_eq!(
+        stage_run_of(&config).judge(crate::planner::structured_stages::StageScope::All),
+        None,
+        "the sealed run is what the funnel judged"
+    );
+}
+
+/// `StageScope::All`, the same sealed state under a wallet refusal: the funnel returns G5's
+/// `CommandRefusal`, not a success.
+#[test]
+fn a_sealed_stage_at_the_session_funnel_is_no_success_once_the_wallet_refused() {
+    run_stage_child(
+        "a_sealed_stage_at_the_session_funnel_is_no_success_once_the_wallet_refused",
+        a_sealed_stage_at_the_session_funnel_is_no_success_once_the_wallet_refused_body,
+    );
+}
+
+fn a_sealed_stage_at_the_session_funnel_is_no_success_once_the_wallet_refused_body() {
+    let base = PathBuf::from(std::env::var("COMMANDAGENT_TEST_STAGE_ROOT").unwrap());
+    let mut config = stage_config(&base, "sealed-refused");
+    let _sandbox = install_stage_sandbox(&base, &config.workspace_root);
+
+    let wallet = TestWallet::open(cheap);
+    wallet.send(BIG, None).unwrap_err();
+    config.field_sources.run_budget = Some(wallet.handle.clone());
+    let mut client = SealingClient {
+        config: config.clone(),
+        seal: true,
+        sealed: Default::default(),
+        calls: Default::default(),
+        reply: write("target.txt", "done\n"),
+    };
+    let error = stage_session_all(&config, &mut client).unwrap_err();
+    let expected = CommandRefusal::SendRefused(limit(BudgetRefusal::CostExceeded));
+    assert_eq!(
+        command_refusal(&error),
+        Some(expected),
+        "the funnel answers G5 before the sealed stage: {error:#}"
+    );
+    assert_eq!(
+        stage_run_of(&config).judge(crate::planner::structured_stages::StageScope::All),
+        None,
+        "the run the funnel judged was sealed"
     );
 }
 
