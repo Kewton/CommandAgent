@@ -3,8 +3,8 @@
 Every case works on synthetic ``ps -axo pid,ppid,rss,comm`` text. No real
 process is measured and the heavy-lock wrapper is never started, so the suite is
 safe to run next to other work. The pure functions under test are the process
-tree walk, the RSS sum, the peak selection, the top-N rendering and the ratio to
-the unchanged 12,288 MB cap.
+tree walk, the RSS sum, the per-stage peak selection, the top-N rendering, the
+stage table and the ratio to the unchanged 12,288 MB cap.
 """
 
 from __future__ import annotations
@@ -57,6 +57,22 @@ def peak(total_kb: int, elapsed_s: float = 1.0, top=()) -> measure.Peak:
         elapsed_s=elapsed_s,
         count=len(top),
         top=tuple(top),
+    )
+
+
+def stage_result(
+    name: str,
+    total_kb: int,
+    *,
+    elapsed_s: float = 1.0,
+    wall_s: float = 2.0,
+    command=(),
+) -> measure.StageResult:
+    return measure.StageResult(
+        name=name,
+        command=tuple(command),
+        peak=peak(total_kb, elapsed_s),
+        wall_s=wall_s,
     )
 
 
@@ -227,6 +243,135 @@ class CommandTest(unittest.TestCase):
         for argv in (["--lib", "--top", "0"], ["--lib", "--interval", "0"]):
             with self.assertRaises(SystemExit):
                 measure.parse_args(argv)
+
+
+class StageTest(unittest.TestCase):
+    def test_each_stage_keeps_its_own_peak(self) -> None:
+        tracker = measure.StageTracker(("build", "test"))
+        rustc = (measure.Process(1, 0, 1024, "rustc"),)
+        node = (measure.Process(2, 1, 4096, "node"),)
+        tracker.observe("build", measure.TreeSnapshot(8192 * 1024, 1, rustc), 10.0)
+        tracker.observe("test", measure.TreeSnapshot(2048 * 1024, 1, node), 1.0)
+        tracker.observe("test", measure.TreeSnapshot(9000 * 1024, 1, node), 2.0)
+        build = tracker.peak("build")
+        test = tracker.peak("test")
+        assert build is not None and test is not None
+        self.assertEqual(build.total_kb, 8192 * 1024)
+        self.assertEqual(test.total_kb, 9000 * 1024)
+        self.assertEqual((build.elapsed_s, test.elapsed_s), (10.0, 2.0))
+
+    def test_an_unknown_stage_is_refused(self) -> None:
+        tracker = measure.StageTracker(("build", "test"))
+        with self.assertRaises(KeyError):
+            tracker.observe("other", measure.TreeSnapshot(1, 1, ()), 1.0)
+
+    def test_worst_case_is_the_larger_stage(self) -> None:
+        build = stage_result("build", 8192 * 1024)
+        test = stage_result("test", 2048 * 1024)
+        self.assertIs(measure.worst_stage([build, test]), build)
+        self.assertIs(measure.worst_stage([test, build]), build)
+
+    def test_a_worst_case_tie_keeps_the_earlier_stage(self) -> None:
+        build = stage_result("build", 4096 * 1024)
+        test = stage_result("test", 4096 * 1024)
+        self.assertIs(measure.worst_stage([build, test]), build)
+
+    def test_an_empty_measurement_has_no_worst_case(self) -> None:
+        with self.assertRaises(ValueError):
+            measure.worst_stage([])
+
+
+class StageCommandTest(unittest.TestCase):
+    def test_the_build_stage_does_not_run_the_tests(self) -> None:
+        self.assertEqual(
+            measure.build_stage_command(True),
+            ["cargo", "test", "--lib", "--no-run"],
+        )
+        self.assertEqual(
+            measure.build_stage_command(False),
+            ["cargo", "nextest", "run", "--all-targets", "--no-run"],
+        )
+
+    def test_the_script_builds_then_marks_then_execs_the_run(self) -> None:
+        marker = Path("/tmp/stage-marker")
+        script = measure.stage_script(True, marker)
+        self.assertIn("cargo test --lib --no-run", script)
+        self.assertIn("cargo test --lib", script)
+        self.assertIn(": > /tmp/stage-marker", script)
+        self.assertIn("exec cargo test --lib", script)
+        self.assertLess(script.index("--no-run"), script.index(": >"))
+
+    def test_the_nextest_script_uses_the_nextest_stages(self) -> None:
+        script = measure.stage_script(False, Path("/tmp/stage-marker"))
+        self.assertIn("cargo nextest run --all-targets --no-run", script)
+        self.assertIn("exec cargo nextest run --all-targets", script)
+
+
+class StageRenderTest(unittest.TestCase):
+    def test_the_stage_table_has_one_row_per_stage(self) -> None:
+        stages = [
+            stage_result(
+                "build",
+                6144 * 1024,
+                elapsed_s=10.0,
+                wall_s=20.0,
+                command=["cargo", "test", "--lib", "--no-run"],
+            ),
+            stage_result(
+                "test",
+                2048 * 1024,
+                elapsed_s=3.0,
+                wall_s=40.0,
+                command=["cargo", "test", "--lib"],
+            ),
+        ]
+        table = measure.format_stage_table(stages, 12288)
+        self.assertIn("| stage | wall s | peak MB | cap % |", table)
+        self.assertIn("| build | 20.0 | 6144 | 50.0% | 10.0 | 0 | - |", table)
+        self.assertIn("| test | 40.0 | 2048 | 16.7% | 3.0 | 0 | - |", table)
+
+    def test_the_worst_case_line_names_the_larger_stage(self) -> None:
+        stages = [
+            stage_result("build", 6144 * 1024),
+            stage_result("test", 2048 * 1024),
+        ]
+        line = measure.format_worst_case(stages, 12288)
+        self.assertEqual(line, "worst case: build 6144 MB (50.0% of 12288 MB)")
+
+    def test_the_json_record_has_every_stage_and_the_worst_case(self) -> None:
+        stages = [
+            stage_result(
+                "build",
+                6144 * 1024,
+                wall_s=20.0,
+                command=["cargo", "test", "--lib", "--no-run"],
+            ),
+            stage_result(
+                "test",
+                2048 * 1024,
+                wall_s=40.0,
+                command=["cargo", "test", "--lib"],
+            ),
+        ]
+        measurement = measure.Measurement(
+            stages=tuple(stages),
+            start_load=(1.0, 2.0, 3.0),
+            exit_code=0,
+        )
+        record = json.loads(measure.json_record_stages(measurement, 12288))
+        self.assertEqual(
+            [entry["name"] for entry in record["stages"]], ["build", "test"]
+        )
+        self.assertEqual(
+            [entry["peak_mb"] for entry in record["stages"]], [6144, 2048]
+        )
+        self.assertEqual(
+            [entry["cap_percent"] for entry in record["stages"]], [50.0, 16.7]
+        )
+        self.assertEqual(record["worst"]["name"], "build")
+        self.assertEqual(record["worst"]["peak_mb"], 6144)
+        self.assertEqual(record["start_load"], [1.0, 2.0, 3.0])
+        self.assertEqual(record["exit_code"], 0)
 
 
 class WrapperGuardTest(unittest.TestCase):

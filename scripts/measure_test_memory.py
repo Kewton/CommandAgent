@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 """Measure the test-stage memory peak under the heavy-lock wrapper (Issue #1353).
 
-An on-demand measurement, not a gate. One parent-side sampler polls the whole
-process tree of the measured command every 0.5 s, sums resident set size, and
-reports the worst-case peak, the processes at the peak, the wall time and the
-ratio to the unchanged 12,288 MB process-tree cap. The script only reads the
-cap; the wrapper enforces it.
+An on-demand measurement, not a gate. A parent-side sampler polls the whole
+process tree of the measured command every 0.5 s and sums resident set size.
+It reports each stage's worst-case peak, the processes at the peak, the wall
+time and the ratio to the unchanged 12,288 MB process-tree cap, plus the
+overall worst case. The script only reads the cap; the wrapper enforces it.
 
-Measured commands:
+Measured stages, each with its own sampler, so a compile peak is never
+reported as a test peak:
 
-* ``--lib`` -- ``cargo test --lib``.
-* ``--nextest`` -- ``cargo nextest run --all-targets``.
+* build -- ``cargo test --lib --no-run`` (``--nextest``:
+  ``cargo nextest run --all-targets --no-run``).
+* test -- the run the build stage prepared, ``cargo test --lib``
+  (``--nextest``: ``cargo nextest run --all-targets``).
 
-Both run under ``/Volumes/SSD_NX/tmp/heavy-lock/with-heavy-lock``. The wrapper
-runs in its cargo class (``HEAVY_LOCK_CLASS=cargo``) so the cargo test runner's
-nested ``with-cargo-slot`` does not wait for the exclusive lock, and the
-wrapper's process-tree limit still applies. A missing wrapper is an error, not
-a reason to measure without it.
+Both stages run inside one
+``/Volumes/SSD_NX/tmp/heavy-lock/with-heavy-lock`` session, so no other
+worktree's cargo can interleave between them. The wrapper wraps
+``sh -c 'build && marker && exec test'`` and the parent sampler switches
+trackers when the marker appears; each stage's wall time carries up to one
+sampling interval of boundary error. The wrapper runs in its cargo class
+(``HEAVY_LOCK_CLASS=cargo``) so the cargo test runner's nested
+``with-cargo-slot`` does not wait for the exclusive lock, and the wrapper's
+process-tree limit still applies. A missing wrapper is an error, not a reason
+to measure without it.
 
 The cap is read from ``HEAVY_LOCK_RSS_LIMIT_MB`` for the report only; the
 wrapper applies the same variable. This script never raises or removes the cap
@@ -40,8 +48,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -55,6 +65,8 @@ PS_COMMAND = ("ps", "-axo", "pid,ppid,rss,comm")
 KB_PER_MB = 1024
 EXIT_OK = 0
 EXIT_USAGE = 2
+STAGE_BUILD = "build"
+STAGE_TEST = "test"
 
 
 class MeasureError(RuntimeError):
@@ -82,12 +94,31 @@ class TreeSnapshot:
 
 @dataclass(frozen=True)
 class Peak:
-    """The worst-case sample of one measurement."""
+    """The worst-case sample of one measurement stage."""
 
     total_kb: int
     elapsed_s: float
     count: int
     top: tuple[Process, ...]
+
+
+@dataclass(frozen=True)
+class StageResult:
+    """One measured stage: its command, peak and wall time."""
+
+    name: str
+    command: tuple[str, ...]
+    peak: Peak
+    wall_s: float
+
+
+@dataclass(frozen=True)
+class Measurement:
+    """The measured stages, the start load and the wrapper's exit code."""
+
+    stages: tuple[StageResult, ...]
+    start_load: tuple[float, ...]
+    exit_code: int
 
 
 def parse_ps(text: str) -> dict[int, Process]:
@@ -175,6 +206,28 @@ class PeakTracker:
         )
 
 
+class StageTracker:
+    """One independent peak per stage, so the two stages never mix."""
+
+    def __init__(self, names: Sequence[str]) -> None:
+        self._peaks = {name: PeakTracker() for name in names}
+
+    def observe(self, name: str, snapshot: TreeSnapshot, elapsed_s: float) -> None:
+        if name not in self._peaks:
+            raise KeyError(f"unknown stage {name!r}")
+        self._peaks[name].observe(snapshot, elapsed_s)
+
+    def peak(self, name: str) -> Peak | None:
+        return self._peaks[name].peak
+
+
+def worst_stage(stages: Sequence[StageResult]) -> StageResult:
+    """The stage with the largest peak; ties keep the earlier stage."""
+    if not stages:
+        raise ValueError("at least one stage is required")
+    return max(stages, key=lambda stage: stage.peak.total_kb)
+
+
 def kb_to_mb(kb: int) -> float:
     return kb / KB_PER_MB
 
@@ -235,10 +288,55 @@ def format_table(peak: Peak, wall_s: float, cap_mb: int) -> str:
     return f"{header}\n{row}"
 
 
+def format_stage_table(stages: Sequence[StageResult], cap_mb: int) -> str:
+    """Render one perf-notes-style markdown row per measured stage."""
+    header = (
+        "| stage | wall s | peak MB | cap % | t s | n | top processes at peak (MB) |\n"
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- |"
+    )
+    rows = [
+        f"| {stage.name} | {stage.wall_s:.1f} | "
+        f"{round(kb_to_mb(stage.peak.total_kb))} | "
+        f"{cap_percent(stage.peak.total_kb, cap_mb):.1f}% | "
+        f"{stage.peak.elapsed_s:.1f} | {stage.peak.count} | "
+        f"{format_top(stage.peak.top)} |"
+        for stage in stages
+    ]
+    return "\n".join([header, *rows])
+
+
+def format_worst_case(stages: Sequence[StageResult], cap_mb: int) -> str:
+    """Render the overall worst-case peak on one line."""
+    worst = worst_stage(stages)
+    percent = cap_percent(worst.peak.total_kb, cap_mb)
+    peak_mb = round(kb_to_mb(worst.peak.total_kb))
+    return (
+        f"worst case: {worst.name} {peak_mb} MB "
+        f"({percent:.1f}% of {cap_mb} MB)"
+    )
+
+
 def build_command(lib: bool) -> list[str]:
+    """The test-stage command: run what the build stage prepared."""
     if lib:
         return ["cargo", "test", "--lib"]
     return ["cargo", "nextest", "run", "--all-targets"]
+
+
+def build_stage_command(lib: bool) -> list[str]:
+    """The build-stage command: compile without running the tests."""
+    return [*build_command(lib), "--no-run"]
+
+
+def stage_script(lib: bool, marker: Path) -> str:
+    """The ``sh -c`` script: build, write the stage marker, then exec the run.
+
+    One wrapper session covers both stages; the marker is how the parent
+    sampler knows that the build stage ended and the test stage began.
+    """
+    build = shlex.join(build_stage_command(lib))
+    run = shlex.join(build_command(lib))
+    return f"{build} && : > {shlex.quote(str(marker))} && exec {run}"
 
 
 def sampled_snapshot(root_pid: int, top_n: int) -> TreeSnapshot:
@@ -257,47 +355,90 @@ def sampled_snapshot(root_pid: int, top_n: int) -> TreeSnapshot:
     return tree_snapshot(parse_ps(completed.stdout), root_pid, top_n)
 
 
-def measure(
-    command: Sequence[str],
+def measure_stages(
+    lib: bool,
     wrapper: Path,
-    cap_mb: int,
     interval_s: float,
     top_n: int,
-) -> tuple[Peak, float, int, list[float]]:
-    """Run ``command`` under ``wrapper`` and sample its tree until it exits."""
+) -> Measurement:
+    """Run the build and test stages under one wrapper session and sample both.
+
+    The wrapper holds one cargo slot for the whole ``sh -c`` script, so no
+    other worktree's cargo can start between the two stages. The parent
+    sampler switches trackers when the stage marker appears; each stage's
+    wall time therefore carries up to one sampling interval of boundary error.
+    """
     environment = dict(os.environ)
     # The wrapper's cargo class takes a cargo slot; the exclusive class would
     # wait for the nested with-cargo-slot and deadlock the measured command.
     environment["HEAVY_LOCK_CLASS"] = "cargo"
-    start_load = list(os.getloadavg())
-    start = time.monotonic()
-    try:
-        child = subprocess.Popen(
-            [str(wrapper), *command],
-            env=environment,
-        )
-    except OSError as exc:
-        raise MeasureError(f"could not start {wrapper}: {exc}") from exc
-    tracker = PeakTracker()
-    try:
-        while True:
-            tracker.observe(sampled_snapshot(child.pid, top_n), time.monotonic() - start)
-            if child.poll() is not None:
-                break
-            time.sleep(interval_s)
-    except BaseException:
-        child.terminate()
+    start_load = tuple(os.getloadavg())
+    with tempfile.TemporaryDirectory(prefix="measure-test-memory-") as temp_dir:
+        marker = Path(temp_dir) / "test-stage"
+        script = stage_script(lib, marker)
+        start = time.monotonic()
         try:
-            child.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.wait()
-        raise
-    wall_s = time.monotonic() - start
-    return_code = child.wait()
-    if tracker.peak is None:
+            child = subprocess.Popen(
+                [str(wrapper), "sh", "-c", script],
+                env=environment,
+            )
+        except OSError as exc:
+            raise MeasureError(f"could not start {wrapper}: {exc}") from exc
+        tracker = StageTracker((STAGE_BUILD, STAGE_TEST))
+        build_wall: float | None = None
+        stage: str = STAGE_BUILD
+        stage_start = 0.0
+        try:
+            while True:
+                now = time.monotonic() - start
+                if stage == STAGE_BUILD and marker.exists():
+                    stage = STAGE_TEST
+                    build_wall = now
+                    stage_start = now
+                tracker.observe(
+                    stage,
+                    sampled_snapshot(child.pid, top_n),
+                    now - stage_start,
+                )
+                if child.poll() is not None:
+                    break
+                time.sleep(interval_s)
+        except BaseException:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            raise
+        total_wall = time.monotonic() - start
+        return_code = child.wait()
+    if build_wall is None:
+        build_wall = total_wall
+    stages: list[StageResult] = []
+    build_peak = tracker.peak(STAGE_BUILD)
+    if build_peak is not None and build_peak.total_kb > 0:
+        stages.append(
+            StageResult(
+                name=STAGE_BUILD,
+                command=tuple(build_stage_command(lib)),
+                peak=build_peak,
+                wall_s=build_wall,
+            )
+        )
+    test_peak = tracker.peak(STAGE_TEST)
+    if test_peak is not None and test_peak.total_kb > 0:
+        stages.append(
+            StageResult(
+                name=STAGE_TEST,
+                command=tuple(build_command(lib)),
+                peak=test_peak,
+                wall_s=total_wall - build_wall,
+            )
+        )
+    if not stages:
         raise MeasureError("no sample was taken")
-    return tracker.peak, wall_s, return_code, start_load
+    return Measurement(stages=tuple(stages), start_load=start_load, exit_code=return_code)
 
 
 def json_record(
@@ -326,6 +467,43 @@ def json_record(
             for process in peak.top
         ],
         "wall_s": round(wall_s, 1),
+    }
+    return json.dumps(record, sort_keys=True)
+
+
+def json_record_stages(measurement: Measurement, cap_mb: int) -> str:
+    """Serialize every stage and the overall worst case as one JSON line."""
+    worst = worst_stage(measurement.stages)
+    record = {
+        "cap_mb": cap_mb,
+        "exit_code": measurement.exit_code,
+        "stages": [
+            {
+                "cap_percent": round(
+                    cap_percent(stage.peak.total_kb, cap_mb), 1
+                ),
+                "command": list(stage.command),
+                "name": stage.name,
+                "peak_mb": round(kb_to_mb(stage.peak.total_kb)),
+                "peak_t_s": round(stage.peak.elapsed_s, 1),
+                "process_count": stage.peak.count,
+                "top_processes": [
+                    {
+                        "comm": process_name(process),
+                        "rss_mb": round(kb_to_mb(process.rss_kb)),
+                    }
+                    for process in stage.peak.top
+                ],
+                "wall_s": round(stage.wall_s, 1),
+            }
+            for stage in measurement.stages
+        ],
+        "start_load": [round(load, 2) for load in measurement.start_load],
+        "worst": {
+            "cap_percent": round(cap_percent(worst.peak.total_kb, cap_mb), 1),
+            "name": worst.name,
+            "peak_mb": round(kb_to_mb(worst.peak.total_kb)),
+        },
     }
     return json.dumps(record, sort_keys=True)
 
@@ -387,30 +565,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_USAGE
     try:
         cap_mb = read_cap_mb(os.environ)
-        command = build_command(args.lib)
-        peak, wall_s, return_code, start_load = measure(
-            command,
+        measurement = measure_stages(
+            args.lib,
             wrapper,
-            cap_mb,
             args.interval,
             args.top,
         )
     except MeasureError as exc:
         print(f"measure_test_memory: {exc}", file=sys.stderr)
         return EXIT_USAGE
-    print(f"Command: {wrapper} {' '.join(command)}")
+    print(
+        "Command: "
+        f"{wrapper} sh -c '{shlex.join(build_stage_command(args.lib))} "
+        f"&& : > <marker> && exec {shlex.join(build_command(args.lib))}'"
+    )
     print(f"Cap: {cap_mb} MB (HEAVY_LOCK_RSS_LIMIT_MB)")
-    print(f"Start load 1/5/15: {format_load(start_load)}")
+    print(f"Start load 1/5/15: {format_load(measurement.start_load)}")
     print()
-    print(format_table(peak, wall_s, cap_mb))
+    print(format_stage_table(measurement.stages, cap_mb))
+    print()
+    print(format_worst_case(measurement.stages, cap_mb))
     if args.json:
-        print(json_record(peak, wall_s, cap_mb, start_load, command, return_code))
-    if return_code != EXIT_OK:
+        print(json_record_stages(measurement, cap_mb))
+    if measurement.exit_code != EXIT_OK:
         print(
-            f"measure_test_memory: the measured command exited {return_code}",
+            "measure_test_memory: the measured command exited "
+            f"{measurement.exit_code}",
             file=sys.stderr,
         )
-    return return_code
+    return measurement.exit_code
 
 
 if __name__ == "__main__":

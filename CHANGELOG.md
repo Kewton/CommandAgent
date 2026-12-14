@@ -10,12 +10,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Contributor tooling: `scripts/measure_test_memory.py` samples the whole
-  process tree while the library tests run under the heavy-lock wrapper, and
-  reports the worst-case peak, the processes at the peak, the wall time and the
-  ratio to the unchanged 12,288 MB cap; `--nextest` measures the full nextest
-  run on demand, and the unit tests cover the sampler's pure functions with
-  synthetic `ps` output. (#1353)
+- Contributor tooling: `scripts/measure_test_memory.py` measures the build
+  stage (`--no-run`) and the test stage with separate process-tree samplers
+  under one heavy-lock wrapper session, and reports each stage's peak, the
+  processes at the peak, the wall time and the ratio to the unchanged
+  12,288 MB cap, plus the overall worst case; `--nextest` measures the full
+  nextest run on demand, and the unit tests cover the sampler's pure functions
+  with synthetic `ps` output. (#1353)
 - Tests: the five runner test modules outside the aggregate budget
   (`issue420_step_completion_tests.rs`, `issue424_compile_rollback_tests.rs`,
   `issue442_preset_routing_tests.rs`, `recovery_acceptance_contract_tests.rs`,
