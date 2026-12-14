@@ -68,6 +68,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Tests: the LM Studio review-stream fake makes accepted sockets blocking and no longer counts a bare connection with no request bytes as a POST, so `a_stream_enabled_run_still_sends_one_non_streaming_review_post` no longer flakes under heavy parallel load; product behavior is unchanged. (#1392)
 - Bash path confinement: a command line that ends inside an unclosed `${` no
   longer panics the path tokenizer; the trailing `${` is read as a dynamic,
   non-simple expansion exactly as `${}` is, so an unclosed expansion never
