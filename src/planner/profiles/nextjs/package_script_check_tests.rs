@@ -133,6 +133,7 @@ fn dev_start_and_build_judgements_follow_the_declared_contract() {
 
 #[test]
 fn rust_judgement_is_the_former_node_predicate_or_stricter() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     // (package.json text, expect the string-only forms to match node exactly)
     let dev_cases = [
         r#"{"dev":"next dev -p 3011"}"#,

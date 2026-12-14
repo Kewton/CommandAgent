@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn investigation_binding_is_reused_for_fix_f1_with_the_same_lineage() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::create_dir_all(root.path().join("pipeline")).unwrap();
         std::fs::create_dir_all(root.path().join("output")).unwrap();
         std::fs::create_dir_all(root.path().join("data")).unwrap();

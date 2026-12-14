@@ -1177,7 +1177,7 @@ mod tests {
 
     #[test]
     fn run_lifecycle_writes_events_and_summary_for_tui_exit() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -1234,7 +1234,7 @@ mod tests {
 
     #[test]
     fn run_start_records_plan_preset_value_and_origin() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let cwd = dir.path().to_string_lossy().to_string();
         let mut cfg = Config::from_cli(crate::cli::Cli::parse_from([
@@ -1261,7 +1261,7 @@ mod tests {
 
     #[test]
     fn run_start_records_hyphenated_lm_studio_provider_identity() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.provider = Provider::LmStudio;
@@ -1278,7 +1278,7 @@ mod tests {
 
     #[test]
     fn run_start_emits_one_default_intent_resolution() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let cwd = dir.path().to_string_lossy().to_string();
         let mut cfg = Config::from_cli(crate::cli::Cli::parse_from([
@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn run_start_records_explicit_intent_source_value() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join("events.jsonl");
         let cwd = dir.path().to_string_lossy().to_string();
         let mut cfg = Config::from_cli(crate::cli::Cli::parse_from([
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[test]
     fn direct_cli_ultra_plan_run_finalizer_rewrites_interrupted_summary() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir
             .path()
             .join(".anvil/runs/direct-ultra-plan-run/events.jsonl");
@@ -1606,7 +1606,7 @@ mod tests {
 
     #[test]
     fn interrupted_headless_summary_requires_evidence_and_projects_exit_130() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/interrupted/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.action = Action::UltraPlanRun("Create a smoke app".to_string());
@@ -1870,7 +1870,7 @@ mod tests {
 
     #[test]
     fn run_lifecycle_does_not_label_known_profile_full_without_acceptance() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.profile = "nextjs".to_string();
@@ -1902,7 +1902,7 @@ mod tests {
     #[test]
     #[ignore]
     fn run_start_reports_host_env_contamination_once_child() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -1956,7 +1956,7 @@ mod tests {
     #[test]
     #[ignore]
     fn sigint_finalizer_releases_the_run_temp_dir_before_exit_child() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events);
@@ -1998,7 +1998,7 @@ mod tests {
 
         let wallet = crate::structured_budget::test_support::TestWallet::open(|_| {});
         wallet.send(50, None).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2103,7 +2103,7 @@ mod tests {
     fn a_repl_session_records_no_wallet_or_stage_state() {
         let wallet = crate::structured_budget::test_support::TestWallet::open(|_| {});
         wallet.send(50, None).unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2136,7 +2136,7 @@ mod tests {
 
     #[test]
     fn run_lifecycle_records_incomplete_stop_reason() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2159,7 +2159,7 @@ mod tests {
 
     #[test]
     fn run_lifecycle_does_not_mask_partial_release_gate_as_complete() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());
@@ -2205,7 +2205,7 @@ mod tests {
 
     #[test]
     fn run_lifecycle_does_not_mask_browser_http_500_release_failure_as_complete() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let events = dir.path().join(".anvil/runs/test-run/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());
         cfg.eval_events_path = Some(events.clone());

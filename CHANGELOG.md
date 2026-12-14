@@ -10,6 +10,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Tests: the remaining lib tests across the planner, workflow, TUI,
+  headless_summary and model_probe modules now take the `SandboxTestState`
+  guard (through their shared fixtures or a line-neutral guard and temp dir),
+  and the ignored tests that reach the sandbox state carry the guard too, so
+  the #1047 detector records no unguarded read outside its own negative-control
+  tests; test bodies and assertions are unchanged and the stage 2 `ENFORCE`
+  flag stays off. (#1047, stage 2 PR c)
 - Contributor tooling: `scripts/measure_test_memory.py` measures the build
   stage (`--no-run`) and the test stage with separate process-tree samplers
   under one heavy-lock wrapper session, and reports each stage's peak, the

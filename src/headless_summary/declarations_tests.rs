@@ -337,7 +337,7 @@ fn failed_checks_of_an_earlier_run_never_attach_to_this_one() {
 fn the_real_hook_does_not_carry_a_wallet_into_the_next_run_on_the_same_path() {
     let wallet = crate::structured_budget::test_support::TestWallet::open(|_| {});
     wallet.send(50, None).unwrap();
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let mut with_wallet = plain_config(root.path());
     with_wallet.field_sources.run_budget = Some(wallet.handle.clone());
     crate::emit_run_start(&with_wallet);

@@ -54,7 +54,7 @@ fn config(root: &Path) -> Config {
 
 #[test]
 fn defect_before_f1_returns_feedback_and_allows_rebuilt_lineage() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let config = config(root.path());
     let plan = plan();
     let phase = &plan.phases[0];
@@ -98,7 +98,7 @@ fn defect_before_f1_returns_feedback_and_allows_rebuilt_lineage() {
 
 #[test]
 fn confirmed_f1_rejects_reproducer_rebinding() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let config = config(root.path());
     let plan = plan();
     let phase = &plan.phases[0];

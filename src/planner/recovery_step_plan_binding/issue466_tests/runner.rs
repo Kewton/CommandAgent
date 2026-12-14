@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn issue466_runner_binding_feedback_then_executes_original_checks() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (root, c, _guard) = registered(&[SCRIPT], &[]);
     let wrong = plan(vec![step("wrong-kind", "report", &[SCRIPT])]);
     let correct = plan(vec![step("candidate-owner", "implement", &[SCRIPT])]);
