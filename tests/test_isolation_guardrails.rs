@@ -121,67 +121,7 @@ impl Rule {
 const LIMITS: &[(&str, Rule, usize)] = &[
     ("src/cli_pack.rs", Env, 12),
     ("src/cli_panic_boundary.rs", PanicHook, 9),
-    (
-        "src/minimal_loop/stagnation_escalation/issue449_tests.rs",
-        FsCopy,
-        2,
-    ),
-    (
-        "src/planner/auto_recovery/issue458_safety_tests.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/profiles/data/step_policy/verify_default.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/profiles/nextjs/response_shape/local_flow/tests.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/recovery_observation_policy/nextjs_outputs/issue475_tests.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/recovery_repair_obligation/authority_tests.rs",
-        FsCopy,
-        2,
-    ),
-    (
-        "src/planner/recovery_repair_obligation/configuration_tests.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/recovery_repair_obligation/nextjs_tests.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/recovery_repair_obligation/typescript_tests.rs",
-        FsCopy,
-        1,
-    ),
     ("src/planner/runner/acceptance/issue507_tests.rs", Env, 1),
-    (
-        "src/planner/runner/tests/data_pre_satisfied_tests.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/runner/tests/issue420_step_completion_tests.rs",
-        FsCopy,
-        1,
-    ),
-    (
-        "src/planner/runner/tests/recovery_host_verification_tests.rs",
-        FsCopy,
-        2,
-    ),
     ("src/startup_credentials.rs", Env, 9),
     ("src/structured_budget/entry_tests.rs", Env, 2),
     ("src/tools/profile_tools/effects.rs", Env, 55),

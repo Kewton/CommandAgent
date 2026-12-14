@@ -38,7 +38,7 @@ mod tests {
             if entry.file_type().unwrap().is_dir() {
                 copy_tree(&entry.path(), &dest);
             } else {
-                std::fs::copy(entry.path(), dest).unwrap();
+                crate::exec_fixture_copy::copy_via_stage(&entry.path(), &dest);
             }
         }
     }
@@ -106,11 +106,10 @@ mod tests {
         let mut cfg = config(root.to_path_buf());
         cfg.profile = "nextjs".into();
         let contract = root.join("contract.json");
-        std::fs::copy(
-            Path::new(FIXTURE).join("evidence/original-completion-contract.json"),
+        crate::exec_fixture_copy::copy_via_stage(
+            &Path::new(FIXTURE).join("evidence/original-completion-contract.json"),
             &contract,
-        )
-        .unwrap();
+        );
         cfg.completion_contract_path = Some(contract);
         cfg.eval_events_path = Some(root.join("events.jsonl"));
         let contract = fixture_json("evidence/original-completion-contract.json");
