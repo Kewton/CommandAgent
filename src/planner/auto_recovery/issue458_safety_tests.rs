@@ -250,6 +250,7 @@ mod safety {
 
     #[test]
     fn issue458_real_nextjs_readiness_early_exit_is_unavailable() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let mut config = setup(dir.path(), 2, Some(CHECK));
         config.offline = false;
