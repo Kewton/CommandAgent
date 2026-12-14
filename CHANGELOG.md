@@ -10,10 +10,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Tests and docs: session-runner compaction coverage for the fresh retry after
   three empty replies, the stage-session reset that clears the token anchor, a
-  popped reply with a one-turn feedback message, and the native-to-XML fallback;
-  the stage-two test also asserts the projection reaches the low watermark, the
-  corpus README says `removed_groups` counts groups, and the long line in the
-  English configuration guide is wrapped. (#1301)
+  popped reply, the one-turn feedback subtracted after it leaves the request,
+  and the native-to-XML fallback; the stage-two test also asserts the projection
+  reaches the low watermark, the corpus README says `removed_groups` counts
+  groups, and the long line in the English configuration guide is wrapped.
+  (#1301)
 
 ## [0.1.16] - 2026-12-14
 

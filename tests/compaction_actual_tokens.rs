@@ -787,9 +787,10 @@ fn a_popped_reply_and_its_transient_feedback_leave_the_projection() {
     let prompt = "Write files and report.";
     let feedback = commandagent::minimal_loop::feedback::completion_without_write();
     let feedback_tokens = estimate_tokens(&feedback) as usize;
-    // The popped reply is thousands of tokens of text. Its reported count leaves
-    // the next projection five tokens above the budget once the one-turn feedback
-    // is added, so the pass must fire at exactly that projection.
+    // The popped reply is thousands of tokens of text. Turn 1's projection adds
+    // the one-turn feedback and must fire at exactly budget + 5; the feedback
+    // leaves the request at Turn 2 (its subtraction is pinned by
+    // `a_transient_feedback_is_subtracted_when_it_leaves_the_request`).
     let popped = format!("I will prepare the notes now. {}", "detail ".repeat(2_000));
     let steps = vec![
         Step::Text(popped.clone(), Some((budget - feedback_tokens + 5) as u64)),
@@ -823,6 +824,55 @@ fn a_popped_reply_and_its_transient_feedback_leave_the_projection() {
         run.events
     );
     assert_eq!(applied[0]["removed_groups"], 0);
+}
+
+// Issue #1301 fix2: the one-turn feedback is added to the projection while the
+// request carries it, and the next turn subtracts it once it is gone. The
+// reformulated empty-response feedback repeats the prompt, so it is far larger
+// than the one Write run after it: if the tracker failed to subtract it, the
+// next projection would cross the budget and compact.
+#[test]
+fn a_transient_feedback_is_subtracted_when_it_leaves_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = (fixed_overhead(dir.path()) as usize) + 2_000;
+    let prompt = format!("Write the report. {}", "detail ".repeat(200));
+    let nudge = commandagent::minimal_loop::feedback::empty_response();
+    let reformulated = commandagent::minimal_loop::feedback::empty_response_reformulated(&prompt);
+    assert!(
+        estimate_tokens(&reformulated) > estimate_tokens(&nudge) + 200,
+        "the long feedback must dwarf the one Write run it precedes"
+    );
+    let steps = vec![
+        // Both empty replies are popped; their counts anchor the turn and the
+        // second one carries the long reformulated feedback into Turn 2.
+        Step::Text(String::new(), Some(10)),
+        Step::Text(String::new(), Some(10)),
+        Step::Write {
+            call_id: "a".to_string(),
+            path: "a.txt".to_string(),
+            content: "ok\n".to_string(),
+            prompt_tokens: Some((budget - 10) as u64),
+        },
+        Step::Text("done".to_string(), Some(10)),
+    ];
+    let run = run_at(steps, budget, &prompt, dir.path());
+    run.expect_complete();
+    assert_eq!(run.requests.len(), 4, "one request per turn");
+    // The first nudge is in Turn 1's request, the long reformulated nudge in
+    // Turn 2's request, and neither in Turn 3's.
+    assert!(request_text(&run.requests[1]).contains(&nudge));
+    assert!(request_text(&run.requests[2]).contains(&reformulated));
+    let last = request_text(&run.requests[3]);
+    assert!(!last.contains(&reformulated), "{last}");
+    assert!(!last.contains(&nudge), "{last}");
+    // Turn 2 projects the long feedback; Turn 3 subtracts it. Without that
+    // subtraction, Turn 3's projection is the budget minus ten plus the Write
+    // run and crosses the budget.
+    assert!(
+        run.applied().is_empty(),
+        "the feedback is subtracted once it leaves the request: {:?}",
+        run.events
+    );
 }
 
 // Issue #1301: after a native tool-parse error the loop falls back to the XML
