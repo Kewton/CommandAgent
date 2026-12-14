@@ -1339,10 +1339,7 @@ fn is_identifier(text: &str) -> bool {
 
 fn normalize_path_expr(raw: &str) -> String {
     let mut trimmed = raw.trim();
-    loop {
-        let Some(rest) = trimmed.strip_prefix('&') else {
-            break;
-        };
+    while let Some(rest) = trimmed.strip_prefix('&') {
         trimmed = rest.trim_start();
         if let Some(rest) = trimmed.strip_prefix("mut")
             && rest.starts_with(char::is_whitespace)
