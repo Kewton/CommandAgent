@@ -11,12 +11,11 @@
 //! a registered secret value is not written; its file then holds only the digest and a `withheld`
 //! mark. Nothing here is ever removed, and the same digest never rewrites a file.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
 
 use serde::Serialize;
+
+use super::state_location::{ChildKind, PinnedDirectory};
 
 /// The directory beside `ledger.json` that holds the arguments.
 pub(crate) const ARGUMENTS_LEAF: &str = "arguments";
@@ -47,29 +46,31 @@ fn is_hex_digest(name: &str) -> bool {
 
 /// Writes one committed call's arguments beside the ledger, if nothing is there yet. The caller
 /// holds the ledger's lock, so this meets `ledger.json`'s writes one at a time, and treats a
-/// failure as the call's honest failure.
-pub(crate) fn write(directory: &Path, committed: &CommittedArguments<'_>) -> std::io::Result<()> {
+/// failure as the call's honest failure. Every operation is relative to the pinned directory
+/// descriptor; no path is resolved again.
+pub(crate) fn write(
+    directory: &PinnedDirectory,
+    committed: &CommittedArguments<'_>,
+) -> std::io::Result<()> {
     if !is_hex_digest(committed.sha256) {
         return Err(std::io::Error::from(ErrorKind::InvalidInput));
     }
-    let leaf = directory.join(ARGUMENTS_LEAF);
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&leaf)?;
-    // `symlink_metadata` does not follow a link: a link here is not the directory this writes.
-    if !fs::symlink_metadata(&leaf)?.is_dir() {
-        return Err(std::io::Error::from(ErrorKind::InvalidInput));
-    }
-    // A directory that was already there keeps its own mode through `create`; the record's files
-    // are owner-only, so make this one so too.
-    fs::set_permissions(&leaf, fs::Permissions::from_mode(0o700))?;
-    let target = leaf.join(format!("{}.json", committed.sha256));
-    match fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.is_file() => return Ok(()),
-        Ok(_) => return Err(std::io::Error::from(ErrorKind::InvalidInput)),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+    match directory.mkdir_child(ARGUMENTS_LEAF, 0o700) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
+    }
+    // A link or any non-directory in the leaf's place is not the directory this writes.
+    let leaf = directory
+        .open_child_directory(ARGUMENTS_LEAF)
+        .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+    // The record's files are owner-only; make an existing directory so too.
+    leaf.chmod(0o700)?;
+    let target = format!("{}.json", committed.sha256);
+    match leaf.child_kind(&target)? {
+        Some(ChildKind::Regular) => return Ok(()),
+        Some(_) => return Err(std::io::Error::from(ErrorKind::InvalidInput)),
+        None => {}
     }
     let content = if committed.withheld {
         serde_json::to_vec(&Withheld {
@@ -85,19 +86,17 @@ pub(crate) fn write(directory: &Path, committed: &CommittedArguments<'_>) -> std
     };
     // Temporary, fsync, rename, fsync of the directory: the same way the record is kept, and the
     // same owner-only permissions. Only the lock holder writes, so one temporary name is enough.
-    let temporary = leaf.join(format!("{}.json.tmp", committed.sha256));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&temporary)?;
+    let temporary = format!("{}.json.tmp", committed.sha256);
+    let mut file = leaf.open_child(
+        &temporary,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0o600,
+    )?;
     file.write_all(&content)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temporary, &target)?;
-    File::open(&leaf)?.sync_all()?;
+    leaf.rename_child(&temporary, &target)?;
+    leaf.sync()?;
     Ok(())
 }
 
@@ -107,11 +106,16 @@ mod tests {
 
     use super::super::receipt::sha256_hex;
     use super::{ARGUMENTS_LEAF, CommittedArguments, write};
+    use crate::planner::structured_stages::state_location::PinnedDirectory;
 
     const SECRET: &str = "fake-dummy-credential-1182-not-a-real-key";
 
     fn directory() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    fn pinned(directory: &std::path::Path) -> PinnedDirectory {
+        PinnedDirectory::open_test_directory(directory).unwrap()
     }
 
     fn file_in(directory: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -149,7 +153,7 @@ mod tests {
         let bytes = b"{\"mode\":\"good\"}";
         let digest = sha256_hex(bytes);
         write(
-            directory.path(),
+            &pinned(directory.path()),
             &CommittedArguments {
                 sha256: &digest,
                 bytes,
@@ -190,9 +194,13 @@ mod tests {
             bytes,
             withheld: false,
         };
-        write(directory.path(), &committed(bytes)).unwrap();
+        write(&pinned(directory.path()), &committed(bytes)).unwrap();
         // A later call naming the same digest keeps the first file, whatever it brings.
-        write(directory.path(), &committed(b"{\"mode\":\"other\"}")).unwrap();
+        write(
+            &pinned(directory.path()),
+            &committed(b"{\"mode\":\"other\"}"),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(file_in(directory.path(), &digest)).unwrap(),
             bytes
@@ -205,7 +213,7 @@ mod tests {
         let bytes = format!("{{\"note\":\"{SECRET}\"}}").into_bytes();
         let digest = sha256_hex(&bytes);
         write(
-            directory.path(),
+            &pinned(directory.path()),
             &CommittedArguments {
                 sha256: &digest,
                 bytes: &bytes,
@@ -242,7 +250,7 @@ mod tests {
         let bytes = b"{\"mode\":\"good\"}";
         let digest = sha256_hex(bytes);
         write(
-            directory.path(),
+            &pinned(directory.path()),
             &CommittedArguments {
                 sha256: &digest,
                 bytes,
@@ -260,7 +268,7 @@ mod tests {
     fn a_name_that_is_not_a_hex_digest_is_refused() {
         let directory = directory();
         let refused = write(
-            directory.path(),
+            &pinned(directory.path()),
             &CommittedArguments {
                 sha256: "../escape",
                 bytes: b"{}",

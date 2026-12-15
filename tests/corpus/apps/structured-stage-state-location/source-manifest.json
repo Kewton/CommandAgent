@@ -12,6 +12,6 @@
   "derived_fixture": "tests/structured_stage_state_location.rs reads fixtures/cases.json",
   "regenerate_digests": "shasum -a 256 fixtures/cases.json",
   "fixture_sha256": {
-    "cases.json": "787c852027859018b4abdeca61e77b62c19c92fb6fcb613b82a760c268133f78"
+    "cases.json": "9551fd3ed91e199a10586c58ed71566e989eb69233772b0b0d4f65ad4535f2ee"
   }
 }

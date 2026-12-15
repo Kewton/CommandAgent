@@ -406,6 +406,33 @@ fn spawn_child(
             command.env("XDG_STATE_HOME", &xdg);
             expected_state = Some(xdg.join("commandagent"));
         }
+        "workspace-link-structured-stages" => {
+            let state = fixture.root.join("state");
+            fs::create_dir_all(&state).unwrap();
+            let inner = fixture.workspace.join("m");
+            std::os::unix::fs::symlink(&fixture.elsewhere, &inner).unwrap();
+            let outer = fixture.root.join("outer");
+            std::os::unix::fs::symlink(fixture.workspace.join("m").join("."), &outer).unwrap();
+            std::os::unix::fs::symlink(&outer, state.join("structured-stages")).unwrap();
+            command.env("STATE_LOCATION_STATE_DIR", &state);
+        }
+        "workspace-link-identity" => {
+            let state = fixture.root.join("state");
+            let leaf = state.join("structured-stages");
+            fs::create_dir_all(&leaf).unwrap();
+            let inner = fixture.workspace.join("m");
+            std::os::unix::fs::symlink(&fixture.elsewhere, &inner).unwrap();
+            let outer = fixture.root.join("outer");
+            std::os::unix::fs::symlink(fixture.workspace.join("m").join("."), &outer).unwrap();
+            let workspace = fs::canonicalize(&fixture.workspace).unwrap();
+            use std::os::unix::ffi::OsStrExt;
+            let mut identity = workspace.as_os_str().as_bytes().to_vec();
+            identity.push(0);
+            identity.extend_from_slice(PROFILE.as_bytes());
+            let leaf = leaf.join(sha256(&identity));
+            std::os::unix::fs::symlink(&outer, &leaf).unwrap();
+            command.env("STATE_LOCATION_STATE_DIR", &state);
+        }
         other => panic!("unknown shape {other}"),
     }
     if expected_state.is_none() && shape == "outside-link" {
@@ -471,12 +498,13 @@ fn the_corpus_manifest_pins_its_fixture_and_controls() {
     let document: Value = serde_json::from_str(CASES).unwrap();
     assert_eq!(document["kind"], "synthetic");
     let locations = include_str!("../src/planner/structured_stages/state_location.rs");
+    let tests = include_str!("../src/planner/structured_stages/state_location_tests.rs");
     let ledger = include_str!("../src/planner/structured_stages/ledger.rs");
     for control in document["controls"].as_array().unwrap() {
         let name = control["test"].as_str().unwrap();
         let needle = format!("fn {name}(");
         assert!(
-            locations.contains(&needle) || ledger.contains(&needle),
+            locations.contains(&needle) || tests.contains(&needle) || ledger.contains(&needle),
             "{} names a test that does not exist",
             control["id"]
         );
@@ -493,6 +521,8 @@ fn the_corpus_manifest_pins_its_fixture_and_controls() {
         "\"id\": \"default-xdg-one-step\"",
         "\"id\": \"default-home-two-step\"",
         "\"id\": \"default-xdg-external\"",
+        "\"id\": \"structured-stages-workspace-link\"",
+        "\"id\": \"identity-workspace-link\"",
     ] {
         assert!(CASES.contains(token), "missing corpus token {token}");
         assert!(

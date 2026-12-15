@@ -15,8 +15,9 @@ paths and a synthetic HOME.
 ## Files
 
 - `fixtures/cases.json`: the placement cases (`workspace-link-one-step`,
-  `workspace-link-two-step-dot`, `workspace-link-relative`, `outside-link`, and the default
-  `XDG_STATE_HOME`/`HOME` variants) and the unit controls that pin dangling links, cycles,
-  resolution limits, missing tails, workspace case aliases, outside links, and the secret mark.
+  `workspace-link-two-step-dot`, `workspace-link-relative`, `outside-link`, the default
+  `XDG_STATE_HOME`/`HOME` variants, and the `structured-stages`/identity links below the state
+  directory) and the unit controls that pin dangling links, cycles, resolution limits, missing
+  tails, workspace case aliases, outside links, and the secret mark.
 - `expectations.toml`: the corpus expectations read by `tests/corpus_regression.rs`.
 - `source-manifest.json`: the synthetic origin, base commit, and fixture digest.

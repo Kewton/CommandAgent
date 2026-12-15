@@ -2,64 +2,66 @@
 //!
 //! The shared check in [`super::ledger`] judges the final destination of a state
 //! directory after resolving links. G4 additionally refuses a destination whose
-//! resolution walks through a directory entry inside the workspace: commands of
-//! the run can replace that entry, so a link that leads outside now can lead to
-//! another empty directory later and hide a saved secret's mark. The final
-//! directory is pinned on an open descriptor, and the ledger's lock, reads,
-//! writes, renames, and directory syncs go through that descriptor rather than a
-//! path walked again.
+//! resolution walks through a directory entry inside the workspace or a cache
+//! commands may write: commands of the run can replace that entry, so a link
+//! that leads outside now can lead to another empty directory later and hide a
+//! saved secret's mark.
+//!
+//! The check and the pin are one walk from the root descriptor: each component
+//! is looked up relative to the directory descriptor already held, symlink
+//! targets are read and prepended to the remaining components, and the opened
+//! directory identities are compared with the workspace and cache roots. The
+//! final directory is opened read-only and returned as a [`PinnedDirectory`];
+//! every later lock, ledger file, and argument archive operation goes through
+//! that descriptor rather than a path walked again.
 //!
 //! This module is a leaf: [`super::ledger`] keeps the shared check and calls the
-//! G4-only check and handle from here. G5 has its own ledger and is not touched.
+//! G4-only walk and handle from here. G5 has its own ledger and is not touched.
+//! The walk is Unix-only; Windows is not supported by this crate.
 
 use std::collections::VecDeque;
 use std::ffi::{CString, OsString};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use super::ledger::LedgerRefusal;
+use crate::tools::os_sandbox::SandboxPolicy;
 
 /// More link expansions than any sane path needs; a cycle or a chain past this
 /// is an unresolved location, never a safe one.
 const MAX_SYMLINK_JUMPS: usize = 40;
 
+#[cfg(target_os = "linux")]
+const ANCESTOR_OPEN_FLAGS: libc::c_int =
+    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(target_os = "macos")]
+const ANCESTOR_OPEN_FLAGS: libc::c_int = libc::O_SEARCH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const ANCESTOR_OPEN_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+const FINAL_OPEN_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// Whether the checked walk may create missing directories owner-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenMode {
+    Create,
+    NoCreate,
+}
+
 fn unavailable() -> LedgerRefusal {
     LedgerRefusal::Unavailable
 }
 
-/// The G4-only check for a state directory before any provider call or ledger
-/// open. It keeps the shared final-destination and writable-cache refusals and
-/// adds the refusal of any resolution that walks through an entry inside the
-/// workspace, including relative targets and targets with `.` or `..`.
+/// The G4-only check for a state directory before any provider call. It uses
+/// the no-create walk, so nothing is created by a precheck.
 pub(crate) fn check_g4_state_dir(state_dir: &Path, workspace: &Path) -> Result<(), LedgerRefusal> {
-    checked_g4_state_location(state_dir, workspace).map(|_| ())
-}
-
-/// The same check, returning the resolved destination so the caller can pin
-/// exactly the directory it checked instead of resolving the spelling again.
-pub(crate) fn checked_g4_state_location(
-    state_dir: &Path,
-    workspace: &Path,
-) -> Result<PathBuf, LedgerRefusal> {
-    super::ledger::refuse_state_dir_inside_workspace(state_dir, workspace)?;
-    let resolved = resolve_state_location(state_dir, Some(workspace))?;
-    #[cfg(test)]
-    test_hook::fire(test_hook::Boundary::AfterCheck);
-    Ok(resolved)
-}
-
-/// Resolve a store directory supplied directly (the ledger's own unit tests).
-/// It follows outside links and refuses dangling links, cycles, non-directories,
-/// and a missing tail that could still lead anywhere, but it has no workspace
-/// to refuse entries inside of. Production callers use
-/// [`checked_g4_state_location`] first.
-#[cfg(test)]
-pub(crate) fn resolve_store_path(path: &Path) -> Result<PathBuf, LedgerRefusal> {
-    resolve_state_location(path, None)
+    PinnedDirectory::open_checked(state_dir, workspace, OpenMode::NoCreate).map(drop)
 }
 
 #[derive(Debug, Clone)]
@@ -83,207 +85,401 @@ fn steps_of(path: &Path) -> Vec<Step> {
         .collect()
 }
 
-fn path_of(components: &[OsString]) -> PathBuf {
-    let mut path = PathBuf::from("/");
-    for component in components {
-        path.push(component);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Symlink,
+    Directory,
+    Other,
+}
+
+fn entry_kind(stat: &libc::stat) -> EntryKind {
+    let mode = stat.st_mode as u32;
+    let kind = mode & (libc::S_IFMT as u32);
+    if kind == (libc::S_IFLNK as u32) {
+        EntryKind::Symlink
+    } else if kind == (libc::S_IFDIR as u32) {
+        EntryKind::Directory
+    } else {
+        EntryKind::Other
     }
-    path
 }
 
-fn file_id(metadata: &fs::Metadata) -> (u64, u64) {
-    (metadata.dev(), metadata.ino())
+fn file_id(file: &File) -> io::Result<(u64, u64)> {
+    // SAFETY: an all-zero `stat` is a valid value for this plain C struct.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns a valid descriptor and `stat` is writable.
+    let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the width of these fields differs between platforms"
+    )]
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
 }
 
-struct Resolver {
+fn fstatat_nofollow(dir: &File, name: &CString) -> io::Result<libc::stat> {
+    // SAFETY: an all-zero `stat` is a valid value for this plain C struct.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` owns a valid directory descriptor, `name` is NUL-terminated,
+    // and `stat` is writable and outlives the call.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stat)
+}
+
+fn read_link_at(dir: &File, name: &CString) -> io::Result<OsString> {
+    let mut buffer = vec![0u8; 256];
+    loop {
+        // SAFETY: `dir` owns a valid directory descriptor, `name` is
+        // NUL-terminated, and the buffer is writable for its length.
+        let length = unsafe {
+            libc::readlinkat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast::<libc::c_char>(),
+                buffer.len(),
+            )
+        };
+        if length < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let length = length as usize;
+        if length < buffer.len() {
+            buffer.truncate(length);
+            return Ok(OsString::from_vec(buffer));
+        }
+        if buffer.len() >= 64 * 1024 {
+            return Err(io::Error::from(ErrorKind::InvalidData));
+        }
+        let grown = buffer.len() * 2;
+        buffer.resize(grown, 0);
+    }
+}
+
+fn open_dir_at(parent: &File, name: &CString, final_directory: bool) -> io::Result<File> {
+    let flags = if final_directory {
+        FINAL_OPEN_FLAGS
+    } else {
+        ANCESTOR_OPEN_FLAGS
+    };
+    openat_file(parent.as_raw_fd(), name, flags, 0)
+}
+
+fn openat_file(dir_fd: RawFd, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
+    // SAFETY: the directory descriptor is owned by the caller, and `name` is
+    // NUL-terminated and outlives the call. A returned descriptor is transferred
+    // to exactly one `File`.
+    let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, mode) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh valid descriptor owned here.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn cache_identities(policy: &SandboxPolicy) -> Vec<(u64, u64)> {
+    let caches = &policy.caches;
+    let writable = [
+        &caches.cargo_registry,
+        &caches.cargo_git,
+        &caches.cargo_package_cache,
+        &caches.npm,
+        &caches.pip,
+        &caches.playwright,
+    ];
+    writable
+        .into_iter()
+        .flatten()
+        .filter_map(|root| {
+            let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            let metadata = fs::metadata(&canonical).ok()?;
+            Some((metadata.dev(), metadata.ino()))
+        })
+        .collect()
+}
+
+fn walk_directory(
+    state_dir: &Path,
     workspace_id: Option<(u64, u64)>,
-    root_id: (u64, u64),
-    resolved: Vec<OsString>,
-    identities: Vec<(u64, u64)>,
-    current_id: (u64, u64),
-    pending: VecDeque<Step>,
-    jumps: usize,
-}
-
-impl Resolver {
-    fn reset_to_root(&mut self) {
-        self.resolved.clear();
-        self.identities.clear();
-        self.identities.push(self.root_id);
-        self.current_id = self.root_id;
-    }
-
-    fn inside_workspace_root(&self) -> bool {
-        self.workspace_id == Some(self.current_id)
-    }
-
-    fn mark_pending(&self) -> bool {
-        self.pending.iter().any(|step| matches!(step, Step::Marker))
-    }
-}
-
-fn resolve_state_location(path: &Path, workspace: Option<&Path>) -> Result<PathBuf, LedgerRefusal> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
+    mode: OpenMode,
+    cache_ids: &[(u64, u64)],
+) -> Result<Option<PinnedDirectory>, LedgerRefusal> {
+    let absolute = if state_dir.is_absolute() {
+        state_dir.to_path_buf()
     } else {
         std::env::current_dir()
             .map_err(|_| unavailable())?
-            .join(path)
+            .join(state_dir)
     };
-    let root = fs::metadata("/").map_err(|_| unavailable())?;
-    let root_id = file_id(&root);
-    let (workspace_id, workspace_components) = match workspace {
-        Some(workspace) => {
-            let canonical = fs::canonicalize(workspace).map_err(|_| unavailable())?;
-            let metadata = fs::metadata(&canonical).map_err(|_| unavailable())?;
-            let components = canonical
-                .components()
-                .filter_map(|component| match component {
-                    Component::Normal(name) => Some(name.to_os_string()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            (Some(file_id(&metadata)), components)
-        }
-        None => (None, Vec::new()),
-    };
+    let root_fd = File::open("/").map_err(|_| unavailable())?;
+    let root_id = file_id(&root_fd).map_err(|_| unavailable())?;
+    let mut stack: Vec<File> = vec![root_fd.try_clone().map_err(|_| unavailable())?];
+    let mut identities: Vec<(u64, u64)> = vec![root_id];
+    let mut pending: VecDeque<Step> = VecDeque::from(steps_of(&absolute));
+    let mut jumps = 0usize;
 
-    let mut resolver = Resolver {
-        workspace_id,
-        root_id,
-        resolved: Vec::new(),
-        identities: vec![root_id],
-        current_id: root_id,
-        pending: VecDeque::from(steps_of(&absolute)),
-        jumps: 0,
-    };
-    resolver.reset_to_root();
-
-    while let Some(step) = resolver.pending.pop_front() {
+    while let Some(step) = pending.pop_front() {
         match step {
             Step::Cur | Step::Marker => {}
             Step::Parent => {
-                if resolver.identities.len() > 1 {
-                    resolver.identities.pop();
-                    resolver.resolved.pop();
-                    resolver.current_id = *resolver.identities.last().unwrap_or(&root_id);
+                if stack.len() > 1 {
+                    stack.pop();
+                    identities.pop();
                 }
             }
             Step::Name(name) => {
-                if resolver.inside_workspace_root() {
-                    return Err(LedgerRefusal::StateDirInsideWorkspace);
-                }
-                let candidate = path_of(&resolver.resolved).join(&name);
-                let metadata = match fs::symlink_metadata(&candidate) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        if resolver.mark_pending() {
-                            return Err(unavailable());
+                let name_c = CString::new(name.as_bytes()).map_err(|_| unavailable())?;
+                let mut attempts = 0usize;
+                let kind = loop {
+                    let current = stack.last().ok_or_else(unavailable)?;
+                    match fstatat_nofollow(current, &name_c) {
+                        Ok(stat) => {
+                            if workspace_id.is_some_and(|workspace| identities.contains(&workspace))
+                            {
+                                return Err(LedgerRefusal::StateDirInsideWorkspace);
+                            }
+                            if identities.iter().any(|id| cache_ids.contains(id)) {
+                                return Err(LedgerRefusal::StateDirWritableByCommands);
+                            }
+                            break entry_kind(&stat);
                         }
-                        let mut tail = vec![name];
-                        for remaining in resolver.pending.drain(..) {
-                            match remaining {
-                                Step::Cur => {}
-                                Step::Parent | Step::Marker => return Err(unavailable()),
-                                Step::Name(name) => tail.push(name),
+                        Err(error) if error.kind() == ErrorKind::NotFound => {
+                            if pending.iter().any(|step| matches!(step, Step::Marker)) {
+                                // A link whose target is missing is not a name yet to be made.
+                                return Err(unavailable());
+                            }
+                            if workspace_id.is_some_and(|workspace| identities.contains(&workspace))
+                            {
+                                return Err(LedgerRefusal::StateDirInsideWorkspace);
+                            }
+                            if identities.iter().any(|id| cache_ids.contains(id)) {
+                                return Err(LedgerRefusal::StateDirWritableByCommands);
+                            }
+                            if pending.iter().any(|step| matches!(step, Step::Parent)) {
+                                return Err(unavailable());
+                            }
+                            match mode {
+                                OpenMode::NoCreate => return Ok(None),
+                                OpenMode::Create => {
+                                    attempts += 1;
+                                    if attempts > 3 {
+                                        return Err(unavailable());
+                                    }
+                                    // SAFETY: the parent descriptor is open, and `name_c` is
+                                    // NUL-terminated.
+                                    let created = unsafe {
+                                        libc::mkdirat(current.as_raw_fd(), name_c.as_ptr(), 0o700)
+                                    };
+                                    if created != 0 {
+                                        let error = io::Error::last_os_error();
+                                        if error.kind() != ErrorKind::AlreadyExists {
+                                            return Err(unavailable());
+                                        }
+                                    }
+                                }
                             }
                         }
-                        resolver.resolved.extend(tail);
-                        let resolved = path_of(&resolver.resolved);
-                        if !workspace_components.is_empty()
-                            && resolved
-                                .components()
-                                .filter_map(|component| match component {
-                                    Component::Normal(name) => Some(name.to_os_string()),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .starts_with(&workspace_components)
-                        {
-                            return Err(LedgerRefusal::StateDirInsideWorkspace);
-                        }
-                        return Ok(resolved);
+                        Err(_) => return Err(unavailable()),
                     }
-                    Err(_) => return Err(unavailable()),
                 };
-                if metadata.file_type().is_symlink() {
-                    resolver.jumps += 1;
-                    if resolver.jumps > MAX_SYMLINK_JUMPS {
-                        return Err(unavailable());
+                match kind {
+                    EntryKind::Symlink => {
+                        jumps += 1;
+                        if jumps > MAX_SYMLINK_JUMPS {
+                            return Err(unavailable());
+                        }
+                        #[cfg(test)]
+                        test_hook::fire(test_hook::Boundary::BeforeLinkFollow);
+                        let current = stack.last().ok_or_else(unavailable)?;
+                        let target = read_link_at(current, &name_c).map_err(|_| unavailable())?;
+                        let target = PathBuf::from(target);
+                        if target.as_os_str().is_empty() {
+                            return Err(unavailable());
+                        }
+                        if target.is_absolute() {
+                            stack.clear();
+                            stack.push(root_fd.try_clone().map_err(|_| unavailable())?);
+                            identities.clear();
+                            identities.push(root_id);
+                        }
+                        let target_steps = steps_of(&target);
+                        pending.push_front(Step::Marker);
+                        for step in target_steps.into_iter().rev() {
+                            pending.push_front(step);
+                        }
                     }
-                    let target = fs::read_link(&candidate).map_err(|_| unavailable())?;
-                    if target.as_os_str().is_empty() {
-                        return Err(unavailable());
+                    EntryKind::Directory => {
+                        let final_directory = pending
+                            .iter()
+                            .all(|step| matches!(step, Step::Cur | Step::Marker));
+                        let current = stack.last().ok_or_else(unavailable)?;
+                        let child = open_dir_at(current, &name_c, final_directory)
+                            .map_err(|_| unavailable())?;
+                        let id = file_id(&child).map_err(|_| unavailable())?;
+                        stack.push(child);
+                        identities.push(id);
+                        if final_directory {
+                            #[cfg(test)]
+                            test_hook::fire(test_hook::Boundary::DuringWalk);
+                        }
                     }
-                    if target.is_absolute() {
-                        resolver.reset_to_root();
-                    }
-                    let target_steps = steps_of(&target);
-                    resolver.pending.push_front(Step::Marker);
-                    for step in target_steps.into_iter().rev() {
-                        resolver.pending.push_front(step);
-                    }
-                    continue;
+                    EntryKind::Other => return Err(unavailable()),
                 }
-                if !metadata.is_dir() {
-                    return Err(unavailable());
-                }
-                let id = file_id(&metadata);
-                resolver.resolved.push(name);
-                resolver.identities.push(id);
-                resolver.current_id = id;
             }
         }
     }
 
-    if resolver.inside_workspace_root() {
+    if workspace_id.is_some_and(|workspace| identities.contains(&workspace)) {
         return Err(LedgerRefusal::StateDirInsideWorkspace);
     }
-    if !workspace_components.is_empty() && resolver.resolved.starts_with(&workspace_components) {
-        return Err(LedgerRefusal::StateDirInsideWorkspace);
+    if identities.iter().any(|id| cache_ids.contains(id)) {
+        return Err(LedgerRefusal::StateDirWritableByCommands);
     }
-    Ok(path_of(&resolver.resolved))
+    let current = stack.last().ok_or_else(unavailable)?;
+    let dot = CString::new(".").map_err(|_| unavailable())?;
+    let final_dir = openat_file(
+        current.as_raw_fd(),
+        &dot,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )
+    .map_err(|_| unavailable())?;
+    #[cfg(test)]
+    test_hook::fire(test_hook::Boundary::AfterCheck);
+    Ok(Some(PinnedDirectory { dir: final_dir }))
 }
 
-/// A directory opened once without following links, then used through its
-/// descriptor for every lock and ledger operation.
+/// A directory opened once through the checked walk, then used through its
+/// descriptor for every lock, ledger, and argument-archive operation.
 #[derive(Debug)]
 pub(crate) struct PinnedDirectory {
     dir: File,
-    path: PathBuf,
 }
 
 impl PinnedDirectory {
-    /// Open `resolved` from `/` without following any link, creating missing
-    /// directories owner-only. A link or non-directory in the place of a
-    /// checked component is an explicit failure, never followed.
-    pub(crate) fn open_or_create(resolved: &Path) -> Result<Self, LedgerRefusal> {
-        if !resolved.is_absolute() {
-            return Err(unavailable());
-        }
-        let mut current = File::open("/").map_err(|_| unavailable())?;
-        for component in resolved.components() {
-            match component {
-                Component::RootDir | Component::CurDir => {}
-                Component::Normal(name) => {
-                    current = open_or_create_dir(&current, name)?;
-                }
-                Component::ParentDir | Component::Prefix(_) => return Err(unavailable()),
-            }
-        }
-        Ok(Self {
-            dir: current,
-            path: resolved.to_path_buf(),
-        })
+    /// Walk `state_dir` from `/` through one descriptor chain, check it against
+    /// the workspace and writable caches, and pin the final directory. In
+    /// [`OpenMode::Create`] missing components are created owner-only inside
+    /// the same walk; [`OpenMode::NoCreate`] creates nothing and returns `None`
+    /// when a plain missing tail remains.
+    pub(crate) fn open_checked(
+        state_dir: &Path,
+        workspace: &Path,
+        mode: OpenMode,
+    ) -> Result<Option<Self>, LedgerRefusal> {
+        let policy = SandboxPolicy::new(workspace, workspace);
+        Self::open_checked_with_policy(state_dir, workspace, mode, &policy)
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    fn open_checked_with_policy(
+        state_dir: &Path,
+        workspace: &Path,
+        mode: OpenMode,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<Self>, LedgerRefusal> {
+        let canonical = fs::canonicalize(workspace).map_err(|_| unavailable())?;
+        let metadata = fs::metadata(&canonical).map_err(|_| unavailable())?;
+        let workspace_id = (metadata.dev(), metadata.ino());
+        let cache_ids = cache_identities(policy);
+        walk_directory(state_dir, Some(workspace_id), mode, &cache_ids)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_test_directory(path: &Path) -> Result<Self, LedgerRefusal> {
+        walk_directory(path, None, OpenMode::Create, &[])?.ok_or_else(unavailable)
     }
 
     pub(crate) fn open_child(&self, name: &str, flags: i32, mode: u32) -> io::Result<File> {
         let name = CString::new(name).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
         openat_file(self.dir.as_raw_fd(), &name, flags | libc::O_CLOEXEC, mode)
+    }
+
+    pub(crate) fn mkdir_child(&self, name: &str, mode: u32) -> io::Result<()> {
+        let name = CString::new(name).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+        // SAFETY: `self.dir` is open, and `name` is NUL-terminated and outlives the call.
+        let result =
+            unsafe { libc::mkdirat(self.dir.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn open_child_directory(&self, name: &str) -> io::Result<Self> {
+        let file = self.open_child(
+            name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )?;
+        Ok(Self { dir: file })
+    }
+
+    pub(crate) fn chmod(&self, mode: u32) -> io::Result<()> {
+        // SAFETY: `self.dir` is an open descriptor owned by this value.
+        let result = unsafe { libc::fchmod(self.dir.as_raw_fd(), mode as libc::mode_t) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn child_kind(&self, name: &str) -> io::Result<Option<ChildKind>> {
+        let name = CString::new(name).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+        match fstatat_nofollow(&self.dir, &name) {
+            Ok(stat) => Ok(Some(match entry_kind(&stat) {
+                EntryKind::Symlink => ChildKind::Other,
+                EntryKind::Directory => ChildKind::Directory,
+                EntryKind::Other => {
+                    let mode = stat.st_mode as u32;
+                    if mode & (libc::S_IFMT as u32) == (libc::S_IFREG as u32) {
+                        ChildKind::Regular
+                    } else {
+                        ChildKind::Other
+                    }
+                }
+            })),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read_child_bytes(
+        &self,
+        name: &str,
+        max_bytes: u64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let opened = self.open_child(
+            name,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+            0,
+        );
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::from(ErrorKind::InvalidInput));
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(io::Error::from(ErrorKind::InvalidData));
+        }
+        Ok(Some(bytes))
     }
 
     pub(crate) fn rename_child(&self, from: &str, to: &str) -> io::Result<()> {
@@ -309,53 +505,14 @@ impl PinnedDirectory {
     pub(crate) fn sync(&self) -> io::Result<()> {
         self.dir.sync_all()
     }
-
-    /// Check that the path still names the directory this handle holds. The
-    /// ledger's own I/O never relies on this: only the argument archive beside
-    /// it is written by path, because its writer is outside this issue's scope.
-    pub(crate) fn verify_path(&self) -> io::Result<()> {
-        let path_metadata = fs::symlink_metadata(&self.path)?;
-        if !path_metadata.is_dir() {
-            return Err(io::Error::from(ErrorKind::InvalidInput));
-        }
-        let held = self.dir.metadata()?;
-        if file_id(&path_metadata) != file_id(&held) {
-            return Err(io::Error::from(ErrorKind::InvalidInput));
-        }
-        Ok(())
-    }
 }
 
-fn open_or_create_dir(parent: &File, name: &std::ffi::OsStr) -> Result<File, LedgerRefusal> {
-    let name = CString::new(name.as_bytes()).map_err(|_| unavailable())?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    match openat_file(parent.as_raw_fd(), &name, flags, 0) {
-        Ok(file) => Ok(file),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            // SAFETY: the parent descriptor is open, and `name` is NUL-terminated.
-            let created = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
-            if created != 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != ErrorKind::AlreadyExists {
-                    return Err(unavailable());
-                }
-            }
-            openat_file(parent.as_raw_fd(), &name, flags, 0).map_err(|_| unavailable())
-        }
-        Err(_) => Err(unavailable()),
-    }
-}
-
-fn openat_file(dir_fd: RawFd, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
-    // SAFETY: the directory descriptor is owned by the caller, and `name` is
-    // NUL-terminated and outlives the call. A returned descriptor is transferred
-    // to exactly one `File`.
-    let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, mode) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `openat` returned a fresh valid descriptor owned here.
-    Ok(unsafe { File::from_raw_fd(fd) })
+/// What one entry under a pinned directory is, without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildKind {
+    Regular,
+    Directory,
+    Other,
 }
 
 #[cfg(test)]
@@ -364,6 +521,8 @@ pub(crate) mod test_hook {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Boundary {
+        DuringWalk,
+        BeforeLinkFollow,
         AfterCheck,
         BeforeLock,
         BeforeWrite,
@@ -412,214 +571,5 @@ pub(crate) fn fire_boundary(boundary: test_hook::Boundary) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::path::{Path, PathBuf};
-
-    use super::{
-        MAX_SYMLINK_JUMPS, PinnedDirectory, checked_g4_state_location, resolve_state_location,
-        test_hook, test_hook::Boundary,
-    };
-    use crate::planner::structured_stages::ledger::LedgerRefusal;
-
-    struct Base {
-        _root: tempfile::TempDir,
-        root: PathBuf,
-        workspace: PathBuf,
-    }
-
-    impl Base {
-        fn new() -> Self {
-            let temp = tempfile::tempdir().unwrap();
-            let root = fs::canonicalize(temp.path()).unwrap();
-            let workspace = root.join("workspace");
-            fs::create_dir_all(&workspace).unwrap();
-            Self {
-                _root: temp,
-                root,
-                workspace,
-            }
-        }
-
-        fn path(&self) -> &Path {
-            &self.root
-        }
-    }
-
-    #[test]
-    fn a_workspace_link_is_refused_at_the_first_step_and_in_a_two_step_chain() {
-        let base = Base::new();
-        let safe = base.path().join("safe");
-        fs::create_dir_all(&safe).unwrap();
-        let one_step = base.workspace.join(".state");
-        symlink(&safe, &one_step).unwrap();
-        assert_eq!(
-            checked_g4_state_location(&one_step, &base.workspace),
-            Err(LedgerRefusal::StateDirInsideWorkspace)
-        );
-        assert_eq!(
-            checked_g4_state_location(&one_step.join("below"), &base.workspace),
-            Err(LedgerRefusal::StateDirInsideWorkspace)
-        );
-
-        let m = base.workspace.join("m");
-        symlink(&safe, &m).unwrap();
-        let outer = base.path().join("outer");
-        symlink(base.workspace.join("m").join("."), &outer).unwrap();
-        assert_eq!(
-            checked_g4_state_location(&outer, &base.workspace),
-            Err(LedgerRefusal::StateDirInsideWorkspace)
-        );
-        assert_eq!(
-            checked_g4_state_location(&outer.join("below"), &base.workspace),
-            Err(LedgerRefusal::StateDirInsideWorkspace)
-        );
-    }
-
-    #[test]
-    fn a_relative_link_through_the_workspace_is_refused_too() {
-        let base = Base::new();
-        let safe = base.path().join("safe");
-        fs::create_dir_all(&safe).unwrap();
-        symlink("../safe", base.workspace.join("m")).unwrap();
-        let outer = base.path().join("outer");
-        symlink("workspace/m/.", &outer).unwrap();
-        assert_eq!(
-            checked_g4_state_location(&outer, &base.workspace),
-            Err(LedgerRefusal::StateDirInsideWorkspace)
-        );
-    }
-
-    #[test]
-    fn an_outside_link_is_a_positive_control() {
-        let base = Base::new();
-        let safe = base.path().join("safe");
-        fs::create_dir_all(&safe).unwrap();
-        let outside = base.path().join("outside-link");
-        symlink("safe", &outside).unwrap();
-        assert_eq!(
-            checked_g4_state_location(&outside, &base.workspace),
-            Ok(safe.clone())
-        );
-        assert_eq!(
-            checked_g4_state_location(&outside.join("new"), &base.workspace),
-            Ok(safe.join("new"))
-        );
-    }
-
-    #[test]
-    fn a_missing_tail_under_an_outside_directory_is_allowed_and_under_the_workspace_is_refused() {
-        let base = Base::new();
-        let outside = base.path().join("state");
-        assert_eq!(
-            checked_g4_state_location(&outside.join("a/b"), &base.workspace),
-            Ok(outside.join("a/b"))
-        );
-        assert_eq!(
-            checked_g4_state_location(&base.workspace.join("a/b"), &base.workspace),
-            Err(LedgerRefusal::StateDirInsideWorkspace)
-        );
-        assert_eq!(
-            checked_g4_state_location(&base.path().join("not-made/../state"), &base.workspace),
-            Err(LedgerRefusal::Unavailable)
-        );
-    }
-
-    #[test]
-    fn dangling_links_cycles_and_too_many_jumps_are_never_safe() {
-        let base = Base::new();
-        let dangling = base.path().join("dangling");
-        symlink(base.path().join("missing"), &dangling).unwrap();
-        assert_eq!(
-            checked_g4_state_location(&dangling, &base.workspace),
-            Err(LedgerRefusal::Unavailable)
-        );
-
-        let one = base.path().join("one");
-        let two = base.path().join("two");
-        symlink(&two, &one).unwrap();
-        symlink(&one, &two).unwrap();
-        assert_eq!(
-            resolve_state_location(&one, None),
-            Err(LedgerRefusal::Unavailable)
-        );
-
-        let mut previous = base.path().join("safe");
-        fs::create_dir_all(&previous).unwrap();
-        for index in 0..=MAX_SYMLINK_JUMPS {
-            let next = base.path().join(format!("chain-{index}"));
-            symlink(&previous, &next).unwrap();
-            previous = next;
-        }
-        assert_eq!(
-            resolve_state_location(&previous, None),
-            Err(LedgerRefusal::Unavailable)
-        );
-    }
-
-    #[test]
-    fn a_workspace_spelled_with_another_case_is_still_the_workspace_on_a_folding_volume() {
-        let base = Base::new();
-        let safe = base.path().join("safe");
-        fs::create_dir_all(&safe).unwrap();
-        let alias = base.path().join("WORKSPACE");
-        if !alias.exists() {
-            return;
-        }
-        symlink(&safe, base.workspace.join("link")).unwrap();
-        let through_alias = alias.join("link");
-        assert_eq!(
-            checked_g4_state_location(&through_alias, &base.workspace),
-            Err(LedgerRefusal::StateDirInsideWorkspace)
-        );
-    }
-
-    #[test]
-    fn a_pinned_directory_keeps_its_handle_when_the_checked_path_is_swapped() {
-        let base = Base::new();
-        let safe = base.path().join("safe");
-        let elsewhere = base.path().join("elsewhere");
-        fs::create_dir_all(&safe).unwrap();
-        fs::create_dir_all(&elsewhere).unwrap();
-        let link = base.path().join("state-link");
-        symlink(&safe, &link).unwrap();
-        let resolved = checked_g4_state_location(&link, &base.workspace).unwrap();
-        let pin = PinnedDirectory::open_or_create(&resolved).unwrap();
-        assert_eq!(pin.path(), resolved);
-        assert!(pin.verify_path().is_ok());
-
-        fs::remove_file(&link).unwrap();
-        symlink(&elsewhere, &link).unwrap();
-        assert_eq!(pin.path(), resolved);
-        assert!(pin.path().starts_with(&safe));
-        assert!(pin.sync().is_ok());
-
-        fs::remove_dir(&safe).unwrap();
-        symlink(&elsewhere, &safe).unwrap();
-        assert!(pin.verify_path().is_err());
-    }
-
-    #[test]
-    fn the_after_check_boundary_can_swap_a_link_without_redirecting_the_pin() {
-        let base = Base::new();
-        let safe = base.path().join("safe");
-        let elsewhere = base.path().join("elsewhere");
-        fs::create_dir_all(&safe).unwrap();
-        fs::create_dir_all(&elsewhere).unwrap();
-        let link = base.path().join("state-link");
-        symlink(&safe, &link).unwrap();
-        let hook_link = link.clone();
-        let hook_elsewhere = elsewhere.clone();
-        let _hook = test_hook::install(move |boundary| {
-            if boundary == Boundary::AfterCheck {
-                fs::remove_file(&hook_link).unwrap();
-                symlink(&hook_elsewhere, &hook_link).unwrap();
-            }
-        });
-        let resolved = checked_g4_state_location(&link, &base.workspace).unwrap();
-        let pin = PinnedDirectory::open_or_create(&resolved).unwrap();
-        assert!(pin.path().starts_with(&safe));
-        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
-    }
-}
+#[path = "state_location_tests.rs"]
+mod tests;

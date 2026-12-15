@@ -40,6 +40,8 @@ fixtures/cases.json = [
   "\"id\": \"default-xdg-one-step\"",
   "\"id\": \"default-home-two-step\"",
   "\"id\": \"default-xdg-external\"",
+  "\"id\": \"structured-stages-workspace-link\"",
+  "\"id\": \"identity-workspace-link\"",
   "\"expect\": \"state_dir_inside_workspace\"",
   "\"expect\": \"allowed\"",
   "\"id\": \"dangling-link\"",
