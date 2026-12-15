@@ -738,6 +738,9 @@ def test_hardlink_and_clonefile_are_refused(world):
     cases = [
         ("link", world.fake_agy, world.worktree / "hardlink-agy"),
         ("link", world.gemini / "secret.txt", world.worktree / "hardlink-secret"),
+        # macOS refuses directory hard links outside the sandbox too (EPERM),
+        # so this case is not an independent two-point measurement; the other
+        # five link/clone cases are.
         ("link", world.gemini, world.worktree / "hardlink-gemini"),
         ("clone", world.fake_agy, world.worktree / "clone-agy"),
         ("clone", world.gemini / "secret.txt", world.worktree / "clone-secret"),
@@ -844,3 +847,66 @@ def test_path_trailing_empty_entry_is_searched_for_agy(tmp_path):
     assert_denied(done, allow_lookup_miss=True)
     assert not marker.exists()
     assert "FAKE_AGY_PAYLOAD" not in done.stdout
+
+
+@DARWIN_ONLY
+def test_symlink_parent_keeps_sibling_files_and_tools_usable(tmp_path, world):
+    real_parent = tmp_path / "real-sibling-parent"
+    real_home = real_parent / "home"
+    real_home.mkdir(parents=True)
+    link_parent = tmp_path / "link-sibling-parent"
+    link_parent.symlink_to(real_parent)
+    home = link_parent / "home"
+    gemini_target = tmp_path / "sibling-gemini-target"
+    gemini_target.mkdir()
+    (gemini_target / "secret.txt").write_text("FAKE_SIBLING_GEMINI\n", encoding="utf-8")
+    (real_home / ".gemini").symlink_to(gemini_target)
+    (real_home / "other-file").write_text("SIBLING_OK\n", encoding="utf-8")
+    tools = real_parent / "tools"
+    tools.mkdir()
+    agy_marker = tmp_path / "sibling-agy-ran"
+    write_fake_binary(tools / "agy", agy_marker)
+    sibling_tool = tools / "sibling-tool"
+    sibling_tool.write_text("#!/bin/sh\nprintf 'TOOL_OK\\n'\n", encoding="utf-8")
+    sibling_tool.chmod(0o755)
+    logical_agy = link_parent / "tools" / "agy"
+    logical_tool = link_parent / "tools" / "sibling-tool"
+
+    sibling = run_wrapper(
+        world,
+        [
+            "sh",
+            "-c",
+            'ls -d "$HOME" "$1" && ls "$HOME" >/dev/null '
+            '&& printf "created\\n" > "$HOME/new-file" && cat "$HOME/other-file"',
+            "sh",
+            str(link_parent),
+        ],
+        "--agy",
+        str(logical_agy),
+        env_extra={"HOME": str(home)},
+    )
+    assert sibling.returncode == 0, (sibling.stdout, sibling.stderr)
+    assert "SIBLING_OK" in sibling.stdout
+    assert (real_home / "new-file").read_text(encoding="utf-8") == "created\n"
+
+    tool = run_wrapper(
+        world,
+        [str(logical_tool)],
+        "--agy",
+        str(logical_agy),
+        env_extra={"HOME": str(home)},
+    )
+    assert tool.returncode == 0, (tool.stdout, tool.stderr)
+    assert tool.stdout == "TOOL_OK\n"
+
+    agy_done = run_wrapper(
+        world,
+        [str(logical_agy), "--version"],
+        "--agy",
+        str(logical_agy),
+        env_extra={"HOME": str(home)},
+    )
+    assert_denied(agy_done)
+    assert not agy_marker.exists()
+    assert "FAKE_AGY_PAYLOAD" not in agy_done.stdout

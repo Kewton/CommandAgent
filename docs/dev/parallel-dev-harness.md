@@ -180,7 +180,10 @@ the primary base worktree (`commandagent-develop`) are unaffected.
    home directory. For each path it denies the lexical path, the full resolved
    target, the parent-normalized path (the parent resolved while keeping the
    final component, so a symlinked home plus a symlinked entry cannot slip
-   through), and each symlink hop along the chain. It denies `process-exec*` and
+   through), and each symlink hop along the chain. Ancestor symlink directories
+   themselves are never added: only paths ending at the target item are denied,
+   so sibling files and tools under the same symlinked directory remain
+   readable and executable. It denies `process-exec*` and
    every `file*` operation (including `file-clone` and `file-link`, which are
    outside `file-read*`/`file-write*`) on `agy`, and every `file*` operation and
    `process-exec*` on `~/.gemini`, even when the path is absent, covering later
@@ -234,7 +237,9 @@ verify outside the wrapper.
   writable ancestor directory of a denied path are outside the deny set. The
   wrapper denies the discovered/specified `agy` paths, their resolved targets,
   parent-normalized paths and symlink hops (up to 40 links per chain),
-  `$HOME/.gemini` in the same forms, and each `--gemini` path in the same forms.
+  `$HOME/.gemini` in the same forms, and each `--gemini` path in the same forms;
+  ancestor symlink directories are expanded only with the remaining target
+  path appended, so they are not denied themselves.
 - The layer 3 markers (`CM_WORKER_SANDBOX`, `CM_ROLE`) are environment
   variables, so a worker can remove them from a child with `env -u`. Layer 1
   is the barrier that still holds when the markers are removed; the script

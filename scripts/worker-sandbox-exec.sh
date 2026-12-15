@@ -19,8 +19,9 @@ Runs COMMAND under a macOS Seatbelt profile that:
     --gemini path, for the same paths;
   - exports CM_WORKER_SANDBOX=1.
 
-Invalid usage and platforms other than macOS fail closed with a non-zero exit
-status instead of running COMMAND unconfined.
+Invalid usage, path-resolution failure, an empty deny set, and platforms other
+than macOS fail closed with a non-zero exit status instead of running COMMAND
+unconfined.
 USAGE
   exit 2
 }
@@ -97,10 +98,6 @@ import os, sys
 
 raw = sys.argv[1]
 logical = os.path.abspath(raw)
-resolved = os.path.realpath(raw)
-parent = os.path.join(
-    os.path.realpath(os.path.dirname(logical)), os.path.basename(logical)
-)
 seen = []
 
 
@@ -109,10 +106,17 @@ def add(value):
         seen.append(value)
 
 
+def parent_normalized(path):
+    return os.path.join(
+        os.path.realpath(os.path.dirname(path)), os.path.basename(path)
+    )
+
+
 def follow_chain(path):
     current = os.path.abspath(path)
     for _ in range(40):
         add(current)
+        add(parent_normalized(current))
         if not os.path.islink(current):
             break
         target = os.readlink(current)
@@ -121,23 +125,32 @@ def follow_chain(path):
         current = os.path.abspath(target)
 
 
-def add_symlink_prefixes(path):
+def expand_ancestor_symlinks(path):
+    parts = [part for part in path.split(os.sep)[1:] if part]
     prefix = os.sep
-    for part in path.split(os.sep)[1:]:
-        if not part:
-            continue
+    for index, part in enumerate(parts):
         prefix = os.path.join(prefix, part)
-        if os.path.islink(prefix):
-            follow_chain(prefix)
+        remainder_parts = parts[index + 1:]
+        remainder = os.path.join(*remainder_parts) if remainder_parts else ""
+        current = prefix
+        for _ in range(40):
+            candidate = os.path.join(current, remainder) if remainder else current
+            add(candidate)
+            if not os.path.islink(current):
+                break
+            target = os.readlink(current)
+            if not os.path.isabs(target):
+                target = os.path.join(os.path.dirname(current), target)
+            current = os.path.abspath(target)
 
 
 add(logical)
-add(resolved)
-add(parent)
-follow_chain(logical)
-follow_chain(parent)
-add_symlink_prefixes(logical)
-add_symlink_prefixes(parent)
+add(os.path.realpath(raw))
+add(parent_normalized(logical))
+expand_ancestor_symlinks(logical)
+expand_ancestor_symlinks(parent_normalized(logical))
+for candidate in list(seen):
+    follow_chain(candidate)
 sys.stdout.buffer.write(b"".join(os.fsencode(value) + b"\0" for value in seen))
 ' "$1"
 }
