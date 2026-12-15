@@ -23,11 +23,10 @@
 //! answers whether obligations are met.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -41,6 +40,7 @@ use super::receipt::{CheckResult, sha256_hex};
 use super::resume::{
     AdmittedPins, ResumeFacts, SavedRefusal, absorb_diverged, lower_saved, validate_saved,
 };
+use super::state_location::{self, PinnedDirectory};
 use crate::tools::os_sandbox::SandboxPolicy;
 
 use super::state::{
@@ -288,7 +288,7 @@ fn decode(bytes: &[u8]) -> Result<MachineSnapshot, LedgerRefusal> {
 /// One ledger directory, its lock held for as long as this value lives.
 #[derive(Debug)]
 struct Store {
-    directory: PathBuf,
+    directory: PinnedDirectory,
     lock: File,
     /// What the file should hold now: what this process last wrote or, before its first write,
     /// what it found. `None` only when nothing should be there yet.
@@ -305,24 +305,24 @@ impl Drop for Store {
 }
 
 impl Store {
+    /// Unit-test entry: resolve the spelling and pin it, as the registry's
+    /// production path does after its workspace check.
+    #[cfg(test)]
     fn open(directory: PathBuf) -> Result<Self, LedgerRefusal> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)
-            .map_err(unavailable)?;
-        let metadata = fs::symlink_metadata(&directory).map_err(unavailable)?;
-        if !metadata.is_dir() {
-            return Err(LedgerRefusal::Unavailable);
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(directory.join(LOCK_FILE))
+        let resolved = state_location::resolve_store_path(&directory)?;
+        Self::open_resolved(&resolved)
+    }
+
+    fn open_resolved(directory: &Path) -> Result<Self, LedgerRefusal> {
+        let directory = PinnedDirectory::open_or_create(directory)?;
+        #[cfg(test)]
+        state_location::fire_boundary(state_location::test_hook::Boundary::BeforeLock);
+        let lock = directory
+            .open_child(
+                LOCK_FILE,
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0o600,
+            )
             .map_err(unavailable)?;
         // A lock on anything else, such as a FIFO, is not one every holder agrees on.
         if !lock.metadata().map_err(unavailable)?.is_file() {
@@ -351,10 +351,11 @@ impl Store {
     /// damage. `O_NONBLOCK` is for a FIFO in its place: the open returns, and the file-type check
     /// below refuses it, instead of waiting with every other entry behind this one.
     fn read_file(&self) -> Result<Option<Vec<u8>>, LedgerRefusal> {
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.directory.join(LEDGER_FILE));
+        let opened = self.directory.open_child(
+            LEDGER_FILE,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+            0,
+        );
         let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -386,22 +387,29 @@ impl Store {
         if bytes.len() as u64 > MAX_LEDGER_BYTES {
             return Err(LedgerRefusal::Unavailable);
         }
-        let temporary = self.directory.join(LEDGER_TEMPORARY);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&temporary)
+        #[cfg(test)]
+        state_location::fire_boundary(state_location::test_hook::Boundary::BeforeWrite);
+        let mut file = self
+            .directory
+            .open_child(
+                LEDGER_TEMPORARY,
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_TRUNC
+                    | libc::O_NONBLOCK
+                    | libc::O_NOFOLLOW,
+                0o600,
+            )
             .map_err(unavailable)?;
         file.write_all(&bytes).map_err(unavailable)?;
         file.sync_all().map_err(unavailable)?;
         drop(file);
-        fs::rename(&temporary, self.directory.join(LEDGER_FILE)).map_err(unavailable)?;
-        File::open(&self.directory)
-            .and_then(|directory| directory.sync_all())
+        #[cfg(test)]
+        state_location::fire_boundary(state_location::test_hook::Boundary::BeforeRename);
+        self.directory
+            .rename_child(LEDGER_TEMPORARY, LEDGER_FILE)
             .map_err(unavailable)?;
+        self.directory.sync().map_err(unavailable)?;
         self.expected_sha256 = Some(sha256_hex(&bytes));
         Ok(())
     }
@@ -547,11 +555,17 @@ impl StageLedger {
         let decision = next.record_commit(ticket, observation);
         if matches!(&decision, Ok(CommitDecision::Sealed { .. }))
             && let Some(arguments) = arguments
-            && let Err(error) = argument_archive::write(&self.store.directory, arguments)
         {
-            let refusal = unavailable(error);
-            self.failed = Some(refusal.clone());
-            return Err(refusal);
+            if let Err(error) = self.store.directory.verify_path() {
+                let refusal = unavailable(error);
+                self.failed = Some(refusal.clone());
+                return Err(refusal);
+            }
+            if let Err(error) = argument_archive::write(self.store.directory.path(), arguments) {
+                let refusal = unavailable(error);
+                self.failed = Some(refusal.clone());
+                return Err(refusal);
+            }
         }
         if next.snapshot() != self.machine.snapshot() {
             if let Err(refusal) = self.store.write(next.snapshot()) {
@@ -729,8 +743,8 @@ fn lowered_for_resume(
     )?)
 }
 
-fn open_new(directory: PathBuf, request: &LedgerRequest<'_>) -> Result<StageLedger, LedgerRefusal> {
-    let mut store = Store::open(directory)?;
+fn open_new(directory: &Path, request: &LedgerRequest<'_>) -> Result<StageLedger, LedgerRefusal> {
+    let mut store = Store::open_resolved(directory)?;
     let existing = store.read_file()?;
     match (request.entry, existing) {
         (LedgerEntry::Resume, None) => Err(LedgerRefusal::Missing),
@@ -902,8 +916,10 @@ impl LedgerRegistry {
     pub(crate) fn open(&self, request: &LedgerRequest<'_>) -> Result<HeldLedger, LedgerRefusal> {
         let workspace = fs::canonicalize(request.workspace).map_err(unavailable)?;
         let directory = ledger_directory(request.state_dir, &workspace, request.profile);
-        // The directory itself, past any link on the way down to it.
-        refuse_state_dir_inside_workspace(&directory, request.workspace)?;
+        // The directory itself, past any link on the way down to it. G4 checks
+        // the whole resolution for workspace-owned entries and pins the result
+        // so the lock and every file operation use the directory it checked.
+        let directory = state_location::checked_g4_state_location(&directory, &workspace)?;
         let mut held = self.held.lock().map_err(|_| LedgerRefusal::Unavailable)?;
         let key = (workspace, request.profile.to_string());
         if let Some(existing) = held.get(&key) {
@@ -913,7 +929,7 @@ impl LedgerRegistry {
                 .reconcile(request)?;
             return Ok(existing.clone());
         }
-        let ledger = Arc::new(Mutex::new(open_new(directory, request)?));
+        let ledger = Arc::new(Mutex::new(open_new(&directory, request)?));
         held.insert(key, ledger.clone());
         Ok(ledger)
     }
@@ -1183,6 +1199,7 @@ mod tests {
         let leaf = ledger
             .store
             .directory
+            .path()
             .join(argument_archive::ARGUMENTS_LEAF);
         let stood = |bytes: &FakeBytes, turn: u64, arguments: &str, durable: bool| {
             let inputs = request_for(
@@ -3205,6 +3222,592 @@ mod tests {
             assert!(ledger.failed.is_none());
             let (observed, _) = ledger.observed_verdict(&world.bytes);
             assert!(observed.ledger_intact() && observed.complete());
+        }
+    }
+
+    mod state_location_989 {
+        use std::cell::Cell;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::symlink;
+
+        use super::*;
+        use crate::planner::structured_stages::state_location::test_hook;
+        use crate::planner::structured_stages::state_location::test_hook::Boundary;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Entry {
+            Dir,
+            File(Vec<u8>),
+            Link(PathBuf),
+        }
+
+        fn inventory(root: &Path) -> BTreeMap<String, Entry> {
+            fn walk(root: &Path, current: &Path, out: &mut BTreeMap<String, Entry>) {
+                let Ok(entries) = fs::read_dir(current) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let relative = path.strip_prefix(root).unwrap().display().to_string();
+                    let metadata = fs::symlink_metadata(&path).unwrap();
+                    if metadata.file_type().is_symlink() {
+                        out.insert(relative, Entry::Link(fs::read_link(&path).unwrap()));
+                    } else if metadata.is_dir() {
+                        out.insert(relative, Entry::Dir);
+                        walk(root, &path, out);
+                    } else {
+                        out.insert(relative, Entry::File(fs::read(&path).unwrap()));
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        struct Located {
+            world: World,
+            root: PathBuf,
+            safe: PathBuf,
+            elsewhere: PathBuf,
+            mark: Option<Vec<u8>>,
+        }
+
+        impl Located {
+            fn new(marked: bool) -> Self {
+                let mut world = world();
+                let root = world.workspace.parent().unwrap().to_path_buf();
+                let safe = root.join("safe");
+                let elsewhere = root.join("elsewhere");
+                fs::create_dir_all(&safe).unwrap();
+                fs::create_dir_all(&elsewhere).unwrap();
+                world.state_dir = safe.clone();
+                let mark = if marked {
+                    let held = both_sealed(&mut world);
+                    let mut snapshot = world.saved();
+                    snapshot.ended_by_secret_value = true;
+                    world.save(&snapshot);
+                    drop(held);
+                    let bytes = fs::read(world.file()).unwrap();
+                    assert!(decode(&bytes).unwrap().ended_by_secret_value);
+                    Some(bytes)
+                } else {
+                    None
+                };
+                Self {
+                    world,
+                    root,
+                    safe,
+                    elsewhere,
+                    mark,
+                }
+            }
+
+            fn canonical_workspace(&self) -> PathBuf {
+                fs::canonicalize(&self.world.workspace).unwrap()
+            }
+
+            fn safe_directory(&self) -> PathBuf {
+                super::super::ledger_directory(&self.safe, &self.canonical_workspace(), "synthetic")
+            }
+
+            fn safe_file(&self) -> PathBuf {
+                self.safe_directory().join(LEDGER_FILE)
+            }
+
+            fn request<'a>(&'a self, state_dir: &'a Path, entry: LedgerEntry) -> LedgerRequest<'a> {
+                LedgerRequest {
+                    state_dir,
+                    workspace: &self.world.workspace,
+                    profile: "synthetic",
+                    entry,
+                    contract: self.world.contract.clone(),
+                    now_ms: NOW,
+                    bytes: &self.world.bytes,
+                    pins: &self.world.pins,
+                }
+            }
+
+            fn open(
+                &self,
+                state_dir: &Path,
+                entry: LedgerEntry,
+            ) -> Result<HeldLedger, LedgerRefusal> {
+                LedgerRegistry::default().open(&self.request(state_dir, entry))
+            }
+
+            fn assert_mark_kept(&self) {
+                let mark = self.mark.as_ref().expect("a marked ledger");
+                let bytes = fs::read(self.safe_file()).unwrap();
+                assert_eq!(&bytes, mark);
+                assert!(decode(&bytes).unwrap().ended_by_secret_value);
+            }
+        }
+
+        #[test]
+        fn low_level_open_refuses_workspace_links_and_creates_nothing() {
+            let located = Located::new(true);
+            let safe_before = inventory(&located.safe);
+            let elsewhere_before = inventory(&located.elsewhere);
+
+            let one_step = located.world.workspace.join(".state");
+            symlink(&located.safe, &one_step).unwrap();
+            for entry in [
+                LedgerEntry::Fresh,
+                LedgerEntry::Resume,
+                LedgerEntry::FreshSession,
+            ] {
+                assert_eq!(
+                    located.open(&one_step, entry).map(|_| ()).unwrap_err(),
+                    LedgerRefusal::StateDirInsideWorkspace,
+                    "{entry:?}"
+                );
+            }
+            assert_eq!(inventory(&located.safe), safe_before);
+            assert_eq!(inventory(&located.elsewhere), elsewhere_before);
+            located.assert_mark_kept();
+
+            fs::remove_file(&one_step).unwrap();
+            symlink(&located.elsewhere, &one_step).unwrap();
+            assert_eq!(
+                super::super::refuse_state_dir_inside_workspace(
+                    &one_step,
+                    &located.world.workspace
+                ),
+                Ok(())
+            );
+            for entry in [
+                LedgerEntry::Fresh,
+                LedgerEntry::Resume,
+                LedgerEntry::FreshSession,
+            ] {
+                assert_eq!(
+                    located.open(&one_step, entry).map(|_| ()).unwrap_err(),
+                    LedgerRefusal::StateDirInsideWorkspace,
+                    "{entry:?}"
+                );
+            }
+            assert_eq!(inventory(&located.safe), safe_before);
+            assert_eq!(inventory(&located.elsewhere), elsewhere_before);
+            located.assert_mark_kept();
+
+            let inner = located.world.workspace.join("m");
+            symlink(&located.elsewhere, &inner).unwrap();
+            let outer = located.root.join("outer");
+            symlink(located.world.workspace.join("m").join("."), &outer).unwrap();
+            assert_eq!(
+                super::super::refuse_state_dir_inside_workspace(&outer, &located.world.workspace),
+                Ok(())
+            );
+            for entry in [
+                LedgerEntry::Fresh,
+                LedgerEntry::Resume,
+                LedgerEntry::FreshSession,
+            ] {
+                assert_eq!(
+                    located.open(&outer, entry).map(|_| ()).unwrap_err(),
+                    LedgerRefusal::StateDirInsideWorkspace,
+                    "{entry:?}"
+                );
+            }
+            assert_eq!(inventory(&located.safe), safe_before);
+            assert_eq!(inventory(&located.elsewhere), elsewhere_before);
+            located.assert_mark_kept();
+
+            // Links below state_dir: the structured-stages leaf and the
+            // workspace/profile directory itself.
+            for which in ["structured-stages", "identity"] {
+                let state_dir = located.root.join(format!("below-{which}"));
+                let leaf = state_dir.join(LEDGER_LEAF);
+                if which == "identity" {
+                    fs::create_dir_all(&leaf).unwrap();
+                    let identity = super::super::ledger_directory(
+                        &state_dir,
+                        &located.canonical_workspace(),
+                        "synthetic",
+                    );
+                    symlink(&outer, &identity).unwrap();
+                } else {
+                    fs::create_dir_all(&state_dir).unwrap();
+                    symlink(&outer, &leaf).unwrap();
+                }
+                let before = inventory(&located.root);
+                for entry in [
+                    LedgerEntry::Fresh,
+                    LedgerEntry::Resume,
+                    LedgerEntry::FreshSession,
+                ] {
+                    assert_eq!(
+                        located.open(&state_dir, entry).map(|_| ()).unwrap_err(),
+                        LedgerRefusal::StateDirInsideWorkspace,
+                        "{which} {entry:?}"
+                    );
+                }
+                assert_eq!(inventory(&located.root), before, "{which}");
+                located.assert_mark_kept();
+                assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+            }
+        }
+
+        #[test]
+        fn a_swapped_workspace_link_cannot_bypass_the_mark_in_a_new_registry() {
+            let located = Located::new(true);
+
+            let one_step = located.world.workspace.join(".state");
+            symlink(&located.safe, &one_step).unwrap();
+            for entry in [
+                LedgerEntry::Fresh,
+                LedgerEntry::Resume,
+                LedgerEntry::FreshSession,
+            ] {
+                assert_eq!(
+                    located.open(&one_step, entry).map(|_| ()).unwrap_err(),
+                    LedgerRefusal::StateDirInsideWorkspace,
+                    "{entry:?}"
+                );
+            }
+            fs::remove_file(&one_step).unwrap();
+            symlink(&located.elsewhere, &one_step).unwrap();
+            for entry in [
+                LedgerEntry::Fresh,
+                LedgerEntry::Resume,
+                LedgerEntry::FreshSession,
+            ] {
+                assert_eq!(
+                    located.open(&one_step, entry).map(|_| ()).unwrap_err(),
+                    LedgerRefusal::StateDirInsideWorkspace,
+                    "swapped {entry:?}"
+                );
+            }
+            located.assert_mark_kept();
+            assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+
+            let inner = located.world.workspace.join("m");
+            symlink(&located.safe, &inner).unwrap();
+            let outer = located.root.join("outer");
+            symlink(located.world.workspace.join("m").join("."), &outer).unwrap();
+            for entry in [
+                LedgerEntry::Fresh,
+                LedgerEntry::Resume,
+                LedgerEntry::FreshSession,
+            ] {
+                assert_eq!(
+                    located.open(&outer, entry).map(|_| ()).unwrap_err(),
+                    LedgerRefusal::StateDirInsideWorkspace,
+                    "{entry:?}"
+                );
+            }
+            fs::remove_file(&inner).unwrap();
+            symlink(&located.elsewhere, &inner).unwrap();
+            for entry in [
+                LedgerEntry::Fresh,
+                LedgerEntry::Resume,
+                LedgerEntry::FreshSession,
+            ] {
+                assert_eq!(
+                    located.open(&outer, entry).map(|_| ()).unwrap_err(),
+                    LedgerRefusal::StateDirInsideWorkspace,
+                    "swapped {entry:?}"
+                );
+            }
+            located.assert_mark_kept();
+            assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+        }
+
+        #[test]
+        fn a_link_swapped_after_the_check_still_uses_the_checked_marked_ledger() {
+            let located = Located::new(true);
+            let link = located.root.join("state-link");
+            symlink(&located.safe, &link).unwrap();
+            let hook_link = link.clone();
+            let hook_elsewhere = located.elsewhere.clone();
+            let swapped = Cell::new(false);
+            let _hook = test_hook::install(move |boundary| {
+                if boundary == Boundary::AfterCheck && !swapped.replace(true) {
+                    fs::remove_file(&hook_link).unwrap();
+                    symlink(&hook_elsewhere, &hook_link).unwrap();
+                }
+            });
+            assert_eq!(
+                located
+                    .open(&link, LedgerEntry::Fresh)
+                    .map(|_| ())
+                    .unwrap_err(),
+                LedgerRefusal::EndedBySecretValue
+            );
+            located.assert_mark_kept();
+            assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+        }
+
+        #[test]
+        fn a_link_swapped_before_the_lock_still_locks_the_pinned_directory() {
+            let located = Located::new(true);
+            let link = located.root.join("state-link");
+            symlink(&located.safe, &link).unwrap();
+            let hook_link = link.clone();
+            let hook_elsewhere = located.elsewhere.clone();
+            let swapped = Cell::new(false);
+            let _hook = test_hook::install(move |boundary| {
+                if boundary == Boundary::BeforeLock && !swapped.replace(true) {
+                    fs::remove_file(&hook_link).unwrap();
+                    symlink(&hook_elsewhere, &hook_link).unwrap();
+                }
+            });
+            assert_eq!(
+                located
+                    .open(&link, LedgerEntry::Fresh)
+                    .map(|_| ())
+                    .unwrap_err(),
+                LedgerRefusal::EndedBySecretValue
+            );
+            located.assert_mark_kept();
+            assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+        }
+
+        #[test]
+        fn a_pinned_write_and_rename_stay_in_the_checked_directory() {
+            for boundary in [Boundary::BeforeWrite, Boundary::BeforeRename] {
+                let located = Located::new(false);
+                let link = located.root.join("state-link");
+                symlink(&located.safe, &link).unwrap();
+                let registry = LedgerRegistry::default();
+                let held = registry
+                    .open(&located.request(&link, LedgerEntry::Fresh))
+                    .unwrap();
+                let directory = located.safe_directory();
+                let moved = directory.parent().unwrap().join("moved");
+                let hook_directory = directory.clone();
+                let hook_moved = moved.clone();
+                let hook_elsewhere = located.elsewhere.clone();
+                let swapped = Cell::new(false);
+                let _hook = test_hook::install(move |event| {
+                    if event == boundary && !swapped.replace(true) {
+                        fs::rename(&hook_directory, &hook_moved).unwrap();
+                        symlink(&hook_elsewhere, &hook_directory).unwrap();
+                    }
+                });
+                let mut ledger = held.lock().unwrap();
+                start(&mut ledger, &alpha(), &located.world.bytes, 1, "a");
+                assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+                let saved = decode(&fs::read(moved.join(LEDGER_FILE)).unwrap()).unwrap();
+                assert_eq!(saved.attempts_used, 1, "{boundary:?}");
+                assert!(!saved.ended_by_secret_value);
+                assert!(!directory.join(LEDGER_FILE).exists());
+            }
+        }
+
+        #[test]
+        fn a_held_ledger_keeps_its_pinned_directory_and_never_falls_back() {
+            let located = Located::new(false);
+            let link = located.root.join("state-link");
+            symlink(&located.safe, &link).unwrap();
+            let registry = LedgerRegistry::default();
+            let held = registry
+                .open(&located.request(&link, LedgerEntry::Fresh))
+                .unwrap();
+            start(
+                &mut held.lock().unwrap(),
+                &alpha(),
+                &located.world.bytes,
+                1,
+                "a",
+            );
+            let directory = located.safe_directory();
+            let moved = directory.parent().unwrap().join("moved");
+            fs::rename(&directory, &moved).unwrap();
+            symlink(&located.elsewhere, &directory).unwrap();
+
+            let again = registry
+                .open(&located.request(&link, LedgerEntry::Resume))
+                .unwrap();
+            assert!(Arc::ptr_eq(&held, &again));
+            assert_eq!(
+                again
+                    .lock()
+                    .unwrap()
+                    .attempt_counts(&alpha())
+                    .unwrap()
+                    .run
+                    .used,
+                1
+            );
+            assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+
+            fs::remove_file(moved.join(LEDGER_FILE)).unwrap();
+            assert_eq!(
+                registry
+                    .open(&located.request(&link, LedgerEntry::Resume))
+                    .unwrap_err(),
+                LedgerRefusal::Missing
+            );
+            let mut ledger = held.lock().unwrap();
+            assert_eq!(
+                ledger.begin(
+                    &alpha(),
+                    request_for(
+                        &located.world.contract,
+                        &alpha(),
+                        "initial",
+                        &located.world.bytes,
+                        2,
+                        NOW,
+                        "b",
+                        &ObservedBytes::Absent,
+                    ),
+                ),
+                Err(LedgerRefusal::Missing)
+            );
+            assert_eq!(ledger.failed, Some(LedgerRefusal::Missing));
+            assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+        }
+
+        #[test]
+        fn a_held_ledger_write_failure_stays_a_failure_after_a_path_swap() {
+            let located = Located::new(false);
+            let link = located.root.join("state-link");
+            symlink(&located.safe, &link).unwrap();
+            let registry = LedgerRegistry::default();
+            let held = registry
+                .open(&located.request(&link, LedgerEntry::Fresh))
+                .unwrap();
+            let ticket = start(
+                &mut held.lock().unwrap(),
+                &alpha(),
+                &located.world.bytes,
+                1,
+                "a",
+            );
+            let directory = located.safe_directory();
+            let moved = directory.parent().unwrap().join("moved");
+            fs::rename(&directory, &moved).unwrap();
+            symlink(&located.elsewhere, &directory).unwrap();
+            fs::create_dir(moved.join(LEDGER_TEMPORARY)).unwrap();
+            let before = fs::read(moved.join(LEDGER_FILE)).unwrap();
+            let mut ledger = held.lock().unwrap();
+            assert_eq!(
+                ledger
+                    .record_failure(
+                        &ticket,
+                        crate::planner::structured_stages::state::AttemptFailure::Check(
+                            crate::planner::structured_stages::state::CheckFailureKind::Failed,
+                        ),
+                    )
+                    .unwrap_err(),
+                LedgerRefusal::Unavailable
+            );
+            assert_eq!(ledger.failed, Some(LedgerRefusal::Unavailable));
+            assert_eq!(fs::read(moved.join(LEDGER_FILE)).unwrap(), before);
+            assert!(fs::read_dir(&located.elsewhere).unwrap().next().is_none());
+        }
+
+        #[test]
+        fn an_external_link_keeps_the_mark_and_only_explicit_fresh_session_starts_over() {
+            let located = Located::new(true);
+            let outside = located.root.join("outside-link");
+            symlink(&located.safe, &outside).unwrap();
+
+            assert_eq!(
+                located
+                    .open(&outside, LedgerEntry::Fresh)
+                    .map(|_| ())
+                    .unwrap_err(),
+                LedgerRefusal::EndedBySecretValue
+            );
+            located.assert_mark_kept();
+
+            let resumed = located.open(&outside, LedgerEntry::Resume).unwrap();
+            {
+                let mut ledger = resumed.lock().unwrap();
+                let contract = ledger.contract().clone();
+                let output = located.world.bytes.observe("out/alpha.json");
+                assert_eq!(
+                    ledger
+                        .begin(
+                            &alpha(),
+                            request_for(
+                                &contract,
+                                &alpha(),
+                                "initial",
+                                &located.world.bytes,
+                                1,
+                                NOW,
+                                "a",
+                                &output,
+                            ),
+                        )
+                        .unwrap(),
+                    BeginDecision::EndedBySecretValue
+                );
+            }
+            let resumed_bytes = fs::read(located.safe_file()).unwrap();
+            let saved = decode(&resumed_bytes).unwrap();
+            assert!(saved.ended_by_secret_value);
+            drop(resumed);
+
+            let registry = LedgerRegistry::default();
+            let before = fs::read(located.safe_file()).unwrap();
+            let marked_run = decode(&before).unwrap().run_nonce;
+            let session = registry
+                .open(&located.request(&outside, LedgerEntry::FreshSession))
+                .unwrap();
+            assert_eq!(fs::read(located.safe_file()).unwrap(), before);
+            let fresh_run = session.lock().unwrap().machine.snapshot().run_nonce.clone();
+            assert_ne!(fresh_run, marked_run);
+            let again = registry
+                .open(&located.request(&outside, LedgerEntry::FreshSession))
+                .unwrap();
+            assert!(Arc::ptr_eq(&session, &again));
+            assert_eq!(fs::read(located.safe_file()).unwrap(), before);
+            let mut ledger = session.lock().unwrap();
+            let contract = ledger.contract().clone();
+            let output = located.world.bytes.observe("out/alpha.json");
+            let decision = ledger
+                .begin(
+                    &alpha(),
+                    request_for(
+                        &contract,
+                        &alpha(),
+                        "initial",
+                        &located.world.bytes,
+                        1,
+                        NOW,
+                        "fresh",
+                        &output,
+                    ),
+                )
+                .unwrap();
+            assert!(matches!(decision, BeginDecision::Proceed(_)));
+            let saved = decode(&fs::read(located.safe_file()).unwrap()).unwrap();
+            assert!(!saved.ended_by_secret_value);
+            assert_eq!(saved.run_nonce, fresh_run);
+            assert_eq!(saved.attempts_used, 1);
+        }
+
+        #[test]
+        fn a_mark_free_ledger_on_an_external_link_works_for_fresh_and_resume() {
+            let located = Located::new(false);
+            let outside = located.root.join("outside-link");
+            symlink(&located.safe, &outside).unwrap();
+            let fresh = located.open(&outside, LedgerEntry::Fresh).unwrap();
+            start(
+                &mut fresh.lock().unwrap(),
+                &alpha(),
+                &located.world.bytes,
+                1,
+                "a",
+            );
+            drop(fresh);
+            let resumed = located.open(&outside, LedgerEntry::Resume).unwrap();
+            assert_eq!(
+                resumed
+                    .lock()
+                    .unwrap()
+                    .attempt_counts(&alpha())
+                    .unwrap()
+                    .run
+                    .used,
+                1
+            );
         }
     }
 }

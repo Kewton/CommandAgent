@@ -696,8 +696,7 @@ impl StageRun {
         state_dir: &Path,
     ) -> Result<StageContract, ProfileToolRefusal> {
         let contract = self.draft.for_run(run).map_err(contract_refused)?;
-        ledger::refuse_state_dir_inside_workspace(state_dir, &self.workspace)
-            .map_err(ledger_refused)?;
+        state_location::check_g4_state_dir(state_dir, &self.workspace).map_err(ledger_refused)?;
         Ok(contract)
     }
 
@@ -860,6 +859,7 @@ pub(crate) mod resume;
 pub(crate) mod schema_refusals;
 pub(crate) mod session_policy;
 pub(crate) mod state;
+pub(crate) mod state_location;
 pub(crate) mod summary;
 
 #[cfg(test)]

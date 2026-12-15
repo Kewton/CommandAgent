@@ -88,6 +88,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Structured stages (G4): a state directory whose resolution walks through a workspace-owned entry is now refused before any provider call and at the ledger open, even when its final canonical destination is outside the workspace, for `Fresh`, `Resume`, and `FreshSession` and for explicit as well as default `XDG_STATE_HOME`/`HOME` paths. The checked ledger directory is pinned on an open descriptor, so lock, read, temporary write, rename, and directory sync stay on the checked directory after a path swap and a held ledger never falls back to a new machine. External links that stay outside the workspace remain allowed; the recovery procedure is documented in `docs/dev/structured-stages.md`. (#989)
 - Tests: the LM Studio review-stream fake makes accepted sockets blocking and no longer counts a bare connection with no request bytes as a POST, so `a_stream_enabled_run_still_sends_one_non_streaming_review_post` no longer flakes under heavy parallel load; product behavior is unchanged. (#1392)
 - Bash path confinement: a command line that ends inside an unclosed `${` no
   longer panics the path tokenizer; the trailing `${` is read as a dynamic,

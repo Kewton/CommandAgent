@@ -52,6 +52,41 @@ Every change reaches the disk before it takes effect, so an attempt is counted b
 process starts and an intent exists before its rename. A count is never rebuilt, and never
 starts at zero on a resume.
 
+#### State directory placement (Issue #989)
+
+G4 refuses a state directory when resolving it walks through any directory entry inside the
+workspace, even if the final destination is outside. Commands of the run can replace an entry
+inside the workspace, so a link that leads to one safe directory now could lead to an empty one
+later and hide a saved secret's mark. The rule is checked for the explicit `--state-dir` and for
+the default directory built from `XDG_STATE_HOME` or `HOME`, in the session and admission
+pre-check and again at the ledger open. It covers a one-step workspace link, a chain starting at
+an outside link and passing through a workspace entry (including relative targets and targets
+with `.`), and a link placed below `state_dir` at `structured-stages` or the workspace/profile
+directory.
+
+A link chain that stays entirely outside the workspace is allowed as before, and a real outside
+directory is the normal placement. Dangling links, cycles, a resolution past the link limit,
+non-directories, and a missing tail that cannot be named as plain components are refused as
+unresolved (`unavailable`), never treated as safe. The refusal is
+`stage_ledger_refused: state_dir_inside_workspace` for `Fresh`, `Resume`, and `FreshSession`
+alike: `--fresh-session` does not allow an unsafe location, and there is no automatic fallback or
+silent migration to another directory.
+
+Once checked, the ledger directory is opened and pinned on one descriptor without following a
+link. The lock, `ledger.json` reads, temporary writes, rename, and directory sync all go through
+that descriptor, so swapping a checked path later neither redirects those operations nor makes a
+held ledger fall back to a new machine. A path that no longer proves to be the same directory is
+refused.
+
+To recover from `state_dir_inside_workspace`, choose a state directory outside the workspace whose
+resolution contains no entry inside the workspace: pass an explicit `--state-dir` to a real
+outside directory (or to a link chain entirely outside the workspace), or fix the `HOME` /
+`XDG_STATE_HOME` link chain if the default directory was refused. Repairing the link chain to lead
+to the same safe outside directory keeps the earlier record and its mark; pointing it at an empty
+directory does not clear a mark, because the unsafe placement is refused before any ledger is
+read or created. The operator chooses a safe directory explicitly; there is no automatic move or
+fallback from the unsafe one.
+
 ### The committed arguments (Issue #1182)
 
 A seal records `arguments_sha256`, but the conversation the call came from is compacted under
@@ -323,6 +358,14 @@ Each row names what an operator sees and what to do.
 
 ### The record
 
+- **An unsafe state directory.** A state directory inside the workspace, in a cache commands may
+  write, or resolved through a workspace-owned entry is refused before any provider call and at
+  the ledger open: `stage_ledger_refused: state_dir_inside_workspace` (or
+  `state_dir_writable_by_commands`). `--fresh-session` is refused too and no ledger or mark is
+  created or read at the unsafe location. To recover: choose an explicit `--state-dir` outside
+  the workspace whose resolution never enters the workspace, or repair the default `HOME` /
+  `XDG_STATE_HOME` link chain; an external link chain that stays outside the workspace is allowed.
+  See "State directory placement (Issue #989)".
 - **Missing.** `--resume` with no ledger, including for a session that never ran a stage, is
   refused: `stage_ledger_refused: missing`. To recover: `--fresh-session`.
 - **A damaged record.** `stage_ledger_refused: corrupt`, on any entry, `--fresh-session` included:
