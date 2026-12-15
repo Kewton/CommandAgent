@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -20,9 +21,15 @@ SCRIPT = ROOT / "scripts" / "check-issue-worktree.sh"
 REQUIRED_WORKER_DENY = [
     "Read(~/.gemini)",
     "Read(~/.gemini/**)",
+    "Glob(~/.gemini)",
     "Glob(~/.gemini/**)",
+    "Grep(~/.gemini)",
     "Grep(~/.gemini/**)",
+    "Edit(~/.gemini)",
     "Edit(~/.gemini/**)",
+    "Write(~/.gemini)",
+    "Write(~/.gemini/**)",
+    "Bash(agy)",
     "Bash(agy:*)",
 ]
 
@@ -324,7 +331,7 @@ def test_broken_python_does_not_hide_the_existing_checks(
     result = run_script(worktree, broken)
 
     assert result.returncode != 0
-    assert result.stdout.split() == ["cargo-config"]
+    assert result.stdout.split() == ["cargo-config", "worker-deny"]
 
 
 def test_empty_commandmate_with_worktree_id_is_treated_as_no_launcher(
@@ -482,3 +489,96 @@ def test_check_reports_missing_or_incomplete_worker_deny_settings(
         result = run_script(worktree, env)
 
         assert_only(result, "worker-deny")
+
+
+def test_check_reports_worker_deny_when_python_is_missing(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    bin_dir = tmp_path / "no-python-bin"
+    bin_dir.mkdir()
+    for name in ("bash", "git"):
+        source = shutil.which(name)
+        if source is not None:
+            (bin_dir / name).symlink_to(source)
+    no_python = dict(env)
+    no_python["PATH"] = str(bin_dir)
+
+    result = run_script(worktree, no_python)
+
+    assert result.returncode != 0
+    assert "cargo-config" in result.stdout.split()
+    assert "worker-deny" in result.stdout.split()
+
+
+def test_check_reports_worker_deny_on_unexpected_python_error(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    shim = tmp_path / "exception-shim"
+    shim.mkdir()
+    fake_python = shim / "python3"
+    fake_python.write_text(
+        "#!/bin/sh\necho unexpected failure >&2\nexit 1\n", encoding="utf-8"
+    )
+    fake_python.chmod(0o755)
+    broken = dict(env)
+    broken["PATH"] = str(shim) + os.pathsep + env.get("PATH", "")
+
+    result = run_script(worktree, broken)
+
+    assert result.returncode != 0
+    assert "worker-deny" in result.stdout.split()
+
+
+@pytest.mark.parametrize(
+    "case", ["claude-file", "commandcode-file", "claude-dir", "commandcode-dir"]
+)
+def test_check_rejects_symlinked_worker_settings(
+    tmp_path: Path, env: dict[str, str], case: str
+) -> None:
+    target = tmp_path / f"{case}-target"
+    target.mkdir()
+    target_settings = target / "settings.local.json"
+    target_settings.write_text(
+        json.dumps({"permissions": {"deny": list(REQUIRED_WORKER_DENY)}}) + "\n",
+        encoding="utf-8",
+    )
+    if case.startswith("claude-"):
+        worktree = make_worktree(
+            tmp_path,
+            worker_deny=False,
+            worker_skill=case != "claude-dir",
+            name=case,
+        )
+        write_worker_deny(
+            worktree, ".commandcode/settings.local.json", list(REQUIRED_WORKER_DENY)
+        )
+        if case == "claude-file":
+            link = worktree / ".claude/settings.local.json"
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target_settings)
+        else:
+            skill = target / "skills/cmate-worker-development/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("# cmate-worker-development\n", encoding="utf-8")
+            (worktree / ".claude").symlink_to(target)
+            run_git(worktree, "add", "-A")
+            run_git(worktree, "commit", "-q", "-m", "symlink fixture")
+    else:
+        worktree = make_worktree(tmp_path, worker_deny=False, name=case)
+        write_worker_deny(
+            worktree, ".claude/settings.local.json", list(REQUIRED_WORKER_DENY)
+        )
+        if case == "commandcode-file":
+            link = worktree / ".commandcode/settings.local.json"
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(target_settings)
+        else:
+            (worktree / ".commandcode").symlink_to(target)
+            run_git(worktree, "add", "-A")
+            run_git(worktree, "commit", "-q", "-m", "symlink fixture")
+
+    result = run_script(worktree, env)
+
+    assert_only(result, "worker-deny")

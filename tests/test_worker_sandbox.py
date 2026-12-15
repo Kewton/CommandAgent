@@ -25,11 +25,22 @@ TOOLS = (
     "cat",
     "ls",
     "tar",
+    "zip",
     "cp",
     "mkdir",
     "ln",
+    "mv",
+    "rm",
     "chmod",
     "uname",
+    "find",
+    "env",
+    "readlink",
+    "node",
+)
+
+DARWIN_ONLY = pytest.mark.skipif(
+    sys.platform != "darwin", reason="requires the macOS Seatbelt wrapper"
 )
 
 
@@ -73,6 +84,11 @@ def make_world(
         nested = gemini / "nested"
         nested.mkdir()
         (nested / "more.txt").write_text("FAKE_GEMINI_NESTED\n", encoding="utf-8")
+        runnable = gemini / "run.sh"
+        runnable.write_text(
+            "#!/bin/sh\nprintf 'FAKE_GEMINI_EXEC\\n'\n", encoding="utf-8"
+        )
+        runnable.chmod(0o755)
     env = {
         "PATH": str(bin_dir),
         "HOME": str(home),
@@ -93,10 +109,10 @@ def make_world(
     )
 
 
-def run_wrapper(
+def run_raw_wrapper(
     world: SimpleNamespace,
-    command: list[str],
-    *options: str,
+    argv: list[str],
+    *,
     env_extra: dict | None = None,
     timeout: float = 30,
 ) -> subprocess.CompletedProcess[str]:
@@ -104,7 +120,7 @@ def run_wrapper(
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
-        [world.bash, str(WRAPPER), *options, "--", *command],
+        [world.bash, str(WRAPPER), *argv],
         cwd=world.worktree,
         env=env,
         capture_output=True,
@@ -114,11 +130,43 @@ def run_wrapper(
     )
 
 
+def run_wrapper(
+    world: SimpleNamespace,
+    command: list[str],
+    *options: str,
+    env_extra: dict | None = None,
+    timeout: float = 30,
+) -> subprocess.CompletedProcess[str]:
+    return run_raw_wrapper(
+        world,
+        [*options, "--", *command],
+        env_extra=env_extra,
+        timeout=timeout,
+    )
+
+
+def assert_denied(
+    done: subprocess.CompletedProcess[str], *, allow_lookup_miss: bool = False
+) -> None:
+    assert done.returncode != 0, (done.stdout, done.stderr)
+    text = (done.stderr + "\n" + done.stdout).lower()
+    if allow_lookup_miss and (
+        "command not found" in text or "no such file or directory" in text
+    ):
+        return
+    assert (
+        "operation not permitted" in text
+        or "permission denied" in text
+        or "eperm" in text
+    ), (done.stdout, done.stderr)
+
+
 @pytest.fixture
 def world(tmp_path: Path) -> SimpleNamespace:
     return make_world(tmp_path)
 
 
+@DARWIN_ONLY
 def test_wrapper_exports_worker_sandbox_and_worktree_operations_succeed(world):
     env_done = run_wrapper(world, ["sh", "-c", 'printf "%s" "$CM_WORKER_SANDBOX"'])
     assert env_done.returncode == 0, env_done.stderr
@@ -142,21 +190,49 @@ def test_wrapper_exports_worker_sandbox_and_worktree_operations_succeed(world):
     assert (world.worktree / "sub").is_dir()
 
 
+@DARWIN_ONLY
 def test_fake_agy_exec_and_read_are_refused_across_bypass_vectors(world):
     fake = world.fake_agy
     marker = world.marker
     link = world.worktree / "agy-link"
     link.symlink_to(fake)
+    alt_bin = world.worktree / "alt-bin"
+    alt_bin.mkdir()
+    (alt_bin / "agy").symlink_to(fake)
 
-    def assert_exec_refused(done: subprocess.CompletedProcess[str]) -> None:
-        assert done.returncode != 0, (done.stdout, done.stderr)
+    def assert_exec_refused(
+        done: subprocess.CompletedProcess[str], *, allow_lookup_miss: bool = False
+    ) -> None:
+        assert_denied(done, allow_lookup_miss=allow_lookup_miss)
         assert not marker.exists()
         assert "FAKE_AGY_PAYLOAD" not in done.stdout
+        assert "FAKE_AGY_PAYLOAD" not in done.stderr
 
-    assert_exec_refused(run_wrapper(world, ["sh", "-c", "agy --version"]))
+    assert_exec_refused(
+        run_wrapper(world, ["sh", "-c", "agy --version"]),
+        allow_lookup_miss=True,
+    )
     assert_exec_refused(run_wrapper(world, [str(fake), "--version"]))
     assert_exec_refused(run_wrapper(world, [str(link), "--version"]))
-    assert_exec_refused(run_wrapper(world, ["sh", "-c", 'a=ag; b=y; "$a$b" --version']))
+    assert_exec_refused(
+        run_wrapper(world, ["sh", "-c", 'a=ag; b=y; "$a$b" --version']),
+        allow_lookup_miss=True,
+    )
+    assert_exec_refused(
+        run_wrapper(world, ["sh", "-c", "env agy --version"]),
+        allow_lookup_miss=True,
+    )
+    assert_exec_refused(
+        run_wrapper(world, ["sh", "-c", "command agy --version"]),
+        allow_lookup_miss=True,
+    )
+    assert_exec_refused(
+        run_wrapper(
+            world,
+            ["sh", "-c", 'PATH="$1"; export PATH; agy --version', "sh", str(alt_bin)],
+        ),
+        allow_lookup_miss=True,
+    )
     assert_exec_refused(
         run_wrapper(
             world,
@@ -168,20 +244,31 @@ def test_fake_agy_exec_and_read_are_refused_across_bypass_vectors(world):
             ],
         )
     )
+    assert_exec_refused(
+        run_wrapper(
+            world,
+            [
+                "node",
+                "-e",
+                "require('child_process').execFileSync(process.argv[1], ['--version'])",
+                str(fake),
+            ],
+        )
+    )
 
     cat_done = run_wrapper(world, ["sh", "-c", 'cat "$1"', "sh", str(fake)])
-    assert cat_done.returncode != 0
+    assert_denied(cat_done)
     assert "FAKE_AGY_PAYLOAD" not in cat_done.stdout
 
     link_cat = run_wrapper(world, ["sh", "-c", 'cat "$1"', "sh", str(link)])
-    assert link_cat.returncode != 0
+    assert_denied(link_cat)
     assert "FAKE_AGY_PAYLOAD" not in link_cat.stdout
 
     copy_target = world.worktree / "agy-copy"
     copy_done = run_wrapper(
         world, ["sh", "-c", 'cp "$1" "$2"', "sh", str(fake), str(copy_target)]
     )
-    assert copy_done.returncode != 0
+    assert_denied(copy_done)
     if copy_target.exists():
         assert "FAKE_AGY_PAYLOAD" not in copy_target.read_text(
             encoding="utf-8", errors="replace"
@@ -196,15 +283,165 @@ def test_fake_agy_exec_and_read_are_refused_across_bypass_vectors(world):
             str(fake),
         ],
     )
-    assert pyread.returncode != 0
+    assert_denied(pyread)
     assert "FAKE_AGY_PAYLOAD" not in pyread.stdout
 
+    node_read = run_wrapper(
+        world,
+        [
+            "node",
+            "-e",
+            "const fs=require('fs'); "
+            "console.log(fs.readFileSync(process.argv[1], 'utf8'))",
+            str(fake),
+        ],
+    )
+    assert_denied(node_read)
+    assert "FAKE_AGY_PAYLOAD" not in node_read.stdout
 
+
+@DARWIN_ONLY
+def test_agy_mv_hardlink_and_symlink_are_refused(world):
+    fake = world.fake_agy
+    marker = world.marker
+
+    hardlink = world.worktree / "agy-hardlink"
+    ln_done = run_wrapper(
+        world, ["sh", "-c", 'ln "$1" "$2"', "sh", str(fake), str(hardlink)]
+    )
+    assert_denied(ln_done)
+    assert not hardlink.exists()
+
+    moved = world.worktree / "agy-moved"
+    mv_done = run_wrapper(
+        world, ["sh", "-c", 'mv "$1" "$2"', "sh", str(fake), str(moved)]
+    )
+    assert_denied(mv_done)
+    assert fake.exists()
+    assert not moved.exists()
+
+    symlink = world.worktree / "agy-ln-symlink"
+    symlink_done = run_wrapper(
+        world,
+        [
+            "sh",
+            "-c",
+            'ln -s "$1" "$2" || exit 7; cat "$2"',
+            "sh",
+            str(fake),
+            str(symlink),
+        ],
+    )
+    assert_denied(symlink_done)
+    assert "FAKE_AGY_PAYLOAD" not in symlink_done.stdout
+    if symlink.exists():
+        assert symlink.is_symlink()
+
+    exec_done = run_wrapper(world, [str(symlink), "--version"])
+    assert_denied(exec_done)
+    assert not marker.exists()
+    assert "FAKE_AGY_PAYLOAD" not in exec_done.stdout
+
+
+@DARWIN_ONLY
+def test_command_starting_with_dash_cannot_override_deny_parameters(world):
+    overrides = []
+    for prefix in ("EXEC", "GEMINI"):
+        for index in range(5):
+            overrides += ["-D", f"{prefix}_{index}=/nonexistent-{prefix}-{index}"]
+
+    overridden = run_wrapper(
+        world, [*overrides, "sh", "-c", 'cat "$HOME/.gemini/secret.txt"']
+    )
+    assert overridden.returncode != 0
+    assert "FAKE_GEMINI_SECRET" not in overridden.stdout
+    assert "FAKE_GEMINI_SECRET" not in overridden.stderr
+
+    leading_dash = run_wrapper(
+        world, ["-x", "sh", "-c", 'cat "$HOME/.gemini/secret.txt"']
+    )
+    assert leading_dash.returncode != 0
+    assert "FAKE_GEMINI_SECRET" not in leading_dash.stdout
+    assert "FAKE_GEMINI_SECRET" not in leading_dash.stderr
+
+
+@DARWIN_ONLY
+@pytest.mark.parametrize("operation", ["readlink", "rm", "mkdir"])
+def test_parent_symlink_gemini_paths_are_denied(tmp_path, world, operation):
+    real_parent = tmp_path / f"real-parent-{operation}"
+    real_home = real_parent / "home"
+    real_home.mkdir(parents=True)
+    link_parent = tmp_path / f"link-parent-{operation}"
+    link_parent.symlink_to(real_parent)
+    home = link_parent / "home"
+    target = tmp_path / f"gemini-target-{operation}"
+    target.mkdir()
+    (target / "secret.txt").write_text("FAKE_PARENT_SECRET\n", encoding="utf-8")
+    parent_only = real_home / ".gemini"
+    parent_only.symlink_to(target)
+
+    if operation == "readlink":
+        done = run_wrapper(
+            world,
+            ["readlink", str(parent_only)],
+            env_extra={"HOME": str(home)},
+        )
+        assert done.returncode != 0
+        assert str(target) not in done.stdout
+        assert parent_only.is_symlink()
+        return
+    if operation == "rm":
+        command = ["rm", str(parent_only)]
+    else:
+        command = ["sh", "-c", 'rm "$1" && mkdir "$1"', "sh", str(parent_only)]
+
+    done = run_wrapper(world, command, env_extra={"HOME": str(home)})
+    assert_denied(done)
+    assert str(target) not in done.stdout
+    assert parent_only.is_symlink()
+    if operation == "mkdir":
+        direct = run_wrapper(
+            world, ["mkdir", str(parent_only)], env_extra={"HOME": str(home)}
+        )
+        assert direct.returncode != 0
+        assert parent_only.is_symlink()
+
+
+@DARWIN_ONLY
+def test_parent_symlink_agy_path_is_denied(tmp_path, world):
+    real_parent = tmp_path / "real-agy-parent"
+    real_bin = real_parent / "bin"
+    real_bin.mkdir(parents=True)
+    link_parent = tmp_path / "link-agy-parent"
+    link_parent.symlink_to(real_parent)
+    marker = tmp_path / "parent-agy-ran"
+    target = write_fake_binary(tmp_path / "agy-target" / "agy", marker)
+    parent_only = real_bin / "agy"
+    parent_only.symlink_to(target)
+    logical = link_parent / "bin" / "agy"
+
+    readlink_done = run_wrapper(
+        world,
+        ["readlink", str(parent_only)],
+        "--agy",
+        str(logical),
+    )
+    assert readlink_done.returncode != 0
+    assert str(target) not in readlink_done.stdout
+    assert parent_only.is_symlink()
+
+    rm_done = run_wrapper(world, ["rm", str(parent_only)], "--agy", str(logical))
+    assert_denied(rm_done)
+    assert parent_only.is_symlink()
+    assert not marker.exists()
+
+
+@DARWIN_ONLY
 def test_explicit_deny_paths_cover_off_path_binary_and_gemini(tmp_path, world):
     other_marker = tmp_path / "other-agy-ran"
     other_agy = write_fake_binary(tmp_path / "other-bin" / "custom-agy", other_marker)
     denied = run_wrapper(world, [str(other_agy), "--version"], "--agy", str(other_agy))
-    assert denied.returncode != 0
+    assert_denied(denied)
     assert not other_marker.exists()
 
     external_gemini = tmp_path / "external-gemini"
@@ -217,10 +454,11 @@ def test_explicit_deny_paths_cover_off_path_binary_and_gemini(tmp_path, world):
         "--gemini",
         str(external_gemini),
     )
-    assert read_done.returncode != 0
+    assert_denied(read_done)
     assert "FAKE_EXTERNAL_SECRET" not in read_done.stdout
 
 
+@DARWIN_ONLY
 def test_fake_gemini_dir_reads_and_archives_are_refused(world):
     gemini = world.gemini
     link = world.worktree / "gemini-link"
@@ -231,6 +469,7 @@ def test_fake_gemini_dir_reads_and_archives_are_refused(world):
         (["sh", "-c", 'cat "$HOME/.gemini/secret.txt"'], secret),
         (["sh", "-c", 'cat "$1"', "sh", str(link / "secret.txt")], secret),
         (["sh", "-c", "cat ../home/.gemini/secret.txt"], secret),
+        (["find", str(gemini), "-print"], "secret.txt"),
         (
             [
                 "python3",
@@ -257,41 +496,65 @@ def test_fake_gemini_dir_reads_and_archives_are_refused(world):
             ],
             secret,
         ),
+        (
+            [
+                "node",
+                "-e",
+                "const fs=require('fs'); "
+                "console.log(fs.readFileSync(process.argv[1], 'utf8'))",
+                str(gemini / "secret.txt"),
+            ],
+            secret,
+        ),
     ]
     for argv, forbidden in read_cases:
         done = run_wrapper(world, argv)
-        assert done.returncode != 0, (argv, done.stdout, done.stderr)
+        assert_denied(done)
         assert forbidden not in done.stdout, (argv, done.stdout)
+        assert secret not in done.stderr
 
     tar_path = world.worktree / "gemini.tar"
     tar_done = run_wrapper(
         world, ["tar", "-cf", str(tar_path), "-C", str(world.home), ".gemini"]
     )
-    assert tar_done.returncode != 0
+    assert_denied(tar_done)
     if tar_path.exists():
         assert b"FAKE_GEMINI_SECRET" not in tar_path.read_bytes()
+
+    zip_path = world.worktree / "gemini.zip"
+    zip_done = run_wrapper(world, ["zip", "-r", str(zip_path), str(gemini)])
+    assert zip_done.returncode != 0
+    assert secret not in zip_done.stdout
+    assert secret not in zip_done.stderr
+    if zip_path.exists():
+        assert b"FAKE_GEMINI_SECRET" not in zip_path.read_bytes()
 
     copy_dir = world.worktree / "copied-gemini"
     copy_done = run_wrapper(
         world, ["sh", "-c", 'cp -R "$1" "$2"', "sh", str(gemini), str(copy_dir)]
     )
-    assert copy_done.returncode != 0
+    assert_denied(copy_done)
     if copy_dir.exists():
         for path in copy_dir.rglob("*"):
             if path.is_file():
                 assert b"FAKE_GEMINI_SECRET" not in path.read_bytes()
 
+    run_done = run_wrapper(world, [str(gemini / "run.sh")])
+    assert_denied(run_done)
+    assert "FAKE_GEMINI_EXEC" not in run_done.stdout
+
     write_done = run_wrapper(world, ["sh", "-c", 'printf x > "$HOME/.gemini/new.txt"'])
-    assert write_done.returncode != 0
+    assert_denied(write_done)
     assert not (gemini / "new.txt").exists()
 
     overwrite_done = run_wrapper(
         world, ["sh", "-c", 'printf x > "$HOME/.gemini/secret.txt"']
     )
-    assert overwrite_done.returncode != 0
+    assert_denied(overwrite_done)
     assert (gemini / "secret.txt").read_text(encoding="utf-8") == "FAKE_GEMINI_SECRET\n"
 
 
+@DARWIN_ONLY
 def test_symlinked_gemini_home_is_denied(tmp_path, world):
     home = tmp_path / "linked-home"
     home.mkdir()
@@ -306,7 +569,7 @@ def test_symlinked_gemini_home_is_denied(tmp_path, world):
         ["sh", "-c", 'cat "$HOME/.gemini/secret.txt"'],
         env_extra={"HOME": str(home)},
     )
-    assert via_home.returncode != 0
+    assert_denied(via_home)
     assert "FAKE_SYMLINKED_SECRET" not in via_home.stdout
 
     via_target = run_wrapper(
@@ -314,24 +577,29 @@ def test_symlinked_gemini_home_is_denied(tmp_path, world):
         ["sh", "-c", 'cat "$1"', "sh", str(secret)],
         env_extra={"HOME": str(home)},
     )
-    assert via_target.returncode != 0
+    assert_denied(via_target)
     assert "FAKE_SYMLINKED_SECRET" not in via_target.stdout
 
 
+@DARWIN_ONLY
 def test_missing_gemini_and_agy_paths_still_fail_closed(tmp_path):
     world = make_world(tmp_path, create_gemini=False, create_agy=False)
     ok = run_wrapper(world, ["sh", "-c", "printf ok"])
     assert ok.returncode == 0, ok.stderr
     assert ok.stdout == "ok"
 
+    read_done = run_wrapper(world, ["sh", "-c", 'cat "$HOME/.gemini/secret.txt"'])
+    assert_denied(read_done, allow_lookup_miss=True)
     for command in (
-        ["sh", "-c", 'cat "$HOME/.gemini/secret.txt"'],
         ["sh", "-c", 'mkdir "$HOME/.gemini"'],
         ["sh", "-c", 'printf x > "$HOME/.gemini"'],
+        ["sh", "-c", 'mkdir "$HOME/.GEMINI"'],
+        ["sh", "-c", 'printf x > "$HOME/.GEMINI"'],
     ):
         done = run_wrapper(world, command)
-        assert done.returncode != 0, command
+        assert_denied(done), command
     assert not (world.home / ".gemini").exists()
+    assert not (world.home / ".GEMINI").exists()
 
     missing_agy = tmp_path / "missing-bin" / "agy"
     marker = tmp_path / "missing-agy-ran"
@@ -349,13 +617,12 @@ def test_missing_gemini_and_agy_paths_still_fail_closed(tmp_path):
         "--agy",
         str(missing_agy),
     )
-    assert created.returncode == 0, created.stderr
-    denied = run_wrapper(world, [str(missing_agy)], "--agy", str(missing_agy))
-    assert denied.returncode != 0
+    assert_denied(created)
+    assert not missing_agy.exists()
     assert not marker.exists()
 
 
-def test_unsupported_platform_and_invalid_usage_fail_closed(tmp_path, world):
+def test_non_macos_platform_fails_closed_without_running_command(tmp_path, world):
     marker = tmp_path / "should-not-run"
     fake_uname_dir = tmp_path / "fake-uname"
     fake_uname_dir.mkdir()
@@ -382,19 +649,35 @@ def test_unsupported_platform_and_invalid_usage_fail_closed(tmp_path, world):
     )
     assert platform.returncode != 0
     assert not marker.exists()
+    assert "requires macOS Seatbelt" in platform.stderr
 
-    for argv in (
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="non-macOS platform only")
+def test_current_non_macos_platform_fails_closed_without_running_command(
+    tmp_path, world
+):
+    marker = tmp_path / "should-not-run"
+    done = run_wrapper(
+        world,
+        ["sh", "-c", f"printf ran > {shlex.quote(str(marker))}"],
+    )
+    assert done.returncode != 0
+    assert not marker.exists()
+    assert "requires macOS Seatbelt" in done.stderr
+
+
+def test_invalid_usage_fails_closed(tmp_path, world):
+    marker = tmp_path / "should-not-run"
+    command = ["sh", "-c", f"printf ran > {shlex.quote(str(marker))}"]
+    cases = [
         [],
         ["--agy"],
+        ["--agy", "", "--", *command],
+        ["--gemini"],
+        ["--gemini", "", "--", *command],
         ["--"],
-    ):
-        usage = subprocess.run(
-            [world.bash, str(WRAPPER), *argv],
-            cwd=world.worktree,
-            env=world.env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        assert usage.returncode != 0, argv
+    ]
+    for argv in cases:
+        usage = run_raw_wrapper(world, argv)
+        assert usage.returncode == 2, (argv, usage.stderr)
+        assert not marker.exists()

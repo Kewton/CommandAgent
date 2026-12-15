@@ -995,9 +995,15 @@ def test_cargo_config_missing_target_dir_fails_the_final_check(
 REQUIRED_WORKER_DENY = [
     "Read(~/.gemini)",
     "Read(~/.gemini/**)",
+    "Glob(~/.gemini)",
     "Glob(~/.gemini/**)",
+    "Grep(~/.gemini)",
     "Grep(~/.gemini/**)",
+    "Edit(~/.gemini)",
     "Edit(~/.gemini/**)",
+    "Write(~/.gemini)",
+    "Write(~/.gemini/**)",
+    "Bash(agy)",
     "Bash(agy:*)",
 ]
 
@@ -1154,3 +1160,65 @@ def test_prepare_creates_missing_worker_deny_settings(
     for relative in (".claude/settings.local.json", ".commandcode/settings.local.json"):
         data = json.loads((worktree / relative).read_text(encoding="utf-8"))
         assert data["permissions"]["deny"] == REQUIRED_WORKER_DENY
+
+
+def test_prepare_rejects_symlinked_worker_settings(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(
+        tmp_path,
+        home=Path(env["HOME"]),
+        bin_dir=tmp_path / "bin",
+        name="CommandAgent-issue-1208-symlink-settings",
+        worker_deny=False,
+    )
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    target_dir = tmp_path / "symlink-target"
+    target_dir.mkdir()
+    target_file = target_dir / "settings.local.json"
+    target_file.write_text("{}\n", encoding="utf-8")
+    (worktree / ".claude/settings.local.json").symlink_to(target_file)
+    (worktree / ".commandcode").symlink_to(target_dir)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "refusing symlinked worker settings" in result.stderr
+    assert target_file.read_text(encoding="utf-8") == "{}\n"
+
+
+def test_prepare_rejects_symlinked_worker_settings_directory(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(
+        tmp_path,
+        home=Path(env["HOME"]),
+        bin_dir=tmp_path / "bin",
+        name="CommandAgent-issue-1208-symlink-directory",
+        worker_deny=False,
+    )
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    target_dir = tmp_path / "symlink-directory-target"
+    target_dir.mkdir()
+    (worktree / ".commandcode").symlink_to(target_dir)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "refusing symlinked worker settings directory" in result.stderr
+    assert not (target_dir / "settings.local.json").exists()
+    assert not (worktree / ".claude/settings.local.json").exists()

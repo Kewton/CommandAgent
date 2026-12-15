@@ -432,9 +432,15 @@ from pathlib import Path
 REQUIRED = [
     "Read(~/.gemini)",
     "Read(~/.gemini/**)",
+    "Glob(~/.gemini)",
     "Glob(~/.gemini/**)",
+    "Grep(~/.gemini)",
     "Grep(~/.gemini/**)",
+    "Edit(~/.gemini)",
     "Edit(~/.gemini/**)",
+    "Write(~/.gemini)",
+    "Write(~/.gemini/**)",
+    "Bash(agy)",
     "Bash(agy:*)",
 ]
 
@@ -452,6 +458,8 @@ def fail(message):
 
 loaded = []
 for path in targets:
+    if path.parent.is_symlink():
+        fail("refusing symlinked worker settings directory: " + str(path.parent))
     if path.is_symlink():
         fail("refusing symlinked worker settings: " + str(path))
     if not path.exists():

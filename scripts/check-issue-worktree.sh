@@ -235,9 +235,15 @@ from pathlib import Path
 REQUIRED = [
     "Read(~/.gemini)",
     "Read(~/.gemini/**)",
+    "Glob(~/.gemini)",
     "Glob(~/.gemini/**)",
+    "Grep(~/.gemini)",
     "Grep(~/.gemini/**)",
+    "Edit(~/.gemini)",
     "Edit(~/.gemini/**)",
+    "Write(~/.gemini)",
+    "Write(~/.gemini/**)",
+    "Bash(agy)",
     "Bash(agy:*)",
 ]
 
@@ -245,6 +251,12 @@ worktree = Path(sys.argv[1])
 problems = []
 for relative in (".claude/settings.local.json", ".commandcode/settings.local.json"):
     path = worktree / relative
+    if path.parent.is_symlink():
+        problems.append("symlinked settings directory: " + str(path.parent))
+        continue
+    if path.is_symlink():
+        problems.append("symlinked settings file: " + str(path))
+        continue
     if not path.is_file():
         problems.append("missing " + str(path))
         continue
@@ -269,13 +281,10 @@ for relative in (".claude/settings.local.json", ".commandcode/settings.local.jso
 if problems:
     for problem in problems:
         print(problem, file=sys.stderr)
-    raise SystemExit(3)
+    raise SystemExit(1)
 PY
-  if [ "$status" -eq 3 ]; then
-    return 1
-  fi
   if [ "$status" -ne 0 ]; then
-    echo "worker-deny: python3 exited with status $status; check skipped" >&2
+    return 1
   fi
   return 0
 }

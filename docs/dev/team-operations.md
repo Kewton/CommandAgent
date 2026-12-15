@@ -381,19 +381,22 @@ Options and what each one can and cannot stop:
   `.commandcode/settings.local.json` (installed by
   `scripts/prepare-issue-worktree.sh` only in Issue worktrees, merged without
   clobbering existing entries, idempotent, invalid JSON fails without
-  overwriting) stop matching built-in tool calls for `~/.gemini` and `agy`,
-  including after the Claude Code fallback. They cannot stop shell absolute
-  path calls, shell or interpreter indirection, binary read or copy, archiving,
-  or symlink traversal; whether the installed Command Code honors them is
-  checked later (#1279, not a prerequisite).
+  overwriting) stop matching built-in tool calls for `~/.gemini` (`Read`,
+  `Glob`, `Grep`, `Edit`, `Write`, directory and recursive forms) and `agy`
+  (`Bash(agy)` / `Bash(agy:*)`), including after the Claude Code fallback.
+  They cannot stop shell absolute path calls, shell or interpreter indirection,
+  binary read or copy, archiving, or symlink traversal; whether the installed
+  Command Code honors them is checked later (#1279, not a prerequisite).
 - The macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`, primary
-  barrier) passes every path as a `-D` parameter and denies `process-exec*` and
-  `file-read*` on discovered or `--agy`-specified binary paths and their
-  canonical targets (bare name, absolute path, symlink, copy, read), and
-  `file-read*`/`file-write*` on the lexical and canonical `~/.gemini` (list,
-  read, traverse, archive, symlink, write). It exports `CM_WORKER_SANDBOX=1`
-  and fails closed on invalid usage or non-macOS. It cannot stop a binary copy
-  or hard link at an unlisted path or a `~/.gemini` at an unlisted path.
+  barrier) passes every path as a `-D` parameter with `--` before the command,
+  and denies `process-exec*`, `file-read*` and `file-write*` on discovered or
+  `--agy`-specified binary paths (bare name, absolute path, symlink, copy,
+  read, `mv`, hard link) and `file-read*`, `file-write*` and `process-exec*` on
+  the lexical, resolved and parent-normalized `~/.gemini` (list, read, traverse,
+  archive, symlink, write). It exports `CM_WORKER_SANDBOX=1` and fails closed on
+  invalid usage or non-macOS. It cannot stop a binary copy or hard link at an
+  unlisted path, a `~/.gemini` at an unlisted path, or moving a writable
+  ancestor directory of a denied path.
 - `scripts/agy-parallel.py` exits 33 when `CM_WORKER_SANDBOX=1` or
   `CM_ROLE=worker` is set and starts nothing; it does not stop direct `agy`
   calls.
@@ -414,10 +417,12 @@ Operational checks:
 - Residual gaps: contract prohibition injection into every dispatch contract
   (external orchestration skill) and worker launch wiring (external CommandMate)
   are separate Issues in other repositories. Until they exist, launch workers
-  through `scripts/worker-sandbox-exec.sh` and export `CM_ROLE=worker`. A
-  tampered local settings file removes only layer 2 while the wrapper still
-  holds when the worker was started through it. The full option and bypass
-  analysis is in harness section 1b.
+  through `scripts/worker-sandbox-exec.sh` and export `CM_ROLE=worker`. The
+  layer 3 markers can be stripped from a child with `env -u`; layer 1 remains
+  the barrier. A tampered local settings file removes only layer 2 while the
+  wrapper still holds when the worker was started through it. The full option
+  and bypass analysis, including path-based limits such as moving a writable
+  ancestor directory, is in harness section 1b.
 
 ## 3. Machine resources
 
@@ -466,6 +471,10 @@ Operational checks:
     - `worker-skill`: install with
       `commandmate skill install cmate-worker-development --worktree <id> -y`
       (without `--git`).
+    - `worker-deny`: rerun `scripts/prepare-issue-worktree.sh` for that Issue
+      worktree so it merges the required `permissions.deny` entries into the
+      gitignored local settings files; symlinks and invalid JSON fail instead
+      of being overwritten.
     - `clean`: `git -C <worktree> status --porcelain` must print nothing; commit
       or set aside the changes it lists, then rerun the check.
   - Pitfall (2026-11-18/19): the worktree path reached the setup script

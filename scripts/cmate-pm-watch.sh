@@ -58,7 +58,7 @@ fi
 
 STOP='git push|gh pr (create|merge)|cargo publish|git reset --hard|git clean -[a-z]*f|rm -rf|commandmate (start|stop|init|auto-yes)|source \./\.env'
 # Never answered automatically, even when --allow matches.
-FORBID='--force|push -f|--admin|git reset --hard|git clean|commandmate (start|stop|init)|\.env|cargo publish|agy|\.gemini'
+FORBID='--force|push -f|--admin|git reset --hard|git clean|commandmate (start|stop|init)|\.env|cargo publish|(^|[^[:alnum:]_-])agy([^[:alnum:]_-]|$)|\.gemini'
 BUSY='Working \(|esc to interrupt'
 PROMPT='1\. Yes|Do you want|Allow |Would you like'
 LIMIT='maximum context length|Type "continue" to try again|prompt is too long'

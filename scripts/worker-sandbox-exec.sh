@@ -11,10 +11,10 @@ usage() {
 usage: worker-sandbox-exec.sh [--agy PATH]... [--gemini PATH]... -- COMMAND [ARG...]
 
 Runs COMMAND under a macOS Seatbelt profile that:
-  - denies process-exec* and file-read* on every agy binary path (the --agy
-    paths and any agy found on PATH) and its canonical target;
-  - denies file-read* and file-write* on ~/.gemini (the lexical path and its
-    canonical target) and every --gemini path;
+  - denies process-exec*, file-read* and file-write* on every agy binary path
+    (the --agy paths and any agy found on PATH) and its canonical target;
+  - denies file-read*, file-write* and process-exec* on ~/.gemini and every
+    --gemini path, both the lexical path and its resolved target;
   - exports CM_WORKER_SANDBOX=1.
 
 Invalid usage and platforms other than macOS fail closed with a non-zero exit
@@ -29,12 +29,12 @@ cmd=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --agy)
-      [ "$#" -ge 2 ] || usage
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then usage; fi
       agy_args+=("$2")
       shift 2
       ;;
     --gemini)
-      [ "$#" -ge 2 ] || usage
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then usage; fi
       gemini_args+=("$2")
       shift 2
       ;;
@@ -83,44 +83,53 @@ params=()
 exec_index=0
 gemini_index=0
 
-absolute_path() {
-  python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"
-}
+resolve_paths() {
+  python3 -I -c '
+import os, sys
 
-canonical_path() {
-  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+raw = sys.argv[1]
+logical = os.path.abspath(raw)
+resolved = os.path.realpath(raw)
+parent = os.path.join(
+    os.path.realpath(os.path.dirname(logical)), os.path.basename(logical)
+)
+seen = []
+for value in (logical, resolved, parent):
+    if value and value not in seen:
+        print(value)
+        seen.append(value)
+' "$1"
 }
 
 add_exec_path() {
-  local raw=$1 logical resolved path name
-  logical=$(absolute_path "$raw")
-  resolved=$(canonical_path "$raw")
-  for path in "$logical" "$resolved"; do
+  local raw=$1 path name
+  while IFS= read -r path; do
     [ -n "$path" ] || continue
     name="EXEC_${exec_index}"
     profile+="(deny process-exec* (literal (param \"$name\")))
 (deny file-read* (literal (param \"$name\")))
+(deny file-write* (literal (param \"$name\")))
 "
     params+=(-D "$name=$path")
     exec_index=$((exec_index + 1))
-  done
+  done < <(resolve_paths "$raw")
 }
 
 add_gemini_path() {
-  local raw=$1 logical resolved path name
-  logical=$(absolute_path "$raw")
-  resolved=$(canonical_path "$raw")
-  for path in "$logical" "$resolved"; do
+  local raw=$1 path name
+  while IFS= read -r path; do
     [ -n "$path" ] || continue
     name="GEMINI_${gemini_index}"
     profile+="(deny file-read* (literal (param \"$name\")))
 (deny file-write* (literal (param \"$name\")))
 (deny file-read* (subpath (param \"$name\")))
 (deny file-write* (subpath (param \"$name\")))
+(deny process-exec* (literal (param \"$name\")))
+(deny process-exec* (subpath (param \"$name\")))
 "
     params+=(-D "$name=$path")
     gemini_index=$((gemini_index + 1))
-  done
+  done < <(resolve_paths "$raw")
 }
 
 for value in ${agy_args[@]+"${agy_args[@]}"}; do
@@ -145,4 +154,4 @@ done
 add_gemini_path "$HOME/.gemini"
 
 export CM_WORKER_SANDBOX=1
-exec /usr/bin/sandbox-exec -p "$profile" ${params[@]+"${params[@]}"} "${cmd[@]}"
+exec /usr/bin/sandbox-exec -p "$profile" ${params[@]+"${params[@]}"} -- "${cmd[@]}"

@@ -165,20 +165,25 @@ the primary base worktree (`commandagent-develop`) are unaffected.
 | --- | --- | --- |
 | Contract prose and prompts | Nothing by itself; it only tells the session the rule. | Bare-name invocation, absolute path invocation, symlink, copy, binary reads, `~/.gemini` reads or writes; text lost in a contract summary reaches nobody. |
 | auto-yes stop pattern and `scripts/cmate-pm-watch.sh` `FORBID` | The monitor refuses to auto-answer a prompt whose command matches `agy` or `\.gemini`; the terminal stop pattern disables auto-yes on matching output. | It cannot block a command that already ran or any file read. Absolute paths, shell obfuscation, interpreter subprocesses, copies and symlinks do not match or still run; the stop pattern only sees terminal text, and worker auto-yes answers prompts without a human. |
-| CLI permission deny rules (`.claude/settings.local.json`, `.commandcode/settings.local.json`) | Matching built-in tool calls for `~/.gemini` and `agy` (`Read`, `Glob`, `Grep`, `Edit`, and `Bash(agy:*)`) when the CLI honors the file, including after the Claude Code fallback because both files are installed. | Shell subprocesses using an absolute path, shell indirection (`a=ag; b=y`), interpreters (`python3 -c`, `node -e`), reading or copying the binary, archiving, symlink traversal, and an overwritten gitignored settings file. Whether the installed Command Code honors the file is checked later (#1279, not a prerequisite). |
-| macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`) | Every process under it: `process-exec*` and `file-read*` on every discovered or `--agy`-specified binary path and its canonical target (bare name on `PATH`, absolute path, symlink target, copy and read), and `file-read*` and `file-write*` on the lexical and canonical `~/.gemini` (list, traverse, `cat`, `find`, interpreter, `tar`, `zip`, `cp -R`, symlink traversal, write). It exports `CM_WORKER_SANDBOX=1` and fails closed on invalid usage and non-macOS platforms. | A binary copy or hard link at a path that was neither on `PATH` nor passed with `--agy` (the profile is path-based), a `~/.gemini` moved to a path that is neither the lexical `$HOME/.gemini` nor a passed `--gemini`, and paths outside the deny set. It can only be as complete as the launch wiring that calls it. |
+| CLI permission deny rules (`.claude/settings.local.json`, `.commandcode/settings.local.json`) | Matching built-in tool calls for `~/.gemini` (`Read`, `Glob`, `Grep`, `Edit`, `Write`, directory and recursive forms) and `agy` (`Bash(agy)` and `Bash(agy:*)`) when the CLI honors the file, including after the Claude Code fallback because both files are installed. | Shell subprocesses using an absolute path, shell indirection (`a=ag; b=y`), interpreters (`python3 -c`, `node -e`), reading or copying the binary, archiving, symlink traversal, and an overwritten gitignored settings file. Whether the installed Command Code honors the file is checked later (#1279, not a prerequisite). |
+| macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`) | Every process under it: `process-exec*`, `file-read*` and `file-write*` on every discovered or `--agy`-specified binary path and its resolved/parent-normalized targets (bare name on `PATH`, absolute path, symlink target, copy, read, `mv`, hard link), and `file-read*`, `file-write*` and `process-exec*` on the lexical, resolved and parent-normalized `~/.gemini` (list, traverse, `cat`, `find`, interpreter, `tar`, `zip`, `cp -R`, symlink traversal, write, execute). It exports `CM_WORKER_SANDBOX=1` and fails closed on invalid usage and non-macOS platforms. | A binary copy or hard link at a path that was neither on `PATH` nor passed with `--agy` (the profile is path-based), a `~/.gemini` at an unlisted path, and moving a writable ancestor directory of a denied path. It can only be as complete as the launch wiring that calls it. |
 | `scripts/agy-parallel.py` guard | Any invocation of the script from a worker session: it exits 33 when `CM_WORKER_SANDBOX=1` or `CM_ROLE=worker` and starts nothing. | Direct `agy` invocation, file reads, and anything outside the script. |
 
 ### Chosen layered design
 
 1. **Layer 1, OS sandbox (primary):** `scripts/worker-sandbox-exec.sh` runs a
-   command under `/usr/bin/sandbox-exec -p`. Every path travels as a `-D`
+   command under `/usr/bin/sandbox-exec -p` with `--` before the command so its
+   arguments cannot be parsed as `-D` parameters. Every path travels as a `-D`
    parameter, never inside the profile text: the wrapper discovers `agy` on
    `PATH` and accepts repeatable `--agy PATH` and `--gemini PATH` arguments, so
    tests pass only disposable fake paths and the wrapper never scans the real
-   home directory. It always denies the lexical `$HOME/.gemini` and its
-   canonical target even when the path is absent, covering later creation, and
-   fails closed when usage is wrong or the platform is not macOS. It exports
+   home directory. For each path it denies the lexical path, the full resolved
+   target, and the parent-normalized path (the parent resolved while keeping the
+   final component, so a symlinked home plus a symlinked entry cannot slip
+   through). It denies `process-exec*`, `file-read*` and `file-write*` on
+   `agy`, and `file-read*`, `file-write*` and `process-exec*` on `~/.gemini`
+   even when the path is absent, covering later creation, and fails closed when
+   usage is wrong or the platform is not macOS. It exports
    `CM_WORKER_SANDBOX=1`.
 2. **Layer 2, per-worktree CLI deny rules:** `scripts/prepare-issue-worktree.sh`
    merges `permissions.deny` entries for `~/.gemini` and `agy` into the
@@ -219,10 +224,18 @@ verify outside the wrapper.
   wiring exists, the launcher must invoke `scripts/worker-sandbox-exec.sh` and
   set `CM_ROLE=worker` for the worker session; a worker session started without
   the wrapper has only the CLI deny rules and the script guard.
-- The Seatbelt profile is path-based: a hard-linked or moved binary at an
-  unlisted path, and a `~/.gemini` at an unlisted path, are outside its deny
-  set. The wrapper denies the discovered/specified `agy` paths, their canonical
-  targets, `$HOME/.gemini` (lexical and canonical), and each `--gemini` path.
+- The Seatbelt profile is path-based: it denies `file-write*` on the `agy`
+  paths so `mv` and hard links from them are refused, while `ln -s` may create
+  a link whose target still cannot be read or executed. A binary hard link or
+  copy at an unlisted path, a `~/.gemini` at an unlisted path, and moving a
+  writable ancestor directory of a denied path are outside the deny set. The
+  wrapper denies the discovered/specified `agy` paths, their resolved targets
+  and parent-normalized paths, `$HOME/.gemini` (the same three forms), and each
+  `--gemini` path.
+- The layer 3 markers (`CM_WORKER_SANDBOX`, `CM_ROLE`) are environment
+  variables, so a worker can remove them from a child with `env -u`. Layer 1
+  is the barrier that still holds when the markers are removed; the script
+  guard and monitor are not a substitute for the Seatbelt wrapper.
 - Non-macOS platforms run no worker through the wrapper: it exits non-zero
   rather than passing the command unconfined.
 - A worker can overwrite the gitignored local settings files, which weakens
@@ -452,17 +465,22 @@ Approval is always written, never implied: the PM's dispatch brief says
    Also run `scripts/check-issue-worktree.sh <worktree> --commandmate <launcher>
    --worktree-id <id>` for every Issue worktree before dispatch, including a
    worktree created by hand without `--prepare-worktrees`. Besides the skill it
-   checks the worktree's `.cargo/config.toml` and that the worktree is clean,
-   and it prints `cargo-config`, `worker-skill` or `clean` for each missing
-   item. The `clean` check runs `git -C <worktree> status --porcelain`, which
-   may refresh and rewrite the Git index file; the script itself never creates,
-   installs, or repairs files of its own. Fix each item as follows:
+   checks the worker deny settings, the worktree's `.cargo/config.toml`, and
+   that the worktree is clean, and it prints `cargo-config`, `worker-skill`,
+   `worker-deny` or `clean` for each missing item. The `clean` check runs
+   `git -C <worktree> status --porcelain`, which may refresh and rewrite the
+   Git index file; the script itself never creates, installs, or repairs files
+   of its own. Fix each item as follows:
    - `cargo-config`: run `install-worktree-config <worktree>` to write
      `<worktree>/.cargo/config.toml`, then confirm it exists and
      `~/.cargo/config.toml` does not (see the home-config steps below).
    - `worker-skill`: install with
      `commandmate skill install cmate-worker-development --worktree <id> -y`
      (without `--git`).
+   - `worker-deny`: rerun `scripts/prepare-issue-worktree.sh` for that Issue
+     worktree so it merges the required `permissions.deny` entries into the
+     gitignored local settings files. A symlinked settings file or parent
+     directory, and invalid JSON, fail instead of being overwritten.
    - `clean`: `git -C <worktree> status --porcelain` must print nothing; commit
      or set aside the changes it lists, then rerun the check.
    Stop and report if it still exits non-zero. The same check also reports the
@@ -871,6 +889,9 @@ the same worktree (user decision, 2026-12-02). The triggers are in
 - The switch is an exception to the default Command Code worker (`CLAUDE.md`).
   The PM owns the ledger, so the leader reports the Issue, the time and the
   trigger to the PM, and the PM writes it.
+- The switched Claude Code instance is still a worker session: launch it
+  through `scripts/worker-sandbox-exec.sh` and export `CM_ROLE=worker`, so the
+  OS confinement and the CLI deny rules apply after the fallback too.
 - The fallback keeps the same prohibitions and the same commit discipline: no
   remote push, no PR creation, no merge, and fixes are new commits on the same
   branch (never amend, rebase, or reset). Authority in section 2 is unchanged.
