@@ -312,6 +312,8 @@ static READ_ALLOW_LIMIT_OVERRIDE: std::sync::atomic::AtomicUsize =
 /// The read-allow expansion limit in force.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_allow_limit() -> usize {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::read_allow_limit");
     match READ_ALLOW_LIMIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         0 => landlock::MAX_READ_ALLOW_RULES,
         limit => limit,
@@ -322,6 +324,8 @@ pub(crate) fn read_allow_limit() -> usize {
 /// Tests only; [`reset_for_test`] clears it.
 #[cfg(target_os = "linux")]
 pub fn set_read_allow_limit_for_test(limit: Option<usize>) {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::set_read_allow_limit_for_test");
     READ_ALLOW_LIMIT_OVERRIDE.store(limit.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -818,6 +822,12 @@ pub fn reset_for_test() {
     // The reset is part of acquiring or dropping the guard: it must not ask the
     // detector, which registers ownership only after this reset.
     set_events_path_unchecked(None);
+    #[cfg(all(target_os = "linux", test))]
+    if test_guard::uses_checked_lock_path() {
+        READ_ALLOW_LIMIT_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+        landlock::test_hooks::FORCE_WRAP_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     #[cfg(target_os = "linux")]
     set_read_allow_limit_for_test(None);
 }
@@ -1717,7 +1727,11 @@ mod tests {
         assert!(INSTALLED.lock().expect("sandbox state").is_none());
         assert_eq!(*EVENTS_PATH.lock().expect("sandbox events path"), None);
         #[cfg(target_os = "linux")]
-        assert_eq!(read_allow_limit(), landlock::MAX_READ_ALLOW_RULES);
+        assert_eq!(
+            READ_ALLOW_LIMIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the drop reset must clear the read-allow override"
+        );
     }
 
     /// Resets the Landlock wrap-failure hook on drop.

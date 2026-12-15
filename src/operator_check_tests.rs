@@ -49,8 +49,9 @@ fn a_probe_area_left_behind_fails_the_check_and_the_report() {
 fn the_stage_facts_take_the_boundary_from_the_diagnosis() {
     use crate::planner::structured_stages::contract::StageRunFacts;
     use crate::tools::os_sandbox::{
-        SandboxAvailability, SandboxMode, SandboxPolicy, diagnosis_for_test,
+        SandboxAvailability, SandboxMode, SandboxPolicy, SandboxTestState, diagnosis_for_test,
     };
+    let _sandbox = SandboxTestState::acquire();
     let temp = tempfile::tempdir().unwrap();
     let config = crate::tools::profile_tools::effects::config_for_test(temp.path());
     let policy = || SandboxPolicy::new(temp.path(), &temp.path().join("tmp"));

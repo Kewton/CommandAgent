@@ -344,6 +344,54 @@ mod tests {
         assert_eq!(current_path(), None);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unguarded_read_allow_limit_entry_panics() {
+        let set = std::panic::catch_unwind(|| {
+            crate::tools::os_sandbox::set_read_allow_limit_for_test(Some(1))
+        })
+        .is_err();
+        let read = std::panic::catch_unwind(crate::tools::os_sandbox::read_allow_limit).is_err();
+        assert!(
+            set,
+            "set_read_allow_limit_for_test must panic without the guard"
+        );
+        assert!(read, "read_allow_limit must panic without the guard");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unguarded_force_wrap_failure_hook_panics() {
+        let changed = std::panic::catch_unwind(|| {
+            crate::tools::os_sandbox::landlock::test_hooks::force_wrap_failure(true)
+        })
+        .is_err();
+        let read = std::panic::catch_unwind(
+            crate::tools::os_sandbox::landlock::test_hooks::wrap_should_fail,
+        )
+        .is_err();
+        assert!(changed, "force_wrap_failure must panic without the guard");
+        assert!(read, "wrap_should_fail must panic without the guard");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guarded_hook_call_works_and_reset_clears_both() {
+        let state = SandboxTestState::acquire();
+        crate::tools::os_sandbox::set_read_allow_limit_for_test(Some(7));
+        crate::tools::os_sandbox::landlock::test_hooks::force_wrap_failure(true);
+        assert_eq!(crate::tools::os_sandbox::read_allow_limit(), 7);
+        assert!(crate::tools::os_sandbox::landlock::test_hooks::wrap_should_fail());
+        drop(state);
+
+        let _next = SandboxTestState::acquire();
+        assert_eq!(
+            crate::tools::os_sandbox::read_allow_limit(),
+            crate::tools::os_sandbox::landlock::MAX_READ_ALLOW_RULES
+        );
+        assert!(!crate::tools::os_sandbox::landlock::test_hooks::wrap_should_fail());
+    }
+
     #[test]
     fn an_unguarded_downgrade_for_test_panics_before_taking_the_installed_lock() {
         let installed = crate::tools::os_sandbox::INSTALLED
