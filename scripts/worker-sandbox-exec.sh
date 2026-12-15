@@ -11,10 +11,12 @@ usage() {
 usage: worker-sandbox-exec.sh [--agy PATH]... [--gemini PATH]... -- COMMAND [ARG...]
 
 Runs COMMAND under a macOS Seatbelt profile that:
-  - denies process-exec*, file-read* and file-write* on every agy binary path
-    (the --agy paths and any agy found on PATH) and its canonical target;
-  - denies file-read*, file-write* and process-exec* on ~/.gemini and every
-    --gemini path, both the lexical path and its resolved target;
+  - denies process-exec* and every file* operation (including file-read*,
+    file-write*, file-link and file-clone) on every agy binary path (the --agy
+    paths and any agy found on PATH), for the lexical path, resolved target,
+    parent-normalized path, and each symlink hop;
+  - denies every file* operation and process-exec* on ~/.gemini and every
+    --gemini path, for the same paths;
   - exports CM_WORKER_SANDBOX=1.
 
 Invalid usage and platforms other than macOS fail closed with a non-zero exit
@@ -83,6 +85,12 @@ params=()
 exec_index=0
 gemini_index=0
 
+paths_file=$(mktemp)
+cleanup_paths_file() {
+  rm -f "$paths_file"
+}
+trap cleanup_paths_file EXIT
+
 resolve_paths() {
   python3 -I -c '
 import os, sys
@@ -94,64 +102,127 @@ parent = os.path.join(
     os.path.realpath(os.path.dirname(logical)), os.path.basename(logical)
 )
 seen = []
-for value in (logical, resolved, parent):
+
+
+def add(value):
     if value and value not in seen:
-        print(value)
         seen.append(value)
+
+
+def follow_chain(path):
+    current = os.path.abspath(path)
+    for _ in range(40):
+        add(current)
+        if not os.path.islink(current):
+            break
+        target = os.readlink(current)
+        if not os.path.isabs(target):
+            target = os.path.join(os.path.dirname(current), target)
+        current = os.path.abspath(target)
+
+
+def add_symlink_prefixes(path):
+    prefix = os.sep
+    for part in path.split(os.sep)[1:]:
+        if not part:
+            continue
+        prefix = os.path.join(prefix, part)
+        if os.path.islink(prefix):
+            follow_chain(prefix)
+
+
+add(logical)
+add(resolved)
+add(parent)
+follow_chain(logical)
+follow_chain(parent)
+add_symlink_prefixes(logical)
+add_symlink_prefixes(parent)
+sys.stdout.buffer.write(b"".join(os.fsencode(value) + b"\0" for value in seen))
 ' "$1"
 }
 
+load_paths() {
+  local raw=$1
+  if ! resolve_paths "$raw" > "$paths_file"; then
+    echo "refusing: cannot resolve sandbox path: $raw" >&2
+    exit 1
+  fi
+  if [ ! -s "$paths_file" ]; then
+    echo "refusing: no sandbox deny path resolved for: $raw" >&2
+    exit 1
+  fi
+}
+
 add_exec_path() {
-  local raw=$1 path name
-  while IFS= read -r path; do
+  local raw=$1 path name count=0
+  load_paths "$raw"
+  while IFS= read -r -d '' path; do
     [ -n "$path" ] || continue
     name="EXEC_${exec_index}"
     profile+="(deny process-exec* (literal (param \"$name\")))
-(deny file-read* (literal (param \"$name\")))
-(deny file-write* (literal (param \"$name\")))
+(deny file* (literal (param \"$name\")))
 "
     params+=(-D "$name=$path")
     exec_index=$((exec_index + 1))
-  done < <(resolve_paths "$raw")
+    count=$((count + 1))
+  done < "$paths_file"
+  if [ "$count" -eq 0 ]; then
+    echo "refusing: no agy deny path resolved for: $raw" >&2
+    exit 1
+  fi
 }
 
 add_gemini_path() {
-  local raw=$1 path name
-  while IFS= read -r path; do
+  local raw=$1 path name count=0
+  load_paths "$raw"
+  while IFS= read -r -d '' path; do
     [ -n "$path" ] || continue
     name="GEMINI_${gemini_index}"
-    profile+="(deny file-read* (literal (param \"$name\")))
-(deny file-write* (literal (param \"$name\")))
-(deny file-read* (subpath (param \"$name\")))
-(deny file-write* (subpath (param \"$name\")))
+    profile+="(deny file* (literal (param \"$name\")))
+(deny file* (subpath (param \"$name\")))
 (deny process-exec* (literal (param \"$name\")))
 (deny process-exec* (subpath (param \"$name\")))
 "
     params+=(-D "$name=$path")
     gemini_index=$((gemini_index + 1))
-  done < <(resolve_paths "$raw")
+    count=$((count + 1))
+  done < "$paths_file"
+  if [ "$count" -eq 0 ]; then
+    echo "refusing: no gemini deny path resolved for: $raw" >&2
+    exit 1
+  fi
 }
 
 for value in ${agy_args[@]+"${agy_args[@]}"}; do
   add_exec_path "$value"
 done
-
-path_entries=()
-if [ -n "${PATH:-}" ]; then
-  IFS=: read -r -a path_entries <<< "$PATH"
+if [ "${#agy_args[@]}" -gt 0 ] && [ "$exec_index" -eq 0 ]; then
+  echo "refusing: no agy deny path installed" >&2
+  exit 1
 fi
-for directory in ${path_entries[@]+"${path_entries[@]}"}; do
+
+search_path="${PATH:-}:"
+while :; do
+  directory="${search_path%%:*}"
+  search_path="${search_path#*:}"
   [ -n "$directory" ] || directory=.
   candidate="$directory/agy"
   if [ -f "$candidate" ] && [ -x "$candidate" ]; then
     add_exec_path "$candidate"
   fi
+  [ -n "$search_path" ] || break
 done
 
 for value in ${gemini_args[@]+"${gemini_args[@]}"}; do
   add_gemini_path "$value"
 done
 add_gemini_path "$HOME/.gemini"
+if [ "$gemini_index" -eq 0 ]; then
+  echo "refusing: no gemini deny path installed" >&2
+  exit 1
+fi
 
+cleanup_paths_file
 export CM_WORKER_SANDBOX=1
 exec /usr/bin/sandbox-exec -p "$profile" ${params[@]+"${params[@]}"} -- "${cmd[@]}"

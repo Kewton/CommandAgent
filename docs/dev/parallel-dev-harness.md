@@ -166,7 +166,7 @@ the primary base worktree (`commandagent-develop`) are unaffected.
 | Contract prose and prompts | Nothing by itself; it only tells the session the rule. | Bare-name invocation, absolute path invocation, symlink, copy, binary reads, `~/.gemini` reads or writes; text lost in a contract summary reaches nobody. |
 | auto-yes stop pattern and `scripts/cmate-pm-watch.sh` `FORBID` | The monitor refuses to auto-answer a prompt whose command matches `agy` or `\.gemini`; the terminal stop pattern disables auto-yes on matching output. | It cannot block a command that already ran or any file read. Absolute paths, shell obfuscation, interpreter subprocesses, copies and symlinks do not match or still run; the stop pattern only sees terminal text, and worker auto-yes answers prompts without a human. |
 | CLI permission deny rules (`.claude/settings.local.json`, `.commandcode/settings.local.json`) | Matching built-in tool calls for `~/.gemini` (`Read`, `Glob`, `Grep`, `Edit`, `Write`, directory and recursive forms) and `agy` (`Bash(agy)` and `Bash(agy:*)`) when the CLI honors the file, including after the Claude Code fallback because both files are installed. | Shell subprocesses using an absolute path, shell indirection (`a=ag; b=y`), interpreters (`python3 -c`, `node -e`), reading or copying the binary, archiving, symlink traversal, and an overwritten gitignored settings file. Whether the installed Command Code honors the file is checked later (#1279, not a prerequisite). |
-| macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`) | Every process under it: `process-exec*`, `file-read*` and `file-write*` on every discovered or `--agy`-specified binary path and its resolved/parent-normalized targets (bare name on `PATH`, absolute path, symlink target, copy, read, `mv`, hard link), and `file-read*`, `file-write*` and `process-exec*` on the lexical, resolved and parent-normalized `~/.gemini` (list, traverse, `cat`, `find`, interpreter, `tar`, `zip`, `cp -R`, symlink traversal, write, execute). It exports `CM_WORKER_SANDBOX=1` and fails closed on invalid usage and non-macOS platforms. | A binary copy or hard link at a path that was neither on `PATH` nor passed with `--agy` (the profile is path-based), a `~/.gemini` at an unlisted path, and moving a writable ancestor directory of a denied path. It can only be as complete as the launch wiring that calls it. |
+| macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`) | Every process under it: `process-exec*` and every `file*` operation (`file-read*`, `file-write*`, `file-clone`, `file-link`, and the rest of the file family) on every discovered or `--agy`-specified binary path and its lexical, resolved, parent-normalized and symlink-hop targets (bare name on `PATH`, absolute path, symlink target, copy, read, `mv`, hard link, clone), and every `file*` operation and `process-exec*` on the same path forms for `~/.gemini` (list, traverse, `cat`, `find`, interpreter, `tar`, `zip`, `cp -R`, symlink traversal, write, execute, hard link, clone). It exports `CM_WORKER_SANDBOX=1` and fails closed on invalid usage and non-macOS platforms. | A binary copy, hard link or clone at a path that was neither on `PATH` nor passed with `--agy` (the profile is path-based), a `~/.gemini` at an unlisted path, and moving a writable ancestor directory of a denied path. It can only be as complete as the launch wiring that calls it. |
 | `scripts/agy-parallel.py` guard | Any invocation of the script from a worker session: it exits 33 when `CM_WORKER_SANDBOX=1` or `CM_ROLE=worker` and starts nothing. | Direct `agy` invocation, file reads, and anything outside the script. |
 
 ### Chosen layered design
@@ -178,12 +178,14 @@ the primary base worktree (`commandagent-develop`) are unaffected.
    `PATH` and accepts repeatable `--agy PATH` and `--gemini PATH` arguments, so
    tests pass only disposable fake paths and the wrapper never scans the real
    home directory. For each path it denies the lexical path, the full resolved
-   target, and the parent-normalized path (the parent resolved while keeping the
+   target, the parent-normalized path (the parent resolved while keeping the
    final component, so a symlinked home plus a symlinked entry cannot slip
-   through). It denies `process-exec*`, `file-read*` and `file-write*` on
-   `agy`, and `file-read*`, `file-write*` and `process-exec*` on `~/.gemini`
-   even when the path is absent, covering later creation, and fails closed when
-   usage is wrong or the platform is not macOS. It exports
+   through), and each symlink hop along the chain. It denies `process-exec*` and
+   every `file*` operation (including `file-clone` and `file-link`, which are
+   outside `file-read*`/`file-write*`) on `agy`, and every `file*` operation and
+   `process-exec*` on `~/.gemini`, even when the path is absent, covering later
+   creation. Path resolution failure or an empty deny set fails closed before
+   the command starts, as do invalid usage and non-macOS platforms. It exports
    `CM_WORKER_SANDBOX=1`.
 2. **Layer 2, per-worktree CLI deny rules:** `scripts/prepare-issue-worktree.sh`
    merges `permissions.deny` entries for `~/.gemini` and `agy` into the
@@ -224,14 +226,15 @@ verify outside the wrapper.
   wiring exists, the launcher must invoke `scripts/worker-sandbox-exec.sh` and
   set `CM_ROLE=worker` for the worker session; a worker session started without
   the wrapper has only the CLI deny rules and the script guard.
-- The Seatbelt profile is path-based: it denies `file-write*` on the `agy`
-  paths so `mv` and hard links from them are refused, while `ln -s` may create
-  a link whose target still cannot be read or executed. A binary hard link or
+- The Seatbelt profile is path-based: it denies every `file*` operation,
+  including `file-link` and `file-clone`, on the `agy` paths (so `mv`, hard
+  links and clones from them are refused), while `ln -s` may create a link
+  whose target still cannot be read or executed. A binary hard link, clone or
   copy at an unlisted path, a `~/.gemini` at an unlisted path, and moving a
   writable ancestor directory of a denied path are outside the deny set. The
-  wrapper denies the discovered/specified `agy` paths, their resolved targets
-  and parent-normalized paths, `$HOME/.gemini` (the same three forms), and each
-  `--gemini` path.
+  wrapper denies the discovered/specified `agy` paths, their resolved targets,
+  parent-normalized paths and symlink hops (up to 40 links per chain),
+  `$HOME/.gemini` in the same forms, and each `--gemini` path in the same forms.
 - The layer 3 markers (`CM_WORKER_SANDBOX`, `CM_ROLE`) are environment
   variables, so a worker can remove them from a child with `env -u`. Layer 1
   is the barrier that still holds when the markers are removed; the script
@@ -536,9 +539,10 @@ Approval is always written, never implied: the PM's dispatch brief says
    exists), optionally runs `commandmate sync`, removes `claude`, `codex` and
    `antigravity` and requires `cliToolId == command-code` (rewriting the alias
    when the pin sticks), installs `cmate-worker-development` without `--git`,
-   then runs `scripts/check-issue-worktree.sh` as the last step and exits with
-   its status. It is idempotent without `--sync`; a run with `--sync` always
-   runs sync.
+   merges the worker deny settings (`worker-deny`), then runs
+   `scripts/check-issue-worktree.sh` as the last step and exits with its
+   status. It is idempotent without `--sync`; a run with `--sync` always runs
+   sync.
 
    `--sync` is opt-in and needs the user's yes for that run (an approved
    dispatch counts; section 2 and `CLAUDE.md`), and it is worth saying aloud

@@ -227,7 +227,7 @@ check_worker_skill() {
 
 check_worker_deny() {
   local status=0
-  python3 - "$worktree" <<'PY' || status=$?
+  python3 -I - "$worktree" <<'PY' || status=$?
 import json
 import sys
 from pathlib import Path

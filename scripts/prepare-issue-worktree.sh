@@ -424,7 +424,7 @@ else
 fi
 
 echo "worker-deny:"
-python3 - "$worktree" <<'PY'
+python3 -I - "$worktree" <<'PY'
 import json
 import sys
 from pathlib import Path

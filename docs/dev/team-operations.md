@@ -389,14 +389,16 @@ Options and what each one can and cannot stop:
   Command Code honors them is checked later (#1279, not a prerequisite).
 - The macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`, primary
   barrier) passes every path as a `-D` parameter with `--` before the command,
-  and denies `process-exec*`, `file-read*` and `file-write*` on discovered or
-  `--agy`-specified binary paths (bare name, absolute path, symlink, copy,
-  read, `mv`, hard link) and `file-read*`, `file-write*` and `process-exec*` on
-  the lexical, resolved and parent-normalized `~/.gemini` (list, read, traverse,
-  archive, symlink, write). It exports `CM_WORKER_SANDBOX=1` and fails closed on
-  invalid usage or non-macOS. It cannot stop a binary copy or hard link at an
-  unlisted path, a `~/.gemini` at an unlisted path, or moving a writable
-  ancestor directory of a denied path.
+  and denies `process-exec*` and every `file*` operation (including `file-clone`
+  and `file-link`) on discovered or `--agy`-specified binary paths (bare name,
+  absolute path, symlink, copy, read, `mv`, hard link, clone) and every `file*`
+  operation plus `process-exec*` on the lexical, resolved, parent-normalized
+  and symlink-hop `~/.gemini` paths (list, read, traverse, archive, symlink,
+  write, hard link, clone). It exports `CM_WORKER_SANDBOX=1` and fails closed on
+  invalid usage, path-resolution failure, an empty deny set, or non-macOS. It
+  cannot stop a binary copy, hard link or clone at an unlisted path, a
+  `~/.gemini` at an unlisted path, or moving a writable ancestor directory of a
+  denied path.
 - `scripts/agy-parallel.py` exits 33 when `CM_WORKER_SANDBOX=1` or
   `CM_ROLE=worker` is set and starts nothing; it does not stop direct `agy`
   calls.
@@ -443,7 +445,8 @@ Operational checks:
     --worktree-id <id> --commandmate "<launcher>" --config-installer
     <install-worktree-config>` to do the steps below in order (the worktree ID
     and path check, cargo config, optional `--sync`, the Command Code pin, the
-    worker skill, then the check). It refuses the primary base worktree and a
+    worker skill, the worker deny settings (`worker-deny`), then the check). It
+    refuses the primary base worktree and a
     worktree ID registered to another path, so a swapped ID or path changes
     nothing. It is idempotent without `--sync`; a run with `--sync` always runs
     sync. `--sync` needs the user's yes for that run (an approved dispatch

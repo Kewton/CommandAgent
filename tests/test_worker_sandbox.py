@@ -37,7 +37,27 @@ TOOLS = (
     "env",
     "readlink",
     "node",
+    "mktemp",
 )
+
+LINK_OR_CLONE = """\
+import ctypes
+import os
+import sys
+
+action, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+if action == "link":
+    os.link(src, dst)
+else:
+    libc = ctypes.CDLL(None, use_errno=True)
+    clone = libc.clonefile
+    clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+    clone.restype = ctypes.c_int
+    if clone(os.fsencode(src), os.fsencode(dst), 0) != 0:
+        err = ctypes.get_errno()
+        print(os.strerror(err), file=sys.stderr)
+        raise SystemExit(1)
+"""
 
 DARWIN_ONLY = pytest.mark.skipif(
     sys.platform != "darwin", reason="requires the macOS Seatbelt wrapper"
@@ -681,3 +701,146 @@ def test_invalid_usage_fails_closed(tmp_path, world):
         usage = run_raw_wrapper(world, argv)
         assert usage.returncode == 2, (argv, usage.stderr)
         assert not marker.exists()
+
+
+@DARWIN_ONLY
+@pytest.mark.parametrize(
+    "create_agy, shim_body",
+    [
+        (True, "#!/bin/sh\necho broken python >&2\nexit 1\n"),
+        (True, "#!/bin/sh\nexit 0\n"),
+        (True, "#!/bin/sh\nprintf '/nonexistent/partial\\n'\nexit 1\n"),
+        (False, "#!/bin/sh\nexit 0\n"),
+    ],
+)
+def test_broken_python_path_resolution_fails_closed(tmp_path, create_agy, shim_body):
+    world = make_world(tmp_path, create_agy=create_agy)
+    shim_dir = tmp_path / "broken-python-bin"
+    shim_dir.mkdir()
+    shim = shim_dir / "python3"
+    shim.write_text(shim_body, encoding="utf-8")
+    shim.chmod(0o755)
+    marker = tmp_path / "should-not-run"
+    env_path = str(shim_dir) + os.pathsep + world.env["PATH"]
+
+    done = run_wrapper(
+        world,
+        ["sh", "-c", f"printf ran > {shlex.quote(str(marker))}"],
+        env_extra={"PATH": env_path},
+    )
+
+    assert done.returncode != 0
+    assert not marker.exists()
+
+
+@DARWIN_ONLY
+def test_hardlink_and_clonefile_are_refused(world):
+    cases = [
+        ("link", world.fake_agy, world.worktree / "hardlink-agy"),
+        ("link", world.gemini / "secret.txt", world.worktree / "hardlink-secret"),
+        ("link", world.gemini, world.worktree / "hardlink-gemini"),
+        ("clone", world.fake_agy, world.worktree / "clone-agy"),
+        ("clone", world.gemini / "secret.txt", world.worktree / "clone-secret"),
+        ("clone", world.gemini, world.worktree / "clone-gemini"),
+    ]
+    for action, source, destination in cases:
+        done = run_wrapper(
+            world,
+            [
+                "python3",
+                "-c",
+                LINK_OR_CLONE,
+                action,
+                str(source),
+                str(destination),
+            ],
+        )
+        assert_denied(done)
+        assert not destination.exists(), (action, str(source))
+
+
+@DARWIN_ONLY
+def test_symlink_chain_hops_are_all_denied(tmp_path, world):
+    agy_marker = tmp_path / "chain-agy-ran"
+    real_agy = write_fake_binary(tmp_path / "agy-real" / "agy", agy_marker)
+    agy_link2 = tmp_path / "agy-chain-link2"
+    agy_link2.symlink_to(real_agy)
+    agy_link1 = tmp_path / "agy-chain-link1"
+    agy_link1.symlink_to(agy_link2.name)
+
+    agy_readlink = run_wrapper(
+        world,
+        ["readlink", str(agy_link2)],
+        "--agy",
+        str(agy_link1),
+    )
+    assert agy_readlink.returncode != 0
+    assert str(real_agy) not in agy_readlink.stdout
+    assert agy_link2.is_symlink()
+
+    agy_rm = run_wrapper(
+        world,
+        ["rm", str(agy_link2)],
+        "--agy",
+        str(agy_link1),
+    )
+    assert_denied(agy_rm)
+    assert agy_link2.is_symlink()
+
+    gemini_target = tmp_path / "gemini-chain-target"
+    gemini_target.mkdir()
+    (gemini_target / "secret.txt").write_text("FAKE_GEMINI_CHAIN\n", encoding="utf-8")
+    gemini_link2 = tmp_path / "gemini-chain-link2"
+    gemini_link2.symlink_to(gemini_target)
+    gemini_link1 = tmp_path / "gemini-chain-link1"
+    gemini_link1.symlink_to(gemini_link2)
+
+    gemini_readlink = run_wrapper(
+        world,
+        ["readlink", str(gemini_link2)],
+        "--gemini",
+        str(gemini_link1),
+    )
+    assert gemini_readlink.returncode != 0
+    assert str(gemini_target) not in gemini_readlink.stdout
+    assert gemini_link2.is_symlink()
+
+    gemini_rm = run_wrapper(
+        world,
+        ["rm", str(gemini_link2)],
+        "--gemini",
+        str(gemini_link1),
+    )
+    assert_denied(gemini_rm)
+    assert gemini_link2.is_symlink()
+
+
+@DARWIN_ONLY
+def test_newline_in_denied_path_is_kept_whole(tmp_path, world):
+    marker = tmp_path / "newline-agy-ran"
+    directory = tmp_path / "line\nbreak"
+    fake = write_fake_binary(directory / "agy", marker)
+
+    done = run_wrapper(world, [str(fake), "--version"], "--agy", str(fake))
+
+    assert_denied(done)
+    assert not marker.exists()
+    assert "FAKE_AGY_PAYLOAD" not in done.stdout
+
+
+@DARWIN_ONLY
+def test_path_trailing_empty_entry_is_searched_for_agy(tmp_path):
+    world = make_world(tmp_path, create_agy=False)
+    marker = tmp_path / "cwd-agy-ran"
+    write_fake_binary(world.worktree / "agy", marker)
+    env_path = world.env["PATH"] + os.pathsep
+
+    done = run_wrapper(
+        world,
+        ["sh", "-c", "agy --version"],
+        env_extra={"PATH": env_path},
+    )
+
+    assert_denied(done, allow_lookup_miss=True)
+    assert not marker.exists()
+    assert "FAKE_AGY_PAYLOAD" not in done.stdout
