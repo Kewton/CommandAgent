@@ -2127,6 +2127,10 @@ mod tests {
             "echo $- /usr/lib:/outside/secret",
             "echo \"${X:-'}\" /usr/lib:/outside/secret \"${Y:-'}\"",
             r#"echo `echo \\'` /usr/lib:/outside/secret `echo \\'`"#,
+            r#"echo ${X:-$'\''} /usr/lib:/outside/secret"#,
+            r#"echo "$(case x in x) echo esac ;; y) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(case x in 'esac') echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(function f { case x in x) echo "'" ;; esac; }; f)" /usr/lib:/outside/secret"#,
         ] {
             assert!(
                 line_references_outside_workspace(line, &root),

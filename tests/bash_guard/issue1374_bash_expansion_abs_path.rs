@@ -250,13 +250,75 @@ fn quote_removed_alias_whitespace_and_frame_regressions_stay_rejected() {
 }
 
 #[test]
-fn quoted_shell_word_as_echo_argument_stays_allowed() {
+fn quoted_shell_word_anywhere_counts_when_a_slash_is_present() {
     let fixture = fixture();
     let root = &fixture.root;
     assert!(
         path_confinement_rejection("echo 'sh' f", root).is_none(),
-        "a quoted shell word as an echo argument is data"
+        "a command with no slash is not refused by the case C rule"
     );
+    assert!(
+        path_confinement_rejection("echo 'sh' f /outside", root).is_some(),
+        "a quoted shell word counts regardless of its command position"
+    );
+}
+
+#[test]
+fn command_position_redirect_and_scanner_regressions_stay_rejected() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "A= 'sh' -c \"echo /usr/lib;/outside/bin\"",
+        "A=\"\" 'eval' \"echo /usr/lib;/outside/bin\"",
+        "A+=1 \"bash\" -c \"echo /usr/lib&&/outside/bin\"",
+        "A=$? 'sh' -c \"echo /usr/lib;/outside/bin\"",
+        "env -u X 'sh' -c \"echo /usr/lib;/outside/bin\"",
+        "nice -n 1 'sh' -c \"echo /usr/lib;/outside/bin\"",
+        "exec -a x 'sh' -c \"echo /usr/lib;/outside/bin\"",
+        "timeout 10 'sh' -c \"echo /usr/lib;/outside/bin\"",
+        "function f { 'sh' -c \"echo /usr/lib;/outside/bin\"; }; f",
+        "coproc p { 'sh' -c \"echo /usr/lib;/outside/bin\"; }",
+        r#"find src -exec 'sh' -c "echo /usr/lib;/outside/bin" \;"#,
+        "shopt -sq expand_aliases\nA= 'alias' x='sh -c'\nx \"echo /usr/lib;/outside/bin\"",
+        "shopt -sq expand_aliases\nfunction f { 'alias' x='. '; }; f\nx /tmp/x /usr/lib:/outside/secret",
+        "shopt -sq expand_aliases\ndeclare 'BASH_ALIASES[x]=sh -c'\nx \"echo /usr/lib;/outside/bin\"",
+        "shopt -s expand_aliases\nX=1 /usr/lib:/outside/secret",
+        "declare 'BASH_ALIASES[x]=sh -c'\nX=1 /usr/lib:/outside/secret",
+        ". &>/dev/null /tmp/x /usr/lib:/outside/secret",
+        "source &>/dev/null /tmp/x /usr/lib:/outside/secret",
+        ".&>/dev/null /tmp/x /usr/lib:/outside/secret",
+        ". &>>/dev/null /tmp/x /usr/lib:/outside/secret",
+        "cat src/f && . &>/dev/null /tmp/x",
+        "echo ${X:-$'\\''} /usr/lib:/outside/secret",
+        r#"echo "$(case x in x) echo esac ;; y) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+        r#"echo "$(case x in 'esac') echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+        r#"echo "$(function f { case x in x) echo "'" ;; esac; }; f)" /usr/lib:/outside/secret"#,
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected reject for fix3 regression: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn common_forms_stay_allowed_without_command_position_exception() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for accepted in [
+        "find . -name x",
+        "grep -rn foo .",
+        "ls -la",
+        "cargo test",
+        "cd frontend && npm test",
+        "cat a.txt",
+        "ls src/*.rs",
+    ] {
+        assert!(
+            path_confinement_rejection(accepted, root).is_none(),
+            "expected common form allow: {accepted:?}"
+        );
+    }
 }
 
 #[test]
@@ -266,10 +328,10 @@ fn rewritten_cases_have_accepted_rewrites() {
     for accepted in [
         "PATH='/usr/bin':$PATH cargo test",
         "mkdir -p 'output' && printf ok > 'output/result.txt' && ln -s result.txt 'output/current.txt' && test -e /bin/sh",
-        "touch 'src/{a,b}.txt'",
-        "cat 'src/{main,lib}.rs'",
-        "cat {a,b}'/f'",
-        "cd 'src/app/[id]' && cat '{lf6,page.tsx}'",
+        "touch src/a.txt src/b.txt",
+        "cat src/main.rs src/lib.rs",
+        "cat src/f",
+        "cd src && cat f",
     ] {
         assert!(
             path_confinement_rejection(accepted, root).is_none(),

@@ -7,8 +7,8 @@
 //! quote-removed words. Expansion syntax counts a dollar (except `$?`), a
 //! backtick, a brace expansion, a nested shell/alias word, or an unreadable
 //! input line. Every slash outside single quotes counts unless the whole
-//! whitespace-delimited token is a plain allowlisted system prefix. A slash
-//! inside single quotes is a known limit and is not counted.
+//! space/tab/newline-delimited token is a plain allowlisted system prefix. A
+//! slash inside single quotes is a known limit and is not counted.
 
 use std::path::Path;
 
@@ -62,27 +62,14 @@ impl Expansion {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CasePhase {
-    ExpectIn,
-    Pattern,
-    Command,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommandSubState {
     paren_depth: usize,
-    cases: Vec<CasePhase>,
-    outer_at_command_start: bool,
 }
 
 impl CommandSubState {
-    fn new(outer_at_command_start: bool) -> Self {
-        Self {
-            paren_depth: 0,
-            cases: Vec::new(),
-            outer_at_command_start,
-        }
+    fn new() -> Self {
+        Self { paren_depth: 0 }
     }
 }
 
@@ -105,6 +92,13 @@ struct Analysis {
 fn analyze(line: &str) -> Analysis {
     let mut analyzer = Analyzer::new(line);
     analyzer.scan();
+    if analyzer.expansion.unreadable {
+        for (position, ch) in analyzer.line.char_indices() {
+            if ch == '/' && !analyzer.slashes.contains(&position) {
+                analyzer.slashes.push(position);
+            }
+        }
+    }
     Analysis {
         expansion: analyzer.expansion,
         slashes: analyzer.slashes,
@@ -120,13 +114,9 @@ struct Analyzer<'a> {
     frames: Vec<Frame>,
     word: String,
     has_word: bool,
-    word_has_quote: bool,
-    at_command_start: bool,
-    recent_words: Vec<String>,
     brace_stack: Vec<(usize, usize)>,
     commas: usize,
     dotdots: usize,
-    redirect_target_next: bool,
 }
 
 impl<'a> Analyzer<'a> {
@@ -140,13 +130,9 @@ impl<'a> Analyzer<'a> {
             frames: vec![Frame::Normal],
             word: String::new(),
             has_word: false,
-            word_has_quote: false,
-            at_command_start: true,
-            recent_words: Vec::new(),
             brace_stack: Vec::new(),
             commas: 0,
             dotdots: 0,
-            redirect_target_next: false,
         }
     }
 
@@ -186,12 +172,6 @@ impl<'a> Analyzer<'a> {
     fn clear_word(&mut self) {
         self.word.clear();
         self.has_word = false;
-        self.word_has_quote = false;
-    }
-
-    fn start_quoted_word_segment(&mut self) {
-        self.has_word = true;
-        self.word_has_quote = true;
     }
 
     fn flush_word(&mut self, end: usize) {
@@ -199,86 +179,33 @@ impl<'a> Analyzer<'a> {
             return;
         }
         let word = std::mem::take(&mut self.word);
-        let had_quote = self.word_has_quote;
         self.has_word = false;
-        self.word_has_quote = false;
-        let at_command_start = self.at_command_start;
-        self.record_word(&word, had_quote, at_command_start, end);
-        let redirect_target = std::mem::take(&mut self.redirect_target_next);
-        if !redirect_target {
-            self.update_command_position(&word);
-        }
+        self.record_word(&word, end);
     }
 
-    fn record_word(&mut self, word: &str, had_quote: bool, at_command_start: bool, end: usize) {
+    fn record_word(&mut self, word: &str, end: usize) {
+        if matches!(self.frames.last(), Some(Frame::CommandSub(_))) && word == "case" {
+            self.expansion.unreadable = true;
+        }
         let basename = word.rsplit('/').next().unwrap_or(word);
-        if is_nested_shell_basename(basename) && (!had_quote || at_command_start) {
+        if is_nested_shell_basename(basename) {
             self.expansion.nested_shell = true;
         }
         if (word == "." || word == "source") && has_shell_argument(self.line, end) {
             self.expansion.nested_shell = true;
         }
-        if basename == "alias" && (!had_quote || at_command_start) {
+        if basename == "alias" {
+            self.expansion.nested_shell = true;
+        }
+        if word == "expand_aliases" || word.starts_with("BASH_ALIASES") {
             self.expansion.nested_shell = true;
         }
         if let Some((name, value)) = word.split_once('=')
             && is_assignment_name(name)
-            && is_nested_shell_value(value)
+            && is_nested_shell_value(first_blank_word(value))
         {
             self.expansion.nested_shell = true;
         }
-        if word == "expand_aliases"
-            && self.recent_words.len() >= 2
-            && self.recent_words[self.recent_words.len() - 2] == "shopt"
-            && self.recent_words[self.recent_words.len() - 1] == "-s"
-        {
-            self.expansion.nested_shell = true;
-        }
-        self.update_case_word(word, at_command_start);
-        self.recent_words.push(word.to_string());
-        if self.recent_words.len() > 3 {
-            self.recent_words.remove(0);
-        }
-    }
-
-    fn update_case_word(&mut self, word: &str, at_command_start: bool) {
-        if let Some(Frame::CommandSub(state)) = self.frames.last_mut() {
-            match word {
-                "case" if at_command_start => state.cases.push(CasePhase::ExpectIn),
-                "in" => {
-                    if let Some(phase) = state.cases.last_mut()
-                        && *phase == CasePhase::ExpectIn
-                    {
-                        *phase = CasePhase::Pattern;
-                    }
-                }
-                "esac" => {
-                    state.cases.pop();
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn update_command_position(&mut self, word: &str) {
-        let basename = word.rsplit('/').next().unwrap_or(word);
-        if word.is_empty() {
-            self.at_command_start = false;
-            return;
-        }
-        if is_assignment_word(word)
-            || word == "{"
-            || (self.at_command_start && word.starts_with('-'))
-            || is_command_prefix_word(word, basename)
-        {
-            return;
-        }
-        self.at_command_start = false;
-    }
-
-    fn reset_command_boundary(&mut self) {
-        self.at_command_start = true;
-        self.recent_words.clear();
     }
 
     fn scan_single(&mut self, ch: char) {
@@ -300,9 +227,6 @@ impl<'a> Analyzer<'a> {
                 };
                 if matches!(next, '$' | '`' | '"' | '\\' | '\n') {
                     if next != '\n' {
-                        if next == '/' {
-                            self.slashes.push(self.next_byte().unwrap_or(position));
-                        }
                         self.push_word_char(next);
                     }
                     self.index += 2;
@@ -322,11 +246,7 @@ impl<'a> Analyzer<'a> {
                 match self.next_char() {
                     Some('(') => {
                         self.clear_word();
-                        self.frames.push(Frame::CommandSub(CommandSubState::new(
-                            self.at_command_start,
-                        )));
-                        self.at_command_start = true;
-                        self.recent_words.clear();
+                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
@@ -361,14 +281,14 @@ impl<'a> Analyzer<'a> {
     fn scan_ansi_c(&mut self, position: usize, ch: char) {
         match ch {
             '\\' => {
-                let Some(next) = self.next_char() else {
+                if self.next_char().is_none() {
                     self.expansion.unreadable = true;
                     self.index = self.chars.len();
                     return;
-                };
+                }
                 let (decoded, advance) = decode_ansi_escape(&self.chars, self.index + 1);
-                if next == '/' {
-                    self.slashes.push(self.next_byte().unwrap_or(position));
+                if decoded == '/' {
+                    self.slashes.push(position);
                 }
                 self.push_word_char(decoded);
                 self.index += 1 + advance;
@@ -413,15 +333,19 @@ impl<'a> Analyzer<'a> {
                 }
                 match self.next_char() {
                     Some('(') => {
-                        self.frames.push(Frame::CommandSub(CommandSubState::new(
-                            self.at_command_start,
-                        )));
-                        self.at_command_start = true;
-                        self.recent_words.clear();
+                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
                         self.frames.push(Frame::ParamExp { in_double });
+                        self.index += 2;
+                    }
+                    Some('\'') if !in_double => {
+                        self.frames.push(Frame::AnsiC);
+                        self.index += 2;
+                    }
+                    Some('"') => {
+                        self.frames.push(Frame::Double);
                         self.index += 2;
                     }
                     _ => self.index += 1,
@@ -469,16 +393,15 @@ impl<'a> Analyzer<'a> {
                     self.slashes.push(self.next_byte().unwrap_or(position));
                 }
                 self.push_word_char(next);
-                self.word_has_quote = true;
                 self.index += 2;
             }
             '\'' => {
-                self.start_quoted_word_segment();
+                self.has_word = true;
                 self.frames.push(Frame::Single);
                 self.index += 1;
             }
             '"' => {
-                self.start_quoted_word_segment();
+                self.has_word = true;
                 self.frames.push(Frame::Double);
                 self.index += 1;
             }
@@ -495,11 +418,7 @@ impl<'a> Analyzer<'a> {
                 match self.next_char() {
                     Some('(') => {
                         self.flush_word(position);
-                        self.frames.push(Frame::CommandSub(CommandSubState::new(
-                            self.at_command_start,
-                        )));
-                        self.at_command_start = true;
-                        self.recent_words.clear();
+                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
@@ -508,7 +427,7 @@ impl<'a> Analyzer<'a> {
                         self.index += 2;
                     }
                     Some('\'') => {
-                        self.start_quoted_word_segment();
+                        self.has_word = true;
                         self.frames.push(Frame::AnsiC);
                         self.index += 2;
                     }
@@ -522,41 +441,13 @@ impl<'a> Analyzer<'a> {
                 self.flush_word(position);
                 self.index += 1;
             }
-            '\n' => {
+            '\n' | ';' | '|' | '&' => {
                 self.flush_word(position);
-                self.reset_command_boundary();
-                self.index += 1;
-            }
-            ';' => {
-                self.flush_word(position);
-                self.reset_command_boundary();
-                let next = self.next_char();
-                let after_next = self.chars.get(self.index + 2).map(|(_, next)| *next);
-                if self.case_phase_is(CasePhase::Command) {
-                    if next == Some(';') {
-                        self.set_case_phase(CasePhase::Pattern);
-                        self.index += if after_next == Some('&') { 3 } else { 2 };
-                    } else if next == Some('&') {
-                        self.set_case_phase(CasePhase::Pattern);
-                        self.index += 2;
-                    } else {
-                        self.index += 1;
-                    }
-                } else {
-                    self.index += 1;
-                }
-            }
-            '|' | '&' => {
-                self.flush_word(position);
-                self.reset_command_boundary();
                 self.index += 1;
             }
             '(' => {
                 self.flush_word(position);
-                self.reset_command_boundary();
-                if !self.case_phase_is(CasePhase::Pattern)
-                    && let Some(Frame::CommandSub(state)) = self.frames.last_mut()
-                {
+                if let Some(Frame::CommandSub(state)) = self.frames.last_mut() {
                     state.paren_depth += 1;
                 }
                 self.index += 1;
@@ -567,8 +458,7 @@ impl<'a> Analyzer<'a> {
             }
             '<' | '>' => {
                 self.mark_redirection_expansion(ch);
-                self.flush_redirect_operator(position);
-                self.redirect_target_next = true;
+                self.flush_word(position);
                 self.index += 1;
             }
             '{' => {
@@ -615,40 +505,18 @@ impl<'a> Analyzer<'a> {
     }
 
     fn close_command_sub_paren(&mut self) {
-        if self.case_phase_is(CasePhase::Pattern) {
-            self.set_case_phase(CasePhase::Command);
-            self.at_command_start = true;
-            self.index += 1;
-            return;
-        }
         if let Some(Frame::CommandSub(state)) = self.frames.last_mut()
             && state.paren_depth > 0
         {
             state.paren_depth -= 1;
-            self.at_command_start = true;
             self.index += 1;
             return;
         }
-        if let Some(Frame::CommandSub(state)) = self.frames.pop() {
-            self.at_command_start = state.outer_at_command_start;
+        if matches!(self.frames.last(), Some(Frame::CommandSub(_))) {
+            self.frames.pop();
         }
         self.clear_word();
         self.index += 1;
-    }
-
-    fn case_phase_is(&self, phase: CasePhase) -> bool {
-        matches!(
-            self.frames.last(),
-            Some(Frame::CommandSub(state)) if state.cases.last() == Some(&phase)
-        )
-    }
-
-    fn set_case_phase(&mut self, phase: CasePhase) {
-        if let Some(Frame::CommandSub(state)) = self.frames.last_mut()
-            && let Some(last) = state.cases.last_mut()
-        {
-            *last = phase;
-        }
     }
 
     fn scan_backtick(&mut self, position: usize, ch: char) {
@@ -665,7 +533,6 @@ impl<'a> Analyzer<'a> {
                 if next != '\n' {
                     self.push_word_char(next);
                 }
-                self.word_has_quote = true;
                 self.index += 2;
             }
             '`' => {
@@ -684,11 +551,7 @@ impl<'a> Analyzer<'a> {
                 }
                 match self.next_char() {
                     Some('(') => {
-                        self.frames.push(Frame::CommandSub(CommandSubState::new(
-                            self.at_command_start,
-                        )));
-                        self.at_command_start = true;
-                        self.recent_words.clear();
+                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
@@ -709,13 +572,11 @@ impl<'a> Analyzer<'a> {
             }
             '\n' | ';' | '|' | '&' | '(' | ')' => {
                 self.flush_word(position);
-                self.reset_command_boundary();
                 self.index += 1;
             }
             '<' | '>' => {
                 self.mark_redirection_expansion(ch);
                 self.flush_word(position);
-                self.redirect_target_next = true;
                 self.index += 1;
             }
             _ => {
@@ -733,7 +594,6 @@ impl<'a> Analyzer<'a> {
                     self.index = self.chars.len();
                     return;
                 };
-                self.word_has_quote = true;
                 if next != '\n' {
                     if next == '/' {
                         self.slashes.push(self.next_byte().unwrap_or(position));
@@ -743,12 +603,12 @@ impl<'a> Analyzer<'a> {
                 self.index += 2;
             }
             '\'' => {
-                self.start_quoted_word_segment();
+                self.has_word = true;
                 self.frames.push(Frame::Single);
                 self.index += 1;
             }
             '"' => {
-                self.start_quoted_word_segment();
+                self.has_word = true;
                 self.frames.push(Frame::Double);
                 self.index += 1;
             }
@@ -766,11 +626,7 @@ impl<'a> Analyzer<'a> {
                 self.flush_word(position);
                 match self.next_char() {
                     Some('(') => {
-                        self.frames.push(Frame::CommandSub(CommandSubState::new(
-                            self.at_command_start,
-                        )));
-                        self.at_command_start = true;
-                        self.recent_words.clear();
+                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
@@ -778,7 +634,7 @@ impl<'a> Analyzer<'a> {
                         self.index += 2;
                     }
                     Some('\'') => {
-                        self.start_quoted_word_segment();
+                        self.has_word = true;
                         self.frames.push(Frame::AnsiC);
                         self.index += 2;
                     }
@@ -792,20 +648,13 @@ impl<'a> Analyzer<'a> {
                 self.flush_word(position);
                 self.index += 1;
             }
-            '\n' => {
+            '\n' | ';' | '|' | '&' | '(' | ')' => {
                 self.flush_word(position);
-                self.reset_command_boundary();
-                self.index += 1;
-            }
-            ';' | '|' | '&' | '(' | ')' => {
-                self.flush_word(position);
-                self.reset_command_boundary();
                 self.index += 1;
             }
             '<' | '>' => {
                 self.mark_redirection_expansion(ch);
-                self.flush_redirect_operator(position);
-                self.redirect_target_next = true;
+                self.flush_word(position);
                 self.index += 1;
             }
             '{' => {
@@ -851,15 +700,6 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn flush_redirect_operator(&mut self, position: usize) {
-        let is_fd = self.has_word && self.word.chars().all(|ch| ch.is_ascii_digit());
-        if is_fd {
-            self.clear_word();
-        } else {
-            self.flush_word(position);
-        }
-    }
-
     fn mark_redirection_expansion(&mut self, ch: char) {
         if ch == '<' {
             let next = self.next_char();
@@ -892,6 +732,11 @@ fn is_nested_shell_value(value: &str) -> bool {
     is_nested_shell_basename(basename)
 }
 
+fn first_blank_word(value: &str) -> &str {
+    let trimmed = value.trim_start_matches([' ', '\t']);
+    trimmed.split([' ', '\t']).next().unwrap_or(trimmed)
+}
+
 fn is_assignment_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -901,48 +746,24 @@ fn is_assignment_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn is_assignment_word(word: &str) -> bool {
-    word.split_once('=')
-        .is_some_and(|(name, value)| is_assignment_name(name) && !value.is_empty())
-}
-
-fn is_command_prefix_word(word: &str, basename: &str) -> bool {
-    matches!(
-        basename,
-        "command"
-            | "builtin"
-            | "exec"
-            | "env"
-            | "sudo"
-            | "nohup"
-            | "nice"
-            | "time"
-            | "coproc"
-            | "xargs"
-            | "if"
-            | "then"
-            | "do"
-            | "else"
-            | "elif"
-            | "while"
-            | "until"
-            | "!"
-            | "{"
-    ) || word == "!"
-}
-
 fn has_shell_argument(line: &str, token_end: usize) -> bool {
     let Some(rest) = line.get(token_end..) else {
         return true;
     };
-    for (_, ch) in rest.char_indices() {
+    let mut chars = rest.char_indices().peekable();
+    while let Some(&(offset, ch)) = chars.peek() {
         if ch == '\n' {
             return false;
         }
         if ch == ' ' || ch == '\t' {
+            chars.next();
             continue;
         }
-        return !matches!(ch, '|' | '&' | ';' | ')');
+        if ch == '&' {
+            let next = rest[offset + ch.len_utf8()..].chars().next();
+            return next == Some('>');
+        }
+        return !matches!(ch, '|' | ';' | ')');
     }
     false
 }
@@ -1055,15 +876,37 @@ mod tests {
             "alias x=sh\nx -c \"echo /usr/lib;/outside/bin\"",
             ". \u{3000}; echo /usr/lib:/outside/secret",
             "source \u{00a0}; echo /usr/lib:/outside/secret",
+            "A= 'sh' -c \"echo /usr/lib;/outside/bin\"",
+            "A=\"\" 'eval' \"echo /usr/lib;/outside/bin\"",
+            "A+=1 \"bash\" -c \"echo /usr/lib&&/outside/bin\"",
+            "A=$? 'sh' -c \"echo /usr/lib;/outside/bin\"",
+            "env -u X 'sh' -c \"echo /usr/lib;/outside/bin\"",
+            "nice -n 1 'sh' -c \"echo /usr/lib;/outside/bin\"",
+            "exec -a x 'sh' -c \"echo /usr/lib;/outside/bin\"",
+            "timeout 10 'sh' -c \"echo /usr/lib;/outside/bin\"",
+            "function f { 'sh' -c \"echo /usr/lib;/outside/bin\"; }; f",
+            "coproc p { 'sh' -c \"echo /usr/lib;/outside/bin\"; }",
+            r#"find src -exec 'sh' -c "echo /usr/lib;/outside/bin" \;"#,
+            "shopt -sq expand_aliases\nA= 'alias' x='sh -c'\nx \"echo /usr/lib;/outside/bin\"",
+            "shopt -sq expand_aliases\nfunction f { 'alias' x='. '; }; f\nx /tmp/x /usr/lib:/outside/secret",
+            "shopt -sq expand_aliases\ndeclare 'BASH_ALIASES[x]=sh -c'\nx \"echo /usr/lib;/outside/bin\"",
+            "shopt -s expand_aliases\nX=1 /usr/lib:/outside/secret",
+            "declare 'BASH_ALIASES[x]=sh -c'\nX=1 /usr/lib:/outside/secret",
+            ". &>/dev/null /tmp/x /usr/lib:/outside/secret",
+            "source &>/dev/null /tmp/x /usr/lib:/outside/secret",
+            ".&>/dev/null /tmp/x /usr/lib:/outside/secret",
+            ". &>>/dev/null /tmp/x /usr/lib:/outside/secret",
+            "cat src/f && . &>/dev/null /tmp/x",
         ] {
             assert!(input_command_refused(Some(line)), "{line}");
         }
         assert!(!input_command_refused(Some("echo 'sh' f")));
+        assert!(input_command_refused(Some("echo 'sh' f /outside")));
         for line in [
             "echo ${X#a{b} /usr/lib:/outside/secret",
             "echo \"${X:-'}\" /usr/lib:/outside/secret",
             "echo \"${X:-'}\" /usr/lib:/outside/secret \"${Y:-'}\"",
-            r#"echo "$(case x in x) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo ${X:-$'\''} /usr/lib:/outside/secret"#,
             r#"echo "$(printf "'")" /usr/lib:/outside/secret"#,
             r#"echo "${X:-"'"}" /usr/lib:/outside/secret"#,
             "echo $# /usr/lib:/outside/secret",
@@ -1071,6 +914,20 @@ mod tests {
         ] {
             let analysis = analyze(line);
             assert!(!analysis.expansion.unreadable, "line should scan: {line}");
+            assert!(output_line_refused(line), "line should reject: {line}");
+        }
+        for line in [
+            r#"echo "$(case x in x) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(case x in x) echo ok ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(case x in x) echo esac ;; y) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(case x in 'esac') echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(function f { case x in x) echo "'" ;; esac; }; f)" /usr/lib:/outside/secret"#,
+        ] {
+            let analysis = analyze(line);
+            assert!(
+                analysis.expansion.unreadable,
+                "line should be unreadable: {line}"
+            );
             assert!(output_line_refused(line), "line should reject: {line}");
         }
         let unclosed = analyze("echo `unclosed");

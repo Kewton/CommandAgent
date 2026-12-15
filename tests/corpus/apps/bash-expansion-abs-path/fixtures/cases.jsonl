@@ -149,3 +149,28 @@
 {"id": "FIX2-34", "command": "coproc . /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
 {"id": "FIX2-35", "command": "echo $HOME ../../../secret", "expect": "reject", "known_limit": false, "group": "fix2"}
 {"id": "FIX2-36", "command": "echo $HOME ../out-/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX3-01", "command": "A= 'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-02", "command": "A=\"\" 'eval' \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-03", "command": "A+=1 \"bash\" -c \"echo /usr/lib&&/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-04", "command": "A=$? 'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-05", "command": "env -u X 'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-06", "command": "nice -n 1 'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-07", "command": "exec -a x 'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-08", "command": "timeout 10 'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-09", "command": "function f { 'sh' -c \"echo /usr/lib;/outside/bin\"; }; f", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-10", "command": "coproc p { 'sh' -c \"echo /usr/lib;/outside/bin\"; }", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-11", "command": "find src -exec 'sh' -c \"echo /usr/lib;/outside/bin\" \\;", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-12", "command": "shopt -sq expand_aliases\nA= 'alias' x='sh -c'\nx \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-13", "command": "shopt -sq expand_aliases\nfunction f { 'alias' x='. '; }; f\nx /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-14", "command": "shopt -sq expand_aliases\ndeclare 'BASH_ALIASES[x]=sh -c'\nx \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-15", "command": "shopt -s expand_aliases\nX=1 /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-16", "command": "declare 'BASH_ALIASES[x]=sh -c'\nX=1 /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-17", "command": ". &>/dev/null /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-18", "command": "source &>/dev/null /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-19", "command": ".&>/dev/null /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-20", "command": ". &>>/dev/null /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-21", "command": "cat src/f && . &>/dev/null /tmp/x", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-22", "command": "echo ${X:-$'\\''} /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-23", "command": "echo \"$(case x in x) echo esac ;; y) echo \"'\" ;; esac)\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-24", "command": "echo \"$(case x in 'esac') echo \"'\" ;; esac)\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX3-25", "command": "echo \"$(function f { case x in x) echo \"'\" ;; esac; }; f)\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
