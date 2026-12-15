@@ -309,6 +309,22 @@ The applied write-probe record is under
 applied read-probe record is under
 `tests/corpus/apps/issue502-indirect-read/fixtures/macos-probe-results.md`.
 
+## Workflow Prevalidation
+
+A `--workflow` run installs the OS sandbox once for the run workspace, then
+derives and prevalidates origin reproducer candidates in the origin directory
+(Issue #1030). Before any candidate runs, the installed sandbox is reconciled
+with the origin workspace through the same `reconcile_workspace` path a workflow
+child node uses. When the origin differs from the run workspace, the sandbox is
+recorded as not applied with the existing different-workspace reason
+(`bash_sandbox_status` with `applied=false`), and no candidate command runs
+under the run workspace's policy: `auto` records the candidate as unavailable
+without running it, and `required` refuses it with `bash_sandbox_unavailable`.
+A refusal or a sandbox-denied write failure is not bound as a subject failure,
+so it cannot become an origin reproducer binding. When the origin equals the
+run workspace, the sandbox stays applied and prevalidation behavior, events,
+and records are unchanged.
+
 ## Operator-Pinned Processes (`propose-artifacts`)
 
 A profile tool with the `propose-artifacts` effect runs a process the operator pinned (Issues #974
