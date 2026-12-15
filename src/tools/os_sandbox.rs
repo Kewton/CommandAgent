@@ -786,7 +786,14 @@ pub fn status_event(status: &SandboxStatus) -> serde_json::Value {
 /// event that still says applied. The event name and fields are unchanged.
 #[cfg(any(target_os = "linux", test))]
 fn mark_backend_unavailable(reason: String) {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::mark_backend_unavailable");
     let mut installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    {
+        installed =
+            test_guard::recheck_owned_after_lock("os_sandbox::mark_backend_unavailable", installed);
+    }
     let Some(state) = installed.as_mut() else {
         return;
     };

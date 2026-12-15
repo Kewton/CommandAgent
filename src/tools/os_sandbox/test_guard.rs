@@ -345,6 +345,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unguarded_downgrade_for_test_panics_before_taking_the_installed_lock() {
+        let installed = crate::tools::os_sandbox::INSTALLED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let panicked = std::panic::catch_unwind(|| {
+                crate::tools::os_sandbox::events_scope::downgrade_for_test(
+                    "unguarded downgrade probe",
+                )
+            })
+            .is_err();
+            tx.send(panicked).unwrap();
+        });
+        let observed = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(installed);
+        worker.join().expect("worker");
+        assert!(
+            observed.expect("the guardless call must panic before waiting for INSTALLED"),
+            "an unguarded downgrade must panic"
+        );
+    }
+
+    #[test]
     fn an_adopted_worker_generation_panics_after_the_parent_guard_drops() {
         let state = SandboxTestState::acquire();
         let generation = crate::tools::os_sandbox::current_test_sandbox_generation();
