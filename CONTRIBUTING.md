@@ -91,7 +91,7 @@ tests remain `#[ignore]` so ordinary `cargo test` runs stay portable; use both
 the environment gate and libtest's ignored-test flag:
 
 ```bash
-ANVIL_PTY_TESTS=1 cargo test --test tui_pty -- --include-ignored
+COMMANDAGENT_PTY_TESTS=1 cargo test --test tui_pty -- --include-ignored
 ```
 
 Python 3.12 runs the evaluation golden tests used in CI:
