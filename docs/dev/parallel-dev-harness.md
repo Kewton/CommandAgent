@@ -64,6 +64,11 @@ The one way an AI session runs `agy` is:
 python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <commit>]
 ```
 
+- Precondition: a run starts only when the integrated check is GO for the work
+  being reviewed (the judge's GO on integrated `develop`, section 5) and the
+  single approval described under Approval below covers that run. Both are
+  required; this adds a precondition and does not relax any prohibition in this
+  section.
 - Who: the PM and the development leader. The leader runs it only while the
   user is watching. The PM may also run it while the user is away (user
   decision, 2026-12-05, 「PMが agy -p を使用して実施するようにしてほしい」).
@@ -106,10 +111,12 @@ python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <
   anywhere in the tree, or a source other than this repository, is refused.
   The copy is not a sandbox: do not name paths outside it, secrets, or another
   repository in a brief.
-- Right before and right after the run, every entry of the copy (path, type,
-  mode, size and SHA-256, or a symlink target) is recorded and compared through
-  directory descriptors, following no links. No `git` and no other process
-  reads or executes anything inside the copy. A difference is
+- All copies are unpacked from the archive and recorded before the first agent
+  starts, and the archive is removed before that start. Every entry of the copy
+  and the copy root's own mode (path, type, mode, size and SHA-256, or a symlink
+  target) are recorded and compared through directory descriptors, following no
+  links, and the copy is checked again before each launch. No `git` and no other
+  process reads or executes anything inside the copy. A difference is
   `modified_files` and the copy is kept. A replaced work directory is neither
   scanned nor deleted; the copy is kept as `scan_failed`.
 - A result counts only when its status is `ok`: `agy`'s own `status` is the
