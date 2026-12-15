@@ -88,6 +88,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Workflow: origin reproducer prevalidation now reconciles the installed
+  OS sandbox with the origin workspace before running candidates. A
+  mismatched origin records the sandbox as not applied and does not bind a
+  refusal or sandbox-denied write failure; `required` refuses the candidate
+  with `bash_sandbox_unavailable`, and an origin equal to the run workspace
+  keeps the existing records unchanged. The workflow prevalidation
+  isolation rule is documented in `SECURITY.md`. (#1030)
 - Tests: the LM Studio review-stream fake makes accepted sockets blocking and no longer counts a bare connection with no request bytes as a POST, so `a_stream_enabled_run_still_sends_one_non_streaming_review_post` no longer flakes under heavy parallel load; product behavior is unchanged. (#1392)
 - Bash path confinement: a command line that ends inside an unclosed `${` no
   longer panics the path tokenizer; the trailing `${` is read as a dynamic,
