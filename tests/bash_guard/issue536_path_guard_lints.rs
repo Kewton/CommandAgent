@@ -236,9 +236,10 @@ fn brace_targets_inside_the_workspace_are_not_rejected() {
         "touch src/{é,日本}.txt",
         "touch src/{1..3}.txt",
         "touch src/{{a,b},c}.txt",
-        "touch src/{}.txt",
-        "touch src/{a}.txt",
     ] {
+        assert!(bash_rejects(&root, command), "{command} must be rejected");
+    }
+    for command in ["touch src/{}.txt", "touch src/{a}.txt"] {
         assert!(!bash_rejects(&root, command), "{command} must pass");
     }
 }
@@ -286,9 +287,9 @@ fn unterminated_and_stray_braces_never_panic() {
 fn brace_expansion_limit_rejects_one_past_the_cap() {
     let (_temp, root) = workspace("proj");
     // The cap is 256 expansions: the cap passes, one more cannot be proven.
-    assert!(!bash_rejects(&root, "touch src/{1..256}.txt"));
+    assert!(bash_rejects(&root, "touch src/{1..256}.txt"));
     assert!(bash_rejects(&root, "touch src/{1..257}.txt"));
-    assert!(!bash_rejects(&root, "touch src/{1..16}{1..16}.txt"));
+    assert!(bash_rejects(&root, "touch src/{1..16}{1..16}.txt"));
     assert!(bash_rejects(&root, "touch src/{1..16}{1..17}.txt"));
 }
 

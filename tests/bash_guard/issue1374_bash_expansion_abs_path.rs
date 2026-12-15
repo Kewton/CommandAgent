@@ -1,0 +1,144 @@
+#![cfg(unix)]
+
+//! Issue #1374: the v5 expansion-plus-slash rule and its regression corpus.
+//!
+//! The fixture holds the blocker inputs and the accepted known-limit rows. They
+//! are driven through the public Bash path confinement predicate.
+
+use std::path::{Path, PathBuf};
+
+use commandagent::tools::bash::path_confinement_rejection;
+use serde::Deserialize;
+
+const FIXTURE: &str = "tests/corpus/apps/bash-expansion-abs-path/fixtures/cases.jsonl";
+const UNVERIFIABLE_REASON: &str =
+    "is a read argument whose expanded value cannot be proven to remain in the workspace";
+
+#[derive(Deserialize)]
+struct Case {
+    id: String,
+    command: String,
+    expect: String,
+    #[serde(default)]
+    known_limit: bool,
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("create tempdir");
+    let root = dir.path().join("ws");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("a.txt"), "x").unwrap();
+    std::fs::write(root.join("sub/f"), "x").unwrap();
+    let root = root.canonicalize().unwrap();
+    Fixture { _dir: dir, root }
+}
+
+fn expand_workspace(command: &str, root: &Path) -> String {
+    command.replace("<WS>", &root.to_string_lossy())
+}
+
+#[test]
+fn expansion_abs_path_regression_corpus_matches_the_predicate() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    let text = std::fs::read_to_string(FIXTURE).expect("read issue #1374 fixture");
+    let mut seen = 0usize;
+    let mut known_limit_allowed = 0usize;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let case: Case = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("invalid case {line:?}: {error}"));
+        seen += 1;
+        let command = expand_workspace(&case.command, root);
+        let rejection = path_confinement_rejection(&command, root);
+        match case.expect.as_str() {
+            "reject" => assert!(
+                rejection.is_some(),
+                "{}: expected rejection: {command:?}",
+                case.id
+            ),
+            "allow" => {
+                assert!(
+                    rejection.is_none(),
+                    "{}: expected allow: {command:?}; got {rejection:?}",
+                    case.id
+                );
+                if case.known_limit {
+                    known_limit_allowed += 1;
+                }
+            }
+            other => panic!("{}: unknown expectation {other:?}", case.id),
+        }
+    }
+    assert!(seen >= 80, "the regression table is too small: {seen}");
+    assert!(
+        known_limit_allowed >= 25,
+        "the known-limit allow rows must stay pinned: {known_limit_allowed}"
+    );
+}
+
+#[test]
+fn case_c_rejection_message_offers_accepted_examples() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    let rejection = path_confinement_rejection("echo $HOME src/{a,b}/file", root)
+        .expect("expected case C rejection");
+    assert_eq!(rejection.operation, "path reference");
+    assert!(
+        rejection.reason.contains(UNVERIFIABLE_REASON),
+        "the existing reason vocabulary must stay: {}",
+        rejection.reason
+    );
+    assert!(
+        rejection
+            .message
+            .starts_with("bash_path_confinement_error: "),
+        "{}",
+        rejection.message
+    );
+    assert!(
+        rejection.message.contains("./scripts/x.sh"),
+        "{}",
+        rejection.message
+    );
+    assert!(rejection.message.contains("brace"), "{}", rejection.message);
+    assert!(
+        rejection.message.contains("single quotes"),
+        "{}",
+        rejection.message
+    );
+    for accepted in [
+        "./scripts/x.sh",
+        "touch src/a.txt src/b.txt",
+        "cat 'src/a/b'",
+    ] {
+        assert!(
+            path_confinement_rejection(accepted, root).is_none(),
+            "expected accepted example: {accepted:?}"
+        );
+    }
+}
+
+#[test]
+fn rewritten_cases_have_accepted_rewrites() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for accepted in [
+        "PATH='/usr/bin':$PATH cargo test",
+        "mkdir -p 'output' && printf ok > 'output/result.txt' && ln -s result.txt 'output/current.txt' && test -e /bin/sh",
+        "touch 'src/{a,b}.txt'",
+        "cat 'src/{main,lib}.rs'",
+        "cat {a,b}'/f'",
+        "cd 'src/app/[id]' && cat '{lf6,page.tsx}'",
+    ] {
+        assert!(
+            path_confinement_rejection(accepted, root).is_none(),
+            "expected accepted rewrite: {accepted:?}"
+        );
+    }
+}

@@ -68,6 +68,9 @@ pub(super) struct ReadVerdict {
     /// Files a `sed`/`awk` program writes (Issue #930). The caller confines
     /// them as write targets.
     pub program_writes: Vec<String>,
+    /// Whether the rejection came from the case C expansion-plus-slash rule
+    /// (Issue #1374).
+    pub(super) case_c: bool,
 }
 
 /// Reads the read-path judgement for a command the write guard allowed.
@@ -84,6 +87,12 @@ pub(super) fn inspect(command: &str) -> ReadVerdict {
     if text.contains('\r') {
         merge(&mut verdict, inspect_text(text, CrMode::WordChar));
     }
+    if verdict.unverifiable.is_none()
+        && super::expansion_abs_path::input_command_refused(elided.as_deref())
+    {
+        verdict.unverifiable = Some("<shell text>".to_string());
+        verdict.case_c = true;
+    }
     verdict
 }
 
@@ -95,6 +104,7 @@ fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
             candidates: Vec::new(),
             relative_words: Vec::new(),
             program_writes: Vec::new(),
+            case_c: false,
         };
     };
     let glob_shell_option = uses_glob_shell_option(text);
@@ -594,11 +604,11 @@ mod tests {
         assert!(
             super::inspect("PATH=$PWD/bin:$PATH cargo test")
                 .unverifiable
-                .is_none()
+                .is_some()
         );
         // The static outward path beside the dynamic word is still a candidate.
         let verdict = super::inspect("echo $HOME && head sub/li\"nk/secret\"");
-        assert!(verdict.unverifiable.is_none());
+        assert!(verdict.unverifiable.is_some());
         assert!(
             verdict
                 .candidates

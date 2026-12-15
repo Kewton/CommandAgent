@@ -211,9 +211,15 @@ fn keeps_normal_workspace_write_targets() {
 fn keeps_normal_workspace_reads() {
     let fixture = inside_fixture();
     let root = &fixture.root;
+    let rejected = ["cat src/{main,lib}.rs".to_string()];
+    for command in rejected {
+        assert!(
+            path_confinement_rejection(&command, root).is_some(),
+            "expected reject: {command}"
+        );
+    }
     let cases = [
         r#"cat "src/[id]/route.ts""#.to_string(),
-        "cat src/{main,lib}.rs".to_string(),
         "cat *.txt".to_string(),
         "ls src/*.rs".to_string(),
         "rg foo src/**/*.rs".to_string(),

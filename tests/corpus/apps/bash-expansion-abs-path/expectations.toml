@@ -1,0 +1,26 @@
+case_id = "bash-expansion-abs-path"
+source = "Issue #1374: synthetic regression rows for the v5 Bash expansion-plus-slash rule, the narrow system-prefix exception, and the accepted known-limit rows; tests/bash_guard/issue1374_bash_expansion_abs_path.rs drives the public path confinement predicate over the fixture."
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.jsonl = [
+  "\"id\": \"B1-1\"",
+  "\"id\": \"B2-11\"",
+  "\"id\": \"B3-12\"",
+  "\"id\": \"B4-1\"",
+  "\"id\": \"B5-2\"",
+  "\"id\": \"N16\"",
+  "\"id\": \"P1\"",
+  "\"id\": \"P5\"",
+  "\"id\": \"S1\"",
+  "\"id\": \"S6\"",
+  "\"id\": \"V2-3\"",
+  "\"id\": \"X1\"",
+  "\"expect\": \"allow\"",
+  "\"expect\": \"reject\"",
+  "\"known_limit\": true"
+]

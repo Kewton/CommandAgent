@@ -7,6 +7,7 @@ use anyhow::{Context, bail};
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
 
 pub(crate) mod argument_roles;
+mod expansion_abs_path;
 pub(crate) mod path_tokens;
 mod read_guard;
 
@@ -901,11 +902,15 @@ pub fn path_confinement_rejection(
     let inspection = super::bash_write_guard::inspect_working_directory(command, &root);
     let read = read_guard::inspect(command);
     if let Some(word) = read.unverifiable {
-        return Some(path_reference_rejection(
-            &word,
-            &root,
-            Some(read_guard::UNVERIFIABLE_REASON),
-        ));
+        let mut rejection =
+            path_reference_rejection(&word, &root, Some(read_guard::UNVERIFIABLE_REASON));
+        if read.case_c {
+            rejection.message.push_str("; ");
+            rejection
+                .message
+                .push_str(expansion_abs_path::CASE_C_GUIDANCE);
+        }
+        return Some(rejection);
     }
     // Issue #930: a file a sed/awk program writes is confined as a write target
     // from the workspace root and every working-directory candidate.
@@ -1121,6 +1126,9 @@ fn redact_engine_private_output(value: &str, root: &Path) -> String {
 }
 
 fn line_references_outside_workspace(line: &str, root: &Path) -> bool {
+    if expansion_abs_path::output_line_refused(line) {
+        return true;
+    }
     for candidate in absolute_path_candidates(line) {
         let path = Path::new(candidate);
         let comparable = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -2087,6 +2095,31 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    /// Issue #1374: an output line that combines expansion syntax with a slash
+    /// outside single quotes is marked, while an unreadable output line keeps
+    /// the existing decision.
+    #[test]
+    fn bash_output_case_c_annotates_expansion_with_outside_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for line in [
+            "found $HOME /usr/lib:/outside/secret",
+            "found $HOME /outside/secret",
+            "found `x` /outside/secret",
+        ] {
+            assert!(
+                line_references_outside_workspace(line, &root),
+                "{line} must be marked"
+            );
+        }
+        assert!(
+            !line_references_outside_workspace("can't open /tmp/a: No such file", &root),
+            "an unreadable output line must keep the existing decision"
+        );
     }
 
     /// Issue #1310: the outside-workspace annotation stops marking a line whose

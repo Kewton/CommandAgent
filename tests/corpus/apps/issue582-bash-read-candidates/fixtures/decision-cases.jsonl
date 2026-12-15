@@ -13,7 +13,7 @@
 {"id": "nine-cargo-test", "command": "cargo test", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
 {"id": "nine-cd-npm-test", "command": "cd frontend && npm test", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
 {"id": "nine-echo-home-ls", "command": "echo $HOME && ls src", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
-{"id": "nine-path-assignment", "command": "PATH=$PWD/bin:$PATH cargo test", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
+{"id": "nine-path-assignment", "command": "PATH=$PWD/bin:$PATH cargo test", "R": true, "A": false, "W": false, "P": false, "S": false, "V": true, "operation": "path reference"}
 {"id": "nine-ls-src-glob", "command": "ls src/*.rs", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
 {"id": "nine-cat-txt", "command": "cat *.txt", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}
 {"id": "nine-rg-recursive", "command": "rg foo src/**/*.rs", "R": false, "A": false, "W": false, "P": false, "S": false, "V": true}

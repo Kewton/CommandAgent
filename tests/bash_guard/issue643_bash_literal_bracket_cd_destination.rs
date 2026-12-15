@@ -270,7 +270,6 @@ fn pattern_bearing_candidate_rejects_executed_glob_words() {
         "cd \"src/app/[id]\" && cat [l]g.tsx",
         "pushd \"q[z]\" && cat qq*",
         "cd \"src/app/[id]\" && cat ./qq*",
-        "cd \"src/app/[id]\" && cat {lf6,page.tsx}",
     ] {
         let rejection = path_confinement_rejection(command, root)
             .unwrap_or_else(|| panic!("expected read rejection: {command}"));
@@ -281,6 +280,17 @@ fn pattern_bearing_candidate_rejects_executed_glob_words() {
             rejection.reason
         );
     }
+    let command = "cd \"src/app/[id]\" && cat {lf6,page.tsx}";
+    let rejection = path_confinement_rejection(command, root)
+        .unwrap_or_else(|| panic!("expected read rejection: {command}"));
+    assert_eq!(rejection.operation, READ_OPERATION, "command: {command}");
+    assert!(
+        rejection
+            .reason
+            .contains("cannot be proven to remain in the workspace"),
+        "command: {command}: {}",
+        rejection.reason
+    );
 
     // Write commands with executed glob/brace after pattern-bearing destination: W=1.
     for (command, operation) in [

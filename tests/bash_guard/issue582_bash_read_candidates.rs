@@ -225,13 +225,13 @@ fn read_candidates_rejects_reads_inside_nested_heredocs() {
 fn read_candidates_allows_the_nine_normal_forms() {
     let fixture = fixture();
     let root = &fixture.root;
+    assert_rejected(root, &["PATH=$PWD/bin:$PATH cargo test"]);
     assert_allowed(
         root,
         &[
             "cargo test",
             "cd frontend && npm test",
             "echo $HOME && ls src",
-            "PATH=$PWD/bin:$PATH cargo test",
             "ls src/*.rs",
             "cat *.txt",
             "rg foo src/**/*.rs",
@@ -315,7 +315,7 @@ fn read_candidates_pins_the_expansion_limits() {
     let root = &fixture.root;
 
     let brace_word = "{a,b}".repeat(8);
-    assert_allowed(root, &[&format!("cat {brace_word}/f")]);
+    assert_rejected(root, &[&format!("cat {brace_word}/f")]);
     let over = "{a,b}".repeat(12);
     assert_rejected(root, &[&format!("cat {over}/f")]);
 
