@@ -114,6 +114,17 @@ fn case_c_rejection_message_offers_accepted_examples() {
         "{}",
         rejection.message
     );
+    assert_eq!(
+        rejection.message.matches("workspace-relative path").count(),
+        1,
+        "the rejection carries its guidance once: {}",
+        rejection.message
+    );
+    assert!(
+        !rejection.message.contains("workspace相対で再実行せよ"),
+        "the case C message must not repeat the standard retry guidance: {}",
+        rejection.message
+    );
     for accepted in [
         "./scripts/x.sh",
         "touch src/a.txt src/b.txt",
@@ -187,6 +198,65 @@ fn nested_shell_dot_and_source_argument_boundaries() {
             );
         }
     }
+}
+
+#[test]
+fn quote_removed_alias_whitespace_and_frame_regressions_stay_rejected() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        r#"'.' /tmp/x /usr/lib:/outside/secret"#,
+        r#""." /tmp/x /usr/lib:/outside/secret"#,
+        r#"\. /tmp/x /usr/lib:/outside/secret"#,
+        r#"''. /tmp/x /usr/lib:/outside/secret"#,
+        "\"\".\"\" /tmp/x /usr/lib:/outside/secret",
+        r#"'source' /tmp/x /usr/lib:/outside/secret"#,
+        r#"so''urce /tmp/x /usr/lib:/outside/secret"#,
+        r#"'sh' -c "echo /usr/lib;/outside/bin""#,
+        r#""bash" -c "echo /usr/lib&&/outside/bin""#,
+        r#"\sh -c "PATH=/usr/bin:/outside/bin evil""#,
+        r#"/bin/'sh' -c "echo /usr/lib;/outside/bin""#,
+        r#"'eval' "echo /usr/lib;/outside/bin""#,
+        "'sh' <<'EOF'\necho /usr/lib;/outside/bin\nEOF",
+        "shopt -s expand_aliases\nalias x=.\nx /tmp/x /usr/lib:/outside/secret",
+        "shopt -s expand_aliases\nalias x=sh\nx -c \"echo /usr/lib;/outside/bin\"",
+        "alias x=sh\nx -c \"echo /usr/lib;/outside/bin\"",
+        ". \u{3000}; echo /usr/lib:/outside/secret",
+        "source \u{00a0}; echo /usr/lib:/outside/secret",
+        "found $HOME /usr/lib:/outside/secret can't",
+        "echo ${X#a{b} /usr/lib:/outside/secret",
+        "echo \"${X:-'}\" /usr/lib:/outside/secret",
+        r#"echo "$(case x in x) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+        "echo \"${X:-'}\" /usr/lib:/outside/secret \"${Y:-'}\"",
+        r#"echo `echo \\'` /usr/lib:/outside/secret `echo \\'`"#,
+        r#"echo `unclosed"#,
+        ". /tmp/x /usr/lib:/outside/secret",
+        "source /tmp/x /usr/lib:/outside/secret",
+        "alias x=.\nx /tmp/x /usr/lib:/outside/secret",
+        "builtin -- . /tmp/x /usr/lib:/outside/secret",
+        "time -p . /tmp/x /usr/lib:/outside/secret",
+        "case x in x) . /tmp/x /usr/lib:/outside/secret ;; esac",
+        "2>/dev/null . /tmp/x /usr/lib:/outside/secret",
+        "f() { . /tmp/x /usr/lib:/outside/secret; }; f",
+        "coproc . /tmp/x /usr/lib:/outside/secret",
+        "echo $HOME ../../../secret",
+        "echo $HOME ../out-/secret",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected reject for fix2 regression: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn quoted_shell_word_as_echo_argument_stays_allowed() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    assert!(
+        path_confinement_rejection("echo 'sh' f", root).is_none(),
+        "a quoted shell word as an echo argument is data"
+    );
 }
 
 #[test]

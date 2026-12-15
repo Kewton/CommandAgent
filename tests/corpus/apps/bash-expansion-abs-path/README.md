@@ -3,7 +3,9 @@
 Synthetic regression corpus for Issue #1374. It records the Bash path-confinement
 decisions for commands that combine expansion syntax with a slash outside single
 quotes, plus the narrow system-prefix exception and the accepted known-limit
-rows whose slashes appear only inside single quotes.
+rows whose slashes appear only inside single quotes. Rows also pin
+quote-removed nested-shell and alias words, scanner frame boundaries, and the
+output-line expansion check.
 
 The corpus holds no real host path, secret, provider response, or recorded run.
 `fixtures/cases.jsonl` names each input with its expected public guard decision

@@ -30,18 +30,24 @@ execute hostile projects or hostile instructions safely.
 Before a Bash command starts, the lexical guard also refuses a command line that
 combines shell expansion syntax (a dollar expansion other than `$?`, a backtick
 substitution, a brace expansion, a nested shell invocation, a here-string, or a
-process substitution) with any `/` outside single quotes. A slash is exempt only
-when its whole whitespace-delimited token is a plain path matching the narrow
-system-prefix allowlist (`/usr`, `/bin`, `/opt`, `/etc`, `/tmp`, or `/dev/null`)
-with no `.`/`..` segments. This check is in addition to the recognized write
-target and read-path checks, and applies to both the Bash tool and the
-outside-workspace output annotation.
+process substitution) with any `/` outside single quotes. Shell words used for
+the nested-shell and alias check are judged after quote removal; an alias word,
+an assignment value naming a nested shell word, or enabling alias expansion
+also counts. A slash is exempt only when its whole space/tab-delimited token is
+a plain path matching the narrow system-prefix allowlist (`/usr`, `/bin`,
+`/opt`, `/etc`, `/tmp`, or `/dev/null`) with no `.`/`..` segments. This check is
+in addition to the recognized write target and read-path checks, and applies to
+both the Bash tool and the outside-workspace output annotation.
 
 Remaining limits of this lexical check:
 
-- A standalone `.` or `source` word is counted as a nested shell invocation
+- Quote removal can make a quoted or escaped shell or alias word count when it
+  is used as a command word; a quoted shell word used as data does not count.
+  A standalone `.` or `source` word is counted as a nested shell invocation
   only when an argument follows it, and neither word is counted when it is a
-  path basename.
+  path basename. Only space and tab separate words for this rule; other
+  whitespace characters are ordinary characters, while a newline still ends a
+  line.
 - A line whose only `/` characters are inside single quotes is not counted by
   this rule, for example the body of a script passed as a quoted argument to
   `sh -c '…'`. Such a command may still be allowed or refused by the other

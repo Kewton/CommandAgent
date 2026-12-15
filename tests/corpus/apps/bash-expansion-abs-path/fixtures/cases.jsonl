@@ -113,3 +113,39 @@
 {"id": "DOT-25", "command": "cat src/f && source \"$x\"", "expect": "reject", "known_limit": false, "group": "nested_shell"}
 {"id": "DOT-26", "command": "cat src/f && source <(echo x)", "expect": "reject", "known_limit": false, "group": "nested_shell"}
 {"id": "DOT-27", "command": "cat src/f && . --", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "FIX2-01", "command": "'.' /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-02", "command": "\".\" /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-03", "command": "\\. /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-04", "command": "''. /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-05", "command": "\"\".\"\" /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-06", "command": "'source' /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-07", "command": "so''urce /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-08", "command": "'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-09", "command": "\"bash\" -c \"echo /usr/lib&&/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-10", "command": "\\sh -c \"PATH=/usr/bin:/outside/bin evil\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-11", "command": "/bin/'sh' -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-12", "command": "'eval' \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-13", "command": "'sh' <<'EOF'\necho /usr/lib;/outside/bin\nEOF", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-14", "command": "shopt -s expand_aliases\nalias x=.\nx /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-15", "command": "shopt -s expand_aliases\nalias x=sh\nx -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-16", "command": "alias x=sh\nx -c \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-17", "command": ". 　; echo /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-18", "command": "source  ; echo /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-19", "command": "found $HOME /usr/lib:/outside/secret can't", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-20", "command": "echo ${X#a{b} /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-21", "command": "echo \"${X:-'}\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-22", "command": "echo \"$(case x in x) echo \"'\" ;; esac)\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-23", "command": "echo \"${X:-'}\" /usr/lib:/outside/secret \"${Y:-'}\"", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-24", "command": "echo `echo \\\\'` /usr/lib:/outside/secret `echo \\\\'`", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-25", "command": "echo `unclosed", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-26", "command": ". /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-27", "command": "source /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-28", "command": "alias x=.\nx /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-29", "command": "builtin -- . /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-30", "command": "time -p . /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-31", "command": "case x in x) . /tmp/x /usr/lib:/outside/secret ;; esac", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-32", "command": "2>/dev/null . /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-33", "command": "f() { . /tmp/x /usr/lib:/outside/secret; }; f", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-34", "command": "coproc . /tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-35", "command": "echo $HOME ../../../secret", "expect": "reject", "known_limit": false, "group": "fix2"}
+{"id": "FIX2-36", "command": "echo $HOME ../out-/secret", "expect": "reject", "known_limit": false, "group": "fix2"}

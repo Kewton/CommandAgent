@@ -905,10 +905,17 @@ pub fn path_confinement_rejection(
         let mut rejection =
             path_reference_rejection(&word, &root, Some(read_guard::UNVERIFIABLE_REASON));
         if read.case_c {
-            rejection.message.push_str("; ");
-            rejection
+            let suffix = format!(
+                "; use workspace-relative path `{}`; {}",
+                rejection.nearest_relative, rejection.guidance
+            );
+            let prefix = rejection
                 .message
-                .push_str(expansion_abs_path::CASE_C_GUIDANCE);
+                .strip_suffix(&suffix)
+                .unwrap_or(&rejection.message)
+                .to_string();
+            rejection.message = format!("{prefix}; {}", expansion_abs_path::CASE_C_GUIDANCE);
+            rejection.guidance = expansion_abs_path::CASE_C_GUIDANCE.to_string();
         }
         return Some(rejection);
     }
@@ -2110,12 +2117,26 @@ mod tests {
             "found $HOME /usr/lib:/outside/secret",
             "found $HOME /outside/secret",
             "found `x` /outside/secret",
+            "found $HOME /usr/lib:/outside/secret can't",
+            "echo ${X#a{b} /usr/lib:/outside/secret",
+            "echo \"${X:-'}\" /usr/lib:/outside/secret",
+            r#"echo "$(case x in x) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(printf "'")" /usr/lib:/outside/secret"#,
+            r#"echo "${X:-"'"}" /usr/lib:/outside/secret"#,
+            "echo $# /usr/lib:/outside/secret",
+            "echo $- /usr/lib:/outside/secret",
+            "echo \"${X:-'}\" /usr/lib:/outside/secret \"${Y:-'}\"",
+            r#"echo `echo \\'` /usr/lib:/outside/secret `echo \\'`"#,
         ] {
             assert!(
                 line_references_outside_workspace(line, &root),
                 "{line} must be marked"
             );
         }
+        assert!(
+            !line_references_outside_workspace("echo `unclosed", &root),
+            "an unclosed backtick without a slash is not an outside path reference"
+        );
         assert!(
             !line_references_outside_workspace("can't open /tmp/a: No such file", &root),
             "an unreadable output line must keep the existing decision"
