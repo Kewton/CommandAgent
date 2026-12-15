@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Docs and contributor tooling: `SECURITY.md` records the remaining documented limits carried over from #697 (downgrade event availability on file-descriptor exhaustion, macOS after-startup backend failure, Linux mid-run read-allow expansion, conservative `CDPATH` handling, provider keep-alive loss, narrower lexical cargo-credential matching, cargo credentials outside the credential files, Linux cargo-home entries created during a command, and recomputed cache refusal notes), and the PTY test commands use `COMMANDAGENT_PTY_TESTS`. (#1037)
 - Tests and docs: the #696 decision not to add a macOS `file-write*`/`file-write-unlink` deny for workspace credentials is recorded in `SECURITY.md`, and a Bash guard regression test pins that `mv .env x`, `cp .env x`, and `ln -s .env x` are refused before execution while copying `.env.example` stays allowed. (#696)
 - Tests: the #1047 sandbox-state detector now enforces by default (`ENFORCE`
   true), so an unguarded lib test that reads the process-wide sandbox state
