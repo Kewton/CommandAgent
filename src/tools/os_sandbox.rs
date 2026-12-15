@@ -313,7 +313,9 @@ static READ_ALLOW_LIMIT_OVERRIDE: std::sync::atomic::AtomicUsize =
 #[cfg(target_os = "linux")]
 pub(crate) fn read_allow_limit() -> usize {
     #[cfg(test)]
-    test_guard::assert_owned("os_sandbox::read_allow_limit");
+    if test_guard::defer_owned_violation("os_sandbox::read_allow_limit") {
+        return landlock::MAX_READ_ALLOW_RULES;
+    }
     match READ_ALLOW_LIMIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         0 => landlock::MAX_READ_ALLOW_RULES,
         limit => limit,
@@ -991,7 +993,10 @@ pub fn status() -> Option<SandboxStatus> {
     test_guard::assert_owned("os_sandbox::status");
     let installed = INSTALLED.lock().expect("sandbox state");
     #[cfg(test)]
-    let installed = test_guard::recheck_owned_after_lock("os_sandbox::status", installed);
+    let installed = test_guard::defer_violation_until_unlock(test_guard::recheck_owned_after_lock(
+        "os_sandbox::status",
+        installed,
+    ));
     installed.as_ref().map(|installed| {
         let read = read_isolation(installed.policy.as_ref());
         let offline = installed

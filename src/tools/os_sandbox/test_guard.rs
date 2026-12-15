@@ -21,6 +21,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,6 +41,14 @@ thread_local! {
     /// Test-only pause point after a valid ownership check, for ordering a
     /// lock recheck test without sleeping.
     static AFTER_ASSERT_OWNED: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    /// Test-only pause point after a valid lock recheck, while the lock is held.
+    static AFTER_RECHECK_OWNED: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    /// Test-only pause point after ownership is cleared on unregister.
+    static AFTER_UNREGISTER_OWNED: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    /// Non-zero while a lock guard is deferring detector panics until unlock.
+    static DEFERRED_VIOLATION_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// The first violation deferred until the surrounding lock is released.
+    static DEFERRED_VIOLATION: RefCell<Option<Violation>> = const { RefCell::new(None) };
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -76,6 +85,7 @@ pub(super) fn recheck_owned_after_lock<'a, T>(
     guard: std::sync::MutexGuard<'a, T>,
 ) -> std::sync::MutexGuard<'a, T> {
     let Some(violation) = violation(entry) else {
+        run_after_recheck_owned_hook();
         return guard;
     };
     if ENFORCE {
@@ -85,6 +95,74 @@ pub(super) fn recheck_owned_after_lock<'a, T>(
     }
     record(&violation);
     guard
+}
+
+/// Wrap a lock guard so a deferred `read_allow_limit` violation panics only
+/// after the guard is dropped, keeping the state mutex unpoisoned.
+pub(super) struct DeferredViolationGuard<'a, T> {
+    guard: Option<std::sync::MutexGuard<'a, T>>,
+}
+
+impl<T> Deref for DeferredViolationGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("guard until drop")
+    }
+}
+
+impl<T> DerefMut for DeferredViolationGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("guard until drop")
+    }
+}
+
+impl<T> Drop for DeferredViolationGuard<'_, T> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        DEFERRED_VIOLATION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        let pending = DEFERRED_VIOLATION.with(|slot| slot.borrow_mut().take());
+        if let Some(violation) = pending
+            && ENFORCE
+            && !std::thread::panicking()
+        {
+            panic!("{}", message(&violation));
+        }
+    }
+}
+
+pub(super) fn defer_violation_until_unlock<'a, T>(
+    guard: std::sync::MutexGuard<'a, T>,
+) -> DeferredViolationGuard<'a, T> {
+    DEFERRED_VIOLATION_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    DeferredViolationGuard { guard: Some(guard) }
+}
+
+/// Record a violation and, inside a deferred lock scope, postpone its panic
+/// until the guard is dropped. Returns true when the caller should use the
+/// safe default value instead of the shared state.
+#[cfg(target_os = "linux")]
+pub(super) fn defer_owned_violation(entry: &'static str) -> bool {
+    let Some(violation) = violation(entry) else {
+        return false;
+    };
+    record(&violation);
+    if DEFERRED_VIOLATION_DEPTH.with(Cell::get) > 0 {
+        if ENFORCE {
+            DEFERRED_VIOLATION.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(violation);
+                }
+            });
+            return true;
+        }
+        return false;
+    }
+    if ENFORCE {
+        panic!("{}", message(&violation));
+    }
+    false
 }
 
 /// A runtime-true predicate for the cfg(test) checked-lock path that replaces
@@ -119,6 +197,57 @@ fn run_after_assert_owned_hook() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// Run `f` with `hook` called once after this thread's next valid lock
+/// recheck, while that lock is still held.
+#[cfg(target_os = "linux")]
+pub(super) fn with_after_recheck_owned_hook<R>(
+    hook: impl FnOnce() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_RECHECK_OWNED.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    AFTER_RECHECK_OWNED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let restore = Restore;
+    let value = f();
+    drop(restore);
+    value
+}
+
+fn run_after_recheck_owned_hook() {
+    let hook = AFTER_RECHECK_OWNED.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run `f` with `hook` called once after this thread's next ownership
+/// unregister (the first step of a guard drop).
+#[cfg(target_os = "linux")]
+pub(super) fn with_after_unregister_owned_hook<R>(
+    hook: impl FnOnce() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AFTER_UNREGISTER_OWNED.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    AFTER_UNREGISTER_OWNED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let restore = Restore;
+    let value = f();
+    drop(restore);
+    value
 }
 
 /// The violation for `entry` on this thread, or `None` when this thread owns
@@ -168,6 +297,10 @@ pub(super) fn unregister_owned() {
     *OWNER_THREAD
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let hook = AFTER_UNREGISTER_OWNED.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// A same-thread second `acquire` would deadlock on the shared lock. Detect it
@@ -342,6 +475,50 @@ mod tests {
 
         drop(outer_scope);
         assert_eq!(current_path(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_held_read_allow_limit_violation_panics_after_unlock_without_poisoning() {
+        use crate::tools::os_sandbox::{
+            INSTALLED, SandboxTestState, adopt_test_sandbox_generation,
+            current_test_sandbox_generation, status,
+        };
+
+        let state = SandboxTestState::acquire();
+        let generation = current_test_sandbox_generation();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            adopt_test_sandbox_generation(generation);
+            super::with_after_recheck_owned_hook(
+                move || {
+                    locked_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                },
+                || std::panic::catch_unwind(status),
+            )
+        });
+        locked_rx
+            .recv()
+            .expect("worker holds INSTALLED after the recheck");
+        super::with_after_unregister_owned_hook(
+            move || {
+                go_tx.send(()).expect("release the worker");
+            },
+            move || drop(state),
+        );
+        let caught = worker.join().expect("worker");
+        assert!(
+            caught.is_err(),
+            "the read-allow-limit violation must still panic the test"
+        );
+        assert!(
+            !INSTALLED.is_poisoned(),
+            "the INSTALLED mutex must not be poisoned by the deferred panic"
+        );
+        crate::tools::os_sandbox::reset_for_test();
+        let _after = SandboxTestState::acquire();
     }
 
     #[cfg(target_os = "linux")]
