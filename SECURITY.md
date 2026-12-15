@@ -451,33 +451,47 @@ rest of the security model.
   command runs with the whole home closed (stricter than the run-start record),
   and no new `bash_sandbox_status` event is emitted to correct the earlier
   reason.
-- The lexical working-directory guard treats a bare word naming `CDPATH` as a
-  variable reference even when it is only an argument to a display command, and
-  marks working-directory resolution undecidable. A command that also changes
-  the working directory is refused rather than exempting display arguments. The
-  spawned shell removes inherited `CDPATH`, but the lexical guard keeps this
+- The lexical working-directory guard treats any word naming `CDPATH` as a
+  variable reference, even when it is only an argument to a display command,
+  and marks working-directory resolution undecidable regardless of whether the
+  command contains a working-directory change. With that mark, relative write
+  targets and relative read candidates that carry a directory separator are
+  refused; the `/`-less relative-word check is the part that additionally
+  requires a working-directory change or glob destination. The spawned shell
+  removes `CDPATH` from its environment, but the lexical guard keeps this
   conservative behaviour.
-- Provider connections are not reused. Each provider call builds its own HTTP
-  runtime and client and pools no idle connection, so OpenAI and Gemini
-  re-establish TCP and TLS on each call. This was not measured against real
-  providers; revisit it if the delay is material.
+- Provider HTTP connections are not reused. Every provider call runs on a fresh
+  Tokio runtime (`HttpCall::new`). The OpenAI, Gemini, Ollama, and LM Studio
+  (openai-compatible) clients are built once and reused through `boxed_clone`,
+  but each is built with idle connection pooling disabled
+  (`pool_max_idle_per_host(0)`), as is the wallet's no-redirect client.
+  SystemOne builds a fresh client inside each call, and a single-shot review
+  clone replaces its client for that call. A request therefore opens a new TCP
+  connection (and TLS for HTTPS endpoints) instead of reusing a keep-alive
+  connection. Real-provider latency was not measured; revisit if the delay is
+  material.
 - The lexical cargo-credential rule is narrower than the OS read layer. It
   matches only a literal `.cargo` component immediately followed by
   `credentials.toml` or `credentials`. A credential reached through an
   environment-expanded cargo home, an absolute cargo home whose directory is
-  not named `.cargo`, or a bare credential filename read after a
-  working-directory change passes the lexical layer and is denied only by the
-  OS read layer, which covers the two credential files under the home's
-  `.cargo` and under an absolute `CARGO_HOME`.
+  not named `.cargo`, or a bare credential filename read after changing into
+  that cargo home's directory passes the lexical layer. When an OS sandbox
+  backend is applied, the OS read layer still denies the two credential files
+  under the home's `.cargo` and under an absolute `CARGO_HOME` inherited from
+  the parent environment; without an applied backend the lexical layer is the
+  only layer. A workspace `.cargo` is not covered by the Linux OS read layer at
+  all (see the read-confinement section above).
 - Cargo credentials outside those files are not covered. A registry token kept
   in the registry section of Cargo's `config.toml`, and the output of a
   configured credential-process helper, are outside the #695 scope and are not
   part of the cargo credential deny list.
-- Linux expands the home's `.cargo` directory into per-entry read rules because
-  it contains denied credential files. An entry created directly under `.cargo`
-  after a command's ruleset is built is not readable in that command. A confined
-  child cannot write there, so this safe-side difference matters only when an
-  outside process creates the entry during the command.
+- Linux expands a cargo directory that contains the denied credential files
+  into per-entry read rules: the home's `.cargo` directory and an absolute
+  `CARGO_HOME` inherited from the parent environment. An entry created directly
+  in either directory after a command's ruleset is built is not readable in
+  that command. A confined child cannot write there, so this safe-side
+  difference matters only when an outside process creates the entry during the
+  command.
 - Cache refusal notes are recomputed. Write grants are fixed at install time,
   but building the status reason resolves the caches again. If the filesystem
   changes after install, the reported reason can disagree with the actual grant;
