@@ -114,6 +114,10 @@ struct Analyzer<'a> {
     frames: Vec<Frame>,
     word: String,
     has_word: bool,
+    deferred_word: String,
+    has_deferred: bool,
+    defer_boundary: bool,
+    recorded_words: Vec<String>,
     brace_stack: Vec<(usize, usize)>,
     commas: usize,
     dotdots: usize,
@@ -130,6 +134,10 @@ impl<'a> Analyzer<'a> {
             frames: vec![Frame::Normal],
             word: String::new(),
             has_word: false,
+            deferred_word: String::new(),
+            has_deferred: false,
+            defer_boundary: false,
+            recorded_words: Vec::new(),
             brace_stack: Vec::new(),
             commas: 0,
             dotdots: 0,
@@ -142,7 +150,7 @@ impl<'a> Analyzer<'a> {
             let (position, ch) = self.chars[self.index];
             match frame {
                 Frame::Normal => self.scan_normal(position, ch),
-                Frame::Single => self.scan_single(ch),
+                Frame::Single => self.scan_single(position, ch),
                 Frame::Double => self.scan_double(position, ch),
                 Frame::AnsiC => self.scan_ansi_c(position, ch),
                 Frame::ParamExp { in_double } => self.scan_param_exp(position, ch, in_double),
@@ -151,6 +159,7 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.flush_word(self.line.len());
+        self.apply_sequence_rules();
         if self.frames.len() != 1 || !matches!(self.frames.last(), Some(Frame::Normal)) {
             self.expansion.unreadable = true;
         }
@@ -174,12 +183,48 @@ impl<'a> Analyzer<'a> {
         self.has_word = false;
     }
 
+    fn push_frame(&mut self, position: usize, frame: Frame) {
+        let quote_frame = is_quote_frame(&frame);
+        if quote_frame {
+            self.has_word = true;
+        }
+        self.defer_boundary = quote_frame;
+        self.flush_word(position);
+        self.clear_word();
+        self.defer_boundary = false;
+        self.frames.push(frame);
+    }
+
+    fn pop_frame(&mut self, position: usize) {
+        self.defer_boundary = self.frames.last().is_some_and(is_quote_frame);
+        self.flush_word(position);
+        self.clear_word();
+        self.defer_boundary = false;
+        self.frames.pop();
+    }
+
     fn flush_word(&mut self, end: usize) {
-        if !self.has_word {
+        if self.defer_boundary {
+            if self.has_word || self.has_deferred {
+                if self.has_word {
+                    let part = std::mem::take(&mut self.word);
+                    self.deferred_word.push_str(&part);
+                    self.has_word = false;
+                }
+                self.has_deferred = true;
+            }
             return;
         }
-        let word = std::mem::take(&mut self.word);
-        self.has_word = false;
+        if !self.has_word && !self.has_deferred {
+            return;
+        }
+        let mut word = std::mem::take(&mut self.deferred_word);
+        self.has_deferred = false;
+        if self.has_word {
+            word.push_str(&self.word);
+            self.word.clear();
+            self.has_word = false;
+        }
         self.record_word(&word, end);
     }
 
@@ -187,6 +232,7 @@ impl<'a> Analyzer<'a> {
         if matches!(self.frames.last(), Some(Frame::CommandSub(_))) && word == "case" {
             self.expansion.unreadable = true;
         }
+        self.recorded_words.push(word.to_string());
         let basename = word.rsplit('/').next().unwrap_or(word);
         if is_nested_shell_basename(basename) {
             self.expansion.nested_shell = true;
@@ -194,10 +240,13 @@ impl<'a> Analyzer<'a> {
         if (word == "." || word == "source") && has_shell_argument(self.line, end) {
             self.expansion.nested_shell = true;
         }
-        if basename == "alias" {
+        if word_matches_any_identifier(word, &UNCONDITIONAL_BUILTINS) {
             self.expansion.nested_shell = true;
         }
-        if word == "expand_aliases" || word.starts_with("BASH_ALIASES") {
+        if word_contains_long_name(word) {
+            self.expansion.nested_shell = true;
+        }
+        if word_matches_any_identifier(word, &SHORT_NAMES) {
             self.expansion.nested_shell = true;
         }
         if let Some((name, value)) = word.split_once('=')
@@ -208,9 +257,25 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn scan_single(&mut self, ch: char) {
+    fn apply_sequence_rules(&mut self) {
+        let words = &self.recorded_words;
+        let has_builtin = |name: &str| words.iter().any(|word| word_matches_identifier(word, name));
+        let has_option = |opt: char| words.iter().any(|word| short_option_contains(word, opt));
+        let has_posix = words
+            .iter()
+            .any(|word| word_matches_identifier(word, "posix"));
+        let conditional = (has_builtin("printf") && has_option('v'))
+            || (has_builtin("export") && has_option('f'))
+            || (has_builtin("set") && (has_option('o') || has_posix))
+            || (has_posix && has_option('o') && (has_builtin("set") || has_builtin("shopt")));
+        if conditional {
+            self.expansion.nested_shell = true;
+        }
+    }
+
+    fn scan_single(&mut self, position: usize, ch: char) {
         if ch == '\'' {
-            self.frames.pop();
+            self.pop_frame(position);
         } else {
             self.push_word_char(ch);
         }
@@ -236,7 +301,7 @@ impl<'a> Analyzer<'a> {
                 }
             }
             '"' => {
-                self.frames.pop();
+                self.pop_frame(position);
                 self.index += 1;
             }
             '$' => {
@@ -245,13 +310,11 @@ impl<'a> Analyzer<'a> {
                 }
                 match self.next_char() {
                     Some('(') => {
-                        self.clear_word();
-                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
+                        self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
-                        self.clear_word();
-                        self.frames.push(Frame::ParamExp { in_double: true });
+                        self.push_frame(position, Frame::ParamExp { in_double: true });
                         self.index += 2;
                     }
                     _ => {
@@ -262,8 +325,7 @@ impl<'a> Analyzer<'a> {
             }
             '`' => {
                 self.expansion.backtick = true;
-                self.clear_word();
-                self.frames.push(Frame::Backtick);
+                self.push_frame(position, Frame::Backtick);
                 self.index += 1;
             }
             '/' => {
@@ -294,7 +356,7 @@ impl<'a> Analyzer<'a> {
                 self.index += 1 + advance;
             }
             '\'' => {
-                self.frames.pop();
+                self.pop_frame(position);
                 self.index += 1;
             }
             '/' => {
@@ -312,8 +374,7 @@ impl<'a> Analyzer<'a> {
     fn scan_param_exp(&mut self, position: usize, ch: char, in_double: bool) {
         match ch {
             '}' => {
-                self.frames.pop();
-                self.clear_word();
+                self.pop_frame(position);
                 self.index += 1;
             }
             '\\' => {
@@ -333,19 +394,19 @@ impl<'a> Analyzer<'a> {
                 }
                 match self.next_char() {
                     Some('(') => {
-                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
+                        self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
-                        self.frames.push(Frame::ParamExp { in_double });
+                        self.push_frame(position, Frame::ParamExp { in_double });
                         self.index += 2;
                     }
                     Some('\'') if !in_double => {
-                        self.frames.push(Frame::AnsiC);
+                        self.push_frame(position, Frame::AnsiC);
                         self.index += 2;
                     }
                     Some('"') => {
-                        self.frames.push(Frame::Double);
+                        self.push_frame(position, Frame::Double);
                         self.index += 2;
                     }
                     _ => self.index += 1,
@@ -355,16 +416,16 @@ impl<'a> Analyzer<'a> {
                 self.index += 1;
             }
             '\'' => {
-                self.frames.push(Frame::Single);
+                self.push_frame(position, Frame::Single);
                 self.index += 1;
             }
             '"' => {
-                self.frames.push(Frame::Double);
+                self.push_frame(position, Frame::Double);
                 self.index += 1;
             }
             '`' => {
                 self.expansion.backtick = true;
-                self.frames.push(Frame::Backtick);
+                self.push_frame(position, Frame::Backtick);
                 self.index += 1;
             }
             '/' => {
@@ -396,19 +457,16 @@ impl<'a> Analyzer<'a> {
                 self.index += 2;
             }
             '\'' => {
-                self.has_word = true;
-                self.frames.push(Frame::Single);
+                self.push_frame(position, Frame::Single);
                 self.index += 1;
             }
             '"' => {
-                self.has_word = true;
-                self.frames.push(Frame::Double);
+                self.push_frame(position, Frame::Double);
                 self.index += 1;
             }
             '`' => {
                 self.expansion.backtick = true;
-                self.clear_word();
-                self.frames.push(Frame::Backtick);
+                self.push_frame(position, Frame::Backtick);
                 self.index += 1;
             }
             '$' => {
@@ -417,18 +475,15 @@ impl<'a> Analyzer<'a> {
                 }
                 match self.next_char() {
                     Some('(') => {
-                        self.flush_word(position);
-                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
+                        self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
-                        self.flush_word(position);
-                        self.frames.push(Frame::ParamExp { in_double: false });
+                        self.push_frame(position, Frame::ParamExp { in_double: false });
                         self.index += 2;
                     }
                     Some('\'') => {
-                        self.has_word = true;
-                        self.frames.push(Frame::AnsiC);
+                        self.push_frame(position, Frame::AnsiC);
                         self.index += 2;
                     }
                     _ => {
@@ -454,7 +509,7 @@ impl<'a> Analyzer<'a> {
             }
             ')' => {
                 self.flush_word(position);
-                self.close_command_sub_paren();
+                self.close_command_sub_paren(position);
             }
             '<' | '>' => {
                 self.mark_redirection_expansion(ch);
@@ -504,7 +559,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn close_command_sub_paren(&mut self) {
+    fn close_command_sub_paren(&mut self, position: usize) {
         if let Some(Frame::CommandSub(state)) = self.frames.last_mut()
             && state.paren_depth > 0
         {
@@ -513,9 +568,8 @@ impl<'a> Analyzer<'a> {
             return;
         }
         if matches!(self.frames.last(), Some(Frame::CommandSub(_))) {
-            self.frames.pop();
+            self.pop_frame(position);
         }
-        self.clear_word();
         self.index += 1;
     }
 
@@ -536,8 +590,7 @@ impl<'a> Analyzer<'a> {
                 self.index += 2;
             }
             '`' => {
-                self.frames.pop();
-                self.clear_word();
+                self.pop_frame(position);
                 self.index += 1;
             }
             '\'' | '"' => {
@@ -551,11 +604,11 @@ impl<'a> Analyzer<'a> {
                 }
                 match self.next_char() {
                     Some('(') => {
-                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
+                        self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
-                        self.frames.push(Frame::ParamExp { in_double: false });
+                        self.push_frame(position, Frame::ParamExp { in_double: false });
                         self.index += 2;
                     }
                     _ => self.index += 1,
@@ -603,39 +656,33 @@ impl<'a> Analyzer<'a> {
                 self.index += 2;
             }
             '\'' => {
-                self.has_word = true;
-                self.frames.push(Frame::Single);
+                self.push_frame(position, Frame::Single);
                 self.index += 1;
             }
             '"' => {
-                self.has_word = true;
-                self.frames.push(Frame::Double);
+                self.push_frame(position, Frame::Double);
                 self.index += 1;
             }
             '`' => {
                 self.expansion.backtick = true;
-                self.flush_word(position);
-                self.clear_word();
-                self.frames.push(Frame::Backtick);
+                self.push_frame(position, Frame::Backtick);
                 self.index += 1;
             }
             '$' => {
                 if !dollar_excluded(&self.chars, self.index) {
                     self.expansion.dollar = true;
                 }
-                self.flush_word(position);
                 match self.next_char() {
                     Some('(') => {
-                        self.frames.push(Frame::CommandSub(CommandSubState::new()));
+                        self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
                         self.index += 2;
                     }
                     Some('{') => {
-                        self.frames.push(Frame::ParamExp { in_double: false });
+                        self.push_frame(position, Frame::ParamExp { in_double: false });
                         self.index += 2;
                     }
                     Some('\'') => {
-                        self.has_word = true;
-                        self.frames.push(Frame::AnsiC);
+                        self.push_frame(position, Frame::AnsiC);
                         self.index += 2;
                     }
                     _ => {
@@ -711,6 +758,92 @@ impl<'a> Analyzer<'a> {
             self.expansion.nested_shell = true;
         }
     }
+}
+
+const LONG_NAMES: [&str; 5] = [
+    "BASH_ALIASES",
+    "BASH_CMDS",
+    "BASH_ENV",
+    "PROMPT_COMMAND",
+    "expand_aliases",
+];
+
+const SHORT_NAMES: [&str; 1] = ["ENV"];
+
+const UNCONDITIONAL_BUILTINS: [&str; 17] = [
+    "eval",
+    "trap",
+    "exec",
+    "coproc",
+    "command",
+    "builtin",
+    "enable",
+    "alias",
+    "unalias",
+    "shopt",
+    "mapfile",
+    "readarray",
+    "read",
+    "declare",
+    "typeset",
+    "local",
+    "readonly",
+];
+
+fn is_quote_frame(frame: &Frame) -> bool {
+    matches!(frame, Frame::Single | Frame::Double | Frame::AnsiC)
+}
+
+fn add_identifier_candidate<'a>(out: &mut Vec<&'a str>, value: &'a str) {
+    if value.is_empty() {
+        return;
+    }
+    out.push(value);
+    for part in value.split(['[', ']', ',', ':', ';', '/']) {
+        if !part.is_empty() && part != value {
+            out.push(part);
+        }
+    }
+}
+
+fn identifier_candidates(word: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for side in word.split('=') {
+        add_identifier_candidate(&mut out, side);
+        let first = first_blank_word(side);
+        if first != side {
+            add_identifier_candidate(&mut out, first);
+        }
+    }
+    add_identifier_candidate(&mut out, word);
+    out
+}
+
+fn word_matches_identifier(word: &str, target: &str) -> bool {
+    identifier_candidates(word).contains(&target)
+}
+
+fn word_matches_any_identifier(word: &str, targets: &[&str]) -> bool {
+    let candidates = identifier_candidates(word);
+    candidates
+        .iter()
+        .any(|candidate| targets.contains(candidate))
+}
+
+fn word_contains_long_name(word: &str) -> bool {
+    LONG_NAMES.iter().any(|name| word.contains(name))
+}
+
+fn short_option_contains(word: &str, option: char) -> bool {
+    let mut chars = word.chars();
+    let Some(sign) = chars.next() else {
+        return false;
+    };
+    if sign != '-' && sign != '+' {
+        return false;
+    }
+    let rest = &word[sign.len_utf8()..];
+    !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_alphabetic()) && rest.contains(option)
 }
 
 fn is_bash_break(ch: char) -> bool {
@@ -938,6 +1071,83 @@ mod tests {
         assert!(output_line_refused(
             "found $HOME /usr/lib:/outside/secret can't"
         ));
+    }
+
+    #[test]
+    fn fix4_frame_boundary_init_and_typed_word_rules() {
+        for line in [
+            r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret \'"#,
+            r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret "${Y:-"a"$(case x in x) echo } "'" ;; esac)}""#,
+            r#"echo ${X:-'a'$(case x in x) echo } "'" ;; esac)} /usr/lib:/outside/secret"#,
+            r#"echo "${X:-'a'$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret"#,
+            r#"echo ${X:-$'a'$(case x in x) echo } "'" ;; esac)} /usr/lib:/outside/secret"#,
+            r#"echo "${X:-$'a'$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret"#,
+            r#"echo `echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}"` /usr/lib:/outside/secret"#,
+            r#"echo `echo "${X:-'a'$(case x in x) echo } "'" ;; esac)}"` /usr/lib:/outside/secret"#,
+            r#"echo `echo "${X:-$'a'$(case x in x) echo } "'" ;; esac)}"` /usr/lib:/outside/secret"#,
+            r#"echo `echo "$(case x in x) echo } "'" ;; esac)"` /usr/lib:/outside/secret"#,
+            r#"echo `echo "${X:-"a"}"` /usr/lib:/outside/secret"#,
+        ] {
+            assert!(input_command_refused(Some(line)), "{line}");
+            assert!(output_line_refused(line), "{line}");
+        }
+        for line in [
+            "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' 'sh -c'\nx \"echo /usr/lib;/outside/bin\"",
+            "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' '. /tmp/x'\nx \"echo /usr/lib;/outside/bin\"",
+            "trap \"echo /usr/lib;/outside/bin\" EXIT",
+            "export -f f /usr/lib:/outside/secret",
+            "read x /usr/lib:/outside/secret",
+            "mapfile -t a /usr/lib:/outside/secret",
+            "command -v x /usr/lib:/outside/secret",
+            "builtin cd /usr/lib:/outside/secret",
+            "exec /usr/lib:/outside/secret",
+            "enable x /usr/lib:/outside/secret",
+            "unalias x /usr/lib:/outside/secret",
+            "readonly x=/usr/lib:/outside/secret",
+            "local x=/usr/lib:/outside/secret",
+            "echo BASH_CMDS /usr/lib:/outside/secret",
+            "BASH_ENV=/tmp/x /usr/lib:/outside/secret",
+            "ENV=/tmp/x /usr/lib:/outside/secret",
+            "PROMPT_COMMAND=echo /usr/lib:/outside/secret",
+            "echo r=BASH_ALIASES /usr/lib:/outside/secret",
+            "echo PATH=/tmp:BASH_ENV /usr/lib:/outside/secret",
+            "printf -v 'r[x]' 'sh -c' /usr/lib:/outside/secret",
+            "printf -v x=y /usr/lib:/outside/secret",
+            "export -f f /usr/lib:/outside/secret",
+            "set -o posix\nx /usr/lib:/outside/secret",
+            "set +o posix /usr/lib:/outside/secret",
+            "set -o pipefail /usr/lib:/outside/secret",
+            "set +o nounset /usr/lib:/outside/secret",
+            "set -- posix /usr/lib:/outside/secret",
+            "shopt -o posix /usr/lib:/outside/secret",
+            "echo x=ENV /usr/lib:/outside/secret",
+            "echo PATH=/tmp:ENV /usr/lib:/outside/secret",
+            "echo r=BASH_CMDS /usr/lib:/outside/secret",
+            "echo r=PROMPT_COMMAND /usr/lib:/outside/secret",
+            "echo x/read /usr/lib:/outside/secret",
+            "trap \". /tmp/x\" EXIT /usr/lib:/outside/secret",
+            "eval /usr/lib:/outside/secret",
+            "coproc x /usr/lib:/outside/secret",
+            "shopt -s extglob /usr/lib:/outside/secret",
+            "readarray a /usr/lib:/outside/secret",
+            "declare x=/usr/lib:/outside/secret",
+            "typeset x=/usr/lib:/outside/secret",
+            "alias x=sh /usr/lib:/outside/secret",
+        ] {
+            assert!(input_command_refused(Some(line)), "{line}");
+        }
+        for line in [
+            "cat src/read_guard.rs",
+            "cat src/trap.rs",
+            "cat commands/x.md",
+            "cat src/readarray.txt",
+            "printf '%s' x /usr/lib:/outside/secret",
+            "set -e x /usr/lib:/outside/secret",
+            "export FOO=bar /usr/lib:/outside/secret",
+            "echo posix /usr/lib:/outside/secret",
+        ] {
+            assert!(!input_command_refused(Some(line)), "{line}");
+        }
     }
 
     #[test]

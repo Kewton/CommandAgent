@@ -2131,6 +2131,8 @@ mod tests {
             r#"echo "$(case x in x) echo esac ;; y) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
             r#"echo "$(case x in 'esac') echo "'" ;; esac)" /usr/lib:/outside/secret"#,
             r#"echo "$(function f { case x in x) echo "'" ;; esac; }; f)" /usr/lib:/outside/secret"#,
+            r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret \'"#,
+            r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret "${Y:-"a"$(case x in x) echo } "'" ;; esac)}""#,
         ] {
             assert!(
                 line_references_outside_workspace(line, &root),

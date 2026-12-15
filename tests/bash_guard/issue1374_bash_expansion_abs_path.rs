@@ -302,6 +302,74 @@ fn command_position_redirect_and_scanner_regressions_stay_rejected() {
 }
 
 #[test]
+fn fix4_frame_boundary_and_typed_word_regressions_stay_rejected() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret \'"#,
+        r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret "${Y:-"a"$(case x in x) echo } "'" ;; esac)}""#,
+        r#"echo `echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}"` /usr/lib:/outside/secret"#,
+        r#"echo `echo "${X:-'a'$(case x in x) echo } "'" ;; esac)}"` /usr/lib:/outside/secret"#,
+        r#"echo `echo "${X:-$'a'$(case x in x) echo } "'" ;; esac)}"` /usr/lib:/outside/secret"#,
+        "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' 'sh -c'\nx \"echo /usr/lib;/outside/bin\"",
+        "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' '. /tmp/x'\nx \"echo /usr/lib;/outside/bin\"",
+        "trap \"echo /usr/lib;/outside/bin\" EXIT",
+        "trap '. /tmp/x /usr/lib:/outside/secret' EXIT",
+        "export -f f /usr/lib:/outside/secret",
+        "read x /usr/lib:/outside/secret",
+        "mapfile -t a /usr/lib:/outside/secret",
+        "command -v x /usr/lib:/outside/secret",
+        "builtin cd /usr/lib:/outside/secret",
+        "exec /usr/lib:/outside/secret",
+        "enable x /usr/lib:/outside/secret",
+        "unalias x /usr/lib:/outside/secret",
+        "readonly x=/usr/lib:/outside/secret",
+        "local x=/usr/lib:/outside/secret",
+        "echo BASH_CMDS /usr/lib:/outside/secret",
+        "BASH_ENV=/tmp/x /usr/lib:/outside/secret",
+        "ENV=/tmp/x /usr/lib:/outside/secret",
+        "PROMPT_COMMAND=echo /usr/lib:/outside/secret",
+        "echo x=ENV /usr/lib:/outside/secret",
+        "echo PATH=/tmp:ENV /usr/lib:/outside/secret",
+        "echo x/read /usr/lib:/outside/secret",
+        "shopt -o posix /usr/lib:/outside/secret",
+        "set +o posix /usr/lib:/outside/secret",
+        "set -o pipefail /usr/lib:/outside/secret",
+        "set +o nounset /usr/lib:/outside/secret",
+        "set -- posix /usr/lib:/outside/secret",
+        "echo r=BASH_CMDS /usr/lib:/outside/secret",
+        "echo r=PROMPT_COMMAND /usr/lib:/outside/secret",
+        "printf -v x=y /usr/lib:/outside/secret",
+        "eval /usr/lib:/outside/secret",
+        "coproc x /usr/lib:/outside/secret",
+        "shopt -s extglob /usr/lib:/outside/secret",
+        "readarray a /usr/lib:/outside/secret",
+        "declare x=/usr/lib:/outside/secret",
+        "typeset x=/usr/lib:/outside/secret",
+        "alias x=sh /usr/lib:/outside/secret",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected reject for fix4 regression: {command:?}"
+        );
+    }
+    for accepted in [
+        "cat src/read_guard.rs",
+        "cat src/trap.rs",
+        "cat commands/x.md",
+        "printf '%s' x /usr/lib:/outside/secret",
+        "set -e x /usr/lib:/outside/secret",
+        "export FOO=bar /usr/lib:/outside/secret",
+        "echo posix /usr/lib:/outside/secret",
+    ] {
+        assert!(
+            path_confinement_rejection(accepted, root).is_none(),
+            "expected no builtin substring match: {accepted:?}"
+        );
+    }
+}
+
+#[test]
 fn common_forms_stay_allowed_without_command_position_exception() {
     let fixture = fixture();
     let root = &fixture.root;

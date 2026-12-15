@@ -174,3 +174,58 @@
 {"id": "FIX3-23", "command": "echo \"$(case x in x) echo esac ;; y) echo \"'\" ;; esac)\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
 {"id": "FIX3-24", "command": "echo \"$(case x in 'esac') echo \"'\" ;; esac)\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
 {"id": "FIX3-25", "command": "echo \"$(function f { case x in x) echo \"'\" ;; esac; }; f)\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix3"}
+{"id": "FIX4-01", "command": "echo \"${X:-\"a\"$(case x in x) echo } \"'\" ;; esac)}\" /usr/lib:/outside/secret \\'", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-02", "command": "echo \"${X:-\"a\"$(case x in x) echo } \"'\" ;; esac)}\" /usr/lib:/outside/secret \"${Y:-\"a\"$(case x in x) echo } \"'\" ;; esac)}\"", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-03", "command": "echo ${X:-'a'$(case x in x) echo } \"'\" ;; esac)} /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-04", "command": "echo \"${X:-'a'$(case x in x) echo } \"'\" ;; esac)}\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-05", "command": "echo ${X:-$'a'$(case x in x) echo } \"'\" ;; esac)} /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-06", "command": "echo \"${X:-$'a'$(case x in x) echo } \"'\" ;; esac)}\" /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-07", "command": "echo `echo \"${X:-\"a\"$(case x in x) echo } \"'\" ;; esac)}\"` /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-08", "command": "echo `echo \"$(case x in x) echo } \"'\" ;; esac)\"` /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-09", "command": "echo `echo \"${X:-\"a\"}\"` /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-10", "command": "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' 'sh -c'\nx \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-11", "command": "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' '. /tmp/x'\nx \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-12", "command": "trap \"echo /usr/lib;/outside/bin\" EXIT", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-13", "command": "trap '. /tmp/x /usr/lib:/outside/secret' EXIT", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-14", "command": "export -f f /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-15", "command": "read x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-16", "command": "mapfile -t a /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-17", "command": "command -v x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-18", "command": "builtin cd /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-19", "command": "exec /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-20", "command": "enable x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-21", "command": "unalias x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-22", "command": "readonly x=/usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-23", "command": "local x=/usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-24", "command": "echo BASH_CMDS /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-25", "command": "BASH_ENV=/tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-26", "command": "ENV=/tmp/x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-27", "command": "PROMPT_COMMAND=echo /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-28", "command": "echo r=BASH_ALIASES /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-29", "command": "echo PATH=/tmp:BASH_ENV /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-30", "command": "printf -v 'r[x]' 'sh -c' /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-31", "command": "set -o posix\nx /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-32", "command": "trap \". /tmp/x\" EXIT /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-33", "command": "echo `echo \"${X:-$'a'$(case x in x) echo } \"'\" ;; esac)}\"` /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-34", "command": "echo `echo \"${X:-'a'$(case x in x) echo } \"'\" ;; esac)}\"` /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-35", "command": "eval /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-36", "command": "coproc x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-37", "command": "shopt -s extglob /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-38", "command": "shopt -o posix /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-39", "command": "readarray a /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-40", "command": "declare x=/usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-41", "command": "typeset x=/usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-42", "command": "alias x=sh /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-43", "command": "set +o posix /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-44", "command": "set -- posix /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-45", "command": "echo expand_aliases /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-46", "command": "echo BASH_ALIASES /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-47", "command": "echo x=ENV /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-48", "command": "echo PATH=/tmp:ENV /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-49", "command": "echo x/read /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-50", "command": "printf -v x=y /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-51", "command": "set -o pipefail /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-52", "command": "set +o nounset /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-53", "command": "echo r=BASH_CMDS /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-54", "command": "echo r=PROMPT_COMMAND /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-55", "command": "echo r=ENV /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
