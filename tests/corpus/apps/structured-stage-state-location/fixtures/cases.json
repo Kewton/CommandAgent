@@ -1,0 +1,134 @@
+{
+  "issue": "#989",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "placements": {
+    "workspace": "a disposable workspace directory",
+    "state_dir": "a disposable state directory outside the workspace unless the row names a workspace link",
+    "safe": "outside workspace, the directory a link initially leads to",
+    "elsewhere": "outside workspace, an empty directory a swapped link leads to"
+  },
+  "cases": [
+    {
+      "id": "one-step-workspace-link",
+      "shape": "workspace-link-one-step",
+      "entries": [
+        "fresh",
+        "resume",
+        "fresh-session"
+      ],
+      "expect": "state_dir_inside_workspace"
+    },
+    {
+      "id": "two-step-workspace-link-dot",
+      "shape": "workspace-link-two-step-dot",
+      "entries": [
+        "fresh",
+        "resume",
+        "fresh-session"
+      ],
+      "expect": "state_dir_inside_workspace"
+    },
+    {
+      "id": "relative-workspace-link",
+      "shape": "workspace-link-relative",
+      "entries": [
+        "fresh",
+        "resume",
+        "fresh-session"
+      ],
+      "expect": "state_dir_inside_workspace"
+    },
+    {
+      "id": "outside-link-positive",
+      "shape": "outside-link",
+      "entries": [
+        "fresh"
+      ],
+      "expect": "allowed"
+    },
+    {
+      "id": "default-xdg-one-step",
+      "shape": "default-xdg-workspace-link",
+      "entries": [
+        "fresh",
+        "resume",
+        "fresh-session"
+      ],
+      "expect": "state_dir_inside_workspace"
+    },
+    {
+      "id": "default-home-two-step",
+      "shape": "default-home-workspace-link",
+      "entries": [
+        "fresh"
+      ],
+      "expect": "state_dir_inside_workspace"
+    },
+    {
+      "id": "default-xdg-external",
+      "shape": "default-xdg-external",
+      "entries": [
+        "fresh"
+      ],
+      "expect": "allowed"
+    },
+    {
+      "id": "structured-stages-workspace-link",
+      "shape": "workspace-link-structured-stages",
+      "entries": [
+        "fresh",
+        "resume",
+        "fresh-session"
+      ],
+      "expect": "state_dir_inside_workspace"
+    },
+    {
+      "id": "identity-workspace-link",
+      "shape": "workspace-link-identity",
+      "entries": [
+        "fresh",
+        "resume",
+        "fresh-session"
+      ],
+      "expect": "state_dir_inside_workspace"
+    }
+  ],
+  "controls": [
+    {
+      "id": "dangling-link",
+      "expect": "state_location_unavailable",
+      "test": "dangling_links_cycles_and_too_many_jumps_are_never_safe"
+    },
+    {
+      "id": "cycle",
+      "expect": "state_location_unavailable",
+      "test": "dangling_links_cycles_and_too_many_jumps_are_never_safe"
+    },
+    {
+      "id": "resolution-limit",
+      "expect": "state_location_unavailable",
+      "test": "dangling_links_cycles_and_too_many_jumps_are_never_safe"
+    },
+    {
+      "id": "missing-tail-outside",
+      "expect": "allowed",
+      "test": "a_missing_tail_under_an_outside_directory_is_allowed_and_under_the_workspace_is_refused"
+    },
+    {
+      "id": "workspace-case-alias",
+      "expect": "state_dir_inside_workspace",
+      "test": "a_workspace_spelled_with_another_case_is_still_the_workspace_on_a_folding_volume"
+    },
+    {
+      "id": "outside-link",
+      "expect": "allowed",
+      "test": "an_outside_link_is_a_positive_control"
+    },
+    {
+      "id": "mark-semantics",
+      "expect": "ended_by_secret_value",
+      "test": "an_external_link_keeps_the_mark_and_only_explicit_fresh_session_starts_over"
+    }
+  ]
+}

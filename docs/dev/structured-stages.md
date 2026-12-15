@@ -24,6 +24,7 @@ stage").
 | Invalidation | `invalidation.rs` | What an upstream change takes away |
 | Receipt | `receipt.rs` | Binds a target's state to G3's commit receipt, which it does not change |
 | Resume | `resume.rs` | Lowers a saved record. A saved record never raises a state |
+| Placement | `state_location.rs` | G4's state-directory walk, workspace/cache check, and pinned directory descriptor |
 | Ledger | `ledger.rs` | Attempts and generations across sessions, and a file for a later process |
 | Session wiring | `mod.rs`, `implementation_completion/structured_stage_completion.rs` | The one judgment, the hold, the funnel, the final gate |
 
@@ -52,6 +53,50 @@ Every change reaches the disk before it takes effect, so an attempt is counted b
 process starts and an intent exists before its rename. A count is never rebuilt, and never
 starts at zero on a resume.
 
+#### State directory placement (Issue #989)
+
+G4 runs one directory-descriptor walk from `/` for the state directory, `<state_dir>/structured-stages`,
+and its workspace/profile directory. Each component is opened relative to the descriptor already
+held; a symlink is detected with `fstatat(AT_SYMLINK_NOFOLLOW)`, its target is read with
+`readlinkat`, and the target components are prepended to the remaining walk (absolute targets
+return to `/`, `..` pops the descriptor stack, and the link limit stays 40). Every opened
+directory's `(dev, ino)` is compared with the workspace root and the writable cache roots, so a
+resolution that walks through an entry inside the workspace or a cache, even if its final
+destination is outside, is refused. The pre-check uses this walk without creating anything; the
+ledger open uses the same walk with creation, and missing components are `mkdirat(..., 0700)`
+under the already-pinned parent descriptor. Intermediate ancestors are opened with `O_PATH` on
+Linux and `O_SEARCH` on macOS, so an execute-only ancestor (no read permission) can be crossed;
+only the final directory is opened `O_RDONLY`. Dangling links, cycles, a resolution past the link
+limit, non-directories, and a missing tail that cannot be named as plain components are refused
+as unresolved (`unavailable`), never treated as safe. The crate and this walk are Unix-only;
+Windows is not supported.
+
+The rule is checked for the explicit `--state-dir` and for the default directory built from
+`XDG_STATE_HOME` or `HOME`, in the session and admission pre-check (including `structured-stages`
+and the workspace/profile directory) and again at the ledger open; the resumed step clock's saved
+boundary copy reads through the same checked descriptor rather than a path. It covers a one-step
+workspace link, a chain starting at an outside link and passing through a workspace entry
+(including relative targets and targets with `.`), and a link placed below `state_dir` at
+`structured-stages` or the workspace/profile directory. A link chain that stays entirely outside
+the workspace is allowed as before, and a real outside directory is the normal placement.
+
+The refusal is `stage_ledger_refused: state_dir_inside_workspace` for `Fresh`, `Resume`, and
+`FreshSession` alike: `--fresh-session` does not allow an unsafe location, and there is no
+automatic fallback or silent migration to another directory. The final directory returned by the
+walk is pinned on its descriptor, and the lock, `ledger.json` reads, temporary writes, rename,
+directory sync, and the committed-arguments archive all go through that descriptor (no checked
+path is carried or reopened). Swapping a checked directory or link later neither redirects those
+operations nor makes a held ledger fall back to a new machine.
+
+To recover from `state_dir_inside_workspace`, choose a state directory outside the workspace whose
+resolution contains no entry inside the workspace: pass an explicit `--state-dir` to a real
+outside directory (or to a link chain entirely outside the workspace), or fix the `HOME` /
+`XDG_STATE_HOME` link chain if the default directory was refused. Repairing the link chain to lead
+to the same safe outside directory keeps the earlier record and its mark; pointing it at an empty
+directory does not clear a mark, because the unsafe placement is refused before any ledger is
+read or created. The operator chooses a safe directory explicitly; there is no automatic move or
+fallback from the unsafe one.
+
 ### The committed arguments (Issue #1182)
 
 A seal records `arguments_sha256`, but the conversation the call came from is compacted under
@@ -61,7 +106,9 @@ covers beside `ledger.json`:
 
 - **Placement.** `arguments/<arguments_sha256>.json`, in the same directory as `ledger.json`,
   created with the same owner-only permissions (`0700` for the directory, `0600` for the file),
-  the same `O_NOFOLLOW`, and the same temporary-then-rename write.
+  the same `O_NOFOLLOW`, and the same temporary-then-rename write. The archive is written only
+  relative to the ledger's pinned directory descriptor: `mkdirat`, `fstatat`, `fchmod` on the
+  opened leaf, `openat`, `renameat`, and `fsync`; no path is resolved again.
 - **Content.** The exact bytes `arguments_sha256` was taken over: the call's arguments without
   `expected_revision`, serialized compactly by `serde_json::to_vec`, with no pretty printing and
   no added newline. So `sha256(file) == arguments_sha256`, and a later audit can reproduce the
@@ -323,6 +370,22 @@ Each row names what an operator sees and what to do.
 
 ### The record
 
+- **An unsafe state directory.** A state directory inside the workspace, in a cache commands may
+  write, or resolved through a workspace-owned entry (including a `structured-stages` or
+  workspace/profile link below `state_dir`) is refused before any provider call and at the ledger
+  open: `stage_ledger_refused: state_dir_inside_workspace` (or
+  `state_dir_writable_by_commands`). `--fresh-session` is refused too and no ledger or mark is
+  created or read at the unsafe location. To recover: choose an explicit `--state-dir` outside
+  the workspace whose resolution never enters the workspace, or repair the default `HOME` /
+  `XDG_STATE_HOME` link chain; an external link chain that stays outside the workspace is allowed.
+  See "State directory placement (Issue #989)".
+- **Bind mounts (Issue #989).** The walk compares directory identities with the workspace root,
+  not with every workspace subdirectory. A bind mount that exposes a workspace subdirectory at
+  another path is not distinguished by this check; do not route `state_dir` through one.
+- **Hard links to the temporary ledger (Issue #989).** `ledger.json.tmp` is opened with `O_TRUNC`
+  but not `O_EXCL`, and its link count is not checked, so a hard-link replacement of the
+  temporary name is outside this check. The ledger directory's own pinning and `O_NOFOLLOW` still
+  govern its parent chain.
 - **Missing.** `--resume` with no ledger, including for a session that never ran a stage, is
   refused: `stage_ledger_refused: missing`. To recover: `--fresh-session`.
 - **A damaged record.** `stage_ledger_refused: corrupt`, on any entry, `--fresh-session` included:

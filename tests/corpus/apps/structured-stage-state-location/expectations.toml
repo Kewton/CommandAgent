@@ -1,0 +1,50 @@
+case_id = "structured-stage-state-location"
+source = "Issue #989 (G4): synthetic state-directory placement rows around a disposable workspace and state directory; no secret, real key, real HOME, provider, or host path is stored"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[json_fields]
+fixtures/cases.json:issue = "#989"
+fixtures/cases.json:kind = "synthetic"
+fixtures/cases.json:origin = "synthetic"
+source-manifest.json:issue = "#989"
+source-manifest.json:kind = "synthetic"
+source-manifest.json:origin = "synthetic"
+
+[fixture_contains]
+fixtures/cases.json = [
+  "\"issue\": \"#989\"",
+  "\"kind\": \"synthetic\"",
+  "\"id\": \"one-step-workspace-link\"",
+  "\"id\": \"two-step-workspace-link-dot\"",
+  "\"id\": \"relative-workspace-link\"",
+  "\"id\": \"outside-link-positive\"",
+  "\"id\": \"default-xdg-one-step\"",
+  "\"id\": \"default-home-two-step\"",
+  "\"id\": \"default-xdg-external\"",
+  "\"id\": \"structured-stages-workspace-link\"",
+  "\"id\": \"identity-workspace-link\"",
+  "\"expect\": \"state_dir_inside_workspace\"",
+  "\"expect\": \"allowed\"",
+  "\"id\": \"dangling-link\"",
+  "\"id\": \"workspace-case-alias\"",
+  "\"id\": \"mark-semantics\""
+]
