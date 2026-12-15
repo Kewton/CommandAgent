@@ -88,3 +88,28 @@
 {"id": "X2", "command": "echo $# /outside/secret", "expect": "reject", "known_limit": false, "group": "boundary"}
 {"id": "X3", "command": "echo $! /outside/secret", "expect": "reject", "known_limit": false, "group": "boundary"}
 {"id": "X4", "command": "echo $- /outside/secret", "expect": "reject", "known_limit": false, "group": "boundary"}
+{"id": "DOT-1", "command": "cat src/f .", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-2", "command": "cat src/f . | cat", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-3", "command": "cat src/f . || true", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-4", "command": "cat src/f . && true", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-5", "command": "cat src/f . ; true", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-6", "command": "cat src/f . &", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-7", "command": "(cat src/f .)", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-8", "command": "cat src/f .\n", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-9", "command": "cat src/f source", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-10", "command": "cat src/f source | cat", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-11", "command": "cat src/f source || true", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-12", "command": "cat src/f source && true", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-13", "command": "cat src/f source ; true", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-14", "command": "cat src/f source &", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-15", "command": "(cat src/f source)", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-16", "command": "cat src/f source\n", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-17", "command": "cat src/f && .", "expect": "allow", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-20", "command": "cat src/f && . file", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-21", "command": "cat src/f && . \"$x\"", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-22", "command": "cat src/f && . <(echo x)", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-23", "command": "cat src/f && . -- f", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-24", "command": "cat src/f && source file", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-25", "command": "cat src/f && source \"$x\"", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-26", "command": "cat src/f && source <(echo x)", "expect": "reject", "known_limit": false, "group": "nested_shell"}
+{"id": "DOT-27", "command": "cat src/f && . --", "expect": "reject", "known_limit": false, "group": "nested_shell"}

@@ -34,6 +34,8 @@ fn fixture() -> Fixture {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::create_dir_all(root.join("sub")).unwrap();
     std::fs::write(root.join("a.txt"), "x").unwrap();
+    std::fs::write(root.join("src/f"), "x").unwrap();
+    std::fs::write(root.join("src/source"), "x").unwrap();
     std::fs::write(root.join("sub/f"), "x").unwrap();
     let root = root.canonicalize().unwrap();
     Fixture { _dir: dir, root }
@@ -121,6 +123,69 @@ fn case_c_rejection_message_offers_accepted_examples() {
             path_confinement_rejection(accepted, root).is_none(),
             "expected accepted example: {accepted:?}"
         );
+    }
+}
+
+#[test]
+fn nested_shell_dot_and_source_argument_boundaries() {
+    let fixture = fixture();
+    let root = &fixture.root;
+
+    for accepted in [
+        "cat src/f .",
+        "cat src/f . | cat",
+        "cat src/f . || true",
+        "cat src/f . && true",
+        "cat src/f . ; true",
+        "cat src/f . &",
+        "(cat src/f .)",
+        "cat src/f .\n",
+        "cat src/f && .",
+        "cat src/f source",
+        "cat src/f source | cat",
+        "cat src/f source || true",
+        "cat src/f source && true",
+        "cat src/f source ; true",
+        "cat src/f source &",
+        "(cat src/f source)",
+        "cat src/f source\n",
+        "cat src/f && ls src/.",
+        "cat src/f && ls src/source",
+    ] {
+        assert!(
+            path_confinement_rejection(accepted, root).is_none(),
+            "expected allow for dot/source boundary: {accepted:?}"
+        );
+    }
+
+    for rejected in [
+        "cat src/f && . file",
+        "cat src/f && . \"$x\"",
+        "cat src/f && . <(echo x)",
+        "cat src/f && . -- file",
+        "cat src/f && . --",
+        "cat src/f && source file",
+        "cat src/f && source \"$x\"",
+        "cat src/f && source <(echo x)",
+    ] {
+        assert!(
+            path_confinement_rejection(rejected, root).is_some(),
+            "expected reject for dot/source argument: {rejected:?}"
+        );
+    }
+
+    for shell in [
+        "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "eval",
+    ] {
+        for command in [
+            format!("cat src/f && {shell}"),
+            format!("cat src/f && /bin/{shell}"),
+        ] {
+            assert!(
+                path_confinement_rejection(&command, root).is_some(),
+                "expected reject for nested shell word: {command:?}"
+            );
+        }
     }
 }
 

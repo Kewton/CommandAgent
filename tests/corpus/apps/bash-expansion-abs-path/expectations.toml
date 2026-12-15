@@ -20,6 +20,8 @@ fixtures/cases.jsonl = [
   "\"id\": \"S6\"",
   "\"id\": \"V2-3\"",
   "\"id\": \"X1\"",
+  "\"id\": \"DOT-1\"",
+  "\"id\": \"DOT-20\"",
   "\"expect\": \"allow\"",
   "\"expect\": \"reject\"",
   "\"known_limit\": true"

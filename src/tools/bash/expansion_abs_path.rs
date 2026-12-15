@@ -291,27 +291,26 @@ fn has_nested_shell(chars: &[(usize, char)]) -> bool {
     if line.contains("<<<") || line.contains("<(") || line.contains(">(") {
         return true;
     }
-    let mut tokens: Vec<&str> = Vec::new();
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
     let mut start: Option<usize> = None;
     for &(byte, ch) in chars {
         if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>') {
-            if let Some(start) = start.take()
-                && let Some(token) = line.get(start..byte)
-            {
-                tokens.push(token);
+            if let Some(start) = start.take() {
+                tokens.push((start, byte));
             }
         } else if start.is_none() {
             start = Some(byte);
         }
     }
-    if let Some(start) = start
-        && let Some(token) = line.get(start..)
-    {
-        tokens.push(token);
+    if let Some(start) = start {
+        tokens.push((start, line.len()));
     }
-    tokens.iter().any(|token| {
+    tokens.iter().any(|&(start, end)| {
+        let Some(token) = line.get(start..end) else {
+            return true;
+        };
         let basename = token.rsplit('/').next().unwrap_or(token);
-        matches!(
+        if matches!(
             basename,
             "sh" | "bash"
                 | "zsh"
@@ -323,10 +322,27 @@ fn has_nested_shell(chars: &[(usize, char)]) -> bool {
                 | "csh"
                 | "tcsh"
                 | "eval"
-                | "source"
-                | "."
-        )
+        ) {
+            return true;
+        }
+        (token == "." || token == "source") && has_shell_argument(&line, end)
     })
+}
+
+fn has_shell_argument(line: &str, token_end: usize) -> bool {
+    let Some(rest) = line.get(token_end..) else {
+        return true;
+    };
+    for (_, ch) in rest.char_indices() {
+        if ch == '\n' {
+            return false;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        return !matches!(ch, '|' | '&' | ';' | ')');
+    }
+    false
 }
 
 fn slash_exempt(line: &str, position: usize) -> bool {

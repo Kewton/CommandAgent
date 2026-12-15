@@ -39,6 +39,9 @@ outside-workspace output annotation.
 
 Remaining limits of this lexical check:
 
+- A standalone `.` or `source` word is counted as a nested shell invocation
+  only when an argument follows it, and neither word is counted when it is a
+  path basename.
 - A line whose only `/` characters are inside single quotes is not counted by
   this rule, for example the body of a script passed as a quoted argument to
   `sh -c '…'`. Such a command may still be allowed or refused by the other
