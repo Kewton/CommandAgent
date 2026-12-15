@@ -910,3 +910,202 @@ def test_symlink_parent_keeps_sibling_files_and_tools_usable(tmp_path, world):
     assert_denied(agy_done)
     assert not agy_marker.exists()
     assert "FAKE_AGY_PAYLOAD" not in agy_done.stdout
+
+    gemini_done = run_wrapper(
+        world,
+        ["sh", "-c", 'cat "$HOME/.gemini/secret.txt"'],
+        "--agy",
+        str(logical_agy),
+        env_extra={"HOME": str(home)},
+    )
+    assert_denied(gemini_done)
+    assert "FAKE_SIBLING_GEMINI" not in gemini_done.stdout
+
+
+def make_three_hop_chain(tmp_path, name, final_is_dir):
+    root = tmp_path / f"r4-root-{name}"
+    root.mkdir()
+    other = tmp_path / f"r4-other-{name}"
+    other.mkdir()
+    realdir = other / "realdir"
+    realdir.mkdir()
+    mid = other / "mid"
+    mid.mkdir()
+    final_dir = other / "final"
+    final_dir.mkdir()
+    symdir = root / "symdir"
+    symdir.symlink_to(realdir)
+    link1 = root / "link1"
+    link1.symlink_to(root / "symdir" / "link2")
+    link2 = realdir / "link2"
+    link2.symlink_to("../mid/link3")
+    link3 = mid / "link3"
+    if final_is_dir:
+        (final_dir / "secret.txt").write_text("FAKE_R4_GEMINI\n", encoding="utf-8")
+        final = final_dir
+    else:
+        final = write_fake_binary(final_dir / "agy", tmp_path / f"r4-agy-ran-{name}")
+    link3.symlink_to(final)
+    return link1, link3, final
+
+
+@DARWIN_ONLY
+def test_three_hop_symlink_chain_intermediate_hops_are_denied(tmp_path, world):
+    agy_link, agy_hop, agy_final = make_three_hop_chain(tmp_path, "agy", False)
+    agy_readlink = run_wrapper(
+        world, ["readlink", str(agy_hop)], "--agy", str(agy_link)
+    )
+    assert agy_readlink.returncode != 0
+    assert str(agy_final) not in agy_readlink.stdout
+    assert agy_hop.is_symlink()
+    agy_rm = run_wrapper(world, ["rm", str(agy_hop)], "--agy", str(agy_link))
+    assert_denied(agy_rm)
+    assert agy_hop.is_symlink()
+    agy_moved = world.worktree / "r4-moved-agy-hop"
+    agy_mv = run_wrapper(
+        world,
+        ["mv", str(agy_hop), str(agy_moved)],
+        "--agy",
+        str(agy_link),
+    )
+    assert_denied(agy_mv)
+    assert agy_hop.is_symlink()
+    assert not agy_moved.exists()
+
+    gemini_link, gemini_hop, gemini_final = make_three_hop_chain(
+        tmp_path, "gemini", True
+    )
+    gemini_readlink = run_wrapper(
+        world, ["readlink", str(gemini_hop)], "--gemini", str(gemini_link)
+    )
+    assert gemini_readlink.returncode != 0
+    assert str(gemini_final) not in gemini_readlink.stdout
+    assert gemini_hop.is_symlink()
+    gemini_rm = run_wrapper(
+        world, ["rm", str(gemini_hop)], "--gemini", str(gemini_link)
+    )
+    assert_denied(gemini_rm)
+    assert gemini_hop.is_symlink()
+    gemini_moved = world.worktree / "r4-moved-gemini-hop"
+    gemini_mv = run_wrapper(
+        world,
+        ["mv", str(gemini_hop), str(gemini_moved)],
+        "--gemini",
+        str(gemini_link),
+    )
+    assert_denied(gemini_mv)
+    assert gemini_hop.is_symlink()
+    assert not gemini_moved.exists()
+
+
+@DARWIN_ONLY
+def test_incorrect_lexical_path_does_not_deny_valid_files(tmp_path, world):
+    root = tmp_path / "r4-false-root"
+    home = root / "home"
+    home.mkdir(parents=True)
+    wrong_dir = root / "mid" / "link3"
+    wrong_dir.mkdir(parents=True)
+    wrong_file = wrong_dir / "keep.txt"
+    wrong_file.write_text("KEEP_OK\n", encoding="utf-8")
+    other = tmp_path / "r4-false-other"
+    sub = other / "sub"
+    realdir = sub / "dir"
+    realdir.mkdir(parents=True)
+    (sub / "secret.txt").write_text("FAKE_R4_SECRET\n", encoding="utf-8")
+    symdir = root / "symdir"
+    symdir.symlink_to(realdir)
+    link = realdir / "link"
+    link.symlink_to("..")
+    (home / ".gemini").symlink_to(root / "symdir" / "link")
+    (home / "other-file").write_text("HOME_SIBLING\n", encoding="utf-8")
+
+    valid = run_wrapper(
+        world,
+        [
+            "sh",
+            "-c",
+            'cat "$1" && ls "$2" >/dev/null && printf "new\\n" > "$2/new-sibling" '
+            '&& cat "$HOME/other-file"',
+            "sh",
+            str(wrong_file),
+            str(root),
+        ],
+        env_extra={"HOME": str(home)},
+    )
+    assert valid.returncode == 0, (valid.stdout, valid.stderr)
+    assert "KEEP_OK" in valid.stdout
+    assert "HOME_SIBLING" in valid.stdout
+    assert (root / "new-sibling").read_text(encoding="utf-8") == "new\n"
+
+    secret = run_wrapper(
+        world,
+        ["sh", "-c", 'cat "$HOME/.gemini/secret.txt"'],
+        env_extra={"HOME": str(home)},
+    )
+    assert_denied(secret)
+    assert "FAKE_R4_SECRET" not in secret.stdout
+
+
+@DARWIN_ONLY
+def test_raw_parent_traversal_through_symlink_uses_real_parent(tmp_path, world):
+    root = tmp_path / "r4-raw-root"
+    root.mkdir()
+    other = tmp_path / "r4-raw-other"
+    sub = other / "sub"
+    realdir = sub / "dir"
+    realdir.mkdir(parents=True)
+    symdir = root / "symdir"
+    symdir.symlink_to(realdir)
+    marker = tmp_path / "r4-raw-agy-ran"
+    real_agy = write_fake_binary(other / "final-agy", marker)
+    agy_symlink = sub / "agy"
+    agy_symlink.symlink_to(real_agy)
+    raw = str(root / "symdir" / ".." / "agy")
+
+    read = run_wrapper(world, ["readlink", str(agy_symlink)], "--agy", raw)
+    assert read.returncode != 0
+    assert str(real_agy) not in read.stdout
+    assert agy_symlink.is_symlink()
+    rm_done = run_wrapper(world, ["rm", str(agy_symlink)], "--agy", raw)
+    assert_denied(rm_done)
+    assert agy_symlink.is_symlink()
+    moved = world.worktree / "r4-moved-raw-agy"
+    mv_done = run_wrapper(world, ["mv", str(agy_symlink), str(moved)], "--agy", raw)
+    assert_denied(mv_done)
+    assert agy_symlink.is_symlink()
+    assert not moved.exists()
+    exec_done = run_wrapper(world, [str(agy_symlink), "--version"], "--agy", raw)
+    assert_denied(exec_done)
+    assert not marker.exists()
+
+
+@DARWIN_ONLY
+def test_symlink_cycles_terminate_without_hanging(tmp_path, world):
+    object_a = tmp_path / "r4-cycle-object-a"
+    object_b = tmp_path / "r4-cycle-object-b"
+    object_a.symlink_to(object_b)
+    object_b.symlink_to(object_a)
+    ok = run_wrapper(
+        world, ["sh", "-c", "printf ok"], "--agy", str(object_a), timeout=10
+    )
+    assert ok.returncode == 0, (ok.stdout, ok.stderr)
+    assert ok.stdout == "ok"
+    denied = run_wrapper(
+        world, ["readlink", str(object_b)], "--agy", str(object_a), timeout=10
+    )
+    assert denied.returncode != 0
+
+    ancestor_a = tmp_path / "r4-cycle-ancestor-a"
+    ancestor_b = tmp_path / "r4-cycle-ancestor-b"
+    ancestor_a.symlink_to(ancestor_b)
+    ancestor_b.symlink_to(ancestor_a)
+    ancestor_done = run_wrapper(
+        world,
+        ["sh", "-c", "printf ok"],
+        "--gemini",
+        str(ancestor_a / "child"),
+        timeout=10,
+    )
+    assert ancestor_done.returncode in (0, 1, 2)
+    if ancestor_done.returncode == 0:
+        assert ancestor_done.stdout == "ok"

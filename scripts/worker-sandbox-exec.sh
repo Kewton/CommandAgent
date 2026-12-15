@@ -97,7 +97,6 @@ resolve_paths() {
 import os, sys
 
 raw = sys.argv[1]
-logical = os.path.abspath(raw)
 seen = []
 
 
@@ -106,49 +105,63 @@ def add(value):
         seen.append(value)
 
 
-def parent_normalized(path):
-    return os.path.join(
-        os.path.realpath(os.path.dirname(path)), os.path.basename(path)
-    )
+def normalize_entry(path):
+    if not path:
+        return path
+    trimmed = path.rstrip(os.sep)
+    if not trimmed:
+        return os.path.realpath(path)
+    base = os.path.basename(trimmed)
+    if base in ("", ".", ".."):
+        return os.path.realpath(trimmed)
+    parent = os.path.dirname(trimmed) or "."
+    return os.path.join(os.path.realpath(parent), base)
 
 
 def follow_chain(path):
-    current = os.path.abspath(path)
+    current = normalize_entry(path)
     for _ in range(40):
-        add(current)
-        add(parent_normalized(current))
-        if not os.path.islink(current):
+        normalized = normalize_entry(current)
+        add(normalized)
+        if not os.path.islink(normalized):
             break
-        target = os.readlink(current)
+        target = os.readlink(normalized)
         if not os.path.isabs(target):
-            target = os.path.join(os.path.dirname(current), target)
-        current = os.path.abspath(target)
+            target = os.path.join(os.path.dirname(normalized), target)
+        current = normalize_entry(target)
 
 
 def expand_ancestor_symlinks(path):
-    parts = [part for part in path.split(os.sep)[1:] if part]
-    prefix = os.sep
+    if not path:
+        return
+    absolute = path.startswith(os.sep)
+    parts = [part for part in path.split(os.sep) if part]
+    prefix = os.sep if absolute else ""
     for index, part in enumerate(parts):
-        prefix = os.path.join(prefix, part)
+        prefix = os.path.join(prefix, part) if prefix else part
         remainder_parts = parts[index + 1:]
         remainder = os.path.join(*remainder_parts) if remainder_parts else ""
-        current = prefix
+        current = normalize_entry(prefix)
         for _ in range(40):
-            candidate = os.path.join(current, remainder) if remainder else current
+            normalized = normalize_entry(current)
+            candidate = normalized
+            if remainder:
+                candidate = normalize_entry(os.path.join(normalized, remainder))
             add(candidate)
-            if not os.path.islink(current):
+            if not os.path.islink(normalized):
                 break
-            target = os.readlink(current)
+            target = os.readlink(normalized)
             if not os.path.isabs(target):
-                target = os.path.join(os.path.dirname(current), target)
-            current = os.path.abspath(target)
+                target = os.path.join(os.path.dirname(normalized), target)
+            current = normalize_entry(target)
 
 
+logical = normalize_entry(raw)
 add(logical)
-add(os.path.realpath(raw))
-add(parent_normalized(logical))
+add(normalize_entry(os.path.realpath(raw)))
+expand_ancestor_symlinks(raw)
 expand_ancestor_symlinks(logical)
-expand_ancestor_symlinks(parent_normalized(logical))
+follow_chain(logical)
 for candidate in list(seen):
     follow_chain(candidate)
 sys.stdout.buffer.write(b"".join(os.fsencode(value) + b"\0" for value in seen))

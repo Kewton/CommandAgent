@@ -166,7 +166,7 @@ the primary base worktree (`commandagent-develop`) are unaffected.
 | Contract prose and prompts | Nothing by itself; it only tells the session the rule. | Bare-name invocation, absolute path invocation, symlink, copy, binary reads, `~/.gemini` reads or writes; text lost in a contract summary reaches nobody. |
 | auto-yes stop pattern and `scripts/cmate-pm-watch.sh` `FORBID` | The monitor refuses to auto-answer a prompt whose command matches `agy` or `\.gemini`; the terminal stop pattern disables auto-yes on matching output. | It cannot block a command that already ran or any file read. Absolute paths, shell obfuscation, interpreter subprocesses, copies and symlinks do not match or still run; the stop pattern only sees terminal text, and worker auto-yes answers prompts without a human. |
 | CLI permission deny rules (`.claude/settings.local.json`, `.commandcode/settings.local.json`) | Matching built-in tool calls for `~/.gemini` (`Read`, `Glob`, `Grep`, `Edit`, `Write`, directory and recursive forms) and `agy` (`Bash(agy)` and `Bash(agy:*)`) when the CLI honors the file, including after the Claude Code fallback because both files are installed. | Shell subprocesses using an absolute path, shell indirection (`a=ag; b=y`), interpreters (`python3 -c`, `node -e`), reading or copying the binary, archiving, symlink traversal, and an overwritten gitignored settings file. Whether the installed Command Code honors the file is checked later (#1279, not a prerequisite). |
-| macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`) | Every process under it: `process-exec*` and every `file*` operation (`file-read*`, `file-write*`, `file-clone`, `file-link`, and the rest of the file family) on every discovered or `--agy`-specified binary path and its lexical, resolved, parent-normalized and symlink-hop targets (bare name on `PATH`, absolute path, symlink target, copy, read, `mv`, hard link, clone), and every `file*` operation and `process-exec*` on the same path forms for `~/.gemini` (list, traverse, `cat`, `find`, interpreter, `tar`, `zip`, `cp -R`, symlink traversal, write, execute, hard link, clone). It exports `CM_WORKER_SANDBOX=1` and fails closed on invalid usage and non-macOS platforms. | A binary copy, hard link or clone at a path that was neither on `PATH` nor passed with `--agy` (the profile is path-based), a `~/.gemini` at an unlisted path, and moving a writable ancestor directory of a denied path. It can only be as complete as the launch wiring that calls it. |
+| macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`) | Every process under it: `process-exec*` and every `file*` operation (`file-read*`, `file-write*`, `file-clone`, `file-link`, and the rest of the file family) on every discovered or `--agy`-specified binary path and its lexical, resolved, parent-normalized and symlink-hop targets (bare name on `PATH`, absolute path, symlink target, copy, read, `mv`, hard link, clone), and every `file*` operation and `process-exec*` on the same path forms for `~/.gemini` (list, traverse, `cat`, `find`, interpreter, `tar`, `zip`, `cp -R`, symlink traversal, write, execute, hard link, clone). It exports `CM_WORKER_SANDBOX=1` and fails closed on invalid usage, path-resolution failure, an empty deny set, and non-macOS platforms. | A binary copy, hard link or clone at a path that was neither on `PATH` nor passed with `--agy` (the profile is path-based), a `~/.gemini` at an unlisted path, and moving a writable ancestor directory of a denied path. It can only be as complete as the launch wiring that calls it. |
 | `scripts/agy-parallel.py` guard | Any invocation of the script from a worker session: it exits 33 when `CM_WORKER_SANDBOX=1` or `CM_ROLE=worker` and starts nothing. | Direct `agy` invocation, file reads, and anything outside the script. |
 
 ### Chosen layered design
@@ -180,10 +180,12 @@ the primary base worktree (`commandagent-develop`) are unaffected.
    home directory. For each path it denies the lexical path, the full resolved
    target, the parent-normalized path (the parent resolved while keeping the
    final component, so a symlinked home plus a symlinked entry cannot slip
-   through), and each symlink hop along the chain. Ancestor symlink directories
-   themselves are never added: only paths ending at the target item are denied,
-   so sibling files and tools under the same symlinked directory remain
-   readable and executable. It denies `process-exec*` and
+   through), and each symlink hop along the chain. Relative symlink targets,
+   including `..`, are resolved against the symlink's real parent at each hop,
+   not folded lexically. Ancestor symlink directories themselves are never
+   added: only paths ending at the target item are denied, so sibling files and
+   tools under the same symlinked directory remain readable and executable. It
+   denies `process-exec*` and
    every `file*` operation (including `file-clone` and `file-link`, which are
    outside `file-read*`/`file-write*`) on `agy`, and every `file*` operation and
    `process-exec*` on `~/.gemini`, even when the path is absent, covering later
