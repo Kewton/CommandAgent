@@ -387,28 +387,45 @@ adds to the existing review requirements; it weakens none.
     not run it while workers are active. `--dry-run` prints the plan without
     changing anything. When it stops, fix the named item with
     `scripts/check-issue-worktree.sh <worktree>` as described next and rerun.
-  - Running `scripts/check-issue-worktree.sh <worktree>` alone is read-only.
-    Add `--commandmate <launcher> --worktree-id <id>` to also ask the
-    launcher for the worker skill. `<launcher>` follows the same rule as
-    `prepare-issue-worktree.sh`: an executable file named by the whole value
-    (spaces allowed, and a bare name is run as `./<name>`) is one argument, and
-    anything else splits on whitespace as a command plus arguments
-    (`node <checkout>/bin/commandmate.js`). The prepare script also re-checks the
-    ID-to-path binding after `--sync`. It applies
+  - Running `scripts/check-issue-worktree.sh <worktree>` alone only reads. The
+    `clean` check runs `git -C <worktree> status --porcelain`, which may refresh
+    and rewrite the Git index file; the script never creates, installs, or
+    repairs files of its own. Add `--commandmate <launcher> --worktree-id <id>`
+    to also ask the launcher for the worker skill. `<launcher>` follows the same
+    rule as `prepare-issue-worktree.sh`: an executable file named by the whole
+    value (spaces allowed, and a bare name is run as `./<name>`) is one
+    argument, and anything else splits on whitespace as a command plus
+    arguments (`node <checkout>/bin/commandmate.js`). The prepare script also
+    re-checks the ID-to-path binding after `--sync`. It applies
     to every Issue worktree, including one created by hand without
     `--prepare-worktrees`. It prints one
     line per missing item and exits non-zero:
-    - `cargo-config`: install it with `install-worktree-config <worktree>`, then
-      confirm `<worktree>/.cargo/config.toml` exists and
-      `~/.cargo/config.toml` does not (the pitfall below).
-    - `worker-skill`: install it with
-      `commandmate skill install cmate-worker-development --worktree <id> -y`.
-    - `clean`: commit or set aside the changes it lists, then rerun the check.
+    - `cargo-config`: run `install-worktree-config <worktree>` to write
+      `<worktree>/.cargo/config.toml`, then confirm it exists and
+      `~/.cargo/config.toml` does not (see the home-config steps below).
+    - `worker-skill`: install with
+      `commandmate skill install cmate-worker-development --worktree <id> -y`
+      (without `--git`).
+    - `clean`: `git -C <worktree> status --porcelain` must print nothing; commit
+      or set aside the changes it lists, then rerun the check.
   - Pitfall (2026-11-18/19): the worktree path reached the setup script
     without being split from the other arguments, and the script wrote
     `~/.cargo/config.toml` instead of the worktree's file. After creating a
     worktree and installing its config, confirm that `~/.cargo/config.toml`
     does not exist and that `<worktree>/.cargo/config.toml` does.
+  - **Cargo config and `~/.cargo/config.toml`.** The heavy-lock cargo config is
+    written to the worktree's `.cargo/config.toml`, never to
+    `~/.cargo/config.toml`; a home-level config can shadow the worktree check.
+    `prepare-issue-worktree.sh` refuses to run while `~/.cargo/config.toml`
+    exists, and `check-issue-worktree.sh` reports `cargo-config` for it. When
+    `~/.cargo/config.toml` exists, fix it in this order:
+    1. Move `~/.cargo/config.toml` out of the way (or delete it if its settings
+       are not needed), so the file no longer exists.
+    2. Run `install-worktree-config <worktree>` to write
+       `<worktree>/.cargo/config.toml`.
+    3. Confirm `<worktree>/.cargo/config.toml` exists and
+       `~/.cargo/config.toml` does not, then rerun
+       `scripts/check-issue-worktree.sh <worktree>`.
   - Never share one target dir across checkouts (same unit hashes let cargo
     reuse another checkout's binary). Never set `CARGO_TARGET_DIR` or another
     runner in briefs. At most 3 concurrent workers.

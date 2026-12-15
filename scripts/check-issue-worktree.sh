@@ -29,7 +29,9 @@ configured and whether its command is found. A missing or unavailable wrapper
 is never a failure because the compilation cache (sccache) is opt-in.
 
 Exits 0 when all three pass and 1 when any is missing. It only reads: it never
-creates, installs, or repairs anything.
+creates, installs, or repairs anything. The clean check runs
+`git -C <worktree> status --porcelain`, which may refresh and rewrite the Git
+index file.
 USAGE
   exit 2
 }
