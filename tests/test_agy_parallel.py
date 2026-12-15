@@ -851,3 +851,16 @@ def test_an_unconfirmed_stop_keeps_the_copy_without_scanning(tmp_path, monkeypat
         os.close(work_fd)
     assert result["status"] == "not_stopped"
     assert (Path(result["kept_clone"]) / "stray.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "env_extra",
+    [
+        {"CM_WORKER_SANDBOX": "1"},
+        {"CM_ROLE": "worker"},
+    ],
+)
+def test_refuses_when_worker_marker_env_is_set(world, env_extra):
+    done = world.run("ok", env_extra=env_extra)
+    assert done.returncode == 33, done.stderr
+    assert world.starts() == []

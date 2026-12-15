@@ -8,6 +8,7 @@ fake shell script; the real CommandMate is never invoked.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -16,6 +17,14 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check-issue-worktree.sh"
+REQUIRED_WORKER_DENY = [
+    "Read(~/.gemini)",
+    "Read(~/.gemini/**)",
+    "Glob(~/.gemini/**)",
+    "Grep(~/.gemini/**)",
+    "Edit(~/.gemini/**)",
+    "Bash(agy:*)",
+]
 
 
 def run_git(worktree: Path, *args: str) -> None:
@@ -27,11 +36,23 @@ def run_git(worktree: Path, *args: str) -> None:
     )
 
 
+def write_worker_deny(worktree: Path, relative: str, rules: list[str] | str) -> None:
+    path = worktree / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(rules, str):
+        path.write_text(rules, encoding="utf-8")
+    else:
+        path.write_text(
+            json.dumps({"permissions": {"deny": rules}}) + "\n", encoding="utf-8"
+        )
+
+
 def make_worktree(
     base: Path,
     *,
     cargo_config: bool = True,
     worker_skill: bool = True,
+    worker_deny: bool = True,
     wrapper: str | None = None,
     root_executable: str | None = None,
     cargo_file: str | None = None,
@@ -39,11 +60,19 @@ def make_worktree(
 ) -> Path:
     worktree = base / name
     worktree.mkdir()
-    (worktree / ".gitignore").write_text("/.cargo/config.toml\n", encoding="utf-8")
+    (worktree / ".gitignore").write_text(
+        "/.cargo/config.toml\n/.claude/settings.local.json\n/.commandcode/\n",
+        encoding="utf-8",
+    )
     if worker_skill:
         skill = worktree / ".claude/skills/cmate-worker-development/SKILL.md"
         skill.parent.mkdir(parents=True)
         skill.write_text("# cmate-worker-development\n", encoding="utf-8")
+    if worker_deny:
+        write_worker_deny(worktree, ".claude/settings.local.json", REQUIRED_WORKER_DENY)
+        write_worker_deny(
+            worktree, ".commandcode/settings.local.json", REQUIRED_WORKER_DENY
+        )
     if cargo_config:
         target = base / "cargo-target" / name
         config = worktree / ".cargo/config.toml"
@@ -401,3 +430,55 @@ def test_home_cargo_config_blocks_an_otherwise_valid_config(
 
     assert_only(result, "cargo-config")
     assert "unexpected user-level cargo config" in result.stderr
+
+
+def test_check_reports_missing_or_incomplete_worker_deny_settings(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    cases = [
+        (
+            "missing-claude",
+            False,
+            True,
+            None,
+        ),
+        (
+            "missing-commandcode",
+            True,
+            False,
+            None,
+        ),
+        (
+            "incomplete",
+            True,
+            True,
+            "incomplete",
+        ),
+        (
+            "invalid-json",
+            True,
+            True,
+            "invalid",
+        ),
+    ]
+    for name, claude, commandcode, variant in cases:
+        worktree = make_worktree(tmp_path, worker_deny=False, name=name)
+        if claude:
+            rules = list(REQUIRED_WORKER_DENY)
+            if variant == "incomplete":
+                rules = rules[:-1]
+            write_worker_deny(
+                worktree,
+                ".claude/settings.local.json",
+                "{not json\n" if variant == "invalid" else rules,
+            )
+        if commandcode:
+            write_worker_deny(
+                worktree,
+                ".commandcode/settings.local.json",
+                list(REQUIRED_WORKER_DENY),
+            )
+
+        result = run_script(worktree, env)
+
+        assert_only(result, "worker-deny")

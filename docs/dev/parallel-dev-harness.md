@@ -151,6 +151,84 @@ python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <
 The `cmate-delegate` skill's note about Antigravity predates this decision; it
 still applies to sending to an `antigravity` instance.
 
+## 1b. Worker confinement from `agy` and `~/.gemini`
+
+A worker session must never run `agy` (not even `--help` or `--version`), never
+read, list, traverse, archive, or write `~/.gemini`, and never run
+`scripts/agy-parallel.py`, including when a worker falls back from Command Code
+to Claude Code (section 3d). PM and development-leader runs under section 1a in
+the primary base worktree (`commandagent-develop`) are unaffected.
+
+### Options and what each one can and cannot stop
+
+| Option | Can stop | Cannot stop |
+| --- | --- | --- |
+| Contract prose and prompts | Nothing by itself; it only tells the session the rule. | Bare-name invocation, absolute path invocation, symlink, copy, binary reads, `~/.gemini` reads or writes; text lost in a contract summary reaches nobody. |
+| auto-yes stop pattern and `scripts/cmate-pm-watch.sh` `FORBID` | The monitor refuses to auto-answer a prompt whose command matches `agy` or `\.gemini`; the terminal stop pattern disables auto-yes on matching output. | It cannot block a command that already ran or any file read. Absolute paths, shell obfuscation, interpreter subprocesses, copies and symlinks do not match or still run; the stop pattern only sees terminal text, and worker auto-yes answers prompts without a human. |
+| CLI permission deny rules (`.claude/settings.local.json`, `.commandcode/settings.local.json`) | Matching built-in tool calls for `~/.gemini` and `agy` (`Read`, `Glob`, `Grep`, `Edit`, and `Bash(agy:*)`) when the CLI honors the file, including after the Claude Code fallback because both files are installed. | Shell subprocesses using an absolute path, shell indirection (`a=ag; b=y`), interpreters (`python3 -c`, `node -e`), reading or copying the binary, archiving, symlink traversal, and an overwritten gitignored settings file. Whether the installed Command Code honors the file is checked later (#1279, not a prerequisite). |
+| macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`) | Every process under it: `process-exec*` and `file-read*` on every discovered or `--agy`-specified binary path and its canonical target (bare name on `PATH`, absolute path, symlink target, copy and read), and `file-read*` and `file-write*` on the lexical and canonical `~/.gemini` (list, traverse, `cat`, `find`, interpreter, `tar`, `zip`, `cp -R`, symlink traversal, write). It exports `CM_WORKER_SANDBOX=1` and fails closed on invalid usage and non-macOS platforms. | A binary copy or hard link at a path that was neither on `PATH` nor passed with `--agy` (the profile is path-based), a `~/.gemini` moved to a path that is neither the lexical `$HOME/.gemini` nor a passed `--gemini`, and paths outside the deny set. It can only be as complete as the launch wiring that calls it. |
+| `scripts/agy-parallel.py` guard | Any invocation of the script from a worker session: it exits 33 when `CM_WORKER_SANDBOX=1` or `CM_ROLE=worker` and starts nothing. | Direct `agy` invocation, file reads, and anything outside the script. |
+
+### Chosen layered design
+
+1. **Layer 1, OS sandbox (primary):** `scripts/worker-sandbox-exec.sh` runs a
+   command under `/usr/bin/sandbox-exec -p`. Every path travels as a `-D`
+   parameter, never inside the profile text: the wrapper discovers `agy` on
+   `PATH` and accepts repeatable `--agy PATH` and `--gemini PATH` arguments, so
+   tests pass only disposable fake paths and the wrapper never scans the real
+   home directory. It always denies the lexical `$HOME/.gemini` and its
+   canonical target even when the path is absent, covering later creation, and
+   fails closed when usage is wrong or the platform is not macOS. It exports
+   `CM_WORKER_SANDBOX=1`.
+2. **Layer 2, per-worktree CLI deny rules:** `scripts/prepare-issue-worktree.sh`
+   merges `permissions.deny` entries for `~/.gemini` and `agy` into the
+   gitignored `.claude/settings.local.json` and `.commandcode/settings.local.json`
+   of an Issue worktree only. Existing top-level, `permissions` and `deny` entries
+   are preserved, a second run changes nothing, and invalid JSON fails without
+   overwriting either file. The primary base worktree (`develop` /
+   `commandagent-develop`) is refused before any settings file is touched. The
+   files stay gitignored so the worktree remains clean.
+   `scripts/check-issue-worktree.sh` reports `worker-deny` when either file is
+   missing, is not valid JSON, or lacks a required rule.
+3. **Layer 3, auxiliary harness guards:** `scripts/agy-parallel.py` exits 33 in a
+   worker session (`CM_WORKER_SANDBOX=1` or `CM_ROLE=worker`), and
+   `scripts/cmate-pm-watch.sh` adds `agy` and `\.gemini` to its `FORBID` pattern
+   so the PM monitor never auto-answers such a prompt.
+4. **Layer 4, documentation and gates:** the prohibitions are stated in
+   `AGENTS.md`; `tests/test_worker_sandbox.py` registers ruff and pytest gates in
+   `.commandmate/verify.yaml` and `scripts/ci.sh` in the existing form, without
+   weakening any existing gate.
+
+### macOS nested-Seatbelt limit
+
+macOS Seatbelt does not nest: `sandbox-exec` inside another `sandbox-exec`
+exits 71. Inside a Seatbelt-wrapped worker session, CommandAgent's own
+`tests/issue502_os_sandbox_*.rs` macOS applied cases therefore degrade to
+no-ops. The real check of those cases is `commandmate verify` run outside the
+worker sandbox and CI; no test or gate is weakened to accommodate the nesting.
+Tests run by the worker are self-checks; the verdict remains the management
+verify outside the wrapper.
+
+### Residual gaps and follow-ups
+
+- The installed Command Code CLI's handling of `.commandcode/settings.local.json`
+  deny rules is not verified here; it is checked later (#1279) and is not a
+  prerequisite because the Seatbelt layer is required either way.
+- Contract prohibition injection (the dispatch tool) and worker launch wiring
+  (CommandMate) belong to separate Issues in their own repositories. Until that
+  wiring exists, the launcher must invoke `scripts/worker-sandbox-exec.sh` and
+  set `CM_ROLE=worker` for the worker session; a worker session started without
+  the wrapper has only the CLI deny rules and the script guard.
+- The Seatbelt profile is path-based: a hard-linked or moved binary at an
+  unlisted path, and a `~/.gemini` at an unlisted path, are outside its deny
+  set. The wrapper denies the discovered/specified `agy` paths, their canonical
+  targets, `$HOME/.gemini` (lexical and canonical), and each `--gemini` path.
+- Non-macOS platforms run no worker through the wrapper: it exits non-zero
+  rather than passing the command unconfined.
+- A worker can overwrite the gitignored local settings files, which weakens
+  layer 2 only; layer 1 still holds whenever the session runs through the
+  wrapper.
+
 ## 2. Authority
 
 | Action | Decided by | Notes |

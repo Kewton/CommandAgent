@@ -29,6 +29,11 @@ Prepares one Issue worktree for a CommandMate dispatch in this fixed order:
                    rewrite the command-code alias when the pin sticks
   4. worker-skill: install cmate-worker-development (never with --git) when the
                    launcher does not report it installed
+     worker-deny: merge permissions.deny rules for ~/.gemini and agy into the
+                  gitignored .claude/settings.local.json and
+                  .commandcode/settings.local.json; existing rules are kept,
+                  invalid JSON fails without overwriting, and a second run
+                  changes nothing
   5. check         finish by running check-issue-worktree.sh and exiting with
                    its status
 
@@ -283,6 +288,7 @@ if [ "$dry_run" -eq 1 ]; then
   echo "   require $worktree/.claude/skills/$skill_id/SKILL.md"
   echo "   read: $launcher $SKILL_CMD status $skill_id --worktree $worktree_id"
   echo "   run: $launcher $SKILL_CMD install $skill_id --worktree $worktree_id -y (when missing)"
+  echo "   worker-deny: merge permissions.deny (~/.gemini and agy) into .claude/settings.local.json and .commandcode/settings.local.json"
   echo "5. check:"
   echo "   run: $CHECK_SCRIPT $worktree --commandmate $launcher --worktree-id $worktree_id"
   if [ -e "$home_config" ]; then
@@ -416,6 +422,82 @@ else
   echo "  installing $skill_id"
   run_launcher "$SKILL_CMD" install "$skill_id" --worktree "$worktree_id" -y
 fi
+
+echo "worker-deny:"
+python3 - "$worktree" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+REQUIRED = [
+    "Read(~/.gemini)",
+    "Read(~/.gemini/**)",
+    "Glob(~/.gemini/**)",
+    "Grep(~/.gemini/**)",
+    "Edit(~/.gemini/**)",
+    "Bash(agy:*)",
+]
+
+worktree = Path(sys.argv[1])
+targets = [
+    worktree / ".claude" / "settings.local.json",
+    worktree / ".commandcode" / "settings.local.json",
+]
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+loaded = []
+for path in targets:
+    if path.is_symlink():
+        fail("refusing symlinked worker settings: " + str(path))
+    if not path.exists():
+        loaded.append((path, None, False))
+        continue
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
+        fail("cannot read worker settings " + str(path) + ": " + str(error))
+    if not isinstance(data, dict):
+        fail("worker settings must be a JSON object: " + str(path))
+    permissions = data.get("permissions")
+    if permissions is not None and not isinstance(permissions, dict):
+        fail("permissions must be a JSON object: " + str(path))
+    if isinstance(permissions, dict):
+        deny = permissions.get("deny")
+        if deny is not None and (
+            not isinstance(deny, list) or not all(isinstance(rule, str) for rule in deny)
+        ):
+            fail("permissions.deny must be a list of strings: " + str(path))
+    loaded.append((path, data, True))
+
+changed = []
+for path, data, existed in loaded:
+    if data is None:
+        data = {}
+    permissions = data.get("permissions")
+    if not isinstance(permissions, dict):
+        permissions = {}
+        data["permissions"] = permissions
+    deny = permissions.get("deny")
+    if not isinstance(deny, list):
+        deny = []
+        permissions["deny"] = deny
+    before = list(deny)
+    for rule in REQUIRED:
+        if rule not in deny:
+            deny.append(rule)
+    if existed and deny == before:
+        continue
+    changed.append((path, data))
+
+for path, data in changed:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
 
 echo "check:"
 "$CHECK_SCRIPT" "$worktree" --commandmate "$launcher" --worktree-id "$worktree_id"

@@ -238,6 +238,8 @@ ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
   scripts/agy-parallel.py \
   tests/test_agy_parallel.py
 python3 -m pytest tests/test_agy_parallel.py -q
+ruff check --isolated --select E4,E7,E9,F,I --ignore E402 tests/test_worker_sandbox.py
+python3 -m pytest tests/test_worker_sandbox.py -q
 ruff check --isolated --select E4,E7,E9,F,I --ignore E402 \
   tests/test_verify_rust_tests.py
 python3 -m pytest tests/test_verify_rust_tests.py -q
