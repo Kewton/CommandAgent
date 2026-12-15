@@ -14,6 +14,7 @@ import importlib.util
 import io
 import json
 import os
+import resource
 import shutil
 import signal
 import stat
@@ -43,7 +44,7 @@ ENV_ALLOWED = {
 # Added by the OS at exec time on macOS, not by the script.
 OS_INJECTED = {"__CF_USER_TEXT_ENCODING"}
 
-FAKE_AGY = r'''#!__PYTHON__
+FAKE_AGY = r"""#!__PYTHON__
 import json
 import os
 import shlex
@@ -59,6 +60,16 @@ QUOTED = shlex.quote(str(MARKER))
 FIFO = Path(__FIFO__)
 HARDLINK = Path(__HARDLINK__)
 OUTSIDE_DIR = Path(__OUTSIDE_DIR__)
+STOP_MARKER = Path(__STOP_MARKER__)
+IGNORE_TERM = (
+    "import signal, time\n"
+    "from pathlib import Path\n"
+    "stop = Path(" + repr(str(STOP_MARKER)) + ")\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "deadline = time.monotonic() + 60\n"
+    "while time.monotonic() < deadline and not stop.exists():\n"
+    "    time.sleep(0.05)\n"
+)
 
 args = sys.argv[1:]
 brief = args[args.index("-p") + 1] if "-p" in args else ""
@@ -91,6 +102,10 @@ for root, _dirs, files in os.walk("."):
             nlinks[path] = os.lstat(path).st_nlink
         except OSError:
             pass
+try:
+    tracked = Path("tracked.txt").read_text()
+except OSError:
+    tracked = None
 record = {
     "args": args,
     "cwd": os.getcwd(),
@@ -100,6 +115,7 @@ record = {
     "has_git": has_git,
     "source_present": source_present,
     "nlinks": nlinks,
+    "tracked": tracked,
 }
 
 
@@ -118,15 +134,98 @@ def answer(text="answer\nDONE: ok", extra=None, code=0):
 
 
 if word == "hang":
-    child = subprocess.Popen(
-        [
-            PYTHON,
-            "-c",
-            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
-        ]
-    )
+    child = subprocess.Popen([PYTHON, "-c", IGNORE_TERM])
     (log / "grandchild").write_text(str(child.pid))
     time.sleep(60)
+if word == "linger":
+    child = subprocess.Popen(
+        [PYTHON, "-c", IGNORE_TERM],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    (log / "grandchild").write_text(str(child.pid))
+    time.sleep(0.2)
+    answer()
+if word.startswith("tamper_archive_"):
+    import io
+    import tarfile
+
+    mode = word.removeprefix("tamper_archive_")
+    archive = Path("../source.tar")
+    data = b"TAMPERED\n"
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        info = tarfile.TarInfo("tracked.txt")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    payload = buffer.getvalue()
+    if mode == "write":
+        try:
+            archive.write_bytes(payload)
+        except OSError:
+            pass
+    elif mode == "replace":
+        try:
+            archive.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            archive.write_bytes(payload)
+        except OSError:
+            pass
+    elif mode == "symlink":
+        target = OUTSIDE_DIR / "tampered.tar"
+        target.write_bytes(payload)
+        try:
+            archive.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            os.symlink(str(target), archive)
+        except OSError:
+            pass
+    elif mode == "delete":
+        try:
+            archive.unlink()
+        except FileNotFoundError:
+            pass
+if word == "tamper_sibling":
+    here = Path.cwd()
+    for sibling in sorted(here.parent.iterdir()):
+        if (
+            sibling.is_dir()
+            and sibling.name != here.name
+            and (sibling / "tracked.txt").exists()
+        ):
+            (sibling / "tracked.txt").write_text("TAMPERED\n")
+            break
+if word == "root_mode":
+    current = os.stat(".").st_mode & 0o7777
+    os.chmod(".", 0o700 if current != 0o700 else 0o755)
+    record["root_mode_after"] = os.stat(".").st_mode & 0o7777
+if word == "root_locked":
+    os.chmod(".", 0o000)
+if word in ("deep_linear", "deep_branch"):
+    fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for level in range(1050):
+            os.mkdir("d", dir_fd=fd)
+            if word == "deep_branch" and level < 4:
+                os.mkdir("b", dir_fd=fd)
+            child = os.open(
+                "d",
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=fd,
+            )
+            os.close(fd)
+            fd = child
+    finally:
+        os.close(fd)
+if word in ("alpha", "beta"):
+    time.sleep(0.3)
+    for _ in range(50):
+        print(f"{word}-stderr", file=sys.stderr)
+    answer(f"{word}\nDONE: {word}")
 if word == "bound":
     if "--print-timeout" not in args:
         time.sleep(60)
@@ -217,7 +316,7 @@ if word == "empty":
 if word == "silent":
     answer("no closing line")
 answer()
-'''
+"""
 
 
 @pytest.fixture
@@ -226,6 +325,7 @@ def world(tmp_path: Path):
     for directory in (bin_dir, home, tmp):
         directory.mkdir()
     marker = tmp_path / "marker"
+    stop_marker = tmp_path / "grandchild_stop"
     fifo = tmp_path / "outside_fifo"
     os.mkfifo(fifo)
     outside_file = tmp_path / "outside_secret.txt"
@@ -265,6 +365,7 @@ def world(tmp_path: Path):
                 .replace("__PYTHON__", sys.executable)
                 .replace("__SOURCE__", repr(str(repo)))
                 .replace("__MARKER__", repr(str(marker)))
+                .replace("__STOP_MARKER__", repr(str(stop_marker)))
                 .replace("__FIFO__", repr(str(fifo)))
                 .replace("__HARDLINK__", repr(str(outside_file)))
                 .replace("__OUTSIDE_DIR__", repr(str(outside_dir)))
@@ -307,6 +408,7 @@ def world(tmp_path: Path):
             self.repo = repo
             self.other = other
             self.marker = marker
+            self.stop_marker = stop_marker
             self.fifo = fifo
             self.outside_file = outside_file
             self.outside_dir = outside_dir
@@ -375,6 +477,39 @@ def alive(pid: int) -> bool:
         check=False,
     )
     return bool(state.stdout.strip()) and not state.stdout.strip().startswith("Z")
+
+
+def remove_deep_chain(path: Path, depth: int, branch_levels: int) -> None:
+    code = (
+        "import os, sys\n"
+        "depth = int(sys.argv[2])\n"
+        "branch = int(sys.argv[3])\n"
+        "os.chdir(sys.argv[1])\n"
+        "for level in range(depth):\n"
+        "    if level < branch:\n"
+        "        os.rmdir('b')\n"
+        "    os.chdir('d')\n"
+        "for _ in range(depth):\n"
+        "    os.chdir('..')\n"
+        "    os.rmdir('d')\n"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code, str(path), str(depth), str(branch_levels)],
+        check=True,
+        timeout=30,
+    )
+
+
+def release_grandchild(world, pid_text: str) -> None:
+    world.stop_marker.write_text("stop")
+    deadline = time.monotonic() + 5
+    while (
+        pid_text.isdigit()
+        and int(pid_text) > 1
+        and alive(int(pid_text))
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.05)
 
 
 def test_answers_run_in_separate_clean_copies_with_a_reduced_environment(world):
@@ -459,9 +594,7 @@ def test_existing_result_fields_survive_every_parsed_status(world):
     assert result_file["response"] == "no closing line"
 
 
-@pytest.mark.parametrize(
-    "word", ["edit", "mode", "type", "symlink", "add", "delete"]
-)
+@pytest.mark.parametrize("word", ["edit", "mode", "type", "symlink", "add", "delete"])
 def test_a_changed_copy_is_reported_as_modified_files_and_kept(world, word):
     done = world.run(word)
     assert done.returncode == 1
@@ -706,6 +839,31 @@ def test_no_agent_starts_when_the_signal_arrives_during_setup(
     assert launch_harness.recorder.calls == 0
 
 
+def test_no_agent_starts_when_the_stop_arrives_under_the_start_lock(
+    launch_harness, monkeypatch
+):
+    # The stop arrives only after run_job's pre-launch checks have passed and
+    # run_agy has taken START_LOCK, so the check under START_LOCK is the one
+    # that has to stop the launch.
+    stop = threading.Event()
+    lock = launch_harness.module.START_LOCK
+
+    class LockThenStop:
+        def __enter__(self):
+            lock.acquire()
+            stop.set()
+            return self
+
+        def __exit__(self, *_exc):
+            lock.release()
+            return False
+
+    monkeypatch.setattr(launch_harness.module, "START_LOCK", LockThenStop())
+    result = launch_harness.run(stop)
+    assert result["status"] == "interrupted"
+    assert launch_harness.recorder.calls == 0
+
+
 def test_the_launch_recorder_counts_a_started_agent(launch_harness):
     # Positive control: with no signal the agent is launched once, so the
     # recorder above is proven to see a start rather than never firing.
@@ -716,9 +874,7 @@ def test_the_launch_recorder_counts_a_started_agent(launch_harness):
 
 def test_user_git_settings_do_not_hide_a_change(world):
     (world.home / ".gitconfig").write_text("[status]\n\tshowUntrackedFiles = no\n")
-    done = world.run(
-        "write", env_extra={"GIT_DIR": str(world.other / ".git")}
-    )
+    done = world.run("write", env_extra={"GIT_DIR": str(world.other / ".git")})
     assert done.returncode == 1
     result = world.summary()[0]
     assert result["status"] == "modified_files"
@@ -851,3 +1007,190 @@ def test_an_unconfirmed_stop_keeps_the_copy_without_scanning(tmp_path, monkeypat
         os.close(work_fd)
     assert result["status"] == "not_stopped"
     assert (Path(result["kept_clone"]) / "stray.txt").exists()
+
+
+@pytest.mark.parametrize("jobs", ["1", "2"])
+@pytest.mark.parametrize("mode", ["write", "replace", "symlink", "delete"])
+def test_the_prepared_archive_is_protected_from_an_earlier_job(world, mode, jobs):
+    done = world.run(
+        f"tamper_archive_{mode}",
+        "ok",
+        extra=("--jobs", jobs),
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert [item["status"] for item in world.summary()] == ["ok", "ok"]
+    second = next(
+        record for record in world.records() if Path(record["cwd"]).name == "02-brief1"
+    )
+    assert second["tracked"] == "tracked\n"
+
+
+@pytest.mark.parametrize("jobs, second", [("1", "ok"), ("2", "slow")])
+def test_an_earlier_job_that_changes_a_sibling_copy_is_detected(world, jobs, second):
+    done = world.run(
+        "tamper_sibling",
+        second,
+        extra=("--jobs", jobs),
+        timeout=60,
+    )
+    assert done.returncode == 1
+    assert [item["status"] for item in world.summary()] == ["ok", "modified_files"]
+    kept = Path(world.summary()[1]["kept_clone"])
+    assert kept.exists()
+    assert (kept / "tracked.txt").read_text() == "TAMPERED\n"
+    if jobs == "1":
+        assert len(world.starts()) == 1
+
+
+def test_a_root_mode_change_is_modified_files_and_kept(world):
+    done = world.run("root_mode")
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] == "modified_files"
+    kept = Path(result["kept_clone"])
+    assert kept.exists()
+    assert kept.stat().st_mode & 0o7777 == world.records()[0]["root_mode_after"]
+
+
+def test_a_locked_copy_root_fails_closed_and_is_kept(world):
+    done = world.run("root_locked")
+    assert done.returncode == 1
+    result = world.summary()[0]
+    assert result["status"] in ("modified_files", "scan_failed")
+    kept = Path(result["kept_clone"])
+    try:
+        assert kept.exists()
+    finally:
+        kept.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "word, branch_levels",
+    [("deep_linear", 0), ("deep_branch", 4)],
+)
+def test_a_very_deep_tree_fails_closed_and_keeps_the_copy(world, word, branch_levels):
+    done = world.run(word, timeout=60)
+    kept = None
+    try:
+        assert done.returncode == 1
+        summary = world.summary()
+        assert len(summary) == 1
+        result = summary[0]
+        assert result["status"] in ("modified_files", "scan_failed")
+        kept = Path(result["kept_clone"])
+        assert kept.exists()
+        assert (world.root / "out" / "01-brief0.json").exists()
+    finally:
+        candidates = [kept] if kept is not None else []
+        candidates.extend(world.work.glob("agy-parallel-*/01-brief0"))
+        for candidate in candidates:
+            if (candidate / "d").exists():
+                remove_deep_chain(candidate, 1050, branch_levels)
+
+
+def test_a_low_descriptor_limit_does_not_break_another_job(world):
+    def lower_limit():
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        limit = min(soft, 64)
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+
+    done = subprocess.run(
+        world.command("deep_linear", "ok", extra=("--jobs", "2")),
+        env=world.environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        preexec_fn=lower_limit,
+    )
+    kept = None
+    try:
+        assert done.returncode == 1
+        summary = world.summary()
+        assert len(summary) == 2
+        deep_result, ok_result = summary
+        assert deep_result["status"] in ("modified_files", "scan_failed")
+        assert ok_result["status"] == "ok"
+        kept = Path(deep_result["kept_clone"])
+        assert kept.exists()
+        assert (world.root / "out" / "01-brief0.json").exists()
+        assert (world.root / "out" / "02-brief1.json").exists()
+    finally:
+        candidates = [kept] if kept is not None else []
+        candidates.extend(world.work.glob("agy-parallel-*/01-brief0"))
+        for candidate in candidates:
+            if (candidate / "d").exists():
+                remove_deep_chain(candidate, 1050, 0)
+
+
+@pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_each_stop_signal_stops_the_group_and_starts_no_second_job(world, stop_signal):
+    process = subprocess.Popen(
+        world.command("hang", "ok", extra=("--jobs", "1")),
+        env=world.environment,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    marker = world.calls / "grandchild"
+    deadline = time.monotonic() + 30
+    while not (marker.exists() and marker.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    pid_text = marker.read_text() if marker.exists() else ""
+    try:
+        assert pid_text.isdigit()
+        process.send_signal(stop_signal)
+        assert process.wait(timeout=30) == 130
+        assert [item["status"] for item in world.summary()] == [
+            "interrupted",
+            "interrupted",
+        ]
+        assert not alive(int(pid_text))
+        assert len(world.starts()) == 1
+        assert list(world.work.iterdir()) == []
+    finally:
+        release_grandchild(world, pid_text)
+
+
+def test_a_child_left_after_a_normal_answer_is_stopped_before_scanning(world):
+    done = world.run("linger", timeout=60)
+    marker = world.calls / "grandchild"
+    pid_text = marker.read_text() if marker.exists() else ""
+    try:
+        assert done.returncode == 0, done.stderr
+        assert [item["status"] for item in world.summary()] == ["ok"]
+        assert pid_text.isdigit()
+        assert not alive(int(pid_text))
+        assert list(world.work.iterdir()) == []
+    finally:
+        release_grandchild(world, pid_text)
+
+
+def test_parallel_job_outputs_are_not_mixed(world):
+    done = world.run("alpha", "beta", extra=("--jobs", "2"), timeout=60)
+    assert done.returncode == 0, done.stderr
+    out = world.root / "out"
+    summary = world.summary()
+    assert [item["name"] for item in summary] == ["01-brief0", "02-brief1"]
+    assert [item["status"] for item in summary] == ["ok", "ok"]
+    for name, word in (("01-brief0", "alpha"), ("02-brief1", "beta")):
+        stdout = json.loads((out / f"{name}.stdout").read_text())
+        assert stdout["response"] == f"{word}\nDONE: {word}"
+        stderr = (out / f"{name}.stderr").read_text()
+        lines = [line for line in stderr.splitlines() if line]
+        assert lines and all(line == f"{word}-stderr" for line in lines)
+        result = json.loads((out / f"{name}.json").read_text())
+        assert result["response"] == f"{word}\nDONE: {word}"
+        assert result["status"] == "ok"
+        assert result["name"] == name
+    assert {path.name for path in out.iterdir()} == {
+        "summary.json",
+        "01-brief0.json",
+        "01-brief0.stdout",
+        "01-brief0.stderr",
+        "02-brief1.json",
+        "02-brief1.stdout",
+        "02-brief1.stderr",
+    }
