@@ -939,3 +939,47 @@ def test_sync_failure_stops_before_the_pin(
     assert result.returncode != 0
     assert "sync failed" in result.stderr
     assert "instances wt-1 list --json" not in fake.calls()
+
+
+def test_empty_commandmate_value_is_a_usage_error(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    fake = fake_for(tmp_path, worktree)
+
+    result = prepare(worktree, env, "")
+
+    assert result.returncode == 2
+    assert "usage: prepare-issue-worktree.sh" in result.stderr
+    assert fake.calls() == []
+
+
+def test_check_empty_commandmate_value_with_worktree_id_is_accepted(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+
+    result = check(worktree, env, "")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_cargo_config_missing_target_dir_fails_the_final_check(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    config = write_config(worktree, tmp_path)
+    config.write_text("[build]\n", encoding="utf-8")
+    write_skill(worktree)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "cargo-config" in result.stdout.split()
+    assert "missing [build] target-dir" in result.stderr

@@ -296,3 +296,108 @@ def test_broken_python_does_not_hide_the_existing_checks(
 
     assert result.returncode != 0
     assert result.stdout.split() == ["cargo-config"]
+
+
+def test_empty_commandmate_with_worktree_id_is_treated_as_no_launcher(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+
+    result = run_script(
+        worktree, env, "--commandmate", "", "--worktree-id", "worktree-id-1"
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_empty_commandmate_without_worktree_id_is_usage(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+
+    result = run_script(worktree, env, "--commandmate", "")
+
+    assert result.returncode == 2
+    assert "--commandmate and --worktree-id must be given together" in result.stderr
+
+
+def set_cargo_config(worktree: Path, content: str) -> None:
+    (worktree / ".cargo/config.toml").write_text(content, encoding="utf-8")
+
+
+def test_cargo_config_content_rule_accepts_a_valid_config(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    target = tmp_path / "cargo-target" / worktree.name
+    set_cargo_config(worktree, f'[build]\ntarget-dir = "{target}"\n')
+
+    result = run_script(worktree, env)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ('[package]\nname = "x"\n', "missing [build] section"),
+        ("[build]\n", "missing [build] target-dir"),
+        ('[build]\ntarget-dir = "cargo-target/x"\n', "target-dir is not absolute"),
+        ('[build\ntarget-dir = "/tmp/x"\n', "cannot read"),
+    ],
+)
+def test_cargo_config_content_rule_names_missing_or_invalid_fields(
+    tmp_path: Path,
+    env: dict[str, str],
+    content: str,
+    message: str,
+) -> None:
+    worktree = make_worktree(tmp_path)
+    set_cargo_config(worktree, content)
+
+    result = run_script(worktree, env)
+
+    assert_only(result, "cargo-config")
+    assert message in result.stderr
+
+
+def test_cargo_config_target_dir_with_another_worktree_name_is_named(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    target = tmp_path / "cargo-target" / "another-worktree-name"
+    set_cargo_config(worktree, f'[build]\ntarget-dir = "{target}"\n')
+
+    result = run_script(worktree, env)
+
+    assert_only(result, "cargo-config")
+    assert "target-dir does not end with the worktree name" in result.stderr
+
+
+def test_cargo_config_target_dir_inside_the_worktree_is_named(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    target = worktree / "cargo-target" / worktree.name
+    set_cargo_config(worktree, f'[build]\ntarget-dir = "{target}"\n')
+
+    result = run_script(worktree, env)
+
+    assert_only(result, "cargo-config")
+    assert "target-dir points inside the worktree" in result.stderr
+
+
+def test_home_cargo_config_blocks_an_otherwise_valid_config(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(tmp_path)
+    home_config = Path(env["HOME"]) / ".cargo" / "config.toml"
+    home_config.parent.mkdir()
+    home_config.write_text('[build]\ntarget-dir = "/tmp/elsewhere"\n', encoding="utf-8")
+
+    result = run_script(worktree, env)
+
+    assert_only(result, "cargo-config")
+    assert "unexpected user-level cargo config" in result.stderr

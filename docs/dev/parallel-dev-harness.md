@@ -376,14 +376,36 @@ Approval is always written, never implied: the PM's dispatch brief says
    worktree created by hand without `--prepare-worktrees`. Besides the skill it
    checks the worktree's `.cargo/config.toml` and that the worktree is clean,
    and it prints `cargo-config`, `worker-skill` or `clean` for each missing
-   item: fix `cargo-config` with `install-worktree-config <worktree>` (section
-   3 of team-operations), `worker-skill` with the install command above, and
-   `clean` by committing the listed changes; then rerun it. Stop and report if
-   it still exits non-zero. The same check also reports the optional
-   `sccache` wrapper on stderr (`rustc-wrapper: <name> (found|not found)` or
-   `rustc-wrapper: not configured`); that line is informational because the
+   item. The `clean` check runs `git -C <worktree> status --porcelain`, which
+   may refresh and rewrite the Git index file; the script itself never creates,
+   installs, or repairs files of its own. Fix each item as follows:
+   - `cargo-config`: run `install-worktree-config <worktree>` to write
+     `<worktree>/.cargo/config.toml`, then confirm it exists and
+     `~/.cargo/config.toml` does not (see the home-config steps below).
+   - `worker-skill`: install with
+     `commandmate skill install cmate-worker-development --worktree <id> -y`
+     (without `--git`).
+   - `clean`: `git -C <worktree> status --porcelain` must print nothing; commit
+     or set aside the changes it lists, then rerun the check.
+   Stop and report if it still exits non-zero. The same check also reports the
+   optional `sccache` wrapper on stderr (`rustc-wrapper: <name> (found|not found)`
+   or `rustc-wrapper: not configured`); that line is informational because the
    cache is opt-in. Setup, the cache-size cap and the verification steps are in
    "Machine resources" (section 3) of team-operations.
+
+   **Cargo config and `~/.cargo/config.toml`.** The heavy-lock cargo config is
+   written to the worktree's `.cargo/config.toml`, never to
+   `~/.cargo/config.toml`; a home-level config can shadow the worktree check.
+   `prepare-issue-worktree.sh` refuses to run while `~/.cargo/config.toml`
+   exists, and `check-issue-worktree.sh` reports `cargo-config` for it. When
+   `~/.cargo/config.toml` exists, fix it in this order:
+   1. Move `~/.cargo/config.toml` out of the way (or delete it if its settings
+      are not needed), so the file no longer exists.
+   2. Run `install-worktree-config <worktree>` to write
+      `<worktree>/.cargo/config.toml`.
+   3. Confirm `<worktree>/.cargo/config.toml` exists and
+      `~/.cargo/config.toml` does not, then rerun
+      `scripts/check-issue-worktree.sh <worktree>`.
 
    Dispatch sends without `--instance`, so the worker CLI is the worktree's
    default (`cliToolId` in `commandmate ls --json`). New worktrees default to
