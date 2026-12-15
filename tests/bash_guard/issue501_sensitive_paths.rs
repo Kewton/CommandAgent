@@ -362,7 +362,7 @@ fn bash_moving_copying_or_linking_a_credential_is_denied_before_execution() {
             "{command} changed .env"
         );
         assert!(
-            !root.join("x").exists(),
+            root.join("x").symlink_metadata().is_err(),
             "{command} created x after refusal"
         );
     }

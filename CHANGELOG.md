@@ -10,7 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Tests and docs: the #696 decision not to add a macOS `file-write*` deny for workspace credentials is recorded in `SECURITY.md`, and a Bash guard regression test pins that `mv .env x`, `cp .env x`, and `ln -s .env x` are refused before execution while copying `.env.example` stays allowed. (#696)
+- Tests and docs: the #696 decision not to add a macOS `file-write*`/`file-write-unlink` deny for workspace credentials is recorded in `SECURITY.md`, and a Bash guard regression test pins that `mv .env x`, `cp .env x`, and `ln -s .env x` are refused before execution while copying `.env.example` stays allowed. (#696)
 - Tests: the remaining lib tests across the planner, workflow, TUI,
   headless_summary and model_probe modules now take the `SandboxTestState`
   guard (through their shared fixtures or a line-neutral guard and temp dir),

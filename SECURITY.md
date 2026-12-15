@@ -147,24 +147,32 @@ command before the shell starts.
   both backends import. Denial is decided by name and path: it closes a
   credential reached through a non-secret symlink, a file named by an environment
   variable such as `BASH_ENV`, and a name an interpreter assembles at run time
-  when that assembled name is itself a denied name. It does not deny a new name:
-  on macOS, renaming a credential inside the writable workspace, copying it to
-  another name, or creating a symlink to it leaves the credential readable under
-  the new name. This is a documented limit (Issue #669). Issue #696 decided not
-  to close it (option A): a `file-write*`/`file-write-unlink` deny on those names
-  would stop the rename, but it would also break legitimate tasks where the agent
-  creates and edits `.env` and similar files (`cp .env.example .env`, atomic
-  write), so the sandbox rules stay unchanged. Instead, the Bash lexical guard
-  (Issue #501) refuses a reference to a credential name before execution,
+  when that assembled name is itself a denied name. Seatbelt matches the resolved
+  path, so a symlink to a credential is denied, and copying a credential fails
+  because the source read is denied. It does not deny a new name: on macOS,
+  renaming a credential inside the writable workspace leaves the credential
+  readable under the new name, and renaming a parent directory can reach a
+  credential denied by a path sequence. This is a documented limit (Issue #669).
+  Issue #696 decided not to close it: closing it would need a
+  `file-write-unlink` or `file-write*` deny on those names. A `file-write-unlink`
+  deny stops unlink, rename, and atomic write (the rename-over step) but not new
+  creation or overwrite; a `file-write*` deny also stops creation and overwrite.
+  Both would break legitimate tasks that never spell the credential name in the
+  command string, such as a script, a verifier or dependency-setup step, an
+  atomic write, or `git checkout`/`git stash` creating or updating `.env` and
+  similar files, so the sandbox rules stay unchanged. Instead, the Bash lexical
+  guard (Issue #501) refuses a reference to a credential name before execution,
   including `mv .env x`, `cp .env x`, and `ln -s .env x`; the regression test is
   `bash_moving_copying_or_linking_a_credential_is_denied_before_execution` in
   `tests/bash_guard/issue501_sensitive_paths.rs`. The lexical guard is syntactic
   and can be bypassed by a dynamically assembled name or an indirect script, so
   the OS read sandbox remains the last layer and the macOS rename limit above
-  still applies; use `--sandbox required` to refuse a run when the backend is
-  unavailable. The credentials denied by a path sequence (`.aws/credentials`,
-  `.docker/config.json`,
-  `.config/gcloud/application_default_credentials.json`) can also be reached by
+  still applies. `--sandbox required` refuses Bash, verifier, and dependency-setup
+  commands with `bash_sandbox_unavailable` when the backend is unavailable; the
+  default `auto` continues with lexical checks only in that case. The credentials
+  denied by a path sequence (`.aws/credentials`, `.docker/config.json`,
+  `.config/gcloud/application_default_credentials.json`,
+  `.cargo/credentials.toml`, `.cargo/credentials`) can also be reached by
   renaming a parent directory; that limit is unchanged.
   - A secret reached from an off-list path through a bind mount, or through a
     hardlink created outside the isolation, is not denied on either OS. Creating
