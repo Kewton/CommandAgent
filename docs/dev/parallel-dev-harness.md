@@ -64,11 +64,13 @@ The one way an AI session runs `agy` is:
 python3 scripts/agy-parallel.py <brief>... --out <empty-dir> [--jobs 2] [--rev <commit>]
 ```
 
-- Precondition: a run starts only when the integrated check is GO for the work
-  being reviewed (the judge's GO on integrated `develop`, section 5) and the
-  single approval described under Approval below covers that run. Both are
-  required; this adds a precondition and does not relax any prohibition in this
-  section.
+- Precondition: for the integrated `develop` state, a run starts only when the
+  integrated check on `develop` is GO (the judge's GO on integrated `develop`,
+  section 5), and every run needs the single approval described under Approval
+  below. The unmerged-branch reviews and pre-start approach concretization
+  below are not blocked by the integrated-check precondition; each counts
+  against that approval. This adds a precondition and does not relax any
+  prohibition in this section.
 - Who: the PM and the development leader. The leader runs it only while the
   user is watching. The PM may also run it while the user is away (user
   decision, 2026-12-05, 「PMが agy -p を使用して実施するようにしてほしい」).

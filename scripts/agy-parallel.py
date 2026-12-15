@@ -176,13 +176,6 @@ def end_group(process: subprocess.Popen) -> bool:
     return False
 
 
-def snapshot(directory: int) -> dict[str, tuple]:
-    """Record every entry under an open directory, following nothing."""
-    entries: dict[str, tuple] = {}
-    walk(directory, "", entries)
-    return entries
-
-
 def open_directory(root: int, parts: list[str]) -> int:
     """Open a directory below ``root`` one component at a time, never a link."""
     parent = root

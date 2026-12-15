@@ -60,9 +60,15 @@ QUOTED = shlex.quote(str(MARKER))
 FIFO = Path(__FIFO__)
 HARDLINK = Path(__HARDLINK__)
 OUTSIDE_DIR = Path(__OUTSIDE_DIR__)
+STOP_MARKER = Path(__STOP_MARKER__)
 IGNORE_TERM = (
-    "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-    "time.sleep(60)"
+    "import signal, time\n"
+    "from pathlib import Path\n"
+    "stop = Path(" + repr(str(STOP_MARKER)) + ")\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "deadline = time.monotonic() + 60\n"
+    "while time.monotonic() < deadline and not stop.exists():\n"
+    "    time.sleep(0.05)\n"
 )
 
 args = sys.argv[1:]
@@ -319,6 +325,7 @@ def world(tmp_path: Path):
     for directory in (bin_dir, home, tmp):
         directory.mkdir()
     marker = tmp_path / "marker"
+    stop_marker = tmp_path / "grandchild_stop"
     fifo = tmp_path / "outside_fifo"
     os.mkfifo(fifo)
     outside_file = tmp_path / "outside_secret.txt"
@@ -358,6 +365,7 @@ def world(tmp_path: Path):
                 .replace("__PYTHON__", sys.executable)
                 .replace("__SOURCE__", repr(str(repo)))
                 .replace("__MARKER__", repr(str(marker)))
+                .replace("__STOP_MARKER__", repr(str(stop_marker)))
                 .replace("__FIFO__", repr(str(fifo)))
                 .replace("__HARDLINK__", repr(str(outside_file)))
                 .replace("__OUTSIDE_DIR__", repr(str(outside_dir)))
@@ -400,6 +408,7 @@ def world(tmp_path: Path):
             self.repo = repo
             self.other = other
             self.marker = marker
+            self.stop_marker = stop_marker
             self.fifo = fifo
             self.outside_file = outside_file
             self.outside_dir = outside_dir
@@ -491,9 +500,16 @@ def remove_deep_chain(path: Path, depth: int, branch_levels: int) -> None:
     )
 
 
-def kill_leftover(pid_text: str) -> None:
-    if pid_text.isdigit() and alive(int(pid_text)):
-        subprocess.run(["kill", "-KILL", pid_text], check=False)
+def release_grandchild(world, pid_text: str) -> None:
+    world.stop_marker.write_text("stop")
+    deadline = time.monotonic() + 5
+    while (
+        pid_text.isdigit()
+        and int(pid_text) > 1
+        and alive(int(pid_text))
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.05)
 
 
 def test_answers_run_in_separate_clean_copies_with_a_reduced_environment(world):
@@ -823,6 +839,31 @@ def test_no_agent_starts_when_the_signal_arrives_during_setup(
     assert launch_harness.recorder.calls == 0
 
 
+def test_no_agent_starts_when_the_stop_arrives_under_the_start_lock(
+    launch_harness, monkeypatch
+):
+    # The stop arrives only after run_job's pre-launch checks have passed and
+    # run_agy has taken START_LOCK, so the check under START_LOCK is the one
+    # that has to stop the launch.
+    stop = threading.Event()
+    lock = launch_harness.module.START_LOCK
+
+    class LockThenStop:
+        def __enter__(self):
+            lock.acquire()
+            stop.set()
+            return self
+
+        def __exit__(self, *_exc):
+            lock.release()
+            return False
+
+    monkeypatch.setattr(launch_harness.module, "START_LOCK", LockThenStop())
+    result = launch_harness.run(stop)
+    assert result["status"] == "interrupted"
+    assert launch_harness.recorder.calls == 0
+
+
 def test_the_launch_recorder_counts_a_started_agent(launch_harness):
     # Positive control: with no signal the agent is launched once, so the
     # recorder above is proven to see a start rather than never firing.
@@ -1065,20 +1106,24 @@ def test_a_low_descriptor_limit_does_not_break_another_job(world):
         check=False,
         preexec_fn=lower_limit,
     )
-    assert done.returncode == 1
-    summary = world.summary()
-    assert len(summary) == 2
-    deep_result, ok_result = summary
-    assert deep_result["status"] in ("modified_files", "scan_failed")
-    assert ok_result["status"] == "ok"
-    kept = Path(deep_result["kept_clone"])
+    kept = None
     try:
+        assert done.returncode == 1
+        summary = world.summary()
+        assert len(summary) == 2
+        deep_result, ok_result = summary
+        assert deep_result["status"] in ("modified_files", "scan_failed")
+        assert ok_result["status"] == "ok"
+        kept = Path(deep_result["kept_clone"])
         assert kept.exists()
         assert (world.root / "out" / "01-brief0.json").exists()
         assert (world.root / "out" / "02-brief1.json").exists()
     finally:
-        if (kept / "d").exists():
-            remove_deep_chain(kept, 1050, 0)
+        candidates = [kept] if kept is not None else []
+        candidates.extend(world.work.glob("agy-parallel-*/01-brief0"))
+        for candidate in candidates:
+            if (candidate / "d").exists():
+                remove_deep_chain(candidate, 1050, 0)
 
 
 @pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
@@ -1106,10 +1151,7 @@ def test_each_stop_signal_stops_the_group_and_starts_no_second_job(world, stop_s
         assert len(world.starts()) == 1
         assert list(world.work.iterdir()) == []
     finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=30)
-        kill_leftover(pid_text)
+        release_grandchild(world, pid_text)
 
 
 def test_a_child_left_after_a_normal_answer_is_stopped_before_scanning(world):
@@ -1123,7 +1165,7 @@ def test_a_child_left_after_a_normal_answer_is_stopped_before_scanning(world):
         assert not alive(int(pid_text))
         assert list(world.work.iterdir()) == []
     finally:
-        kill_leftover(pid_text)
+        release_grandchild(world, pid_text)
 
 
 def test_parallel_job_outputs_are_not_mixed(world):
