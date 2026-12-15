@@ -432,6 +432,57 @@ workspace credentials) at the kernel; the remaining forms are tracked by #502.
 Keep real secrets outside the agent workspace and edit the template files
 instead.
 
+## Documented Limits Carried Over from #697
+
+These limits were accepted in the #697 review and are recorded here beside the
+rest of the security model.
+
+- File-descriptor exhaustion hides a downgrade event. When the process has no
+  file descriptor left to open the events file, the downgrade
+  `bash_sandbox_status` event cannot be recorded and the writer reports only a
+  warning. The downgrade and the `required` refusal still take effect; a missing
+  event is not treated as success.
+- macOS has no after-startup downgrade path. The startup probe decides whether
+  Seatbelt is available. After the run starts, a `sandbox-exec` failure is not
+  retried without isolation in `auto` mode (the Linux per-command ruleset
+  failure path has a downgrade; macOS does not); the command fails instead.
+- Linux rebuilds the read-allow list for each command. If the home's entries
+  change during the run so the expansion exceeds the 4096-rule limit, the
+  command runs with the whole home closed (stricter than the run-start record),
+  and no new `bash_sandbox_status` event is emitted to correct the earlier
+  reason.
+- The lexical working-directory guard treats a bare word naming `CDPATH` as a
+  variable reference even when it is only an argument to a display command, and
+  marks working-directory resolution undecidable. A command that also changes
+  the working directory is refused rather than exempting display arguments. The
+  spawned shell removes inherited `CDPATH`, but the lexical guard keeps this
+  conservative behaviour.
+- Provider connections are not reused. Each provider call builds its own HTTP
+  runtime and client and pools no idle connection, so OpenAI and Gemini
+  re-establish TCP and TLS on each call. This was not measured against real
+  providers; revisit it if the delay is material.
+- The lexical cargo-credential rule is narrower than the OS read layer. It
+  matches only a literal `.cargo` component immediately followed by
+  `credentials.toml` or `credentials`. A credential reached through an
+  environment-expanded cargo home, an absolute cargo home whose directory is
+  not named `.cargo`, or a bare credential filename read after a
+  working-directory change passes the lexical layer and is denied only by the
+  OS read layer, which covers the two credential files under the home's
+  `.cargo` and under an absolute `CARGO_HOME`.
+- Cargo credentials outside those files are not covered. A registry token kept
+  in the registry section of Cargo's `config.toml`, and the output of a
+  configured credential-process helper, are outside the #695 scope and are not
+  part of the cargo credential deny list.
+- Linux expands the home's `.cargo` directory into per-entry read rules because
+  it contains denied credential files. An entry created directly under `.cargo`
+  after a command's ruleset is built is not readable in that command. A confined
+  child cannot write there, so this safe-side difference matters only when an
+  outside process creates the entry during the command.
+- Cache refusal notes are recomputed. Write grants are fixed at install time,
+  but building the status reason resolves the caches again. If the filesystem
+  changes after install, the reported reason can disagree with the actual grant;
+  this is a reporting limit only.
+
 ## Backlog
 
 - OS sandbox, remaining stage of #502: network and dependency-install isolation.
