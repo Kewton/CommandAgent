@@ -93,11 +93,10 @@ enum EntryKind {
 }
 
 fn entry_kind(stat: &libc::stat) -> EntryKind {
-    let mode = stat.st_mode as u32;
-    let kind = mode & (libc::S_IFMT as u32);
-    if kind == (libc::S_IFLNK as u32) {
+    let kind = stat.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFLNK {
         EntryKind::Symlink
-    } else if kind == (libc::S_IFDIR as u32) {
+    } else if kind == libc::S_IFDIR {
         EntryKind::Directory
     } else {
         EntryKind::Other
@@ -443,8 +442,7 @@ impl PinnedDirectory {
                 EntryKind::Symlink => ChildKind::Other,
                 EntryKind::Directory => ChildKind::Directory,
                 EntryKind::Other => {
-                    let mode = stat.st_mode as u32;
-                    if mode & (libc::S_IFMT as u32) == (libc::S_IFREG as u32) {
+                    if stat.st_mode & libc::S_IFMT == libc::S_IFREG {
                         ChildKind::Regular
                     } else {
                         ChildKind::Other

@@ -965,7 +965,7 @@ fn judge_run_refuses_links_below_state_dir_before_a_provider_call() {
     let outer = base.path().join("outer");
     symlink(base.workspace.join("m").join("."), &outer).unwrap();
 
-    symlink(&outer, &state_dir.join("structured-stages")).unwrap();
+    symlink(&outer, state_dir.join("structured-stages")).unwrap();
     let refused = run
         .judge_run(StageRunFacts::for_test(true, false), &state_dir)
         .unwrap_err();
