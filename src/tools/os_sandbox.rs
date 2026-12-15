@@ -312,6 +312,10 @@ static READ_ALLOW_LIMIT_OVERRIDE: std::sync::atomic::AtomicUsize =
 /// The read-allow expansion limit in force.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_allow_limit() -> usize {
+    #[cfg(test)]
+    if test_guard::defer_owned_violation("os_sandbox::read_allow_limit") {
+        return landlock::MAX_READ_ALLOW_RULES;
+    }
     match READ_ALLOW_LIMIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         0 => landlock::MAX_READ_ALLOW_RULES,
         limit => limit,
@@ -322,6 +326,8 @@ pub(crate) fn read_allow_limit() -> usize {
 /// Tests only; [`reset_for_test`] clears it.
 #[cfg(target_os = "linux")]
 pub fn set_read_allow_limit_for_test(limit: Option<usize>) {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::set_read_allow_limit_for_test");
     READ_ALLOW_LIMIT_OVERRIDE.store(limit.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -711,6 +717,10 @@ fn store(
 ) -> SandboxStatus {
     let status = status_of(mode, policy.as_ref(), &availability);
     let mut installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    {
+        installed = test_guard::recheck_owned_after_lock("os_sandbox::install_for_test", installed);
+    }
     *installed = Some(Installed {
         policy,
         mode,
@@ -746,6 +756,13 @@ static EVENTS_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 pub fn set_events_path(path: Option<PathBuf>) {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::set_events_path");
+    #[cfg(test)]
+    if test_guard::uses_checked_lock_path() {
+        let slot = EVENTS_PATH.lock().expect("sandbox events path");
+        let mut slot = test_guard::recheck_owned_after_lock("os_sandbox::set_events_path", slot);
+        *slot = path.clone();
+        return;
+    }
     set_events_path_unchecked(path);
 }
 
@@ -775,7 +792,14 @@ pub fn status_event(status: &SandboxStatus) -> serde_json::Value {
 /// event that still says applied. The event name and fields are unchanged.
 #[cfg(any(target_os = "linux", test))]
 fn mark_backend_unavailable(reason: String) {
+    #[cfg(test)]
+    test_guard::assert_owned("os_sandbox::mark_backend_unavailable");
     let mut installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    {
+        installed =
+            test_guard::recheck_owned_after_lock("os_sandbox::mark_backend_unavailable", installed);
+    }
     let Some(state) = installed.as_mut() else {
         return;
     };
@@ -800,6 +824,12 @@ pub fn reset_for_test() {
     // The reset is part of acquiring or dropping the guard: it must not ask the
     // detector, which registers ownership only after this reset.
     set_events_path_unchecked(None);
+    #[cfg(all(target_os = "linux", test))]
+    if test_guard::uses_checked_lock_path() {
+        READ_ALLOW_LIMIT_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+        landlock::test_hooks::FORCE_WRAP_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
     #[cfg(target_os = "linux")]
     set_read_allow_limit_for_test(None);
 }
@@ -881,6 +911,27 @@ impl Drop for SandboxTestState {
     }
 }
 
+/// A test guard generation token; its private field is only made by the guard.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestSandboxGeneration(u64);
+
+/// The live generation this test thread's guard owns, for a worker thread.
+#[cfg(test)]
+pub(crate) fn current_test_sandbox_generation() -> TestSandboxGeneration {
+    TestSandboxGeneration(test_guard::current_generation())
+}
+
+/// Adopt the test guard's generation on a worker thread; it expires with the guard.
+#[cfg(test)]
+pub(crate) fn adopt_test_sandbox_generation(generation: TestSandboxGeneration) {
+    let generation = generation.0;
+    if generation == 0 || test_guard::current_generation() != 0 {
+        return;
+    }
+    test_guard::adopt_generation(generation);
+}
+
 /// Remove the installed run temp directory and end the run's sandbox. After this
 /// the sandbox is no longer reported as applied and `required` refuses instead of
 /// passing a command through, so a child spawned while shutting down never runs
@@ -891,6 +942,10 @@ pub fn cleanup() {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::cleanup");
     let mut installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    {
+        installed = test_guard::recheck_owned_after_lock("os_sandbox::cleanup", installed);
+    }
     let Some(state) = installed.as_mut() else {
         return;
     };
@@ -937,6 +992,11 @@ pub fn status() -> Option<SandboxStatus> {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::status");
     let installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    let installed = test_guard::defer_violation_until_unlock(test_guard::recheck_owned_after_lock(
+        "os_sandbox::status",
+        installed,
+    ));
     installed.as_ref().map(|installed| {
         let read = read_isolation(installed.policy.as_ref());
         let offline = installed
@@ -962,6 +1022,9 @@ pub(crate) fn installed_workspace_root() -> Option<PathBuf> {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::installed_workspace_root");
     let installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    let installed =
+        test_guard::recheck_owned_after_lock("os_sandbox::installed_workspace_root", installed);
     installed
         .as_ref()?
         .policy
@@ -975,6 +1038,8 @@ pub(crate) fn applied_policy() -> Option<SandboxPolicy> {
     #[cfg(test)]
     test_guard::assert_owned("os_sandbox::applied_policy");
     let installed = INSTALLED.lock().expect("sandbox state");
+    #[cfg(test)]
+    let installed = test_guard::recheck_owned_after_lock("os_sandbox::applied_policy", installed);
     let state = installed.as_ref()?;
     if !backend_applied(state.mode, &state.availability) {
         return None;
@@ -1005,6 +1070,8 @@ pub fn wrap_command(command: Command) -> Result<Command, SandboxRefusal> {
     test_guard::assert_owned("os_sandbox::wrap_command");
     let (mode, availability) = {
         let installed = INSTALLED.lock().expect("sandbox state");
+        #[cfg(test)]
+        let installed = test_guard::recheck_owned_after_lock("os_sandbox::wrap_command", installed);
         match installed.as_ref() {
             Some(installed) => (installed.mode, installed.availability.clone()),
             None => return Ok(command),
@@ -1024,6 +1091,9 @@ pub fn wrap_command(command: Command) -> Result<Command, SandboxRefusal> {
         SandboxAvailability::Available => {
             let policy = {
                 let installed = INSTALLED.lock().expect("sandbox state");
+                #[cfg(test)]
+                let installed =
+                    test_guard::recheck_owned_after_lock("os_sandbox::wrap_command", installed);
                 installed
                     .as_ref()
                     .and_then(|installed| installed.policy.clone())
@@ -1662,7 +1732,11 @@ mod tests {
         assert!(INSTALLED.lock().expect("sandbox state").is_none());
         assert_eq!(*EVENTS_PATH.lock().expect("sandbox events path"), None);
         #[cfg(target_os = "linux")]
-        assert_eq!(read_allow_limit(), landlock::MAX_READ_ALLOW_RULES);
+        assert_eq!(
+            READ_ALLOW_LIMIT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the drop reset must clear the read-allow override"
+        );
     }
 
     /// Resets the Landlock wrap-failure hook on drop.

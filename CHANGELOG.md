@@ -11,6 +11,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Tests and docs: the #696 decision not to add a macOS `file-write*`/`file-write-unlink` deny for workspace credentials is recorded in `SECURITY.md`, and a Bash guard regression test pins that `mv .env x`, `cp .env x`, and `ln -s .env x` are refused before execution while copying `.env.example` stays allowed. (#696)
+- Tests: the #1047 sandbox-state detector now enforces by default (`ENFORCE`
+  true), so an unguarded lib test that reads the process-wide sandbox state
+  panics after recording the violation; guarded tests hand the parent's
+  generation to the provider worker for the guard's lifetime, the remaining
+  unguarded child test takes the guard, and negative controls cover the default
+  panic, the expired adoption and the unwinding-drop path.
+  (#1047, stage 2 PR d)
 - Tests: the remaining lib tests across the planner, workflow, TUI,
   headless_summary and model_probe modules now take the `SandboxTestState`
   guard (through their shared fixtures or a line-neutral guard and temp dir),
