@@ -88,6 +88,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Tests: the #1404 provider-call timeout and cancellation tests time only the
+  controlled signal-to-return phases instead of the setup and worker-thread
+  waits around them, keeping the existing 1 s and 3 s bounds, so they no longer
+  fail under parallel load; product behavior is unchanged. (#1404)
 - Tests: the LM Studio review-stream fake makes accepted sockets blocking and no longer counts a bare connection with no request bytes as a POST, so `a_stream_enabled_run_still_sends_one_non_streaming_review_post` no longer flakes under heavy parallel load; product behavior is unchanged. (#1392)
 - Bash path confinement: a command line that ends inside an unclosed `${` no
   longer panics the path tokenizer; the trailing `${` is read as a dynamic,

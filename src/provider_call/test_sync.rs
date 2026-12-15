@@ -8,6 +8,7 @@
 //! clock, so cancellation is bound to the run it observes and no branch waits
 //! for a worker's natural completion.
 
+use std::cell::Cell;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::tests::test_config;
 use super::{
-    PROVIDER_WAIT_SLICE, ProviderCallScope, ProviderChatRequest, chat, chat_with_cancel,
+    PROVIDER_WAIT_SLICE, ProviderCallScope, ProviderChatRequest, chat_with_cancel,
     chat_with_cancel_and_stream, is_aborted_by_user, wait_clock,
 };
 use crate::config::Config;
@@ -392,23 +393,38 @@ fn controlled_provider_call_times_out_without_waiting_for_worker() {
     let config = test_config(tmp.path(), events_path.clone(), 1);
     let (mut client, mut signals) = ControlledClient::new();
 
-    let started = Instant::now();
-    let outcome = chat(
+    let polled_at = Cell::new(None::<Instant>);
+    let outcome = chat_with_cancel(
         &mut client,
         &config,
-        ProviderCallScope::PlannerStep,
-        "m",
-        &[ConversationMessage::user("plan")],
-        &[],
-        false,
+        ProviderChatRequest {
+            scope: ProviderCallScope::PlannerStep,
+            model: "m",
+            messages: &[ConversationMessage::user("plan")],
+            tools: &[],
+            native_tools_enabled: false,
+        },
+        || {
+            polled_at.set(Some(Instant::now()));
+            false
+        },
     );
+    let returned = Instant::now();
 
     signals
         .take_started()
         .recv_timeout(SIGNAL_WAIT_LIMIT)
         .expect("worker reached the provider before the deadline");
     assert!(outcome.timed_out);
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let deadline_observed = polled_at
+        .get()
+        .expect("provider wait loop polled its deadline");
+    assert!(outcome.elapsed < Duration::from_secs(3));
+    let after_deadline = returned.saturating_duration_since(deadline_observed);
+    assert!(
+        after_deadline < Duration::from_secs(3),
+        "the call waited after its deadline: returned {after_deadline:?} after the last poll"
+    );
     let error = outcome.result.unwrap_err().to_string();
     assert!(
         error.contains("phase_step_planner_timeout"),
@@ -538,13 +554,19 @@ fn openai_compatible_mock_call_preserves_provider_cancellation() {
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let thread_cancelled = Arc::clone(&cancelled);
+    let cancel_requested_at = Arc::new(Mutex::new(None::<Instant>));
+    let thread_cancel_requested = Arc::clone(&cancel_requested_at);
     let canceller = std::thread::spawn(move || {
         let request_ok = request_rx.recv_timeout(SERVER_WAIT_LIMIT).is_ok();
+        let requested = Instant::now();
         thread_cancelled.store(true, Ordering::SeqCst);
+        *thread_cancel_requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(requested);
         assert!(request_ok, "mock server did not receive the request");
     });
 
-    let started = Instant::now();
+    let cancel_observed_at = Arc::new(Mutex::new(None::<Instant>));
     let outcome = chat_with_cancel(
         client.as_mut(),
         &config,
@@ -555,12 +577,41 @@ fn openai_compatible_mock_call_preserves_provider_cancellation() {
             tools: &[],
             native_tools_enabled: false,
         },
-        || cancelled.load(Ordering::SeqCst),
+        || {
+            if !cancelled.load(Ordering::SeqCst) {
+                return false;
+            }
+            let mut observed = cancel_observed_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if observed.is_none() {
+                *observed = Some(Instant::now());
+            }
+            true
+        },
     );
+    let returned = Instant::now();
 
     assert!(outcome.aborted_by_user);
     assert!(!outcome.timed_out);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let requested = cancel_requested_at
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("cancel signal timestamp");
+    let observed = cancel_observed_at
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("wait loop observed the cancellation signal");
+    let to_observe = observed.saturating_duration_since(requested);
+    assert!(
+        to_observe < Duration::from_secs(1),
+        "cancellation was not observed promptly: {to_observe:?} after the signal"
+    );
+    let to_return = returned.saturating_duration_since(observed);
+    assert!(
+        to_return < Duration::from_secs(1),
+        "the call waited after observing cancellation: returned {to_return:?} after the signal"
+    );
     canceller.join().expect("canceller");
     drop(release_guard);
     server.join().expect("server");
