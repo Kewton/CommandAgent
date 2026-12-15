@@ -481,11 +481,18 @@ mod tests {
     #[test]
     fn a_lock_held_read_allow_limit_violation_panics_after_unlock_without_poisoning() {
         use crate::tools::os_sandbox::{
-            INSTALLED, SandboxTestState, adopt_test_sandbox_generation,
-            current_test_sandbox_generation, status,
+            INSTALLED, SandboxAvailability, SandboxMode, SandboxPolicy, SandboxTestState,
+            adopt_test_sandbox_generation, current_test_sandbox_generation, install_for_test,
+            status,
         };
 
         let state = SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        install_for_test(
+            SandboxMode::Auto,
+            SandboxPolicy::new(dir.path(), &dir.path().join("tmp")),
+            SandboxAvailability::Available,
+        );
         let generation = current_test_sandbox_generation();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
@@ -513,12 +520,18 @@ mod tests {
             caught.is_err(),
             "the read-allow-limit violation must still panic the test"
         );
+        drop(dir);
+        let after = SandboxTestState::acquire();
         assert!(
             !INSTALLED.is_poisoned(),
             "the INSTALLED mutex must not be poisoned by the deferred panic"
         );
         crate::tools::os_sandbox::reset_for_test();
-        let _after = SandboxTestState::acquire();
+        assert!(
+            !INSTALLED.is_poisoned(),
+            "reset_for_test under the guard must keep INSTALLED unpoisoned"
+        );
+        drop(after);
     }
 
     #[cfg(target_os = "linux")]
