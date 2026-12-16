@@ -31,17 +31,22 @@ Before a Bash command starts, the lexical guard also refuses a command line that
 combines shell expansion syntax (a dollar expansion other than `$?`, a backtick
 substitution, a brace expansion, a nested shell invocation, a here-string, or a
 process substitution) with any `/` outside single quotes. Shell words used for
-the nested-shell, evaluation/execution built-in, and alias/indirection check
-are judged after quote removal; whole words, identifier fragments, and both
-sides of an assignment are matched, with long unique names matched inside a
-word and built-in names matched as whole words or identifier fragments. An
-alias word, an assignment value naming a nested shell word, or enabling alias
-expansion also counts. A slash is exempt only when its whole
-space/tab-delimited token is a plain path matching the narrow system-prefix
-allowlist (`/usr`, `/bin`, `/opt`, `/etc`, `/tmp`, or `/dev/null`) with no
-`.`/`..` segments. This check is in addition to the recognized write target and
-read-path checks, and applies to both the Bash tool and the outside-workspace
-output annotation.
+the nested-shell, string-evaluating/declaration built-in, and alias/indirection
+check are judged after quote removal; whole words, identifier fragments, and
+both sides of an assignment are matched, with long unique names matched inside
+a word and built-in names matched as whole words or identifier fragments. Only
+word forms that can evaluate or re-parse a string value remain in that set;
+ordinary execution/lookup prefixes, input built-ins, and exports without
+function export are not counted by it. A `trap` word is judged by its first
+action argument: an independent empty or reset action, a listing option, or no
+action does not count, while a non-empty action does, including when a command
+boundary or frame boundary separates multiple invocations. An alias word, an
+assignment value naming a nested shell word, or enabling alias expansion also
+counts. A slash is exempt only when its whole space/tab-delimited token is a
+plain path matching the narrow system-prefix allowlist (`/usr`, `/bin`,
+`/opt`, `/etc`, `/tmp`, or `/dev/null`) with no `.`/`..` segments. This check is
+in addition to the recognized write target and read-path checks, and applies to
+both the Bash tool and the outside-workspace output annotation.
 
 Remaining limits of this lexical check:
 

@@ -73,6 +73,13 @@ impl CommandSubState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrapState {
+    None,
+    ExpectAction { allow_options: bool },
+    AfterAction,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Frame {
     Normal,
@@ -118,6 +125,7 @@ struct Analyzer<'a> {
     has_deferred: bool,
     defer_boundary: bool,
     recorded_words: Vec<String>,
+    trap_state: TrapState,
     brace_stack: Vec<(usize, usize)>,
     commas: usize,
     dotdots: usize,
@@ -138,6 +146,7 @@ impl<'a> Analyzer<'a> {
             has_deferred: false,
             defer_boundary: false,
             recorded_words: Vec::new(),
+            trap_state: TrapState::None,
             brace_stack: Vec::new(),
             commas: 0,
             dotdots: 0,
@@ -192,14 +201,21 @@ impl<'a> Analyzer<'a> {
         self.flush_word(position);
         self.clear_word();
         self.defer_boundary = false;
+        if !quote_frame {
+            self.trap_state = TrapState::None;
+        }
         self.frames.push(frame);
     }
 
     fn pop_frame(&mut self, position: usize) {
-        self.defer_boundary = self.frames.last().is_some_and(is_quote_frame);
+        let quote_frame = self.frames.last().is_some_and(is_quote_frame);
+        self.defer_boundary = quote_frame;
         self.flush_word(position);
         self.clear_word();
         self.defer_boundary = false;
+        if !quote_frame {
+            self.trap_state = TrapState::None;
+        }
         self.frames.pop();
     }
 
@@ -233,6 +249,7 @@ impl<'a> Analyzer<'a> {
             self.expansion.unreadable = true;
         }
         self.recorded_words.push(word.to_string());
+        self.record_trap_word(word);
         let basename = word.rsplit('/').next().unwrap_or(word);
         if is_nested_shell_basename(basename) {
             self.expansion.nested_shell = true;
@@ -255,6 +272,47 @@ impl<'a> Analyzer<'a> {
         {
             self.expansion.nested_shell = true;
         }
+    }
+
+    fn record_trap_word(&mut self, word: &str) {
+        match self.trap_state {
+            TrapState::None => {
+                if word == "trap" {
+                    self.trap_state = TrapState::ExpectAction {
+                        allow_options: true,
+                    };
+                } else if word_matches_identifier(word, "trap") {
+                    self.expansion.nested_shell = true;
+                }
+            }
+            TrapState::ExpectAction { allow_options } => {
+                if allow_options && word == "--" {
+                    self.trap_state = TrapState::ExpectAction {
+                        allow_options: false,
+                    };
+                    return;
+                }
+                if allow_options && is_trap_option(word) {
+                    self.trap_state = TrapState::AfterAction;
+                    return;
+                }
+                if word.is_empty() || word == "-" {
+                    self.trap_state = TrapState::AfterAction;
+                    return;
+                }
+                self.expansion.nested_shell = true;
+                self.trap_state = TrapState::AfterAction;
+            }
+            TrapState::AfterAction => {
+                if word != "trap" && word_matches_identifier(word, "trap") {
+                    self.expansion.nested_shell = true;
+                }
+            }
+        }
+    }
+
+    fn reset_trap_state(&mut self) {
+        self.trap_state = TrapState::None;
     }
 
     fn apply_sequence_rules(&mut self) {
@@ -498,10 +556,12 @@ impl<'a> Analyzer<'a> {
             }
             '\n' | ';' | '|' | '&' => {
                 self.flush_word(position);
+                self.reset_trap_state();
                 self.index += 1;
             }
             '(' => {
                 self.flush_word(position);
+                self.reset_trap_state();
                 if let Some(Frame::CommandSub(state)) = self.frames.last_mut() {
                     state.paren_depth += 1;
                 }
@@ -509,6 +569,7 @@ impl<'a> Analyzer<'a> {
             }
             ')' => {
                 self.flush_word(position);
+                self.reset_trap_state();
                 self.close_command_sub_paren(position);
             }
             '<' | '>' => {
@@ -625,6 +686,7 @@ impl<'a> Analyzer<'a> {
             }
             '\n' | ';' | '|' | '&' | '(' | ')' => {
                 self.flush_word(position);
+                self.reset_trap_state();
                 self.index += 1;
             }
             '<' | '>' => {
@@ -697,6 +759,7 @@ impl<'a> Analyzer<'a> {
             }
             '\n' | ';' | '|' | '&' | '(' | ')' => {
                 self.flush_word(position);
+                self.reset_trap_state();
                 self.index += 1;
             }
             '<' | '>' => {
@@ -770,20 +833,14 @@ const LONG_NAMES: [&str; 5] = [
 
 const SHORT_NAMES: [&str; 1] = ["ENV"];
 
-const UNCONDITIONAL_BUILTINS: [&str; 17] = [
+const UNCONDITIONAL_BUILTINS: [&str; 11] = [
     "eval",
-    "trap",
-    "exec",
-    "coproc",
-    "command",
-    "builtin",
     "enable",
     "alias",
     "unalias",
     "shopt",
     "mapfile",
     "readarray",
-    "read",
     "declare",
     "typeset",
     "local",
@@ -844,6 +901,13 @@ fn short_option_contains(word: &str, option: char) -> bool {
     }
     let rest = &word[sign.len_utf8()..];
     !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_alphabetic()) && rest.contains(option)
+}
+
+fn is_trap_option(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_alphabetic())
 }
 
 fn is_bash_break(ch: char) -> bool {
@@ -1096,11 +1160,7 @@ mod tests {
             "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' '. /tmp/x'\nx \"echo /usr/lib;/outside/bin\"",
             "trap \"echo /usr/lib;/outside/bin\" EXIT",
             "export -f f /usr/lib:/outside/secret",
-            "read x /usr/lib:/outside/secret",
             "mapfile -t a /usr/lib:/outside/secret",
-            "command -v x /usr/lib:/outside/secret",
-            "builtin cd /usr/lib:/outside/secret",
-            "exec /usr/lib:/outside/secret",
             "enable x /usr/lib:/outside/secret",
             "unalias x /usr/lib:/outside/secret",
             "readonly x=/usr/lib:/outside/secret",
@@ -1124,10 +1184,8 @@ mod tests {
             "echo PATH=/tmp:ENV /usr/lib:/outside/secret",
             "echo r=BASH_CMDS /usr/lib:/outside/secret",
             "echo r=PROMPT_COMMAND /usr/lib:/outside/secret",
-            "echo x/read /usr/lib:/outside/secret",
             "trap \". /tmp/x\" EXIT /usr/lib:/outside/secret",
             "eval /usr/lib:/outside/secret",
-            "coproc x /usr/lib:/outside/secret",
             "shopt -s extglob /usr/lib:/outside/secret",
             "readarray a /usr/lib:/outside/secret",
             "declare x=/usr/lib:/outside/secret",
@@ -1144,10 +1202,81 @@ mod tests {
             "printf '%s' x /usr/lib:/outside/secret",
             "set -e x /usr/lib:/outside/secret",
             "export FOO=bar /usr/lib:/outside/secret",
+            "export FOO=/usr/lib:/outside/secret",
             "echo posix /usr/lib:/outside/secret",
+            "read x /usr/lib:/outside/secret",
+            "read -r line src/f",
+            "command -v x /usr/lib:/outside/secret",
+            "builtin echo /usr/lib:/outside/secret",
+            "exec /usr/lib:/outside/secret",
+            "exec echo src/f",
+            "coproc x /usr/lib:/outside/secret",
+            "echo x/read /usr/lib:/outside/secret",
         ] {
             assert!(!input_command_refused(Some(line)), "{line}");
         }
+    }
+
+    #[test]
+    fn fix5_non_evaluating_words_and_empty_trap_actions() {
+        for line in [
+            "trap \"echo /usr/lib;/outside/bin\" EXIT",
+            "trap ''cat EXIT; echo /usr/lib:/outside/secret",
+            "trap \"\"TERM EXIT /usr/lib:/outside/secret",
+            "trap -- \"echo /usr/lib;/outside/bin\" EXIT",
+            "tr''ap \"echo /usr/lib;/outside/bin\" EXIT",
+            "x=trap; echo /usr/lib:/outside/secret",
+            "trap '' TERM; trap \". /tmp/x\" EXIT /usr/lib:/outside/secret",
+            "trap '' TERM && trap \". /tmp/x\" EXIT /usr/lib:/outside/secret",
+            "trap '' TERM || trap \". /tmp/x\" EXIT /usr/lib:/outside/secret",
+            "trap '' TERM | trap \". /tmp/x\" EXIT /usr/lib:/outside/secret",
+            "trap '' TERM\ntrap \". /tmp/x\" EXIT /usr/lib:/outside/secret",
+            "trap '' TERM; echo /usr/lib:/outside/secret; trap \". /tmp/x\" EXIT",
+            "f() { local -a a='([0]=x)'; }; f /usr/lib:/outside/secret",
+            "readonly -a a='([0]=x)'; echo /usr/lib:/outside/secret",
+            "mapfile -t a /usr/lib:/outside/secret",
+            "readarray a /usr/lib:/outside/secret",
+            "export -f f /usr/lib:/outside/secret",
+        ] {
+            assert!(input_command_refused(Some(line)), "{line}");
+        }
+        for line in [
+            "read x /usr/lib:/outside/secret",
+            "read -r line src/f",
+            "command -v x /usr/lib:/outside/secret",
+            "command -v x src/f",
+            "builtin echo /usr/lib:/outside/secret",
+            "builtin cd ./src",
+            "exec /usr/lib:/outside/secret",
+            "exec echo src/f",
+            "coproc x /usr/lib:/outside/secret",
+            "coproc echo src/f",
+            "export FOO=/usr/lib:/outside/secret",
+            "export FOO=bar /usr/lib:/outside/secret",
+            "trap '' TERM; echo /usr/lib:/outside/secret",
+            "trap \"\" TERM; echo /usr/lib:/outside/secret",
+            "trap - TERM; echo /usr/lib:/outside/secret",
+            "trap -- - TERM; echo /usr/lib:/outside/secret",
+            "trap -- '' TERM; echo /usr/lib:/outside/secret",
+            "trap -p; echo /usr/lib:/outside/secret",
+            "trap -l; echo /usr/lib:/outside/secret",
+            "trap -p TERM; echo /usr/lib:/outside/secret",
+            "trap -lp; echo /usr/lib:/outside/secret",
+            "trap; echo /usr/lib:/outside/secret",
+            "trap '' TERM; trap '' INT; echo /usr/lib:/outside/secret",
+            "tr''ap '' TERM; echo /usr/lib:/outside/secret",
+        ] {
+            assert!(!input_command_refused(Some(line)), "{line}");
+        }
+        assert!(!analyze("trap '' TERM").expansion.nested_shell);
+        assert!(!analyze("echo \"$(trap '' TERM)\"").expansion.nested_shell);
+        assert!(
+            analyze("echo \"$(trap 'echo x' TERM)\"")
+                .expansion
+                .nested_shell
+        );
+        assert!(!analyze("echo `trap - TERM`").expansion.nested_shell);
+        assert!(analyze("echo `trap echo TERM`").expansion.nested_shell);
     }
 
     #[test]

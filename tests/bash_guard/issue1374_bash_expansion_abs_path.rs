@@ -316,11 +316,7 @@ fn fix4_frame_boundary_and_typed_word_regressions_stay_rejected() {
         "trap \"echo /usr/lib;/outside/bin\" EXIT",
         "trap '. /tmp/x /usr/lib:/outside/secret' EXIT",
         "export -f f /usr/lib:/outside/secret",
-        "read x /usr/lib:/outside/secret",
         "mapfile -t a /usr/lib:/outside/secret",
-        "command -v x /usr/lib:/outside/secret",
-        "builtin cd /usr/lib:/outside/secret",
-        "exec /usr/lib:/outside/secret",
         "enable x /usr/lib:/outside/secret",
         "unalias x /usr/lib:/outside/secret",
         "readonly x=/usr/lib:/outside/secret",
@@ -331,7 +327,6 @@ fn fix4_frame_boundary_and_typed_word_regressions_stay_rejected() {
         "PROMPT_COMMAND=echo /usr/lib:/outside/secret",
         "echo x=ENV /usr/lib:/outside/secret",
         "echo PATH=/tmp:ENV /usr/lib:/outside/secret",
-        "echo x/read /usr/lib:/outside/secret",
         "shopt -o posix /usr/lib:/outside/secret",
         "set +o posix /usr/lib:/outside/secret",
         "set -o pipefail /usr/lib:/outside/secret",
@@ -341,7 +336,6 @@ fn fix4_frame_boundary_and_typed_word_regressions_stay_rejected() {
         "echo r=PROMPT_COMMAND /usr/lib:/outside/secret",
         "printf -v x=y /usr/lib:/outside/secret",
         "eval /usr/lib:/outside/secret",
-        "coproc x /usr/lib:/outside/secret",
         "shopt -s extglob /usr/lib:/outside/secret",
         "readarray a /usr/lib:/outside/secret",
         "declare x=/usr/lib:/outside/secret",
@@ -367,6 +361,81 @@ fn fix4_frame_boundary_and_typed_word_regressions_stay_rejected() {
             "expected no builtin substring match: {accepted:?}"
         );
     }
+}
+
+#[test]
+fn fix5_non_executing_words_and_empty_trap_actions() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "read x /usr/lib:/outside/secret",
+        "read -r line /usr/lib:/outside/secret",
+        "command -v x /usr/lib:/outside/secret",
+        "command -v x src/f",
+        "builtin echo /usr/lib:/outside/secret",
+        "builtin cd ./src",
+        "exec /usr/lib:/outside/secret",
+        "exec echo src/f",
+        "coproc x /usr/lib:/outside/secret",
+        "coproc echo src/f",
+        "export FOO=/usr/lib:/outside/secret",
+        "export FOO=bar /usr/lib:/outside/secret",
+        "echo x/read /usr/lib:/outside/secret",
+        "trap '' TERM; echo /usr/lib:/outside/secret",
+        "trap \"\" TERM; echo /usr/lib:/outside/secret",
+        "trap - TERM; echo /usr/lib:/outside/secret",
+        "trap -- - TERM; echo /usr/lib:/outside/secret",
+        "trap -- '' TERM; echo /usr/lib:/outside/secret",
+        "trap -p; echo /usr/lib:/outside/secret",
+        "trap -l; echo /usr/lib:/outside/secret",
+        "trap -p TERM; echo /usr/lib:/outside/secret",
+        "trap -lp; echo /usr/lib:/outside/secret",
+        "trap; echo /usr/lib:/outside/secret",
+        "trap '' TERM; trap '' INT; echo /usr/lib:/outside/secret",
+        "tr''ap '' TERM; echo /usr/lib:/outside/secret",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "expected no E rejection for non-evaluating word/trap: {command:?}"
+        );
+    }
+    for command in [
+        "trap \"echo /usr/lib;/outside/bin\" EXIT",
+        "trap ''cat EXIT; echo /usr/lib:/outside/secret",
+        "trap \"\"TERM EXIT /usr/lib:/outside/secret",
+        "trap -- \"echo /usr/lib;/outside/bin\" EXIT",
+        "tr''ap \"echo /usr/lib;/outside/bin\" EXIT",
+        "x=trap; echo /usr/lib:/outside/secret",
+        "trap '' TERM; trap \"echo src/f\" EXIT",
+        "trap '' TERM && trap \"echo src/f\" EXIT",
+        "trap '' TERM || trap \"echo src/f\" EXIT",
+        "trap '' TERM | trap \"echo src/f\" EXIT",
+        "trap '' TERM\ntrap \"echo src/f\" EXIT",
+        "trap '' TERM; echo src/f; trap \"echo src/f\" EXIT",
+        "f() { local -a a='([0]=x)'; }; f /usr/lib:/outside/secret",
+        "readonly -a a='([0]=x)'; echo /usr/lib:/outside/secret",
+        "mapfile -t a /usr/lib:/outside/secret",
+        "readarray a /usr/lib:/outside/secret",
+        "export -f f /usr/lib:/outside/secret",
+        "builtin cd /usr/lib:/outside/secret",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected rejection for E or other rules: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix5_shell_interrupt_shape_is_allowed() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    let shell_interrupt =
+        expand_workspace("trap '' TERM; echo ready > <WS>/ready-marker; : x; y", root);
+    assert!(
+        path_confinement_rejection(&shell_interrupt, root).is_none(),
+        "the shell interrupt shape must not be refused for E"
+    );
 }
 
 #[test]
