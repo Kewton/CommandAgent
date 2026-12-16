@@ -31,6 +31,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   paired with an in-process write to the same path, and the one existing test
   of that shape stages its fixture in the separate process; limits are
   unchanged. (#1387)
+
+### Fixed
+
+- Workflow: origin reproducer prevalidation now reconciles the installed
+  OS sandbox with the origin workspace before running candidates. A
+  mismatched origin records the sandbox as not applied and does not bind a
+  refusal or sandbox-denied write failure; `required` refuses the candidate
+  with `bash_sandbox_unavailable`, and an origin equal to the run workspace
+  keeps the existing records unchanged. The workflow prevalidation
+  isolation rule is documented in `SECURITY.md`. (#1030)
+- Tests: the #1404 provider-call timeout and cancellation tests time the
+  controlled deadline/cancel-signal-to-return span instead of the setup and
+  worker-thread waits around it, keeping the existing 1 s and 3 s bounds, so
+  they no longer fail under parallel load; product behavior is unchanged. (#1404)
+- Structured stages (G4): the state-directory check and pin are one descriptor walk from `/` through `openat`/`fstatat`/`readlinkat`, comparing opened directory identities with the workspace root and writable caches; `structured-stages` and the workspace/profile directory are checked before any provider call, and the resumed step-clock boundary copy reads through the same checked descriptor. Intermediate ancestors use `O_PATH` (Linux) / `O_SEARCH` (macOS) so execute-only ancestors work, and only the final directory is `O_RDONLY`. The pinned directory carries the lock, ledger reads/writes/rename/sync, and the committed-arguments archive (`mkdirat`/`fstatat`/`fchmod`/`openat`/`renameat`/`fsync`), so a path or link swap stays on the checked directory and a held ledger never falls back to a new machine; `Fresh`, `Resume`, and `FreshSession` all refuse a workspace- or cache-linked placement for explicit and default `XDG_STATE_HOME`/`HOME` paths. External links outside the workspace remain allowed; bind mounts and hard links to the temporary ledger are documented known limits, Windows is unsupported, and the recovery procedure is in `docs/dev/structured-stages.md`. (#989)
+- Tests: the LM Studio review-stream fake makes accepted sockets blocking and no longer counts a bare connection with no request bytes as a POST, so `a_stream_enabled_run_still_sends_one_non_streaming_review_post` no longer flakes under heavy parallel load; product behavior is unchanged. (#1392)
+
+## [0.1.17] - 2026-12-16
+
+### Changed
+
 - Contributor tooling: `scripts/measure_test_memory.py` measures the build
   stage (`--no-run`) and the test stage with separate process-tree samplers
   under one heavy-lock wrapper session, and reports each stage's peak, the
@@ -89,19 +110,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Workflow: origin reproducer prevalidation now reconciles the installed
-  OS sandbox with the origin workspace before running candidates. A
-  mismatched origin records the sandbox as not applied and does not bind a
-  refusal or sandbox-denied write failure; `required` refuses the candidate
-  with `bash_sandbox_unavailable`, and an origin equal to the run workspace
-  keeps the existing records unchanged. The workflow prevalidation
-  isolation rule is documented in `SECURITY.md`. (#1030)
-- Tests: the #1404 provider-call timeout and cancellation tests time the
-  controlled deadline/cancel-signal-to-return span instead of the setup and
-  worker-thread waits around it, keeping the existing 1 s and 3 s bounds, so
-  they no longer fail under parallel load; product behavior is unchanged. (#1404)
-- Structured stages (G4): the state-directory check and pin are one descriptor walk from `/` through `openat`/`fstatat`/`readlinkat`, comparing opened directory identities with the workspace root and writable caches; `structured-stages` and the workspace/profile directory are checked before any provider call, and the resumed step-clock boundary copy reads through the same checked descriptor. Intermediate ancestors use `O_PATH` (Linux) / `O_SEARCH` (macOS) so execute-only ancestors work, and only the final directory is `O_RDONLY`. The pinned directory carries the lock, ledger reads/writes/rename/sync, and the committed-arguments archive (`mkdirat`/`fstatat`/`fchmod`/`openat`/`renameat`/`fsync`), so a path or link swap stays on the checked directory and a held ledger never falls back to a new machine; `Fresh`, `Resume`, and `FreshSession` all refuse a workspace- or cache-linked placement for explicit and default `XDG_STATE_HOME`/`HOME` paths. External links outside the workspace remain allowed; bind mounts and hard links to the temporary ledger are documented known limits, Windows is unsupported, and the recovery procedure is in `docs/dev/structured-stages.md`. (#989)
-- Tests: the LM Studio review-stream fake makes accepted sockets blocking and no longer counts a bare connection with no request bytes as a POST, so `a_stream_enabled_run_still_sends_one_non_streaming_review_post` no longer flakes under heavy parallel load; product behavior is unchanged. (#1392)
 - Bash path confinement: a command line that ends inside an unclosed `${` no
   longer panics the path tokenizer; the trailing `${` is read as a dynamic,
   non-simple expansion exactly as `${}` is, so an unclosed expansion never
