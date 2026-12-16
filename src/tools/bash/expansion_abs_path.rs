@@ -74,10 +74,24 @@ impl CommandSubState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrapState {
-    None,
-    ExpectAction { allow_options: bool },
-    AfterAction,
+struct SimpleCommandState {
+    start: usize,
+    trap_candidate: bool,
+    arithmetic_word_seen: bool,
+    test_command: bool,
+    arithmetic_compare: bool,
+}
+
+impl SimpleCommandState {
+    fn new(start: usize) -> Self {
+        Self {
+            start,
+            trap_candidate: false,
+            arithmetic_word_seen: false,
+            test_command: false,
+            arithmetic_compare: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +139,8 @@ struct Analyzer<'a> {
     has_deferred: bool,
     defer_boundary: bool,
     recorded_words: Vec<String>,
-    trap_state: TrapState,
+    simple: SimpleCommandState,
+    simple_stack: Vec<SimpleCommandState>,
     brace_stack: Vec<(usize, usize)>,
     commas: usize,
     dotdots: usize,
@@ -146,7 +161,8 @@ impl<'a> Analyzer<'a> {
             has_deferred: false,
             defer_boundary: false,
             recorded_words: Vec::new(),
-            trap_state: TrapState::None,
+            simple: SimpleCommandState::new(0),
+            simple_stack: Vec::new(),
             brace_stack: Vec::new(),
             commas: 0,
             dotdots: 0,
@@ -168,6 +184,7 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.flush_word(self.line.len());
+        self.finish_simple_command(self.line.len());
         self.apply_sequence_rules();
         if self.frames.len() != 1 || !matches!(self.frames.last(), Some(Frame::Normal)) {
             self.expansion.unreadable = true;
@@ -194,6 +211,7 @@ impl<'a> Analyzer<'a> {
 
     fn push_frame(&mut self, position: usize, frame: Frame) {
         let quote_frame = is_quote_frame(&frame);
+        let command_frame = matches!(frame, Frame::CommandSub(_) | Frame::Backtick);
         if quote_frame {
             self.has_word = true;
         }
@@ -201,20 +219,33 @@ impl<'a> Analyzer<'a> {
         self.flush_word(position);
         self.clear_word();
         self.defer_boundary = false;
-        if !quote_frame {
-            self.trap_state = TrapState::None;
+        if command_frame {
+            self.simple_stack.push(self.simple);
+            let content_start = match frame {
+                Frame::CommandSub(_) => position + 2,
+                Frame::Backtick => position + 1,
+                _ => position,
+            };
+            self.simple = SimpleCommandState::new(content_start);
         }
         self.frames.push(frame);
     }
 
     fn pop_frame(&mut self, position: usize) {
         let quote_frame = self.frames.last().is_some_and(is_quote_frame);
+        let command_frame = matches!(
+            self.frames.last(),
+            Some(Frame::CommandSub(_) | Frame::Backtick)
+        );
         self.defer_boundary = quote_frame;
         self.flush_word(position);
         self.clear_word();
         self.defer_boundary = false;
-        if !quote_frame {
-            self.trap_state = TrapState::None;
+        if command_frame {
+            self.finish_simple_command(position);
+            if let Some(state) = self.simple_stack.pop() {
+                self.simple = state;
+            }
         }
         self.frames.pop();
     }
@@ -249,7 +280,29 @@ impl<'a> Analyzer<'a> {
             self.expansion.unreadable = true;
         }
         self.recorded_words.push(word.to_string());
-        self.record_trap_word(word);
+        if has_evaluated_subscript(word) {
+            self.expansion.nested_shell = true;
+        }
+        if self.simple.arithmetic_word_seen && has_literal_expansion_text(word) {
+            self.expansion.nested_shell = true;
+        }
+        if word_matches_identifier(word, "trap") {
+            if word == "trap" {
+                self.simple.trap_candidate = true;
+            } else {
+                self.expansion.nested_shell = true;
+            }
+        }
+        if word_matches_identifier(word, "test") || word_matches_identifier(word, "[") {
+            self.simple.test_command = true;
+        }
+        if is_arithmetic_compare_operator(word) {
+            self.simple.arithmetic_compare = true;
+            self.simple.arithmetic_word_seen = true;
+        }
+        if word_is_arithmetic_word(word) {
+            self.simple.arithmetic_word_seen = true;
+        }
         let basename = word.rsplit('/').next().unwrap_or(word);
         if is_nested_shell_basename(basename) {
             self.expansion.nested_shell = true;
@@ -274,45 +327,50 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn record_trap_word(&mut self, word: &str) {
-        match self.trap_state {
-            TrapState::None => {
-                if word == "trap" {
-                    self.trap_state = TrapState::ExpectAction {
-                        allow_options: true,
-                    };
-                } else if word_matches_identifier(word, "trap") {
-                    self.expansion.nested_shell = true;
-                }
-            }
-            TrapState::ExpectAction { allow_options } => {
-                if allow_options && word == "--" {
-                    self.trap_state = TrapState::ExpectAction {
-                        allow_options: false,
-                    };
-                    return;
-                }
-                if allow_options && is_trap_option(word) {
-                    self.trap_state = TrapState::AfterAction;
-                    return;
-                }
-                if word.is_empty() || word == "-" {
-                    self.trap_state = TrapState::AfterAction;
-                    return;
-                }
+    fn finish_simple_command(&mut self, end: usize) {
+        if self.simple.test_command && self.simple.arithmetic_compare {
+            self.expansion.nested_shell = true;
+        }
+        if self.simple.trap_candidate {
+            let text = self.line.get(self.simple.start..end).unwrap_or_default();
+            if !is_allowed_trap_simple_command(text) {
                 self.expansion.nested_shell = true;
-                self.trap_state = TrapState::AfterAction;
             }
-            TrapState::AfterAction => {
-                if word != "trap" && word_matches_identifier(word, "trap") {
-                    self.expansion.nested_shell = true;
-                }
-            }
+            self.simple.trap_candidate = false;
         }
     }
 
-    fn reset_trap_state(&mut self) {
-        self.trap_state = TrapState::None;
+    fn on_command_boundary(&mut self, position: usize, consumed: usize) {
+        self.finish_simple_command(position);
+        self.simple = SimpleCommandState::new(position + consumed);
+    }
+
+    fn mark_arithmetic_expansion_start(&mut self) {
+        if self.next_char() == Some('(')
+            && self
+                .chars
+                .get(self.index + 2)
+                .is_some_and(|(_, ch)| *ch == '(')
+        {
+            self.expansion.nested_shell = true;
+            self.simple.arithmetic_word_seen = true;
+        }
+    }
+
+    fn mark_arithmetic_command_start(&mut self) {
+        if self.next_char() == Some('(') {
+            self.expansion.nested_shell = true;
+            self.simple.arithmetic_word_seen = true;
+        }
+    }
+
+    fn is_redirect_ampersand(&self) -> bool {
+        let previous = self
+            .index
+            .checked_sub(1)
+            .and_then(|index| self.chars.get(index))
+            .map(|(_, ch)| *ch);
+        self.next_char() == Some('>') || matches!(previous, Some('<' | '>'))
     }
 
     fn apply_sequence_rules(&mut self) {
@@ -322,7 +380,8 @@ impl<'a> Analyzer<'a> {
         let has_posix = words
             .iter()
             .any(|word| word_matches_identifier(word, "posix"));
-        let conditional = (has_builtin("printf") && has_option('v'))
+        let has_printf_value = words.iter().any(|word| word.starts_with("-v")) || has_option('v');
+        let conditional = (has_builtin("printf") && has_printf_value)
             || (has_builtin("export") && has_option('f'))
             || (has_builtin("set") && (has_option('o') || has_posix))
             || (has_posix && has_option('o') && (has_builtin("set") || has_builtin("shopt")));
@@ -366,6 +425,7 @@ impl<'a> Analyzer<'a> {
                 if !dollar_excluded(&self.chars, self.index) {
                     self.expansion.dollar = true;
                 }
+                self.mark_arithmetic_expansion_start();
                 match self.next_char() {
                     Some('(') => {
                         self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
@@ -450,6 +510,7 @@ impl<'a> Analyzer<'a> {
                 if !dollar_excluded(&self.chars, self.index) {
                     self.expansion.dollar = true;
                 }
+                self.mark_arithmetic_expansion_start();
                 match self.next_char() {
                     Some('(') => {
                         self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
@@ -531,6 +592,7 @@ impl<'a> Analyzer<'a> {
                 if !dollar_excluded(&self.chars, self.index) {
                     self.expansion.dollar = true;
                 }
+                self.mark_arithmetic_expansion_start();
                 match self.next_char() {
                     Some('(') => {
                         self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
@@ -554,14 +616,19 @@ impl<'a> Analyzer<'a> {
                 self.flush_word(position);
                 self.index += 1;
             }
+            '&' if self.is_redirect_ampersand() => {
+                self.flush_word(position);
+                self.index += 1;
+            }
             '\n' | ';' | '|' | '&' => {
                 self.flush_word(position);
-                self.reset_trap_state();
+                self.on_command_boundary(position, 1);
                 self.index += 1;
             }
             '(' => {
+                self.mark_arithmetic_command_start();
                 self.flush_word(position);
-                self.reset_trap_state();
+                self.on_command_boundary(position, 1);
                 if let Some(Frame::CommandSub(state)) = self.frames.last_mut() {
                     state.paren_depth += 1;
                 }
@@ -569,7 +636,7 @@ impl<'a> Analyzer<'a> {
             }
             ')' => {
                 self.flush_word(position);
-                self.reset_trap_state();
+                self.on_command_boundary(position, 1);
                 self.close_command_sub_paren(position);
             }
             '<' | '>' => {
@@ -663,6 +730,7 @@ impl<'a> Analyzer<'a> {
                 if !dollar_excluded(&self.chars, self.index) {
                     self.expansion.dollar = true;
                 }
+                self.mark_arithmetic_expansion_start();
                 match self.next_char() {
                     Some('(') => {
                         self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
@@ -684,9 +752,16 @@ impl<'a> Analyzer<'a> {
                 self.flush_word(position);
                 self.index += 1;
             }
-            '\n' | ';' | '|' | '&' | '(' | ')' => {
+            '&' if self.is_redirect_ampersand() => {
                 self.flush_word(position);
-                self.reset_trap_state();
+                self.index += 1;
+            }
+            '\n' | ';' | '|' | '&' | '(' | ')' => {
+                if ch == '(' {
+                    self.mark_arithmetic_command_start();
+                }
+                self.flush_word(position);
+                self.on_command_boundary(position, 1);
                 self.index += 1;
             }
             '<' | '>' => {
@@ -734,6 +809,7 @@ impl<'a> Analyzer<'a> {
                 if !dollar_excluded(&self.chars, self.index) {
                     self.expansion.dollar = true;
                 }
+                self.mark_arithmetic_expansion_start();
                 match self.next_char() {
                     Some('(') => {
                         self.push_frame(position, Frame::CommandSub(CommandSubState::new()));
@@ -757,9 +833,16 @@ impl<'a> Analyzer<'a> {
                 self.flush_word(position);
                 self.index += 1;
             }
-            '\n' | ';' | '|' | '&' | '(' | ')' => {
+            '&' if self.is_redirect_ampersand() => {
                 self.flush_word(position);
-                self.reset_trap_state();
+                self.index += 1;
+            }
+            '\n' | ';' | '|' | '&' | '(' | ')' => {
+                if ch == '(' {
+                    self.mark_arithmetic_command_start();
+                }
+                self.flush_word(position);
+                self.on_command_boundary(position, 1);
                 self.index += 1;
             }
             '<' | '>' => {
@@ -833,7 +916,7 @@ const LONG_NAMES: [&str; 5] = [
 
 const SHORT_NAMES: [&str; 1] = ["ENV"];
 
-const UNCONDITIONAL_BUILTINS: [&str; 11] = [
+const UNCONDITIONAL_BUILTINS: [&str; 16] = [
     "eval",
     "enable",
     "alias",
@@ -841,11 +924,22 @@ const UNCONDITIONAL_BUILTINS: [&str; 11] = [
     "shopt",
     "mapfile",
     "readarray",
+    "read",
+    "let",
+    "unset",
+    "compgen",
+    "[[",
     "declare",
     "typeset",
     "local",
     "readonly",
 ];
+
+const ARITHMETIC_WORDS: [&str; 8] = [
+    "let", "unset", "compgen", "[[", "read", "declare", "typeset", "local",
+];
+
+const ARITHMETIC_COMPARE_OPERATORS: [&str; 6] = ["-eq", "-ne", "-lt", "-gt", "-le", "-ge"];
 
 fn is_quote_frame(frame: &Frame) -> bool {
     matches!(frame, Frame::Single | Frame::Double | Frame::AnsiC)
@@ -891,6 +985,104 @@ fn word_contains_long_name(word: &str) -> bool {
     LONG_NAMES.iter().any(|name| word.contains(name))
 }
 
+fn word_is_arithmetic_word(word: &str) -> bool {
+    word_matches_any_identifier(word, &ARITHMETIC_WORDS)
+}
+
+fn is_arithmetic_compare_operator(word: &str) -> bool {
+    ARITHMETIC_COMPARE_OPERATORS.contains(&word)
+}
+
+fn has_literal_expansion_text(word: &str) -> bool {
+    word.contains("$(") || word.contains('`')
+}
+
+fn has_evaluated_subscript(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '['
+            && index > 0
+            && (chars[index - 1].is_ascii_alphanumeric()
+                || chars[index - 1] == '_'
+                || chars[index - 1] == ']')
+        {
+            let mut depth = 1usize;
+            let mut cursor = index + 1;
+            let mut dangerous = false;
+            while cursor < chars.len() && depth > 0 {
+                match chars[cursor] {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    '$' | '`' => dangerous = true,
+                    '\\' if chars.get(cursor + 1) == Some(&'$') => {
+                        dangerous = true;
+                    }
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                cursor += 1;
+            }
+            if dangerous {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn is_plain_signal_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-'))
+}
+
+fn is_trap_listing_option(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && rest.chars().all(|ch| matches!(ch, 'p' | 'l'))
+}
+
+fn is_allowed_trap_simple_command(text: &str) -> bool {
+    let tokens: Vec<&str> = text
+        .split([' ', '\t'])
+        .filter(|token| !token.is_empty())
+        .collect();
+    if tokens.first() != Some(&"trap") {
+        return false;
+    }
+    let rest = &tokens[1..];
+    let mut index = 0usize;
+    let mut terminator = false;
+    if rest.get(index) == Some(&"--") {
+        terminator = true;
+        index += 1;
+    }
+    if matches!(rest.get(index), Some(&"''") | Some(&"\"\"") | Some(&"-")) {
+        index += 1;
+        return rest[index..]
+            .iter()
+            .all(|token| is_plain_signal_token(token));
+    }
+    if !terminator
+        && let Some(option) = rest.get(index)
+        && is_trap_listing_option(option)
+    {
+        index += 1;
+        return rest[index..]
+            .iter()
+            .all(|token| is_plain_signal_token(token));
+    }
+    false
+}
+
 fn short_option_contains(word: &str, option: char) -> bool {
     let mut chars = word.chars();
     let Some(sign) = chars.next() else {
@@ -901,13 +1093,6 @@ fn short_option_contains(word: &str, option: char) -> bool {
     }
     let rest = &word[sign.len_utf8()..];
     !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_alphabetic()) && rest.contains(option)
-}
-
-fn is_trap_option(word: &str) -> bool {
-    let Some(rest) = word.strip_prefix('-') else {
-        return false;
-    };
-    !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_alphabetic())
 }
 
 fn is_bash_break(ch: char) -> bool {
@@ -1204,14 +1389,11 @@ mod tests {
             "export FOO=bar /usr/lib:/outside/secret",
             "export FOO=/usr/lib:/outside/secret",
             "echo posix /usr/lib:/outside/secret",
-            "read x /usr/lib:/outside/secret",
-            "read -r line src/f",
             "command -v x /usr/lib:/outside/secret",
             "builtin echo /usr/lib:/outside/secret",
             "exec /usr/lib:/outside/secret",
             "exec echo src/f",
             "coproc x /usr/lib:/outside/secret",
-            "echo x/read /usr/lib:/outside/secret",
         ] {
             assert!(!input_command_refused(Some(line)), "{line}");
         }
@@ -1237,12 +1419,15 @@ mod tests {
             "mapfile -t a /usr/lib:/outside/secret",
             "readarray a /usr/lib:/outside/secret",
             "export -f f /usr/lib:/outside/secret",
+            "echo x/read /usr/lib:/outside/secret",
+            "read x /usr/lib:/outside/secret",
+            "read -r line src/f",
+            "trap; echo /usr/lib:/outside/secret",
+            "tr''ap '' TERM; echo /usr/lib:/outside/secret",
         ] {
             assert!(input_command_refused(Some(line)), "{line}");
         }
         for line in [
-            "read x /usr/lib:/outside/secret",
-            "read -r line src/f",
             "command -v x /usr/lib:/outside/secret",
             "command -v x src/f",
             "builtin echo /usr/lib:/outside/secret",
@@ -1262,9 +1447,7 @@ mod tests {
             "trap -l; echo /usr/lib:/outside/secret",
             "trap -p TERM; echo /usr/lib:/outside/secret",
             "trap -lp; echo /usr/lib:/outside/secret",
-            "trap; echo /usr/lib:/outside/secret",
             "trap '' TERM; trap '' INT; echo /usr/lib:/outside/secret",
-            "tr''ap '' TERM; echo /usr/lib:/outside/secret",
         ] {
             assert!(!input_command_refused(Some(line)), "{line}");
         }
@@ -1277,6 +1460,88 @@ mod tests {
         );
         assert!(!analyze("echo `trap - TERM`").expansion.nested_shell);
         assert!(analyze("echo `trap echo TERM`").expansion.nested_shell);
+    }
+
+    #[test]
+    fn fix6_trap_simple_command_and_arithmetic_subscript_rules() {
+        for line in [
+            "trap '' TERM <&0 src/f",
+            "trap '' TERM >&2 src/f",
+            "trap '' TERM >&- src/f",
+            "trap '' TERM &>/dev/null src/f",
+            "trap '' TERM >- src/f",
+            "trap '' TERM >-p src/f",
+            "trap '' TERM >-a src/f",
+            "trap '' TERM >trap src/f",
+            "trap '' TERM &>/dev/null",
+            "trap '' TERM >&2 /usr/lib:/outside/secret",
+            "trap '-x' TERM src/f",
+            "trap ''x TERM src/f",
+            "trap ''x/src/f TERM",
+            "trap -x TERM src/f",
+            "trap '' '-x' src/f",
+            "trap '' ''x src/f",
+            "trap '' -x src/f",
+            "trap -- -p TERM src/f",
+            "trap -- src/f",
+            "trap -p '' src/f",
+            "trap '' TERM~ src/f",
+            "trap '' TERM* src/f",
+            "trap '' TERM\\$x src/f",
+            "trap '' TERM; trap 'echo x' EXIT src/f",
+            "trap '' TERM && trap ''x TERM src/f",
+            "read x src/f",
+            "read -r line src/f",
+            "echo x/read src/f",
+            r#"echo "a[\$(id)]" src/f"#,
+            r#"echo 'a[$(id)]' src/f"#,
+            r#"echo "a[\`id\`]" src/f"#,
+            r#"printf '%s' 'a[$x]' src/f"#,
+            r#"echo "a[1+$x]" src/f"#,
+            r#"test 'x=\$(id)' -eq 1 src/f"#,
+            r#"let 'x=\$(id)' src/f"#,
+            r#"let 'x=\`id\`' src/f"#,
+            "let x=1 src/f",
+            "unset x src/f",
+            "unset 'a[x]' src/f",
+            "compgen -C true src/f",
+            "compgen -W x src/f",
+            "[[ 1 -eq 1 ]] src/f",
+            "[[ x ]] src/f",
+            "(( 1 + 1 )) src/f",
+            "for ((i=0;i<1;i++)); do :; done src/f",
+            "test 1 -eq 1 src/f",
+            "[ 1 -ne 2 ] src/f",
+            "printf -vNAME x src/f",
+            "printf -v\"name[x]\" x src/f",
+            "printf -vx_1 x src/f",
+            "declare -i x=y src/f",
+            "local -i x=y src/f",
+            "typeset -i x=y src/f",
+        ] {
+            assert!(input_command_refused(Some(line)), "{line}");
+        }
+        for line in [
+            "test x = y src/f",
+            "[ x = y ] src/f",
+            "echo a[id] src/f",
+            "echo tmux[[1]] src/f",
+            "printf '%s' x src/f",
+            "trap '' TERM; echo src/f",
+            "trap \"\" TERM; echo src/f",
+            "trap - TERM; echo src/f",
+            "trap -- '' TERM; echo src/f",
+            "trap -- - TERM; echo src/f",
+            "trap -p; echo src/f",
+            "trap -l; echo src/f",
+            "trap -lp; echo src/f",
+        ] {
+            assert!(!input_command_refused(Some(line)), "{line}");
+        }
+        assert!(analyze("(( 1 ))").expansion.nested_shell);
+        assert!(analyze("echo $((1))").expansion.nested_shell);
+        assert!(!analyze("trap -p").expansion.nested_shell);
+        assert!(!analyze("trap '' TERM").expansion.nested_shell);
     }
 
     #[test]

@@ -368,8 +368,6 @@ fn fix5_non_executing_words_and_empty_trap_actions() {
     let fixture = fixture();
     let root = &fixture.root;
     for command in [
-        "read x /usr/lib:/outside/secret",
-        "read -r line /usr/lib:/outside/secret",
         "command -v x /usr/lib:/outside/secret",
         "command -v x src/f",
         "builtin echo /usr/lib:/outside/secret",
@@ -380,7 +378,6 @@ fn fix5_non_executing_words_and_empty_trap_actions() {
         "coproc echo src/f",
         "export FOO=/usr/lib:/outside/secret",
         "export FOO=bar /usr/lib:/outside/secret",
-        "echo x/read /usr/lib:/outside/secret",
         "trap '' TERM; echo /usr/lib:/outside/secret",
         "trap \"\" TERM; echo /usr/lib:/outside/secret",
         "trap - TERM; echo /usr/lib:/outside/secret",
@@ -390,9 +387,7 @@ fn fix5_non_executing_words_and_empty_trap_actions() {
         "trap -l; echo /usr/lib:/outside/secret",
         "trap -p TERM; echo /usr/lib:/outside/secret",
         "trap -lp; echo /usr/lib:/outside/secret",
-        "trap; echo /usr/lib:/outside/secret",
         "trap '' TERM; trap '' INT; echo /usr/lib:/outside/secret",
-        "tr''ap '' TERM; echo /usr/lib:/outside/secret",
     ] {
         assert!(
             path_confinement_rejection(command, root).is_none(),
@@ -422,6 +417,112 @@ fn fix5_non_executing_words_and_empty_trap_actions() {
         assert!(
             path_confinement_rejection(command, root).is_some(),
             "expected rejection for E or other rules: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix6_trap_signal_token_charset_is_rejected() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "trap '' '-x' src/f",
+        "trap '' ''x src/f",
+        "trap '' -x src/f",
+        "trap '' TERM~ src/f",
+        "trap '' TERM* src/f",
+        "trap '' TERM\\$x src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected rejection for non-plain signal token: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix6_trap_simple_command_and_arithmetic_subscript_rules() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "trap '' TERM <&0 src/f",
+        "trap '' TERM >&2 src/f",
+        "trap '' TERM >&- src/f",
+        "trap '' TERM &>/dev/null src/f",
+        "trap '' TERM >- src/f",
+        "trap '' TERM >-p src/f",
+        "trap '' TERM >-a src/f",
+        "trap '' TERM >trap src/f",
+        "trap '' TERM &>/dev/null",
+        "trap '-x' TERM src/f",
+        "trap ''x TERM src/f",
+        "trap ''x/src/f TERM",
+        "trap -x TERM src/f",
+        "trap '' '-x' src/f",
+        "trap '' ''x src/f",
+        "trap '' -x src/f",
+        "trap -- -p TERM src/f",
+        "trap -- src/f",
+        "trap -p '' src/f",
+        "trap '' TERM~ src/f",
+        "trap '' TERM* src/f",
+        "trap '' TERM\\$x src/f",
+        "trap '' TERM; trap 'echo x' EXIT src/f",
+        "trap '' TERM && trap ''x TERM src/f",
+        "trap; echo /usr/lib:/outside/secret",
+        "tr''ap '' TERM; echo src/f",
+        "read x /usr/lib:/outside/secret",
+        "read -r line src/f",
+        "echo x/read /usr/lib:/outside/secret",
+        r#"echo "a[\$(id)]" src/f"#,
+        r#"echo 'a[$(id)]' src/f"#,
+        r#"echo "a[\`id\`]" src/f"#,
+        r#"printf '%s' 'a[$x]' src/f"#,
+        r#"echo "a[1+$x]" src/f"#,
+        r#"test 'x=\$(id)' -eq 1 src/f"#,
+        r#"let 'x=\$(id)' src/f"#,
+        r#"let 'x=\`id\`' src/f"#,
+        "let x=1 src/f",
+        "unset x src/f",
+        "unset 'a[x]' src/f",
+        "compgen -C true src/f",
+        "compgen -W x src/f",
+        "[[ 1 -eq 1 ]] src/f",
+        "[[ x ]] src/f",
+        "(( 1 + 1 )) src/f",
+        "for ((i=0;i<1;i++)); do :; done src/f",
+        "test 1 -eq 1 src/f",
+        "[ 1 -ne 2 ] src/f",
+        "printf -vNAME x src/f",
+        "printf -v\"name[x]\" x src/f",
+        "printf -vx_1 x src/f",
+        "declare -i x=y src/f",
+        "local -i x=y src/f",
+        "typeset -i x=y src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected rejection for fix6 rule: {command:?}"
+        );
+    }
+    for command in [
+        "test x = y src/f",
+        "[ x = y ] src/f",
+        "echo a[id] src/f",
+        "echo tmux[[1]] src/f",
+        "printf '%s' x src/f",
+        "trap '' TERM; echo src/f",
+        "trap \"\" TERM; echo src/f",
+        "trap - TERM; echo src/f",
+        "trap -- '' TERM; echo src/f",
+        "trap -- - TERM; echo src/f",
+        "trap -p; echo src/f",
+        "trap -l; echo src/f",
+        "trap -lp; echo src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "expected allow for fix6 non-matching form: {command:?}"
         );
     }
 }
