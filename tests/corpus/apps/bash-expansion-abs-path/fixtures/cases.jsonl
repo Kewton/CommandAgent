@@ -232,7 +232,7 @@
 {"id": "FIX5-01", "command": "command -v x /usr/lib:/outside/secret", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-02", "command": "exec /usr/lib:/outside/secret", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-03", "command": "read -r line /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix5"}
-{"id": "FIX5-04", "command": "export FOO=/usr/lib:/outside/secret", "expect": "allow", "known_limit": false, "group": "fix5"}
+{"id": "FIX5-04", "command": "export FOO=/usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-05", "command": "builtin echo /usr/lib:/outside/secret", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-06", "command": "coproc echo /usr/lib:/outside/secret", "expect": "allow", "known_limit": false, "group": "fix5"}
 {"id": "FIX5-07", "command": "echo x/read /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix5"}
@@ -365,3 +365,55 @@
 {"id": "FIX7-55", "command": "[[ -v \"a[\\`id\\`]\" ]]; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
 {"id": "FIX7-56", "command": "x=\"\\$(id)\"; test -v \"a[$x]\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
 {"id": "FIX7-57", "command": "x=\"\\`id\\`\"; test -v \"a[$x]\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX8-01", "command": "URL=https://example.com/a/b echo src/f", "expect": "allow", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-02", "command": "PATH=/usr/bin; echo src/f", "expect": "allow", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-03", "command": "FOO=a:b; echo src/f", "expect": "allow", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-04", "command": "echo 'x=a;b' src/f", "expect": "allow", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-05", "command": "x='a;b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-06", "command": "x='a&b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-07", "command": "x='a|b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-08", "command": "x='a(b)'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-09", "command": "x='a<b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-10", "command": "x='a>b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-11", "command": "x='a`b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-12", "command": "x='a$b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-13", "command": "x='a\\b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-14", "command": "x='a\nb'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-15", "command": "export FOO='a;b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-16", "command": "env FOO='a;b' echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-17", "command": "FOO='a;b' echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-18", "command": "declare FOO='a;b'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-19", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[ x ]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-20", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[0 + x]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-21", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[ x ]+=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-22", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a=( [ x ]=1 )", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-23", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a=([ x ]=1)", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-24", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[x>0]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-25", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[x|0]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-26", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[(x)]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-27", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[x&1]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-28", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[\nx]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-29", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; for SECONDS in x; do :; done", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-30", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; for RANDOM in x; do :; done", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-31", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; for HISTCMD in x; do :; done", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-32", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; getopts x RANDOM -x", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-33", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; select RANDOM in x; do break; done", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-34", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; : & wait -n -p \"a[x]\"", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-35", "command": "PS4='$'\"(echo /usr/lib;/outside/secret/bin>&2)\"; set -x; :; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-36", "command": "PS4='$'; PS4+=\"(echo /usr/lib;/outside/secret/bin>&2)\"; set -x; :; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-37", "command": "PS4='`'\"(echo /usr/lib;/outside/secret/bin>&2)\"; set -x; :; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-38", "command": "PS4=( '$' ); PS4+=\"(echo /usr/lib;/outside/secret/bin>&2)\"; set -x; :; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-39", "command": "x='b['; x+='$'; x+=\"(cat\"; x+='$'; x+=\"IFS/../../../../../outside/secret>&2)]\"; a[ x ]=1", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-40", "command": "PATH=/usr/bin:/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-41", "command": "export PATH=/usr/bin:/outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-42", "command": "env PATH=/usr/bin:/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-43", "command": "PYTHONPATH=/usr/lib:/outside/secret/py python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-44", "command": "GIT_EDITOR=\"echo /usr/lib;/outside/secret/bin\" git config --global -e", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-45", "command": "a=(1); echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-46", "command": "a+=(1); echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-47", "command": "PS4=( '$' ); echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-48", "command": "a[ x ]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-49", "command": "for SECONDS in 'a;b'; do :; done; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-50", "command": "for RANDOM in 'a;b'; do :; done; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-51", "command": "select RANDOM in 'a;b'; do break; done; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX8-52", "command": "getopts x RANDOM -x; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}

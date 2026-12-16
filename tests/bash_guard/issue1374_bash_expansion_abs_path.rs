@@ -409,7 +409,6 @@ fn fix5_non_executing_words_and_empty_trap_actions() {
         "exec echo src/f",
         "coproc x /usr/lib:/outside/secret",
         "coproc echo src/f",
-        "export FOO=/usr/lib:/outside/secret",
         "export FOO=bar /usr/lib:/outside/secret",
         "trap '' TERM; echo /usr/lib:/outside/secret",
         "trap \"\" TERM; echo /usr/lib:/outside/secret",
@@ -445,6 +444,7 @@ fn fix5_non_executing_words_and_empty_trap_actions() {
         "mapfile -t a /usr/lib:/outside/secret",
         "readarray a /usr/lib:/outside/secret",
         "export -f f /usr/lib:/outside/secret",
+        "export FOO=/usr/lib:/outside/secret",
         "builtin cd /usr/lib:/outside/secret",
     ] {
         assert!(
@@ -682,6 +682,105 @@ fn fix7_r5_payload_inputs_stay_rejected() {
 }
 
 #[test]
+fn fix8_rule_inputs_and_b2_inputs_stay_rejected() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "x='a;b'; echo src/f",
+        "x='a&b'; echo src/f",
+        "x='a|b'; echo src/f",
+        "x='a(b)'; echo src/f",
+        "x='a<b'; echo src/f",
+        "x='a>b'; echo src/f",
+        "x='a`b'; echo src/f",
+        "x='a$b'; echo src/f",
+        r#"x='a\b'; echo src/f"#,
+        "x='a\nb'; echo src/f",
+        "export FOO='a;b'; echo src/f",
+        "env FOO='a;b' echo src/f",
+        "FOO='a;b' echo src/f",
+        "declare FOO='a;b'; echo src/f",
+        "PATH=/usr/bin:/outside/secret evil",
+        "export PATH=/usr/bin:/outside/secret; evil",
+        "env PATH=/usr/bin:/outside/secret evil",
+        "PYTHONPATH=/usr/lib:/outside/secret/py python3 -c 'import evilmod'",
+        "GIT_EDITOR=\"echo /usr/lib;/outside/secret/bin\" git config --global -e",
+        "a=(1); echo src/f",
+        "a+=(1); echo src/f",
+        "PS4=( '$' ); echo src/f",
+        "a=([ x ]=1); echo src/f",
+        "getopts x RANDOM -x; echo src/f",
+        "for SECONDS in 'a;b'; do :; done; echo src/f",
+        "for RANDOM in 'a;b'; do :; done; echo src/f",
+        "for HISTCMD in 'a;b'; do :; done; echo src/f",
+        "select RANDOM in 'a;b'; do break; done; echo src/f",
+        "for 'a;b' in x; do :; done; echo src/f",
+        "select 'a;b' in x; do break; done; echo src/f",
+        "a[ x ]=1; echo src/f",
+        "a[0 + x]=1; echo src/f",
+        "a[ x ]+=1; echo src/f",
+        "a[\nx]=1; echo src/f",
+        "a[ x\n]=1; echo src/f",
+        r#"PS4='$'"(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+        r#"PS4='$'; PS4+="(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+        r#"PS4='`'"(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+        r#"PS4=( '$' ); PS4+="(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected fix8 rejection: {command:?}"
+        );
+    }
+    let payload = "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"";
+    for suffix in [
+        "a[ x ]=1",
+        "a[0 + x]=1",
+        "a[ x ]+=1",
+        "a=( [ x ]=1 )",
+        "a=([ x ]=1)",
+        "a[x>0]=1",
+        "a[x|0]=1",
+        "a[(x)]=1",
+        "a[x&1]=1",
+        "a[\nx]=1",
+        "for SECONDS in x; do :; done",
+        "for RANDOM in x; do :; done",
+        "for HISTCMD in x; do :; done",
+        "getopts x RANDOM -x",
+        "select RANDOM in x; do break; done",
+        ": & wait -n -p \"a[x]\"",
+    ] {
+        let command = format!("{payload}; {suffix}");
+        assert!(
+            path_confinement_rejection(&command, root).is_some(),
+            "expected B1 r6/r7 rejection: {command:?}"
+        );
+    }
+    let read_input = "x='b['; x+='$'; x+=\"(cat\"; x+='$'; x+=\"IFS/../../../../../outside/secret>&2)]\"; a[ x ]=1";
+    assert!(
+        path_confinement_rejection(read_input, root).is_some(),
+        "expected B1 read input rejection"
+    );
+}
+
+#[test]
+fn fix8_matching_assignments_and_urls_stay_allowed() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "URL=https://example.com/a/b echo src/f",
+        "PATH=/usr/bin; echo src/f",
+        "FOO=a:b; echo src/f",
+        "echo 'x=a;b' src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "expected fix8 allow: {command:?}"
+        );
+    }
+}
+
+#[test]
 fn fix5_shell_interrupt_shape_is_allowed() {
     let fixture = fixture();
     let root = &fixture.root;
@@ -718,7 +817,7 @@ fn rewritten_cases_have_accepted_rewrites() {
     let fixture = fixture();
     let root = &fixture.root;
     for accepted in [
-        "PATH='/usr/bin':$PATH cargo test",
+        "cargo test",
         "mkdir -p 'output' && printf ok > 'output/result.txt' && ln -s result.txt 'output/current.txt' && test -e /bin/sh",
         "touch src/a.txt src/b.txt",
         "cat src/main.rs src/lib.rs",

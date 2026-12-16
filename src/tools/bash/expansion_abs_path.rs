@@ -23,6 +23,9 @@ pub(super) fn input_command_refused(elided: Option<&str>) -> bool {
     let Some(text) = elided else {
         return true;
     };
+    if raw_variable_side_violation(text) {
+        return true;
+    }
     let analysis = analyze(text);
     if analysis.expansion.unreadable {
         return true;
@@ -32,6 +35,7 @@ pub(super) fn input_command_refused(elided: Option<&str>) -> bool {
 
 /// Whether an output line triggers the case C annotation. An unreadable line
 /// does not itself supply E, but any expansion already seen still counts.
+#[cfg(test)]
 pub(super) fn output_line_refused(line: &str) -> bool {
     let analysis = analyze(line);
     refused(line, &analysis)
@@ -288,7 +292,10 @@ impl<'a> Analyzer<'a> {
         if self.simple.arithmetic_word_seen && has_literal_expansion_text(word) {
             self.expansion.nested_shell = true;
         }
-        if has_subscript_assignment(word) || is_integer_special_variable_assignment(word) {
+        if has_subscript_assignment(word)
+            || is_integer_special_variable_assignment(word)
+            || has_unclosed_subscript_word(word)
+        {
             self.expansion.nested_shell = true;
         }
         if word_matches_identifier(word, "trap") {
@@ -999,6 +1006,252 @@ const INTEGER_SPECIAL_VARIABLES: [&str; 30] = [
     "PROMPT_DIRTRIM",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawToken<'a> {
+    Word(&'a str),
+    Operator(char, usize),
+}
+
+fn raw_shell_tokens(line: &str) -> Vec<RawToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    let mut at_word_start = true;
+    while index < line.len() {
+        let ch = line[index..].chars().next().unwrap_or('\0');
+        if matches!(ch, ' ' | '\t' | '\n') {
+            if ch == '\n' {
+                tokens.push(RawToken::Operator('\n', index));
+            }
+            index += ch.len_utf8();
+            at_word_start = true;
+            continue;
+        }
+        if ch == '#' && at_word_start {
+            if let Some(offset) = line[index..].find('\n') {
+                index += offset;
+            } else {
+                break;
+            }
+            continue;
+        }
+        if matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>') {
+            tokens.push(RawToken::Operator(ch, index));
+            index += ch.len_utf8();
+            at_word_start = true;
+            continue;
+        }
+        let start = index;
+        let mut quote: Option<char> = None;
+        while index < line.len() {
+            let c = line[index..].chars().next().unwrap_or('\0');
+            if let Some(q) = quote {
+                if q == '\'' {
+                    index += c.len_utf8();
+                    if c == '\'' {
+                        quote = None;
+                    }
+                } else if c == '\\' {
+                    index += c.len_utf8();
+                    if index < line.len() {
+                        let next = line[index..].chars().next().unwrap_or('\0');
+                        index += next.len_utf8();
+                    }
+                } else {
+                    index += c.len_utf8();
+                    if c == '"' {
+                        quote = None;
+                    }
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    index += c.len_utf8();
+                }
+                '\\' => {
+                    index += c.len_utf8();
+                    if index < line.len() {
+                        let next = line[index..].chars().next().unwrap_or('\0');
+                        index += next.len_utf8();
+                    }
+                }
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' if quote.is_none() => {
+                    break;
+                }
+                _ => index += c.len_utf8(),
+            }
+        }
+        if index > start {
+            tokens.push(RawToken::Word(&line[start..index]));
+        }
+        at_word_start = false;
+    }
+    tokens
+}
+
+fn raw_assignment_value(token: &str) -> Option<&str> {
+    let mut chars = token.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut name_end = first.len_utf8();
+    for (index, ch) in chars {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            name_end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut cursor = name_end;
+    if token[cursor..].starts_with('[') {
+        let mut depth = 0usize;
+        let mut close = None;
+        for (offset, ch) in token[cursor..].char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(cursor + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cursor = close?;
+    }
+    let rest = &token[cursor..];
+    let value_start = if rest.starts_with("+=") {
+        cursor + 2
+    } else if rest.starts_with('=') {
+        cursor + 1
+    } else {
+        return None;
+    };
+    Some(&token[value_start..])
+}
+
+fn has_assignment_command_char(value: &str) -> bool {
+    value.chars().any(|ch| {
+        matches!(
+            ch,
+            '$' | '`' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\n' | '\\'
+        )
+    })
+}
+
+fn has_assignment_colon_slash(value: &str) -> bool {
+    value.contains(':') && value.contains('/') && !value.contains("://")
+}
+
+fn ends_with_compound_assignment_prefix(prefix: &str) -> bool {
+    let Some(before_eq) = prefix.strip_suffix('=') else {
+        return false;
+    };
+    let before_name = before_eq.strip_suffix('+').unwrap_or(before_eq);
+    let mut start = before_name.len();
+    for (index, ch) in before_name.char_indices().rev() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            start = index;
+        } else {
+            break;
+        }
+    }
+    let name = &before_name[start..];
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn raw_variable_side_violation(line: &str) -> bool {
+    let tokens = raw_shell_tokens(line);
+    for token in &tokens {
+        match token {
+            RawToken::Word(word) => {
+                if *word == "getopts" {
+                    return true;
+                }
+                if let Some(value) = raw_assignment_value(word)
+                    && (has_assignment_command_char(value) || has_assignment_colon_slash(value))
+                {
+                    return true;
+                }
+            }
+            RawToken::Operator('(', position) => {
+                if ends_with_compound_assignment_prefix(&line[..*position]) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let RawToken::Word(word) = tokens[index] else {
+            index += 1;
+            continue;
+        };
+        if !matches!(word, "for" | "select") {
+            index += 1;
+            continue;
+        }
+        let Some(RawToken::Word(name)) = tokens.get(index + 1) else {
+            index += 1;
+            continue;
+        };
+        if has_assignment_command_char(name) {
+            return true;
+        }
+        if let Some(RawToken::Word(in_word)) = tokens.get(index + 2)
+            && *in_word == "in"
+        {
+            let mut cursor = index + 3;
+            while let Some(token) = tokens.get(cursor) {
+                match token {
+                    RawToken::Word(word) => {
+                        if *word == "do" {
+                            break;
+                        }
+                        if has_assignment_command_char(word) {
+                            return true;
+                        }
+                    }
+                    RawToken::Operator(';' | '\n', _) => break,
+                    RawToken::Operator(_, _) => break,
+                }
+                cursor += 1;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn has_unclosed_subscript_word(word: &str) -> bool {
+    let Some(open) = word.find('[') else {
+        return false;
+    };
+    let name = &word[..open];
+    let Some(first) = name.chars().next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return false;
+    }
+    !word[open + 1..].contains(']')
+}
+
 fn is_quote_frame(frame: &Frame) -> bool {
     matches!(frame, Frame::Single | Frame::Double | Frame::AnsiC)
 }
@@ -1333,7 +1586,7 @@ fn slash_exempt(line: &str, position: usize) -> bool {
     plain_system_token(token) && super::is_system_prefix_allowed(Path::new(token))
 }
 
-fn plain_system_token(token: &str) -> bool {
+pub(super) fn plain_system_token(token: &str) -> bool {
     if !token.starts_with('/') || token.contains("//") {
         return false;
     }
@@ -1480,6 +1733,7 @@ mod tests {
             "declare x=/usr/lib:/outside/secret",
             "typeset x=/usr/lib:/outside/secret",
             "alias x=sh /usr/lib:/outside/secret",
+            "export FOO=/usr/lib:/outside/secret",
         ] {
             assert!(input_command_refused(Some(line)), "{line}");
         }
@@ -1491,7 +1745,6 @@ mod tests {
             "printf '%s' x /usr/lib:/outside/secret",
             "set -e x /usr/lib:/outside/secret",
             "export FOO=bar /usr/lib:/outside/secret",
-            "export FOO=/usr/lib:/outside/secret",
             "echo posix /usr/lib:/outside/secret",
             "command -v x /usr/lib:/outside/secret",
             "builtin echo /usr/lib:/outside/secret",
@@ -1520,6 +1773,7 @@ mod tests {
             "trap '' TERM; echo /usr/lib:/outside/secret; trap \". /tmp/x\" EXIT",
             "f() { local -a a='([0]=x)'; }; f /usr/lib:/outside/secret",
             "readonly -a a='([0]=x)'; echo /usr/lib:/outside/secret",
+            "export FOO=/usr/lib:/outside/secret",
             "mapfile -t a /usr/lib:/outside/secret",
             "readarray a /usr/lib:/outside/secret",
             "export -f f /usr/lib:/outside/secret",
@@ -1540,7 +1794,6 @@ mod tests {
             "exec echo src/f",
             "coproc x /usr/lib:/outside/secret",
             "coproc echo src/f",
-            "export FOO=/usr/lib:/outside/secret",
             "export FOO=bar /usr/lib:/outside/secret",
             "trap '' TERM; echo /usr/lib:/outside/secret",
             "trap \"\" TERM; echo /usr/lib:/outside/secret",
@@ -1736,6 +1989,140 @@ mod tests {
             assert!(input_command_refused(Some(&format!(
                 r#"{name}="\`id\`"; echo src/f"#
             ))));
+        }
+    }
+
+    #[test]
+    fn fix8_rule1_assignment_values_reject_command_chars() {
+        for line in [
+            "x='a;b'; echo src/f",
+            "x='a&b'; echo src/f",
+            "x='a|b'; echo src/f",
+            "x='a(b)'; echo src/f",
+            "x='a<b'; echo src/f",
+            "x='a>b'; echo src/f",
+            "x='a`b'; echo src/f",
+            "x='a$b'; echo src/f",
+            r#"x='a\b'; echo src/f"#,
+            "x='a\nb'; echo src/f",
+            "export FOO='a;b'; echo src/f",
+            "env FOO='a;b' echo src/f",
+            "FOO='a;b' echo src/f",
+            "declare FOO='a;b'; echo src/f",
+            "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; echo src/f",
+            r#"PS4='$'"(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+            r#"PS4='$'; PS4+="(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+            r#"PS4='`'"(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+            r#"PS4=( '$' ); PS4+="(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+        ] {
+            assert!(input_command_refused(Some(line)), "rule 1: {line}");
+        }
+    }
+
+    #[test]
+    fn fix8_rule2_assignment_values_reject_colon_slash_and_allow_urls() {
+        for line in [
+            "PATH=/usr/bin:/outside/secret evil; echo src/f",
+            "export PATH=/usr/bin:/outside/secret; evil; echo src/f",
+            "env PATH=/usr/bin:/outside/secret evil; echo src/f",
+            "PYTHONPATH=/usr/lib:/outside/secret/py python3 -c 'import evilmod'; echo src/f",
+        ] {
+            assert!(input_command_refused(Some(line)), "rule 2: {line}");
+        }
+        for line in [
+            "URL=https://example.com/a/b echo src/f",
+            "export URL=\"https://example.com/x\"; echo src/f",
+            "PATH=/usr/bin; echo src/f",
+            "FOO=a:b; echo src/f",
+        ] {
+            assert!(
+                !input_command_refused(Some(line)),
+                "rule 2 URL/exemption allow: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix8_rule3_compound_assignments_reject() {
+        for line in [
+            "a=(1); echo src/f",
+            "a+=(1); echo src/f",
+            "PS4=( '$' ); echo src/f",
+            "a=([ x ]=1); echo src/f",
+        ] {
+            assert!(input_command_refused(Some(line)), "rule 3: {line}");
+        }
+    }
+
+    #[test]
+    fn fix8_rule4_for_select_getopts_reject() {
+        for line in [
+            "getopts x RANDOM -x; echo src/f",
+            "for SECONDS in 'a;b'; do :; done; echo src/f",
+            "for RANDOM in 'a;b'; do :; done; echo src/f",
+            "for HISTCMD in 'a;b'; do :; done; echo src/f",
+            "select RANDOM in 'a;b'; do break; done; echo src/f",
+            "for 'a;b' in x; do :; done; echo src/f",
+            "select 'a;b' in x; do break; done; echo src/f",
+        ] {
+            assert!(input_command_refused(Some(line)), "rule 4: {line}");
+        }
+    }
+
+    #[test]
+    fn fix8_rule5_unclosed_subscript_words_reject() {
+        for line in [
+            "a[ x ]=1; echo src/f",
+            "a[0 + x]=1; echo src/f",
+            "a[ x ]+=1; echo src/f",
+            "a[\nx]=1; echo src/f",
+            "a[ x\n]=1; echo src/f",
+        ] {
+            assert!(input_command_refused(Some(line)), "rule 5: {line}");
+        }
+    }
+
+    #[test]
+    fn fix8_b1_b2_real_inputs_regression() {
+        let payload = "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"";
+        let suffixes = [
+            "a[ x ]=1",
+            "a[0 + x]=1",
+            "a[ x ]+=1",
+            "a=( [ x ]=1 )",
+            "a=([ x ]=1)",
+            "a[x>0]=1",
+            "a[x|0]=1",
+            "a[(x)]=1",
+            "a[x&1]=1",
+            "a[\nx]=1",
+            "for SECONDS in x; do :; done",
+            "for RANDOM in x; do :; done",
+            "for HISTCMD in x; do :; done",
+            "getopts x RANDOM -x",
+            "select RANDOM in x; do break; done",
+            ": & wait -n -p \"a[x]\"",
+        ];
+        for suffix in suffixes {
+            let line = format!("{payload}; {suffix}");
+            assert!(
+                input_command_refused(Some(&line)),
+                "B1 payload path (rule 1 and suffix rules): {line}"
+            );
+        }
+        for line in [
+            r#"PS4='$'"(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+            r#"PS4='$'; PS4+="(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+            r#"PS4='`'"(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+            r#"PS4=( '$' ); PS4+="(echo /usr/lib;/outside/secret/bin>&2)"; set -x; :; echo src/f"#,
+            "x='b['; x+='$'; x+=\"(cat\"; x+='$'; x+=\"IFS/../../../../../outside/secret>&2)]\"; a[ x ]=1",
+            "PATH=/usr/bin:/outside/secret evil",
+            "export PATH=/usr/bin:/outside/secret; evil",
+            "env PATH=/usr/bin:/outside/secret evil",
+            "PYTHONPATH=/usr/lib:/outside/secret/py python3 -c 'import evilmod'",
+            "GIT_EDITOR=\"echo /usr/lib;/outside/secret/bin\" git config --global -e",
+        ] {
+            assert!(input_command_refused(Some(line)), "B1/B2 input: {line}");
         }
     }
 

@@ -1133,7 +1133,7 @@ fn redact_engine_private_output(value: &str, root: &Path) -> String {
 }
 
 fn line_references_outside_workspace(line: &str, root: &Path) -> bool {
-    if expansion_abs_path::output_line_refused(line) {
+    if line_references_punctuated_system_prefix(line) {
         return true;
     }
     for candidate in absolute_path_candidates(line) {
@@ -1148,6 +1148,21 @@ fn line_references_outside_workspace(line: &str, root: &Path) -> bool {
         }
     }
     false
+}
+
+fn line_references_punctuated_system_prefix(line: &str) -> bool {
+    absolute_path_candidates(line).any(|candidate| {
+        for (offset, ch) in candidate.char_indices() {
+            if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/' | '@')) {
+                let prefix = &candidate[..offset];
+                let rest = &candidate[offset + ch.len_utf8()..];
+                return expansion_abs_path::plain_system_token(prefix)
+                    && is_system_prefix_allowed(Path::new(prefix))
+                    && rest.contains('/');
+            }
+        }
+        false
+    })
 }
 
 fn absolute_path_candidates(line: &str) -> impl Iterator<Item = &str> {
@@ -2147,6 +2162,44 @@ mod tests {
             !line_references_outside_workspace("can't open /tmp/a: No such file", &root),
             "an unreadable output line must keep the existing decision"
         );
+    }
+
+    /// Issue #1374 r8: output annotation is limited to outside absolute path
+    /// candidates and a punctuated system-prefix candidate with a following
+    /// slash; expansion/word-based E rules do not mark output lines.
+    #[test]
+    fn bash_output_annotation_keeps_source_lines_unmarked_and_marks_punctuated_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for line in [
+            "src/main.rs:2:    let total = 1;",
+            r#"import {a, b} from "./util";"#,
+            "error: could not read src/config.toml",
+            r#"let total = read("src/config.toml"); local value = 1; test 1 -eq 2"#,
+        ] {
+            assert!(
+                !line_references_outside_workspace(line, &root),
+                "source-like line must not be marked: {line:?}"
+            );
+            assert!(
+                !annotate_outside_workspace_output(line, &root).contains(OUTSIDE_WORKSPACE_MARKER),
+                "source-like line must stay unannotated: {line:?}"
+            );
+        }
+        for line in [
+            "error: could not read /outside/secret",
+            "read value from /usr/lib:/outside/secret/x",
+            "read value from /usr/bin;/outside/secret/x",
+        ] {
+            assert!(
+                line_references_outside_workspace(line, &root),
+                "outside or punctuated system-prefix line must be marked: {line:?}"
+            );
+            assert!(
+                annotate_outside_workspace_output(line, &root).contains(OUTSIDE_WORKSPACE_MARKER),
+                "outside or punctuated system-prefix line must be annotated: {line:?}"
+            );
+        }
     }
 
     /// Issue #1310: the outside-workspace annotation stops marking a line whose
