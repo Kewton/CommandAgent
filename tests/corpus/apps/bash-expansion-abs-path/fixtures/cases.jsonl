@@ -488,3 +488,29 @@
 {"id": "FIX10-26", "command": "export PATH=/ PATH+=outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
 {"id": "FIX10-27", "command": "'getopts' a: x -a 'a[$(echo /usr/lib;/outside/secret/evil>&2)]'; ((OPTARG)); :", "expect": "reject", "known_limit": false, "group": "fix10"}
 {"id": "FIX10-28", "command": "\\getopts a: x -a 'a[$(echo /usr/lib;/outside/secret/evil>&2)]'; ((OPTARG)); :", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX11-01", "command": "export >|/dev/null \"PATH=/usr/bin:/outside/secret\"; evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-02", "command": "env >|/dev/null \"PATH=/usr/bin:/outside/secret\" evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-03", "command": "export >|src/q \"PATH=/usr/bin:/outside/secret\"; evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-04", "command": "readonly >| /dev/null 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-05", "command": "declare >| /dev/null 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-06", "command": "f() { local >| /dev/null 'PATH=/usr/bin:/outside/secret'; evil; }; f", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-07", "command": "export >|src/q 'PS4=$'\"(:;/outside/secret/evil>&2)\"; set -x; :", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-08", "command": "for PATH in /; do PATH+=outside/secret; evil; done", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-09", "command": "for PATH in /; do :; done; PATH+=outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-10", "command": "export PYTHONPATH; for PYTHONPATH in /; do PYTHONPATH+=outside/secret/py; done; python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-11", "command": "f() { PATH+=outside/secret; evil; }; PATH=/; f", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-12", "command": "for i in 1 2; do PATH+=outside/secret; evil; PATH=/; done", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-13", "command": "n+=1; cat src/f", "expect": "allow", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-14", "command": "set -- /usr/bin:/outside/secret; for PATH; { evil; }", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-15", "command": "f() { for PATH; { evil; }; }; f /usr/bin:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-16", "command": "function f { for PATH; { evil; }; }; f /usr/bin:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-17", "command": "set -- /usr/bin:/outside/secret; for PATH\n{ evil; }", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-18", "command": "set -- '$(:;/outside/secret/evil>&2)'; for PS4; { set -x; :; }", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-19", "command": "echo wait for it src/f", "expect": "allow", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-20", "command": "PATH=http://outside:1 evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-21", "command": "export PATH=http://outside:1; evil", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-22", "command": "PYTHONPATH=http://outside:1 python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-23", "command": "for PATH in http://outside:1; do evil; done", "expect": "reject", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-24", "command": "BASE_URL=http://localhost:3000/api npm test", "expect": "allow", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-25", "command": "DB=http://127.0.0.1:5432/x npm test", "expect": "allow", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-26", "command": "API=http://host.docker.internal:8080/api npm test", "expect": "allow", "known_limit": false, "group": "fix11"}

@@ -1076,3 +1076,94 @@ fn fix10_b6_getopts_is_compared_after_quote_removal() {
         );
     }
 }
+
+#[test]
+fn fix11_a1_redirect_pipe_keeps_assignment_builtin_context() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "export >|/dev/null \"PATH=/usr/bin:/outside/secret\"; evil",
+        "env >|/dev/null \"PATH=/usr/bin:/outside/secret\" evil",
+        "export >|src/q \"PATH=/usr/bin:/outside/secret\"; evil",
+        "readonly >| /dev/null 'PATH=/usr/bin:/outside/secret'; evil",
+        "declare >| /dev/null 'PATH=/usr/bin:/outside/secret'; evil",
+        "f() { local >| /dev/null 'PATH=/usr/bin:/outside/secret'; evil; }; f",
+        r#"export >|src/q 'PS4=$'"(:;/outside/secret/evil>&2)"; set -x; :"#,
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "A1 redirect pipe context rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix11_a2_slash_ending_word_and_append_assignment_are_order_independent() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "for PATH in /; do PATH+=outside/secret; evil; done",
+        "for PATH in /; do :; done; PATH+=outside/secret; evil",
+        "export PYTHONPATH; for PYTHONPATH in /; do PYTHONPATH+=outside/secret/py; done; python3 -c 'import evilmod'",
+        "f() { PATH+=outside/secret; evil; }; PATH=/; f",
+        "for i in 1 2; do PATH+=outside/secret; evil; PATH=/; done",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "A2 order-independent slash/append rejection: {command:?}"
+        );
+    }
+    assert!(
+        path_confinement_rejection("n+=1; cat src/f", root).is_none(),
+        "A2 append without slash-ending word stays allowed"
+    );
+}
+
+#[test]
+fn fix11_a3_missing_in_for_select_body_do_or_brace() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "set -- /usr/bin:/outside/secret; for PATH; { evil; }",
+        "f() { for PATH; { evil; }; }; f /usr/bin:/outside/secret",
+        "function f { for PATH; { evil; }; }; f /usr/bin:/outside/secret",
+        "set -- /usr/bin:/outside/secret; for PATH\n{ evil; }",
+        "set -- '$(:;/outside/secret/evil>&2)'; for PS4; { set -x; :; }",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "A3 missing-in brace body rejection: {command:?}"
+        );
+    }
+    assert!(
+        path_confinement_rejection("echo wait for it src/f", root).is_none(),
+        "A3 non-loop for-shaped word stays allowed"
+    );
+}
+
+#[test]
+fn fix11_a4_port_url_still_requires_allowed_host() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "PATH=http://outside:1 evil",
+        "export PATH=http://outside:1; evil",
+        "PYTHONPATH=http://outside:1 python3 -c 'import evilmod'",
+        "for PATH in http://outside:1; do evil; done",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "A4 ported URL host rejection: {command:?}"
+        );
+    }
+    for command in [
+        "BASE_URL=http://localhost:3000/api npm test",
+        "DB=http://127.0.0.1:5432/x npm test",
+        "API=http://host.docker.internal:8080/api npm test",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "A4 ported URL host allow: {command:?}"
+        );
+    }
+}

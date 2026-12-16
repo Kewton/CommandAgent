@@ -50,26 +50,26 @@ including text inside single quotes) containing `$`, backtick, `;`, `&`, `|`,
 `(`, `)`, `<`, `>`, newline, or backslash counts, as does a value containing
 both `:` and `/` unless the whole value is one URL (`scheme://host[:port][/path]`,
 with a letter-starting scheme of letters, digits, `+`, `.`, or `-`, a host
-without `/` or `:`, a numeric port when present, a host that contains `.` or is
-`localhost` when no port is present, and a path without `:`). Compound
+without `/` or `:` that contains `.` or is `localhost` whether or not a port is
+present, a numeric port when present, and a path without `:`). Compound
 assignments (`NAME=(` and `NAME+=(`), loop variable names or `for`/`select`
 words after `in` with those command characters, `for`/`select` list words
 containing both `:` and `/` (with the same whole-value URL exception), a
-`for`/`select` without `in` whose following form reaches `do` after an optional
-`;` or newline, a later `NAME+=` assignment after an earlier assignment whose
-quote-removed value ends with `/`, and `getopts` words judged after quote
-removal also count. Quoted assignment words after an earlier `export`, `env`,
-`declare`, `typeset`, `local`, or `readonly` in the same simple command are
-judged after quote removal while their pre-quote-removal value is checked by
-these assignment rules; redirects, including redirect ampersands, do not end
-this context. A word starting with `NAME[` counts when its bracket depth never
-returns to zero, including nested brackets. These variable-assignment-side
-rules refuse a line only when it contains a non-exempt `/`; slashes inside
-single quotes count for this condition. As complementary evaluation-side
-checks, words that assign to array subscripts (including compound assignment
-forms), assignments to integer-valued
-special shell variables, and `test`/`[` value-existence options (`-v`) count
-as well. A `trap` invocation is excluded only when its whole simple command
+`for`/`select` without `in` whose following form reaches `do` or `{` after an
+optional `;` or newline, a `NAME+=` assignment together with a quote-removed
+word ending with `/` (or an assignment whose quote-removed value ends with `/`)
+anywhere on the line regardless of order, and `getopts` words judged after
+quote removal also count. Quoted assignment words after an earlier `export`,
+`env`, `declare`, `typeset`, `local`, or `readonly` in the same simple command
+are judged after quote removal while their pre-quote-removal value is checked
+by these assignment rules; redirects, including redirect ampersands and
+redirect pipes, do not end this context. A word starting with `NAME[` counts
+when its bracket depth never returns to zero, including nested brackets. These
+variable-assignment-side rules refuse a line only when it contains a non-exempt
+`/`; slashes inside single quotes count for this condition. As complementary
+evaluation-side checks, words that assign to array subscripts (including
+compound assignment forms), assignments to integer-valued special shell
+variables, and `test`/`[` value-existence options (`-v`) count as well. A `trap` invocation is excluded only when its whole simple command
 exactly matches the narrow non-evaluating shape: the `trap` word, an optional
 option terminator, one independent empty-quote or reset action word, and plain
 signal tokens, or a display-only listing option followed by plain signal

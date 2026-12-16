@@ -43,6 +43,8 @@ fixtures/cases.jsonl = [
   "\"id\": \"FIX9-43\"",
   "\"id\": \"FIX10-01\"",
   "\"id\": \"FIX10-28\"",
+  "\"id\": \"FIX11-01\"",
+  "\"id\": \"FIX11-26\"",
   "\"expect\": \"allow\"",
   "\"expect\": \"reject\"",
   "\"known_limit\": true"

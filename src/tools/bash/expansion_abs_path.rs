@@ -1263,9 +1263,12 @@ fn is_single_url_value(value: &str) -> bool {
     if host.is_empty() || host.contains('/') {
         return false;
     }
+    let host_allowed = host.contains('.') || host == "localhost";
     match (parts.next(), parts.next()) {
-        (None, None) => host.contains('.') || host == "localhost",
-        (Some(port), None) => !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()),
+        (None, None) => host_allowed,
+        (Some(port), None) => {
+            host_allowed && !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit())
+        }
         _ => false,
     }
 }
@@ -1368,27 +1371,39 @@ fn raw_variable_side_violation(line: &str) -> bool {
             RawToken::Operator(ch, position) => {
                 let resets_context = matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n');
                 let redirect_ampersand = *ch == '&' && is_redirect_ampersand_at(line, *position);
-                if resets_context && !redirect_ampersand {
+                let redirect_pipe = *ch == '|'
+                    && line
+                        .get(..*position)
+                        .and_then(|prefix| prefix.chars().next_back())
+                        == Some('>');
+                if resets_context && !redirect_ampersand && !redirect_pipe {
                     export_env_context = false;
                 }
             }
         }
     }
-    let mut slash_ending_assignment_seen = false;
+    let mut has_slash_ending_word = false;
+    let mut has_append_assignment = false;
     for token in &tokens {
         let RawToken::Word(word) = token else {
             continue;
         };
         let removed = quote_remove_word(word);
+        if removed.text.ends_with('/') {
+            has_slash_ending_word = true;
+        }
         let Some(value_start) = raw_assignment_value_start(&removed.text) else {
             continue;
         };
-        if slash_ending_assignment_seen && removed.text[..value_start].ends_with("+=") {
-            return true;
+        if removed.text[..value_start].ends_with("+=") {
+            has_append_assignment = true;
         }
         if removed.text[value_start..].ends_with('/') {
-            slash_ending_assignment_seen = true;
+            has_slash_ending_word = true;
         }
+    }
+    if has_slash_ending_word && has_append_assignment {
+        return true;
     }
     let mut index = 0usize;
     while index < tokens.len() {
@@ -1438,7 +1453,7 @@ fn raw_variable_side_violation(line: &str) -> bool {
             }
             if matches!(
                 tokens.get(do_cursor),
-                Some(RawToken::Word(do_word)) if *do_word == "do"
+                Some(RawToken::Word(do_word)) if matches!(*do_word, "do" | "{")
             ) {
                 return true;
             }
