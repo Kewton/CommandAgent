@@ -1091,6 +1091,11 @@ fn raw_shell_tokens(line: &str) -> Vec<RawToken<'_>> {
 }
 
 fn raw_assignment_value(token: &str) -> Option<&str> {
+    let value_start = raw_assignment_value_start(token)?;
+    Some(&token[value_start..])
+}
+
+fn raw_assignment_value_start(token: &str) -> Option<usize> {
     let mut chars = token.char_indices();
     let (_, first) = chars.next()?;
     if !(first.is_ascii_alphabetic() || first == '_') {
@@ -1124,14 +1129,13 @@ fn raw_assignment_value(token: &str) -> Option<&str> {
         cursor = close?;
     }
     let rest = &token[cursor..];
-    let value_start = if rest.starts_with("+=") {
-        cursor + 2
+    if rest.starts_with("+=") {
+        Some(cursor + 2)
     } else if rest.starts_with('=') {
-        cursor + 1
+        Some(cursor + 1)
     } else {
-        return None;
-    };
-    Some(&token[value_start..])
+        None
+    }
 }
 
 fn has_assignment_command_char(value: &str) -> bool {
@@ -1143,8 +1147,161 @@ fn has_assignment_command_char(value: &str) -> bool {
     })
 }
 
+struct QuoteRemovedWord {
+    text: String,
+    origins: Vec<(usize, usize)>,
+}
+
+impl QuoteRemovedWord {
+    fn raw_index(&self, text_index: usize, fallback: usize) -> Option<usize> {
+        if text_index == self.text.len() {
+            return Some(fallback);
+        }
+        self.origins
+            .binary_search_by_key(&text_index, |(removed, _)| *removed)
+            .ok()
+            .map(|position| self.origins[position].1)
+    }
+}
+
+fn push_removed_word_char(
+    text: &mut String,
+    origins: &mut Vec<(usize, usize)>,
+    ch: char,
+    raw_index: usize,
+) {
+    origins.push((text.len(), raw_index));
+    text.push(ch);
+}
+
+fn quote_remove_word(word: &str) -> QuoteRemovedWord {
+    let mut text = String::with_capacity(word.len());
+    let mut origins = Vec::new();
+    let mut chars = word.char_indices().peekable();
+    let mut quote: Option<char> = None;
+    while let Some((raw_index, ch)) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    push_removed_word_char(&mut text, &mut origins, ch, raw_index);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&(_, next)) = chars.peek() {
+                        if matches!(next, '$' | '`' | '"' | '\\') {
+                            chars.next();
+                            push_removed_word_char(&mut text, &mut origins, next, raw_index);
+                        } else if next == '\n' {
+                            chars.next();
+                        } else {
+                            push_removed_word_char(&mut text, &mut origins, '\\', raw_index);
+                        }
+                    } else {
+                        push_removed_word_char(&mut text, &mut origins, '\\', raw_index);
+                    }
+                } else {
+                    push_removed_word_char(&mut text, &mut origins, ch, raw_index);
+                }
+            }
+            Some(_) => {
+                push_removed_word_char(&mut text, &mut origins, ch, raw_index);
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    if let Some(&(_, next)) = chars.peek() {
+                        if next == '\n' {
+                            chars.next();
+                        } else {
+                            chars.next();
+                            push_removed_word_char(&mut text, &mut origins, next, raw_index);
+                        }
+                    } else {
+                        push_removed_word_char(&mut text, &mut origins, '\\', raw_index);
+                    }
+                }
+                _ => push_removed_word_char(&mut text, &mut origins, ch, raw_index),
+            },
+        }
+    }
+    QuoteRemovedWord { text, origins }
+}
+
+fn is_single_url_value(value: &str) -> bool {
+    let Some(scheme_end) = value.find("://") else {
+        return false;
+    };
+    let scheme = &value[..scheme_end];
+    let mut scheme_chars = scheme.chars();
+    let Some(first) = scheme_chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !scheme_chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '.' | '-'))
+    {
+        return false;
+    }
+    let rest = &value[scheme_end + 3..];
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || path.contains(':') {
+        return false;
+    }
+    let mut parts = authority.split(':');
+    let Some(host) = parts.next() else {
+        return false;
+    };
+    if host.is_empty() || host.contains('/') {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(port), None) => !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()),
+        _ => false,
+    }
+}
+
 fn has_assignment_colon_slash(value: &str) -> bool {
-    value.contains(':') && value.contains('/') && !value.contains("://")
+    if !(value.contains(':') && value.contains('/')) {
+        return false;
+    }
+    let removed = quote_remove_word(value);
+    !is_single_url_value(&removed.text)
+}
+
+fn is_quote_removed_export_or_env(word: &str) -> bool {
+    let removed = quote_remove_word(word);
+    let basename = removed
+        .text
+        .rsplit('/')
+        .next()
+        .unwrap_or(removed.text.as_str());
+    matches!(basename, "export" | "env")
+}
+
+fn quoted_assignment_violation(word: &str) -> bool {
+    let removed = quote_remove_word(word);
+    if has_unclosed_subscript_word(&removed.text) {
+        return true;
+    }
+    let Some(value_start) = raw_assignment_value_start(&removed.text) else {
+        return false;
+    };
+    let Some(raw_start) = removed.raw_index(value_start, word.len()) else {
+        return true;
+    };
+    if raw_start > word.len() || !word.is_char_boundary(raw_start) {
+        return true;
+    }
+    let value = &word[raw_start..];
+    has_assignment_command_char(value) || has_assignment_colon_slash(value)
 }
 
 fn ends_with_compound_assignment_prefix(prefix: &str) -> bool {
@@ -1192,6 +1349,25 @@ fn raw_variable_side_violation(line: &str) -> bool {
             _ => {}
         }
     }
+    let mut export_env_context = false;
+    for token in &tokens {
+        match token {
+            RawToken::Word(word) => {
+                if export_env_context && quoted_assignment_violation(word) {
+                    return true;
+                }
+                if is_quote_removed_export_or_env(word) {
+                    export_env_context = true;
+                }
+            }
+            RawToken::Operator(ch, _) => {
+                if matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n') {
+                    export_env_context = false;
+                }
+            }
+        }
+    }
+    let command_positions = token_command_positions(&tokens);
     let mut index = 0usize;
     while index < tokens.len() {
         let RawToken::Word(word) = tokens[index] else {
@@ -1209,29 +1385,60 @@ fn raw_variable_side_violation(line: &str) -> bool {
         if has_assignment_command_char(name) {
             return true;
         }
-        if let Some(RawToken::Word(in_word)) = tokens.get(index + 2)
-            && *in_word == "in"
-        {
-            let mut cursor = index + 3;
+        let mut in_cursor = index + 2;
+        while matches!(tokens.get(in_cursor), Some(RawToken::Operator('\n', _))) {
+            in_cursor += 1;
+        }
+        let has_in = matches!(
+            tokens.get(in_cursor),
+            Some(RawToken::Word(in_word)) if *in_word == "in"
+        );
+        if has_in {
+            let mut cursor = in_cursor + 1;
             while let Some(token) = tokens.get(cursor) {
                 match token {
                     RawToken::Word(word) => {
-                        if *word == "do" {
-                            break;
-                        }
-                        if has_assignment_command_char(word) {
+                        if has_assignment_command_char(word) || has_assignment_colon_slash(word) {
                             return true;
                         }
                     }
-                    RawToken::Operator(';' | '\n', _) => break,
                     RawToken::Operator(_, _) => break,
                 }
                 cursor += 1;
             }
+        } else if command_positions.get(index).copied().unwrap_or(false) {
+            return true;
         }
         index += 1;
     }
     false
+}
+
+fn token_command_positions(tokens: &[RawToken<'_>]) -> Vec<bool> {
+    let mut positions = Vec::with_capacity(tokens.len());
+    let mut at_command_position = true;
+    for token in tokens {
+        positions.push(at_command_position);
+        match token {
+            RawToken::Operator(ch, _) => {
+                if matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n') {
+                    at_command_position = true;
+                }
+            }
+            RawToken::Word(word) => {
+                at_command_position =
+                    at_command_position && is_command_introducing_reserved_word(word);
+            }
+        }
+    }
+    positions
+}
+
+fn is_command_introducing_reserved_word(word: &str) -> bool {
+    matches!(
+        word,
+        "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "{" | "!" | "time"
+    )
 }
 
 fn has_unclosed_subscript_word(word: &str) -> bool {
@@ -1249,7 +1456,20 @@ fn has_unclosed_subscript_word(word: &str) -> bool {
     {
         return false;
     }
-    !word[open + 1..].contains(']')
+    let mut depth = 0usize;
+    for ch in word[open..].chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 fn is_quote_frame(frame: &Frame) -> bool {

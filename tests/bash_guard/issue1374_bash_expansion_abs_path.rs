@@ -830,3 +830,103 @@ fn rewritten_cases_have_accepted_rewrites() {
         );
     }
 }
+
+#[test]
+fn fix9_b1_url_exemption_requires_the_whole_assignment_value_to_be_one_url() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "PATH=/usr/bin://outside/secret evil",
+        "export PATH=/usr/bin://outside/secret; evil",
+        "env PATH=/usr/bin://outside/secret evil",
+        "PYTHONPATH=/usr/lib://outside/secret/py python3 -c 'import evilmod'",
+        "PATH=/usr/bin:/outside/secret:http://x evil",
+        "PATH=/usr/bin:/outside/secret::// evil",
+        "PATH=/usr/bin:/outside/secret evil",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B1 rejection: {command:?}"
+        );
+    }
+    for command in [
+        "URL=https://example.com/a; echo src/f",
+        "URL=https://example.com:8443/a/b; echo src/f",
+        "export URL=\"https://example.com/x\"; echo src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "B1 URL allow: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix9_b2_quoted_assignment_words_after_export_or_env_are_checked() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "export \"PATH=/usr/bin:/outside/secret\"; evil",
+        "env \"PATH=/usr/bin:/outside/secret\" evil",
+        "export 'PATH'=/usr/bin:/outside/secret; evil",
+        "env PATH\"=/usr/bin:/outside/secret\" evil",
+        "export 'PATH=/usr/bin:/outside/secret'; evil",
+        "env 'PATH=/usr/bin:/outside/secret' evil",
+        "export \"PYTHONPATH=/usr/lib:/outside/secret/py\"; python3 -c 'import evilmod'",
+        "env \"GIT_EDITOR=echo /usr/lib;/outside/secret/bin\" git config --global -e",
+        "export \"FOO=a;b\"; echo src/f",
+        "env 'FOO=a;b' echo src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B2 rejection: {command:?}"
+        );
+    }
+    for command in ["echo 'x=a;b' src/f", "git commit -m 'x=a;b'"] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "B2 allow outside export/env context: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix9_b3_for_select_lists_in_newlines_and_command_positions_are_checked() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "for PATH in /usr/bin:/outside/secret; do evil; done",
+        "for PATH\nin /usr/bin:/outside/secret\ndo evil; done",
+        "for PS4 in do '$'\"(echo /usr/lib;/outside/secret/bin>&2)\"; do set -x; :; done",
+        "set -- /usr/bin:/outside/secret; for PATH; do evil; done",
+        "f() { for PATH; do evil; done; }; f /usr/bin:/outside/secret",
+        "echo 1 | select PATH in /usr/bin:/outside/secret; do evil; break; done",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B3 rejection: {command:?}"
+        );
+    }
+    for command in ["echo wait for it", "echo wait for it src/f"] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "B3 allow non-command-position keyword: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix9_point5_nested_bracket_depth_rejects_unclosed_subscript_words() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "export \"x=b[\"; export \"x+=\"'$'\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[b[0] + x]=1",
+        "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[b[0] + x]=1",
+        "a[b[0] + x]=1; echo src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "point 5 nested bracket rejection: {command:?}"
+        );
+    }
+}

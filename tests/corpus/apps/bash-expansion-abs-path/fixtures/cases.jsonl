@@ -417,3 +417,36 @@
 {"id": "FIX8-50", "command": "for RANDOM in 'a;b'; do :; done; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
 {"id": "FIX8-51", "command": "select RANDOM in 'a;b'; do break; done; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
 {"id": "FIX8-52", "command": "getopts x RANDOM -x; echo src/f", "expect": "reject", "known_limit": false, "group": "fix8"}
+{"id": "FIX9-01", "command": "PATH=/usr/bin://outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-02", "command": "export PATH=/usr/bin://outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-03", "command": "env PATH=/usr/bin://outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-04", "command": "PYTHONPATH=/usr/lib://outside/secret/py python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-05", "command": "PATH=/usr/bin:/outside/secret:http://x evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-06", "command": "PATH=/usr/bin:/outside/secret::// evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-07", "command": "PATH=/usr/bin:/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-08", "command": "URL=https://example.com/a; echo src/f", "expect": "allow", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-09", "command": "URL=https://example.com:8443/a/b; echo src/f", "expect": "allow", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-10", "command": "export URL=\"https://example.com/x\"; echo src/f", "expect": "allow", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-11", "command": "export \"PATH=/usr/bin:/outside/secret\"; evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-12", "command": "env \"PATH=/usr/bin:/outside/secret\" evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-13", "command": "export 'PATH'=/usr/bin:/outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-14", "command": "env PATH\"=/usr/bin:/outside/secret\" evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-15", "command": "export 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-16", "command": "env 'PATH=/usr/bin:/outside/secret' evil", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-17", "command": "export \"PYTHONPATH=/usr/lib:/outside/secret/py\"; python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-18", "command": "env \"GIT_EDITOR=echo /usr/lib;/outside/secret/bin\" git config --global -e", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-19", "command": "export \"FOO=a;b\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-20", "command": "env 'FOO=a;b' echo src/f", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-21", "command": "echo 'x=a;b' src/f", "expect": "allow", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-22", "command": "git commit -m 'x=a;b'", "expect": "allow", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-23", "command": "for PATH in /usr/bin:/outside/secret; do evil; done", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-24", "command": "for PATH\nin /usr/bin:/outside/secret\ndo evil; done", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-25", "command": "for PS4 in do '$'\"(echo /usr/lib;/outside/secret/bin>&2)\"; do set -x; :; done", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-26", "command": "set -- /usr/bin:/outside/secret; for PATH; do evil; done", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-27", "command": "f() { for PATH; do evil; done; }; f /usr/bin:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-28", "command": "echo 1 | select PATH in /usr/bin:/outside/secret; do evil; break; done", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-29", "command": "echo wait for it", "expect": "allow", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-30", "command": "echo wait for it src/f", "expect": "allow", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-31", "command": "export \"x=b[\"; export \"x+=\"'$'\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[b[0] + x]=1", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-32", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[b[0] + x]=1", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-33", "command": "a[b[0] + x]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix9"}
