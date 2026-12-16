@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-16
+
 ### Changed
 
 - Contributor tooling: `scripts/measure_test_memory.py` measures the build
