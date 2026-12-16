@@ -7,6 +7,6 @@
   "derived_fixture": "tests/bash_guard/issue1374_bash_expansion_abs_path.rs reads fixtures/cases.jsonl",
   "regenerate_digests": "shasum -a 256 fixtures/cases.jsonl",
   "fixture_sha256": {
-    "cases.jsonl": "2ac78390519d26c7141602150ca99ed4ee7568dd38c312fa0c5ca77345029375"
+    "cases.jsonl": "75c860e835995a27f0469822383a41c01065c2408214f8985b6cffdd9b92411a"
   }
 }

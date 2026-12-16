@@ -254,10 +254,11 @@ fn read_candidates_keeps_quoted_literals_unexpanded() {
             "cat 'src/app/[id]/route.ts'",
             r"cat src/app/[id]'/route.ts'",
             "echo '$HOME/secret'",
-            "echo \"\\$HOME/secret\"",
             "cat nomatch*/secret",
         ],
     );
+    // #1374 rule (1): escaped \$ / backtick outside single quotes is refused (user approval 2026-12-16)
+    assert_rejected(root, &["echo \"\\$HOME/secret\""]);
 }
 
 /// A glob that expands a directory symlink loop must terminate. With an

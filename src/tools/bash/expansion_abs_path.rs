@@ -80,6 +80,7 @@ struct SimpleCommandState {
     arithmetic_word_seen: bool,
     test_command: bool,
     arithmetic_compare: bool,
+    test_v_option: bool,
 }
 
 impl SimpleCommandState {
@@ -90,6 +91,7 @@ impl SimpleCommandState {
             arithmetic_word_seen: false,
             test_command: false,
             arithmetic_compare: false,
+            test_v_option: false,
         }
     }
 }
@@ -286,6 +288,9 @@ impl<'a> Analyzer<'a> {
         if self.simple.arithmetic_word_seen && has_literal_expansion_text(word) {
             self.expansion.nested_shell = true;
         }
+        if has_subscript_assignment(word) || is_integer_special_variable_assignment(word) {
+            self.expansion.nested_shell = true;
+        }
         if word_matches_identifier(word, "trap") {
             if word == "trap" {
                 self.simple.trap_candidate = true;
@@ -295,6 +300,9 @@ impl<'a> Analyzer<'a> {
         }
         if word_matches_identifier(word, "test") || word_matches_identifier(word, "[") {
             self.simple.test_command = true;
+        }
+        if word == "-v" {
+            self.simple.test_v_option = true;
         }
         if is_arithmetic_compare_operator(word) {
             self.simple.arithmetic_compare = true;
@@ -328,7 +336,8 @@ impl<'a> Analyzer<'a> {
     }
 
     fn finish_simple_command(&mut self, end: usize) {
-        if self.simple.test_command && self.simple.arithmetic_compare {
+        if self.simple.test_command && (self.simple.arithmetic_compare || self.simple.test_v_option)
+        {
             self.expansion.nested_shell = true;
         }
         if self.simple.trap_candidate {
@@ -390,6 +399,12 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn record_escaped_shell_syntax(&mut self, ch: char) {
+        if matches!(ch, '$' | '`') {
+            self.expansion.nested_shell = true;
+        }
+    }
+
     fn scan_single(&mut self, position: usize, ch: char) {
         if ch == '\'' {
             self.pop_frame(position);
@@ -409,6 +424,7 @@ impl<'a> Analyzer<'a> {
                 };
                 if matches!(next, '$' | '`' | '"' | '\\' | '\n') {
                     if next != '\n' {
+                        self.record_escaped_shell_syntax(next);
                         self.push_word_char(next);
                     }
                     self.index += 2;
@@ -466,7 +482,12 @@ impl<'a> Analyzer<'a> {
                     self.index = self.chars.len();
                     return;
                 }
+                let raw_next = self.next_char();
                 let (decoded, advance) = decode_ansi_escape(&self.chars, self.index + 1);
+                if let Some(ch) = raw_next {
+                    self.record_escaped_shell_syntax(ch);
+                }
+                self.record_escaped_shell_syntax(decoded);
                 if decoded == '/' {
                     self.slashes.push(position);
                 }
@@ -504,6 +525,7 @@ impl<'a> Analyzer<'a> {
                 if next == '/' {
                     self.slashes.push(self.next_byte().unwrap_or(position));
                 }
+                self.record_escaped_shell_syntax(next);
                 self.index += 2;
             }
             '$' => {
@@ -572,6 +594,7 @@ impl<'a> Analyzer<'a> {
                 if next == '/' {
                     self.slashes.push(self.next_byte().unwrap_or(position));
                 }
+                self.record_escaped_shell_syntax(next);
                 self.push_word_char(next);
                 self.index += 2;
             }
@@ -712,6 +735,7 @@ impl<'a> Analyzer<'a> {
                 if next == '/' {
                     self.slashes.push(self.next_byte().unwrap_or(position));
                 }
+                self.record_escaped_shell_syntax(next);
                 if next != '\n' {
                     self.push_word_char(next);
                 }
@@ -788,6 +812,7 @@ impl<'a> Analyzer<'a> {
                     if next == '/' {
                         self.slashes.push(self.next_byte().unwrap_or(position));
                     }
+                    self.record_escaped_shell_syntax(next);
                     self.push_word_char(next);
                 }
                 self.index += 2;
@@ -941,6 +966,39 @@ const ARITHMETIC_WORDS: [&str; 8] = [
 
 const ARITHMETIC_COMPARE_OPERATORS: [&str; 6] = ["-eq", "-ne", "-lt", "-gt", "-le", "-ge"];
 
+const INTEGER_SPECIAL_VARIABLES: [&str; 30] = [
+    "SECONDS",
+    "RANDOM",
+    "LINENO",
+    "BASH_SUBSHELL",
+    "HISTCMD",
+    "EPOCHSECONDS",
+    "EPOCHREALTIME",
+    "SRANDOM",
+    "BASHPID",
+    "COLUMNS",
+    "LINES",
+    "OPTIND",
+    "OPTERR",
+    "SHLVL",
+    "UID",
+    "EUID",
+    "PPID",
+    "COMP_CWORD",
+    "COMP_KEY",
+    "COMP_POINT",
+    "COMP_TYPE",
+    "FUNCNEST",
+    "HISTFILESIZE",
+    "HISTSIZE",
+    "MAILCHECK",
+    "TMOUT",
+    "READLINE_POINT",
+    "BASH_XTRACEFD",
+    "BASH_COMPAT",
+    "PROMPT_DIRTRIM",
+];
+
 fn is_quote_frame(frame: &Frame) -> bool {
     matches!(frame, Frame::Single | Frame::Double | Frame::AnsiC)
 }
@@ -1032,6 +1090,52 @@ fn has_evaluated_subscript(word: &str) -> bool {
         index += 1;
     }
     false
+}
+
+fn has_subscript_assignment(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '['
+            && (index == 0
+                || chars[index - 1].is_ascii_alphanumeric()
+                || chars[index - 1] == '_'
+                || matches!(chars[index - 1], '(' | '=' | ']'))
+        {
+            let mut depth = 1usize;
+            let mut cursor = index + 1;
+            while cursor < chars.len() && depth > 0 {
+                match chars[cursor] {
+                    '[' => depth += 1,
+                    ']' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+                cursor += 1;
+            }
+            if depth == 0 {
+                let after = cursor + 1;
+                let assigned = chars.get(after) == Some(&'=');
+                let assigned_plus =
+                    chars.get(after) == Some(&'+') && chars.get(after + 1) == Some(&'=');
+                if assigned || assigned_plus {
+                    return true;
+                }
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn is_integer_special_variable_assignment(word: &str) -> bool {
+    let Some((left, _)) = word.split_once('=') else {
+        return false;
+    };
+    let left = left.strip_suffix('+').unwrap_or(left);
+    is_assignment_name(left) && INTEGER_SPECIAL_VARIABLES.contains(&left)
 }
 
 fn is_plain_signal_token(token: &str) -> bool {
@@ -1542,6 +1646,97 @@ mod tests {
         assert!(analyze("echo $((1))").expansion.nested_shell);
         assert!(!analyze("trap -p").expansion.nested_shell);
         assert!(!analyze("trap '' TERM").expansion.nested_shell);
+    }
+
+    #[test]
+    fn fix7_payload_creation_rules_reject_escaped_shell_syntax() {
+        for line in [
+            r#"echo \$(id); echo src/f"#,
+            r#"echo "\$(id)"; echo src/f"#,
+            r#"echo \`id\`; echo src/f"#,
+            r#"echo "\`id\`"; echo src/f"#,
+            r#"echo $'\$(id)'; echo src/f"#,
+            r#"echo $'\`id\`'; echo src/f"#,
+            r#"echo ${X:-"\$(id)"}; echo src/f"#,
+            r#"echo ${X:-"\`id\`"}; echo src/f"#,
+            r#"echo ${X:-\$(id)}; echo src/f"#,
+            r#"echo ${X:-\`id\`}; echo src/f"#,
+            r#"x="\$(id)"; echo src/f"#,
+            r#"x="\`id\`"; echo src/f"#,
+        ] {
+            assert!(input_command_refused(Some(line)), "{line}");
+        }
+        for line in [
+            r#"echo '\$(id)'; echo src/f"#,
+            r#"echo '\`id\`'; echo src/f"#,
+        ] {
+            assert!(!input_command_refused(Some(line)), "{line}");
+        }
+        assert!(analyze(r#"echo $'\$(id)'"#).expansion.nested_shell);
+        assert!(analyze(r#"echo ${X:-"\$(id)"}"#).expansion.nested_shell);
+        assert!(analyze(r#"echo "\`id\`""#).expansion.nested_shell);
+        assert!(!analyze(r#"echo '\$(id)'"#).expansion.nested_shell);
+    }
+
+    #[test]
+    fn fix7_evaluation_side_rules_reject_without_payload() {
+        for line in [
+            "a[x]=1; echo src/f",
+            "a[x]+=1; echo src/f",
+            "a=([x]=1); echo src/f",
+            "a['x']=1; echo src/f",
+            "a[0][1]=2; echo src/f",
+            "test -v 'a[x]'; echo src/f",
+            "[ -v \"a[x]\" ]; echo src/f",
+            "test -v name; echo src/f",
+            "[ -v name ]; echo src/f",
+            "[[ -v 'a[x]' ]]; echo src/f",
+        ] {
+            assert!(input_command_refused(Some(line)), "{line}");
+        }
+        for name in INTEGER_SPECIAL_VARIABLES {
+            assert!(input_command_refused(Some(&format!(
+                "{name}=1; echo src/f"
+            ))));
+            assert!(input_command_refused(Some(&format!(
+                "{name}+=1; echo src/f"
+            ))));
+        }
+        for line in ["a[x]; echo src/f", "test -vx 'a[x]'; echo src/f"] {
+            assert!(!input_command_refused(Some(line)), "{line}");
+        }
+    }
+
+    #[test]
+    fn fix7_r5_payload_inputs_stay_rejected() {
+        for line in [
+            r#"x="\$(id)"; a[x]=1; echo src/f"#,
+            r#"x="\`id\`"; a[x]=1; echo src/f"#,
+            r#"x="\$(id)"; a[x]+=1; echo src/f"#,
+            r#"x="\`id\`"; a[x]+=1; echo src/f"#,
+            r#"x="\$(id)"; a=([x]=1); echo src/f"#,
+            r#"x="\`id\`"; a=([x]=1); echo src/f"#,
+            r#"a["\$(id)"]=1; echo src/f"#,
+            r#"a["\`id\`"]=1; echo src/f"#,
+            r#"test -v "a[\$(id)]"; echo src/f"#,
+            r#"test -v "a[\`id\`]"; echo src/f"#,
+            r#"[ -v "a[\$(id)]" ]; echo src/f"#,
+            r#"[ -v "a[\`id\`]" ]; echo src/f"#,
+            r#"[[ -v "a[\$(id)]" ]]; echo src/f"#,
+            r#"[[ -v "a[\`id\`]" ]]; echo src/f"#,
+            r#"x="\$(id)"; test -v "a[$x]"; echo src/f"#,
+            r#"x="\`id\`"; test -v "a[$x]"; echo src/f"#,
+        ] {
+            assert!(input_command_refused(Some(line)), "{line}");
+        }
+        for name in INTEGER_SPECIAL_VARIABLES {
+            assert!(input_command_refused(Some(&format!(
+                r#"{name}="\$(id)"; echo src/f"#
+            ))));
+            assert!(input_command_refused(Some(&format!(
+                r#"{name}="\`id\`"; echo src/f"#
+            ))));
+        }
     }
 
     #[test]

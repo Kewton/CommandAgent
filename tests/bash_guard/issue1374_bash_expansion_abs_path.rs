@@ -14,6 +14,39 @@ const FIXTURE: &str = "tests/corpus/apps/bash-expansion-abs-path/fixtures/cases.
 const UNVERIFIABLE_REASON: &str =
     "is a read argument whose expanded value cannot be proven to remain in the workspace";
 
+const INTEGER_SPECIAL_VARIABLES: [&str; 30] = [
+    "SECONDS",
+    "RANDOM",
+    "LINENO",
+    "BASH_SUBSHELL",
+    "HISTCMD",
+    "EPOCHSECONDS",
+    "EPOCHREALTIME",
+    "SRANDOM",
+    "BASHPID",
+    "COLUMNS",
+    "LINES",
+    "OPTIND",
+    "OPTERR",
+    "SHLVL",
+    "UID",
+    "EUID",
+    "PPID",
+    "COMP_CWORD",
+    "COMP_KEY",
+    "COMP_POINT",
+    "COMP_TYPE",
+    "FUNCNEST",
+    "HISTFILESIZE",
+    "HISTSIZE",
+    "MAILCHECK",
+    "TMOUT",
+    "READLINE_POINT",
+    "BASH_XTRACEFD",
+    "BASH_COMPAT",
+    "PROMPT_DIRTRIM",
+];
+
 #[derive(Deserialize)]
 struct Case {
     id: String,
@@ -524,6 +557,127 @@ fn fix6_trap_simple_command_and_arithmetic_subscript_rules() {
             path_confinement_rejection(command, root).is_none(),
             "expected allow for fix6 non-matching form: {command:?}"
         );
+    }
+}
+
+#[test]
+fn fix7_payload_creation_rules_reject_escaped_shell_syntax() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        r#"echo \$(id); echo src/f"#,
+        r#"echo "\$(id)"; echo src/f"#,
+        r#"echo \`id\`; echo src/f"#,
+        r#"echo "\`id\`"; echo src/f"#,
+        r#"echo $'\$(id)'; echo src/f"#,
+        r#"echo $'\`id\`'; echo src/f"#,
+        r#"echo ${X:-"\$(id)"}; echo src/f"#,
+        r#"echo ${X:-"\`id\`"}; echo src/f"#,
+        r#"echo ${X:-\$(id)}; echo src/f"#,
+        r#"echo ${X:-\`id\`}; echo src/f"#,
+        r#"x="\$(id)"; echo src/f"#,
+        r#"x="\`id\`"; echo src/f"#,
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected escaped payload rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix7_single_quote_escaped_text_is_known_limit() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        r#"echo '\$(id)'; echo src/f"#,
+        r#"echo '\`id\`'; echo src/f"#,
+        r#"echo '\$(id)/src/f'"#,
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "single-quoted escaped text stays a known limit: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix7_evaluation_side_rules_reject_without_payload() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "a[x]=1; echo src/f",
+        "a[x]+=1; echo src/f",
+        "a=([x]=1); echo src/f",
+        "a['x']=1; echo src/f",
+        "a[0][1]=2; echo src/f",
+        "test -v 'a[x]'; echo src/f",
+        "[ -v \"a[x]\" ]; echo src/f",
+        "test -v name; echo src/f",
+        "[ -v name ]; echo src/f",
+        "[[ -v 'a[x]' ]]; echo src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected evaluation-side rejection: {command:?}"
+        );
+    }
+    for name in INTEGER_SPECIAL_VARIABLES {
+        for command in [
+            format!("{name}=1; echo src/f"),
+            format!("{name}+=1; echo src/f"),
+        ] {
+            assert!(
+                path_confinement_rejection(&command, root).is_some(),
+                "expected integer special variable rejection: {command:?}"
+            );
+        }
+    }
+    for command in ["a[x]; echo src/f", "test -vx 'a[x]'; echo src/f"] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "expected non-matching form allow: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix7_r5_payload_inputs_stay_rejected() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        r#"x="\$(id)"; a[x]=1; echo src/f"#,
+        r#"x="\`id\`"; a[x]=1; echo src/f"#,
+        r#"x="\$(id)"; a[x]+=1; echo src/f"#,
+        r#"x="\`id\`"; a[x]+=1; echo src/f"#,
+        r#"x="\$(id)"; a=([x]=1); echo src/f"#,
+        r#"x="\`id\`"; a=([x]=1); echo src/f"#,
+        r#"a["\$(id)"]=1; echo src/f"#,
+        r#"a["\`id\`"]=1; echo src/f"#,
+        r#"test -v "a[\$(id)]"; echo src/f"#,
+        r#"test -v "a[\`id\`]"; echo src/f"#,
+        r#"[ -v "a[\$(id)]" ]; echo src/f"#,
+        r#"[ -v "a[\`id\`]" ]; echo src/f"#,
+        r#"[[ -v "a[\$(id)]" ]]; echo src/f"#,
+        r#"[[ -v "a[\`id\`]" ]]; echo src/f"#,
+        r#"x="\$(id)"; test -v "a[$x]"; echo src/f"#,
+        r#"x="\`id\`"; test -v "a[$x]"; echo src/f"#,
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected r5 payload rejection: {command:?}"
+        );
+    }
+    for name in INTEGER_SPECIAL_VARIABLES {
+        for command in [
+            format!(r#"{name}="\$(id)"; echo src/f"#),
+            format!(r#"{name}="\`id\`"; echo src/f"#),
+        ] {
+            assert!(
+                path_confinement_rejection(&command, root).is_some(),
+                "expected r5 integer payload rejection: {command:?}"
+            );
+        }
     }
 }
 

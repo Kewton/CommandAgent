@@ -308,3 +308,60 @@
 {"id": "FIX6-47", "command": "trap '' TERM; trap 'echo x' EXIT src/f", "expect": "reject", "known_limit": false, "group": "fix6"}
 {"id": "FIX6-48", "command": "trap ''x/src/f TERM", "expect": "reject", "known_limit": false, "group": "fix6"}
 {"id": "FIX6-49", "command": "trap '' ''x src/f", "expect": "reject", "known_limit": false, "group": "fix6"}
+{"id": "FIX7-01", "command": "echo '\\$(id)' src/f", "expect": "allow", "known_limit": true, "group": "fix7"}
+{"id": "FIX7-02", "command": "echo '\\`id\\`' src/f", "expect": "allow", "known_limit": true, "group": "fix7"}
+{"id": "FIX7-03", "command": "echo \\$(id); echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-04", "command": "echo \"\\$(id)\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-05", "command": "echo \\`id\\`; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-06", "command": "echo \"\\`id\\`\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-07", "command": "echo $'\\$(id)'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-08", "command": "echo $'\\`id\\`'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-09", "command": "echo ${X:-\"\\$(id)\"}; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-10", "command": "echo ${X:-\"\\`id\\`\"}; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-11", "command": "echo ${X:-\\$(id)}; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-12", "command": "echo ${X:-\\`id\\`}; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-13", "command": "x=\"\\$(id)\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-14", "command": "x=\"\\`id\\`\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-15", "command": "a[x]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-16", "command": "a[x]+=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-17", "command": "a=([x]=1); echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-18", "command": "a['x']=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-19", "command": "test -v 'a[x]'; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-20", "command": "[ -v \"a[x]\" ]; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-21", "command": "test -v name; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-22", "command": "[[ -v 'a[x]' ]]; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-23", "command": "SECONDS=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-24", "command": "RANDOM=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-25", "command": "LINENO=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-26", "command": "BASH_SUBSHELL=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-27", "command": "HISTCMD=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-28", "command": "EPOCHSECONDS=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-29", "command": "EPOCHREALTIME=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-30", "command": "SRANDOM=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-31", "command": "BASHPID=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-32", "command": "COLUMNS=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-33", "command": "LINES=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-34", "command": "OPTIND=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-35", "command": "SHLVL=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-36", "command": "UID=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-37", "command": "EUID=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-38", "command": "PPID=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-39", "command": "SECONDS+=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-40", "command": "COMP_POINT=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-41", "command": "TMOUT=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-42", "command": "x=\"\\$(id)\"; a[x]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-43", "command": "x=\"\\`id\\`\"; a[x]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-44", "command": "x=\"\\$(id)\"; a[x]+=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-45", "command": "x=\"\\`id\\`\"; a=([x]=1); echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-46", "command": "a[\"\\$(id)\"]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-47", "command": "a[\"\\`id\\`\"]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-48", "command": "x=\"\\$(id)\"; SECONDS=$x; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-49", "command": "x=\"\\`id\\`\"; SECONDS=$x; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-50", "command": "test -v \"a[\\$(id)]\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-51", "command": "test -v \"a[\\`id\\`]\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-52", "command": "[ -v \"a[\\$(id)]\" ]; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-53", "command": "[ -v \"a[\\`id\\`]\" ]; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-54", "command": "[[ -v \"a[\\$(id)]\" ]]; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-55", "command": "[[ -v \"a[\\`id\\`]\" ]]; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-56", "command": "x=\"\\$(id)\"; test -v \"a[$x]\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}
+{"id": "FIX7-57", "command": "x=\"\\`id\\`\"; test -v \"a[$x]\"; echo src/f", "expect": "reject", "known_limit": false, "group": "fix7"}

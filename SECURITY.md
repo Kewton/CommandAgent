@@ -41,7 +41,14 @@ execution/lookup prefixes and exports without function export are not counted
 by it. Conditional forms count when the value option or arithmetic comparison
 that activates evaluation is present. Independently of the preceding word, a
 word with an array-subscript shape that contains expansion syntax counts, and
-literal expansion syntax after an arithmetic-evaluating word counts. A `trap`
+literal expansion syntax after an arithmetic-evaluating word counts. Outside
+single quotes (including double quotes, ANSI-C quoting, and parameter-expansion
+contexts), an escaped dollar or escaped backtick also counts as expansion
+syntax even when the shell does not expand it at that point. As a complementary
+evaluation-side rule, words that assign to array subscripts (including compound
+assignment forms), assignments to integer-valued special shell variables, and
+`test`/`[` value-existence options (`-v`) count as well. Both sides are kept so
+a payload-forming line is rejected even if one side is not recognized. A `trap`
 invocation is excluded only when its whole simple command exactly matches the
 narrow non-evaluating shape: the `trap` word, an optional option terminator,
 one independent empty-quote or reset action word, and plain signal tokens, or
@@ -66,8 +73,9 @@ Remaining limits of this lexical check:
   characters, while a newline still ends a line.
 - A line whose only `/` characters are inside single quotes is not counted by
   this rule, for example the body of a script passed as a quoted argument to
-  `sh -c '…'`. Such a command may still be allowed or refused by the other
-  lexical checks.
+  `sh -c '…'`. Escaped dollars and escaped backticks inside single quotes are
+  likewise treated as literal text for this rule. Such a command may still be
+  allowed or refused by the other lexical checks.
 - Lexical inspection cannot follow every indirect reference: a value assembled
   at run time, an alias or variable whose target name is not visible in the
   quoted text, or a name produced by a built-in whose behavior cannot be
