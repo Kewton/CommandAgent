@@ -327,7 +327,39 @@ fn push_static(
         );
     }
     produced.dedup();
+    let mut split_candidates = Vec::new();
+    for candidate in &produced {
+        push_split_system_prefix_suffixes(candidate, &mut split_candidates);
+    }
+    produced.extend(split_candidates);
     candidates.extend(produced);
+}
+
+/// Separators after which a system-prefix candidate may carry another absolute
+/// path. Only these characters split; other non-plain characters stay inside
+/// the candidate.
+const SYSTEM_PREFIX_CANDIDATE_SEPARATORS: &[char] =
+    &[':', ';', '&', '|', ',', '=', '{', '}', '$', '\\'];
+
+/// Adds each `/`-starting part after a separator of a system-prefix candidate
+/// as its own candidate, so the existing workspace/system-prefix judgement
+/// checks the tail independently. The original candidate is left unchanged.
+fn push_split_system_prefix_suffixes(candidate: &ReadCandidate, extras: &mut Vec<ReadCandidate>) {
+    let path = candidate.path();
+    if !super::is_system_prefix_allowed(Path::new(path)) {
+        return;
+    }
+    let mut parts = path.split(SYSTEM_PREFIX_CANDIDATE_SEPARATORS);
+    let _ = parts.next();
+    for part in parts {
+        if !part.starts_with('/') {
+            continue;
+        }
+        extras.push(match candidate {
+            ReadCandidate::Literal(_) => ReadCandidate::Literal(part.to_string()),
+            ReadCandidate::Expand(_) => ReadCandidate::Expand(part.to_string()),
+        });
+    }
 }
 
 /// Whether a static word names the parent directory (`..` exactly) or a
@@ -361,6 +393,11 @@ fn extend_embedded(candidates: &mut Vec<ReadCandidate>, text: &str) {
         .map(|path| ReadCandidate::Expand(path.to_owned()))
         .collect();
     produced.dedup();
+    let mut split_candidates = Vec::new();
+    for candidate in &produced {
+        push_split_system_prefix_suffixes(candidate, &mut split_candidates);
+    }
+    produced.extend(split_candidates);
     candidates.extend(produced);
 }
 

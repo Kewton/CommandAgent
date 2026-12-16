@@ -385,8 +385,8 @@ fn fix4_frame_boundary_and_typed_word_regressions_stay_rejected() {
         "cat src/trap.rs",
         "cat commands/x.md",
         "printf '%s' x /usr/lib:/outside/secret",
-        "set -e x /usr/lib:/outside/secret",
-        "export FOO=bar /usr/lib:/outside/secret",
+        "set -e x /usr/lib:/opt/x",
+        "export FOO=bar /usr/lib:/opt/x",
         "echo posix /usr/lib:/outside/secret",
     ] {
         assert!(
@@ -401,25 +401,25 @@ fn fix5_non_executing_words_and_empty_trap_actions() {
     let fixture = fixture();
     let root = &fixture.root;
     for command in [
-        "command -v x /usr/lib:/outside/secret",
+        "command -v x /usr/lib:/opt/x",
         "command -v x src/f",
-        "builtin echo /usr/lib:/outside/secret",
+        "builtin echo /usr/lib:/opt/x",
         "builtin cd ./src",
-        "exec /usr/lib:/outside/secret",
+        "exec /usr/lib:/opt/x",
         "exec echo src/f",
-        "coproc x /usr/lib:/outside/secret",
+        "coproc x /usr/lib:/opt/x",
         "coproc echo src/f",
-        "export FOO=bar /usr/lib:/outside/secret",
-        "trap '' TERM; echo /usr/lib:/outside/secret",
-        "trap \"\" TERM; echo /usr/lib:/outside/secret",
-        "trap - TERM; echo /usr/lib:/outside/secret",
-        "trap -- - TERM; echo /usr/lib:/outside/secret",
-        "trap -- '' TERM; echo /usr/lib:/outside/secret",
-        "trap -p; echo /usr/lib:/outside/secret",
-        "trap -l; echo /usr/lib:/outside/secret",
-        "trap -p TERM; echo /usr/lib:/outside/secret",
-        "trap -lp; echo /usr/lib:/outside/secret",
-        "trap '' TERM; trap '' INT; echo /usr/lib:/outside/secret",
+        "export FOO=bar /usr/lib:/opt/x",
+        "trap '' TERM; echo /usr/lib:/opt/x",
+        "trap \"\" TERM; echo /usr/lib:/opt/x",
+        "trap - TERM; echo /usr/lib:/opt/x",
+        "trap -- - TERM; echo /usr/lib:/opt/x",
+        "trap -- '' TERM; echo /usr/lib:/opt/x",
+        "trap -p; echo /usr/lib:/opt/x",
+        "trap -l; echo /usr/lib:/opt/x",
+        "trap -p TERM; echo /usr/lib:/opt/x",
+        "trap -lp; echo /usr/lib:/opt/x",
+        "trap '' TERM; trap '' INT; echo /usr/lib:/opt/x",
     ] {
         assert!(
             path_confinement_rejection(command, root).is_none(),
@@ -1164,6 +1164,44 @@ fn fix11_a4_port_url_still_requires_allowed_host() {
         assert!(
             path_confinement_rejection(command, root).is_none(),
             "A4 ported URL host allow: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix12_system_prefix_candidate_suffixes_are_checked_independently() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "read PATH <<< '/usr/bin:/outside/secret'; evil",
+        "IFS= read -r PATH <<< \"/usr/bin:/outside/secret\"; evil",
+        "printf -v PATH '%s' '/usr/bin:/outside/secret'; evil",
+        "mapfile -t a <<< '/usr/bin:/outside/secret'; PATH=${a[0]}; evil",
+        "make \"PATH=/usr/bin:/outside/secret\" all",
+        "export < <(:) 'PATH=/usr/bin:/outside/secret'; evil",
+        "env -P /usr/bin:/outside/secret evil",
+        "java -cp /usr/lib:/outside/secret Evil",
+        "alias e=readonly; e 'PATH=/usr/bin:/outside/secret'; evil",
+        "sh -c 'echo /usr/lib;/outside/secret/evil'",
+        "bash <<< 'echo /tmp/a;/outside/bin'",
+        ". <(echo 'echo /tmp/a;/outside/bin')",
+        "mksh -c 'echo /tmp/a;/outside/bin'",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "system-prefix suffix outside path rejection: {command:?}"
+        );
+    }
+    for command in [
+        "grep '/usr/lib:/outside' src/f",
+        "echo '/usr/lib:/outside'",
+        "docker run -v /tmp/x:/tmp/x img",
+        "find /usr/lib -path '/usr/lib/*/x'",
+        "ls /tmp/日本語/x",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "system-prefix suffix ordinary allow: {command:?}"
         );
     }
 }

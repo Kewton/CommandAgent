@@ -80,7 +80,10 @@ value naming a nested shell word, or enabling alias expansion also counts. For
 both the expansion-side and variable-assignment-side rules, a slash is exempt
 only when its whole space/tab-delimited token is a plain path matching the
 narrow system-prefix allowlist (`/usr`, `/bin`, `/opt`, `/etc`, `/tmp`, or
-`/dev/null`) with no `.`/`..` segments. This check is in addition to the
+`/dev/null`) with no `.`/`..` segments. A second absolute path that follows a
+separator within such a system-prefix candidate is checked independently as its
+own candidate, including inside single quotes; words judged as search patterns
+or display text remain excluded. This check is in addition to the
 recognized write target and read-path checks and applies to the Bash tool. For
 outside-workspace output annotation, word-based lexer rules are not used: a
 line is marked only for an outside absolute-path candidate or when a
@@ -101,8 +104,9 @@ Remaining limits of this lexical check:
   single quotes are likewise treated as literal text for this rule. This
   limitation does not apply to the variable-assignment-side rules: when one of
   those rules matches, a `/` inside single quotes still counts toward the
-  non-exempt-slash condition. Such a command may still be allowed or refused by
-  the other lexical checks.
+  non-exempt-slash condition. An outside path written after a system prefix is
+  also checked even inside single quotes. Such a command may still be allowed
+  or refused by the other lexical checks.
 - Lexical inspection cannot follow every indirect reference: a value assembled
   at run time, an alias or variable whose target name is not visible in the
   quoted text, or a name produced by a built-in whose behavior cannot be
@@ -111,13 +115,17 @@ Remaining limits of this lexical check:
   expansion still relies on the existing expansion proof. It does not inspect
   variable values, scripts in other files, or commands assembled by `xargs`.
   Forms that put values into variables through `read`, `printf -v`, `mapfile`,
-  or similar built-ins are not counted by this rule.
+  or similar built-ins are not counted by the variable-assignment-side rules;
+  an outside path written after a system prefix is still checked, while other
+  forms (such as code strings without that prefix) are not inspected.
 - Code or command strings handed to another program (a shell's `-c` string,
   an inline script-language body, or a command carried through VCS
-  configuration, for example) are not inspected by this lexical check. Path
+  configuration, for example) are not inspected by this lexical check, except
+  that an outside path written after a system prefix is still checked. Path
   lists that another program interprets as arguments (for example `env -P` or
-  `java -cp`) are not inspected either. Use `--sandbox required` when you need
-  to prevent writes and reads of home secrets.
+  `java -cp`) are not inspected either, with the same exception. Use
+  `--sandbox required` when you need to prevent writes and reads of home
+  secrets.
 - `--sandbox required` does not close reads outside the workspace other than
   the home secret locations. When no kernel sandbox backend is applied (for
   example `--sandbox off`, an unavailable backend under the default `auto`, an
