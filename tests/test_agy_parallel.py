@@ -1194,3 +1194,16 @@ def test_parallel_job_outputs_are_not_mixed(world):
         "02-brief1.stdout",
         "02-brief1.stderr",
     }
+
+
+@pytest.mark.parametrize(
+    "env_extra",
+    [
+        {"CM_WORKER_SANDBOX": "1"},
+        {"CM_ROLE": "worker"},
+    ],
+)
+def test_refuses_when_worker_marker_env_is_set(world, env_extra):
+    done = world.run("ok", env_extra=env_extra)
+    assert done.returncode == 33, done.stderr
+    assert world.starts() == []

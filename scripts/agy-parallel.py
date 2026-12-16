@@ -613,6 +613,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str]) -> int:
+    if (
+        os.environ.get("CM_WORKER_SANDBOX") == "1"
+        or os.environ.get("CM_ROLE") == "worker"
+    ):
+        print(
+            "Refused: agy is not asked from a worker session. Nothing was started.",
+            file=sys.stderr,
+        )
+        return 33
     options = parse_args(argv)
     if os.environ.get("CM_RUN_ORIGIN") == "schedule":
         print(

@@ -359,6 +359,73 @@ For a security, confinement or harness-safety Issue (section 2b), the extra
 rows and the fix-turn rule above apply to this check unchanged. This check
 adds to the existing review requirements; it weakens none.
 
+## 2d. Worker confinement from `agy` and `~/.gemini`
+
+Workers must never run `agy` (including `--help` or `--version`), never read,
+list, traverse, archive, or write `~/.gemini`, and never run
+`scripts/agy-parallel.py`, including after the Claude Code fallback (harness
+section 3d). PM and development-leader runs of `scripts/agy-parallel.py` in the
+base worktree stay under harness section 1a and are unaffected.
+
+Options and what each one can and cannot stop:
+
+- Contract prose and prompts state the rule only; they stop no execution,
+  absolute path call, binary read or copy, symlink, or `~/.gemini` access.
+- The auto-yes stop pattern and `scripts/cmate-pm-watch.sh` `FORBID` (now
+  including `agy` and `\.gemini`) stop the monitor from auto-answering such a
+  prompt and disable auto-yes on matching terminal text. They cannot block a
+  command that already ran, absolute path calls, shell obfuscation, interpreter
+  subprocesses, binary reads or copies, symlinks, archive reads, or
+  `~/.gemini` access.
+- CLI permission deny rules in `.claude/settings.local.json` and
+  `.commandcode/settings.local.json` (installed by
+  `scripts/prepare-issue-worktree.sh` only in Issue worktrees, merged without
+  clobbering existing entries, idempotent, invalid JSON fails without
+  overwriting) stop matching built-in tool calls for `~/.gemini` (`Read`,
+  `Glob`, `Grep`, `Edit`, `Write`, directory and recursive forms) and `agy`
+  (`Bash(agy)` / `Bash(agy:*)`), including after the Claude Code fallback.
+  They cannot stop shell absolute path calls, shell or interpreter indirection,
+  binary read or copy, archiving, or symlink traversal; whether the installed
+  Command Code honors them is checked later (#1279, not a prerequisite).
+- The macOS Seatbelt wrapper (`scripts/worker-sandbox-exec.sh`, primary
+  barrier) passes every path as a `-D` parameter with `--` before the command,
+  and denies `process-exec*` and every `file*` operation (including `file-clone`
+  and `file-link`) on discovered or `--agy`-specified binary paths (bare name,
+  absolute path, symlink, copy, read, `mv`, hard link, clone) and every `file*`
+  operation plus `process-exec*` on the lexical, resolved, parent-normalized
+  and symlink-hop `~/.gemini` paths (list, read, traverse, archive, symlink,
+  write, hard link, clone). It exports `CM_WORKER_SANDBOX=1` and fails closed on
+  invalid usage, path-resolution failure, an empty deny set, or non-macOS. It
+  cannot stop a binary copy, hard link or clone at an unlisted path, a
+  `~/.gemini` at an unlisted path, or moving a writable ancestor directory of a
+  denied path.
+- `scripts/agy-parallel.py` exits 33 when `CM_WORKER_SANDBOX=1` or
+  `CM_ROLE=worker` is set and starts nothing; it does not stop direct `agy`
+  calls.
+
+Operational checks:
+
+- `scripts/prepare-issue-worktree.sh` installs the worker deny settings after
+  the worker skill and before the final check; `--dry-run` still changes
+  nothing, and the primary base worktree is refused before anything is written.
+- `scripts/check-issue-worktree.sh` reports `worker-deny` when either settings
+  file is missing, is invalid JSON, or lacks a required rule. Fix it by
+  rerunning `scripts/prepare-issue-worktree.sh` for that worktree.
+- macOS nested Seatbelt: `sandbox-exec` inside `sandbox-exec` exits 71, so
+  inside a wrapped worker session the macOS applied cases of
+  `tests/issue502_os_sandbox_*.rs` are no-ops. The real check is
+  `commandmate verify` outside the worker sandbox and CI; no gate or test is
+  weakened, and a worker's own test run is self-verification only.
+- Residual gaps: contract prohibition injection into every dispatch contract
+  (external orchestration skill) and worker launch wiring (external CommandMate)
+  are separate Issues in other repositories. Until they exist, launch workers
+  through `scripts/worker-sandbox-exec.sh` and export `CM_ROLE=worker`. The
+  layer 3 markers can be stripped from a child with `env -u`; layer 1 remains
+  the barrier. A tampered local settings file removes only layer 2 while the
+  wrapper still holds when the worker was started through it. The full option
+  and bypass analysis, including path-based limits such as moving a writable
+  ancestor directory, is in harness section 1b.
+
 ## 3. Machine resources
 
 - Put bulky output (cargo target dirs, audit worktrees, mutation output, raw
@@ -378,7 +445,8 @@ adds to the existing review requirements; it weakens none.
     --worktree-id <id> --commandmate "<launcher>" --config-installer
     <install-worktree-config>` to do the steps below in order (the worktree ID
     and path check, cargo config, optional `--sync`, the Command Code pin, the
-    worker skill, then the check). It refuses the primary base worktree and a
+    worker skill, the worker deny settings (`worker-deny`), then the check). It
+    refuses the primary base worktree and a
     worktree ID registered to another path, so a swapped ID or path changes
     nothing. It is idempotent without `--sync`; a run with `--sync` always runs
     sync. `--sync` needs the user's yes for that run (an approved dispatch
@@ -406,6 +474,10 @@ adds to the existing review requirements; it weakens none.
     - `worker-skill`: install with
       `commandmate skill install cmate-worker-development --worktree <id> -y`
       (without `--git`).
+    - `worker-deny`: rerun `scripts/prepare-issue-worktree.sh` for that Issue
+      worktree so it merges the required `permissions.deny` entries into the
+      gitignored local settings files; symlinks and invalid JSON fail instead
+      of being overwritten.
     - `clean`: `git -C <worktree> status --porcelain` must print nothing; commit
       or set aside the changes it lists, then rerun the check.
   - Pitfall (2026-11-18/19): the worktree path reached the setup script

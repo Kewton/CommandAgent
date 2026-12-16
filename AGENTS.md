@@ -80,6 +80,13 @@ team; it may only be asked read-only questions, experimentally, as harness
 section 1a describes. "Done" means `commandmate wait <worktree> --instance <id>
 --verify` exited 0.
 
+Workers never run `agy` (including `--help` and `--version`), never read or
+write `~/.gemini`, and never run `scripts/agy-parallel.py`; PM and
+development-leader runs remain governed by harness section 1a. Worker sessions
+must be launched through `scripts/worker-sandbox-exec.sh`, and
+`scripts/prepare-issue-worktree.sh` installs the per-worktree CLI deny rules;
+see harness section 1b for the options, limits, and residual gaps.
+
 Authority in this chain:
 
 - The user's instruction naming Issues authorizes planning, worktree creation,

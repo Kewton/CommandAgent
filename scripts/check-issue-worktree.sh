@@ -22,13 +22,16 @@ Checks an Issue worktree before dispatch and prints one line per missing item:
   worker-skill  .claude/skills/cmate-worker-development/SKILL.md exists, and with
                 --commandmate also "<launcher> skill status <skill> --worktree
                 <id>" exits 0
+  worker-deny   .claude/settings.local.json and .commandcode/settings.local.json
+                exist, are valid JSON, and carry the required permissions.deny
+                rules for ~/.gemini and agy
   clean         git -C <worktree> status --porcelain is empty
 
 It also reports on stderr the optional [build] rustc-wrapper: whether one is
 configured and whether its command is found. A missing or unavailable wrapper
 is never a failure because the compilation cache (sccache) is opt-in.
 
-Exits 0 when all three pass and 1 when any is missing. It only reads: it never
+Exits 0 when all four pass and 1 when any is missing. It only reads: it never
 creates, installs, or repairs anything. The clean check runs
 `git -C <worktree> status --porcelain`, which may refresh and rewrite the Git
 index file.
@@ -222,6 +225,70 @@ check_worker_skill() {
   return 0
 }
 
+check_worker_deny() {
+  local status=0
+  python3 -I - "$worktree" <<'PY' || status=$?
+import json
+import sys
+from pathlib import Path
+
+REQUIRED = [
+    "Read(~/.gemini)",
+    "Read(~/.gemini/**)",
+    "Glob(~/.gemini)",
+    "Glob(~/.gemini/**)",
+    "Grep(~/.gemini)",
+    "Grep(~/.gemini/**)",
+    "Edit(~/.gemini)",
+    "Edit(~/.gemini/**)",
+    "Write(~/.gemini)",
+    "Write(~/.gemini/**)",
+    "Bash(agy)",
+    "Bash(agy:*)",
+]
+
+worktree = Path(sys.argv[1])
+problems = []
+for relative in (".claude/settings.local.json", ".commandcode/settings.local.json"):
+    path = worktree / relative
+    if path.parent.is_symlink():
+        problems.append("symlinked settings directory: " + str(path.parent))
+        continue
+    if path.is_symlink():
+        problems.append("symlinked settings file: " + str(path))
+        continue
+    if not path.is_file():
+        problems.append("missing " + str(path))
+        continue
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as error:
+        problems.append("invalid JSON in " + str(path) + ": " + str(error))
+        continue
+    permissions = data.get("permissions") if isinstance(data, dict) else None
+    if not isinstance(permissions, dict):
+        problems.append("missing permissions object in " + str(path))
+        continue
+    deny = permissions.get("deny")
+    if not isinstance(deny, list) or not all(isinstance(rule, str) for rule in deny):
+        problems.append("permissions.deny is not a list of strings in " + str(path))
+        continue
+    missing = [rule for rule in REQUIRED if rule not in deny]
+    if missing:
+        problems.append(
+            "missing worker deny rules in " + str(path) + ": " + ", ".join(missing)
+        )
+if problems:
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    raise SystemExit(1)
+PY
+  if [ "$status" -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
 check_clean() {
   local status
   if ! status=$(git -C "$worktree" status --porcelain 2>/dev/null); then
@@ -245,6 +312,10 @@ if ! check_cargo_config; then
 fi
 if ! check_worker_skill; then
   printf '%s\n' worker-skill
+  missing=1
+fi
+if ! check_worker_deny; then
+  printf '%s\n' worker-deny
   missing=1
 fi
 if ! check_clean; then
