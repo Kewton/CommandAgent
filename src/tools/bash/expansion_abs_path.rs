@@ -386,12 +386,9 @@ impl<'a> Analyzer<'a> {
     }
 
     fn is_redirect_ampersand(&self) -> bool {
-        let previous = self
-            .index
-            .checked_sub(1)
-            .and_then(|index| self.chars.get(index))
-            .map(|(_, ch)| *ch);
-        self.next_char() == Some('>') || matches!(previous, Some('<' | '>'))
+        self.chars
+            .get(self.index)
+            .is_some_and(|(position, _)| is_redirect_ampersand_at(self.line, *position))
     }
 
     fn apply_sequence_rules(&mut self) {
@@ -1267,7 +1264,7 @@ fn is_single_url_value(value: &str) -> bool {
         return false;
     }
     match (parts.next(), parts.next()) {
-        (None, None) => true,
+        (None, None) => host.contains('.') || host == "localhost",
         (Some(port), None) => !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()),
         _ => false,
     }
@@ -1288,7 +1285,10 @@ fn is_quote_removed_export_or_env(word: &str) -> bool {
         .rsplit('/')
         .next()
         .unwrap_or(removed.text.as_str());
-    matches!(basename, "export" | "env")
+    matches!(
+        basename,
+        "export" | "env" | "declare" | "typeset" | "local" | "readonly"
+    )
 }
 
 fn quoted_assignment_violation(word: &str) -> bool {
@@ -1337,7 +1337,7 @@ fn raw_variable_side_violation(line: &str) -> bool {
     for token in &tokens {
         match token {
             RawToken::Word(word) => {
-                if *word == "getopts" {
+                if quote_remove_word(word).text == "getopts" {
                     return true;
                 }
                 if let Some(value) = raw_assignment_value(word)
@@ -1365,14 +1365,31 @@ fn raw_variable_side_violation(line: &str) -> bool {
                     export_env_context = true;
                 }
             }
-            RawToken::Operator(ch, _) => {
-                if matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n') {
+            RawToken::Operator(ch, position) => {
+                let resets_context = matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n');
+                let redirect_ampersand = *ch == '&' && is_redirect_ampersand_at(line, *position);
+                if resets_context && !redirect_ampersand {
                     export_env_context = false;
                 }
             }
         }
     }
-    let command_positions = token_command_positions(&tokens);
+    let mut slash_ending_assignment_seen = false;
+    for token in &tokens {
+        let RawToken::Word(word) = token else {
+            continue;
+        };
+        let removed = quote_remove_word(word);
+        let Some(value_start) = raw_assignment_value_start(&removed.text) else {
+            continue;
+        };
+        if slash_ending_assignment_seen && removed.text[..value_start].ends_with("+=") {
+            return true;
+        }
+        if removed.text[value_start..].ends_with('/') {
+            slash_ending_assignment_seen = true;
+        }
+    }
     let mut index = 0usize;
     while index < tokens.len() {
         let RawToken::Word(word) = tokens[index] else {
@@ -1411,39 +1428,24 @@ fn raw_variable_side_violation(line: &str) -> bool {
                 }
                 cursor += 1;
             }
-        } else if command_positions.get(index).copied().unwrap_or(false) {
-            return true;
+        } else {
+            let mut do_cursor = index + 2;
+            while matches!(
+                tokens.get(do_cursor),
+                Some(RawToken::Operator(';' | '\n', _))
+            ) {
+                do_cursor += 1;
+            }
+            if matches!(
+                tokens.get(do_cursor),
+                Some(RawToken::Word(do_word)) if *do_word == "do"
+            ) {
+                return true;
+            }
         }
         index += 1;
     }
     false
-}
-
-fn token_command_positions(tokens: &[RawToken<'_>]) -> Vec<bool> {
-    let mut positions = Vec::with_capacity(tokens.len());
-    let mut at_command_position = true;
-    for token in tokens {
-        positions.push(at_command_position);
-        match token {
-            RawToken::Operator(ch, _) => {
-                if matches!(ch, ';' | '&' | '|' | '(' | ')' | '\n') {
-                    at_command_position = true;
-                }
-            }
-            RawToken::Word(word) => {
-                at_command_position =
-                    at_command_position && is_command_introducing_reserved_word(word);
-            }
-        }
-    }
-    positions
-}
-
-fn is_command_introducing_reserved_word(word: &str) -> bool {
-    matches!(
-        word,
-        "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "{" | "!" | "time"
-    )
 }
 
 fn has_unclosed_subscript_word(word: &str) -> bool {
@@ -1785,6 +1787,16 @@ fn dollar_excluded(chars: &[(usize, char)], index: usize) -> bool {
         Some(';' | '|' | '&' | '(' | ')' | '<' | '>') => true,
         Some(_) => false,
     }
+}
+
+fn is_redirect_ampersand_at(line: &str, position: usize) -> bool {
+    let previous = line
+        .get(..position)
+        .and_then(|prefix| prefix.chars().next_back());
+    let next = line
+        .get(position + 1..)
+        .and_then(|rest| rest.chars().next());
+    next == Some('>') || matches!(previous, Some('<' | '>'))
 }
 
 fn line_has_unexempt_slash(line: &str) -> bool {

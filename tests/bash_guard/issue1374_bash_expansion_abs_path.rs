@@ -960,3 +960,119 @@ fn fix9b_b4_variable_side_rules_require_a_non_exempt_slash() {
         );
     }
 }
+
+#[test]
+fn fix10_b1_portless_url_host_must_contain_a_dot_or_be_localhost() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "PATH=http:///outside/secret evil",
+        "export PATH=http:///outside/secret; evil",
+        "PYTHONPATH=http:///outside/secret/py python3 -c 'import evilmod'",
+        "for PATH in http:///outside/secret; do evil; done",
+        "PATH=http://evil/outside/secret evil",
+        "export PATH=http://evil/outside/secret; evil",
+        "PYTHONPATH=http://evil/outside/secret/py python3 -c 'import evilmod'",
+        "for PATH in http://evil/outside/secret; do evil; done",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B1 portless URL rejection: {command:?}"
+        );
+    }
+    for command in [
+        "BASE_URL=http://localhost:3000/api npm test",
+        "REG=https://registry.npmjs.org/ npm i",
+        "URL=http://localhost/x; echo src/f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "B1 URL allow: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix10_b2_assignment_builtins_check_quoted_assignment_words() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "readonly 'PATH=/usr/bin:/outside/secret'; evil",
+        "f() { local 'PATH=/usr/bin:/outside/secret'; evil; }; f",
+        "declare 'PATH=/usr/bin:/outside/secret'; evil",
+        "typeset 'PATH=/usr/bin:/outside/secret'; evil",
+        "readonly 'PS4=$(echo /usr/lib;/outside/secret/bin>&2)'; set -x; :",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B2 quoted assignment builtin rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix10_b3_redirect_ampersand_keeps_assignment_builtin_context() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "export 2>&1 \"PATH=/usr/bin:/outside/secret\"; evil",
+        "export >&2 'PATH=/usr/bin:/outside/secret'; evil",
+        "env 2>&1 \"PATH=/usr/bin:/outside/secret\" evil",
+        "export &>src/q 'PATH=/usr/bin:/outside/secret'; evil",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B3 redirect ampersand context rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix10_b4_missing_in_for_select_is_judged_by_following_do() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "function f { for PATH; do evil; done; }; f /usr/bin:/outside/secret",
+        "set -- /usr/bin:/outside/secret; time -p for PATH; do evil; done",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B4 missing-in followed by do rejection: {command:?}"
+        );
+    }
+    assert!(
+        path_confinement_rejection("echo wait for it src/f", root).is_none(),
+        "B4 non-loop for-shaped word stays allowed"
+    );
+}
+
+#[test]
+fn fix10_b5_slash_ending_assignment_followed_by_append_rejects() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "PATH=/; PATH+=outside/secret; evil",
+        "PATH=/usr/bin; PATH+=:; PATH+=/; PATH+=outside/secret; evil",
+        "export PATH=/ PATH+=outside/secret; evil",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B5 slash-ending assignment then += rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix10_b6_getopts_is_compared_after_quote_removal() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "'getopts' a: x -a 'a[$(echo /usr/lib;/outside/secret/evil>&2)]'; ((OPTARG)); :",
+        "\\getopts a: x -a 'a[$(echo /usr/lib;/outside/secret/evil>&2)]'; ((OPTARG)); :",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B6 quoted getopts rejection: {command:?}"
+        );
+    }
+}

@@ -460,3 +460,31 @@
 {"id": "FIX9-41", "command": "PS4='$(echo /usr/lib;/outside/secret/bin>&2)'; set -x; :", "expect": "reject", "known_limit": false, "group": "fix9b"}
 {"id": "FIX9-42", "command": "x='a;b'; echo 'src/f'", "expect": "reject", "known_limit": false, "group": "fix9b"}
 {"id": "FIX9-43", "command": "a[b[0] + x]=1; echo 'src/f'", "expect": "reject", "known_limit": false, "group": "fix9b"}
+{"id": "FIX10-01", "command": "PATH=http:///outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-02", "command": "export PATH=http:///outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-03", "command": "PYTHONPATH=http:///outside/secret/py python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-04", "command": "for PATH in http:///outside/secret; do evil; done", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-05", "command": "PATH=http://evil/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-06", "command": "export PATH=http://evil/outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-07", "command": "PYTHONPATH=http://evil/outside/secret/py python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-08", "command": "for PATH in http://evil/outside/secret; do evil; done", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-09", "command": "BASE_URL=http://localhost:3000/api npm test", "expect": "allow", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-10", "command": "REG=https://registry.npmjs.org/ npm i", "expect": "allow", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-11", "command": "URL=http://localhost/x; echo src/f", "expect": "allow", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-12", "command": "readonly 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-13", "command": "f() { local 'PATH=/usr/bin:/outside/secret'; evil; }; f", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-14", "command": "declare 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-15", "command": "typeset 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-16", "command": "readonly 'PS4=$(echo /usr/lib;/outside/secret/bin>&2)'; set -x; :", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-17", "command": "export 2>&1 \"PATH=/usr/bin:/outside/secret\"; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-18", "command": "export >&2 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-19", "command": "env 2>&1 \"PATH=/usr/bin:/outside/secret\" evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-20", "command": "export &>src/q 'PATH=/usr/bin:/outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-21", "command": "function f { for PATH; do evil; done; }; f /usr/bin:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-22", "command": "set -- /usr/bin:/outside/secret; time -p for PATH; do evil; done", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-23", "command": "echo wait for it src/f", "expect": "allow", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-24", "command": "PATH=/; PATH+=outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-25", "command": "PATH=/usr/bin; PATH+=:; PATH+=/; PATH+=outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-26", "command": "export PATH=/ PATH+=outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-27", "command": "'getopts' a: x -a 'a[$(echo /usr/lib;/outside/secret/evil>&2)]'; ((OPTARG)); :", "expect": "reject", "known_limit": false, "group": "fix10"}
+{"id": "FIX10-28", "command": "\\getopts a: x -a 'a[$(echo /usr/lib;/outside/secret/evil>&2)]'; ((OPTARG)); :", "expect": "reject", "known_limit": false, "group": "fix10"}
