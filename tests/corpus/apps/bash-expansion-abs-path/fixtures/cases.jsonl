@@ -186,7 +186,7 @@
 {"id": "FIX4-10", "command": "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' 'sh -c'\nx \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-11", "command": "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' '. /tmp/x'\nx \"echo /usr/lib;/outside/bin\"", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-12", "command": "trap \"echo /usr/lib;/outside/bin\" EXIT", "expect": "reject", "known_limit": false, "group": "fix4"}
-{"id": "FIX4-13", "command": "trap '. /tmp/x /usr/lib:/outside/secret' EXIT", "expect": "reject", "known_limit": false, "group": "fix4"}
+{"id": "FIX4-13", "command": "trap \". /tmp/x /usr/lib:/outside/secret\" EXIT", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-14", "command": "export -f f /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-15", "command": "read x /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
 {"id": "FIX4-16", "command": "mapfile -t a /usr/lib:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix4"}
@@ -450,3 +450,13 @@
 {"id": "FIX9-31", "command": "export \"x=b[\"; export \"x+=\"'$'\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[b[0] + x]=1", "expect": "reject", "known_limit": false, "group": "fix9"}
 {"id": "FIX9-32", "command": "x='b['; x+='$'; x+=\"(echo /usr/lib;/outside/secret/bin>&2)]\"; a[b[0] + x]=1", "expect": "reject", "known_limit": false, "group": "fix9"}
 {"id": "FIX9-33", "command": "a[b[0] + x]=1; echo src/f", "expect": "reject", "known_limit": false, "group": "fix9"}
+{"id": "FIX9-34", "command": "rc=$?; echo $rc", "expect": "allow", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-35", "command": "X=$HOME; echo $X", "expect": "allow", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-36", "command": "files=(a b c); echo ok", "expect": "allow", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-37", "command": "while getopts ab opt; do :; done", "expect": "allow", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-38", "command": "RUSTFLAGS='-C a;b' cargo test", "expect": "allow", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-39", "command": "awk -v OFS='\\t' '{print $1}' f.txt", "expect": "allow", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-40", "command": "PATH='/usr/bin:/outside/secret' evil", "expect": "reject", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-41", "command": "PS4='$(echo /usr/lib;/outside/secret/bin>&2)'; set -x; :", "expect": "reject", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-42", "command": "x='a;b'; echo 'src/f'", "expect": "reject", "known_limit": false, "group": "fix9b"}
+{"id": "FIX9-43", "command": "a[b[0] + x]=1; echo 'src/f'", "expect": "reject", "known_limit": false, "group": "fix9b"}

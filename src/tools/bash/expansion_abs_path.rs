@@ -23,11 +23,14 @@ pub(super) fn input_command_refused(elided: Option<&str>) -> bool {
     let Some(text) = elided else {
         return true;
     };
-    if raw_variable_side_violation(text) {
-        return true;
-    }
+    let variable_violation = raw_variable_side_violation(text);
     let analysis = analyze(text);
     if analysis.expansion.unreadable {
+        return true;
+    }
+    if (variable_violation || analysis.expansion.unclosed_subscript)
+        && line_has_unexempt_slash(text)
+    {
         return true;
     }
     refused(text, &analysis)
@@ -58,6 +61,7 @@ struct Expansion {
     brace: bool,
     nested_shell: bool,
     unreadable: bool,
+    unclosed_subscript: bool,
 }
 
 impl Expansion {
@@ -292,11 +296,12 @@ impl<'a> Analyzer<'a> {
         if self.simple.arithmetic_word_seen && has_literal_expansion_text(word) {
             self.expansion.nested_shell = true;
         }
-        if has_subscript_assignment(word)
-            || is_integer_special_variable_assignment(word)
-            || has_unclosed_subscript_word(word)
-        {
+        if has_subscript_assignment(word) || is_integer_special_variable_assignment(word) {
             self.expansion.nested_shell = true;
+        }
+        if has_unclosed_subscript_word(word) {
+            self.expansion.nested_shell = true;
+            self.expansion.unclosed_subscript = true;
         }
         if word_matches_identifier(word, "trap") {
             if word == "trap" {
@@ -1780,6 +1785,11 @@ fn dollar_excluded(chars: &[(usize, char)], index: usize) -> bool {
         Some(';' | '|' | '&' | '(' | ')' | '<' | '>') => true,
         Some(_) => false,
     }
+}
+
+fn line_has_unexempt_slash(line: &str) -> bool {
+    line.char_indices()
+        .any(|(position, ch)| ch == '/' && !slash_exempt(line, position))
 }
 
 fn slash_exempt(line: &str, position: usize) -> bool {

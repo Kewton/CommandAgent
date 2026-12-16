@@ -347,7 +347,7 @@ fn fix4_frame_boundary_and_typed_word_regressions_stay_rejected() {
         "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' 'sh -c'\nx \"echo /usr/lib;/outside/bin\"",
         "set -o posix\ndeclare -n r=BASH_ALIASES\nprintf -v 'r[x]' '. /tmp/x'\nx \"echo /usr/lib;/outside/bin\"",
         "trap \"echo /usr/lib;/outside/bin\" EXIT",
-        "trap '. /tmp/x /usr/lib:/outside/secret' EXIT",
+        "trap \". /tmp/x /usr/lib:/outside/secret\" EXIT",
         "export -f f /usr/lib:/outside/secret",
         "mapfile -t a /usr/lib:/outside/secret",
         "enable x /usr/lib:/outside/secret",
@@ -927,6 +927,36 @@ fn fix9_point5_nested_bracket_depth_rejects_unclosed_subscript_words() {
         assert!(
             path_confinement_rejection(command, root).is_some(),
             "point 5 nested bracket rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix9b_b4_variable_side_rules_require_a_non_exempt_slash() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "rc=$?; echo $rc",
+        "X=$HOME; echo $X",
+        "files=(a b c); echo ok",
+        "while getopts ab opt; do :; done",
+        "RUSTFLAGS='-C a;b' cargo test",
+        "awk -v OFS='\\t' '{print $1}' f.txt",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "B4 slashless allow: {command:?}"
+        );
+    }
+    for command in [
+        "PATH='/usr/bin:/outside/secret' evil",
+        "PS4='$(echo /usr/lib;/outside/secret/bin>&2)'; set -x; :",
+        "x='a;b'; echo 'src/f'",
+        "a[b[0] + x]=1; echo 'src/f'",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "B4 single-quoted slash rejection: {command:?}"
         );
     }
 }
