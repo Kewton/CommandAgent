@@ -154,7 +154,7 @@ mod safety {
                 }
                 "escape" => {
                     let path = external.path().join("child.yaml");
-                    std::fs::copy(&child.path, &path).unwrap();
+                    crate::exec_fixture_copy::copy_via_stage(&child.path, &path);
                     child.path = path;
                 }
                 "target_escape" => child.handoff.repair_targets = vec!["../outside.txt".into()],
@@ -250,6 +250,7 @@ mod safety {
 
     #[test]
     fn issue458_real_nextjs_readiness_early_exit_is_unavailable() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let mut config = setup(dir.path(), 2, Some(CHECK));
         config.offline = false;

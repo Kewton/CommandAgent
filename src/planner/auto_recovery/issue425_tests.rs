@@ -305,6 +305,7 @@ mod tests {
 
     #[test]
     fn independent_sessions_measure_recovery_build_and_business_acceptance_separately() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for _session in 0..2 {
             let root = tempfile::tempdir().unwrap();
             let config = config(root.path(), 2);

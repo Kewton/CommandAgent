@@ -4,6 +4,7 @@ use super::*;
 #[cfg(unix)]
 #[ignore = "requires installed Next.js/React/TypeScript; required Issue #465 verification"]
 fn issue465_nextjs_new_ignore_build_errors_config_cannot_discharge_the_obligation() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let root = tempfile::tempdir().unwrap();
     let modules = std::env::var_os("ISSUE465_NEXT_NODE_MODULES").expect(
         "set ISSUE465_NEXT_NODE_MODULES to installed Next.js/React/TypeScript dependencies",
@@ -17,7 +18,10 @@ fn issue465_nextjs_new_ignore_build_errors_config_cannot_discharge_the_obligatio
     ] {
         let target = root.path().join(path);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::copy(Path::new(FIXTURE).join("typescript").join(path), target).unwrap();
+        crate::exec_fixture_copy::copy_via_stage(
+            &Path::new(FIXTURE).join("typescript").join(path),
+            &target,
+        );
     }
     std::fs::create_dir_all(root.path().join("src/app")).unwrap();
     std::fs::write(

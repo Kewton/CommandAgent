@@ -218,6 +218,7 @@ mod event_order {
 
     #[test]
     fn the_success_event_follows_the_pre_success_check() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let (_root, config) = setup();
         let options = options(&config, &plan(), 0);
         let paths = vec!["src/api.js".to_string()];

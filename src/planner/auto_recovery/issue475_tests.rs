@@ -96,6 +96,7 @@ mod tests {
 
     #[test]
     fn issue475_real_generic_preflight_reuses_all_control_and_restore_exits() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let mut cases: Vec<Value> = serde_json::from_str(include_str!(
             "../../../tests/corpus/apps/issue467-json-control/audit-cases.json"
         ))
@@ -170,6 +171,7 @@ mod tests {
 
     #[test]
     fn issue475_existing_and_missing_data_are_exact_outputs_without_business_promotion() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for existing in [false, true] {
             let (root, config) = workspace("business-failure");
             if existing {
@@ -270,6 +272,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn issue475_product_nextjs_observer_correlates_operations_with_stage_and_hashes() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         // Hold the logical goal port for the whole test: the dynamic transport must
         // succeed without ever binding it.
         let logical = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -423,6 +426,7 @@ mod tests {
     #[ignore]
     #[cfg(unix)]
     fn issue475_observer_transport_child() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         if std::env::var_os("COMMANDAGENT_ISSUE475_TRANSPORT_CHILD").is_none() {
             return;
         }

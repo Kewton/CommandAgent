@@ -330,7 +330,14 @@ fn consume_expansion(chars: &[char], index: usize, word: &mut Word) -> usize {
     match next {
         '{' => {
             let close = matching_brace(chars, index + 1).unwrap_or(chars.len() - 1);
-            let content: String = chars[index + 2..close].iter().collect();
+            // An unclosed `${` at the end of the line leaves `close` one before
+            // the content start. The expansion still runs to the end of the
+            // line, and its empty content is not an identifier, so the word
+            // keeps the dynamic, non-simple classification the closed `${}`
+            // gets; no path is admitted that a closed expansion refuses
+            // (Issue #1390).
+            let content_end = close.max(index + 2);
+            let content: String = chars[index + 2..content_end].iter().collect();
             word.dynamic = true;
             if !is_identifier(&content) {
                 word.simple_variable = false;

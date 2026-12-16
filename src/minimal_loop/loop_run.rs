@@ -6198,7 +6198,7 @@ export default function Page(){
 
     #[test]
     fn minimal_loop_repairs_after_completion_verify_failure() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let contract = dir.path().join("contract.json");
         std::fs::write(
             &contract,
@@ -6255,7 +6255,7 @@ export default function Page(){
 
     #[test]
     fn minimal_loop_stops_with_verify_repair_exhausted_after_cap() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let contract = dir.path().join("contract.json");
         std::fs::write(
             &contract,
@@ -6728,7 +6728,7 @@ export default function Page(){
 
     #[test]
     fn repeated_verify_policy_error_substitutes_expected_path_check() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
         let events_path = dir.path().join(".anvil/runs/test/events.jsonl");
         let mut cfg = config(dir.path().to_path_buf());

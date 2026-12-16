@@ -2624,6 +2624,7 @@ mod tests {
 
     #[test]
     fn preflight_requires_full_completion_contract_before_success() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("fixture")).unwrap();
         std::fs::write(root.path().join("app.py"), "print('ready')\n").unwrap();
@@ -2690,6 +2691,7 @@ mod tests {
 
     #[test]
     fn preflight_protects_registered_current_success_without_external_oracle() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("ready.txt"), "ready").unwrap();
         let contract_path = root.path().join("completion-contract.json");
@@ -2710,6 +2712,7 @@ mod tests {
 
     #[test]
     fn preflight_allows_recovery_for_registered_artifact_failure() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         let contract_path = root.path().join("completion-contract.json");
         std::fs::write(
@@ -2803,6 +2806,7 @@ mod tests {
 
     #[test]
     fn preflight_observes_input_output_contract_with_bound_fix_reproducer() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         let app = root.path().join("app.py");
         std::fs::write(&app, "print('ready')\n").unwrap();
@@ -2831,6 +2835,7 @@ mod tests {
 
     #[test]
     fn preflight_observes_typed_data_capabilities_in_isolation() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         copy_fixture_tree(
             Path::new("tests/fixtures/goal_verify_v4/a15/fix-data-reconciliation/after"),
@@ -2922,6 +2927,7 @@ mod tests {
 
     #[test]
     fn preflight_rejects_and_restores_source_mutation() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(
             root.path().join("writer.py"),
@@ -2970,5 +2976,9 @@ mod tests {
                 .join(".commandagent/recovery-boundaries")
                 .exists()
         );
+    }
+
+    mod issue1061 {
+        include!("auto_recovery/issue1061_tests.rs");
     }
 }

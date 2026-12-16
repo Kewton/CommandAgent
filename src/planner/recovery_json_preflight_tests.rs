@@ -43,6 +43,7 @@ mod lazy_json_preflight {
 
     #[test]
     fn json_preflight_first_get_allows_only_lazy_outputs_and_retains_business_failure() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for existing in [false, true] {
             let (root, config) =
                 json_preflight_workspace("node probe.mjs business-failure", existing);
@@ -129,6 +130,7 @@ mod lazy_json_preflight {
 
     #[test]
     fn json_preflight_nested_cwd_fails_closed_and_retains_control() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let (root, config) = json_preflight_workspace("node nested-probe.mjs", false);
         let nested = root.path().join("nested");
         std::fs::create_dir(&nested).unwrap();
@@ -179,6 +181,7 @@ mod lazy_json_preflight {
 
     #[test]
     fn json_preflight_success_preserves_the_original_workspace() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let (root, config) = json_preflight_workspace("node probe.mjs", false);
         let before = crate::planner::recovery_snapshot::current_source_sha256(root.path()).unwrap();
         let observed = recovery_preflight(&config, &candidate("lazy-json-success"), 0);
@@ -195,6 +198,7 @@ mod lazy_json_preflight {
 
     #[test]
     fn json_preflight_rejects_source_config_and_unregistered_sibling_mutations() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for (path, extra_source) in [
             ("src/lib/storage.js", ""),
             ("data/unregistered.json", ""),
@@ -251,6 +255,7 @@ mod lazy_json_preflight {
     #[cfg(unix)]
     #[test]
     fn json_preflight_rejects_observer_created_symlinks_and_directory_outputs() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for statement in [
             "await fs.symlink('missing-target', 'data/staff.json');",
             "await fs.mkdir('data/staff.json'); await fs.writeFile('data/staff.json/nested.json', '[]');",
@@ -286,6 +291,7 @@ mod reopened_json_preflight {
 
     #[test]
     fn issue429_campaign_preflight_preserves_isolation_failure_and_source_gates() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let fixture = Path::new("tests/corpus/apps/issue429-lazy-json-preflight/fixtures/campaign");
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixture.join("source-sha256.json")).unwrap())

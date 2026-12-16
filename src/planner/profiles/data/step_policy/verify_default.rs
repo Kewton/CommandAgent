@@ -145,7 +145,10 @@ mod tests {
         for relative in ["data/sales.csv", "output/inspection.json"] {
             let target = dir.path().join(relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(Path::new(RUN1_FIXTURE_ROOT).join(relative), target).unwrap();
+            crate::exec_fixture_copy::copy_via_stage(
+                &Path::new(RUN1_FIXTURE_ROOT).join(relative),
+                &target,
+            );
         }
         let events = dir.path().join("events.jsonl");
         let mut plan = measured_run3_plan();

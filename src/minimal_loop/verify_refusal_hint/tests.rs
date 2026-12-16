@@ -89,6 +89,7 @@ struct Run {
 }
 
 fn run(step: RunSessionStepKind, commands: &[String]) -> Run {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
     let root = tempfile::tempdir().unwrap();
     let mut config = Config::from_cli(Cli::parse_from(["commandagent", "--ux-demo"])).unwrap();
     config.workspace_root = root.path().to_path_buf();

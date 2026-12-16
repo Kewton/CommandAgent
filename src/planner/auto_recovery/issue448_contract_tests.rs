@@ -444,6 +444,7 @@ mod tests {
 
     #[test]
     fn issue448_original_contract_finish_matrix() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for (scenario, reason) in [
             (
                 "all_original_observations_pass",

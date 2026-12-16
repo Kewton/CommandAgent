@@ -694,6 +694,23 @@ mod tests {
         }
     }
 
+    /// Sets the Issue #957 `COMMANDAGENT_BUDGET_CLOSING=once` mode for this
+    /// test thread and clears it on drop, including when the test panics.
+    struct BudgetClosingOnce;
+
+    impl BudgetClosingOnce {
+        fn on() -> Self {
+            set_mode_for_test(Some("once"));
+            Self
+        }
+    }
+
+    impl Drop for BudgetClosingOnce {
+        fn drop(&mut self) {
+            set_mode_for_test(None);
+        }
+    }
+
     fn events(root: &Path) -> Vec<Value> {
         std::fs::read_to_string(root.join("events.jsonl"))
             .unwrap_or_default()
@@ -803,17 +820,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         let options = RunSessionOptions::default();
-        set_mode_for_test(Some("once"));
+        let _closing_once = BudgetClosingOnce::on();
         let closing = BudgetClosing::start(&config, &options, false).unwrap();
         assert!(closing.is_enabled());
         let mut low = started(&config, &options, closing.is_enabled(), Default::default());
         assert!(!low.enabled());
         assert_eq!(compose(&mut low, 2, 5, true), None);
-        set_mode_for_test(None);
+    }
+
+    #[test]
+    fn the_budget_closing_mode_is_restored_after_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let options = RunSessionOptions::default();
+        let panicked = std::panic::catch_unwind(|| {
+            let _closing = BudgetClosingOnce::on();
+            panic!("simulated test panic");
+        });
+        assert!(panicked.is_err(), "the simulated panic unwinds");
+        let closing = BudgetClosing::start(&config, &options, false).unwrap();
+        assert!(
+            !closing.is_enabled(),
+            "the drop guard must clear the mode on unwind"
+        );
     }
 
     #[test]
     fn every_out_of_scope_run_is_silent() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         let defaults = RunSessionOptions::default();
@@ -1111,6 +1145,7 @@ mod tests {
 
     #[test]
     fn the_early_notice_is_silent_in_every_out_of_scope_run() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let _early = EarlySwitch::on();
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
@@ -1205,7 +1240,7 @@ mod tests {
             "completion contract"
         );
 
-        set_mode_for_test(Some("once"));
+        let _closing_once = BudgetClosingOnce::on();
         let closing = BudgetClosing::start(&config, &defaults, false).unwrap();
         assert!(closing.is_enabled());
         let mut low = started(&config, &defaults, closing.is_enabled(), Default::default());
@@ -1220,7 +1255,6 @@ mod tests {
             None,
             "#957"
         );
-        set_mode_for_test(None);
     }
 
     #[test]

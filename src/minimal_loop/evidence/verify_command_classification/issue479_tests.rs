@@ -49,6 +49,7 @@ fn saved_modules(root: &Path) {
 }
 
 fn execute(root: &Path, command: &str) -> crate::planner::verify::VerificationReport {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
     crate::planner::verify::verify_step(
         root,
         &crate::planner::step_plan::PlanStep {
@@ -115,6 +116,7 @@ fn issue479_inventory_classifies_original_and_host_commands() {
 
 #[test]
 fn issue479_original_import_remains_weak_at_real_final_acceptance() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let root = tempfile::tempdir().unwrap();
     for command in &commands()[1..3] {
         write(root.path(), "src/lib/types.ts", "export const value = 42;");

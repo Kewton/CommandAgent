@@ -61,6 +61,7 @@ mod tests {
 
     #[test]
     fn issue448_both_diagnostics_remain_repairable_and_partial_fixes_fail() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for case in fixture_json("cases.json").as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let root = tempfile::tempdir().unwrap();
@@ -365,6 +366,7 @@ mod tests {
 
     #[test]
     fn issue448_claimed_success_cannot_promote_any_remaining_compile_failure() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for case in [
             "original",
             "ui-only",
@@ -382,6 +384,7 @@ mod tests {
 
     #[test]
     fn issue448_repaired_build_requires_every_remaining_gate() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         for (boundary, reason) in [
             (Boundary::AllChecksPass, "registered_final_success_passed"),
             (

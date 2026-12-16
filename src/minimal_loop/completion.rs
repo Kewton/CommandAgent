@@ -2337,7 +2337,7 @@ export class SpaceInvadersEngine {\n\
 
     #[test]
     fn successful_registered_fix_reproducer_satisfies_bound_observation() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::write(dir.path().join("app.py"), "raise SystemExit(0)\n").unwrap();
         let contract = CompletionContract {
             protected_paths: Vec::new(),
@@ -2843,7 +2843,7 @@ export class SpaceInvadersEngine {\n\
 
     #[test]
     fn unittest_zero_tests_is_not_verify_pass() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::write(
             dir.path().join("test_repair_report.py"),
             "def test_free():\n    pass\n",
@@ -2963,7 +2963,7 @@ export class SpaceInvadersEngine {\n\
 
     #[test]
     fn contract_deferred_build_with_plan_setup_authority_installs_then_passes() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::write(
             dir.path().join("package.json"),
             r#"{"scripts":{"build":"next build"},"dependencies":{"next":"^14.2.0","react":"^18.3.0","react-dom":"^18.3.0"}}"#,

@@ -77,7 +77,7 @@ word:
 | `context_budget` | the configured budget |
 | `low_watermark_tokens` | the Stage 2 target |
 | `compacted_blocks` | stale reasoning blocks cleared whole |
-| `removed_groups` | whole call-and-output runs removed |
+| `removed_groups` | groups removed: a whole call-and-output run, or a single message that forms a group of its own |
 | `over_budget` | `true` when the projection is still at or above the budget |
 
 The event name and the three words are fixed identifiers; the eight keys are

@@ -37,7 +37,7 @@ mod cases {
         for path in [PAGE, "package.json"] {
             let target = dir.path().join(path);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(fixture.join(path), target).unwrap();
+            crate::exec_fixture_copy::copy_via_stage(&fixture.join(path), &target);
         }
         if existing {
             std::fs::write(dir.path().join(PAGE), IMPLEMENTED).unwrap();
