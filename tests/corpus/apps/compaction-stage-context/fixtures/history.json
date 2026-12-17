@@ -1,0 +1,103 @@
+{
+  "kind": "synthetic",
+  "source": "issue-1403",
+  "basis": "rule",
+  "id": "compaction-stage-context-history",
+  "budget_tokens": 100,
+  "note": "synthetic conversation history that compaction targets: older copies of get_stage_context and submit_* commit replies, newest copies, and unprotected filler history",
+  "messages": [
+    {
+      "role": "system",
+      "content": "system"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "ctx-old",
+          "name": "get_stage_context",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "OLD_STAGE_CONTEXT",
+      "name": "get_stage_context",
+      "tool_call_id": "ctx-old"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "ctx-new",
+          "name": "get_stage_context",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "NEW_STAGE_CONTEXT",
+      "name": "get_stage_context",
+      "tool_call_id": "ctx-new"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "submit-old",
+          "name": "submit_artifact",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "{\"committed\":true,\"path\":\"out/old.json\"}",
+      "name": "submit_artifact",
+      "tool_call_id": "submit-old"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "submit-new",
+          "name": "submit_artifact",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "{\"committed\":true,\"path\":\"out/new.json\"}",
+      "name": "submit_artifact",
+      "tool_call_id": "submit-new"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "fill",
+          "name": "Write",
+          "arguments": {}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+      "name": "Write",
+      "tool_call_id": "fill"
+    },
+    {
+      "role": "user",
+      "content": "latest user"
+    }
+  ]
+}

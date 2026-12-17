@@ -30,7 +30,10 @@ fixtures/events.jsonl = [
   "\"id\":\"newest-stage-context-kept\"",
   "\"id\":\"newest-submit-reply-kept\"",
   "\"id\":\"protected-cap-respected\"",
+  "\"id\":\"fixture-history-compacted\"",
   "\"id\":\"stage-context-copy-size-fits\"",
+  "\"fixture\":\"fixtures/history.json\"",
+  "\"test_runs_compaction\":true",
   "\"newest_stage_context_kept\":true",
   "\"older_stage_context_dropped\":true",
   "\"newest_submit_reply_kept\":true",
@@ -46,5 +49,6 @@ fixtures/events.jsonl = [
   "\"id\":\"newest-stage-context-kept\"",
   "\"id\":\"newest-submit-reply-kept\"",
   "\"id\":\"protected-cap-respected\"",
+  "\"id\":\"fixture-history-compacted\"",
   "\"id\":\"stage-context-copy-size-fits\""
 ]

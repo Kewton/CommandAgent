@@ -15,28 +15,34 @@ use commandagent::config::{
     Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
     PromptLayout, Provider,
 };
+use commandagent::minimal_loop::compact::compact_if_needed;
 use commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui;
 use commandagent::providers::{AssistantReply, ChatClient};
 use commandagent::state::{ConversationMessage, SessionSnapshot, ToolCall};
 use commandagent::tools::registry::{ToolRegistry, ToolSpec};
 use commandagent::tui::status::UiStatus;
 use commandagent::tui::{InteractionUi, UiGuard};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 const FIXTURE: &str = "tests/corpus/apps/compaction-stage-context/fixtures/events.jsonl";
+const HISTORY_FIXTURE: &str = "tests/corpus/apps/compaction-stage-context/fixtures/history.json";
 const OLD_CONTEXT: &str = "OLD_STAGE_CONTEXT";
 const NEW_CONTEXT: &str = "NEW_STAGE_CONTEXT";
+const OLD_COMMIT: &str = "out/old.json";
+const NEW_COMMIT: &str = "out/new.json";
 
 /// One scripted provider turn.
 #[derive(Clone)]
 enum Step {
     /// A plain text reply.
     Text(String),
-    /// A reply carrying one `Write` tool call.
+    /// A reply carrying one `Write` tool call, optionally reporting prompt tokens.
     Write {
         call_id: String,
         path: String,
         content: String,
+        prompt_tokens: Option<u64>,
     },
 }
 
@@ -53,6 +59,7 @@ impl Step {
                 call_id,
                 path,
                 content,
+                prompt_tokens,
             } => Ok(AssistantReply {
                 content: String::new(),
                 tool_calls: vec![ToolCall {
@@ -60,7 +67,7 @@ impl Step {
                     name: "Write".to_string(),
                     arguments: json!({"path": path, "content": content}),
                 }],
-                prompt_tokens: None,
+                prompt_tokens: *prompt_tokens,
                 completion_tokens: None,
             }),
         }
@@ -241,7 +248,9 @@ fn seeded_history() -> SessionSnapshot {
 }
 
 struct Run {
+    _dir: Option<tempfile::TempDir>,
     requests: Vec<Vec<ConversationMessage>>,
+    events: Vec<Value>,
     outcome: Result<(), String>,
 }
 
@@ -251,11 +260,29 @@ impl Run {
             panic!("the run failed: {error}");
         }
     }
+
+    fn applied(&self) -> Vec<Value> {
+        self.events
+            .iter()
+            .filter(|event| event["event"] == "compaction_applied")
+            .cloned()
+            .collect()
+    }
 }
 
 fn run_seeded(steps: Vec<Step>, context_budget: usize, session: SessionSnapshot) -> Run {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let mut run = run_seeded_at(dir.path(), steps, context_budget, session);
+    run._dir = Some(dir);
+    run
+}
+
+fn run_seeded_at(
+    root: &Path,
+    steps: Vec<Step>,
+    context_budget: usize,
+    session: SessionSnapshot,
+) -> Run {
     let mut client = Scripted::new(steps);
     let cfg = config(root, context_budget);
     let mut session = session;
@@ -264,7 +291,86 @@ fn run_seeded(steps: Vec<Step>, context_budget: usize, session: SessionSnapshot)
             .map(|_| ())
             .map_err(|error| format!("{error:#}"));
     let requests = client.requests.lock().unwrap().clone();
-    Run { requests, outcome }
+    let events = std::fs::read_to_string(root.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
+    Run {
+        _dir: None,
+        requests,
+        events,
+        outcome,
+    }
+}
+
+#[derive(Deserialize)]
+struct HistoryFixture {
+    kind: String,
+    source: String,
+    id: String,
+    budget_tokens: usize,
+    messages: Vec<ConversationMessage>,
+}
+
+/// Issue #1403: the fixture history is compacted by the production compaction,
+/// and the newest `get_stage_context` reply and the newest `submit_*` commit
+/// reply survive while the older copies do not. Before the protected-set change
+/// the compaction removed the newest copies too.
+#[test]
+fn the_fixture_history_compacts_and_keeps_the_newest_stage_context_and_submit_commit() {
+    let text = std::fs::read_to_string(HISTORY_FIXTURE).unwrap();
+    let mut fixture: HistoryFixture = serde_json::from_str(&text).unwrap();
+    assert_eq!(fixture.kind, "synthetic");
+    assert_eq!(fixture.source, "issue-1403");
+    assert_eq!(fixture.id, "compaction-stage-context-history");
+    let before_text = request_text(&fixture.messages);
+    assert!(
+        before_text.contains(OLD_CONTEXT),
+        "the fixture has an older stage context reply"
+    );
+    assert!(
+        before_text.contains(NEW_CONTEXT),
+        "the fixture has the newest stage context reply"
+    );
+    assert!(
+        before_text.contains(OLD_COMMIT),
+        "the fixture has an older submit commit"
+    );
+    assert!(
+        before_text.contains(NEW_COMMIT),
+        "the fixture has the newest submit commit"
+    );
+    let before_len = fixture.messages.len();
+
+    let outcome = compact_if_needed(&mut fixture.messages, fixture.budget_tokens);
+    assert!(
+        !outcome.over_budget,
+        "the compaction brings the fixture under budget"
+    );
+
+    let after_text = request_text(&fixture.messages);
+    assert!(
+        after_text.contains(NEW_CONTEXT),
+        "the newest stage context reply survives the compaction: {after_text}"
+    );
+    assert!(
+        !after_text.contains(OLD_CONTEXT),
+        "the older stage context reply is removed: {after_text}"
+    );
+    assert!(
+        after_text.contains(NEW_COMMIT),
+        "the newest submit commit survives the compaction: {after_text}"
+    );
+    assert!(
+        !after_text.contains(OLD_COMMIT),
+        "the older submit commit is removed: {after_text}"
+    );
+    assert!(
+        fixture.messages.len() < before_len,
+        "the compaction removed history: {} vs {before_len}",
+        fixture.messages.len()
+    );
 }
 
 /// The corpus fixture names the rules these tests check.
@@ -283,11 +389,14 @@ fn the_corpus_fixture_states_the_rules_these_tests_check() {
             "newest-stage-context-kept",
             "newest-submit-reply-kept",
             "protected-cap-respected",
+            "fixture-history-compacted",
             "stage-context-copy-size-fits",
         ]
     );
     assert!(rows.iter().all(|row| row["kind"] == "synthetic"));
     assert!(rows.iter().all(|row| row["source"] == "issue-1403"));
+    assert_eq!(rows[3]["fixture"], "fixtures/history.json");
+    assert_eq!(rows[3]["test_runs_compaction"], true);
     let cap_row = &rows[2];
     assert_eq!(cap_row["protected_cap"], 6);
     assert_eq!(cap_row["protected_count_at_most_cap"], true);
@@ -315,6 +424,7 @@ fn newest_stage_context_reply_survives_compaction_and_the_older_copy_does_not() 
             call_id: "a".to_string(),
             path: "a.txt".to_string(),
             content: "ok\n".to_string(),
+            prompt_tokens: None,
         },
         Step::Text("done".to_string()),
     ];
@@ -349,6 +459,52 @@ fn newest_stage_context_reply_survives_compaction_and_the_older_copy_does_not() 
     assert!(
         first_prefix_matches(&run.requests[1], &run.requests[0]),
         "the request after the compaction stays append-only"
+    );
+}
+
+/// Issue #1403 non-blocker (1): the actual-token path (#1275) also keeps the
+/// newest `get_stage_context` reply when the provider reports a count at or
+/// above a budget that is above the fixed overhead.
+#[test]
+fn newest_stage_context_reply_survives_token_driven_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let overhead = fixed_overhead(dir.path()) as usize;
+    let budget = overhead + 1_000;
+    assert!(budget > overhead, "the token trigger is enabled");
+    let over = (budget + 4_000) as u64;
+    let steps = vec![
+        Step::Write {
+            call_id: "a".to_string(),
+            path: "a.txt".to_string(),
+            content: "ok\n".to_string(),
+            prompt_tokens: Some(over),
+        },
+        Step::Text("done".to_string()),
+    ];
+    let run = run_seeded_at(dir.path(), steps, budget, seeded_history());
+    run.expect_complete();
+    assert!(run.requests.len() >= 2, "the run made both turns");
+    let first = request_text(&run.requests[0]);
+    assert!(
+        first.contains(OLD_CONTEXT) && first.contains(NEW_CONTEXT),
+        "the first request carries both stage context replies: {first}"
+    );
+    let second = request_text(&run.requests[1]);
+    assert!(
+        second.contains(NEW_CONTEXT),
+        "the newest stage context reply survives the token-driven pass: {second}"
+    );
+    assert!(
+        !second.contains(OLD_CONTEXT),
+        "the older stage context reply is removed: {second}"
+    );
+    let applied = run.applied();
+    assert!(
+        applied
+            .iter()
+            .any(|event| event["trigger_basis"] == "actual_usage"),
+        "the pass names the actual-usage trigger: {:?}",
+        run.events
     );
 }
 
