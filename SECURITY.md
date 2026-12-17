@@ -289,7 +289,8 @@ command before the shell starts.
   non-readable stdin rather than a behavior change.
 - Read confinement (Issue #657) denies reading the home secret locations
   (`.ssh`, `.aws`, `.gnupg`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`,
-  `.docker/config.json`, `.kube`, `.config/gh`, `.config/gcloud`) and, on macOS,
+  `.docker/config.json`, `.kube`, `.config/gh`, `.config/gcloud`,
+  `.commandagent/credentials.env`) and, on macOS,
   a workspace credential named by the #501 rule (`.env`, `.env.*`, `.envrc`,
   `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.ssh`, `service-account*.json`,
   `*.private.key`, `*.private.pem`, `*.p12`, `*.pfx`); the three strict dotenv
@@ -321,8 +322,8 @@ command before the shell starts.
   still applies. `--sandbox required` refuses Bash, verifier, and dependency-setup
   commands with `bash_sandbox_unavailable` when the backend is unavailable; the
   default `auto` continues with lexical checks only in that case. The credentials
-  denied by a path sequence (`.aws/credentials`, `.docker/config.json`,
-  `.config/gcloud/application_default_credentials.json`,
+  denied by a path sequence (`.commandagent/credentials.env`, `.aws/credentials`,
+  `.docker/config.json`, `.config/gcloud/application_default_credentials.json`,
   `.cargo/credentials.toml`, `.cargo/credentials`) can also be reached by
   renaming a parent directory; that limit is unchanged.
   - A secret reached from an off-list path through a bind mount, or through a
@@ -537,7 +538,8 @@ workspace credentials in this change.
 
 - Denied names (ASCII case-insensitive, nested components included): `.env`,
   `.env.*`, `.envrc`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`,
-  anything under `.ssh`, `.aws/credentials`, `.docker/config.json`,
+  anything under `.ssh`, `.commandagent/credentials.env`, `.aws/credentials`,
+  `.docker/config.json`,
   `.config/gcloud/application_default_credentials.json`, `service-account*.json`,
   `*.private.key`, `*.private.pem`, `*.p12`, and `*.pfx`.
 - The only exceptions are the exact basenames `.env.example`, `.env.sample`, and
@@ -582,6 +584,53 @@ OS read sandbox above also denies the home secret locations (and, on macOS,
 workspace credentials) at the kernel; the remaining forms are tracked by #502.
 Keep real secrets outside the agent workspace and edit the template files
 instead.
+
+## User-Wide Credentials Store
+
+CommandAgent supports an opt-in user-wide store at
+`~/.commandagent/credentials.env` (Issue #1358). If the file does not exist,
+resolution falls back to the process environment. Credentials resolve as
+process environment, then the store, then (for Gemini only, temporarily) the
+workspace `.env` fallback for callers that keep it. The store is read once at
+process start; editing it requires restarting CommandAgent, including the REPL
+and the GUI server.
+
+On Unix the loader walks from `$HOME` with `openat`/`fstatat` without following
+symlinks. It requires `~/.commandagent` to be a real directory owned by the
+current user with no group/world write bits (`mode & 0o022 == 0`) and
+`credentials.env` to be a regular file owned by the current user, not a symlink,
+with `mode & 0o077 == 0` and a single hard link; it also bounds the file to the
+dotenv byte cap and requires UTF-8. Refusals report the path and reason only,
+never values or key names. If `~/.commandagent` is a symlink or not a directory,
+the store is ignored without being read and normal runs use the process
+environment only; `--doctor` reports a warning. A refused store is a `Fail` in
+`--doctor`.
+
+The store is protected by four layers:
+
+- OS read sandbox: `.commandagent/credentials.env` is in the shared home secret
+  locations (macOS Seatbelt and Linux Landlock) and in the macOS workspace path
+  sequence deny rule.
+- Tool path guard: `path_rule` refuses the `.commandagent`/`credentials.env`
+  sequence case-insensitively for Read/Write/Edit/Glob/Grep/Bash references, and
+  the broad-walk exclusion expression contains the same path.
+- Startup secret scrubbing: every non-empty value in the store, including custom
+  `api_key_env` values and duplicate key lines, is registered in the bounded
+  secret catalog before workspace `.env` values claim slots. A combined overflow
+  or refused value fails closed: the CLI refuses startup, the GUI projects
+  `Withheld` fixed text instead of content, and `--doctor` fails.
+- Permission and symlink enforcement: the loader checks above reject symlinked,
+  group/world-readable, non-regular, hard-linked, foreign-owned, oversized, or
+  non-UTF-8 stores.
+
+The GUI server does not copy store values into delegated child environments.
+Delegated CLI children read the same store through their inherited `HOME` at
+their own start. A key added to the store while the GUI server is running is
+therefore known to newly started children but not to the GUI server's cached
+projection catalog until the server restarts. The GUI LM Studio model discovery
+still reads the process environment only. `scripts/setup.sh` writes the store
+with mode `0600` and directory `0700` (or refuses unsafe existing paths and
+symlinks) and no longer writes repository `.env`.
 
 ## Documented Limits Carried Over from #697
 

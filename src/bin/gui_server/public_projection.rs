@@ -2,10 +2,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use commandagent::config::credentials_store::{self, StoreState};
 use commandagent::sensitive_data::{self, RedactionContext, SecretCatalog, SecretScrubError};
 use commandagent::tui::boundary_shell::confirmation::{ConfirmationIdentity, PackSelection};
 
 pub(super) const EXECUTION_ROOT_LABEL: &str = "<execution-root>";
+
+/// Displayed instead of projected content when the credentials store cannot be
+/// loaded safely.
+const WITHHELD_TEXT: &str =
+    "[withheld: ~/.commandagent/credentials.env was refused; run commandagent --doctor]";
 
 /// Built-in provider keys the run registers as credentials. Mirrors the shared
 /// config sources so the GUI protects the same values a run would.
@@ -21,8 +27,17 @@ pub(super) fn identity(
     identity: &ConfirmationIdentity,
     execution_root: &Path,
 ) -> ConfirmationIdentity {
+    identity_for(identity, &projection(execution_root), execution_root)
+}
+
+fn identity_for(
+    identity: &ConfirmationIdentity,
+    projection: &Projection,
+    execution_root: &Path,
+) -> ConfirmationIdentity {
     let mut projected = identity.clone();
-    let redact = |value: &mut String| *value = text(std::mem::take(value), execution_root);
+    let redact =
+        |value: &mut String| *value = text_for(projection, std::mem::take(value), execution_root);
     redact(&mut projected.request);
     redact(&mut projected.workspace);
     redact(&mut projected.profile);
@@ -74,8 +89,23 @@ pub(super) fn identity(
 /// root path that itself contains a secret is replaced first so no fragment of
 /// it survives.
 pub(super) fn text(value: impl Into<String>, execution_root: &Path) -> String {
+    text_for(&projection(execution_root), value, execution_root)
+}
+
+fn text_for(projection: &Projection, value: impl Into<String>, execution_root: &Path) -> String {
+    match projection {
+        Projection::Withheld => WITHHELD_TEXT.to_string(),
+        Projection::Scrub(context) => text_with_context(context, value, execution_root),
+    }
+}
+
+fn text_with_context(
+    context: &RedactionContext,
+    value: impl Into<String>,
+    execution_root: &Path,
+) -> String {
     let replaced = replace_execution_root(&value.into(), execution_root);
-    scrub_around_label(&context(execution_root), &replaced)
+    scrub_around_label(context, &replaced)
 }
 
 fn replace_execution_root(value: &str, execution_root: &Path) -> String {
@@ -102,51 +132,107 @@ fn scrub_around_label(context: &RedactionContext, text: &str) -> String {
     out
 }
 
-fn contexts() -> &'static Mutex<BTreeMap<PathBuf, RedactionContext>> {
-    static CONTEXTS: OnceLock<Mutex<BTreeMap<PathBuf, RedactionContext>>> = OnceLock::new();
+#[derive(Clone)]
+enum Projection {
+    Scrub(RedactionContext),
+    Withheld,
+}
+
+struct Withheld;
+
+fn contexts() -> &'static Mutex<BTreeMap<PathBuf, Projection>> {
+    static CONTEXTS: OnceLock<Mutex<BTreeMap<PathBuf, Projection>>> = OnceLock::new();
     CONTEXTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// The secret catalog that belongs to `root`.
+/// The projection state that belongs to `root`.
 ///
 /// An explicitly registered scope for exactly this root wins (tests and any
 /// future in-process wiring install one); otherwise the catalog is derived from
-/// the same sources a run uses: the bounded root dotenv and the built-in
-/// provider keys. The lookup is keyed by the root path and never falls back to
-/// a thread-local scope, so concurrent requests for two workspaces keep their
-/// own catalogs and never mix them.
-pub(super) fn context(root: &Path) -> RedactionContext {
+/// the same sources a run uses, in the same slot order: the built-in provider
+/// keys, the credentials store, and the bounded root dotenv. A refused or
+/// overflowing store withholds every projected field. The lookup is keyed by
+/// the root path and never falls back to the thread-local scope, so concurrent
+/// requests for two workspaces keep their own catalogs and never mix them.
+fn projection(root: &Path) -> Projection {
     if let Some(context) = sensitive_data::registered_for(Some(root)) {
-        return context;
+        return Projection::Scrub(context);
     }
     {
         let cached = contexts()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(context) = cached.get(root) {
-            return context.clone();
+        if let Some(projection) = cached.get(root) {
+            return projection.clone();
         }
     }
-    let context = RedactionContext::from_catalog(build_catalog(root));
+    let projection = projection_with(
+        root,
+        &process_provider_keys(),
+        credentials_store::snapshot(),
+    );
     contexts()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(root.to_path_buf(), context.clone());
-    context
+        .insert(root.to_path_buf(), projection.clone());
+    projection
 }
 
-fn build_catalog(root: &Path) -> SecretCatalog {
+/// The secret catalog that belongs to `root`, kept for callers and tests that
+/// only use the context type.
+#[cfg(test)]
+pub(super) fn context(root: &Path) -> RedactionContext {
+    match projection(root) {
+        Projection::Scrub(context) => context,
+        Projection::Withheld => RedactionContext::from_catalog(SecretCatalog::new()),
+    }
+}
+
+fn process_provider_keys() -> Vec<(String, String)> {
+    BUILT_IN_PROVIDER_KEYS
+        .iter()
+        .filter_map(|name| {
+            commandagent::config::load_process_api_key(name)
+                .ok()
+                .map(|value| (name.to_string(), value))
+        })
+        .collect()
+}
+
+fn projection_with(
+    root: &Path,
+    process: &[(String, String)],
+    store_state: &StoreState,
+) -> Projection {
+    match build_catalog_with(root, process, store_state) {
+        Ok(catalog) => Projection::Scrub(RedactionContext::from_catalog(catalog)),
+        Err(Withheld) => Projection::Withheld,
+    }
+}
+
+fn build_catalog_with(
+    root: &Path,
+    process: &[(String, String)],
+    store_state: &StoreState,
+) -> Result<SecretCatalog, Withheld> {
     let mut catalog = SecretCatalog::new();
+    for (name, value) in process {
+        let _ = catalog.register_credential(name, value);
+    }
+    match store_state {
+        StoreState::Refused(_) => return Err(Withheld),
+        StoreState::Loaded(store) => {
+            if credentials_store::register_store(&mut catalog, store).is_err() {
+                return Err(Withheld);
+            }
+        }
+        StoreState::Absent | StoreState::Ignored(_) => {}
+    }
     match sensitive_data::collect_scoped_dotenv(root) {
         Ok(collection) => catalog.merge(&collection.catalog),
         Err(failure) => catalog.merge(&failure.catalog),
     }
-    for name in BUILT_IN_PROVIDER_KEYS {
-        if let Ok(value) = commandagent::config::load_api_key(root, name) {
-            let _ = catalog.register_credential(name, &value);
-        }
-    }
-    catalog
+    Ok(catalog)
 }
 
 /// Replace the execution root and scrub every registered secret from free text
@@ -167,14 +253,32 @@ pub(super) fn redact_text(value: impl Into<String>, root: &Path) -> String {
 /// position, never the value) so a caller that cannot project the body safely
 /// fails instead of emitting a corrupt document.
 pub(super) fn redact_document(content: &str, root: &Path) -> Result<String, SecretScrubError> {
+    redact_document_for(&projection(root), content, root)
+}
+
+fn redact_document_for(
+    projection: &Projection,
+    content: &str,
+    root: &Path,
+) -> Result<String, SecretScrubError> {
+    match projection {
+        Projection::Withheld => Ok(WITHHELD_TEXT.to_string()),
+        Projection::Scrub(context) => redact_document_with(context, content, root),
+    }
+}
+
+fn redact_document_with(
+    context: &RedactionContext,
+    content: &str,
+    root: &Path,
+) -> Result<String, SecretScrubError> {
     let replaced = replace_execution_root(content, root);
-    let context = context(root);
     if context.is_empty() {
         return Ok(replaced);
     }
     if let Some(mut value) = parse_container(&replaced) {
         context.scrub_value(&mut value)?;
-        scrub_all_strings(&context, &mut value);
+        scrub_all_strings(context, &mut value);
         return Ok(serde_json::to_string(&value).unwrap_or(replaced));
     }
     if let Some(lines) = parse_jsonl_containers(&replaced) {
@@ -185,7 +289,7 @@ pub(super) fn redact_document(content: &str, root: &Path) -> Result<String, Secr
                 continue;
             };
             context.scrub_value(&mut value)?;
-            scrub_all_strings(&context, &mut value);
+            scrub_all_strings(context, &mut value);
             scrubbed.push(serde_json::to_string(&value).unwrap_or(line.raw));
         }
         return Ok(join_lines(&replaced, scrubbed));
@@ -196,8 +300,18 @@ pub(super) fn redact_document(content: &str, root: &Path) -> Result<String, Secr
 /// Like [`redact_document`] but never fails: a dynamic key is projected to a
 /// distinct safe key. Used at boundaries that cannot report an error.
 pub(super) fn redact_document_lenient(content: &str, root: &Path) -> String {
+    redact_document_lenient_for(&projection(root), content, root)
+}
+
+fn redact_document_lenient_for(projection: &Projection, content: &str, root: &Path) -> String {
+    match projection {
+        Projection::Withheld => WITHHELD_TEXT.to_string(),
+        Projection::Scrub(context) => redact_document_lenient_with(context, content, root),
+    }
+}
+
+fn redact_document_lenient_with(context: &RedactionContext, content: &str, root: &Path) -> String {
     let replaced = replace_execution_root(content, root);
-    let context = context(root);
     if context.is_empty() {
         return replaced;
     }
@@ -229,13 +343,23 @@ pub(super) fn redact_document_lenient(content: &str, root: &Path) -> String {
 /// that sits in a fixed key's free text (`"status":"failed token=<secret>"`),
 /// which the schema-preserving scrub deliberately leaves alone.
 pub(super) fn redact_display(content: &str, root: &Path) -> String {
+    redact_display_for(&projection(root), content, root)
+}
+
+fn redact_display_for(projection: &Projection, content: &str, root: &Path) -> String {
+    match projection {
+        Projection::Withheld => WITHHELD_TEXT.to_string(),
+        Projection::Scrub(context) => redact_display_with(context, content, root),
+    }
+}
+
+fn redact_display_with(context: &RedactionContext, content: &str, root: &Path) -> String {
     let replaced = replace_execution_root(content, root);
-    let context = context(root);
     if context.is_empty() {
         return replaced;
     }
     if let Some(mut value) = parse_container(&replaced) {
-        scrub_display_value(&context, &mut value);
+        scrub_display_value(context, &mut value);
         return serde_json::to_string(&value).unwrap_or(replaced);
     }
     if let Some(lines) = parse_jsonl_containers(&replaced) {
@@ -243,7 +367,7 @@ pub(super) fn redact_display(content: &str, root: &Path) -> String {
             .into_iter()
             .map(|line| match line.value {
                 Some(mut value) => {
-                    scrub_display_value(&context, &mut value);
+                    scrub_display_value(context, &mut value);
                     serde_json::to_string(&value).unwrap_or(line.raw)
                 }
                 None => context.scrub_text(&line.raw),
@@ -427,5 +551,114 @@ mod tests {
         assert!(!context(alpha.path()).contains("beta-only-secret"));
         assert!(context(beta.path()).contains("beta-only-secret"));
         assert!(!context(beta.path()).contains("alpha-only-secret"));
+    }
+
+    #[test]
+    fn withheld_projection_returns_the_notice_for_all_projections() {
+        let root = Path::new("/tmp/iss1358-root");
+        let withheld = Projection::Withheld;
+        assert_eq!(text_for(&withheld, "secret", root), WITHHELD_TEXT);
+        assert_eq!(
+            redact_document_for(&withheld, "body", root).unwrap(),
+            WITHHELD_TEXT
+        );
+        assert_eq!(
+            redact_document_lenient_for(&withheld, "body", root),
+            WITHHELD_TEXT
+        );
+        assert_eq!(redact_display_for(&withheld, "body", root), WITHHELD_TEXT);
+    }
+
+    #[cfg(unix)]
+    fn loaded_store(rows: &[(String, String)]) -> (tempfile::TempDir, StoreState) {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("home/.commandagent");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&store_dir)
+            .unwrap();
+        let contents = rows
+            .iter()
+            .map(|(key, value)| format!("{key}={value}\n"))
+            .collect::<String>();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(store_dir.join("credentials.env")).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        let state = credentials_store::load_from_home(&dir.path().join("home"));
+        (dir, state)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loaded_store_is_scrubbed_and_withheld_returns_only_the_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = "iss1358-gui-store-secret-1234567890";
+        let (_dir, state) = loaded_store(&[("CUSTOM_API_KEY".to_string(), secret.to_string())]);
+        let process = vec![(
+            "OPENAI_API_KEY".to_string(),
+            "iss1358-openai-process-1234567890".to_string(),
+        )];
+        let Projection::Scrub(context) = projection_with(root.path(), &process, &state) else {
+            panic!("a store within the cap must scrub");
+        };
+        assert!(context.contains(secret));
+        assert!(context.contains("iss1358-openai-process-1234567890"));
+        assert_eq!(
+            text_for(&Projection::Withheld, secret, root.path()),
+            WITHHELD_TEXT
+        );
+        assert!(
+            !redact_document_for(&Projection::Withheld, secret, root.path())
+                .unwrap()
+                .contains(secret)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_store_past_the_catalog_cap_withholds_and_one_fewer_fits() {
+        let root = tempfile::tempdir().unwrap();
+        let process = vec![
+            (
+                "OPENAI_API_KEY".to_string(),
+                "iss1358-builtin-openai-known-0001".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY".to_string(),
+                "iss1358-builtin-gemini-known-0002".to_string(),
+            ),
+            (
+                "LM_STUDIO_API_TOKEN".to_string(),
+                "iss1358-builtin-lmstudio-known-0003".to_string(),
+            ),
+        ];
+        let rows = |count: usize| {
+            (0..count)
+                .map(|index| {
+                    (
+                        format!("CUSTOM_{index}_API_KEY"),
+                        format!("iss1358-store-value-{index:05}-padded"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let total = commandagent::sensitive_data::MAX_CATALOG_VALUES;
+
+        let (_dir_over, over) = loaded_store(&rows(total - 2));
+        assert!(matches!(
+            projection_with(root.path(), &process, &over),
+            Projection::Withheld
+        ));
+
+        let (_dir_fit, fits) = loaded_store(&rows(total - 3));
+        let Projection::Scrub(context) = projection_with(root.path(), &process, &fits) else {
+            panic!("a store within the cap must scrub");
+        };
+        assert!(context.contains("iss1358-store-value-00000-padded"));
     }
 }

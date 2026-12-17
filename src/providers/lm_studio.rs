@@ -165,6 +165,11 @@ pub(crate) fn process_api_token() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            crate::config::credentials_store::snapshot_resolve(LM_STUDIO_API_TOKEN_ENV)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
 }
 
 /// A request body at the one POST site (Issue #1103 (7)). `Json` is the plain

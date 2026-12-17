@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::Cli;
+use crate::config::credentials_store::{self, StoreState};
 use crate::config::{Config, OllamaThink, OpenAiApi, Provider, ProviderCliOptions, ProviderRole};
 use crate::minimal_loop::interaction_probe::{
     INTERACTION_PROBE_SETUP_REMEDIATION, ProbeAvailability,
@@ -299,6 +300,9 @@ fn collect_report(
         "grant the current user write access or select a writable --cwd",
     ));
     checks.push(dotenv_check(root));
+    if let Some(check) = credentials_store_check(resolved) {
+        checks.push(check);
+    }
     scrub_checks(&mut checks, root, resolved);
     let mut report = DoctorReport::from_checks(checks);
     let step_wall_clock = resolved.map(|config| StepWallClockReport {
@@ -331,6 +335,7 @@ fn scrub_checks(checks: &mut [DoctorCheck], root: &Path, resolved: Option<&Confi
         if let Some(remediation) = check.remediation.take() {
             check.remediation = Some(crate::sensitive_data::scrub_everything(&remediation));
         }
+        crate::sensitive_data::config_staging::scrub_value_lenient(&mut check.details);
         if let Some(context) = &context {
             context.scrub_value_lenient(&mut check.details);
         }
@@ -919,19 +924,30 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
     })
     .collect::<Vec<_>>();
     if !lm_studio_roles.is_empty() {
-        let api_token = crate::providers::lm_studio::process_api_token();
+        let resolved = resolved_credential(crate::providers::lm_studio::LM_STUDIO_API_TOKEN_ENV);
+        let api_token = resolved.as_ref().map(|(value, _)| value.clone());
+        let (message, source) = match resolved.as_ref().map(|(_, source)| *source) {
+            Some(CredentialSource::ProcessEnvironment) => (
+                "configured in the process environment".to_string(),
+                "process_environment",
+            ),
+            Some(CredentialSource::CredentialsStore) => (
+                "configured in credentials.env".to_string(),
+                "credentials_store",
+            ),
+            None => (
+                "not configured (optional unless server authentication is enabled)".to_string(),
+                "process_environment",
+            ),
+        };
         checks.push(DoctorCheck::new(
             "provider.lm_studio.api_token",
             "provider",
             "LM Studio token",
             CheckStatus::Pass,
-            if api_token.is_some() {
-                "configured in the process environment"
-            } else {
-                "not configured (optional unless server authentication is enabled)"
-            },
+            message,
             None,
-            json!({ "configured": api_token.is_some(), "source": "process_environment" }),
+            json!({ "configured": api_token.is_some(), "source": source }),
         ));
         checks.extend(lm_studio_checks(
             &config.lm_studio_host,
@@ -957,11 +973,15 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
         .into_iter()
         .filter_map(|(name, role, model)| compatible.applies_to(role).then_some((name, model)))
         .collect::<Vec<_>>();
-        let api_token = compatible
+        let resolved = compatible
             .api_key_env
             .as_deref()
-            .and_then(process_credential)
-            .filter(|value| !value.trim().is_empty());
+            .and_then(resolved_credential);
+        let api_token = resolved.as_ref().map(|(value, _)| value.clone());
+        let source = match resolved.as_ref().map(|(_, source)| *source) {
+            Some(CredentialSource::CredentialsStore) => "credentials_store",
+            _ => "process_environment",
+        };
         checks.push(DoctorCheck::new(
             "provider.openai_compatible.api_key",
             "provider",
@@ -973,12 +993,14 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
             },
             compatible.api_key_env.as_deref().map_or_else(
                 || "not configured (optional for unauthenticated servers)".to_string(),
-                |name| {
-                    if api_token.is_some() {
+                |name| match resolved.as_ref().map(|(_, source)| *source) {
+                    Some(CredentialSource::ProcessEnvironment) => {
                         format!("configured in process environment variable {name}")
-                    } else {
-                        format!("{name} is not set in the process environment")
                     }
+                    Some(CredentialSource::CredentialsStore) => {
+                        format!("configured in credentials.env variable {name}")
+                    }
+                    None => format!("{name} is not set in the process environment"),
                 },
             ),
             compatible.api_key_env.as_deref().and_then(|name| {
@@ -989,7 +1011,7 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
             json!({
                 "configured": api_token.is_some(),
                 "environment_variable": compatible.api_key_env,
-                "source": "process_environment",
+                "source": source,
             }),
         ));
         checks.extend(openai_compatible_checks(
@@ -1013,14 +1035,24 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
                 checks.push(openai_model_identity_check(role, model));
             }
         }
-        let openai_key =
-            process_credential("OPENAI_API_KEY").filter(|value| !value.trim().is_empty());
-        checks.push(process_credential_check_with(
-            "OPENAI_API_KEY",
-            "provider.openai.api_key",
-            "OpenAI key",
-            |_| openai_key.clone(),
-        ));
+        let openai_resolved = resolved_credential("OPENAI_API_KEY");
+        let openai_key = openai_resolved.as_ref().map(|(value, _)| value.clone());
+        checks.push(match openai_resolved {
+            Some((value, source)) => configured_credential_check(
+                "OPENAI_API_KEY",
+                "provider.openai.api_key",
+                "OpenAI key",
+                value,
+                source,
+                "environment",
+            ),
+            None => process_credential_check_with(
+                "OPENAI_API_KEY",
+                "provider.openai.api_key",
+                "OpenAI key",
+                |_| None,
+            ),
+        });
         checks.push(if config.openai_api == OpenAiApi::Responses {
             openai_responses_reachability_check(openai_key.as_deref())
         } else {
@@ -1028,13 +1060,30 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
         });
     }
     if config.provider == Provider::Gemini || config.planner_provider == Provider::Gemini {
-        checks.push(credential_check_with(
-            "GEMINI_API_KEY",
-            "provider.gemini.api_key",
-            "Gemini key",
-            &crate::config::read_dotenv(&config.workspace_root),
-            process_credential,
-        ));
+        let mut check = match resolved_credential("GEMINI_API_KEY") {
+            Some((value, source)) => configured_credential_check(
+                "GEMINI_API_KEY",
+                "provider.gemini.api_key",
+                "Gemini key",
+                value,
+                source,
+                "environment",
+            ),
+            None => credential_check_with(
+                "GEMINI_API_KEY",
+                "provider.gemini.api_key",
+                "Gemini key",
+                &crate::config::read_dotenv(&config.workspace_root),
+                |_| None,
+            ),
+        };
+        if check.status == CheckStatus::Pass && check.details["source"] == json!(".env") {
+            check.message = format!(
+                "{}; the workspace .env fallback is deprecated; move GEMINI_API_KEY to ~/.commandagent/credentials.env",
+                check.message
+            );
+        }
+        checks.push(check);
     }
 }
 
@@ -1078,6 +1127,175 @@ fn run_budget_check(config: &Config) -> Option<DoctorCheck> {
 /// A credential as the run itself resolves it, so the report matches what the run will use.
 pub(crate) fn process_credential(name: &str) -> Option<String> {
     crate::startup_credentials::var(name).ok()
+}
+
+/// Where a resolved credential came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CredentialSource {
+    ProcessEnvironment,
+    CredentialsStore,
+}
+
+impl CredentialSource {
+    fn value_label(self) -> &'static str {
+        match self {
+            Self::ProcessEnvironment => "environment",
+            Self::CredentialsStore => "credentials.env",
+        }
+    }
+
+    fn is_store(self) -> bool {
+        matches!(self, Self::CredentialsStore)
+    }
+}
+
+/// Resolve a credential the run's order uses: process environment, then the
+/// loaded credentials store.
+pub(crate) fn resolved_credential(name: &str) -> Option<(String, CredentialSource)> {
+    if let Some(value) = process_credential(name).filter(|value| !value.trim().is_empty()) {
+        return Some((value, CredentialSource::ProcessEnvironment));
+    }
+    credentials_store::snapshot_store()
+        .and_then(|store| credentials_store::resolve(store, name))
+        .map(|value| (value.to_string(), CredentialSource::CredentialsStore))
+}
+
+fn configured_credential_check(
+    key: &str,
+    id: &str,
+    label: &str,
+    value: String,
+    source: CredentialSource,
+    process_source_detail: &'static str,
+) -> DoctorCheck {
+    let redacted = crate::config::redact(&value);
+    let detail = if source.is_store() {
+        "credentials_store"
+    } else {
+        process_source_detail
+    };
+    DoctorCheck::new(
+        id,
+        "provider",
+        label,
+        CheckStatus::Pass,
+        format!(
+            "{key} is set (source={}; value={redacted})",
+            source.value_label()
+        ),
+        None,
+        json!({ "key": key, "present": true, "source": detail, "value": redacted }),
+    )
+}
+
+fn credentials_store_check(resolved: Option<&Config>) -> Option<DoctorCheck> {
+    let built_in = crate::startup_credentials::BUILT_IN_CREDENTIAL_NAMES
+        .iter()
+        .filter_map(|name| {
+            process_credential(name)
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| (name.to_string(), value))
+        })
+        .collect::<Vec<_>>();
+    let compatible = resolved
+        .and_then(|config| config.openai_compatible.as_ref())
+        .and_then(|compatible| compatible.api_key_env.as_deref())
+        .and_then(|name| {
+            process_credential(name)
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| (name.to_string(), value))
+        });
+    let held = crate::startup_credentials::held_values();
+    credentials_store_check_with(
+        credentials_store::snapshot(),
+        &built_in,
+        compatible
+            .as_ref()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+        &held,
+    )
+}
+
+fn credentials_store_check_with(
+    state: &StoreState,
+    built_in: &[(String, String)],
+    compatible: Option<(&str, &str)>,
+    held: &[&str],
+) -> Option<DoctorCheck> {
+    match state {
+        StoreState::Absent => None,
+        StoreState::Ignored(reason) => {
+            let (advice, remediation) = if reason.contains("symlink") {
+                (
+                    "replace the symlink with a real directory (0700) to use it",
+                    "remove the symlink at ~/.commandagent or replace it with a real directory (0700) to use the store",
+                )
+            } else {
+                (
+                    "replace it with a real directory (0700) to use it",
+                    "replace ~/.commandagent with a real directory (0700) to use the store",
+                )
+            };
+            Some(DoctorCheck::new(
+                "credentials.store",
+                "credentials",
+                "Credentials store",
+                CheckStatus::Warn,
+                format!("{reason}; credentials.env is not read; {advice}"),
+                Some(remediation.to_string()),
+                json!({ "state": "ignored" }),
+            ))
+        }
+        StoreState::Refused(refusal) => Some(DoctorCheck::new(
+            "credentials.store",
+            "credentials",
+            "Credentials store",
+            CheckStatus::Fail,
+            refusal.to_string(),
+            Some(
+                "fix the permissions (~/.commandagent 0700, credentials.env 0600), ownership, or symlinks, then rerun --doctor"
+                    .to_string(),
+            ),
+            json!({ "state": "refused" }),
+        )),
+        StoreState::Loaded(store) => {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            for (name, value) in built_in {
+                let _ = catalog.register_credential(name, value);
+            }
+            if let Some((name, value)) = compatible {
+                let _ = catalog.register_credential(name, value);
+            }
+            for value in held {
+                if value.trim().chars().count() >= crate::sensitive_data::MIN_GENERIC_SECRET_LEN {
+                    let _ = catalog.register_credential("received", value);
+                }
+            }
+            match credentials_store::register_store(&mut catalog, store) {
+                Ok(()) => Some(DoctorCheck::new(
+                    "credentials.store",
+                    "credentials",
+                    "Credentials store",
+                    CheckStatus::Pass,
+                    format!("credentials.env is loaded with {} key(s)", store.len()),
+                    None,
+                    json!({ "state": "loaded", "keys": store.len(), "fits": true }),
+                )),
+                Err(_) => Some(DoctorCheck::new(
+                    "credentials.store",
+                    "credentials",
+                    "Credentials store",
+                    CheckStatus::Fail,
+                    "credentials.env does not fit the secret catalog",
+                    Some(
+                        "remove unused entries from ~/.commandagent/credentials.env and rerun --doctor"
+                            .to_string(),
+                    ),
+                    json!({ "state": "loaded", "keys": store.len(), "fits": false }),
+                )),
+            }
+        }
+    }
 }
 
 fn openai_model_identity_check(role: &str, model: &str) -> DoctorCheck {
@@ -2361,6 +2579,117 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains(crate::providers::lm_studio::LM_STUDIO_API_TOKEN_ENV)
+        );
+    }
+
+    #[test]
+    fn configured_credential_check_reports_the_store_source_without_the_value() {
+        let secret = "iss1358-doctor-credential-secret-123456";
+        let check = configured_credential_check(
+            "GEMINI_API_KEY",
+            "provider.gemini.api_key",
+            "Gemini key",
+            secret.to_string(),
+            CredentialSource::CredentialsStore,
+            "environment",
+        );
+        let serialized = serde_json::to_string(&check).unwrap();
+
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert!(
+            check.message.contains("source=credentials.env"),
+            "{}",
+            check.message
+        );
+        assert_eq!(check.details["source"], "credentials_store");
+        assert!(serialized.contains("<redacted>"), "{serialized}");
+        assert!(!serialized.contains(secret), "{serialized}");
+        assert!(!check.message.contains(secret), "{}", check.message);
+    }
+
+    #[cfg(unix)]
+    fn store_state_for_doctor(contents: &str) -> (tempfile::TempDir, StoreState) {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("home/.commandagent");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&store_dir)
+            .unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(store_dir.join("credentials.env")).unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        let state = credentials_store::load_from_home(&dir.path().join("home"));
+        (dir, state)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credentials_store_check_reports_each_state_without_leaking_values_or_names() {
+        assert!(credentials_store_check_with(&StoreState::Absent, &[], None, &[]).is_none());
+
+        let ignored = credentials_store_check_with(
+            &StoreState::Ignored("~/.commandagent is a symlink".to_string()),
+            &[],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ignored.id, "credentials.store");
+        assert_eq!(ignored.status, CheckStatus::Warn);
+        assert!(ignored.message.contains("symlink"), "{}", ignored.message);
+        assert!(
+            ignored.message.contains("replace the symlink"),
+            "{}",
+            ignored.message
+        );
+
+        let refusal = crate::sensitive_data::CollectionRefusal::Read {
+            path: "~/.commandagent/credentials.env".to_string(),
+            message: "credentials.env is a symlink".to_string(),
+        };
+        let refused =
+            credentials_store_check_with(&StoreState::Refused(refusal), &[], None, &[]).unwrap();
+        assert_eq!(refused.status, CheckStatus::Fail);
+        assert!(refused.message.contains("symlink"), "{}", refused.message);
+
+        let secret = "iss1358-doctor-store-secret-123456";
+        let (_dir, state) = store_state_for_doctor(&format!("CUSTOM_KEY={secret}\n"));
+        let loaded = credentials_store_check_with(&state, &[], None, &[]).unwrap();
+        assert_eq!(loaded.status, CheckStatus::Pass);
+        assert!(loaded.message.contains('1'), "{}", loaded.message);
+        let serialized = serde_json::to_string(&loaded).unwrap();
+        assert!(!serialized.contains(secret), "{serialized}");
+        assert!(!serialized.contains("CUSTOM_KEY"), "{serialized}");
+
+        let rows = (0..crate::sensitive_data::MAX_CATALOG_VALUES - 2)
+            .map(|index| format!("CUSTOM_{index}_KEY=iss1358-doctor-value-{index:05}-padded\n"))
+            .collect::<String>();
+        let (_over_dir, over) = store_state_for_doctor(&rows);
+        let built_in = vec![
+            (
+                "OPENAI_API_KEY".to_string(),
+                "iss1358-doctor-openai-0001".to_string(),
+            ),
+            (
+                "GEMINI_API_KEY".to_string(),
+                "iss1358-doctor-gemini-0002".to_string(),
+            ),
+            (
+                "LM_STUDIO_API_TOKEN".to_string(),
+                "iss1358-doctor-lmstudio-0003".to_string(),
+            ),
+        ];
+        let overflow = credentials_store_check_with(&over, &built_in, None, &[]).unwrap();
+        assert_eq!(overflow.status, CheckStatus::Fail);
+        assert!(
+            overflow.message.contains("does not fit the secret catalog"),
+            "{}",
+            overflow.message
         );
     }
 }

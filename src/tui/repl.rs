@@ -34,7 +34,10 @@ pub(crate) fn run_with_pack_context(
     }
 
     crate::tui::banner::print_startup_banner(&config)?;
-    for warning in crate::providers::startup::warnings(&config, stdin_is_terminal) {
+    for warning in crate::providers::startup::warnings(&config, stdin_is_terminal)
+        .into_iter()
+        .chain(crate::config::workspace_dotenv_notice(&config))
+    {
         eprintln!("{warning}");
     }
     let ui = TerminalUi::new_with_input_queue(&config);

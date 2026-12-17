@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- User-wide credentials store: an opt-in `~/.commandagent/credentials.env` (real directory `0700`, regular file `0600`, owner-only, no symlinks) now supplies `OPENAI_API_KEY`, `GEMINI_API_KEY`, `LM_STUDIO_API_TOKEN`, and `openai-compatible` `api_key_env` values across workspaces with process-environment precedence; every non-empty stored value is registered for startup secret scrubbing before workspace `.env` values claim catalog slots, the OS read sandbox (macOS Seatbelt and Linux Landlock) and tool path guard deny the store path, refused or overflowing stores fail closed (CLI refuses startup, GUI withholds projection, `--doctor` fails), `commandagent --doctor` reports the store state, the interactive REPL warns when Gemini still uses the deprecated workspace `.env` fallback, and `scripts/setup.sh` writes keys to the user-wide store instead of repository `.env`. (#1358)
+
 ### Fixed
 
 - Bash path confinement: search-path assignments now have their values checked wherever the assignment word stands, refusing entries that leave the workspace or cannot be proven to stay in it, and auxiliary checks refuse most ways a listed name or `env` can set a search path; workspace-relative entries remain allowed and ordinary commands keep their previous decisions. (#1425)

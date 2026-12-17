@@ -479,12 +479,24 @@ fn interactive_secret_input_creates_private_env_and_is_idempotent() {
 
     assert!(first.status.success(), "{first_text}");
     assert!(!first_text.contains(secret), "{first_text}");
-    let env_path = fixture.root.join(".env");
+    let env_path = fixture.home.join(".commandagent/credentials.env");
     let env_text = fs::read_to_string(&env_path).unwrap();
     assert_eq!(env_text, format!("GEMINI_API_KEY={secret}\n"));
+    assert!(
+        !fixture.root.join(".env").exists(),
+        "setup.sh must not write repository .env"
+    );
     assert_eq!(
         fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+    assert_eq!(
+        fs::metadata(fixture.home.join(".commandagent"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
     );
 
     let second = fixture.run(&[], "n\nn\nn\nn\n");
