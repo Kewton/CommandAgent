@@ -140,6 +140,13 @@ pub struct Cli {
     pub preset: Option<String>,
     #[arg(
         long,
+        conflicts_with = "preset",
+        help_heading = "Planning and Verification",
+        help = "Ignore `default_preset` and the preset it names for this invocation. Conflicts with `--preset`."
+    )]
+    pub no_preset: bool,
+    #[arg(
+        long,
         value_name = "ID@VERSION",
         help_heading = "Planning and Verification",
         help = "Activate an exact-version pack. A conflicting preset pack is rejected before the run."

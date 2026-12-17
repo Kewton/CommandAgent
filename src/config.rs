@@ -14,6 +14,7 @@ use crate::planner::profile::{ProfileInference, infer_profile, resolve_profile_r
 
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
+pub(crate) mod default_preset;
 mod env_deferral;
 mod num_predict;
 pub mod openrouter_routing;
@@ -23,13 +24,15 @@ pub(crate) mod stream_timeouts;
 mod toml_comment;
 mod top_level_keys;
 mod validation;
+#[cfg(target_os = "macos")]
+pub(crate) use default_preset::preset_api_key_env;
+pub(crate) use default_preset::{config_paths, selected_preset_pack};
 pub use preset_keys::{
     DEFAULT_RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT, SUPPORTED_PRESET_KEYS, StepWallClockCap,
     install_recoverable_tool_error_repeat_limit, recoverable_tool_error_repeat_limit,
 };
 use resolution::{
-    ProviderResolution, load_named_preset, merge_preset, preset_missing_keys, resolve_named_preset,
-    resolve_providers,
+    ProviderResolution, merge_preset, preset_missing_keys, resolve_named_preset, resolve_providers,
 };
 pub use top_level_keys::SUPPORTED_TOP_LEVEL_KEYS;
 
@@ -660,7 +663,8 @@ impl Config {
         toml_comment::validate_config_files(&workspace_root)?;
         validation::validate_config_files(&workspace_root)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
-        let preset = load_named_preset(&workspace_root, cli.preset.as_deref())?;
+        let preset = default_preset::load(&workspace_root, cli.preset.as_deref(), cli.no_preset)?;
+        let default_preset_active = cli.preset.is_none() && !cli.no_preset && preset.is_some();
         let extension_root =
             resolve_extension_root(&workspace_root, cli.extension_root.as_deref())?;
         if let Some(extension_root) = extension_root.as_deref() {
@@ -683,7 +687,8 @@ impl Config {
             classifier_provider,
             classifier_model,
             openai_compatible,
-        } = resolve_providers(&cli, &preset, &provider_options)?;
+        } = resolve_providers(&cli, &preset, &provider_options)
+            .map_err(|error| default_preset::add_hint(error, default_preset_active))?;
         let secret_sources = build_secret_sources(&workspace_root, openai_compatible.as_ref());
         match secret_sources {
             Ok(sources) => {
@@ -1150,19 +1155,6 @@ fn legacy_config_file_value<T>(
     None
 }
 
-pub(crate) fn config_paths(root: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![
-        root.join(".commandagent").join("config.toml"),
-        root.join(".anvil").join("config.toml"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        paths.push(home.join(".commandagent").join("config.toml"));
-        paths.push(home.join(".anvil").join("config.toml"));
-    }
-    paths
-}
-
 pub(crate) fn inspect_config_files(root: &Path, preset_name: Option<&str>) -> ConfigInspection {
     let preset_name = preset_name.map(str::trim).filter(|name| !name.is_empty());
     let mut merged = PresetConfig::default();
@@ -1315,6 +1307,7 @@ fn parse_top_level_key(path: &Path, line_no: usize, key: &str, value: &str) -> a
     }
     match key {
         "extension_root" => parse_string_value(path, line_no, key, value).map(drop),
+        "default_preset" => parse_string_value(path, line_no, key, value).map(drop),
         "narration" => parse_narration_value(path, line_no, key, value).map(drop),
         "footer" => parse_footer_value(path, line_no, key, value).map(drop),
         "stream" => parse_stream_value(path, line_no, key, value).map(drop),
@@ -1329,13 +1322,6 @@ fn config_file_source(path: &Path) -> String {
         "config:{}",
         path.file_name().unwrap_or_default().to_string_lossy()
     )
-}
-
-pub(crate) fn selected_preset_pack(
-    root: &Path,
-    name: Option<&str>,
-) -> anyhow::Result<Option<String>> {
-    Ok(load_named_preset(root, name)?.and_then(|preset| preset.pack.map(|value| value.value)))
 }
 
 pub(crate) fn preset_names(root: &Path) -> Vec<String> {
@@ -1488,7 +1474,7 @@ pub(crate) fn normalize_openai_compatible_base_url(value: &str) -> anyhow::Resul
     Ok(normalized.to_string())
 }
 
-fn validate_api_key_env_name(value: &str) -> anyhow::Result<String> {
+pub(crate) fn validate_api_key_env_name(value: &str) -> anyhow::Result<String> {
     let value = value.trim();
     let mut characters = value.chars();
     let valid_start = characters
@@ -1778,13 +1764,6 @@ fn required_goal(goal: Option<String>, action: &str) -> anyhow::Result<String> {
 
 pub fn default_state_dir() -> PathBuf {
     crate::runtime_paths::default_state_dir()
-}
-
-/// The key name the selected preset chooses, by the loader a run uses, if it is one a run takes.
-#[cfg(target_os = "macos")]
-pub(crate) fn preset_api_key_env(root: &Path, preset: Option<&str>) -> Option<String> {
-    let name = load_named_preset(root, preset).ok()??.api_key_env?.value;
-    validate_api_key_env_name(&name).ok()
 }
 
 /// Build the run's secret sources: every non-empty built-in provider key, the

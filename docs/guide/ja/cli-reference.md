@@ -22,7 +22,7 @@
 [排他関係と組み合わせ](#排他関係と組み合わせ)を参照してください。
 
 Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリケーション固有の
-69 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
+70 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
 公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
 [構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
 `step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
@@ -37,6 +37,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--yes` | なし | オフ | 全ツールを許可し、再開確認を省略します。認識された Bash 書き込みは引き続き workspace 内に制限されます。使用中ポートの所有プロセスを自動終了することはありません。信頼できるワークスペースでのみ使ってください。 | [使用中ポート](troubleshooting.md#preflight-port-n-is-busy) |
 | `--allow` | `<read\|write\|bash:verify>` | 従来の read 許可と変更ごとの承認 | 選択したツールクラスだけを許可します。read、write、bash:verify は反復指定またはカンマ区切りにできます。選択した変更は自動承認され、省略したクラスは拒否されます。 | [セキュリティモデル](../../../SECURITY.md) |
 | `--preset` | `<PRESET>` | なし | 設定ファイルから組み立てた名前付き `[preset.<name>]` を選びます。 | [Preset](configuration.md#preset) |
+| `--no-preset` | なし | オフ | この呼び出しでは `default_preset` とそれが指す preset を無視します。`--preset` と排他です。 | [Preset](configuration.md#preset) |
 | `--pack` | `<ID@VERSION>` | preset の `pack`、その後なし | exact version の pack を有効化します。preset と矛盾する pack は run 前に拒否します。 | [Pack 選択](configuration.md#pack-選択) |
 | `--pack-hash` | `<SHA256>` | 検証済み `pack.sha256` | 選択 pack の exact-byte hash を固定します。`--pack` が必要です。 | [Pack 選択](configuration.md#pack-選択) |
 | `--extension-root` | `<DIR>` | トップレベル `extension_root`、その後なし | ローカル pack と `profiles/<id>/manifest.toml` の draft profile を読み込みます。外部 profile は draft に強制され exact-byte hash で固定されます。 | [Pack 選択](configuration.md#pack-選択) |
@@ -195,6 +196,10 @@ preset の `model` を案内します。詳細は
 ### 排他関係と組み合わせ
 
 - `--footer` と `--no-footer` は Clap レベルで排他であり、同時に使えません。
+- `--preset` と `--no-preset` は Clap レベルで排他です。`--preset` を省略したときは、
+  探索した設定ファイルのトップレベル `default_preset` が preset を選びます。`--no-preset` は
+  この呼び出しでそれを無効にします。preset の pack と矛盾する明示 `--pack` や、CLI の
+  上書きで生じた役割の衝突では、エラーが `--no-preset` を案内します。
 - `--allow` は `read`、`write`、`bash:verify` を反復またはカンマ区切りで受け付けます。
   指定した場合、省略したツールクラスは拒否されます。`--yes` は後方互換の全ツール許可です。
 - `--yes` と `--allow` は、workspace の資格情報ファイル（`.env`、`.envrc`、`.npmrc`、

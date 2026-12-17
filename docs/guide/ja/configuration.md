@@ -33,6 +33,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `profile` | CLI > preset > ゴール／ワークスペース推論 > `generic` |
 | `pack` | CLI `--pack` > 選択 preset。明示値が矛盾すると失敗 |
 | `extension_root` | CLI `--extension-root` > トップレベルキー > repository のみ探索 |
+| `default_preset` | `--no-preset` > `--preset` > 設定ファイル探索パスで最初に見つかったトップレベル `default_preset` > なし |
 | `ollama_host`、`think`、`lm_studio_host`、`max_iterations`、`chat_retries`、`style`、`state_dir`、その他の CLI 専用フィールド | CLI 値または CLI 宣言／組み込み既定値。設定ファイルでは受け付けない |
 
 timeout の既定値は、executor、planner、classifier のいずれかが Ollama または LM Studio なら `600` 秒、
@@ -87,7 +88,8 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 
 ## Preset
 
-`--preset <name>` で preset を選択します。preset セクションでは、現在の 28 キーすべてを
+`--preset <name>` で preset を選択します。`--preset` を省略したときは、トップレベルの
+`default_preset` が preset を選びます。preset セクションでは、現在の 28 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -277,11 +279,12 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 
 ## トップレベルキー
 
-`config.toml` のトップレベルで有効なキーは次の 11 個だけです。
+`config.toml` のトップレベルで有効なキーは次の 12 個だけです。
 
 | キー | 受け付ける値 | 対応する CLI 上書き |
 | --- | --- | --- |
 | `extension_root` | ディレクトリパス文字列 | `--extension-root` |
+| `default_preset` | preset 名文字列 | `--preset`、`--no-preset` |
 | `narration` | `"normal"` または `"quiet"` | `--quiet` が `quiet` を強制 |
 | `footer` | `"on"` または `"off"` | `--footer`、`--no-footer` |
 | `stream` | `"on"` または `"off"` | `--stream` |
@@ -292,6 +295,14 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 | `request_pattern_endpoint` | userinfo を含まない `http` または `https` の URL（既定 `https://api.typesafe.ai/v1/systemone`） | なし |
 | `request_pattern_model` | 空白を含まない印字可能な ASCII、64 文字以内（既定 `jev-latest`） | なし |
 | `request_pattern_timeout_secs` | `1` から `60` の整数（既定 `3`） | なし |
+
+設定ファイルの探索パスで最初に見つかったトップレベル `default_preset = "<name>"` は、
+`--preset` を省略したとき `[preset.<name>]` を選択します（workspace のファイルが `$HOME` より優先）。
+明示した `--preset` が上書きし、`--no-preset` はその呼び出しで `default_preset` を完全に無効にします
+（`--preset` とは Clap レベルの排他）。存在しない preset を指す `default_preset` は起動時に失敗し、
+`--doctor` で `✗` を報告します。組み込み既定値へ黙って戻ることはありません。有効な
+`default_preset` に対して CLI の上書きが役割または preset pack の衝突を起こしたときは、
+エラーが `--no-preset` を案内します。
 
 明示的な `stream = "on"`（`--stream on`、preset、またはこのキー）は、
 `openai-compatible` プロバイダの `chat_completions` 輸送もサーバー送信イベントの

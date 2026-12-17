@@ -207,11 +207,19 @@ pub fn diagnose_cli_with_provider_options(
         .as_ref()
         .ok()
         .map(|config| crate::cli_pack::resolve_for_doctor(cli, config));
+    let effective_preset_name = crate::config::default_preset::resolve_effective_preset_name(
+        &root,
+        cli.preset.as_deref(),
+        cli.no_preset,
+    )
+    .ok()
+    .flatten()
+    .or_else(|| cli.preset.clone());
     Ok(collect_report(
         &root,
         resolved.as_ref().ok(),
         resolution_error.as_deref(),
-        cli.preset.as_deref(),
+        effective_preset_name.as_deref(),
         &fallback_state_dir,
         pack,
     ))
