@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 
-use super::{PresetConfig, parse_string_value, strip_toml_comment};
+use super::{PresetConfig, strip_toml_comment};
 
 pub(crate) fn config_paths(root: &Path) -> Vec<PathBuf> {
     config_paths_with_home(root, home_dir().as_deref())
@@ -61,7 +61,15 @@ fn top_level_default_preset(path: &Path) -> anyhow::Result<Option<String>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
     };
+    if let Err(error) = text.parse::<toml::Table>() {
+        bail!(
+            "{}",
+            super::validation::invalid_toml_location(path, &text, &error)
+        );
+    }
     for (index, raw_line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        super::toml_comment::reject_uninterpretable(path, line_no, raw_line)?;
         let line = strip_toml_comment(raw_line).trim();
         if line.starts_with('[') {
             break;
@@ -72,11 +80,48 @@ fn top_level_default_preset(path: &Path) -> anyhow::Result<Option<String>> {
         if key.trim() != "default_preset" {
             continue;
         }
-        let value = parse_string_value(path, index + 1, "default_preset", value.trim())?;
-        let value = value.trim();
-        return Ok((!value.is_empty()).then_some(value.to_string()));
+        let name = parse_default_preset_value(path, line_no, "default_preset", value.trim())?;
+        return Ok(Some(name));
     }
     Ok(None)
+}
+
+pub(super) fn parse_default_preset_value(
+    path: &Path,
+    line_no: usize,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<String> {
+    if value.starts_with("\"\"\"") || value.starts_with("'''") {
+        bail!(
+            "{}:{} {key} expects a quoted single-line string",
+            path.display(),
+            line_no
+        );
+    }
+    let Some(raw) = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        bail!(
+            "{}:{} {key} expects a quoted string",
+            path.display(),
+            line_no
+        );
+    };
+    let raw = raw.replace("\\\"", "\"").replace("\\\\", "\\");
+    if raw.contains('$') {
+        bail!(
+            "{}:{} {key} expects a literal preset name without variable expansion",
+            path.display(),
+            line_no
+        );
+    }
+    let name = raw.trim();
+    if name.is_empty() {
+        bail!("{}:{} {key} must not be empty", path.display(), line_no);
+    }
+    Ok(name.to_string())
 }
 
 pub(super) fn load(
@@ -125,7 +170,8 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        config_paths_with_home, resolve_effective_preset_name_with_home, selected_preset_pack,
+        config_paths_with_home, parse_default_preset_value,
+        resolve_effective_preset_name_with_home, selected_preset_pack, top_level_default_preset,
     };
     use crate::cli::Cli;
     use crate::config::{Config, Provider};
@@ -514,5 +560,115 @@ api_key_env = "ISSUE1355_DEFAULT_PRESET_KEY"
             Some("ISSUE1355_DEFAULT_PRESET_KEY".to_string())
         );
         assert_eq!(super::preset_api_key_env(dir.path(), None, true), None);
+    }
+
+    #[test]
+    fn default_preset_rejects_env_reference_without_echoing_value() {
+        let error = parse_default_preset_value(
+            Path::new("config.toml"),
+            3,
+            "default_preset",
+            "\"${ISSUE1355_DOCTOR_SECRET}\"",
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("config.toml:3 default_preset"),
+            "{message}"
+        );
+        assert!(message.contains("literal preset name"), "{message}");
+        assert!(!message.contains("ISSUE1355_DOCTOR_SECRET"), "{message}");
+        assert!(!message.contains("${"), "{message}");
+    }
+
+    #[test]
+    fn top_level_default_preset_rejects_multiline_strings_and_invalid_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        std::fs::write(
+            &path,
+            "narration = \"\"\"\ndefault_preset = \"injected\"\n\"\"\"\n",
+        )
+        .unwrap();
+        let error = top_level_default_preset(&path).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(!message.contains("injected"), "{message}");
+
+        std::fs::write(&path, "default_preset = \"\"\"\nlocal\n\"\"\"\n").unwrap();
+        let error = top_level_default_preset(&path).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("multi-line"), "{message}");
+        assert!(!message.contains("local"), "{message}");
+
+        std::fs::write(&path, "default_preset = \"ok\"\n[unclosed\n").unwrap();
+        let error = top_level_default_preset(&path).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid TOML syntax"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn empty_default_preset_errors_instead_of_falling_back_to_home() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        write_named_config(
+            &home.path().join(".commandagent/config.toml"),
+            "default_preset = \"home-preset\"\n",
+        );
+        for value in ["\"\"", "\"   \""] {
+            write_config(workspace.path(), &format!("default_preset = {value}\n"));
+            let error = resolve_effective_preset_name_with_home(
+                workspace.path(),
+                None,
+                false,
+                Some(home.path()),
+            )
+            .expect_err("an empty default_preset must not fall through to HOME");
+            let message = format!("{error:#}");
+            assert!(message.contains("must not be empty"), "{message}");
+            assert!(!message.contains("home-preset"), "{message}");
+        }
+    }
+
+    #[test]
+    fn pack_conflict_hints_no_preset_only_for_default_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(
+            dir.path(),
+            "default_preset = \"withpack\"\n\n[preset.withpack]\npack = \"data-assist@1.0.0\"\n",
+        );
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let from_default = Cli::parse_from(["commandagent", "--cwd", &cwd, "--pack", "acme@1.0.0"]);
+        let config = Config::from_cli(from_default.clone()).unwrap();
+        let error = crate::cli_pack::resolve(&from_default, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("contradicts preset pack `data-assist@1.0.0`"),
+            "{error}"
+        );
+        assert!(error.contains("--no-preset"), "{error}");
+
+        let explicit = Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--preset",
+            "withpack",
+            "--pack",
+            "acme@1.0.0",
+        ]);
+        let config = Config::from_cli(explicit.clone()).unwrap();
+        let error = crate::cli_pack::resolve(&explicit, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("contradicts preset pack `data-assist@1.0.0`"),
+            "{error}"
+        );
+        assert!(!error.contains("--no-preset"), "{error}");
     }
 }

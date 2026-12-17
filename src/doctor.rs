@@ -207,19 +207,26 @@ pub fn diagnose_cli_with_provider_options(
         .as_ref()
         .ok()
         .map(|config| crate::cli_pack::resolve_for_doctor(cli, config));
-    let effective_preset_name = crate::config::default_preset::resolve_effective_preset_name(
-        &root,
-        cli.preset.as_deref(),
-        cli.no_preset,
-    )
-    .ok()
-    .flatten()
-    .or_else(|| cli.preset.clone());
+    let (effective_preset_name, preset_error) =
+        match crate::config::default_preset::resolve_effective_preset_name(
+            &root,
+            cli.preset.as_deref(),
+            cli.no_preset,
+        ) {
+            Ok(name) => (name, None),
+            Err(error) => (
+                None,
+                Some(crate::sensitive_data::scrub_everything(&format!(
+                    "{error:#}"
+                ))),
+            ),
+        };
     Ok(collect_report(
         &root,
         resolved.as_ref().ok(),
         resolution_error.as_deref(),
         effective_preset_name.as_deref(),
+        preset_error.as_deref(),
         &fallback_state_dir,
         pack,
     ))
@@ -232,6 +239,7 @@ pub fn diagnose(config: &Config) -> DoctorReport {
         Some(config),
         None,
         preset.as_deref(),
+        None,
         &config.state_dir,
         Some(Ok(None)),
     )
@@ -242,6 +250,7 @@ fn collect_report(
     resolved: Option<&Config>,
     resolution_error: Option<&str>,
     preset_name: Option<&str>,
+    preset_error: Option<&str>,
     fallback_state_dir: &Path,
     pack: Option<Result<Option<crate::cli_pack::ResolvedPack>, String>>,
 ) -> DoctorReport {
@@ -258,7 +267,13 @@ fn collect_report(
             json!({ "error": resolution_error.unwrap_or("unknown") }),
         )),
     }
-    add_config_file_checks(&mut checks, root, preset_name, resolution_error.is_some());
+    add_config_file_checks(
+        &mut checks,
+        root,
+        preset_name,
+        preset_error,
+        resolution_error.is_some(),
+    );
     checks.push(pack_selection_check(pack));
     checks.push(extension_profiles_check());
     if let Some(config) = resolved {
@@ -319,6 +334,16 @@ fn scrub_checks(checks: &mut [DoctorCheck], root: &Path, resolved: Option<&Confi
         if let Some(context) = &context {
             context.scrub_value_lenient(&mut check.details);
         }
+        scrub_detail_strings(&mut check.details);
+    }
+}
+
+fn scrub_detail_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = crate::sensitive_data::scrub_everything(text),
+        Value::Array(items) => items.iter_mut().for_each(scrub_detail_strings),
+        Value::Object(map) => map.values_mut().for_each(scrub_detail_strings),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -707,6 +732,7 @@ fn add_config_file_checks(
     checks: &mut Vec<DoctorCheck>,
     root: &Path,
     preset_name: Option<&str>,
+    preset_error: Option<&str>,
     resolution_failed: bool,
 ) {
     let inspection = crate::config::inspect_config_files(root, preset_name);
@@ -751,6 +777,20 @@ fn add_config_file_checks(
                 json!({ "path": path, "exists": file.exists, "parseable": file.exists }),
             ));
         }
+    }
+    if let Some(error) = preset_error {
+        checks.push(DoctorCheck::new(
+            "config.preset",
+            "configuration",
+            "Preset",
+            CheckStatus::Fail,
+            format!("default_preset could not be resolved: {error}"),
+            Some(
+                "set default_preset to a literal existing preset name or remove it, then rerun --doctor"
+                    .to_string(),
+            ),
+            json!({ "error": error }),
+        ));
     }
     if let Some(preset) = inspection.preset {
         let missing_keys = preset.missing_keys.join(", ");
@@ -1820,6 +1860,37 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn scrub_checks_scrubs_detail_strings_without_a_scope() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        crate::sensitive_data::config_staging::begin();
+        let secret = "issue1355-doctor-detail-secret-98765";
+        crate::sensitive_data::config_staging::register_credential(
+            "ISSUE1355_DOCTOR_SECRET",
+            secret,
+        )
+        .unwrap();
+        let mut checks = vec![DoctorCheck::new(
+            "test.details",
+            "test",
+            "Test",
+            CheckStatus::Fail,
+            "message",
+            None,
+            json!({ "name": secret, "nested": [secret], "count": 1 }),
+        )];
+        let root = tempfile::tempdir().unwrap();
+        scrub_checks(&mut checks, root.path(), None);
+        let _ = crate::sensitive_data::config_staging::take();
+        crate::sensitive_data::reset_scopes_for_tests();
+
+        let details = &checks[0].details;
+        let text = serde_json::to_string(details).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert_eq!(details["count"], serde_json::json!(1));
+    }
 
     #[test]
     fn aggregate_status_and_human_rendering_use_symbols_and_failure_remediation() {

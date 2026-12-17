@@ -302,7 +302,9 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 （`--preset` とは Clap レベルの排他）。存在しない preset を指す `default_preset` は起動時に失敗し、
 `--doctor` で `✗` を報告します。組み込み既定値へ黙って戻ることはありません。有効な
 `default_preset` に対して CLI の上書きが役割または preset pack の衝突を起こしたときは、
-エラーが `--no-preset` を案内します。
+エラーが `--no-preset` を案内します。値はリテラルの preset 名だけを受け付けます。
+`${ENV}` 参照は展開せず、`$` を含む値は値を表示せずに拒否します。空または空白だけの値は
+`$HOME` へ進まずエラーします。
 
 明示的な `stream = "on"`（`--stream on`、preset、またはこのキー）は、
 `openai-compatible` プロバイダの `chat_completions` 輸送もサーバー送信イベントの

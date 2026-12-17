@@ -295,7 +295,10 @@ Clap-level conflict with `--preset`). A `default_preset` naming a preset that
 does not exist fails at startup and reports `✗` in `--doctor`; it never falls
 back to the built-in defaults. When a CLI override against an active
 `default_preset` hits a role or preset-pack conflict, the error hints at
-`--no-preset`.
+`--no-preset`. The value is a literal preset name only: `${ENV}` references are
+not expanded, a value containing `$` is rejected without echoing the value, and
+an empty or whitespace-only value is an error instead of falling through to
+`$HOME`.
 
 An explicit `stream = "on"` (from `--stream on`, a preset, or this key) also
 carries the `openai-compatible` provider's `chat_completions` transport as a

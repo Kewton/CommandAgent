@@ -67,7 +67,7 @@
         "files_exist": [],
         "files_absent": []
       },
-      "note": "Old expectation: COUNT=68. Fixed: #1013 added --operator-check, so --help has 70 application flags; docs/guide/ja/cli-reference.md:25 and docs/guide/en/cli-reference.md:26 claim 70 flags, pinned by tests/doc_drift.rs public_cli_flags_match_bilingual_references_and_advertised_counts."
+      "note": "Old expectation: COUNT=68. Fixed: #1013 added --operator-check and #1355 added --no-preset, so --help has 70 application flags; docs/guide/ja/cli-reference.md:25 and docs/guide/en/cli-reference.md:26 claim 70 flags, pinned by tests/doc_drift.rs public_cli_flags_match_bilingual_references_and_advertised_counts."
     },
     {
       "id": "BB-DOCS-002",

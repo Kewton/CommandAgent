@@ -1307,7 +1307,9 @@ fn parse_top_level_key(path: &Path, line_no: usize, key: &str, value: &str) -> a
     }
     match key {
         "extension_root" => parse_string_value(path, line_no, key, value).map(drop),
-        "default_preset" => parse_string_value(path, line_no, key, value).map(drop),
+        "default_preset" => {
+            default_preset::parse_default_preset_value(path, line_no, key, value).map(drop)
+        }
         "narration" => parse_narration_value(path, line_no, key, value).map(drop),
         "footer" => parse_footer_value(path, line_no, key, value).map(drop),
         "stream" => parse_stream_value(path, line_no, key, value).map(drop),
