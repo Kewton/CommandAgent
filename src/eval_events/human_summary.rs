@@ -15,6 +15,73 @@ pub(super) fn render(events_path: &Path, machine_body: &str) -> String {
     )
 }
 
+/// Issue #1079 rule 3, the last check: when a registered value (as it is, or
+/// with its white space folded) still stands in the rendered document, the
+/// whole document is masked down to its headings and labels.
+pub(super) fn final_net(events_path: &Path, document: String) -> String {
+    let Some(context) = crate::sensitive_data::active_for(Some(events_path)) else {
+        return document;
+    };
+    if !crate::sensitive_data::report_still_holds(&context, &document) {
+        return document;
+    }
+    let language = SummaryLanguage::from_process_locale();
+    let marker = crate::sensitive_data::safe_masking_marker(&context, |marker| {
+        vec![masked_document(language, marker)]
+    });
+    masked_document(language, &marker)
+}
+
+/// The document masked as a whole: the build label, the headings and the
+/// labels stay; every value is `marker`.
+pub(super) fn masked_document(language: SummaryLanguage, marker: &str) -> String {
+    let mut lines = vec![
+        format!("Build: {marker}"),
+        format!("# {}", language.heading()),
+        String::new(),
+    ];
+    for label in [
+        language.result_label(),
+        language.assurance_label(),
+        language.gate_label(),
+        language.stop_reason_label(),
+        language.next_action_label(),
+        language.changed_files_label(),
+        language.verification_label(),
+        language.exit_code_label(),
+    ] {
+        lines.push(format!("- {label}: {marker}"));
+    }
+    lines.extend([
+        String::new(),
+        format!("## {}", language.changed_files_label()),
+        String::new(),
+        format!("- {marker}"),
+        String::new(),
+        format!("## {}", language.verification_commands_heading()),
+        String::new(),
+        format!("- {marker}"),
+        String::new(),
+        MACHINE_DETAILS_HEADING.to_string(),
+        String::new(),
+        marker.to_string(),
+    ]);
+    lines.join("\n")
+}
+
+/// Rule 4: the fixed pieces of [`masked_document`] in every language, with the
+/// line breaks around them, and the separator `append_run_summary` writes.
+pub(super) fn masked_pieces() -> Vec<String> {
+    const CUT: &str = "\u{0}";
+    let mut pieces = Vec::new();
+    for language in [SummaryLanguage::English, SummaryLanguage::Japanese] {
+        let document = format!("{CUT}\n{}\n{CUT}", masked_document(language, CUT));
+        pieces.extend(document.split(CUT).map(str::to_string));
+    }
+    pieces.push("\n---\n\n".to_string());
+    pieces
+}
+
 pub(super) fn machine_body(document: &str) -> String {
     if let Some((_, body)) = document.split_once(&format!("{MACHINE_DETAILS_HEADING}\n\n")) {
         return body.trim().to_string();

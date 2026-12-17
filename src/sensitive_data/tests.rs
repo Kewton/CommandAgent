@@ -320,7 +320,7 @@ fn marker_avoids_registered_values_and_stays_idempotent() {
     );
 
     let mut exact = SecretCatalog::new();
-    exact.register(REDACTED);
+    exact.register_unfiltered_for_test(REDACTED);
     assert!(
         !exact.is_empty(),
         "a value equal to the marker is registered"
@@ -536,7 +536,7 @@ fn marker_terminal_fallback_contains_no_registered_value() {
     let ascii: String = (1u8..=127).map(char::from).collect();
     let mut fallback = SecretCatalog::new();
     for value in ["<redacted>", "[redacted]", "[hidden]", "«hidden»", &ascii] {
-        fallback.register(value);
+        fallback.register_unfiltered_for_test(value);
     }
     // Every listed candidate contains a registered value, so the terminal
     // fallback is chosen; it is still collision-free.

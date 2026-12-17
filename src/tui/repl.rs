@@ -1295,11 +1295,92 @@ fn present_and_record_terminal(
     // Only the *value* is masked; the fixed label `Sheet path: ` is joined
     // afterwards, so registering that label cannot rewrite the record's
     // structure (Issue #1057 r4).
-    let body = crate::sensitive_data::scrub_everything(&rendered);
-    let masked_path = crate::sensitive_data::scrub_everything(&sheet_path.display().to_string());
-    let body = format!("{body}\n\nSheet path: {masked_path}");
+    //
+    // Issue #1079: both are masked with the report catalog (the registered
+    // values and their pieces), and when a registered value still stands in
+    // the entry or in the display, both are masked down to the heading and
+    // the label.
+    //
+    // The last check reads the text as `transcript::append` writes it (the
+    // `## Gate` heading, and the end of the previous entry), not only the body.
+    let context = crate::sensitive_data::active_for(config.eval_events_path.as_deref())
+        .or_else(|| crate::sensitive_data::active_for(Some(&config.workspace_root)));
+    let report = context.as_ref().map(crate::sensitive_data::report_context);
+    let scrub = |text: &str| {
+        let staged = crate::sensitive_data::config_staging_scrub(text);
+        match &report {
+            Some(report) => report.scrub_text(&staged),
+            None => staged,
+        }
+    };
+    let masked_path = scrub(&sheet_path.display().to_string());
+    let mut body = format!("{}\n\nSheet path: {masked_path}", scrub(&rendered));
+    let mut display = scrub(&rendered);
+    if let Some(context) = &context {
+        let tail = transcript_tail(&config.state_dir, context);
+        let written = |body: &str, display: &str| {
+            let entry = format!("\n## {gate}\n\n{body}\n");
+            let mut texts = vec![entry.clone(), display.to_string()];
+            if !crate::sensitive_data::report_still_holds(context, &tail) {
+                texts.push(format!("{tail}{entry}"));
+            }
+            texts
+        };
+        let held = written(&body, &display)
+            .iter()
+            .any(|text| crate::sensitive_data::report_still_holds(context, text));
+        if held {
+            let full = terminal.full;
+            let marker = crate::sensitive_data::safe_masking_marker(context, |marker| {
+                written(
+                    &crate::eval_events::masked_gate_transcript(full, marker),
+                    &crate::eval_events::masked_gate_display(full, marker),
+                )
+            });
+            body = crate::eval_events::masked_gate_transcript(full, &marker);
+            display = crate::eval_events::masked_gate_display(full, &marker);
+        }
+    }
     crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)?;
-    Ok(rendered)
+    Ok(display)
+}
+
+/// Present and record a Gate 3/Gate 4 terminal through the same path the REPL
+/// takes after a confirmed dispatch. Exposed for the Issue #1079 regression
+/// tests.
+#[doc(hidden)]
+pub fn present_and_record_terminal_for_test(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    terminal: &crate::tui::boundary_shell::acceptance::TerminalPresentation,
+    pack_context: &pack_selection::ReplPackContext,
+    sheet_path: &std::path::Path,
+) -> anyhow::Result<String> {
+    present_and_record_terminal(config, identity, terminal, pack_context, sheet_path)
+}
+
+/// The end of the saved transcript, as long as the longest registered value,
+/// so a value that spans the previous entry and this one is seen.
+fn transcript_tail(
+    state_dir: &std::path::Path,
+    context: &crate::sensitive_data::RedactionContext,
+) -> String {
+    let longest = context
+        .catalog()
+        .values()
+        .iter()
+        .map(|value| value.chars().count())
+        .max()
+        .unwrap_or(0);
+    let saved =
+        std::fs::read_to_string(state_dir.join("boundary-transcript.md")).unwrap_or_default();
+    let skip = saved.chars().count().saturating_sub(longest);
+    saved.chars().skip(skip).collect()
+}
+
+/// The staged config scrub, then the report catalog of the run's scope.
+fn report_scrub_everything(text: &str) -> String {
+    crate::sensitive_data::scrub_report_active(&crate::sensitive_data::config_staging_scrub(text))
 }
 
 /// The terminal transcript for a confirmed run whose pack no longer
@@ -1319,7 +1400,7 @@ fn render_terminal_after_pack_change(
     };
     // Mask with the run's registered scope before display, as a startup refusal
     // does; never quote the pack's bytes.
-    let reason = crate::sensitive_data::scrub_everything(&format!("{error:#}"));
+    let reason = report_scrub_everything(&format!("{error:#}"));
     let card_hash = identity
         .card_hash()
         .unwrap_or_else(|_| "<unavailable>".to_string());
@@ -3843,7 +3924,15 @@ mod tests {
 
         reset_scopes_for_tests();
         let mut catalog = SecretCatalog::new();
-        catalog.register_credential("SYNTHETIC_KEY", LABEL).unwrap();
+        assert!(matches!(
+            catalog.register_credential("SYNTHETIC_KEY", LABEL),
+            Err(crate::sensitive_data::RegistrationRefusal::Reserved {
+                kind: crate::sensitive_data::ReservedKind::FixedIdentifier,
+                ..
+            })
+        ));
+        catalog.register(LABEL);
+        assert!(catalog.is_empty());
         let _scope = install_scope(catalog, Some(&workspace), None);
 
         let normal =
