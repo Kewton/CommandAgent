@@ -549,6 +549,71 @@ workspace credentials) at the kernel; the remaining forms are tracked by #502.
 Keep real secrets outside the agent workspace and edit the template files
 instead.
 
+## Documented Limits Carried Over from #697
+
+These limits were accepted in the #697 review and are recorded here beside the
+rest of the security model.
+
+- File-descriptor exhaustion hides a downgrade event. When the process has no
+  file descriptor left to open the events file, the downgrade
+  `bash_sandbox_status` event cannot be recorded and the writer reports only a
+  warning. The downgrade and the `required` refusal still take effect; a missing
+  event is not treated as success.
+- macOS has no after-startup downgrade path. The startup probe decides whether
+  Seatbelt is available. After the run starts, a `sandbox-exec` failure is not
+  retried without isolation in `auto` mode (the Linux per-command ruleset
+  failure path has a downgrade; macOS does not); the command fails instead.
+- Linux rebuilds the read-allow list for each command. If the home's entries
+  change during the run so the expansion exceeds the 4096-rule limit, the
+  command runs with the whole home closed (stricter than the run-start record),
+  and no new `bash_sandbox_status` event is emitted to correct the earlier
+  reason.
+- The lexical working-directory guard treats any word naming `CDPATH` as a
+  variable reference, even when it is only an argument to a display command,
+  and marks working-directory resolution undecidable regardless of whether the
+  command contains a working-directory change. With that mark, relative write
+  targets and relative read candidates that carry a directory separator are
+  refused; the `/`-less relative-word check is the part that additionally
+  requires a working-directory change or glob destination. The spawned shell
+  removes `CDPATH` from its environment, but the lexical guard keeps this
+  conservative behaviour.
+- Provider HTTP connections are not reused. Every provider call runs on a fresh
+  Tokio runtime (`HttpCall::new`). The OpenAI, Gemini, Ollama, and LM Studio
+  (openai-compatible) clients are built once and reused through `boxed_clone`,
+  but each is built with idle connection pooling disabled
+  (`pool_max_idle_per_host(0)`), as is the wallet's no-redirect client.
+  SystemOne builds a fresh client inside each call, and a single-shot review
+  clone replaces its client for that call. A request therefore opens a new TCP
+  connection (and TLS for HTTPS endpoints) instead of reusing a keep-alive
+  connection. Real-provider latency was not measured; revisit if the delay is
+  material.
+- The lexical cargo-credential rule is narrower than the OS read layer. It
+  matches only a literal `.cargo` component immediately followed by
+  `credentials.toml` or `credentials`. A credential reached through an
+  environment-expanded cargo home, an absolute cargo home whose directory is
+  not named `.cargo`, or a bare credential filename read after changing into
+  that cargo home's directory passes the lexical layer. When an OS sandbox
+  backend is applied, the OS read layer still denies the two credential files
+  under the home's `.cargo` and under an absolute `CARGO_HOME` inherited from
+  the parent environment; without an applied backend the lexical layer is the
+  only layer. A workspace `.cargo` is not covered by the Linux OS read layer at
+  all (see the read-confinement section above).
+- Cargo credentials outside those files are not covered. A registry token kept
+  in the registry section of Cargo's `config.toml`, and the output of a
+  configured credential-process helper, are outside the #695 scope and are not
+  part of the cargo credential deny list.
+- Linux expands a cargo directory that contains the denied credential files
+  into per-entry read rules: the home's `.cargo` directory and an absolute
+  `CARGO_HOME` inherited from the parent environment. An entry created directly
+  in either directory after a command's ruleset is built is not readable in
+  that command. A confined child cannot write there, so this safe-side
+  difference matters only when an outside process creates the entry during the
+  command.
+- Cache refusal notes are recomputed. Write grants are fixed at install time,
+  but building the status reason resolves the caches again. If the filesystem
+  changes after install, the reported reason can disagree with the actual grant;
+  this is a reporting limit only.
+
 ## Backlog
 
 - OS sandbox, remaining stage of #502: network and dependency-install isolation.
