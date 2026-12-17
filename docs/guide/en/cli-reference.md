@@ -23,7 +23,7 @@ before parsing finishes or in the resolved configuration after parsing; see
 [Conflicts and combinations](#conflicts-and-combinations).
 
 Clap also generates `-h`/`--help` and `-V`/`--version`. They are not part of the
-69 application flags below. The hidden `--completion-contract-json <PATH>` is an
+70 application flags below. The hidden `--completion-contract-json <PATH>` is an
 internal integration surface and is intentionally not a public user flag. The
 hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
 described in [Configuration](configuration.md#environment-variables); the preset
@@ -40,6 +40,7 @@ public set.
 | `--yes` | none | off | Allow every tool and skip resume confirmation; recognized Bash writes remain workspace-confined. It never auto-kills a busy-port owner. Use only in a trusted workspace. | [Busy ports](troubleshooting.md#preflight-port-n-is-busy) |
 | `--allow` | `<read\|write\|bash:verify>` | legacy read access and per-mutation approval | Allow only the selected tool classes; repeat or comma-separate read, write, and bash:verify. Selected mutations are auto-approved, while omitted classes are blocked. | [Security model](../../../SECURITY.md) |
 | `--preset` | `<PRESET>` | none | Select a named `[preset.<name>]` assembled from configuration files. | [Presets](configuration.md#presets) |
+| `--no-preset` | none | off | Ignore `default_preset` and the preset it names for this invocation. Conflicts with `--preset`. | [Presets](configuration.md#presets) |
 | `--pack` | `<ID@VERSION>` | preset `pack`, then none | Activate an exact-version pack. A conflicting preset pack is rejected before the run. | [Pack selection](configuration.md#pack-selection) |
 | `--pack-hash` | `<SHA256>` | verified `pack.sha256` | Require the selected pack's exact-byte hash. Requires `--pack`. | [Pack selection](configuration.md#pack-selection) |
 | `--extension-root` | `<DIR>` | top-level `extension_root`, then none | Load local packs and `profiles/<id>/manifest.toml` draft profiles. External profiles are forced to draft and pinned by exact-byte hash. | [Pack selection](configuration.md#pack-selection) |
@@ -266,6 +267,11 @@ instead of asking you to pull the tag you never chose. See
 
 - `--footer` and `--no-footer` are a Clap-level conflict and cannot be used
   together.
+- `--preset` and `--no-preset` are a Clap-level conflict. Without `--preset`,
+  a top-level `default_preset` in a searched config file selects the preset;
+  `--no-preset` disables it for this invocation. A conflicting explicit
+  `--pack` against the preset pack and a role conflict reached by CLI
+  overrides hint at `--no-preset`.
 - `--allow` accepts `read`, `write`, and `bash:verify` as repeated or
   comma-separated values. Once supplied, omitted tool classes are blocked;
   `--yes` is the backward-compatible all-tools alias.

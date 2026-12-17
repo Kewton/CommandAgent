@@ -17,6 +17,10 @@ include = [
     "/README.md",
     "/build.rs",
     "/src/**",
+    "/intents/**",
+    "/gui/public/commandagent-gui-contract.json",
+    "/workspace/management/bench/community/synthetic-community/schema/app-spec.schema.yaml",
+    "/workspace/management/bench/community/appspec-schema/positive/computed-chain/app.spec.yaml",
 ]
 
 [workspace]

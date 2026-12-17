@@ -1,0 +1,54 @@
+case_id = "compaction-stage-context"
+source = "Issue #1403: compaction keeps the newest get_stage_context profile-tool reply so the model does not re-fetch it. Every row here states a rule the Rust tests fix; the numbers are illustrative examples, not recorded runs. tests/corpus_regression.rs reads this file only by literal string matching (fixture_contains and fixture_ordered); the behavior itself is owned by tests/compaction_stage_context.rs and the leaf unit tests in src/minimal_loop/compact.rs."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"kind\":\"synthetic\"",
+  "\"source\":\"issue-1403\"",
+  "\"basis\":\"rule\"",
+  "\"numbers\":\"illustrative\"",
+  "\"id\":\"newest-stage-context-kept\"",
+  "\"id\":\"newest-submit-reply-kept\"",
+  "\"id\":\"protected-cap-respected\"",
+  "\"id\":\"fixture-history-compacted\"",
+  "\"id\":\"stage-context-copy-size-fits\"",
+  "\"fixture\":\"fixtures/history.json\"",
+  "\"test_runs_compaction\":true",
+  "\"newest_stage_context_kept\":true",
+  "\"older_stage_context_dropped\":true",
+  "\"newest_submit_reply_kept\":true",
+  "\"older_submit_reply_dropped\":true",
+  "\"protected_cap\":6",
+  "\"protected_count_at_most_cap\":true",
+  "\"protected_stage_context_within_cap\":true",
+  "\"fits_under_cap\":true"
+]
+
+[fixture_ordered]
+fixtures/events.jsonl = [
+  "\"id\":\"newest-stage-context-kept\"",
+  "\"id\":\"newest-submit-reply-kept\"",
+  "\"id\":\"protected-cap-respected\"",
+  "\"id\":\"fixture-history-compacted\"",
+  "\"id\":\"stage-context-copy-size-fits\""
+]
