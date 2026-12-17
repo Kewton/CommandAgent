@@ -195,7 +195,31 @@ printf 'Installed commandagent to %s/commandagent\n' "$prefix"
 case ":${PATH:-}:" in
     *":$prefix:"*) ;;
     *)
-        printf 'Add CommandAgent to PATH, for example:\n'
-        printf '%s\n' "  export PATH=\"$prefix:\$PATH\""
+        shell_name="${SHELL:-}"
+        shell_name="${shell_name##*/}"
+        case "$shell_name" in
+            zsh)
+                # shellcheck disable=SC2088 # printed as guidance, never expanded or opened
+                rc_file="~/.zshrc"
+                path_command="export PATH=\"$prefix:\$PATH\""
+                ;;
+            bash)
+                # shellcheck disable=SC2088 # printed as guidance, never expanded or opened
+                rc_file="~/.bashrc"
+                path_command="export PATH=\"$prefix:\$PATH\""
+                ;;
+            fish)
+                # shellcheck disable=SC2088 # printed as guidance, never expanded or opened
+                rc_file="~/.config/fish/config.fish"
+                path_command="fish_add_path \"$prefix\""
+                ;;
+            *)
+                # shellcheck disable=SC2088 # printed as guidance, never expanded or opened
+                rc_file="~/.profile"
+                path_command="export PATH=\"$prefix:\$PATH\""
+                ;;
+        esac
+        printf 'Add CommandAgent to PATH by appending this line to %s:\n' "$rc_file"
+        printf '  %s\n' "$path_command"
         ;;
 esac
