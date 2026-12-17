@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.18] - 2026-12-17
+
 ### Changed
 
 - Docs and contributor tooling: `SECURITY.md` records the remaining documented limits carried over from #697 (downgrade event availability on file-descriptor exhaustion, macOS after-startup backend failure, Linux mid-run read-allow expansion, conservative `CDPATH` handling, provider keep-alive loss, narrower lexical cargo-credential matching, cargo credentials outside the credential files, Linux cargo-home entries created during a command, and recomputed cache refusal notes), and the PTY test commands use `COMMANDAGENT_PTY_TESTS`. (#1037)
