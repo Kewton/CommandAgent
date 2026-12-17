@@ -2,10 +2,11 @@
 
 Synthetic regression corpus for Issue #1425. It records the Bash path-confinement
 decisions for search-path assignments and for the auxiliary checks and exclusions
-around them: an assignment word whose value can leave the workspace, an `env`
-option that selects a path or parses a string, a listed name on a line with a
-binding or indirect built-in, display and shell-code exclusions, workspace
-values that stay allowed, and the admitted known-limit rows.
+around them: an assignment word whose value can leave the workspace or contains
+a parent-directory component, an `env` option that selects a path or parses a
+string, a listed name on a line with a binding or indirect built-in, display and
+shell-code exclusions, workspace values that stay allowed, and the admitted
+known-limit rows.
 
 The corpus holds no real host path, secret, provider response, or recorded run.
 `fixtures/cases.jsonl` names each input with its expected public guard decision

@@ -14,6 +14,8 @@
 //! Display segments (a bare `echo`, `printf`, `grep`, `egrep`, `fgrep`, `rg`)
 //! and the code string of `sh -c` are skipped.
 
+use std::path::{Component, Path};
+
 use super::path_tokens::{Opener, Segment, Word};
 
 const DATA: &[&str] = &["echo", "printf", "grep", "egrep", "fgrep", "rg"];
@@ -241,6 +243,15 @@ fn check_value(
     };
     for entry in entries {
         if entry.is_empty() {
+            continue;
+        }
+        // A parent-directory component is refused regardless of how the path
+        // is spelled or whether canonicalization can resolve it.
+        if Path::new(entry)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            verdict.refuse(entry);
             continue;
         }
         if entry.starts_with('~') || entry.contains(":~") {
@@ -690,24 +701,19 @@ fn check_env_option(
     verdict: &mut SearchPathVerdict,
 ) {
     let text = option.text.as_str();
-    if let Some(rest_of_option) = text.strip_prefix("--path") {
-        match rest_of_option.strip_prefix('=') {
-            Some(value) => {
-                check_value("PATH", Kind::Colon, option, value, &flags.literal, verdict);
-            }
-            None => {
-                if let Some(next) = rest.get(option_index + 1) {
-                    check_value(
-                        "PATH",
-                        Kind::Colon,
-                        next,
-                        &next.text,
-                        &flags.literal,
-                        verdict,
-                    );
-                }
-            }
+    if text == "--path" {
+        if let Some(next) = rest.get(option_index + 1) {
+            check_value(
+                "PATH",
+                Kind::Colon,
+                next,
+                &next.text,
+                &flags.literal,
+                verdict,
+            );
         }
+    } else if let Some(value) = text.strip_prefix("--path=") {
+        check_value("PATH", Kind::Colon, option, value, &flags.literal, verdict);
     } else if text.starts_with("--split") {
         verdict.refuse(text);
     } else if text.starts_with('-') && !text.starts_with("--") {

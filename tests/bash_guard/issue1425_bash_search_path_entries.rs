@@ -767,9 +767,48 @@ fn declarer_case_folding_options_reject_with_the_search_path_wording() {
 }
 
 #[test]
+fn parent_directory_search_path_entries_reject_in_every_form() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    let outside = root.parent().expect("fixture parent").join("outside");
+    let archive = outside.join("archive.zip");
+    std::fs::write(&archive, "not a directory").unwrap();
+    let entry = format!("/usr/..{}/sub", archive.display());
+    assert!(
+        std::fs::canonicalize(&entry).is_err(),
+        "the absolute entry must fail canonicalization: {entry}"
+    );
+    for input in [
+        format!("PATH={entry} evil"),
+        format!("env PATH={entry} evil"),
+        format!("export PATH={entry}; evil"),
+        "PATH=sub/../.. evil".to_string(),
+        "PYTHONPATH=sub/../.. python3 -c 'import evilmod'".to_string(),
+    ] {
+        assert_search_path_rejection(&input, root);
+    }
+}
+
+#[test]
+fn env_path_option_requires_the_exact_path_spelling() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    assert!(
+        path_confinement_rejection("env --path-mode foo cmd", root).is_none(),
+        "a --path-looking option must not be read as a path list"
+    );
+    assert_search_path_rejection("env --path /usr/bin:../outside evil", root);
+    assert_search_path_rejection("env --path=../outside evil", root);
+}
+
+#[test]
 fn search_path_entries_regression_corpus_matches_the_predicate() {
     let fixture = fixture();
     let root = &fixture.root;
+    let outside = root.parent().expect("fixture parent").join("outside");
+    let archive = outside.join("archive.zip");
+    std::fs::write(&archive, "not a directory").unwrap();
+    let outside_entry = format!("/usr/..{}/sub", archive.display());
     let text = std::fs::read_to_string(CORPUS_FIXTURE).expect("read issue #1425 fixture");
     let mut seen = 0usize;
     let mut known_limit_allowed = 0usize;
@@ -777,7 +816,8 @@ fn search_path_entries_regression_corpus_matches_the_predicate() {
         let case: CorpusCase = serde_json::from_str(line)
             .unwrap_or_else(|error| panic!("invalid case {line:?}: {error}"));
         seen += 1;
-        let rejection = path_confinement_rejection(&command(&case.command), root);
+        let expanded = case.command.replace("<OUTSIDE>", &outside_entry);
+        let rejection = path_confinement_rejection(&command(&expanded), root);
         match case.expect.as_str() {
             "reject" => {
                 let rejection = rejection.unwrap_or_else(|| {

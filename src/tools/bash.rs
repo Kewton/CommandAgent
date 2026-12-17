@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1383,7 +1383,17 @@ fn bash_path_allowed(
     if expands && path_tokens::contains_glob_or_brace(candidate) {
         return super::path_guard::ensure_bash_write_target(canonical_root, candidate).is_ok();
     }
-    let comparable = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let comparable = match path.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(_)
+            if path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir)) =>
+        {
+            return false;
+        }
+        Err(_) => path.to_path_buf(),
+    };
     comparable.starts_with(canonical_root)
         || comparable.starts_with(raw_root)
         || is_system_prefix_allowed(&comparable)

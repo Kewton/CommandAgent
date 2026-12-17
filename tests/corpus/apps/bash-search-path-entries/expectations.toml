@@ -10,6 +10,8 @@ expect = "not_checked"
 fixtures/cases.jsonl = [
   "\"id\": \"SP-001\"",
   "\"id\": \"SP-113\"",
+  "\"id\": \"SP-114\"",
+  "\"id\": \"SP-115\"",
   "\"expect\": \"allow\"",
   "\"expect\": \"reject\"",
   "\"known_limit\": true",
@@ -21,5 +23,6 @@ fixtures/cases.jsonl = [
   "\"group\": \"allowed-value\"",
   "\"group\": \"known-limit-integer-values\"",
   "\"group\": \"known-limit-other-program-arguments\"",
-  "\"group\": \"known-limit-eval-quoted-name\""
+  "\"group\": \"known-limit-eval-quoted-name\"",
+  "\"group\": \"parent-directory-entry\""
 ]

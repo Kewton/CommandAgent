@@ -67,7 +67,7 @@
 {"id": "SP-067", "command": "a[0]=1 compgen -C 'env -P .:.. evil' x", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
 {"id": "SP-068", "command": "coproc PATH { evil; }", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
 {"id": "SP-069", "command": "exec {PATH}>f; evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
-{"id": "SP-070", "command": "PATH=.:.. evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-070", "command": "PATH=.:.. evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
 {"id": "SP-071", "command": "shopt -s expand_aliases\nalias e=env\ne -P .:.. evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
 {"id": "SP-072", "command": "shopt -s expand_aliases\nalias p='printf -v'\np PATH .:..\nevil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
 {"id": "SP-073", "command": "echo '${PATH:=default}'", "expect": "allow", "known_limit": false, "group": "exclusion"}
@@ -111,3 +111,5 @@
 {"id": "SP-111", "command": "x --opt=ENV=ok,PATH=.. y", "expect": "allow", "known_limit": true, "group": "known-limit-other-program-arguments"}
 {"id": "SP-112", "command": "x --opt=PATH+=.. y", "expect": "allow", "known_limit": true, "group": "known-limit-other-program-arguments"}
 {"id": "SP-113", "command": "eval -- 'printf -v P\"\"YTHONPATH .:..; export P\"\"YTHONPATH; python3 -c \"import evilmod\"'", "expect": "allow", "known_limit": true, "group": "known-limit-eval-quoted-name"}
+{"id": "SP-114", "command": "PATH=<OUTSIDE> evil", "expect": "reject", "known_limit": false, "group": "parent-directory-entry"}
+{"id": "SP-115", "command": "PYTHONPATH=sub/../.. python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "parent-directory-entry"}
