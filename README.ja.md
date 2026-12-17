@@ -85,7 +85,7 @@ evidence を読みます。能力マップ／band と repository run 一覧は�
 ## Quickstart
 
 これはローカルだけで動かす最短経路です。リモートのモデルプロバイダーには
-何も送信しません。
+何も送信しません。既定のインストール経路は Rust のツールチェーンを必要としません。
 
 1. [Ollama をインストール](https://ollama.com/download)し、起動していることを
    確認します。
@@ -95,11 +95,17 @@ evidence を読みます。能力マップ／band と repository run 一覧は�
    ollama pull "<your-model>"
    ```
 
-3. CommandAgent のソースディレクトリでバイナリをインストールします。
+3. ビルド済みの CommandAgent バイナリを 1 つの命令でインストールします。
 
    ```bash
-   cargo install --path .
+   curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh
    ```
+
+   installer は SHA-256 チェックサムを検証し、`commandagent` を `~/.local/bin`
+   へ配置します。そこが `PATH` に無ければ、installer が表示する案内に従って
+   追加してください。先に script を確認する場合は、ダウンロードしてから
+   `sh install.sh` を実行します。`--version` でリリースを選び、`--prefix` で
+   インストール先を変更できます。
 
 4. 信頼できるプロジェクトへ移動し、REPL を起動します。
 
@@ -153,7 +159,7 @@ CLI は次の順路で進めてください。各レイヤから次のレイヤ�
 
 | 要件 | 用途 |
 | --- | --- |
-| Rust 1.88 以降 | CommandAgent のビルドとインストール |
+| Rust 1.88 以降 | CommandAgent のソースビルド |
 | Ollama（任意） | ローカルモデルの実行 |
 | LM Studio（任意） | OpenAI 互換 API によるローカルモデルの実行 |
 | 汎用 OpenAI 互換サーバー（任意） | ローカルまたはゲートウェイの OpenAI 互換 API による実行（OpenRouter の routing を含む） |
@@ -272,18 +278,22 @@ commandagent --provider openai --model "<openai-model>" \
   --prompt "Review the current diff."
 ```
 
-REPL では、まず次のスラッシュコマンドを利用できます。
+REPL では、実行は必ず Gate 1 を通ります。依頼をスラッシュなしの平文で入力し、
+Gate 1 カードを確認して、表示された hash とともに `/confirm <hash>` を入力します。
+次のコマンドは状態の確認や TUI の操作を行うものです。
 
 | コマンド | 用途 |
 | --- | --- |
 | `/help` | 利用できる全スラッシュコマンドを表示 |
-| `/confirm <hash>` | 確認した Gate 1 カードを確定して実行を開始 |
 | `/status` | 有効な設定と準備状況を表示 |
-| `/plan-run <goal>` | ステッププランを生成して実行 |
-| `/ultra-plan-run <goal>` | UltraPlan を生成して実行 |
 | `/runs` | 最近の実行と復旧可否を一覧表示 |
-| `/resume [run-id\|yaml-path]` | 復旧用 UltraPlan から再開 |
+| `/resume [run-id\|yaml-path]` | Gate 1 フローを通して復旧用 UltraPlan を準備 |
 | `/exit` または `/quit` | TUI を終了 |
+
+`/plan-run <goal>` と `/ultra-plan-run <goal>` は REPL では直接実行されません。
+`/resume` と同様に、依頼が確認されるまで Gate 1 フローへ戻る案内を表示します。
+直接実行するには、上に示した CLI の flag `--plan-run` と `--ultra-plan-run` を
+使います。
 
 CLI と REPL の全リファレンスは[ユーザーガイド](docs/guide/README.md)を参照して
 ください。コントリビュータ向け契約、検証手順、歴史記録は
@@ -306,8 +316,10 @@ state ディレクトリを使います。既存の `.anvil/` runtime 入力と 
 session state は移行期間中も読み取り可能なままです。
 
 preset は `commandagent --preset <name>` で選択し、1 つの `extends` 親と
-`${ENV_NAME}` 参照を利用できます。対応フィールドと優先順位は
-[設定ガイド](docs/guide/ja/configuration.md)を参照してください。
+`${ENV_NAME}` 参照を利用できます。最初に見つかる設定ファイルのトップレベル
+`default_preset = "<name>"` は `--preset` を省略したときに preset を選び、
+`--no-preset` はその呼び出しで `default_preset` を無効にします。対応フィールドと
+優先順位は[設定ガイド](docs/guide/ja/configuration.md)を参照してください。
 
 ## 開発とセキュリティ
 

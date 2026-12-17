@@ -88,7 +88,7 @@ walkthrough; it contacts no provider and is not a provider-backed run.
 ## Quickstart
 
 This is the shortest local-only path. It sends nothing to a remote model
-provider.
+provider, and the default install path does not need a Rust toolchain.
 
 1. [Install Ollama](https://ollama.com/download) and make sure it is running.
 2. Pull a model that fits your machine:
@@ -97,11 +97,17 @@ provider.
    ollama pull "<your-model>"
    ```
 
-3. From the CommandAgent source directory, install the binary:
+3. Install the prebuilt CommandAgent binary with one command:
 
    ```bash
-   cargo install --path .
+   curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh
    ```
+
+   The installer verifies the SHA-256 checksum and installs `commandagent` to
+   `~/.local/bin`; add that directory to `PATH` as the installer prints if it
+   is not already there. To inspect the script first, download it and run
+   `sh install.sh`. Pass `--version` to choose a release or `--prefix` to
+   change the install directory.
 
 4. Move to a trusted project and start the REPL:
 
@@ -158,7 +164,7 @@ Other entry points:
 
 | Requirement | Needed for |
 | --- | --- |
-| Rust 1.88 or newer | Building and installing CommandAgent |
+| Rust 1.88 or newer | Building CommandAgent from source |
 | Ollama (optional) | Local model execution |
 | LM Studio (optional) | Local OpenAI-compatible model execution |
 | Generic OpenAI-compatible server (optional) | Local or gateway OpenAI-compatible execution, including OpenRouter routing |
@@ -278,18 +284,22 @@ commandagent --provider openai --model "<openai-model>" \
   --prompt "Review the current diff."
 ```
 
-Inside the REPL, start with these slash commands:
+Inside the REPL, a run always goes through Gate 1: type the request as plain
+text, review the Gate 1 card, and enter `/confirm <hash>` with the printed
+hash. These commands check state or control the TUI session:
 
 | Command | Purpose |
 | --- | --- |
 | `/help` | Show every available slash command |
-| `/confirm <hash>` | Confirm the reviewed Gate 1 card and start its run |
 | `/status` | Show effective configuration and readiness |
-| `/plan-run <goal>` | Generate and run a step plan |
-| `/ultra-plan-run <goal>` | Generate and run an UltraPlan |
 | `/runs` | List recent runs and recovery availability |
-| `/resume [run-id\|yaml-path]` | Resume from a recovery UltraPlan |
+| `/resume [run-id\|yaml-path]` | Prepare a recovery UltraPlan through the Gate 1 flow |
 | `/exit` or `/quit` | Leave the TUI |
+
+`/plan-run <goal>` and `/ultra-plan-run <goal>` do not run directly in the
+REPL; like `/resume`, they point back to the Gate 1 flow until the request is
+confirmed. To run them directly, use the CLI flags `--plan-run` and
+`--ultra-plan-run` shown above.
 
 See the [user guide](docs/guide/README.md) for the full CLI and REPL reference.
 Browse the [documentation index](docs/README.md) for contributor contracts,
@@ -312,9 +322,11 @@ automatically. New runs, plans, repairs, and evidence use the matching
 `anvilminimal` session state remain readable during migration.
 
 A preset is selected with `commandagent --preset <name>` and may use one
-`extends` parent plus `${ENV_NAME}` references. See the
-[configuration guide](docs/guide/en/configuration.md) for the supported
-fields and precedence rules.
+`extends` parent plus `${ENV_NAME}` references. A top-level
+`default_preset = "<name>"` in the first configuration file found selects the
+preset when `--preset` is omitted, and `--no-preset` disables it for that
+invocation. See the [configuration guide](docs/guide/en/configuration.md) for
+the supported fields and precedence rules.
 
 ## Development and security
 
