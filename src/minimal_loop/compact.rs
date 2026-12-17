@@ -281,6 +281,22 @@ pub(crate) fn pinned_indices(messages: &[ConversationMessage]) -> Vec<usize> {
     indices
 }
 
+pub(crate) const PROTECTED_MESSAGE_CAP: usize = 6;
+
+const STAGE_CONTEXT_TOOL: &str = "get_stage_context";
+
+fn is_stage_context_reply(message: &ConversationMessage) -> bool {
+    message.role == "tool" && message.name.as_deref() == Some(STAGE_CONTEXT_TOOL)
+}
+
+fn is_submit_reply(message: &ConversationMessage) -> bool {
+    message.role == "tool"
+        && message
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("submit_"))
+}
+
 pub(crate) fn protected_indices(messages: &[ConversationMessage]) -> Vec<usize> {
     let mut indices = Vec::new();
     if messages
@@ -292,12 +308,25 @@ pub(crate) fn protected_indices(messages: &[ConversationMessage]) -> Vec<usize> 
     if let Some(index) = messages.iter().rposition(|message| message.role == "user") {
         indices.push(index);
     }
+    // Issue #1403: the newest stage context reply and the newest submit_*
+    // commit reply share the existing cap, so they are placed before the
+    // evidence window takes its remaining slots.
+    if let Some(index) = messages.iter().rposition(is_stage_context_reply)
+        && !indices.contains(&index)
+    {
+        indices.push(index);
+    }
+    if let Some(index) = messages.iter().rposition(is_submit_reply)
+        && !indices.contains(&index)
+    {
+        indices.push(index);
+    }
     for (index, message) in messages.iter().enumerate().rev() {
-        if is_evidence_message(message) {
+        if indices.len() >= PROTECTED_MESSAGE_CAP {
+            break;
+        }
+        if !indices.contains(&index) && is_evidence_message(message) {
             indices.push(index);
-            if indices.len() >= 6 {
-                break;
-            }
         }
     }
     indices.sort_unstable();
@@ -388,6 +417,127 @@ mod tests {
                 .iter()
                 .any(|message| message.name.as_deref() == Some("Edit")
                     && message.content.contains("edit_anchor_not_found"))
+        );
+    }
+
+    /// Issue #1403: only the newest stage context reply is protected; an older
+    /// copy is not.
+    #[test]
+    fn protected_set_keeps_only_the_newest_stage_context_reply() {
+        let messages = vec![
+            ConversationMessage::system("system"),
+            ConversationMessage::tool_result("get_stage_context", None::<String>, "older"),
+            ConversationMessage::tool_result("get_stage_context", None::<String>, "newest"),
+            ConversationMessage::user("latest user"),
+        ];
+        let protected = protected_indices(&messages);
+        assert!(protected.contains(&2), "the newest reply is kept");
+        assert!(
+            !protected.contains(&1),
+            "the older reply is not protected: {protected:?}"
+        );
+    }
+
+    /// Issue #1403: only the newest submit_* reply is protected; an older copy
+    /// is not.
+    #[test]
+    fn protected_set_keeps_only_the_newest_submit_reply() {
+        let messages = vec![
+            ConversationMessage::system("system"),
+            ConversationMessage::tool_result("submit_artifact", None::<String>, "older"),
+            ConversationMessage::tool_result("submit_artifact", None::<String>, "newest"),
+            ConversationMessage::user("latest user"),
+        ];
+        let protected = protected_indices(&messages);
+        assert!(protected.contains(&2), "the newest submit reply is kept");
+        assert!(
+            !protected.contains(&1),
+            "the older submit reply is not protected: {protected:?}"
+        );
+    }
+
+    /// Issue #1403: the newest stage context and submit replies share the
+    /// existing cap of 6, so the whole protected set stays at or below 6.
+    #[test]
+    fn protected_set_stays_within_the_existing_cap() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        for _ in 0..8 {
+            messages.push(ConversationMessage::tool_result(
+                "Read",
+                None::<String>,
+                "evidence",
+            ));
+        }
+        messages.push(ConversationMessage::tool_result(
+            "get_stage_context",
+            None::<String>,
+            "ctx",
+        ));
+        messages.push(ConversationMessage::tool_result(
+            "submit_artifact",
+            None::<String>,
+            "committed",
+        ));
+        messages.push(ConversationMessage::user("latest user"));
+        let protected = protected_indices(&messages);
+        assert!(
+            protected.len() <= PROTECTED_MESSAGE_CAP,
+            "the cap is respected: {protected:?}"
+        );
+        assert_eq!(protected.len(), PROTECTED_MESSAGE_CAP);
+        assert!(protected.contains(&9), "the newest stage context stays");
+        assert!(protected.contains(&10), "the newest submit reply stays");
+        assert!(protected.contains(&0) && protected.contains(&11));
+        assert!(
+            !protected.contains(&1),
+            "the oldest evidence yields its slot to the stage replies"
+        );
+    }
+
+    /// Issue #1403: a compaction spares the newest stage context reply while it
+    /// removes older history, including the older copy.
+    #[test]
+    fn compaction_keeps_the_newest_stage_context_reply_and_removes_the_older_copy() {
+        let call = |id: &str, name: &str| {
+            ConversationMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: json!({}),
+                }],
+            )
+        };
+        let mut messages = vec![
+            ConversationMessage::system("system"),
+            call("ctx-old", "get_stage_context"),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                Some("ctx-old"),
+                "OLD_STAGE_CONTEXT",
+            ),
+            call("ctx-new", "get_stage_context"),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                Some("ctx-new"),
+                "NEW_STAGE_CONTEXT",
+            ),
+            call("fill", "Write"),
+            ConversationMessage::tool_result("Write", Some("fill"), "F".repeat(500)),
+            ConversationMessage::user("latest user"),
+        ];
+        compact_if_needed(&mut messages, 100);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content == "NEW_STAGE_CONTEXT"),
+            "the newest stage context reply is kept: {messages:#?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content == "OLD_STAGE_CONTEXT"),
+            "the older reply is removed: {messages:#?}"
         );
     }
 
