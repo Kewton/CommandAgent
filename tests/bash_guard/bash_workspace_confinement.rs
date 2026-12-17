@@ -135,7 +135,7 @@ fn bash_keeps_normal_workspace_commands_and_symlinks_working() {
     std::fs::create_dir_all(&root).unwrap();
     let events = fixture.path().join("events.jsonl");
 
-    let output = ToolRegistry::default()
+    let error = ToolRegistry::default()
         .execute(
             "Bash",
             &json!({
@@ -143,15 +143,9 @@ fn bash_keeps_normal_workspace_commands_and_symlinks_working() {
             }),
             &context(&root, &events),
         )
-        .unwrap();
+        .unwrap_err();
 
-    assert!(output.contains("outcome: Success"), "{output}");
-    assert_eq!(
-        std::fs::read_to_string(root.join("output/current.txt")).unwrap(),
-        "ok"
-    );
-    assert!(
-        !events.exists(),
-        "allowed commands must not emit rejections"
-    );
+    assert_eq!(tool_error_kind(&error), "bash_path_confinement_error");
+    assert!(!root.join("output/result.txt").exists());
+    assert!(!root.join("output/current.txt").exists());
 }

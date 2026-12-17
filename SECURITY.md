@@ -25,6 +25,123 @@ execute hostile projects or hostile instructions safely.
   rather than every workspace credential on every platform, and the sandbox is
   absent when the backend is unavailable.
 
+## Bash Expansion and Path Lexical Check
+
+Before a Bash command starts, the lexical guard also refuses a command line that
+combines shell expansion syntax (a dollar expansion other than `$?`, a backtick
+substitution, a brace expansion, a nested shell invocation, a here-string, or a
+process substitution) with any `/` outside single quotes. Shell words used for
+the nested-shell, string/arithmetic/subscript-evaluating and declaration
+built-in, and alias/indirection check are judged after quote removal; whole
+words, identifier fragments, and both sides of an assignment are matched, with
+long unique names matched inside a word and built-in names matched as whole
+words or identifier fragments. Only word forms that can evaluate a string or
+arithmetic expression or re-parse an assignment remain in that set; ordinary
+execution/lookup prefixes and exports without function export are not counted
+by it. Conditional forms count when the value option or arithmetic comparison
+that activates evaluation is present. Independently of the preceding word, a
+word with an array-subscript shape that contains expansion syntax counts, and
+literal expansion syntax after an arithmetic-evaluating word counts. Outside
+single quotes (including double quotes, ANSI-C quoting, and parameter-expansion
+contexts), an escaped dollar or escaped backtick also counts as expansion
+syntax even when the shell does not expand it at that point. On the
+variable-assignment side, an assignment value (before quote removal,
+including text inside single quotes) containing `$`, backtick, `;`, `&`, `|`,
+`(`, `)`, `<`, `>`, newline, or backslash counts, as does a value containing
+both `:` and `/` unless the whole value is one URL (`scheme://host[:port][/path]`,
+with a letter-starting scheme of letters, digits, `+`, `.`, or `-`, a host
+without `/` or `:` that contains `.` or is `localhost` whether or not a port is
+present, a numeric port when present, and a path without `:`). Compound
+assignments (`NAME=(` and `NAME+=(`), loop variable names or `for`/`select`
+words after `in` with those command characters, `for`/`select` list words
+containing both `:` and `/` (with the same whole-value URL exception), a
+`for`/`select` without `in` whose following form reaches `do` or `{` after an
+optional `;` or newline, a `NAME+=` assignment judged after quote removal, and
+`getopts` words judged after quote removal also count. Quoted assignment words
+after an earlier `export`, `env`, `declare`, `typeset`, `local`, or `readonly`
+in the same simple command are judged after quote removal while their
+pre-quote-removal value is checked by these assignment rules; redirects,
+including redirect ampersands and redirect pipes, do not end this context. A
+word starting with `NAME[` counts when its bracket depth never returns to zero,
+including nested brackets. These variable-assignment-side rules refuse a line
+only when it contains a non-exempt `/`; slashes inside single quotes count for
+this condition. As complementary evaluation-side checks, words that assign to
+array subscripts (including compound assignment forms), assignments to
+integer-valued special shell variables, and `test`/`[` value-existence options
+(`-v`) count as well. A `trap` invocation is excluded only when its whole simple
+command exactly matches the narrow non-evaluating shape: the `trap` word, an
+optional option terminator, one independent empty-quote or reset action word,
+and plain signal tokens, or a display-only listing option followed by plain
+signal tokens; any redirect, expansion, shell operator, quote concatenation,
+non-plain token, or non-empty action counts, and multiple invocations are
+judged separately at simple command and frame boundaries. An alias word, an
+assignment value naming a nested shell word, or enabling alias expansion also
+counts. For
+both the expansion-side and variable-assignment-side rules, a slash is exempt
+only when its whole space/tab-delimited token is a plain path matching the
+narrow system-prefix allowlist (`/usr`, `/bin`, `/opt`, `/etc`, `/tmp`, or
+`/dev/null`) with no `.`/`..` segments. As a best-effort addition, an outside
+absolute path written after a separator in a system-prefix candidate is usually
+refused as well, including inside single quotes; words judged as search
+patterns or display text remain excluded. This is not a guarantee for strings
+that another program interprets. This check is in addition to the
+recognized write target and read-path checks and applies to the Bash tool. For
+outside-workspace output annotation, word-based lexer rules are not used: a
+line is marked only for an outside absolute-path candidate or when a
+system-prefix candidate has a non-plain character followed later by another
+`/`.
+
+Remaining limits of this lexical check:
+
+- Quote removal makes a quoted or escaped shell or alias word count wherever it
+  appears; there is no command-position exception. A standalone `.` or `source`
+  word is counted as a nested shell invocation only when an argument follows
+  it, and neither word is counted when it is a path basename. Only space and tab
+  separate words for this rule; other whitespace characters are ordinary
+  characters, while a newline still ends a line.
+- For the expansion-side rule only, a line whose only `/` characters are inside
+  single quotes is not counted, for example the body of a script passed as a
+  quoted argument to `sh -c '…'`. Escaped dollars and escaped backticks inside
+  single quotes are likewise treated as literal text for this rule. This
+  limitation does not apply to the variable-assignment-side rules: when one of
+  those rules matches, a `/` inside single quotes still counts toward the
+  non-exempt-slash condition. As a best-effort addition, an outside path
+  written after a system prefix is usually refused even inside single quotes;
+  this is not a guarantee for strings that another program interprets. Such a
+  command may still be allowed or refused by the other lexical checks.
+- Lexical inspection cannot follow every indirect reference: a value assembled
+  at run time, an alias or variable whose target name is not visible in the
+  quoted text, or a name produced by a built-in whose behavior cannot be
+  resolved statically remains outside what this check can prove. Paths that
+  another program assembles from its argument or environment-variable values
+  (for example an external command that rewrites arguments into a path, or a
+  language runtime that searches module paths from an environment-variable
+  list) are not inspected.
+- The check reads syntax only and does not count glob characters, so glob
+  expansion still relies on the existing expansion proof. It does not inspect
+  variable values, scripts in other files, or commands assembled by `xargs`.
+  Forms that put values into variables through `read`, `printf -v`, `mapfile`,
+  or similar built-ins are not counted by the variable-assignment-side rules;
+  as a best-effort addition, an outside path written after a system prefix is
+  usually refused (not a guarantee for strings that another program interprets),
+  while other forms (such as code strings without that prefix) are not
+  inspected.
+- Code or command strings handed to another program (a shell's `-c` string,
+  an inline script-language body, or a command carried through VCS
+  configuration, for example) are not inspected by this lexical check, except
+  that, as a best-effort addition, an outside path written after a system
+  prefix is usually refused; this is not a guarantee for strings that another
+  program interprets. Path lists that another program interprets as arguments
+  (for example `env -P` or `java -cp`) are not inspected either, apart from the
+  same best-effort check. Use `--sandbox required` when you need to prevent
+  writes and reads of home secrets.
+- `--sandbox required` does not close reads outside the workspace other than
+  the home secret locations. When no kernel sandbox backend is applied (for
+  example `--sandbox off`, an unavailable backend under the default `auto`, an
+  old kernel, or a nested container), this lexical check is the only defence;
+  use `--sandbox required` when you need to prevent writes and reads of home
+  secrets.
+
 ## `--allow` and `--yes`
 
 `--allow` installs a hard tool-class ceiling for a run. `read` admits

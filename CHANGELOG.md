@@ -34,6 +34,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Bash path confinement: CommandAgent now refuses Bash lines that combine shell expansion syntax with a slash outside single quotes (except for narrow allowlisted system-prefix tokens), and rejects variable-assignment values that can carry shell syntax or a system-prefix-separated outside path, compound and array-subscript assignments, unsafe loop words or `getopts`, and unmatched `NAME[` words; output annotation no longer uses word-based expansion rules and marks only outside absolute-path candidates (including punctuated system-prefix candidates with another slash). Rewrite commands by invoking tools directly with absolute paths and workspace-relative paths instead of rebuilding `PATH` or assignment values or embedding commands in shell strings. As a best-effort addition, system-prefix candidates are split at separators and a later outside absolute path is refused. (#1374)
 - Workflow: origin reproducer prevalidation now reconciles the installed
   OS sandbox with the origin workspace before running candidates. A
   mismatched origin records the sandbox as not applied and does not bind a

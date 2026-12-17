@@ -1,0 +1,57 @@
+case_id = "bash-expansion-abs-path"
+source = "Issue #1374: synthetic regression rows for the v5 Bash expansion-plus-slash rule, the narrow system-prefix exception, and the accepted known-limit rows; tests/bash_guard/issue1374_bash_expansion_abs_path.rs drives the public path confinement predicate over the fixture."
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.jsonl = [
+  "\"id\": \"B1-1\"",
+  "\"id\": \"B2-11\"",
+  "\"id\": \"B3-12\"",
+  "\"id\": \"B4-1\"",
+  "\"id\": \"B5-2\"",
+  "\"id\": \"N16\"",
+  "\"id\": \"P1\"",
+  "\"id\": \"P5\"",
+  "\"id\": \"S1\"",
+  "\"id\": \"S6\"",
+  "\"id\": \"V2-3\"",
+  "\"id\": \"X1\"",
+  "\"id\": \"DOT-1\"",
+  "\"id\": \"DOT-20\"",
+  "\"id\": \"FIX2-01\"",
+  "\"id\": \"FIX2-36\"",
+  "\"id\": \"FIX3-01\"",
+  "\"id\": \"FIX3-25\"",
+  "\"id\": \"FIX4-01\"",
+  "\"id\": \"FIX4-55\"",
+  "\"id\": \"FIX5-01\"",
+  "\"id\": \"FIX5-30\"",
+  "\"id\": \"FIX6-01\"",
+  "\"id\": \"FIX6-47\"",
+  "\"id\": \"FIX6-48\"",
+  "\"id\": \"FIX6-49\"",
+  "\"id\": \"FIX7-01\"",
+  "\"id\": \"FIX7-57\"",
+  "\"id\": \"FIX8-01\"",
+  "\"id\": \"FIX8-52\"",
+  "\"id\": \"FIX9-01\"",
+  "\"id\": \"FIX9-33\"",
+  "\"id\": \"FIX9-43\"",
+  "\"id\": \"FIX10-01\"",
+  "\"id\": \"FIX10-28\"",
+  "\"id\": \"FIX11-01\"",
+  "\"id\": \"FIX11-26\"",
+  "\"id\": \"FIX12-01\"",
+  "\"id\": \"FIX12-18\"",
+  "\"id\": \"FIX13-01\"",
+  "\"id\": \"FIX13-12\"",
+  "\"id\": \"FIX14-01\"",
+  "\"id\": \"FIX14-21\"",
+  "\"expect\": \"allow\"",
+  "\"expect\": \"reject\"",
+  "\"known_limit\": true"
+]

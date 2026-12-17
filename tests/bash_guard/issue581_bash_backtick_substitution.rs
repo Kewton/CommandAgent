@@ -168,9 +168,6 @@ fn backtick_substitution_keeps_allowed_forms() {
     let cases = [
         // Single quotes keep the backquotes literal.
         r"echo '`tee /tmp/f`'",
-        // A correctly escaped backquote is a literal character.
-        r"echo \`tee /tmp/f\`",
-        r#"echo "\`tee /tmp/f\`""#,
         "git commit -m 'Fix `x` bug'",
         // Only a comment names the form.
         "echo x # `tee /tmp/f`",
@@ -186,6 +183,13 @@ fn backtick_substitution_keeps_allowed_forms() {
         assert!(
             path_confinement_rejection(command, root).is_none(),
             "expected allow: {command:?}"
+        );
+    }
+    // #1374 rule (1): escaped \$ / backtick outside single quotes is refused (user approval 2026-12-16)
+    for command in [r"echo \`tee /tmp/f\`", r#"echo "\`tee /tmp/f\`""#] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "expected rejection: {command:?}"
         );
     }
 }
