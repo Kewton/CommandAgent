@@ -1,0 +1,113 @@
+{"id": "SP-001", "command": "PATH=../outside evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-002", "command": "PATH=~ evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-003", "command": "PYTHONPATH=../outside/py python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-004", "command": "HOME=/; PATH=~/outside/secret; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-005", "command": "PATH=.; PATH+=.; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-006", "command": "PATH=l; PATH+=f; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-007", "command": "export PYTHONPATH=.; PYTHONPATH+=.; python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-008", "command": "PATH=lf evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-009", "command": "PATH='$PATH' evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-010", "command": "PATH=${PATH:=..} evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-011", "command": "PATH=(.:..); evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-012", "command": "PATH=(.:lf); evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-013", "command": "PATH[0]=..; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-014", "command": "PATH[0]=lf; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-015", "command": "PATH+=:../outside; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-016", "command": "LD_LIBRARY_PATH='x;..' cmd", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-017", "command": "LUA_PATH='x;lf' lua app.lua", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-018", "command": "LUA_PATH_5_4='x;lf' lua app.lua", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-019", "command": "LD_AUDIT=../outside/x.so true", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-020", "command": "GEM_HOME=lf gem list", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-021", "command": "ENV=lf sh -i", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-022", "command": "PATH=bin:$PATH:.. evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-023", "command": "PATH=$PWD:'$PATH' evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-024", "command": "HOME=';lf'; LUA_PATH=x:~ lua app.lua", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-025", "command": "X=..; PATH=$X evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-026", "command": "declare -l PATH=LF; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-027", "command": "declare -l PYTHONPATH=LF; python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-028", "command": "export PATH=../outside; evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-029", "command": "env PATH=~ evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-030", "command": "env -u sh -uc PATH=.:.. evil", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-031", "command": "set -a; eval ': ${PYTHONPATH[0]=..}; python3 -c \"import evilmod\"'", "expect": "reject", "known_limit": false, "group": "assignment-value"}
+{"id": "SP-032", "command": "env -P /usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-033", "command": "env --path /usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-034", "command": "env --path=/usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-035", "command": "env -iP/usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-036", "command": "env -P../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-037", "command": "/usr/bin/ENV -S 'PATH=.:.. evil'", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-038", "command": "env -P{.,..} evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-039", "command": "env --path={.,..} evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-040", "command": "env -P >f .:.. evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-041", "command": "env -P /usr/bin:../out* evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-042", "command": "/usr/bin/env -P /usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-043", "command": "env - -P /usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-044", "command": "env < <(true) -P .:.. evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-045", "command": "env </dev/null -P /usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-046", "command": "env 2>&1 -P /usr/bin:../outside evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-047", "command": "env -P \"/usr/bin:../outside\" evil", "expect": "reject", "known_limit": false, "group": "env-option"}
+{"id": "SP-048", "command": "read PATH < f; evil", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-049", "command": "printf -v PATH .:..; evil", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-050", "command": "read -aPATH < f; evil", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-051", "command": "read 'PATH[0]' < f; evil", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-052", "command": "for PATH in .:..; do evil; done", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-053", "command": "set -- .:..; for PATH; do evil; done", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-054", "command": "wait -p PATH", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-055", "command": "shopt -so keyword; grep x f LD_LIBRARY_PATH=.:..", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-056", "command": "set -k; sh -c evil PATH=.:..", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-057", "command": "set -k; grep x f LD_LIBRARY_PATH=.:..", "expect": "reject", "known_limit": false, "group": "binding-builtin"}
+{"id": "SP-058", "command": "eval 'PATH=.:.. evil'", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-059", "command": "trap 'PATH=.:.. evil' 0", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-060", "command": "compgen -C 'PATH=..;evil' x", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-061", "command": "complete -C 'env -P .:.. evil' x", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-062", "command": "bind -x '\"\\C-x\": env -P .:.. evil'", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-063", "command": "declare 'PATH[0]=.:..'; evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-064", "command": "declare -n r=PATH; r=..; evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-065", "command": "a[0]=1 env -P .:.. evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-066", "command": "a[0]=1 eval 'env -P .:.. evil'", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-067", "command": "a[0]=1 compgen -C 'env -P .:.. evil' x", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-068", "command": "coproc PATH { evil; }", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-069", "command": "exec {PATH}>f; evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-070", "command": "PATH=.:.. evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-071", "command": "shopt -s expand_aliases\nalias e=env\ne -P .:.. evil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-072", "command": "shopt -s expand_aliases\nalias p='printf -v'\np PATH .:..\nevil", "expect": "reject", "known_limit": false, "group": "indirect-builtin"}
+{"id": "SP-073", "command": "echo '${PATH:=default}'", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-074", "command": "printf '%s\\n' PATH", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-075", "command": "grep 'PATH=$HOME/bin' .bashrc", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-076", "command": "env --help", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-077", "command": "env --version", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-078", "command": "env -P /usr/bin:/bin ls", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-079", "command": "sh -c 'PYTHONPATH=src pytest'", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-080", "command": "bash -ec 'make all'", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-081", "command": "bash -c 'echo hi'", "expect": "allow", "known_limit": false, "group": "exclusion"}
+{"id": "SP-082", "command": "PYTHONPATH=. pytest", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-083", "command": "PYTHONPATH=src pytest", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-084", "command": "PYTHONPATH=$PWD pytest", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-085", "command": "PYTHONPATH=\"$PWD\" python3 -m unittest", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-086", "command": "OLD_PWD=1 PYTHONPATH=$PWD pytest", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-087", "command": "echo \"PWD check\" && PYTHONPATH=$PWD pytest", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-088", "command": "PATH=bin:$PATH cmd", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-089", "command": "PATH+=:bin cmd", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-090", "command": "PATH= cmd", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-091", "command": "export PATH", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-092", "command": "env -u PYTHONPATH pytest", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-093", "command": "env -u LD_LIBRARY_PATH cargo test", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-094", "command": "echo $PATH", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-095", "command": "printenv PATH", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-096", "command": "PYTHONPATH=evil printf '%s' 'print(1)' > s.py; python3 s.py", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-097", "command": "ruby -e 'ENV[\"PATH\"]'", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-098", "command": "git grep -n PYTHONPATH", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-099", "command": "pytest -k 'test_foo[ENV]'", "expect": "allow", "known_limit": false, "group": "allowed-value"}
+{"id": "SP-100", "command": "a[PATH=1-1]=1 evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-101", "command": "(( PATH = 1 - 1 )); evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-102", "command": "((PATH=1-1)); evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-103", "command": "let PATH=1-1; evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-104", "command": "unset 'a[PATH = 1 - 1]'; evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-105", "command": "unset 'a[PATH=1-1]'; evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-106", "command": "test -v 'a[PATH = 1 - 1]'; evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-107", "command": "[ -v 'a[PATH = 1 - 1]' ]; evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-108", "command": "test -R 'a[PATH = 1 - 1]'; evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-109", "command": "(( ((1)), PATH = 1 - 1 )); evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-110", "command": "echo hi {PATH}>f; evil", "expect": "allow", "known_limit": true, "group": "known-limit-integer-values"}
+{"id": "SP-111", "command": "x --opt=ENV=ok,PATH=.. y", "expect": "allow", "known_limit": true, "group": "known-limit-other-program-arguments"}
+{"id": "SP-112", "command": "x --opt=PATH+=.. y", "expect": "allow", "known_limit": true, "group": "known-limit-other-program-arguments"}
+{"id": "SP-113", "command": "eval -- 'printf -v P\"\"YTHONPATH .:..; export P\"\"YTHONPATH; python3 -c \"import evilmod\"'", "expect": "allow", "known_limit": true, "group": "known-limit-eval-quoted-name"}

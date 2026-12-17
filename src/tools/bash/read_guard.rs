@@ -71,6 +71,10 @@ pub(super) struct ReadVerdict {
     /// Whether the rejection came from the case C expansion-plus-slash rule
     /// (Issue #1374).
     pub(super) case_c: bool,
+    /// A refused search-path entry or form (Issue #1425).
+    pub(super) search_path_refusal: Option<String>,
+    /// Search-path entries to confine (Issue #1425).
+    pub(super) search_path_entries: Vec<String>,
 }
 
 /// Reads the read-path judgement for a command the write guard allowed.
@@ -105,8 +109,11 @@ fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
             relative_words: Vec::new(),
             program_writes: Vec::new(),
             case_c: false,
+            search_path_refusal: None,
+            search_path_entries: Vec::new(),
         };
     };
+    let search = super::search_path::inspect(&segments, text);
     let glob_shell_option = uses_glob_shell_option(text);
     // Issue #930: a word whose argument role is proven data (a read-only
     // program, a pattern, display text) is not a path. Every other word,
@@ -114,6 +121,8 @@ fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
     let roles = argument_roles::judge(&segments);
     let mut verdict = ReadVerdict {
         program_writes: roles.extra_writes.clone(),
+        search_path_refusal: search.refusal,
+        search_path_entries: search.entries,
         ..ReadVerdict::default()
     };
     for path in &roles.extra_reads {
@@ -204,6 +213,10 @@ fn merge(into: &mut ReadVerdict, other: ReadVerdict) {
     into.program_writes.extend(other.program_writes);
     into.candidates.extend(other.candidates);
     into.relative_words.extend(other.relative_words);
+    if into.search_path_refusal.is_none() {
+        into.search_path_refusal = other.search_path_refusal;
+    }
+    into.search_path_entries.extend(other.search_path_entries);
 }
 
 /// Records the `/`-less static words the caller re-checks against the

@@ -10,6 +10,7 @@ pub(crate) mod argument_roles;
 mod expansion_abs_path;
 pub(crate) mod path_tokens;
 mod read_guard;
+mod search_path;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_STREAM_BYTES: usize = 24_000;
@@ -901,6 +902,27 @@ pub fn path_confinement_rejection(
     }
     let inspection = super::bash_write_guard::inspect_working_directory(command, &root);
     let read = read_guard::inspect(command);
+    if let Some(entry) = &read.search_path_refusal {
+        return Some(search_path_rejection(entry, &root));
+    }
+    for entry in &read.search_path_entries {
+        let mut failed = !bash_path_allowed(entry, &root, &raw_root, false);
+        if !failed && !entry.starts_with('/') {
+            if inspection.undecidable {
+                failed = true;
+            }
+            for joined in inspection.relative_variants(entry) {
+                if ensure_read_candidate(&root, &joined, false).is_err()
+                    || super::path_guard::ensure_bash_write_target(&root, &joined).is_err()
+                {
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            return Some(search_path_rejection(entry, &root));
+        }
+    }
     if let Some(word) = read.unverifiable {
         let mut rejection =
             path_reference_rejection(&word, &root, Some(read_guard::UNVERIFIABLE_REASON));
@@ -1051,6 +1073,21 @@ fn is_command_form_operation(operation: &str) -> bool {
 /// inherits it.
 fn remove_shell_cdpath(command: &mut Command) {
     command.env_remove("CDPATH");
+}
+
+pub(crate) const SEARCH_PATH_GUIDANCE: &str = "put the tool or module inside the workspace and use a workspace-relative entry such as `bin` or `./lib`, use an absolute system path, or run the tool by its path instead of changing the search path";
+
+fn search_path_rejection(entry: &str, root: &Path) -> BashPathConfinementRejection {
+    let mut rejection = path_reference_rejection(entry, root, None);
+    rejection.reason = format!(
+        "search-path entry `{entry}` leaves the workspace or cannot be proven to stay in it"
+    );
+    rejection.guidance = SEARCH_PATH_GUIDANCE.to_string();
+    rejection.message = format!(
+        "bash_path_confinement_error: {}; {SEARCH_PATH_GUIDANCE}",
+        rejection.reason
+    );
+    rejection
 }
 
 fn path_reference_rejection(

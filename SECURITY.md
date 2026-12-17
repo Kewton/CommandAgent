@@ -91,6 +91,32 @@ line is marked only for an outside absolute-path candidate or when a
 system-prefix candidate has a non-plain character followed later by another
 `/`.
 
+A search-path assignment check covers the assignment word for a listed
+search-path variable (for example `PATH` or `PYTHONPATH`), wherever that word
+stands: at the start of a command, after `env`, `export`, a `VAR=` argument to
+another program, or after `set -k`. Its value is checked: an entry that names a
+home-relative location, a remaining glob, a quoted self-reference that does not
+match the variable, a brace form that cannot be resolved, a shell operator, or
+an unprovable expansion is refused; an entry that stays in the workspace is
+still confined as a read and write target from the workspace root and every
+working-directory candidate. A command that changes the working directory and
+then assigns a relative search-path entry is refused even when the value would
+stay inside the workspace, matching the existing refusal of a relative path
+after such a change.
+
+On top of that value check, auxiliary checks are best-effort additions and not
+a guarantee: they refuse most ways a listed name or an `env` word can set a
+search-path variable. They cover a whole listed name on a line with a binding
+built-in (`read`, `mapfile`, `readarray`, `getopts`, `coproc`, `wait`,
+`printf -v`, or a keyword option for `set`/`shopt`), a `for`/`select` name, a
+listed name or `env` on a line with an indirect built-in (`eval`, `trap`,
+`alias`, `compgen`, `complete`, `bind`, or a declarer with an option), an
+unquoted or declarer subscript word, and an `env` option that selects a path or
+parses a string (`-P`, `-S`, `--path`, `--split-string`). These include the
+existing `env -P`, `read` / `printf -v` / `mapfile`, `xargs`, and alias forms:
+most are refused by the auxiliary checks, but a form that is at least as simple
+as the limits below can still get through.
+
 Remaining limits of this lexical check:
 
 - Quote removal makes a quoted or escaped shell or alias word count wherever it
@@ -135,6 +161,12 @@ Remaining limits of this lexical check:
   (for example `env -P` or `java -cp`) are not inspected either, apart from the
   same best-effort check. Use `--sandbox required` when you need to prevent
   writes and reads of home secrets.
+- The search-path checks leave these limits: the code string passed to a shell
+  with `-c`; code strings handed to `eval`, `trap`, `compgen -C`/`-W`,
+  `complete -C`, or `bind -x` when quoting, escaping, or expansion splits a
+  listed name; arithmetic and subscript integer values (an outward symlink
+  named by the resulting integer is still refused); and arguments that another
+  program interprets in its own option form rather than as an assignment word.
 - `--sandbox required` does not close reads outside the workspace other than
   the home secret locations. When no kernel sandbox backend is applied (for
   example `--sandbox off`, an unavailable backend under the default `auto`, an

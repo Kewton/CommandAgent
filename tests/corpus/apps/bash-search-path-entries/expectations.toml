@@ -1,0 +1,25 @@
+case_id = "bash-search-path-entries"
+source = "Issue #1425: synthetic regression rows for the Bash search-path assignment check, its auxiliary binding and indirect checks, its env path and string options, the display and shell-code exclusions, the allowed workspace values, and the admitted known-limit rows; tests/bash_guard/issue1425_bash_search_path_entries.rs drives the public path confinement predicate over the fixture."
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.jsonl = [
+  "\"id\": \"SP-001\"",
+  "\"id\": \"SP-113\"",
+  "\"expect\": \"allow\"",
+  "\"expect\": \"reject\"",
+  "\"known_limit\": true",
+  "\"group\": \"assignment-value\"",
+  "\"group\": \"env-option\"",
+  "\"group\": \"binding-builtin\"",
+  "\"group\": \"indirect-builtin\"",
+  "\"group\": \"exclusion\"",
+  "\"group\": \"allowed-value\"",
+  "\"group\": \"known-limit-integer-values\"",
+  "\"group\": \"known-limit-other-program-arguments\"",
+  "\"group\": \"known-limit-eval-quoted-name\""
+]

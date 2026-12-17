@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Bash path confinement: search-path assignments now have their values checked wherever the assignment word stands, refusing entries that leave the workspace or cannot be proven to stay in it, and auxiliary checks refuse most ways a listed name or `env` can set a search path; workspace-relative entries remain allowed and ordinary commands keep their previous decisions. (#1425)
+
 ## [0.1.18] - 2026-12-17
 
 ### Changed
