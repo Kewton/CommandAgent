@@ -648,6 +648,22 @@ rest of the security model.
   changes after install, the reported reason can disagree with the actual grant;
   this is a reporting limit only.
 
+## Run Report Redaction Limits
+
+Run reports (`summary.md`, the Gate 3/Gate 4 transcript, and its display) mask
+registered values with the run's exact-value catalog, including report-only
+pieces split around a label separator. Three limits remain (Issue #1079):
+
+- A registered value that includes free text after the value itself is masked
+  only as that whole string. When the same secret appears elsewhere in the
+  report as the value alone, without that extra free text, the shorter form
+  remains.
+- When a registered value begins or ends partway through a word, the part of
+  the word that still appears inside another unrelated value remains.
+- A whole-report match that spans a fixed heading or label masks that heading
+  or label together with the value. Nothing leaks, but the report's shape is
+  flattened to its skeleton.
+
 ## Backlog
 
 - OS sandbox, remaining stage of #502: network and dependency-install isolation.
