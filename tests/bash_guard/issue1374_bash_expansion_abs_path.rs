@@ -1114,8 +1114,8 @@ fn fix11_a2_slash_ending_word_and_append_assignment_are_order_independent() {
         );
     }
     assert!(
-        path_confinement_rejection("n+=1; cat src/f", root).is_none(),
-        "A2 append without slash-ending word stays allowed"
+        path_confinement_rejection("n+=1; cat src/f", root).is_some(),
+        "A2 append assignment with a non-exempt slash rejects"
     );
 }
 
@@ -1202,6 +1202,47 @@ fn fix12_system_prefix_candidate_suffixes_are_checked_independently() {
         assert!(
             path_confinement_rejection(command, root).is_none(),
             "system-prefix suffix ordinary allow: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix13_r1_append_assignment_is_counted_after_quote_removal() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "PATH=/usr/.; PATH+=./outside/secret; evil",
+        "export PATH=/usr/. PATH+=./outside/secret; evil",
+        "export PYTHONPATH=/usr/.; PYTHONPATH+=./outside/secret/py; python3 -c 'import evilmod'",
+        "for PATH in /usr/.; do PATH+=./outside/secret; evil; done",
+        "PATH=/usr/bin/.; PATH+=./.; PATH+=./outside/secret; evil",
+        "PATH=; PATH+=/usr/.; PATH+=./outside/secret; evil",
+        "export PATH=/usr/.; export PA\"TH+=\"./outside/secret; evil",
+        "export PATH=/usr/.; export PATH\\+=./outside/secret; evil",
+        "PATH=/usr/. ; f() { PATH+=./outside/secret ; evil ; } ; f",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "R1 append assignment rejection: {command:?}"
+        );
+    }
+    assert!(
+        path_confinement_rejection("n+=1; echo ok", root).is_none(),
+        "R1 append assignment without non-exempt slash stays allowed"
+    );
+}
+
+#[test]
+fn fix13_localhost_is_compared_case_insensitively() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "BASE_URL=http://LOCALHOST:3000/api npm test",
+        "BASE_URL=http://LocalHost/api npm test",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "localhost case-insensitive URL allow: {command:?}"
         );
     }
 }

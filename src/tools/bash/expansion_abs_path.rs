@@ -1263,7 +1263,7 @@ fn is_single_url_value(value: &str) -> bool {
     if host.is_empty() || host.contains('/') {
         return false;
     }
-    let host_allowed = host.contains('.') || host == "localhost";
+    let host_allowed = host.contains('.') || host.eq_ignore_ascii_case("localhost");
     match (parts.next(), parts.next()) {
         (None, None) => host_allowed,
         (Some(port), None) => {
@@ -1382,28 +1382,17 @@ fn raw_variable_side_violation(line: &str) -> bool {
             }
         }
     }
-    let mut has_slash_ending_word = false;
-    let mut has_append_assignment = false;
     for token in &tokens {
         let RawToken::Word(word) = token else {
             continue;
         };
         let removed = quote_remove_word(word);
-        if removed.text.ends_with('/') {
-            has_slash_ending_word = true;
-        }
         let Some(value_start) = raw_assignment_value_start(&removed.text) else {
             continue;
         };
         if removed.text[..value_start].ends_with("+=") {
-            has_append_assignment = true;
+            return true;
         }
-        if removed.text[value_start..].ends_with('/') {
-            has_slash_ending_word = true;
-        }
-    }
-    if has_slash_ending_word && has_append_assignment {
-        return true;
     }
     let mut index = 0usize;
     while index < tokens.len() {

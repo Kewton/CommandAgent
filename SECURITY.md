@@ -56,22 +56,22 @@ assignments (`NAME=(` and `NAME+=(`), loop variable names or `for`/`select`
 words after `in` with those command characters, `for`/`select` list words
 containing both `:` and `/` (with the same whole-value URL exception), a
 `for`/`select` without `in` whose following form reaches `do` or `{` after an
-optional `;` or newline, a `NAME+=` assignment together with a quote-removed
-word ending with `/` (or an assignment whose quote-removed value ends with `/`)
-anywhere on the line regardless of order, and `getopts` words judged after
-quote removal also count. Quoted assignment words after an earlier `export`,
-`env`, `declare`, `typeset`, `local`, or `readonly` in the same simple command
-are judged after quote removal while their pre-quote-removal value is checked
-by these assignment rules; redirects, including redirect ampersands and
-redirect pipes, do not end this context. A word starting with `NAME[` counts
-when its bracket depth never returns to zero, including nested brackets. These
-variable-assignment-side rules refuse a line only when it contains a non-exempt
-`/`; slashes inside single quotes count for this condition. As complementary
-evaluation-side checks, words that assign to array subscripts (including
-compound assignment forms), assignments to integer-valued special shell
-variables, and `test`/`[` value-existence options (`-v`) count as well. A `trap` invocation is excluded only when its whole simple command
-exactly matches the narrow non-evaluating shape: the `trap` word, an optional
-option terminator, one independent empty-quote or reset action word, and plain
+optional `;` or newline, a `NAME+=` assignment judged after quote removal, and
+`getopts` words judged after quote removal also count. Quoted assignment words
+after an earlier `export`, `env`, `declare`, `typeset`, `local`, or `readonly`
+in the same simple command are judged after quote removal while their
+pre-quote-removal value is checked by these assignment rules; redirects,
+including redirect ampersands and redirect pipes, do not end this context. A
+word starting with `NAME[` counts when its bracket depth never returns to zero,
+including nested brackets. These variable-assignment-side rules refuse a line
+only when it contains a non-exempt `/`; slashes inside single quotes count for
+this condition. As complementary evaluation-side checks, words that assign to
+array subscripts (including compound assignment forms), assignments to
+integer-valued special shell variables, and `test`/`[` value-existence options
+(`-v`) count as well. A `trap` invocation is excluded only when its whole simple
+command exactly matches the narrow non-evaluating shape: the `trap` word, an
+optional option terminator, one independent empty-quote or reset action word,
+and plain
 signal tokens, or a display-only listing option followed by plain signal
 tokens; any redirect, expansion, shell operator, quote concatenation, non-plain
 token, or non-empty action counts, and multiple invocations are judged
@@ -110,7 +110,11 @@ Remaining limits of this lexical check:
 - Lexical inspection cannot follow every indirect reference: a value assembled
   at run time, an alias or variable whose target name is not visible in the
   quoted text, or a name produced by a built-in whose behavior cannot be
-  resolved statically remains outside what this check can prove.
+  resolved statically remains outside what this check can prove. Paths that
+  another program assembles from its argument or environment-variable values
+  (for example an external command that rewrites arguments into a path, or a
+  language runtime that searches module paths from an environment-variable
+  list) are not inspected.
 - The check reads syntax only and does not count glob characters, so glob
   expansion still relies on the existing expansion proof. It does not inspect
   variable values, scripts in other files, or commands assembled by `xargs`.

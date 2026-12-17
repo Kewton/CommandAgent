@@ -500,7 +500,7 @@
 {"id": "FIX11-10", "command": "export PYTHONPATH; for PYTHONPATH in /; do PYTHONPATH+=outside/secret/py; done; python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix11"}
 {"id": "FIX11-11", "command": "f() { PATH+=outside/secret; evil; }; PATH=/; f", "expect": "reject", "known_limit": false, "group": "fix11"}
 {"id": "FIX11-12", "command": "for i in 1 2; do PATH+=outside/secret; evil; PATH=/; done", "expect": "reject", "known_limit": false, "group": "fix11"}
-{"id": "FIX11-13", "command": "n+=1; cat src/f", "expect": "allow", "known_limit": false, "group": "fix11"}
+{"id": "FIX11-13", "command": "n+=1; cat src/f", "expect": "reject", "known_limit": false, "group": "fix11"}
 {"id": "FIX11-14", "command": "set -- /usr/bin:/outside/secret; for PATH; { evil; }", "expect": "reject", "known_limit": false, "group": "fix11"}
 {"id": "FIX11-15", "command": "f() { for PATH; { evil; }; }; f /usr/bin:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix11"}
 {"id": "FIX11-16", "command": "function f { for PATH; { evil; }; }; f /usr/bin:/outside/secret", "expect": "reject", "known_limit": false, "group": "fix11"}
@@ -532,3 +532,15 @@
 {"id": "FIX12-16", "command": "docker run -v /tmp/x:/tmp/x img", "expect": "allow", "known_limit": false, "group": "fix12"}
 {"id": "FIX12-17", "command": "find /usr/lib -path '/usr/lib/*/x'", "expect": "allow", "known_limit": false, "group": "fix12"}
 {"id": "FIX12-18", "command": "ls /tmp/日本語/x", "expect": "allow", "known_limit": false, "group": "fix12"}
+{"id": "FIX13-01", "command": "PATH=/usr/.; PATH+=./outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-02", "command": "export PATH=/usr/. PATH+=./outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-03", "command": "export PYTHONPATH=/usr/.; PYTHONPATH+=./outside/secret/py; python3 -c 'import evilmod'", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-04", "command": "for PATH in /usr/.; do PATH+=./outside/secret; evil; done", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-05", "command": "PATH=/usr/bin/.; PATH+=./.; PATH+=./outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-06", "command": "PATH=; PATH+=/usr/.; PATH+=./outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-07", "command": "export PATH=/usr/.; export PA\"TH+=\"./outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-08", "command": "export PATH=/usr/.; export PATH\\+=./outside/secret; evil", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-09", "command": "PATH=/usr/. ; f() { PATH+=./outside/secret ; evil ; } ; f", "expect": "reject", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-10", "command": "n+=1; echo ok", "expect": "allow", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-11", "command": "BASE_URL=http://LOCALHOST:3000/api npm test", "expect": "allow", "known_limit": false, "group": "fix13"}
+{"id": "FIX13-12", "command": "BASE_URL=http://LocalHost/api npm test", "expect": "allow", "known_limit": false, "group": "fix13"}
