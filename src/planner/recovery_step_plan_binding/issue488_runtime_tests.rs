@@ -25,6 +25,7 @@ fn raw(root: &Path, command: &str) -> crate::bounded_process::BoundedProcessOutp
 
 #[test]
 fn issue488_real_node_matrix_preserves_classification_and_failure_observations() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let cases: Vec<serde_json::Value> = serde_json::from_str(&fixture("matrix.json")).unwrap();
     assert_eq!(cases.len(), 24);
     let mut observations = Vec::new();

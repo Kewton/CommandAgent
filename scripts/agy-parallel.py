@@ -6,13 +6,16 @@ Rules for who may run this and when: docs/dev/parallel-dev-harness.md, section 1
 Each brief gets its own throwaway copy of this repository at one commit. The
 copy is built with ``git archive`` and unpacked with ``tarfile`` (``filter=
 "data"``), so it holds tracked files only and no ``.git`` directory: it shares
-no refs, hooks or configuration with the source. Right before and right after
-the run, the copy is recorded entry by entry (path, type, mode, size and
-SHA-256, or a symlink target) through directory descriptors, without following
-links. Nothing inside the copy is executed and no ``git`` reads it. A copy that
-differs from the record is ``modified_files`` and is kept; an unchanged one is
-removed. This is not a sandbox: it does not stop ``agy`` from reading or writing
-paths outside its copy.
+no refs, hooks or configuration with the source. Every copy is unpacked from
+the archive and recorded before the first agent starts, and the archive is
+removed before that start. The copy, including its root directory's mode, is
+recorded entry by entry before launch and again right after the run (path, type,
+mode, size and SHA-256, or a symlink target) through directory descriptors,
+without following links. Nothing inside the copy is executed and no ``git``
+reads it. A copy that differs from the record or the earlier snapshot is
+``modified_files`` and is kept; an unchanged one is removed. This is not a
+sandbox: it does not stop ``agy`` from reading or writing paths outside its
+copy.
 
 A soft denial is its own status: headless ``agy`` exits 0 when it could not ask
 for a tool permission, so a non-empty ``denied_actions`` array or the
@@ -49,6 +52,7 @@ DEFAULT_TIMEOUT_SECONDS = 900
 MAX_BRIEF_CHARS = 10_000
 GRACE_SECONDS = 5.0
 POLL_SECONDS = 0.1
+MAX_WALK_DEPTH = 64
 SUCCESS_STATUS = "SUCCESS"
 # Headless mode soft-denies a tool it cannot ask about, then continues and
 # exits 0. The notice it prints on stderr is shown in the approved runs
@@ -172,73 +176,138 @@ def end_group(process: subprocess.Popen) -> bool:
     return False
 
 
-def snapshot(directory: int) -> dict[str, tuple]:
-    """Record every entry under an open directory, following nothing."""
-    entries: dict[str, tuple] = {}
-    walk(directory, "", entries)
-    return entries
+def open_directory(root: int, parts: list[str]) -> int:
+    """Open a directory below ``root`` one component at a time, never a link."""
+    parent = root
+    current = None
+    try:
+        for part in parts:
+            child = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=parent,
+            )
+            if current is not None:
+                os.close(current)
+            current = child
+            parent = current
+    except BaseException:
+        if current is not None:
+            os.close(current)
+        raise
+    assert current is not None
+    return current
 
 
 def walk(directory: int, prefix: str, entries: dict[str, tuple]) -> None:
-    with os.scandir(directory) as listing:
-        names = sorted(entry.name for entry in listing)
-    for name in names:
-        path = f"{prefix}/{name}" if prefix else name
-        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        mode = stat.S_IMODE(info.st_mode)
-        if stat.S_ISLNK(info.st_mode):
-            entries[path] = ("link", mode, os.readlink(name, dir_fd=directory))
-        elif stat.S_ISDIR(info.st_mode):
-            child = os.open(
-                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory
-            )
-            try:
-                child_info = os.fstat(child)
-                if not stat.S_ISDIR(child_info.st_mode):
-                    entries[path] = ("other", mode, stat.S_IFMT(child_info.st_mode))
-                    continue
-                entries[path] = ("dir", stat.S_IMODE(child_info.st_mode), None)
-                walk(child, path, entries)
-            finally:
-                os.close(child)
-        elif stat.S_ISREG(info.st_mode):
-            if info.st_nlink != 1:
-                # A file with another link may be an inode outside the copy;
-                # record the link count and never open or read its content.
-                entries[path] = ("linked", mode, info.st_nlink)
-                continue
-            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
-            try:
-                file_info = os.fstat(handle)
-                if not stat.S_ISREG(file_info.st_mode):
-                    entries[path] = ("other", mode, stat.S_IFMT(file_info.st_mode))
-                    continue
-                if file_info.st_nlink != 1:
-                    entries[path] = ("linked", mode, file_info.st_nlink)
-                    continue
-                digest = hashlib.sha256()
-                while True:
-                    chunk = os.read(handle, 1 << 20)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                entries[path] = (
-                    "file",
-                    stat.S_IMODE(file_info.st_mode),
-                    (file_info.st_size, digest.hexdigest()),
-                )
-            finally:
-                os.close(handle)
+    """Record a tree iteratively, reopening directories from the root.
+
+    Holding one descriptor per directory level would both recurse past the
+    interpreter limit and starve sibling threads when the descriptor limit is
+    low. Reopening from the root keeps at most two descriptors open here, and a
+    path deeper than the cap fails closed as an ordinary scan error.
+    """
+    pending = [prefix]
+    while pending:
+        current_prefix = pending.pop()
+        if current_prefix:
+            parts = current_prefix.split("/")
+            if len(parts) > MAX_WALK_DEPTH:
+                raise OSError(f"directory depth exceeds {MAX_WALK_DEPTH}")
+            directory_fd = open_directory(directory, parts)
         else:
-            entries[path] = ("other", mode, stat.S_IFMT(info.st_mode))
+            directory_fd = directory
+        try:
+            with os.scandir(directory_fd) as listing:
+                names = sorted(entry.name for entry in listing)
+            children = []
+            for name in names:
+                path = f"{current_prefix}/{name}" if current_prefix else name
+                info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                mode = stat.S_IMODE(info.st_mode)
+                if stat.S_ISLNK(info.st_mode):
+                    entries[path] = (
+                        "link",
+                        mode,
+                        os.readlink(name, dir_fd=directory_fd),
+                    )
+                elif stat.S_ISDIR(info.st_mode):
+                    child = os.open(
+                        name,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        child_info = os.fstat(child)
+                        if not stat.S_ISDIR(child_info.st_mode):
+                            entries[path] = (
+                                "other",
+                                mode,
+                                stat.S_IFMT(child_info.st_mode),
+                            )
+                            continue
+                        entries[path] = (
+                            "dir",
+                            stat.S_IMODE(child_info.st_mode),
+                            None,
+                        )
+                    finally:
+                        os.close(child)
+                    children.append(path)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink != 1:
+                        # A file with another link may be an inode outside the
+                        # copy; record the link count and never open or read its
+                        # content.
+                        entries[path] = ("linked", mode, info.st_nlink)
+                        continue
+                    handle = os.open(
+                        name,
+                        os.O_RDONLY | os.O_NOFOLLOW,
+                        dir_fd=directory_fd,
+                    )
+                    try:
+                        file_info = os.fstat(handle)
+                        if not stat.S_ISREG(file_info.st_mode):
+                            entries[path] = (
+                                "other",
+                                mode,
+                                stat.S_IFMT(file_info.st_mode),
+                            )
+                            continue
+                        if file_info.st_nlink != 1:
+                            entries[path] = ("linked", mode, file_info.st_nlink)
+                            continue
+                        digest = hashlib.sha256()
+                        while True:
+                            chunk = os.read(handle, 1 << 20)
+                            if not chunk:
+                                break
+                            digest.update(chunk)
+                        entries[path] = (
+                            "file",
+                            stat.S_IMODE(file_info.st_mode),
+                            (file_info.st_size, digest.hexdigest()),
+                        )
+                    finally:
+                        os.close(handle)
+                else:
+                    entries[path] = ("other", mode, stat.S_IFMT(info.st_mode))
+            pending.extend(reversed(children))
+        finally:
+            if current_prefix:
+                os.close(directory_fd)
 
 
 def snapshot_at(root: int, name: str) -> dict[str, tuple]:
     child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
     try:
-        if not stat.S_ISDIR(os.fstat(child).st_mode):
+        info = os.fstat(child)
+        if not stat.S_ISDIR(info.st_mode):
             raise OSError(f"{name} is no longer a directory")
-        return snapshot(child)
+        entries: dict[str, tuple] = {".": ("dir", stat.S_IMODE(info.st_mode), None)}
+        walk(child, "", entries)
+        return entries
     finally:
         os.close(child)
 
@@ -286,14 +355,22 @@ def interpret(stdout: bytes, stderr: str, returncode: int) -> dict:
     if returncode != 0:
         if notice:
             return {"status": "denied", **carried}
-        return {"status": "failed", "detail": f"agy exited with {returncode}", **carried}
+        return {
+            "status": "failed",
+            "detail": f"agy exited with {returncode}",
+            **carried,
+        }
     if answer is None:
         if notice:
             return {"status": "denied", **carried}
         return {"status": "bad_output", "detail": detail}
     status = answer.get("status")
     if not isinstance(status, str):
-        return {"status": "bad_output", "detail": "status is missing or not a string", **carried}
+        return {
+            "status": "bad_output",
+            "detail": "status is missing or not a string",
+            **carried,
+        }
     denied = answer.get("denied_actions", [])
     if not isinstance(denied, list) or not all(
         isinstance(item, dict) for item in denied
@@ -336,7 +413,16 @@ def run_agy(
         "--print-timeout",
         f"{seconds}s",
     ]
-    with stdout_path.open("wb") as out, stderr_path.open("wb") as err:
+    try:
+        out = stdout_path.open("wb")
+    except OSError as error:
+        return {"status": "not_started", "detail": str(error)}
+    try:
+        err = stderr_path.open("wb")
+    except OSError as error:
+        out.close()
+        return {"status": "not_started", "detail": str(error)}
+    with out, err:
         with START_LOCK:
             if stop.is_set():
                 return {"status": "interrupted"}
@@ -378,6 +464,34 @@ def run_agy(
     return interpret(stdout, stderr, process.returncode)
 
 
+def prepare_copy(clone: Path, tar_path: Path) -> None:
+    clone.mkdir()
+    with tarfile.open(tar_path, "r:") as archive:
+        archive.extractall(clone, filter="data")
+
+
+def remove_clone(clone: Path, work: Path, work_fd: int) -> bool:
+    if not same_directory(work, work_fd):
+        return False
+    shutil.rmtree(clone)
+    return True
+
+
+def discard_unchanged_clone(
+    clone: Path, work: Path, work_fd: int, before: dict[str, tuple]
+) -> bool:
+    try:
+        current = snapshot_at(work_fd, clone.name)
+    except OSError:
+        return False
+    if current != before:
+        return False
+    try:
+        return remove_clone(clone, work, work_fd)
+    except OSError:
+        return False
+
+
 def run_job(
     index: int,
     path: Path,
@@ -388,46 +502,88 @@ def run_job(
     work_fd: int,
     tar_path: Path,
     stop: threading.Event,
+    prepared: dict | None = None,
 ) -> dict:
     name = f"{index:02d}-{path.stem}"
     result: dict = {"name": name, "brief": str(path), "revision": sha}
     clone = work / name
+    before = None
     if stop.is_set():
         result["status"] = "interrupted"
+        if prepared is not None and "snapshot" in prepared:
+            before = prepared["snapshot"]
+            if not discard_unchanged_clone(clone, work, work_fd, before):
+                result["kept_clone"] = str(clone)
+    elif prepared is not None:
+        if "error" in prepared:
+            result.update({"status": "setup_failed", "detail": prepared["error"]})
+        else:
+            before = prepared["snapshot"]
     else:
         try:
-            clone.mkdir()
-            with tarfile.open(tar_path, "r:") as archive:
-                archive.extractall(clone, filter="data")
+            prepare_copy(clone, tar_path)
             before = snapshot_at(work_fd, name)
         except (OSError, tarfile.TarError) as error:
             result.update({"status": "setup_failed", "detail": str(error)})
+    if "status" not in result and before is not None:
+        if stop.is_set():
+            result["status"] = "interrupted"
+            if not discard_unchanged_clone(clone, work, work_fd, before):
+                result["kept_clone"] = str(clone)
         else:
-            result.update(
-                run_agy(brief, clone, options.out / name, options.timeout, stop)
-            )
-            if result["status"] == "not_stopped":
+            try:
+                current = snapshot_at(work_fd, name)
+            except OSError as error:
+                result.update({"status": "scan_failed", "detail": str(error)})
                 result["kept_clone"] = str(clone)
             else:
-                try:
-                    after = snapshot_at(work_fd, name)
-                except OSError as error:
-                    result.update({"status": "scan_failed", "detail": str(error)})
+                if current != before:
+                    result["status"] = "modified_files"
                     result["kept_clone"] = str(clone)
+                elif stop.is_set():
+                    result["status"] = "interrupted"
+                    if not discard_unchanged_clone(clone, work, work_fd, before):
+                        result["kept_clone"] = str(clone)
                 else:
-                    if after != before:
-                        result["status"] = "modified_files"
+                    result.update(
+                        run_agy(brief, clone, options.out / name, options.timeout, stop)
+                    )
+                    if result["status"] == "not_stopped":
                         result["kept_clone"] = str(clone)
-                    elif same_directory(work, work_fd):
-                        shutil.rmtree(clone)
                     else:
-                        result.update(
-                            {
-                                "status": "scan_failed",
-                                "detail": "the work directory was replaced",
-                            }
-                        )
-                        result["kept_clone"] = str(clone)
+                        try:
+                            after = snapshot_at(work_fd, name)
+                        except OSError as error:
+                            result.update(
+                                {"status": "scan_failed", "detail": str(error)}
+                            )
+                            result["kept_clone"] = str(clone)
+                        else:
+                            if after != before:
+                                result["status"] = "modified_files"
+                                result["kept_clone"] = str(clone)
+                            else:
+                                try:
+                                    removed = remove_clone(clone, work, work_fd)
+                                except OSError as error:
+                                    result.update(
+                                        {
+                                            "status": "scan_failed",
+                                            "detail": str(error),
+                                        }
+                                    )
+                                    result["kept_clone"] = str(clone)
+                                else:
+                                    if not removed:
+                                        result.update(
+                                            {
+                                                "status": "scan_failed",
+                                                "detail": (
+                                                    "the work directory was replaced"
+                                                ),
+                                            }
+                                        )
+                                        result["kept_clone"] = str(clone)
     (options.out / f"{name}.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -457,6 +613,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str]) -> int:
+    if (
+        os.environ.get("CM_WORKER_SANDBOX") == "1"
+        or os.environ.get("CM_ROLE") == "worker"
+    ):
+        print(
+            "Refused: agy is not asked from a worker session. Nothing was started.",
+            file=sys.stderr,
+        )
+        return 33
     options = parse_args(argv)
     if os.environ.get("CM_RUN_ORIGIN") == "schedule":
         print(
@@ -489,9 +654,17 @@ def main(argv: list[str]) -> int:
         top = git(options.repo, git_home, "rev-parse", "--show-toplevel")
         if Path(top.decode("utf-8", "surrogateescape").strip()).resolve() != ROOT:
             raise UsageError("the source is not this repository")
-        sha = git(
-            options.repo, git_home, "rev-parse", "--verify", f"{options.rev}^{{commit}}"
-        ).decode("ascii").strip()
+        sha = (
+            git(
+                options.repo,
+                git_home,
+                "rev-parse",
+                "--verify",
+                f"{options.rev}^{{commit}}",
+            )
+            .decode("ascii")
+            .strip()
+        )
         if tracked_has_dotenv(options.repo, git_home, sha):
             raise UsageError(f"{sha} tracks a .env file")
         options.out.mkdir(parents=True, exist_ok=True)
@@ -527,6 +700,20 @@ def main(argv: list[str]) -> int:
         signal.signal(number, request_stop)
     work_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        prepared: dict[int, dict] = {}
+        for index, (path, _brief) in enumerate(briefs, start=1):
+            if stop.is_set():
+                break
+            name = f"{index:02d}-{path.stem}"
+            try:
+                prepare_copy(work / name, tar_path)
+                prepared[index] = {"snapshot": snapshot_at(work_fd, name)}
+            except (OSError, tarfile.TarError) as error:
+                prepared[index] = {"error": str(error)}
+        try:
+            tar_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         with ThreadPoolExecutor(max_workers=options.jobs) as pool:
             futures = [
                 pool.submit(
@@ -540,6 +727,7 @@ def main(argv: list[str]) -> int:
                     work_fd,
                     tar_path,
                     stop,
+                    prepared.get(index),
                 )
                 for index, (path, brief) in enumerate(briefs, start=1)
             ]
@@ -548,7 +736,10 @@ def main(argv: list[str]) -> int:
         results = [future.result() for future in futures]
     finally:
         if same_directory(work, work_fd):
-            tar_path.unlink(missing_ok=True)
+            try:
+                tar_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             if not any(work.iterdir()):
                 work.rmdir()
         os.close(work_fd)

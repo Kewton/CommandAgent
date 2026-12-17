@@ -808,8 +808,7 @@ mod tests {
             }
         });
         let target = stage.root.join("out/settings.json");
-        std::fs::write(&target, OLD).unwrap();
-        crate::exec_fixture::stage(&target, None, "6755");
+        crate::exec_fixture::stage(&target, Some(std::str::from_utf8(OLD).unwrap()), "6755");
         attempt(&stage, "out/settings.json").unwrap();
         assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o7777, 0o755);
         std::fs::remove_file(&target).unwrap();

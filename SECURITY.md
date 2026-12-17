@@ -25,6 +25,123 @@ execute hostile projects or hostile instructions safely.
   rather than every workspace credential on every platform, and the sandbox is
   absent when the backend is unavailable.
 
+## Bash Expansion and Path Lexical Check
+
+Before a Bash command starts, the lexical guard also refuses a command line that
+combines shell expansion syntax (a dollar expansion other than `$?`, a backtick
+substitution, a brace expansion, a nested shell invocation, a here-string, or a
+process substitution) with any `/` outside single quotes. Shell words used for
+the nested-shell, string/arithmetic/subscript-evaluating and declaration
+built-in, and alias/indirection check are judged after quote removal; whole
+words, identifier fragments, and both sides of an assignment are matched, with
+long unique names matched inside a word and built-in names matched as whole
+words or identifier fragments. Only word forms that can evaluate a string or
+arithmetic expression or re-parse an assignment remain in that set; ordinary
+execution/lookup prefixes and exports without function export are not counted
+by it. Conditional forms count when the value option or arithmetic comparison
+that activates evaluation is present. Independently of the preceding word, a
+word with an array-subscript shape that contains expansion syntax counts, and
+literal expansion syntax after an arithmetic-evaluating word counts. Outside
+single quotes (including double quotes, ANSI-C quoting, and parameter-expansion
+contexts), an escaped dollar or escaped backtick also counts as expansion
+syntax even when the shell does not expand it at that point. On the
+variable-assignment side, an assignment value (before quote removal,
+including text inside single quotes) containing `$`, backtick, `;`, `&`, `|`,
+`(`, `)`, `<`, `>`, newline, or backslash counts, as does a value containing
+both `:` and `/` unless the whole value is one URL (`scheme://host[:port][/path]`,
+with a letter-starting scheme of letters, digits, `+`, `.`, or `-`, a host
+without `/` or `:` that contains `.` or is `localhost` whether or not a port is
+present, a numeric port when present, and a path without `:`). Compound
+assignments (`NAME=(` and `NAME+=(`), loop variable names or `for`/`select`
+words after `in` with those command characters, `for`/`select` list words
+containing both `:` and `/` (with the same whole-value URL exception), a
+`for`/`select` without `in` whose following form reaches `do` or `{` after an
+optional `;` or newline, a `NAME+=` assignment judged after quote removal, and
+`getopts` words judged after quote removal also count. Quoted assignment words
+after an earlier `export`, `env`, `declare`, `typeset`, `local`, or `readonly`
+in the same simple command are judged after quote removal while their
+pre-quote-removal value is checked by these assignment rules; redirects,
+including redirect ampersands and redirect pipes, do not end this context. A
+word starting with `NAME[` counts when its bracket depth never returns to zero,
+including nested brackets. These variable-assignment-side rules refuse a line
+only when it contains a non-exempt `/`; slashes inside single quotes count for
+this condition. As complementary evaluation-side checks, words that assign to
+array subscripts (including compound assignment forms), assignments to
+integer-valued special shell variables, and `test`/`[` value-existence options
+(`-v`) count as well. A `trap` invocation is excluded only when its whole simple
+command exactly matches the narrow non-evaluating shape: the `trap` word, an
+optional option terminator, one independent empty-quote or reset action word,
+and plain signal tokens, or a display-only listing option followed by plain
+signal tokens; any redirect, expansion, shell operator, quote concatenation,
+non-plain token, or non-empty action counts, and multiple invocations are
+judged separately at simple command and frame boundaries. An alias word, an
+assignment value naming a nested shell word, or enabling alias expansion also
+counts. For
+both the expansion-side and variable-assignment-side rules, a slash is exempt
+only when its whole space/tab-delimited token is a plain path matching the
+narrow system-prefix allowlist (`/usr`, `/bin`, `/opt`, `/etc`, `/tmp`, or
+`/dev/null`) with no `.`/`..` segments. As a best-effort addition, an outside
+absolute path written after a separator in a system-prefix candidate is usually
+refused as well, including inside single quotes; words judged as search
+patterns or display text remain excluded. This is not a guarantee for strings
+that another program interprets. This check is in addition to the
+recognized write target and read-path checks and applies to the Bash tool. For
+outside-workspace output annotation, word-based lexer rules are not used: a
+line is marked only for an outside absolute-path candidate or when a
+system-prefix candidate has a non-plain character followed later by another
+`/`.
+
+Remaining limits of this lexical check:
+
+- Quote removal makes a quoted or escaped shell or alias word count wherever it
+  appears; there is no command-position exception. A standalone `.` or `source`
+  word is counted as a nested shell invocation only when an argument follows
+  it, and neither word is counted when it is a path basename. Only space and tab
+  separate words for this rule; other whitespace characters are ordinary
+  characters, while a newline still ends a line.
+- For the expansion-side rule only, a line whose only `/` characters are inside
+  single quotes is not counted, for example the body of a script passed as a
+  quoted argument to `sh -c '…'`. Escaped dollars and escaped backticks inside
+  single quotes are likewise treated as literal text for this rule. This
+  limitation does not apply to the variable-assignment-side rules: when one of
+  those rules matches, a `/` inside single quotes still counts toward the
+  non-exempt-slash condition. As a best-effort addition, an outside path
+  written after a system prefix is usually refused even inside single quotes;
+  this is not a guarantee for strings that another program interprets. Such a
+  command may still be allowed or refused by the other lexical checks.
+- Lexical inspection cannot follow every indirect reference: a value assembled
+  at run time, an alias or variable whose target name is not visible in the
+  quoted text, or a name produced by a built-in whose behavior cannot be
+  resolved statically remains outside what this check can prove. Paths that
+  another program assembles from its argument or environment-variable values
+  (for example an external command that rewrites arguments into a path, or a
+  language runtime that searches module paths from an environment-variable
+  list) are not inspected.
+- The check reads syntax only and does not count glob characters, so glob
+  expansion still relies on the existing expansion proof. It does not inspect
+  variable values, scripts in other files, or commands assembled by `xargs`.
+  Forms that put values into variables through `read`, `printf -v`, `mapfile`,
+  or similar built-ins are not counted by the variable-assignment-side rules;
+  as a best-effort addition, an outside path written after a system prefix is
+  usually refused (not a guarantee for strings that another program interprets),
+  while other forms (such as code strings without that prefix) are not
+  inspected.
+- Code or command strings handed to another program (a shell's `-c` string,
+  an inline script-language body, or a command carried through VCS
+  configuration, for example) are not inspected by this lexical check, except
+  that, as a best-effort addition, an outside path written after a system
+  prefix is usually refused; this is not a guarantee for strings that another
+  program interprets. Path lists that another program interprets as arguments
+  (for example `env -P` or `java -cp`) are not inspected either, apart from the
+  same best-effort check. Use `--sandbox required` when you need to prevent
+  writes and reads of home secrets.
+- `--sandbox required` does not close reads outside the workspace other than
+  the home secret locations. When no kernel sandbox backend is applied (for
+  example `--sandbox off`, an unavailable backend under the default `auto`, an
+  old kernel, or a nested container), this lexical check is the only defence;
+  use `--sandbox required` when you need to prevent writes and reads of home
+  secrets.
+
 ## `--allow` and `--yes`
 
 `--allow` installs a hard tool-class ceiling for a run. `read` admits
@@ -147,22 +264,41 @@ command before the shell starts.
   both backends import. Denial is decided by name and path: it closes a
   credential reached through a non-secret symlink, a file named by an environment
   variable such as `BASH_ENV`, and a name an interpreter assembles at run time
-  when that assembled name is itself a denied name. It does not deny a new name:
-  on macOS, renaming a credential inside the writable workspace, or copying it to
-  another name, leaves the credential readable under the new name. This is a
-  documented limit (Issue #669). A `file-write*` deny on the names would stop
-  renaming a credential that is denied by its basename (`.env`, `.npmrc`,
-  `.ssh`), but the credentials denied by a path sequence (`.aws/credentials`,
-  `.docker/config.json`,
-  `.config/gcloud/application_default_credentials.json`) can be reached by
-  renaming a parent directory, so a name deny alone could not close the hole
-  and it is left as a limit.
+  when that assembled name is itself a denied name. Seatbelt matches the resolved
+  path, so a symlink to a credential is denied, and copying a credential fails
+  because the source read is denied. It does not deny a new name: on macOS,
+  renaming a credential inside the writable workspace leaves the credential
+  readable under the new name, and renaming a parent directory can reach a
+  credential denied by a path sequence. This is a documented limit (Issue #669).
+  Issue #696 decided not to close it: closing it would need a
+  `file-write-unlink` or `file-write*` deny on those names. A `file-write-unlink`
+  deny stops unlink, rename, and atomic write (the rename-over step) but not new
+  creation or overwrite; a `file-write*` deny also stops creation and overwrite.
+  Both would break legitimate tasks that never spell the credential name in the
+  command string, such as a script, a verifier or dependency-setup step, an
+  atomic write, or `git checkout`/`git stash` creating or updating `.env` and
+  similar files, so the sandbox rules stay unchanged. Instead, the Bash lexical
+  guard (Issue #501) refuses a reference to a credential name before execution,
+  including `mv .env x`, `cp .env x`, and `ln -s .env x`; the regression test is
+  `bash_moving_copying_or_linking_a_credential_is_denied_before_execution` in
+  `tests/bash_guard/issue501_sensitive_paths.rs`. The lexical guard is syntactic
+  and can be bypassed by a dynamically assembled name or an indirect script, so
+  the OS read sandbox remains the last layer and the macOS rename limit above
+  still applies. `--sandbox required` refuses Bash, verifier, and dependency-setup
+  commands with `bash_sandbox_unavailable` when the backend is unavailable; the
+  default `auto` continues with lexical checks only in that case. The credentials
+  denied by a path sequence (`.aws/credentials`, `.docker/config.json`,
+  `.config/gcloud/application_default_credentials.json`,
+  `.cargo/credentials.toml`, `.cargo/credentials`) can also be reached by
+  renaming a parent directory; that limit is unchanged.
   - A secret reached from an off-list path through a bind mount, or through a
     hardlink created outside the isolation, is not denied on either OS. Creating
     such a hardlink inside the isolation is denied by the write sandbox.
   On Linux only the home secret locations are denied: a workspace credential is
   closed lexically for a named reference, and a non-secret symlink to it is not
-  closed by the read layer (decision 4 of #502). Linux rewrites the deny list as
+  closed by the read layer (decision 4 of #502). The workspace credential is not
+  denied by the Linux OS read layer at all, so the lexical guard is its only
+  layer before and after a rename. Linux rewrites the deny list as
   a read-allow list rebuilt at each command's start, so a location created after
   a command starts is not readable inside that command; listing a directory the
   run did not allow fails by design: `ls /`, `ls $HOME`, and `echo $HOME/*` do
@@ -290,6 +426,22 @@ The applied write-probe record is under
 applied read-probe record is under
 `tests/corpus/apps/issue502-indirect-read/fixtures/macos-probe-results.md`.
 
+## Workflow Prevalidation
+
+A `--workflow` run installs the OS sandbox once for the run workspace, then
+derives and prevalidates origin reproducer candidates in the origin directory
+(Issue #1030). Before any candidate runs, the installed sandbox is reconciled
+with the origin workspace through the same `reconcile_workspace` path a workflow
+child node uses. When the origin differs from the run workspace, the sandbox is
+recorded as not applied with the existing different-workspace reason
+(`bash_sandbox_status` with `applied=false`), and no candidate command runs
+under the run workspace's policy: `auto` records the candidate as unavailable
+without running it, and `required` refuses it with `bash_sandbox_unavailable`.
+A refusal or a sandbox-denied write failure is not bound as a subject failure,
+so it cannot become an origin reproducer binding. When the origin equals the
+run workspace, the sandbox stays applied and prevalidation behavior, events,
+and records are unchanged.
+
 ## Operator-Pinned Processes (`propose-artifacts`)
 
 A profile tool with the `propose-artifacts` effect runs a process the operator pinned (Issues #974
@@ -396,6 +548,71 @@ OS read sandbox above also denies the home secret locations (and, on macOS,
 workspace credentials) at the kernel; the remaining forms are tracked by #502.
 Keep real secrets outside the agent workspace and edit the template files
 instead.
+
+## Documented Limits Carried Over from #697
+
+These limits were accepted in the #697 review and are recorded here beside the
+rest of the security model.
+
+- File-descriptor exhaustion hides a downgrade event. When the process has no
+  file descriptor left to open the events file, the downgrade
+  `bash_sandbox_status` event cannot be recorded and the writer reports only a
+  warning. The downgrade and the `required` refusal still take effect; a missing
+  event is not treated as success.
+- macOS has no after-startup downgrade path. The startup probe decides whether
+  Seatbelt is available. After the run starts, a `sandbox-exec` failure is not
+  retried without isolation in `auto` mode (the Linux per-command ruleset
+  failure path has a downgrade; macOS does not); the command fails instead.
+- Linux rebuilds the read-allow list for each command. If the home's entries
+  change during the run so the expansion exceeds the 4096-rule limit, the
+  command runs with the whole home closed (stricter than the run-start record),
+  and no new `bash_sandbox_status` event is emitted to correct the earlier
+  reason.
+- The lexical working-directory guard treats any word naming `CDPATH` as a
+  variable reference, even when it is only an argument to a display command,
+  and marks working-directory resolution undecidable regardless of whether the
+  command contains a working-directory change. With that mark, relative write
+  targets and relative read candidates that carry a directory separator are
+  refused; the `/`-less relative-word check is the part that additionally
+  requires a working-directory change or glob destination. The spawned shell
+  removes `CDPATH` from its environment, but the lexical guard keeps this
+  conservative behaviour.
+- Provider HTTP connections are not reused. Every provider call runs on a fresh
+  Tokio runtime (`HttpCall::new`). The OpenAI, Gemini, Ollama, and LM Studio
+  (openai-compatible) clients are built once and reused through `boxed_clone`,
+  but each is built with idle connection pooling disabled
+  (`pool_max_idle_per_host(0)`), as is the wallet's no-redirect client.
+  SystemOne builds a fresh client inside each call, and a single-shot review
+  clone replaces its client for that call. A request therefore opens a new TCP
+  connection (and TLS for HTTPS endpoints) instead of reusing a keep-alive
+  connection. Real-provider latency was not measured; revisit if the delay is
+  material.
+- The lexical cargo-credential rule is narrower than the OS read layer. It
+  matches only a literal `.cargo` component immediately followed by
+  `credentials.toml` or `credentials`. A credential reached through an
+  environment-expanded cargo home, an absolute cargo home whose directory is
+  not named `.cargo`, or a bare credential filename read after changing into
+  that cargo home's directory passes the lexical layer. When an OS sandbox
+  backend is applied, the OS read layer still denies the two credential files
+  under the home's `.cargo` and under an absolute `CARGO_HOME` inherited from
+  the parent environment; without an applied backend the lexical layer is the
+  only layer. A workspace `.cargo` is not covered by the Linux OS read layer at
+  all (see the read-confinement section above).
+- Cargo credentials outside those files are not covered. A registry token kept
+  in the registry section of Cargo's `config.toml`, and the output of a
+  configured credential-process helper, are outside the #695 scope and are not
+  part of the cargo credential deny list.
+- Linux expands a cargo directory that contains the denied credential files
+  into per-entry read rules: the home's `.cargo` directory and an absolute
+  `CARGO_HOME` inherited from the parent environment. An entry created directly
+  in either directory after a command's ruleset is built is not readable in
+  that command. A confined child cannot write there, so this safe-side
+  difference matters only when an outside process creates the entry during the
+  command.
+- Cache refusal notes are recomputed. Write grants are fixed at install time,
+  but building the status reason resolves the caches again. If the filesystem
+  changes after install, the reported reason can disagree with the actual grant;
+  this is a reporting limit only.
 
 ## Backlog
 

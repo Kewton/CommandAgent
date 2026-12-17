@@ -1,0 +1,17 @@
+{
+  "issue": "#989",
+  "kind": "synthetic",
+  "owner": "src/planner/structured_stages/state_location.rs, src/planner/structured_stages/ledger.rs, src/planner/structured_stages/mod.rs: G4's state directory location check and pinned directory handle",
+  "base_sha": "cb84a37fab650e1f77a55ffc5d5008741e09f6a2",
+  "origin": "synthetic",
+  "synthetic_source": {
+    "cases": "hand-written placement rows (workspace links, relative targets, outside links, default state directory through HOME/XDG); no real HOME, real key, secret, provider, or host path is stored",
+    "excluded": "no live model, real key, external provider, Jev call, real HOME or link operation, secret value, or recorded run is stored here",
+    "controls": "unit controls in src/planner/structured_stages/state_location.rs and ledger.rs cover dangling links, cycles, resolution limits, missing tails, workspace case aliases, outside links, and the secret mark"
+  },
+  "derived_fixture": "tests/structured_stage_state_location.rs reads fixtures/cases.json",
+  "regenerate_digests": "shasum -a 256 fixtures/cases.json",
+  "fixture_sha256": {
+    "cases.json": "9551fd3ed91e199a10586c58ed71566e989eb69233772b0b0d4f65ad4535f2ee"
+  }
+}

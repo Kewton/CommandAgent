@@ -23,11 +23,10 @@
 //! answers whether obligations are met.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -41,6 +40,7 @@ use super::receipt::{CheckResult, sha256_hex};
 use super::resume::{
     AdmittedPins, ResumeFacts, SavedRefusal, absorb_diverged, lower_saved, validate_saved,
 };
+use super::state_location::{OpenMode, PinnedDirectory};
 use crate::tools::os_sandbox::SandboxPolicy;
 
 use super::state::{
@@ -49,11 +49,11 @@ use super::state::{
     MachineSnapshot, ObservedBytes, StageMachine, StageRefusal, StageVerdict,
 };
 
-const LEDGER_LEAF: &str = "structured-stages";
-const LEDGER_FILE: &str = "ledger.json";
-const LEDGER_TEMPORARY: &str = "ledger.json.tmp";
+pub(crate) const LEDGER_LEAF: &str = "structured-stages";
+pub(crate) const LEDGER_FILE: &str = "ledger.json";
+pub(crate) const LEDGER_TEMPORARY: &str = "ledger.json.tmp";
 const LOCK_FILE: &str = "lock";
-const MAX_LEDGER_BYTES: u64 = 8 << 20;
+pub(crate) const MAX_LEDGER_BYTES: u64 = 8 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LedgerEntry {
@@ -239,7 +239,11 @@ fn refuse_state_dir_under_policy(
 }
 
 /// The one directory of a workspace and profile under a state directory.
-fn ledger_directory(state_dir: &Path, canonical_workspace: &Path, profile: &str) -> PathBuf {
+pub(crate) fn ledger_directory(
+    state_dir: &Path,
+    canonical_workspace: &Path,
+    profile: &str,
+) -> PathBuf {
     let mut identity = canonical_workspace.as_os_str().as_bytes().to_vec();
     identity.push(0);
     identity.extend_from_slice(profile.as_bytes());
@@ -265,7 +269,7 @@ struct EnvelopeIn {
     body: Box<RawValue>,
 }
 
-fn encode(snapshot: &MachineSnapshot) -> Result<Vec<u8>, LedgerRefusal> {
+pub(crate) fn encode(snapshot: &MachineSnapshot) -> Result<Vec<u8>, LedgerRefusal> {
     let body = serde_json::to_string(snapshot).map_err(|_| LedgerRefusal::Unavailable)?;
     let sha256 = sha256_hex(body.as_bytes());
     let body = RawValue::from_string(body).map_err(|_| LedgerRefusal::Unavailable)?;
@@ -277,7 +281,7 @@ fn encode(snapshot: &MachineSnapshot) -> Result<Vec<u8>, LedgerRefusal> {
 }
 
 /// Finds damage, not an adversary: an OS boundary is what keeps others off this file (D6).
-fn decode(bytes: &[u8]) -> Result<MachineSnapshot, LedgerRefusal> {
+pub(crate) fn decode(bytes: &[u8]) -> Result<MachineSnapshot, LedgerRefusal> {
     let envelope: EnvelopeIn = serde_json::from_slice(bytes).map_err(|_| LedgerRefusal::Corrupt)?;
     if sha256_hex(envelope.body.get().as_bytes()) != envelope.sha256 {
         return Err(LedgerRefusal::Corrupt);
@@ -288,7 +292,7 @@ fn decode(bytes: &[u8]) -> Result<MachineSnapshot, LedgerRefusal> {
 /// One ledger directory, its lock held for as long as this value lives.
 #[derive(Debug)]
 struct Store {
-    directory: PathBuf,
+    directory: PinnedDirectory,
     lock: File,
     /// What the file should hold now: what this process last wrote or, before its first write,
     /// what it found. `None` only when nothing should be there yet.
@@ -305,24 +309,24 @@ impl Drop for Store {
 }
 
 impl Store {
+    /// Unit-test entry: pin a directory supplied directly.
+    #[cfg(test)]
     fn open(directory: PathBuf) -> Result<Self, LedgerRefusal> {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)
-            .map_err(unavailable)?;
-        let metadata = fs::symlink_metadata(&directory).map_err(unavailable)?;
-        if !metadata.is_dir() {
-            return Err(LedgerRefusal::Unavailable);
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(directory.join(LOCK_FILE))
+        let directory = PinnedDirectory::open_test_directory(&directory)?;
+        Self::from_pinned(directory)
+    }
+
+    fn from_pinned(directory: PinnedDirectory) -> Result<Self, LedgerRefusal> {
+        #[cfg(test)]
+        super::state_location::fire_boundary(
+            super::state_location::test_hook::Boundary::BeforeLock,
+        );
+        let lock = directory
+            .open_child(
+                LOCK_FILE,
+                libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0o600,
+            )
             .map_err(unavailable)?;
         // A lock on anything else, such as a FIFO, is not one every holder agrees on.
         if !lock.metadata().map_err(unavailable)?.is_file() {
@@ -351,10 +355,11 @@ impl Store {
     /// damage. `O_NONBLOCK` is for a FIFO in its place: the open returns, and the file-type check
     /// below refuses it, instead of waiting with every other entry behind this one.
     fn read_file(&self) -> Result<Option<Vec<u8>>, LedgerRefusal> {
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.directory.join(LEDGER_FILE));
+        let opened = self.directory.open_child(
+            LEDGER_FILE,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+            0,
+        );
         let file = match opened {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -386,22 +391,33 @@ impl Store {
         if bytes.len() as u64 > MAX_LEDGER_BYTES {
             return Err(LedgerRefusal::Unavailable);
         }
-        let temporary = self.directory.join(LEDGER_TEMPORARY);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&temporary)
+        #[cfg(test)]
+        super::state_location::fire_boundary(
+            super::state_location::test_hook::Boundary::BeforeWrite,
+        );
+        let mut file = self
+            .directory
+            .open_child(
+                LEDGER_TEMPORARY,
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_TRUNC
+                    | libc::O_NONBLOCK
+                    | libc::O_NOFOLLOW,
+                0o600,
+            )
             .map_err(unavailable)?;
         file.write_all(&bytes).map_err(unavailable)?;
         file.sync_all().map_err(unavailable)?;
         drop(file);
-        fs::rename(&temporary, self.directory.join(LEDGER_FILE)).map_err(unavailable)?;
-        File::open(&self.directory)
-            .and_then(|directory| directory.sync_all())
+        #[cfg(test)]
+        super::state_location::fire_boundary(
+            super::state_location::test_hook::Boundary::BeforeRename,
+        );
+        self.directory
+            .rename_child(LEDGER_TEMPORARY, LEDGER_FILE)
             .map_err(unavailable)?;
+        self.directory.sync().map_err(unavailable)?;
         self.expected_sha256 = Some(sha256_hex(&bytes));
         Ok(())
     }
@@ -428,7 +444,7 @@ impl Store {
 pub(crate) struct StageLedger {
     machine: StageMachine,
     store: Store,
-    failed: Option<LedgerRefusal>,
+    pub(crate) failed: Option<LedgerRefusal>,
     /// A fresh start that has not reached its first `begin`. The machine exists only here; the
     /// file still holds whatever the previous run left.
     fresh_not_begun: bool,
@@ -614,6 +630,11 @@ impl StageLedger {
         self.machine.snapshot().started_at_ms
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshot_for_test(&self) -> &MachineSnapshot {
+        self.machine.snapshot()
+    }
+
     /// Ages the run's clock for a test, so a real call meets the run-wide deadline without a
     /// mocked clock. Nothing of the comparison or the stored file is changed by this.
     #[cfg(test)]
@@ -729,8 +750,11 @@ fn lowered_for_resume(
     )?)
 }
 
-fn open_new(directory: PathBuf, request: &LedgerRequest<'_>) -> Result<StageLedger, LedgerRefusal> {
-    let mut store = Store::open(directory)?;
+fn open_new(
+    directory: PinnedDirectory,
+    request: &LedgerRequest<'_>,
+) -> Result<StageLedger, LedgerRefusal> {
+    let mut store = Store::from_pinned(directory)?;
     let existing = store.read_file()?;
     match (request.entry, existing) {
         (LedgerEntry::Resume, None) => Err(LedgerRefusal::Missing),
@@ -902,17 +926,21 @@ impl LedgerRegistry {
     pub(crate) fn open(&self, request: &LedgerRequest<'_>) -> Result<HeldLedger, LedgerRefusal> {
         let workspace = fs::canonicalize(request.workspace).map_err(unavailable)?;
         let directory = ledger_directory(request.state_dir, &workspace, request.profile);
-        // The directory itself, past any link on the way down to it.
-        refuse_state_dir_inside_workspace(&directory, request.workspace)?;
         let mut held = self.held.lock().map_err(|_| LedgerRefusal::Unavailable)?;
         let key = (workspace, request.profile.to_string());
         if let Some(existing) = held.get(&key) {
+            // Validate the spelling but keep the directory this process already
+            // pinned; never create or migrate on a later open.
+            PinnedDirectory::open_checked(&directory, request.workspace, OpenMode::NoCreate)?;
             existing
                 .lock()
                 .map_err(|_| LedgerRefusal::Unavailable)?
                 .reconcile(request)?;
             return Ok(existing.clone());
         }
+        let directory =
+            PinnedDirectory::open_checked(&directory, request.workspace, OpenMode::Create)?
+                .ok_or(LedgerRefusal::Unavailable)?;
         let ledger = Arc::new(Mutex::new(open_new(directory, request)?));
         held.insert(key, ledger.clone());
         Ok(ledger)
@@ -939,7 +967,7 @@ pub(crate) fn process_ledgers() -> Arc<LedgerRegistry> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
@@ -970,16 +998,16 @@ mod tests {
     };
     use crate::tools::os_sandbox::SandboxPolicy;
 
-    const NOW: u64 = 9_000;
+    pub(crate) const NOW: u64 = 9_000;
 
-    struct World {
+    pub(crate) struct World {
         // Held so the directories outlive the test.
         _root: tempfile::TempDir,
-        workspace: PathBuf,
-        state_dir: PathBuf,
-        contract: Arc<StageContract>,
-        pins: BTreeMap<String, AdmittedPins>,
-        bytes: FakeBytes,
+        pub(crate) workspace: PathBuf,
+        pub(crate) state_dir: PathBuf,
+        pub(crate) contract: Arc<StageContract>,
+        pub(crate) pins: BTreeMap<String, AdmittedPins>,
+        pub(crate) bytes: FakeBytes,
     }
 
     fn pins_of(contract: &StageContract) -> BTreeMap<String, AdmittedPins> {
@@ -997,7 +1025,7 @@ mod tests {
             .collect()
     }
 
-    fn world() -> World {
+    pub(crate) fn world() -> World {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
@@ -1016,7 +1044,7 @@ mod tests {
     }
 
     impl World {
-        fn request(&self, entry: LedgerEntry) -> LedgerRequest<'_> {
+        pub(crate) fn request(&self, entry: LedgerEntry) -> LedgerRequest<'_> {
             LedgerRequest {
                 state_dir: &self.state_dir,
                 workspace: &self.workspace,
@@ -1029,7 +1057,7 @@ mod tests {
             }
         }
 
-        fn directory(&self) -> PathBuf {
+        pub(crate) fn directory(&self) -> PathBuf {
             let parent = self.state_dir.join(LEDGER_LEAF);
             let mut entries = fs::read_dir(parent)
                 .unwrap()
@@ -1039,33 +1067,36 @@ mod tests {
             entries.pop().unwrap()
         }
 
-        fn file(&self) -> PathBuf {
+        pub(crate) fn file(&self) -> PathBuf {
             self.directory().join(LEDGER_FILE)
         }
 
-        fn saved(&self) -> MachineSnapshot {
+        pub(crate) fn saved(&self) -> MachineSnapshot {
             decode(&fs::read(self.file()).unwrap()).unwrap()
         }
 
-        fn save(&self, snapshot: &MachineSnapshot) {
+        pub(crate) fn save(&self, snapshot: &MachineSnapshot) {
             fs::write(self.file(), encode(snapshot).unwrap()).unwrap();
         }
 
         /// Stands for a new process: its own registry, and its own lock when it opens one.
-        fn process(&self, entry: LedgerEntry) -> Result<Arc<Mutex<StageLedger>>, LedgerRefusal> {
+        pub(crate) fn process(
+            &self,
+            entry: LedgerEntry,
+        ) -> Result<Arc<Mutex<StageLedger>>, LedgerRefusal> {
             LedgerRegistry::default().open(&self.request(entry))
         }
     }
 
-    fn alpha() -> TargetKey {
+    pub(crate) fn alpha() -> TargetKey {
         key("alpha", "main")
     }
 
-    fn beta() -> TargetKey {
+    pub(crate) fn beta() -> TargetKey {
         key("beta", "main")
     }
 
-    fn start(
+    pub(crate) fn start(
         ledger: &mut StageLedger,
         target: &TargetKey,
         bytes: &FakeBytes,
@@ -1153,7 +1184,7 @@ mod tests {
         assert!(decision.is_progress(), "{decision:?}");
     }
 
-    fn both_sealed(world: &mut World) -> Arc<Mutex<StageLedger>> {
+    pub(crate) fn both_sealed(world: &mut World) -> Arc<Mutex<StageLedger>> {
         let registry = LedgerRegistry::default();
         let held = registry.open(&world.request(LedgerEntry::Fresh)).unwrap();
         {
@@ -1180,10 +1211,7 @@ mod tests {
         let contract = ledger.contract().clone();
         let target = alpha();
         let path = contract.target(&target).unwrap().output_path.clone();
-        let leaf = ledger
-            .store
-            .directory
-            .join(argument_archive::ARGUMENTS_LEAF);
+        let leaf = world.directory().join(argument_archive::ARGUMENTS_LEAF);
         let stood = |bytes: &FakeBytes, turn: u64, arguments: &str, durable: bool| {
             let inputs = request_for(
                 &contract,

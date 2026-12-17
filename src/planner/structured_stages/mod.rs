@@ -365,13 +365,17 @@ pub(crate) fn saved_stage_boundary_copy(
     workspace: &Path,
     profile: &str,
 ) -> Option<session_policy::StageBoundaryCopy> {
-    let path = ledger::ledger_file(state_dir, workspace, profile)?;
-    let parent = path.parent()?;
-    let name = path.file_name()?.to_str()?;
-    let bytes = match ledger::WorkspaceBytes::new(parent).observe(name) {
-        state::ObservedBytes::Present(bytes) => bytes,
-        state::ObservedBytes::Absent | state::ObservedBytes::Unreadable => return None,
-    };
+    let canonical_workspace = std::fs::canonicalize(workspace).ok()?;
+    let directory = ledger::ledger_directory(state_dir, &canonical_workspace, profile);
+    let pinned = state_location::PinnedDirectory::open_checked(
+        &directory,
+        workspace,
+        state_location::OpenMode::NoCreate,
+    )
+    .ok()??;
+    let bytes = pinned
+        .read_child_bytes(ledger::LEDGER_FILE, ledger::MAX_LEDGER_BYTES)
+        .ok()??;
     #[derive(serde::Deserialize)]
     struct Saved {
         sha256: String,
@@ -696,8 +700,13 @@ impl StageRun {
         state_dir: &Path,
     ) -> Result<StageContract, ProfileToolRefusal> {
         let contract = self.draft.for_run(run).map_err(contract_refused)?;
-        ledger::refuse_state_dir_inside_workspace(state_dir, &self.workspace)
-            .map_err(ledger_refused)?;
+        state_location::check_g4_state_dir(state_dir, &self.workspace).map_err(ledger_refused)?;
+        let leaf = state_dir.join(ledger::LEDGER_LEAF);
+        state_location::check_g4_state_dir(&leaf, &self.workspace).map_err(ledger_refused)?;
+        let canonical_workspace = std::fs::canonicalize(&self.workspace)
+            .map_err(|_| ledger_refused(LedgerRefusal::Unavailable))?;
+        let directory = ledger::ledger_directory(state_dir, &canonical_workspace, &self.profile);
+        state_location::check_g4_state_dir(&directory, &self.workspace).map_err(ledger_refused)?;
         Ok(contract)
     }
 
@@ -860,6 +869,7 @@ pub(crate) mod resume;
 pub(crate) mod schema_refusals;
 pub(crate) mod session_policy;
 pub(crate) mod state;
+pub(crate) mod state_location;
 pub(crate) mod summary;
 
 #[cfg(test)]

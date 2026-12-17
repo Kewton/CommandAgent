@@ -1,0 +1,12 @@
+{
+  "issue": "#1374",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "owner": "src/tools/bash/expansion_abs_path.rs, src/tools/bash/read_guard.rs, src/tools/bash.rs: the v5 expansion-plus-slash rule and its read/output entry points",
+  "origin_note": "Issue #1374 regression rows derived from the published prototype blocker table and design notes; no real host path, secret, provider response, or recorded run is stored",
+  "derived_fixture": "tests/bash_guard/issue1374_bash_expansion_abs_path.rs reads fixtures/cases.jsonl",
+  "regenerate_digests": "shasum -a 256 fixtures/cases.jsonl",
+  "fixture_sha256": {
+    "cases.jsonl": "2ca1ab47192c6e931a91be1a21e48134d7e08b48aa1dcde7c16a1cdf69e824ad"
+  }
+}

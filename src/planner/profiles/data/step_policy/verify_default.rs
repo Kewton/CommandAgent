@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn measured_run3_zero_verify_steps_bind_and_execute_inspection_checks() {
-        let dir = tempfile::tempdir().unwrap();
+        let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         for relative in ["data/sales.csv", "output/inspection.json"] {
             let target = dir.path().join(relative);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();

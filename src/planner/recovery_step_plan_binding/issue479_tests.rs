@@ -341,6 +341,7 @@ fn issue479_attached_weak_inline_cannot_close_with_app_edits() {
 
 #[test]
 fn issue479_missing_registered_script_owner_can_create_and_confirm() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
     let (root, c, _guard) = registered(&[SCRIPT], &[]);
     let diagnostics = crate::minimal_loop::evidence::command_diagnosis::collect(
         root.path(),

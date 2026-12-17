@@ -102,7 +102,24 @@ pub(crate) fn derive_from_origin(
     probe_config.workspace_root = origin.to_path_buf();
     probe_config.eval_events_path =
         Some(origin.join("evidence/workflow-reproducer-prevalidation-events.jsonl"));
+    let sandbox_mismatch = reconcile_prevalidation_sandbox(origin, workflow_events);
     let record = derive_and_prevalidate(origin, origin_events, |candidate| {
+        if let Some(status) = &sandbox_mismatch {
+            let reason = status
+                .reason
+                .clone()
+                .unwrap_or_else(|| "the OS sandbox is not applied".into());
+            let reason = if status.mode == crate::tools::os_sandbox::SandboxMode::Required {
+                format!("{}: {reason}", crate::tools::os_sandbox::UNAVAILABLE_KIND)
+            } else {
+                reason
+            };
+            return ProbeResult {
+                outcome: "unavailable".into(),
+                subject_failure: false,
+                reason,
+            };
+        }
         let lineage = crate::planner::adjudication::fix::reproducer_lineage(&candidate.command);
         let result = crate::planner::fix_diagnostics::run_reproducer(
             &probe_config,
@@ -137,6 +154,37 @@ pub(crate) fn derive_from_origin(
         );
     }
     record
+}
+
+/// Reconcile the installed sandbox with the origin workspace before the
+/// prevalidation probes. A mismatch downgrades the process-wide sandbox the
+/// same way a workflow child node does; the caller records the downgrade and
+/// does not run a candidate under the run workspace's policy.
+#[cfg(not(test))]
+fn reconcile_prevalidation_sandbox(
+    origin: &Path,
+    workflow_events: &Path,
+) -> Option<crate::tools::os_sandbox::SandboxStatus> {
+    let before = crate::tools::os_sandbox::status()?;
+    let installed_root = crate::tools::os_sandbox::installed_workspace_root()?;
+    let reconciled = crate::tools::os_sandbox::reconcile_workspace(origin)?;
+    if installed_root != origin && before.applied && !reconciled.applied {
+        crate::eval_events::emit(
+            Some(workflow_events),
+            crate::tools::os_sandbox::status_event(&reconciled),
+        );
+        Some(reconciled)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn reconcile_prevalidation_sandbox(
+    _origin: &Path,
+    _workflow_events: &Path,
+) -> Option<crate::tools::os_sandbox::SandboxStatus> {
+    None
 }
 
 pub(crate) fn binding_from_investigation(
@@ -314,7 +362,7 @@ mod tests {
 
     #[test]
     fn production_prevalidation_executes_and_records_the_bound_pipeline_r() {
-        let root = tempfile::tempdir().unwrap();
+        let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         std::fs::create_dir_all(root.path().join("pipeline")).unwrap();
         std::fs::write(
             root.path().join("pipeline/main.py"),

@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn resumes_the_same_fix_run_and_reuses_before_lineage() {
-        let control = tempfile::tempdir().unwrap();
+        let (_sandbox, control) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
         let control_config = config_with_completion_contract(control.path());
         let fix_plan = fix_plan();
         let mut initial = FixRuntime::for_plan(&fix_plan, &control_config).unwrap();

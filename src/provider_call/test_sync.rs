@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use super::tests::test_config;
 use super::{
-    PROVIDER_WAIT_SLICE, ProviderCallScope, ProviderChatRequest, chat, chat_with_cancel,
+    PROVIDER_WAIT_SLICE, ProviderCallScope, ProviderChatRequest, chat_with_cancel,
     chat_with_cancel_and_stream, is_aborted_by_user, wait_clock,
 };
 use crate::config::Config;
@@ -392,23 +392,32 @@ fn controlled_provider_call_times_out_without_waiting_for_worker() {
     let config = test_config(tmp.path(), events_path.clone(), 1);
     let (mut client, mut signals) = ControlledClient::new();
 
-    let started = Instant::now();
-    let outcome = chat(
+    let call_started = Instant::now();
+    let deadline = call_started + Duration::from_secs(config.chat_timeout_secs);
+    let outcome = chat_with_cancel(
         &mut client,
         &config,
-        ProviderCallScope::PlannerStep,
-        "m",
-        &[ConversationMessage::user("plan")],
-        &[],
-        false,
+        ProviderChatRequest {
+            scope: ProviderCallScope::PlannerStep,
+            model: "m",
+            messages: &[ConversationMessage::user("plan")],
+            tools: &[],
+            native_tools_enabled: false,
+        },
+        || false,
     );
+    let returned = Instant::now();
 
     signals
         .take_started()
         .recv_timeout(SIGNAL_WAIT_LIMIT)
         .expect("worker reached the provider before the deadline");
     assert!(outcome.timed_out);
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let after_deadline = returned.saturating_duration_since(deadline);
+    assert!(
+        after_deadline < Duration::from_secs(3),
+        "the call returned {after_deadline:?} after its deadline"
+    );
     let error = outcome.result.unwrap_err().to_string();
     assert!(
         error.contains("phase_step_planner_timeout"),
@@ -538,13 +547,18 @@ fn openai_compatible_mock_call_preserves_provider_cancellation() {
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let thread_cancelled = Arc::clone(&cancelled);
+    let cancel_requested_at = Arc::new(Mutex::new(None::<Instant>));
+    let thread_cancel_requested = Arc::clone(&cancel_requested_at);
     let canceller = std::thread::spawn(move || {
         let request_ok = request_rx.recv_timeout(SERVER_WAIT_LIMIT).is_ok();
+        let requested = Instant::now();
+        *thread_cancel_requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(requested);
         thread_cancelled.store(true, Ordering::SeqCst);
         assert!(request_ok, "mock server did not receive the request");
     });
 
-    let started = Instant::now();
     let outcome = chat_with_cancel(
         client.as_mut(),
         &config,
@@ -557,10 +571,19 @@ fn openai_compatible_mock_call_preserves_provider_cancellation() {
         },
         || cancelled.load(Ordering::SeqCst),
     );
+    let returned = Instant::now();
 
     assert!(outcome.aborted_by_user);
     assert!(!outcome.timed_out);
-    assert!(started.elapsed() < Duration::from_secs(1));
+    let requested = cancel_requested_at
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .expect("cancel signal timestamp");
+    let after_signal = returned.saturating_duration_since(requested);
+    assert!(
+        after_signal < Duration::from_secs(1),
+        "the call returned {after_signal:?} after the cancellation signal"
+    );
     canceller.join().expect("canceller");
     drop(release_guard);
     server.join().expect("server");

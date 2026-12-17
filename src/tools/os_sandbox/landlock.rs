@@ -740,13 +740,19 @@ fn kernel_release() -> String {
 pub(crate) mod test_hooks {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    static FORCE_WRAP_FAILURE: AtomicBool = AtomicBool::new(false);
+    pub(crate) static FORCE_WRAP_FAILURE: AtomicBool = AtomicBool::new(false);
 
     pub(crate) fn force_wrap_failure(force: bool) {
+        super::super::test_guard::assert_owned(
+            "os_sandbox::landlock::test_hooks::force_wrap_failure",
+        );
         FORCE_WRAP_FAILURE.store(force, Ordering::SeqCst);
     }
 
     pub(crate) fn wrap_should_fail() -> bool {
+        super::super::test_guard::assert_owned(
+            "os_sandbox::landlock::test_hooks::wrap_should_fail",
+        );
         FORCE_WRAP_FAILURE.load(Ordering::SeqCst)
     }
 }

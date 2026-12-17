@@ -7,6 +7,7 @@ use anyhow::{Context, bail};
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
 
 pub(crate) mod argument_roles;
+mod expansion_abs_path;
 pub(crate) mod path_tokens;
 mod read_guard;
 
@@ -901,11 +902,22 @@ pub fn path_confinement_rejection(
     let inspection = super::bash_write_guard::inspect_working_directory(command, &root);
     let read = read_guard::inspect(command);
     if let Some(word) = read.unverifiable {
-        return Some(path_reference_rejection(
-            &word,
-            &root,
-            Some(read_guard::UNVERIFIABLE_REASON),
-        ));
+        let mut rejection =
+            path_reference_rejection(&word, &root, Some(read_guard::UNVERIFIABLE_REASON));
+        if read.case_c {
+            let suffix = format!(
+                "; use workspace-relative path `{}`; {}",
+                rejection.nearest_relative, rejection.guidance
+            );
+            let prefix = rejection
+                .message
+                .strip_suffix(&suffix)
+                .unwrap_or(&rejection.message)
+                .to_string();
+            rejection.message = format!("{prefix}; {}", expansion_abs_path::CASE_C_GUIDANCE);
+            rejection.guidance = expansion_abs_path::CASE_C_GUIDANCE.to_string();
+        }
+        return Some(rejection);
     }
     // Issue #930: a file a sed/awk program writes is confined as a write target
     // from the workspace root and every working-directory candidate.
@@ -1121,6 +1133,9 @@ fn redact_engine_private_output(value: &str, root: &Path) -> String {
 }
 
 fn line_references_outside_workspace(line: &str, root: &Path) -> bool {
+    if line_references_punctuated_system_prefix(line) {
+        return true;
+    }
     for candidate in absolute_path_candidates(line) {
         let path = Path::new(candidate);
         let comparable = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -1133,6 +1148,21 @@ fn line_references_outside_workspace(line: &str, root: &Path) -> bool {
         }
     }
     false
+}
+
+fn line_references_punctuated_system_prefix(line: &str) -> bool {
+    absolute_path_candidates(line).any(|candidate| {
+        for (offset, ch) in candidate.char_indices() {
+            if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/' | '@')) {
+                let prefix = &candidate[..offset];
+                let rest = &candidate[offset + ch.len_utf8()..];
+                return expansion_abs_path::plain_system_token(prefix)
+                    && is_system_prefix_allowed(Path::new(prefix))
+                    && rest.contains('/');
+            }
+        }
+        false
+    })
 }
 
 fn absolute_path_candidates(line: &str) -> impl Iterator<Item = &str> {
@@ -2085,6 +2115,89 @@ mod tests {
                 absolute_path_candidates(line).collect::<Vec<_>>(),
                 vec![expected],
                 "{line}"
+            );
+        }
+    }
+
+    /// Issue #1374: an output line that combines expansion syntax with a slash
+    /// outside single quotes is marked, while an unreadable output line keeps
+    /// the existing decision.
+    #[test]
+    fn bash_output_case_c_annotates_expansion_with_outside_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for line in [
+            "found $HOME /usr/lib:/outside/secret",
+            "found $HOME /outside/secret",
+            "found `x` /outside/secret",
+            "found $HOME /usr/lib:/outside/secret can't",
+            "echo ${X#a{b} /usr/lib:/outside/secret",
+            "echo \"${X:-'}\" /usr/lib:/outside/secret",
+            r#"echo "$(case x in x) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(printf "'")" /usr/lib:/outside/secret"#,
+            r#"echo "${X:-"'"}" /usr/lib:/outside/secret"#,
+            "echo $# /usr/lib:/outside/secret",
+            "echo $- /usr/lib:/outside/secret",
+            "echo \"${X:-'}\" /usr/lib:/outside/secret \"${Y:-'}\"",
+            r#"echo `echo \\'` /usr/lib:/outside/secret `echo \\'`"#,
+            r#"echo ${X:-$'\''} /usr/lib:/outside/secret"#,
+            r#"echo "$(case x in x) echo esac ;; y) echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(case x in 'esac') echo "'" ;; esac)" /usr/lib:/outside/secret"#,
+            r#"echo "$(function f { case x in x) echo "'" ;; esac; }; f)" /usr/lib:/outside/secret"#,
+            r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret \'"#,
+            r#"echo "${X:-"a"$(case x in x) echo } "'" ;; esac)}" /usr/lib:/outside/secret "${Y:-"a"$(case x in x) echo } "'" ;; esac)}""#,
+        ] {
+            assert!(
+                line_references_outside_workspace(line, &root),
+                "{line} must be marked"
+            );
+        }
+        assert!(
+            !line_references_outside_workspace("echo `unclosed", &root),
+            "an unclosed backtick without a slash is not an outside path reference"
+        );
+        assert!(
+            !line_references_outside_workspace("can't open /tmp/a: No such file", &root),
+            "an unreadable output line must keep the existing decision"
+        );
+    }
+
+    /// Issue #1374 r8: output annotation is limited to outside absolute path
+    /// candidates and a punctuated system-prefix candidate with a following
+    /// slash; expansion/word-based E rules do not mark output lines.
+    #[test]
+    fn bash_output_annotation_keeps_source_lines_unmarked_and_marks_punctuated_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for line in [
+            "src/main.rs:2:    let total = 1;",
+            r#"import {a, b} from "./util";"#,
+            "error: could not read src/config.toml",
+            r#"let total = read("src/config.toml"); local value = 1; test 1 -eq 2"#,
+        ] {
+            assert!(
+                !line_references_outside_workspace(line, &root),
+                "source-like line must not be marked: {line:?}"
+            );
+            assert!(
+                !annotate_outside_workspace_output(line, &root).contains(OUTSIDE_WORKSPACE_MARKER),
+                "source-like line must stay unannotated: {line:?}"
+            );
+        }
+        for line in [
+            "error: could not read /outside/secret",
+            "read value from /usr/lib:/outside/secret/x",
+            "read value from /usr/bin;/outside/secret/x",
+        ] {
+            assert!(
+                line_references_outside_workspace(line, &root),
+                "outside or punctuated system-prefix line must be marked: {line:?}"
+            );
+            assert!(
+                annotate_outside_workspace_output(line, &root).contains(OUTSIDE_WORKSPACE_MARKER),
+                "outside or punctuated system-prefix line must be annotated: {line:?}"
             );
         }
     }

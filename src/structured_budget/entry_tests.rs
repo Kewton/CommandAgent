@@ -1403,6 +1403,7 @@ fn every_way_out_child() {
     if !is_child() {
         return;
     }
+    let _sandbox = SandboxTestState::acquire();
     for (name, way) in ways() {
         let (_root, base) = base();
         let (sent, said) = way(&base);

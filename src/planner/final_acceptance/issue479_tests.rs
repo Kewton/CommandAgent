@@ -85,7 +85,7 @@ fn final_event(c: &Config) -> Value {
 
 #[test]
 fn issue479_final_acceptance_diagnoses_immutable_imports_without_changing_the_contract() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let (c, plan) = setup(root.path(), false);
     let before = std::fs::read(root.path().join("contract.json")).unwrap();
     for cycle in 0..2 {
@@ -113,7 +113,7 @@ fn issue479_final_acceptance_diagnoses_immutable_imports_without_changing_the_co
 
 #[test]
 fn issue479_refined_final_acceptance_executes_target_failures_without_business_credit() {
-    let root = tempfile::tempdir().unwrap();
+    let (_sandbox, root) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     let (c, plan) = setup(root.path(), true);
     let before = std::fs::read(root.path().join("contract.json")).unwrap();
     let passed = ultra_final_acceptance_report(&plan, &c).unwrap();

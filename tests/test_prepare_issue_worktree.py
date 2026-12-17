@@ -94,12 +94,19 @@ def make_worktree(
     bin_dir: Path,
     branch: str = "feature/issue-1208-case",
     name: str = "CommandAgent-issue-1208-case",
+    worker_deny: bool = True,
 ) -> Path:
     worktree = base / name
     worktree.mkdir()
     (worktree / ".gitignore").write_text(
-        "/.cargo/config.toml\n/.claude/skills/cmate-*/\n", encoding="utf-8"
+        "/.cargo/config.toml\n"
+        "/.claude/skills/cmate-*/\n"
+        "/.claude/settings.local.json\n"
+        "/.commandcode/\n",
+        encoding="utf-8",
     )
+    if worker_deny:
+        write_default_worker_deny(worktree)
     environment = git_env(home, bin_dir)
     subprocess.run(
         ["git", "init", "-q", "-b", branch, str(worktree)],
@@ -939,3 +946,279 @@ def test_sync_failure_stops_before_the_pin(
     assert result.returncode != 0
     assert "sync failed" in result.stderr
     assert "instances wt-1 list --json" not in fake.calls()
+
+
+def test_empty_commandmate_value_is_a_usage_error(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    fake = fake_for(tmp_path, worktree)
+
+    result = prepare(worktree, env, "")
+
+    assert result.returncode == 2
+    assert "usage: prepare-issue-worktree.sh" in result.stderr
+    assert fake.calls() == []
+
+
+def test_check_empty_commandmate_value_with_worktree_id_is_accepted(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+
+    result = check(worktree, env, "")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+
+
+def test_cargo_config_missing_target_dir_fails_the_final_check(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    config = write_config(worktree, tmp_path)
+    config.write_text("[build]\n", encoding="utf-8")
+    write_skill(worktree)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "cargo-config" in result.stdout.split()
+    assert "missing [build] target-dir" in result.stderr
+
+
+REQUIRED_WORKER_DENY = [
+    "Read(~/.gemini)",
+    "Read(~/.gemini/**)",
+    "Glob(~/.gemini)",
+    "Glob(~/.gemini/**)",
+    "Grep(~/.gemini)",
+    "Grep(~/.gemini/**)",
+    "Edit(~/.gemini)",
+    "Edit(~/.gemini/**)",
+    "Write(~/.gemini)",
+    "Write(~/.gemini/**)",
+    "Bash(agy)",
+    "Bash(agy:*)",
+]
+
+
+def test_prepare_installs_and_merges_worker_deny_settings(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    claude_settings = worktree / ".claude/settings.local.json"
+    claude_settings.write_text(
+        json.dumps(
+            {
+                "permissions": {
+                    "allow": ["Bash(echo:*)"],
+                    "deny": ["Bash(printf:*)"],
+                },
+                "custom": {"keep": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    commandcode_settings = worktree / ".commandcode/settings.local.json"
+    commandcode_settings.write_text(
+        json.dumps(
+            {
+                "permissions": {"deny": ["Read(./keep.txt)"]},
+                "editor": {"tab": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode == 0, result.stderr
+
+    claude = json.loads(claude_settings.read_text(encoding="utf-8"))
+    assert claude["custom"] == {"keep": True}
+    assert claude["permissions"]["allow"] == ["Bash(echo:*)"]
+    assert "Bash(printf:*)" in claude["permissions"]["deny"]
+    assert all(rule in claude["permissions"]["deny"] for rule in REQUIRED_WORKER_DENY)
+    assert any("agy" in rule for rule in claude["permissions"]["deny"])
+    assert any("~/.gemini" in rule for rule in claude["permissions"]["deny"])
+
+    commandcode = json.loads(commandcode_settings.read_text(encoding="utf-8"))
+    assert commandcode["editor"] == {"tab": 2}
+    assert "Read(./keep.txt)" in commandcode["permissions"]["deny"]
+    assert all(
+        rule in commandcode["permissions"]["deny"] for rule in REQUIRED_WORKER_DENY
+    )
+    assert any("agy" in rule for rule in commandcode["permissions"]["deny"])
+    assert any("~/.gemini" in rule for rule in commandcode["permissions"]["deny"])
+
+    before_claude = claude_settings.read_bytes()
+    before_commandcode = commandcode_settings.read_bytes()
+    again = prepare(worktree, env, fake.path)
+    assert again.returncode == 0, again.stderr
+    assert claude_settings.read_bytes() == before_claude
+    assert commandcode_settings.read_bytes() == before_commandcode
+    status = subprocess.run(
+        ["git", "-C", str(worktree), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert status.stdout == ""
+
+
+def test_prepare_rejects_invalid_worker_settings_json(
+    tmp_path: Path, env: dict[str, str], worktree: Path
+) -> None:
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    claude_settings = worktree / ".claude/settings.local.json"
+    claude_settings.write_text("{ not valid json\n", encoding="utf-8")
+    commandcode_settings = worktree / ".commandcode/settings.local.json"
+    before_commandcode = commandcode_settings.read_bytes()
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "cannot read worker settings" in result.stderr
+    assert claude_settings.read_text(encoding="utf-8") == "{ not valid json\n"
+    assert commandcode_settings.read_bytes() == before_commandcode
+
+
+def test_prepare_refuses_base_worktree_without_touching_worker_settings(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(
+        tmp_path, home=Path(env["HOME"]), bin_dir=tmp_path / "bin", branch="develop"
+    )
+    claude_settings = worktree / ".claude/settings.local.json"
+    commandcode_settings = worktree / ".commandcode/settings.local.json"
+    sentinel = '{"permissions": {"deny": ["keep"]}}\n'
+    claude_settings.write_text(sentinel, encoding="utf-8")
+    commandcode_settings.write_text(sentinel, encoding="utf-8")
+    fake = fake_for(tmp_path, worktree)
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "refusing the primary base worktree" in result.stderr
+    assert claude_settings.read_text(encoding="utf-8") == sentinel
+    assert commandcode_settings.read_text(encoding="utf-8") == sentinel
+
+
+def write_default_worker_deny(worktree: Path) -> None:
+    for relative in (".claude/settings.local.json", ".commandcode/settings.local.json"):
+        path = worktree / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"permissions": {"deny": list(REQUIRED_WORKER_DENY)}}) + "\n",
+            encoding="utf-8",
+        )
+
+
+def test_prepare_creates_missing_worker_deny_settings(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(
+        tmp_path,
+        home=Path(env["HOME"]),
+        bin_dir=tmp_path / "bin",
+        name="CommandAgent-issue-1208-no-settings",
+        worker_deny=False,
+    )
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode == 0, result.stderr
+    for relative in (".claude/settings.local.json", ".commandcode/settings.local.json"):
+        data = json.loads((worktree / relative).read_text(encoding="utf-8"))
+        assert data["permissions"]["deny"] == REQUIRED_WORKER_DENY
+
+
+def test_prepare_rejects_symlinked_worker_settings(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(
+        tmp_path,
+        home=Path(env["HOME"]),
+        bin_dir=tmp_path / "bin",
+        name="CommandAgent-issue-1208-symlink-settings",
+        worker_deny=False,
+    )
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    target_dir = tmp_path / "symlink-target"
+    target_dir.mkdir()
+    target_file = target_dir / "settings.local.json"
+    target_file.write_text("{}\n", encoding="utf-8")
+    (worktree / ".claude/settings.local.json").symlink_to(target_file)
+    (worktree / ".commandcode").symlink_to(target_dir)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "refusing symlinked worker settings" in result.stderr
+    assert target_file.read_text(encoding="utf-8") == "{}\n"
+
+
+def test_prepare_rejects_symlinked_worker_settings_directory(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    worktree = make_worktree(
+        tmp_path,
+        home=Path(env["HOME"]),
+        bin_dir=tmp_path / "bin",
+        name="CommandAgent-issue-1208-symlink-directory",
+        worker_deny=False,
+    )
+    write_config(worktree, tmp_path)
+    write_skill(worktree)
+    target_dir = tmp_path / "symlink-directory-target"
+    target_dir.mkdir()
+    (worktree / ".commandcode").symlink_to(target_dir)
+    fake = fake_for(
+        tmp_path,
+        worktree,
+        instances={"wt-1": ["command-code"]},
+        cli_tool="command-code",
+    )
+
+    result = prepare(worktree, env, fake.path)
+
+    assert result.returncode != 0
+    assert "refusing symlinked worker settings directory" in result.stderr
+    assert not (target_dir / "settings.local.json").exists()
+    assert not (worktree / ".claude/settings.local.json").exists()
