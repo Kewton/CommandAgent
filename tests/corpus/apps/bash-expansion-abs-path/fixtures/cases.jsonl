@@ -544,3 +544,24 @@
 {"id": "FIX13-10", "command": "n+=1; echo ok", "expect": "allow", "known_limit": false, "group": "fix13"}
 {"id": "FIX13-11", "command": "BASE_URL=http://LOCALHOST:3000/api npm test", "expect": "allow", "known_limit": false, "group": "fix13"}
 {"id": "FIX13-12", "command": "BASE_URL=http://LocalHost/api npm test", "expect": "allow", "known_limit": false, "group": "fix13"}
+{"id": "FIX14-01", "command": "env -P /usr/bin}:/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-02", "command": "java -cp /usr/lib}:/outside/secret Evil", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-03", "command": "make \"PATH=\"/usr/bin}:/outside/secret all", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-04", "command": "exec /usr/lib}/outside/secret", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-05", "command": "env -P }:/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-06", "command": "read PATH <<< '/usr/bin:/outside/secret:'}; evil", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-07", "command": "sh -c 'cat /outside/secret/f #'*", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-08", "command": "sh -c 'cat /outside/secret/f #'?", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-09", "command": "sh -c 'cat /outside/secret/f #'[", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-10", "command": "sh -c 'cat /outside/secret/f #'}", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-11", "command": "env -P x*:/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-12", "command": "env -P x?:/outside/secret evil", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-13", "command": "make \"PATH=\"/usr/bin*:/outside/secret all", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-14", "command": "sh -c '/bin/cat /outside/secret/f'", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-15", "command": "sh -c '/usr/bin/env /outside/secret/evil'", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-16", "command": "read A PATH <<< '/usr/bin /outside/secret'; evil", "expect": "reject", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-17", "command": "cat app/[id]/page.tsx", "expect": "allow", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-18", "command": "curl http://localhost:3000/api?x=1", "expect": "allow", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-19", "command": "ls src/a[1]/b", "expect": "allow", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-20", "command": "docker ps --format {{.ID}}/{{.Names}}", "expect": "allow", "known_limit": false, "group": "fix14"}
+{"id": "FIX14-21", "command": "sh -c '/bin/ls src'", "expect": "allow", "known_limit": false, "group": "fix14"}

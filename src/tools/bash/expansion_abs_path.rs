@@ -1234,7 +1234,7 @@ fn quote_remove_word(word: &str) -> QuoteRemovedWord {
     QuoteRemovedWord { text, origins }
 }
 
-fn is_single_url_value(value: &str) -> bool {
+pub(super) fn is_single_url_value(value: &str) -> bool {
     let Some(scheme_end) = value.find("://") else {
         return false;
     };

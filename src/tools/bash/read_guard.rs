@@ -161,9 +161,25 @@ fn inspect_text(text: &str, cr_mode: CrMode) -> ReadVerdict {
                 if glob_shell_option && verdict.unverifiable.is_none() {
                     verdict.unverifiable = Some(word.text.clone());
                 }
+                if !word.quoted_glob
+                    && !glob_shell_option
+                    && !path_tokens::contains_glob_or_brace(&word.text)
+                {
+                    push_static(
+                        &mut verdict.candidates,
+                        word,
+                        index >= leading,
+                        index >= leading && !echo,
+                    );
+                    collect_relative_targets(&mut verdict.relative_words, word, index >= leading);
+                    continue;
+                }
                 verdict
                     .candidates
                     .push(ReadCandidate::Expand(word.text.clone()));
+                if word.text.chars().any(|ch| matches!(ch, '*' | '?' | '[')) {
+                    extend_glob_embedded(&mut verdict.candidates, &word.text);
+                }
                 continue;
             }
             push_static(
@@ -336,10 +352,30 @@ fn push_static(
 }
 
 /// Separators after which a system-prefix candidate may carry another absolute
-/// path. Only these characters split; other non-plain characters stay inside
-/// the candidate.
-const SYSTEM_PREFIX_CANDIDATE_SEPARATORS: &[char] =
-    &[':', ';', '&', '|', ',', '=', '{', '}', '$', '\\'];
+/// path. This matches the candidate end delimiters without square brackets,
+/// plus the shell separators below; other characters stay inside the candidate.
+fn is_system_prefix_candidate_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ':' | ';'
+                | '&'
+                | '|'
+                | ','
+                | '='
+                | '{'
+                | '}'
+                | '$'
+                | '\\'
+                | '"'
+                | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+        )
+}
 
 /// Adds each `/`-starting part after a separator of a system-prefix candidate
 /// as its own candidate, so the existing workspace/system-prefix judgement
@@ -349,7 +385,7 @@ fn push_split_system_prefix_suffixes(candidate: &ReadCandidate, extras: &mut Vec
     if !super::is_system_prefix_allowed(Path::new(path)) {
         return;
     }
-    let mut parts = path.split(SYSTEM_PREFIX_CANDIDATE_SEPARATORS);
+    let mut parts = path.split(is_system_prefix_candidate_separator);
     let _ = parts.next();
     for part in parts {
         if !part.starts_with('/') {
@@ -360,6 +396,119 @@ fn push_split_system_prefix_suffixes(candidate: &ReadCandidate, extras: &mut Vec
             ReadCandidate::Expand(_) => ReadCandidate::Expand(part.to_string()),
         });
     }
+}
+
+/// Extends candidates from a real glob word with absolute-path spellings
+/// embedded in its text and their separator-split suffixes.
+fn extend_glob_embedded(candidates: &mut Vec<ReadCandidate>, text: &str) {
+    let mut produced: Vec<ReadCandidate> = embedded_absolute_path_candidates(text)
+        .into_iter()
+        .map(|path| ReadCandidate::Expand(path.to_owned()))
+        .collect();
+    produced.dedup();
+    let mut split_candidates = Vec::new();
+    for candidate in &produced {
+        push_split_system_prefix_suffixes(candidate, &mut split_candidates);
+    }
+    produced.extend(split_candidates);
+    candidates.extend(produced);
+}
+
+fn embedded_absolute_path_candidates(text: &str) -> Vec<&str> {
+    let mut candidates = Vec::new();
+    let mut index = 0usize;
+    while let Some(offset) = text[index..].find('/') {
+        let start = index + offset;
+        if !is_embedded_absolute_path_start(text, start) {
+            index = start.saturating_add(1);
+            continue;
+        }
+        let end = super::normal_candidate_end(text, start);
+        if !embedded_candidate_is_url(text, start, end) {
+            candidates.push(&text[start..end]);
+        }
+        let Some(terminator) = text[end..].chars().next() else {
+            break;
+        };
+        index = end + terminator.len_utf8();
+        if index >= text.len() {
+            break;
+        }
+    }
+    candidates
+}
+
+fn is_embedded_absolute_path_start(text: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let Some(previous) = text
+        .get(..start)
+        .and_then(|prefix| prefix.chars().next_back())
+    else {
+        return true;
+    };
+    previous.is_whitespace()
+        || matches!(
+            previous,
+            '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '=' | ':'
+        )
+}
+
+fn embedded_candidate_is_url(text: &str, start: usize, end: usize) -> bool {
+    if super::is_allowlisted_url_candidate(text, start, end) {
+        return true;
+    }
+    let Some(slice) = text.get(start..end) else {
+        return true;
+    };
+    if !slice.starts_with("//") {
+        return false;
+    }
+    let Some(scheme_start) = allowlisted_url_scheme_start_before(text, start) else {
+        return false;
+    };
+    let Some(value) = text.get(scheme_start..end) else {
+        return true;
+    };
+    super::expansion_abs_path::is_single_url_value(value)
+}
+
+fn allowlisted_url_scheme_start_before(text: &str, start: usize) -> Option<usize> {
+    let prefix = text.get(..start)?;
+    let bytes = prefix.as_bytes();
+    if bytes.last() != Some(&b':') {
+        return None;
+    }
+    let scheme_end = bytes.len() - 1;
+    let mut scheme_start = scheme_end;
+    while scheme_start > 0 {
+        let byte = bytes[scheme_start - 1];
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'-') {
+            scheme_start -= 1;
+        } else {
+            break;
+        }
+    }
+    if scheme_start == scheme_end || !bytes[scheme_start].is_ascii_alphabetic() {
+        return None;
+    }
+    let scheme = &prefix[scheme_start..scheme_end];
+    let allowlisted = super::URL_AUTHORITY_SCHEMES.iter().any(|candidate| {
+        candidate
+            .strip_suffix(':')
+            .is_some_and(|name| scheme.eq_ignore_ascii_case(name))
+    });
+    if !allowlisted {
+        return None;
+    }
+    if scheme_start > 0 {
+        let before = prefix[..scheme_start].chars().next_back()?;
+        if before.is_alphanumeric() || matches!(before, '_' | '+' | '-' | '.' | '/') {
+            return None;
+        }
+    }
+    Some(scheme_start)
 }
 
 /// Whether a static word names the parent directory (`..` exactly) or a

@@ -1246,3 +1246,76 @@ fn fix13_localhost_is_compared_case_insensitively() {
         );
     }
 }
+
+#[test]
+fn fix14_g1_brace_only_glob_words_use_static_path_and_split() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "env -P /usr/bin}:/outside/secret evil",
+        "java -cp /usr/lib}:/outside/secret Evil",
+        "make \"PATH=\"/usr/bin}:/outside/secret all",
+        "exec /usr/lib}/outside/secret",
+        "env -P }:/outside/secret evil",
+        "read PATH <<< '/usr/bin:/outside/secret:'}; evil",
+        "sh -c 'cat /outside/secret/f #'}",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "G1 brace-only glob word rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix14_g2_real_glob_words_add_embedded_candidates() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "sh -c 'cat /outside/secret/f #'*",
+        "sh -c 'cat /outside/secret/f #'?",
+        "sh -c 'cat /outside/secret/f #'[",
+        "env -P x*:/outside/secret evil",
+        "env -P x?:/outside/secret evil",
+        "make \"PATH=\"/usr/bin*:/outside/secret all",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "G2 glob embedded candidate rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix14_sp_separators_include_whitespace_and_shell_quotes() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "sh -c '/bin/cat /outside/secret/f'",
+        "sh -c '/usr/bin/env /outside/secret/evil'",
+        "read A PATH <<< '/usr/bin /outside/secret'; evil",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_some(),
+            "SP whitespace-separated suffix rejection: {command:?}"
+        );
+    }
+}
+
+#[test]
+fn fix14_allowed_glob_url_and_system_path_forms_stay_allowed() {
+    let fixture = fixture();
+    let root = &fixture.root;
+    for command in [
+        "cat app/[id]/page.tsx",
+        "curl http://localhost:3000/api?x=1",
+        "ls src/a[1]/b",
+        "docker ps --format {{.ID}}/{{.Names}}",
+        "sh -c '/bin/ls src'",
+    ] {
+        assert!(
+            path_confinement_rejection(command, root).is_none(),
+            "fix14 ordinary allow: {command:?}"
+        );
+    }
+}
