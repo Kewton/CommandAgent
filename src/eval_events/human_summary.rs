@@ -26,9 +26,11 @@ pub(super) fn final_net(events_path: &Path, document: String) -> String {
         return document;
     }
     let language = SummaryLanguage::from_process_locale();
-    let marker = crate::sensitive_data::safe_masking_marker(&context, |marker| {
+    let Some(marker) = crate::sensitive_data::safe_masking_marker(&context, |marker| {
         vec![masked_document(language, marker)]
-    });
+    }) else {
+        return String::new();
+    };
     masked_document(language, &marker)
 }
 

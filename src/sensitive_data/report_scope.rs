@@ -94,61 +94,109 @@ fn characters_outside_values(values: &[String]) -> impl Iterator<Item = char> + 
 }
 
 /// Candidate separator lines for the boundary transcript. A line is used only
-/// when it neither contains nor is contained in any registered value.
+/// when none of its characters appears in any registered value.
 const SEPARATOR_LINES: &[&str] = &["---", "***", "___", "===", "~~~", "...", "///", "+++"];
 
 fn overlaps_values(candidate: &str, values: &[String]) -> bool {
-    values
-        .iter()
-        .any(|value| value.contains(candidate) || candidate.contains(value.as_str()))
+    candidate
+        .chars()
+        .any(|character| values.iter().any(|value| value.contains(character)))
 }
 
-/// A separator line string that neither contains nor is contained in any
-/// registered value. The fixed candidates are tried first; the fallback is a
-/// single non-whitespace character no registered value contains.
-pub fn safe_report_separator_line(context: Option<&RedactionContext>) -> String {
-    let values: &[String] = context
-        .map(|context| context.catalog().values())
-        .unwrap_or(&[]);
-    if let Some(candidate) = SEPARATOR_LINES
+fn choose_separator_line(
+    values: &[String],
+    candidates: &[&str],
+    characters: impl Iterator<Item = char>,
+) -> Option<String> {
+    if let Some(candidate) = candidates
         .iter()
         .find(|candidate| !overlaps_values(candidate, values))
     {
-        return (*candidate).to_string();
+        return Some((*candidate).to_string());
     }
-    characters_outside_values(values)
-        .next()
-        .expect("a character contained in no registered value exists")
-        .to_string()
+    characters.map(|character| character.to_string()).next()
+}
+
+/// A separator line string whose every character is absent from every
+/// registered value. The fixed candidates are tried first; the fallback is a
+/// single non-whitespace character absent from every registered value. Returns
+/// `None` when no candidate is safe.
+pub fn safe_report_separator_line(context: Option<&RedactionContext>) -> Option<String> {
+    let values: &[String] = context
+        .map(|context| context.catalog().values())
+        .unwrap_or(&[]);
+    choose_separator_line(values, SEPARATOR_LINES, characters_outside_values(values))
+}
+
+fn choose_marker(
+    named: &[String],
+    characters: impl Iterator<Item = char>,
+    clean: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(marker) = named.iter().find(|marker| clean(marker)) {
+        return Some(marker.clone());
+    }
+    characters
+        .map(|character| character.to_string())
+        .find(|candidate| clean(candidate))
 }
 
 /// Issue #1079 rule 3: the marker of a report masked as a whole. `build` makes
 /// the exact texts that are written with a candidate marker; the first
-/// candidate that leaves no registered value standing in any of them wins. A
-/// character that no registered value contains always does unless a value lies
-/// within the fixed pieces alone, which rule 4 refuses at registration.
+/// candidate that leaves no registered value standing in any of them wins.
+/// Returns `None` when no candidate is clean.
 pub fn safe_masking_marker(
     context: &RedactionContext,
     build: impl Fn(&str) -> Vec<String>,
-) -> String {
+) -> Option<String> {
     let clean = |marker: &str| {
         build(marker)
             .iter()
             .all(|text| !report_still_holds(context, text))
     };
     let report_marker = report_context(context).marker().to_string();
-    let named = [
-        report_marker.as_str(),
-        "<redacted>",
-        "[redacted]",
-        "[hidden]",
-        "\u{fffd}",
+    let named = vec![
+        report_marker,
+        "<redacted>".to_string(),
+        "[redacted]".to_string(),
+        "[hidden]".to_string(),
+        "\u{fffd}".to_string(),
     ];
-    if let Some(marker) = named.into_iter().find(|marker| clean(marker)) {
-        return marker.to_string();
+    choose_marker(
+        &named,
+        characters_outside_values(context.catalog().values()),
+        clean,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choose_marker, choose_separator_line, overlaps_values};
+
+    #[test]
+    fn candidate_selection_returns_none_when_candidates_are_exhausted() {
+        let values = vec!["SYNTHETIC-SECRET".to_string()];
+        assert!(overlaps_values("---", &values));
+        assert!(!overlaps_values("***", &values));
+        assert_eq!(
+            choose_separator_line(&values, &["---"], std::iter::empty()),
+            None
+        );
+        assert_eq!(
+            choose_separator_line(&values, &["***"], std::iter::empty()),
+            Some("***".to_string())
+        );
+        assert_eq!(
+            choose_separator_line(&values, &[], std::iter::empty()),
+            None
+        );
+        assert_eq!(
+            choose_marker(&["named".to_string()], std::iter::empty(), |_| { false }),
+            None
+        );
+        assert_eq!(
+            choose_marker(&["named".to_string()], std::iter::empty(), |_| true),
+            Some("named".to_string())
+        );
     }
-    characters_outside_values(context.catalog().values())
-        .map(|character| character.to_string())
-        .find(|candidate| clean(candidate))
-        .expect("a character contained in no registered value exists")
 }

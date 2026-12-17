@@ -1312,49 +1312,102 @@ fn present_and_record_terminal(
     // the entry or in the display, both are masked down to the heading and
     // the label.
     let masked_path = scrub(&sheet_path.display().to_string());
-    let mut body = format!("{}\n\nSheet path: {masked_path}", scrub(&rendered));
-    let mut display = scrub(&rendered);
+    let body = format!("{}\n\nSheet path: {masked_path}", scrub(&rendered));
+    let display = scrub(&rendered);
     let transcript_path = config.state_dir.join("boundary-transcript.md");
     let saved = std::fs::read_to_string(&transcript_path).unwrap_or_default();
-    let separator = if saved.is_empty() {
-        None
+    let separator_choice = if saved.is_empty() {
+        Some(None)
     } else {
-        Some(crate::sensitive_data::safe_report_separator_line(
-            context.as_ref(),
-        ))
+        crate::sensitive_data::safe_report_separator_line(context.as_ref()).map(Some)
     };
-    let prefix = separator
-        .as_ref()
-        .map(|separator| format!("\n{separator}\n"))
-        .unwrap_or_default();
     let entry = |body: &str| format!("\n## {gate}\n\n{body}\n\n");
-    if let Some(context) = &context {
+    let mut held = false;
+    let mut marker_choice = None;
+    if let (Some(context), Some(separator_line)) = (&context, &separator_choice) {
+        let prefix = separator_line
+            .as_ref()
+            .map(|separator| format!("\n{separator}\n"))
+            .unwrap_or_default();
         // The final net and the marker choice read only what this append
         // writes (the separator line and the new entry) and the display;
         // previous entries cannot be changed by an append.
         let written = |body: &str, display: &str| {
             vec![format!("{prefix}{}", entry(body)), display.to_string()]
         };
-        let held = written(&body, &display)
+        held = written(&body, &display)
             .iter()
             .any(|text| crate::sensitive_data::report_still_holds(context, text));
         if held {
             let full = terminal.full;
-            let marker = crate::sensitive_data::safe_masking_marker(context, |marker| {
+            marker_choice = crate::sensitive_data::safe_masking_marker(context, |marker| {
                 written(
                     &crate::eval_events::masked_gate_transcript(full, marker),
                     &crate::eval_events::masked_gate_display(full, marker),
                 )
             });
-            body = crate::eval_events::masked_gate_transcript(full, &marker);
-            display = crate::eval_events::masked_gate_display(full, &marker);
         }
     }
-    if let Some(separator) = separator {
-        append_transcript_separator(&transcript_path, &separator)?;
+    match terminal_record(
+        terminal.full,
+        separator_choice,
+        held,
+        marker_choice,
+        body,
+        display,
+    ) {
+        TerminalRecord::Write {
+            separator,
+            body,
+            display,
+        } => {
+            if let Some(separator) = separator {
+                append_transcript_separator(&transcript_path, &separator)?;
+            }
+            crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)?;
+            Ok(display)
+        }
+        // Fail closed: when no safe separator line or masking marker exists,
+        // neither the transcript nor the display receives this entry.
+        TerminalRecord::Omit => Ok(String::new()),
     }
-    crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)?;
-    Ok(display)
+}
+
+enum TerminalRecord {
+    Write {
+        separator: Option<String>,
+        body: String,
+        display: String,
+    },
+    Omit,
+}
+
+fn terminal_record(
+    full: bool,
+    separator_choice: Option<Option<String>>,
+    held: bool,
+    marker_choice: Option<String>,
+    body: String,
+    display: String,
+) -> TerminalRecord {
+    let Some(separator) = separator_choice else {
+        return TerminalRecord::Omit;
+    };
+    if held {
+        let Some(marker) = marker_choice else {
+            return TerminalRecord::Omit;
+        };
+        return TerminalRecord::Write {
+            separator,
+            body: crate::eval_events::masked_gate_transcript(full, &marker),
+            display: crate::eval_events::masked_gate_display(full, &marker),
+        };
+    }
+    TerminalRecord::Write {
+        separator,
+        body,
+        display,
+    }
 }
 
 /// Append a separator line of `separator` to the boundary transcript before
@@ -1448,6 +1501,45 @@ mod tests {
     use crate::tui::boundary_shell::family_catalog::TaskFamilyId;
     use crate::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
     use clap::Parser;
+
+    /// Issue #1079 fix3: when separator or marker candidates run out, the
+    /// fail-closed decision omits both the transcript entry and the display.
+    #[test]
+    fn terminal_record_omits_the_entry_when_candidates_are_exhausted() {
+        assert!(matches!(
+            terminal_record(
+                false,
+                None,
+                false,
+                None,
+                "body".to_string(),
+                "display".to_string()
+            ),
+            TerminalRecord::Omit
+        ));
+        assert!(matches!(
+            terminal_record(
+                false,
+                Some(None),
+                true,
+                None,
+                "body".to_string(),
+                "display".to_string()
+            ),
+            TerminalRecord::Omit
+        ));
+        assert!(matches!(
+            terminal_record(
+                false,
+                Some(None),
+                false,
+                None,
+                "body".to_string(),
+                "display".to_string()
+            ),
+            TerminalRecord::Write { .. }
+        ));
+    }
 
     #[test]
     fn missing_repl_resume_is_reported_before_gate_one() {

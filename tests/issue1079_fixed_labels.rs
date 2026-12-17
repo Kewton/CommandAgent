@@ -1665,7 +1665,10 @@ fn gate_transcript_breaks_a_value_spanning_previous_tail_and_next_heading() {
                 false, marker,
             )]
         });
-        assert!(!marker.is_empty(), "safe masking marker was empty");
+        assert!(
+            marker.is_some_and(|marker| !marker.is_empty()),
+            "safe masking marker was empty"
+        );
     }
 }
 
@@ -1719,6 +1722,69 @@ fn gate_terminal_uses_the_workspace_scope_before_another_current_run() {
                     "{name} leaked the pack-change reason's registered value: {text}"
                 );
             }
+        }
+    }
+}
+
+/// Issue #1079 fix3: the separator line must not share any character with a
+/// registered value, so a value spanning the previous tail and the separator
+/// does not remain in the transcript.
+#[test]
+fn gate_separator_line_does_not_complete_a_value_spanning_the_previous_tail() {
+    let _guard = registry_guard();
+    let value = ".md\n\n\n--";
+    let fixture = GateTerminal::new(None);
+    reset_scopes_for_tests();
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("SYNTHETIC_API_KEY", value)
+        .unwrap();
+    let _scope = install_scope(
+        catalog,
+        Some(&fixture.config.workspace_root),
+        fixture.config.eval_events_path.as_deref(),
+    );
+    let _ = fixture.present();
+    let display = fixture.present();
+    reset_scopes_for_tests();
+    let transcript = fixture.transcript();
+    for (name, text) in [("transcript", &transcript), ("display", &display)] {
+        assert!(!text.contains(value), "{name} kept {value:?}: {text}");
+        assert!(
+            !fold_whitespace(text).contains(&fold_whitespace(value)),
+            "{name} kept the folded {value:?}: {text}"
+        );
+    }
+}
+
+/// Issue #1079 fix3: a value that would span the separator line and the next
+/// `## Gate` heading must not reach the transcript or make the marker search
+/// panic.
+#[test]
+fn gate_separator_line_avoids_a_value_across_the_heading() {
+    let _guard = registry_guard();
+    for value in ["--\n\n## Gate 4", "-\n\n## Gate 4"] {
+        let fixture = GateTerminal::new(None);
+        reset_scopes_for_tests();
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", value)
+            .unwrap();
+        let _scope = install_scope(
+            catalog,
+            Some(&fixture.config.workspace_root),
+            fixture.config.eval_events_path.as_deref(),
+        );
+        let _ = fixture.present();
+        let display = fixture.present();
+        reset_scopes_for_tests();
+        let transcript = fixture.transcript();
+        for (name, text) in [("transcript", &transcript), ("display", &display)] {
+            assert!(!text.contains(value), "{name} kept {value:?}: {text}");
+            assert!(
+                !fold_whitespace(text).contains(&fold_whitespace(value)),
+                "{name} kept the folded {value:?}: {text}"
+            );
         }
     }
 }
