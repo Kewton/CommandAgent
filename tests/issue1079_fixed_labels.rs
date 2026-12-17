@@ -1723,6 +1723,53 @@ fn gate_terminal_uses_the_workspace_scope_before_another_current_run() {
     }
 }
 
+/// Issue #1079 fix2: a registered value in the previous entry must not flip
+/// the next entry to the whole mask and create a new value spanning the entry
+/// boundary.
+#[test]
+fn gate_second_entry_with_previous_registered_value_keeps_its_lines() {
+    let _guard = registry_guard();
+    let v1 = "SYNTHETIC_STOP_SECRET_42";
+    let v2 = ".md\n\n\n## Gate 4\n\n# Gate 4 — Failure and next action\n\n<red";
+    let fixture = GateTerminal::new(None);
+    reset_scopes_for_tests();
+    let first = fixture.present();
+    assert!(
+        first.contains("# Gate 4 — Failure and next action"),
+        "{first}"
+    );
+
+    let mut catalog = SecretCatalog::new();
+    for value in [v1, v2] {
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", value)
+            .unwrap();
+    }
+    let _scope = install_scope(
+        catalog,
+        Some(&fixture.config.workspace_root),
+        fixture.config.eval_events_path.as_deref(),
+    );
+    let display = fixture.present();
+    reset_scopes_for_tests();
+    let transcript = fixture.transcript();
+
+    assert!(!transcript.contains(v2), "transcript kept V2: {transcript}");
+    assert!(
+        !fold_whitespace(&transcript).contains(&fold_whitespace(v2)),
+        "transcript kept folded V2: {transcript}"
+    );
+    assert!(!display.contains(v2), "display kept V2: {display}");
+    assert!(
+        display.contains("- 通過:"),
+        "the second display was whole-masked: {display}"
+    );
+    assert!(
+        !display.contains("# Gate 4 — Failure and next action\n\n<redacted>"),
+        "the second display was whole-masked: {display}"
+    );
+}
+
 /// Issue #1079 r6 B1/B2: a value spanning the fixed heading and body is
 /// masked down to the skeleton, and the marker of that whole mask is chosen so
 /// it does not itself contain a registered value.

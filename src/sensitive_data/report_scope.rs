@@ -93,13 +93,33 @@ fn characters_outside_values(values: &[String]) -> impl Iterator<Item = char> + 
         .filter(move |character| !values.iter().any(|value| value.contains(*character)))
 }
 
-/// A single non-whitespace character that no registered value contains. A line
-/// of this character separates a written transcript tail from the next entry
-/// so no registered value can match across the boundary.
-pub fn safe_report_separator(context: &RedactionContext) -> char {
-    characters_outside_values(context.catalog().values())
+/// Candidate separator lines for the boundary transcript. A line is used only
+/// when it neither contains nor is contained in any registered value.
+const SEPARATOR_LINES: &[&str] = &["---", "***", "___", "===", "~~~", "...", "///", "+++"];
+
+fn overlaps_values(candidate: &str, values: &[String]) -> bool {
+    values
+        .iter()
+        .any(|value| value.contains(candidate) || candidate.contains(value.as_str()))
+}
+
+/// A separator line string that neither contains nor is contained in any
+/// registered value. The fixed candidates are tried first; the fallback is a
+/// single non-whitespace character no registered value contains.
+pub fn safe_report_separator_line(context: Option<&RedactionContext>) -> String {
+    let values: &[String] = context
+        .map(|context| context.catalog().values())
+        .unwrap_or(&[]);
+    if let Some(candidate) = SEPARATOR_LINES
+        .iter()
+        .find(|candidate| !overlaps_values(candidate, values))
+    {
+        return (*candidate).to_string();
+    }
+    characters_outside_values(values)
         .next()
         .expect("a character contained in no registered value exists")
+        .to_string()
 }
 
 /// Issue #1079 rule 3: the marker of a report masked as a whole. `build` makes

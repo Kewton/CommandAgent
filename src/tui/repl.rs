@@ -1315,31 +1315,29 @@ fn present_and_record_terminal(
     let mut body = format!("{}\n\nSheet path: {masked_path}", scrub(&rendered));
     let mut display = scrub(&rendered);
     let transcript_path = config.state_dir.join("boundary-transcript.md");
+    let saved = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+    let separator = if saved.is_empty() {
+        None
+    } else {
+        Some(crate::sensitive_data::safe_report_separator_line(
+            context.as_ref(),
+        ))
+    };
+    let prefix = separator
+        .as_ref()
+        .map(|separator| format!("\n{separator}\n"))
+        .unwrap_or_default();
+    let entry = |body: &str| format!("\n## {gate}\n\n{body}\n\n");
     if let Some(context) = &context {
-        let saved = std::fs::read_to_string(&transcript_path).unwrap_or_default();
-        let tail = transcript_tail(&saved, context);
-        let entry = |body: &str| format!("\n## {gate}\n\n{body}\n\n");
-        // A registered value that would span the written tail and this entry's
-        // heading cannot be removed by masking the entry. Separate them with a
-        // line of a character no registered value contains before appending.
-        if !tail.is_empty()
-            && crate::sensitive_data::report_still_holds(
-                context,
-                &format!("{tail}{}", entry(&body)),
-            )
-        {
-            let separator = crate::sensitive_data::safe_report_separator(context);
-            append_transcript_separator(&transcript_path, separator)?;
-        }
-        let before_append = std::fs::read_to_string(&transcript_path).unwrap_or(saved);
-        let written = |body: &str, display: &str| vec![entry(body), display.to_string()];
-        // The final net reads the actual file content the append will produce
-        // (previous entries and the separator included); the marker is chosen
-        // over the new entry alone.
-        let held = crate::sensitive_data::report_still_holds(
-            context,
-            &format!("{before_append}{}", entry(&body)),
-        ) || crate::sensitive_data::report_still_holds(context, &display);
+        // The final net and the marker choice read only what this append
+        // writes (the separator line and the new entry) and the display;
+        // previous entries cannot be changed by an append.
+        let written = |body: &str, display: &str| {
+            vec![format!("{prefix}{}", entry(body)), display.to_string()]
+        };
+        let held = written(&body, &display)
+            .iter()
+            .any(|text| crate::sensitive_data::report_still_holds(context, text));
         if held {
             let full = terminal.full;
             let marker = crate::sensitive_data::safe_masking_marker(context, |marker| {
@@ -1352,13 +1350,16 @@ fn present_and_record_terminal(
             display = crate::eval_events::masked_gate_display(full, &marker);
         }
     }
+    if let Some(separator) = separator {
+        append_transcript_separator(&transcript_path, &separator)?;
+    }
     crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)?;
     Ok(display)
 }
 
 /// Append a separator line of `separator` to the boundary transcript before
 /// the next entry, so no registered value can match across the entry boundary.
-fn append_transcript_separator(path: &std::path::Path, separator: char) -> anyhow::Result<()> {
+fn append_transcript_separator(path: &std::path::Path, separator: &str) -> anyhow::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1381,43 +1382,6 @@ pub fn present_and_record_terminal_for_test(
     sheet_path: &std::path::Path,
 ) -> anyhow::Result<String> {
     present_and_record_terminal(config, identity, terminal, pack_context, sheet_path)
-}
-
-/// The end of the saved transcript, long enough that the folded tail is at
-/// least the longest registered value, so a value that spans the previous
-/// entry and this one is seen.
-fn transcript_tail(saved: &str, context: &crate::sensitive_data::RedactionContext) -> String {
-    let longest = context
-        .catalog()
-        .values()
-        .iter()
-        .map(|value| value.chars().count())
-        .max()
-        .unwrap_or(0);
-    if longest == 0 {
-        return String::new();
-    }
-    let chars: Vec<char> = saved.chars().collect();
-    let mut non_whitespace = 0usize;
-    let mut tokens = 0usize;
-    let mut in_token = false;
-    for index in (0..chars.len()).rev() {
-        let character = chars[index];
-        if character.is_whitespace() {
-            in_token = false;
-            continue;
-        }
-        non_whitespace += 1;
-        if !in_token {
-            tokens += 1;
-            in_token = true;
-        }
-        let folded_len = non_whitespace + tokens.saturating_sub(1);
-        if folded_len >= longest {
-            return chars[index..].iter().collect();
-        }
-    }
-    saved.to_string()
 }
 
 /// The terminal transcript for a confirmed run whose pack no longer
