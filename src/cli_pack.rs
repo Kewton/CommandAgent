@@ -129,14 +129,22 @@ pub(crate) fn resolve_for_doctor(
 }
 
 fn resolve_inner(cli: &Cli, config: &Config) -> Result<Option<ResolvedPack>, PackCliError> {
-    let preset_pack =
-        crate::config::selected_preset_pack(&config.workspace_root, cli.preset.as_deref())
-            .map_err(|error| PackCliError::new(format!("resolve preset pack: {error:#}")))?;
+    let preset_pack = crate::config::selected_preset_pack(
+        &config.workspace_root,
+        cli.preset.as_deref(),
+        cli.no_preset,
+    )
+    .map_err(|error| PackCliError::new(format!("resolve preset pack: {error:#}")))?;
     if let (Some(flag), Some(preset)) = (cli.pack.as_deref(), preset_pack.as_deref())
         && flag.trim() != preset.trim()
     {
+        let hint = if cli.preset.is_none() && !cli.no_preset {
+            crate::config::default_preset::hint_suffix()
+        } else {
+            ""
+        };
         return Err(PackCliError::new(format!(
-            "--pack `{}` contradicts preset pack `{}`",
+            "--pack `{}` contradicts preset pack `{}`{hint}",
             flag.trim(),
             preset.trim()
         )));

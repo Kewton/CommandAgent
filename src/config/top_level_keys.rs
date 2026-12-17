@@ -5,6 +5,7 @@
 
 pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "extension_root",
+    "default_preset",
     "narration",
     "footer",
     "stream",

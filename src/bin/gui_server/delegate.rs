@@ -50,6 +50,7 @@ const DELEGATE_FIXED_ARGS: &[&str] = &[
     "off",
     "--stream",
     "off",
+    "--no-preset",
 ];
 const PACK_DIRECTORY_ENV: &str = "COMMANDAGENT_PACK_DIRECTORY";
 const PACK_ID_ENV: &str = "COMMANDAGENT_PACK_ID";
@@ -414,6 +415,14 @@ mod tests {
             DELEGATE_FIXED_ARGS
                 .windows(2)
                 .any(|pair| pair == ["--sandbox", "required"]),
+            "{DELEGATE_FIXED_ARGS:?}"
+        );
+    }
+
+    #[test]
+    fn delegated_cli_isolates_user_default_preset() {
+        assert!(
+            DELEGATE_FIXED_ARGS.contains(&"--no-preset"),
             "{DELEGATE_FIXED_ARGS:?}"
         );
     }
