@@ -1349,10 +1349,10 @@ fn raw_variable_side_violation(line: &str) -> bool {
                     return true;
                 }
             }
-            RawToken::Operator('(', position) => {
-                if ends_with_compound_assignment_prefix(&line[..*position]) {
-                    return true;
-                }
+            RawToken::Operator('(', position)
+                if ends_with_compound_assignment_prefix(&line[..*position]) =>
+            {
+                return true;
             }
             _ => {}
         }
