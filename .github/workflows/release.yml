@@ -91,10 +91,31 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: commandagent-*
           merge-multiple: true
+      - name: Generate Homebrew formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          sha_for() {
+            awk '{print $1; exit}' "commandagent-${version}-$1.tar.gz.sha256"
+          }
+          sh scripts/release/homebrew-formula.sh \
+            --version "$version" \
+            --aarch64-apple-darwin "$(sha_for aarch64-apple-darwin)" \
+            --x86_64-apple-darwin "$(sha_for x86_64-apple-darwin)" \
+            --x86_64-unknown-linux-musl "$(sha_for x86_64-unknown-linux-musl)" \
+            --output commandagent.rb
+      - uses: actions/upload-artifact@v7
+        with:
+          name: homebrew-formula
+          path: commandagent.rb
+      # Publishing commandagent.rb to Kewton/homebrew-tap requires maintainer
+      # approval and a tap write token. It is intentionally not wired here.
       - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true

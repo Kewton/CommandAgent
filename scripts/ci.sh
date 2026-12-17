@@ -253,5 +253,5 @@ python3 tests/eval/test_acceptance_contract.py
 python3 tests/eval/test_completion_contract_snapshots.py
 python3 tests/eval/test_false_positive_regression.py
 
-shellcheck scripts/*.sh
+shellcheck scripts/*.sh scripts/release/*.sh
 shellcheck -x examples/operator-root/setup.sh examples/operator-root/tools/*.sh
