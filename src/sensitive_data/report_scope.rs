@@ -16,7 +16,7 @@
 
 use std::path::Path;
 
-use super::{MIN_GENERIC_SECRET_LEN, RedactionContext, SecretCatalog, active_for, current};
+use super::{MIN_GENERIC_SECRET_LEN, RedactionContext, SecretCatalog, active_for};
 
 /// The catalog a report is masked with: the registered values and their pieces.
 pub fn report_context(context: &RedactionContext) -> RedactionContext {
@@ -55,13 +55,6 @@ pub fn report_context_for(path: Option<&Path>) -> Option<RedactionContext> {
     active_for(path).map(|context| report_context(&context))
 }
 
-/// Scrub `text` with the report catalog of the current scope.
-pub fn scrub_report_active(text: &str) -> String {
-    current()
-        .map(|context| report_context(&context).scrub_text(text))
-        .unwrap_or_else(|| text.to_string())
-}
-
 /// Whether a registered value still stands in `text`, as it is or with its
 /// white space folded. Only the registered values are checked, not their
 /// pieces: a piece that is ordinary text elsewhere in the report is masked by
@@ -91,6 +84,24 @@ fn fold(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Characters that are neither white space nor a control character and that no
+/// registered value contains.
+fn characters_outside_values(values: &[String]) -> impl Iterator<Item = char> + '_ {
+    (0x21u32..=0x10ffff)
+        .filter_map(char::from_u32)
+        .filter(|character| !character.is_whitespace() && !character.is_control())
+        .filter(move |character| !values.iter().any(|value| value.contains(*character)))
+}
+
+/// A single non-whitespace character that no registered value contains. A line
+/// of this character separates a written transcript tail from the next entry
+/// so no registered value can match across the boundary.
+pub fn safe_report_separator(context: &RedactionContext) -> char {
+    characters_outside_values(context.catalog().values())
+        .next()
+        .expect("a character contained in no registered value exists")
+}
+
 /// Issue #1079 rule 3: the marker of a report masked as a whole. `build` makes
 /// the exact texts that are written with a candidate marker; the first
 /// candidate that leaves no registered value standing in any of them wins. A
@@ -116,17 +127,8 @@ pub fn safe_masking_marker(
     if let Some(marker) = named.into_iter().find(|marker| clean(marker)) {
         return marker.to_string();
     }
-    let values = context.catalog().values();
-    (0x21u32..=0x10ffff)
-        .filter_map(char::from_u32)
-        .filter(|character| !character.is_whitespace() && !character.is_control())
+    characters_outside_values(context.catalog().values())
         .map(|character| character.to_string())
-        .filter(|candidate| {
-            !values
-                .iter()
-                .any(|value| value.contains(candidate.as_str()))
-        })
-        .take(64)
         .find(|candidate| clean(candidate))
-        .unwrap_or_default()
+        .expect("a character contained in no registered value exists")
 }

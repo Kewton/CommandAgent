@@ -42,7 +42,7 @@ pub use redaction::{
 };
 pub use report_scope::{
     report_context, report_context_for, report_still_holds, safe_masking_marker,
-    scrub_report_active,
+    safe_report_separator,
 };
 
 use std::cell::RefCell;

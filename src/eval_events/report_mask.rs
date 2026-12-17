@@ -93,7 +93,7 @@ fn masked_gate_pieces() -> Vec<String> {
         let gate = if full { "Gate 3" } else { "Gate 4" };
         // As `transcript::append` writes it, one entry after another.
         let entry = format!(
-            "{CUT}\n\n## {gate}\n\n{}\n{CUT}",
+            "{CUT}\n\n\n## {gate}\n\n{}\n\n{CUT}",
             masked_gate_transcript(full, CUT)
         );
         pieces.extend(entry.split(CUT).map(str::to_string));

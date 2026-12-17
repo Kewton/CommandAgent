@@ -1585,16 +1585,12 @@ fn gate_transcript_and_display_apply_the_last_check_to_the_written_entry() {
             true,
         ),
     ];
-    for (template, failing) in cases {
+    for (value, failing) in cases {
         let fixture = GateTerminal::new(None);
         reset_scopes_for_tests();
-        let value = template
-            .replace("{path}", &fixture.sheet_path.display().to_string())
-            .replace("{state}", &fixture.config.state_dir.display().to_string())
-            .replace("{card}", &fixture.identity.card_hash().unwrap());
         let mut catalog = SecretCatalog::new();
         catalog
-            .register_credential("SYNTHETIC_API_KEY", &value)
+            .register_credential("SYNTHETIC_API_KEY", value)
             .unwrap();
         let _scope = install_scope(
             catalog,
@@ -1614,9 +1610,115 @@ fn gate_transcript_and_display_apply_the_last_check_to_the_written_entry() {
                 "{name} kept the registered value {value:?} (failing={failing}): {text}"
             );
             assert!(
-                !fold_whitespace(text).contains(&fold_whitespace(&value)),
+                !fold_whitespace(text).contains(&fold_whitespace(value)),
                 "{name} kept the folded registered value {value:?} (failing={failing}): {text}"
             );
+        }
+    }
+}
+
+/// Issue #1079 fix1 B1: a value spanning the previous entry's tail and the
+/// next `## Gate` heading is broken by a separator line before appending, and
+/// the whole-mask marker is never empty.
+#[test]
+fn gate_transcript_breaks_a_value_spanning_previous_tail_and_next_heading() {
+    let _guard = registry_guard();
+    for value in [".md\n\n\n## Gate 4", ".md ## Gate 4"] {
+        let fixture = GateTerminal::new(None);
+        reset_scopes_for_tests();
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", value)
+            .unwrap();
+        let plain = catalog.clone();
+        let _scope = install_scope(
+            catalog,
+            Some(&fixture.config.workspace_root),
+            fixture.config.eval_events_path.as_deref(),
+        );
+        let _first = fixture.present();
+        let display = fixture.present();
+        reset_scopes_for_tests();
+        let transcript = fixture.transcript();
+        for (name, text) in [("transcript", &transcript), ("display", &display)] {
+            assert!(!text.contains(value), "{name} kept {value:?}: {text}");
+            assert!(
+                !fold_whitespace(text).contains(&fold_whitespace(value)),
+                "{name} kept the folded {value:?}: {text}"
+            );
+            assert!(
+                !text.contains("# Gate 4 — Failure and next action\n\n\n"),
+                "{name} has an empty whole-mask marker: {text}"
+            );
+            assert!(
+                !text.contains("Sheet path: \n"),
+                "{name} has an empty whole-mask marker: {text}"
+            );
+        }
+        let context = commandagent::sensitive_data::RedactionContext::from_catalog(plain);
+        assert!(
+            !commandagent::sensitive_data::report_still_holds(&context, &transcript),
+            "the actual transcript still holds the registered value: {transcript}"
+        );
+        let marker = commandagent::sensitive_data::safe_masking_marker(&context, |marker| {
+            vec![commandagent::eval_events::masked_gate_transcript(
+                false, marker,
+            )]
+        });
+        assert!(!marker.is_empty(), "safe masking marker was empty");
+    }
+}
+
+/// Issue #1079 fix1 B2: the terminal scope resolves the events path, then the
+/// workspace root, then the current scope, and that same report masks the
+/// pack-change reason.
+#[test]
+fn gate_terminal_uses_the_workspace_scope_before_another_current_run() {
+    let _guard = registry_guard();
+    let workspace_secret = "SYNTHETIC_STOP_SECRET_42";
+    let pack_identity = "canary-pack@1.0.0";
+    for failing in [false, true] {
+        let mut fixture = GateTerminal::new(None);
+        fixture.config.eval_events_path = None;
+        reset_scopes_for_tests();
+        let mut workspace_catalog = SecretCatalog::new();
+        for value in [workspace_secret, pack_identity] {
+            workspace_catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        let _workspace_scope = install_scope(
+            workspace_catalog,
+            Some(&fixture.config.workspace_root),
+            None,
+        );
+        let other = tempfile::tempdir().unwrap();
+        let mut other_catalog = SecretCatalog::new();
+        other_catalog
+            .register_credential("SYNTHETIC_API_KEY", "SYNTHETIC_OTHER_RUN_SECRET_99")
+            .unwrap();
+        let _other_scope = install_scope(other_catalog, Some(other.path()), None);
+        if failing {
+            fixture.move_pack();
+        }
+        let display = fixture.present();
+        reset_scopes_for_tests();
+        let transcript = fixture.transcript();
+        for (name, text) in [("transcript", &transcript), ("display", &display)] {
+            assert!(
+                !text.contains(workspace_secret),
+                "{name} did not mask the workspace scope value (failing={failing}): {text}"
+            );
+            assert!(
+                text.contains("<redacted>"),
+                "{name} has no marker (failing={failing}): {text}"
+            );
+            if failing {
+                assert!(
+                    !text.contains(pack_identity),
+                    "{name} leaked the pack-change reason's registered value: {text}"
+                );
+            }
         }
     }
 }

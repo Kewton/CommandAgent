@@ -1282,9 +1282,20 @@ fn present_and_record_terminal(
     pack_context: &pack_selection::ReplPackContext,
     sheet_path: &std::path::Path,
 ) -> anyhow::Result<String> {
+    let context = crate::sensitive_data::registered_for(config.eval_events_path.as_deref())
+        .or_else(|| crate::sensitive_data::registered_for(Some(&config.workspace_root)))
+        .or_else(crate::sensitive_data::current);
+    let report = context.as_ref().map(crate::sensitive_data::report_context);
+    let scrub = |text: &str| {
+        let staged = crate::sensitive_data::config_staging_scrub(text);
+        match &report {
+            Some(report) => report.scrub_text(&staged),
+            None => staged,
+        }
+    };
     let rendered = match render_terminal(identity, terminal, pack_context) {
         Ok(rendered) => rendered,
-        Err(error) => render_terminal_after_pack_change(identity, terminal, &error),
+        Err(error) => render_terminal_after_pack_change(identity, terminal, &error, &scrub),
     };
     let gate = if terminal.full { "Gate 3" } else { "Gate 4" };
     // The transcript is saved outside any later display boundary, so the reason
@@ -1300,35 +1311,35 @@ fn present_and_record_terminal(
     // values and their pieces), and when a registered value still stands in
     // the entry or in the display, both are masked down to the heading and
     // the label.
-    //
-    // The last check reads the text as `transcript::append` writes it (the
-    // `## Gate` heading, and the end of the previous entry), not only the body.
-    let context = crate::sensitive_data::active_for(config.eval_events_path.as_deref())
-        .or_else(|| crate::sensitive_data::active_for(Some(&config.workspace_root)));
-    let report = context.as_ref().map(crate::sensitive_data::report_context);
-    let scrub = |text: &str| {
-        let staged = crate::sensitive_data::config_staging_scrub(text);
-        match &report {
-            Some(report) => report.scrub_text(&staged),
-            None => staged,
-        }
-    };
     let masked_path = scrub(&sheet_path.display().to_string());
     let mut body = format!("{}\n\nSheet path: {masked_path}", scrub(&rendered));
     let mut display = scrub(&rendered);
+    let transcript_path = config.state_dir.join("boundary-transcript.md");
     if let Some(context) = &context {
-        let tail = transcript_tail(&config.state_dir, context);
-        let written = |body: &str, display: &str| {
-            let entry = format!("\n## {gate}\n\n{body}\n");
-            let mut texts = vec![entry.clone(), display.to_string()];
-            if !crate::sensitive_data::report_still_holds(context, &tail) {
-                texts.push(format!("{tail}{entry}"));
-            }
-            texts
-        };
-        let held = written(&body, &display)
-            .iter()
-            .any(|text| crate::sensitive_data::report_still_holds(context, text));
+        let saved = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+        let tail = transcript_tail(&saved, context);
+        let entry = |body: &str| format!("\n## {gate}\n\n{body}\n\n");
+        // A registered value that would span the written tail and this entry's
+        // heading cannot be removed by masking the entry. Separate them with a
+        // line of a character no registered value contains before appending.
+        if !tail.is_empty()
+            && crate::sensitive_data::report_still_holds(
+                context,
+                &format!("{tail}{}", entry(&body)),
+            )
+        {
+            let separator = crate::sensitive_data::safe_report_separator(context);
+            append_transcript_separator(&transcript_path, separator)?;
+        }
+        let before_append = std::fs::read_to_string(&transcript_path).unwrap_or(saved);
+        let written = |body: &str, display: &str| vec![entry(body), display.to_string()];
+        // The final net reads the actual file content the append will produce
+        // (previous entries and the separator included); the marker is chosen
+        // over the new entry alone.
+        let held = crate::sensitive_data::report_still_holds(
+            context,
+            &format!("{before_append}{}", entry(&body)),
+        ) || crate::sensitive_data::report_still_holds(context, &display);
         if held {
             let full = terminal.full;
             let marker = crate::sensitive_data::safe_masking_marker(context, |marker| {
@@ -1345,6 +1356,19 @@ fn present_and_record_terminal(
     Ok(display)
 }
 
+/// Append a separator line of `separator` to the boundary transcript before
+/// the next entry, so no registered value can match across the entry boundary.
+fn append_transcript_separator(path: &std::path::Path, separator: char) -> anyhow::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open boundary transcript {}", path.display()))?;
+    writeln!(file, "\n{separator}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Present and record a Gate 3/Gate 4 terminal through the same path the REPL
 /// takes after a confirmed dispatch. Exposed for the Issue #1079 regression
 /// tests.
@@ -1359,12 +1383,10 @@ pub fn present_and_record_terminal_for_test(
     present_and_record_terminal(config, identity, terminal, pack_context, sheet_path)
 }
 
-/// The end of the saved transcript, as long as the longest registered value,
-/// so a value that spans the previous entry and this one is seen.
-fn transcript_tail(
-    state_dir: &std::path::Path,
-    context: &crate::sensitive_data::RedactionContext,
-) -> String {
+/// The end of the saved transcript, long enough that the folded tail is at
+/// least the longest registered value, so a value that spans the previous
+/// entry and this one is seen.
+fn transcript_tail(saved: &str, context: &crate::sensitive_data::RedactionContext) -> String {
     let longest = context
         .catalog()
         .values()
@@ -1372,15 +1394,30 @@ fn transcript_tail(
         .map(|value| value.chars().count())
         .max()
         .unwrap_or(0);
-    let saved =
-        std::fs::read_to_string(state_dir.join("boundary-transcript.md")).unwrap_or_default();
-    let skip = saved.chars().count().saturating_sub(longest);
-    saved.chars().skip(skip).collect()
-}
-
-/// The staged config scrub, then the report catalog of the run's scope.
-fn report_scrub_everything(text: &str) -> String {
-    crate::sensitive_data::scrub_report_active(&crate::sensitive_data::config_staging_scrub(text))
+    if longest == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = saved.chars().collect();
+    let mut non_whitespace = 0usize;
+    let mut tokens = 0usize;
+    let mut in_token = false;
+    for index in (0..chars.len()).rev() {
+        let character = chars[index];
+        if character.is_whitespace() {
+            in_token = false;
+            continue;
+        }
+        non_whitespace += 1;
+        if !in_token {
+            tokens += 1;
+            in_token = true;
+        }
+        let folded_len = non_whitespace + tokens.saturating_sub(1);
+        if folded_len >= longest {
+            return chars[index..].iter().collect();
+        }
+    }
+    saved.to_string()
 }
 
 /// The terminal transcript for a confirmed run whose pack no longer
@@ -1392,6 +1429,7 @@ fn render_terminal_after_pack_change(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     terminal: &crate::tui::boundary_shell::acceptance::TerminalPresentation,
     error: &anyhow::Error,
+    scrub: &dyn Fn(&str) -> String,
 ) -> String {
     let gate = if terminal.full {
         "Gate 3 — Acceptance"
@@ -1400,7 +1438,7 @@ fn render_terminal_after_pack_change(
     };
     // Mask with the run's registered scope before display, as a startup refusal
     // does; never quote the pack's bytes.
-    let reason = report_scrub_everything(&format!("{error:#}"));
+    let reason = scrub(&format!("{error:#}"));
     let card_hash = identity
         .card_hash()
         .unwrap_or_else(|_| "<unavailable>".to_string());
@@ -3650,10 +3688,20 @@ mod tests {
         let value_carrying = anyhow::anyhow!(
             "pack `canary-pack@1.0.0` pin mismatch: expected `{CANARY}`, observed `sha256:other`"
         );
+        let report = crate::sensitive_data::current()
+            .map(|context| crate::sensitive_data::report_context(&context));
+        let scrub = |text: &str| {
+            let staged = crate::sensitive_data::config_staging_scrub(text);
+            match &report {
+                Some(report) => report.scrub_text(&staged),
+                None => staged,
+            }
+        };
         let rendered = render_terminal_after_pack_change(
             &identity,
             &terminal_for(&identity, false),
             &value_carrying,
+            &scrub,
         );
         reset_scopes_for_tests();
 
