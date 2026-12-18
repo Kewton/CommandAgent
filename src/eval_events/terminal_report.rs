@@ -103,13 +103,18 @@ pub(crate) fn project(
         .and_then(|event| text(event, "release_gate_status"))
         .or_else(|| latest_event_text(events, "ultra_final_acceptance", "release_gate_status"))
         .or_else(|| latest_event_text(events, "plan_final_contract", "release_gate_status"));
+    let context = crate::sensitive_data::report_context_for(events_path, workspace_root);
     let stop_reason = terminal
         .and_then(|event| {
             text(event, "stop_reason")
                 .or_else(|| text(event, "primary_reason"))
                 .or_else(|| text(event, "failure_kind"))
         })
-        .map(|reason| super::render_stop_reason_text(&reason))
+        .map(|reason| {
+            let scrubbed = mask_projected(context.as_ref(), Some(reason), CLOSED_STOP_REASON)
+                .unwrap_or_default();
+            super::render_stop_reason_text(&scrubbed)
+        })
         .or_else(|| (status == Some(TerminalStatus::Completed)).then(|| "completed".to_string()));
     let next_action = terminal
         .and_then(|event| {
@@ -125,10 +130,8 @@ pub(crate) fn project(
     // renderer compares some of them, and the language translates them); any
     // other value is one free-text value, masked as a whole so a multi-line
     // value still matches.
-    let context = crate::sensitive_data::report_context_for(events_path);
     let assurance = mask_projected(context.as_ref(), assurance, CLOSED_ASSURANCE);
     let gate = mask_projected(context.as_ref(), gate, CLOSED_GATE);
-    let stop_reason = mask_projected(context.as_ref(), stop_reason, CLOSED_STOP_REASON);
     // A closed action word is a fixed identifier, so `register_credential`
     // refuses it and the display can keep it as-is: the acceptance-unverified
     // decision compares exactly what the report shows.
@@ -140,14 +143,7 @@ pub(crate) fn project(
         .into_iter()
         .map(|path| mask_projected_text(context.as_ref(), &path))
         .collect();
-    let verifications = verification_observations(events)
-        .into_iter()
-        .map(|observation| VerificationObservation {
-            command: mask_projected_text(context.as_ref(), &observation.command),
-            status: observation.status,
-            exit_code: observation.exit_code,
-        })
-        .collect();
+    let verifications = verification_observations(events, context.as_ref());
 
     TerminalReport {
         status,
@@ -365,14 +361,17 @@ fn parse_porcelain_v1_z(bytes: &[u8]) -> Vec<String> {
     paths
 }
 
-fn verification_observations(events: &[Value]) -> Vec<VerificationObservation> {
+fn verification_observations(
+    events: &[Value],
+    context: Option<&crate::sensitive_data::RedactionContext>,
+) -> Vec<VerificationObservation> {
     let mut observations = BTreeMap::<String, VerificationObservation>::new();
     for event in events {
-        collect_declared_commands(event, &mut observations);
-        collect_verify_command_observation(event, &mut observations);
-        collect_declarative_command_check(event, &mut observations);
-        collect_build_verifier_observations(event, &mut observations);
-        collect_timeout_observation(event, &mut observations);
+        collect_declared_commands(event, &mut observations, context);
+        collect_verify_command_observation(event, &mut observations, context);
+        collect_declarative_command_check(event, &mut observations, context);
+        collect_build_verifier_observations(event, &mut observations, context);
+        collect_timeout_observation(event, &mut observations, context);
     }
     observations.into_values().collect()
 }
@@ -380,6 +379,7 @@ fn verification_observations(events: &[Value]) -> Vec<VerificationObservation> {
 fn collect_verify_command_observation(
     event: &Value,
     observations: &mut BTreeMap<String, VerificationObservation>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
 ) {
     if event_name(event) != Some("verify_command_observed") {
         return;
@@ -391,12 +391,13 @@ fn collect_verify_command_observation(
         .as_deref()
         .map(VerificationStatus::from_value)
         .unwrap_or(VerificationStatus::NotRecorded);
-    record_observation(observations, command, status, None);
+    record_observation(observations, command, status, None, context);
 }
 
 fn collect_declared_commands(
     event: &Value,
     observations: &mut BTreeMap<String, VerificationObservation>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
 ) {
     let recorded_status = event
         .get("verification_summary")
@@ -406,7 +407,7 @@ fn collect_declared_commands(
         .unwrap_or(VerificationStatus::NotRecorded);
     for key in ["verify", "verify_commands"] {
         for command in string_array(event, key) {
-            record_observation(observations, command, recorded_status, None);
+            record_observation(observations, command, recorded_status, None, context);
         }
     }
 }
@@ -414,6 +415,7 @@ fn collect_declared_commands(
 fn collect_declarative_command_check(
     event: &Value,
     observations: &mut BTreeMap<String, VerificationObservation>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
 ) {
     if event_name(event) != Some("declarative_command_check_result") {
         return;
@@ -440,19 +442,20 @@ fn collect_declarative_command_check(
         .get("observed_exit_code")
         .and_then(Value::as_i64)
         .and_then(|code| i32::try_from(code).ok());
-    record_observation(observations, command, status, exit_code);
+    record_observation(observations, command, status, exit_code, context);
 }
 
 fn collect_build_verifier_observations(
     event: &Value,
     observations: &mut BTreeMap<String, VerificationObservation>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
 ) {
     if let Some(values) = event
         .get("build_verifier_observations")
         .and_then(Value::as_array)
     {
         for value in values {
-            collect_build_observation(value, observations);
+            collect_build_observation(value, observations, context);
         }
     }
     if let Some(values) = event
@@ -465,7 +468,7 @@ fn collect_build_verifier_observations(
                 .filter(|value| !value.is_null())
                 .or_else(|| lifecycle.get("before_setup"))
             {
-                collect_build_observation(observation, observations);
+                collect_build_observation(observation, observations, context);
             }
         }
     }
@@ -474,6 +477,7 @@ fn collect_build_verifier_observations(
 fn collect_build_observation(
     value: &Value,
     observations: &mut BTreeMap<String, VerificationObservation>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
 ) {
     let Some(command) = text(value, "command") else {
         return;
@@ -482,17 +486,24 @@ fn collect_build_observation(
         .as_deref()
         .map(VerificationStatus::from_value)
         .unwrap_or(VerificationStatus::NotRecorded);
-    record_observation(observations, command, status, None);
+    record_observation(observations, command, status, None, context);
 }
 
 fn collect_timeout_observation(
     event: &Value,
     observations: &mut BTreeMap<String, VerificationObservation>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
 ) {
     match event_name(event) {
         Some("verify_command_timeout") => {
             if let Some(command) = text(event, "command") {
-                record_observation(observations, command, VerificationStatus::TimedOut, None);
+                record_observation(
+                    observations,
+                    command,
+                    VerificationStatus::TimedOut,
+                    None,
+                    context,
+                );
             }
         }
         Some("verify_command_timeout_substitution") => {
@@ -501,7 +512,7 @@ fn collect_timeout_observation(
                     .as_deref()
                     .map(VerificationStatus::from_value)
                     .unwrap_or(VerificationStatus::NotRecorded);
-                record_observation(observations, command, status, None);
+                record_observation(observations, command, status, None, context);
             }
         }
         _ => {}
@@ -513,8 +524,10 @@ fn record_observation(
     command: String,
     status: VerificationStatus,
     exit_code: Option<i32>,
+    context: Option<&crate::sensitive_data::RedactionContext>,
 ) {
-    let command = super::body_snippet(command.trim());
+    let command = mask_projected_text(context, command.trim());
+    let command = super::body_snippet(&command);
     if command.is_empty() {
         return;
     }
@@ -653,7 +666,7 @@ mod tests {
             .join(".commandagent/runs/heading-run/events.jsonl");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut catalog = crate::sensitive_data::SecretCatalog::new();
-        catalog.register("Machine details");
+        catalog.register_unfiltered_for_test("Machine details");
         crate::sensitive_data::install_scope(catalog, Some(root.path()), Some(&path));
 
         crate::eval_events::write_run_summary(
@@ -798,6 +811,12 @@ mod tests {
             std::fs::write(&path, format!("{event}\n")).unwrap();
             let mut catalog = crate::sensitive_data::SecretCatalog::new();
             for value in &registered {
+                if matches!(case, Case::FixedLabel) {
+                    // Issue #1079: the product refuses fixed labels at the
+                    // normal entry points, so force this fixture value in.
+                    catalog.register_unfiltered_for_test(value);
+                    continue;
+                }
                 // The closed acceptance word and other fixed identifiers are
                 // refused here (r8); the other shapes register normally.
                 let _ = catalog.register_credential("SYNTHETIC_VALUE", value);

@@ -1,0 +1,54 @@
+{
+  "case": "issue1414-final-sink-scrub",
+  "synthetic": true,
+  "cases": [
+    {
+      "id": "S1-01",
+      "group": "s1-label-spanning",
+      "value": "## 5. Stop reason\n\nSYNTHETIC_CORPUS_S1_TAIL",
+      "values": ["## 5. Stop reason\n\nSYNTHETIC_CORPUS_S1_TAIL"],
+      "fragments": ["SYNTHETIC_CORPUS_S1"]
+    },
+    {
+      "id": "S2-01",
+      "group": "s2-partial-value",
+      "value": "SYNTHETIC_CORPUS_S2_PART",
+      "values": ["Stop reason: SYNTHETIC_CORPUS_S2_PART"],
+      "fragments": ["SYNTHETIC_CORPUS_S2"]
+    },
+    {
+      "id": "O-01",
+      "group": "s1-s2-overlap",
+      "value": "SYNTHETIC_CORPUS_OVERLAP_ALPHA_BETA_TAIL",
+      "values": [
+        "Stop reason: SYNTHETIC_CORPUS_OVERLAP_ALPHA",
+        "ALPHA_BETA_TAIL"
+      ],
+      "fragments": ["SYNTHETIC_CORPUS_OVERLAP", "BETA_TAIL"]
+    },
+    {
+      "id": "S1-02",
+      "group": "s1-label-spanning",
+      "value": "- Request: SYNTHETIC_CORPUS_HEADING_TAIL",
+      "values": ["- Request: SYNTHETIC_CORPUS_HEADING_TAIL"],
+      "fragments": ["SYNTHETIC_CORPUS_HEADING"]
+    },
+    {
+      "id": "S2-02",
+      "group": "s2-partial-value",
+      "value": "SYNTHETIC_CORPUS_PIECE_TAIL",
+      "values": ["Label=SYNTHETIC_CORPUS_PIECE_TAIL"],
+      "fragments": ["SYNTHETIC_CORPUS_PIECE"]
+    },
+    {
+      "id": "O-02",
+      "group": "s1-s2-overlap",
+      "value": "SYNTHETIC_CORPUS_SECOND_LEFT_RIGHT_TAIL",
+      "values": [
+        "Label: SYNTHETIC_CORPUS_SECOND_LEFT",
+        "LEFT_RIGHT_TAIL"
+      ],
+      "fragments": ["SYNTHETIC_CORPUS_SECOND", "RIGHT_TAIL"]
+    }
+  ]
+}

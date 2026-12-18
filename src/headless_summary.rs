@@ -162,16 +162,21 @@ struct HeadlessSummary {
 pub(crate) fn render(source: &Source) -> String {
     let mut value =
         serde_json::to_value(project(source)).expect("headless summary projection is infallible");
-    // Resolve the scope from the source's own events path (or workspace root),
-    // so a product thread that never installed the thread-local scope — the
-    // SIGINT completion thread — still projects a scrubbed summary.
-    let scope = source
-        .events_path
-        .as_deref()
-        .or(source.workspace_root.as_deref());
-    if let Some(context) = crate::sensitive_data::active_for(scope) {
-        context.scrub_value_lenient(&mut value);
-    }
+    // Resolve the scope from the source's own events path, workspace root, or
+    // current scope, so a product thread that never installed the thread-local
+    // scope — the SIGINT completion thread — still projects a scrubbed summary.
+    let context = crate::eval_events::active_report_context(
+        source.events_path.as_deref(),
+        source.workspace_root.as_deref(),
+    );
+    let marker = match &context {
+        Some(context) => {
+            context.scrub_value_lenient(&mut value);
+            context.marker().to_string()
+        }
+        None => crate::sensitive_data::REDACTED.to_string(),
+    };
+    crate::eval_events::post_catalog_headless_value(&marker, &mut value);
     serde_json::to_string(&value).expect("headless summary serialization is infallible")
 }
 
@@ -944,6 +949,123 @@ mod tests {
             value["stop_class"].is_null(),
             "no interruption-specific value exists, so stop_class must be null: {value}"
         );
+    }
+
+    #[test]
+    fn headless_summary_resolves_workspace_scope_and_keeps_post_heuristics_without_scope() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        crate::sensitive_data::set_current(None);
+        let canary = "SYNTHETIC_HEADLESS_WORKSPACE_CANARY_42";
+        let (_dir, path) = write_events(&[
+            serde_json::json!({
+                "event": "verify_command_observed",
+                "effective_command": format!("cargo test {canary}"),
+                "status": "failed",
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "stop_reason": format!("verification failed {canary}"),
+            }),
+        ]);
+        let workspace = path.parent().unwrap().parent().unwrap().to_path_buf();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", canary)
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, Some(&workspace), None);
+        crate::sensitive_data::set_current(None);
+        let source = Source {
+            events_path: Some(path),
+            workspace_root: Some(workspace),
+            terminal_status: None,
+            exit_code: None,
+            model_metadata: None,
+            pack: None,
+        };
+        let rendered = render(&source);
+        assert!(!rendered.contains(canary), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        crate::sensitive_data::reset_scopes_for_tests();
+
+        crate::sensitive_data::set_current(None);
+        let long = "x".repeat(520);
+        let command =
+            format!("sk-synthetic-1234 AIzaSynthetic5678 /Users/synthetic-name/project {long}");
+        let stop_reason = format!("failed /home/synthetic-name/secret {long}");
+        let (_dir, path) = write_events(&[
+            serde_json::json!({
+                "event": "verify_command_observed",
+                "effective_command": command,
+                "status": "failed",
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "stop_reason": stop_reason,
+            }),
+        ]);
+        let value: Value = serde_json::from_str(&render(&Source::from_events_path(path))).unwrap();
+        let rendered = value.to_string();
+        for leaked in ["sk-synthetic-1234", "AIzaSynthetic5678", "synthetic-name"] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked: {rendered}");
+        }
+        let command = value["verify_commands"][0].as_str().unwrap();
+        assert!(command.chars().count() <= 500, "{command}");
+        assert!(command.contains("/Users/<user>/project"), "{command}");
+        let stop_reason = value["stop_reason"].as_str().unwrap();
+        assert!(stop_reason.chars().count() <= 500, "{stop_reason}");
+        assert!(stop_reason.contains("/home/<user>/secret"), "{stop_reason}");
+        crate::sensitive_data::reset_scopes_for_tests();
+    }
+
+    #[test]
+    fn headless_summary_scrubs_raw_before_transforms_and_heuristics_with_path_scope() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        crate::sensitive_data::set_current(None);
+        let spaced = "SYNTHETIC_HEADLESS_SPACE_A  SYNTHETIC_HEADLESS_SPACE_B";
+        let boundary = "ZZZ_HEADLESS_BOUNDARY_END";
+        let alpha = "SYNTHETIC_HEADLESS_OVERLAP_ALPHA";
+        let spanning = format!("Stop reason: {alpha}");
+        let tail = "ALPHA_BETA  TAIL";
+        let combined = format!("{alpha}_BETA  TAIL");
+        let command = format!("{}   {boundary}", "x".repeat(495));
+        let (_dir, path) = write_events(&[
+            serde_json::json!({
+                "event": "verify_command_observed",
+                "effective_command": command,
+                "status": "failed",
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "stop_reason": format!("{spaced} {combined}"),
+            }),
+        ]);
+        let workspace = path.parent().unwrap().parent().unwrap().to_path_buf();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        for value in [spaced, boundary, spanning.as_str(), tail] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        crate::sensitive_data::install_scope(catalog, Some(&workspace), Some(&path));
+        crate::sensitive_data::set_current(None);
+        let rendered = render(&Source::from_events_path(path));
+        crate::sensitive_data::reset_scopes_for_tests();
+        for leaked in [
+            "SYNTHETIC_HEADLESS",
+            "SYNTHETIC_HEADLESS_SPACE",
+            "BETA  TAIL",
+            "_BETA",
+            "ZZ",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked} leaked: {rendered}");
+        }
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 
     #[test]

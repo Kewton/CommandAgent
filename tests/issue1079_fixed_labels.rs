@@ -1050,7 +1050,6 @@ fn summary_sink_scrubs_newline_crlf_space_and_boundary_secrets_before_caps() {
 }
 
 #[test]
-#[ignore = "Issue #1414: the terminal summary card is outside #1079 (summary.md and transcript); develop behaves the same"]
 fn terminal_display_sinks_use_path_scope_and_scrub_before_normalization() {
     let _guard = registry_guard();
     reset_scopes_for_tests();

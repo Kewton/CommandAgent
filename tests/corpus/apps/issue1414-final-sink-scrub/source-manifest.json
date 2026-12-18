@@ -1,0 +1,12 @@
+{
+  "issue": "#1414",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "owner": "src/tui/boundary_shell/sheet.rs, src/tui/boundary_shell/directive.rs, src/headless_summary.rs, src/eval_events/render_text.rs: scope-aware final-sink scrubs",
+  "origin_note": "Issue #1414 regression rows derived from synthetic S1/S2/S1+S2 cases; no real host path, secret, provider response, or recorded run is stored",
+  "derived_fixture": "tests/issue1414_final_sink_scrub.rs reads fixtures/cases.json",
+  "regenerate_digests": "shasum -a 256 fixtures/cases.json",
+  "fixture_sha256": {
+    "cases.json": "a5557824368aa30d40d3e6ac76002740dc4f0d1121ec0daa3e5c623781a045b8"
+  }
+}
