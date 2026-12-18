@@ -128,6 +128,7 @@ impl TrialTokenAuthArg {
 
 fn main() -> anyhow::Result<()> {
     commandagent::startup_credentials::bootstrap_gui();
+    commandagent::config::credentials_store::init_snapshot_from_process_home();
     serve()
 }
 

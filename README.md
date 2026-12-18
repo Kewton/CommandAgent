@@ -223,11 +223,15 @@ create a private extension skeleton and an example
 [business preset](docs/guide/en/configuration.md#presets) without overwriting an
 existing config.
 
-For OpenAI, set `OPENAI_API_KEY` only in the launching process environment.
-Gemini may use the process environment or `.env` at the active workspace root.
-When LM Studio server authentication is enabled, set the optional
-`LM_STUDIO_API_TOKEN` in the launching process environment. CommandAgent
-redacts these values from logs.
+For OpenAI, Gemini, LM Studio server authentication, and `openai-compatible`,
+CommandAgent resolves credentials from the process environment first, then from
+the opt-in user-wide store `~/.commandagent/credentials.env` (directory `700`,
+file `600`, regular file owned by you, no symlinks). Gemini temporarily also
+falls back to `.env` at the active workspace root; that fallback is deprecated.
+Restart CommandAgent, including the REPL and GUI server, after editing the store.
+Interactive `./scripts/setup.sh` writes keys to the user-wide store, never to a
+repository `.env`. CommandAgent redacts credential values from logs and
+projected output.
 
 ## Usage
 

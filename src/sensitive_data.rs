@@ -666,4 +666,15 @@ pub(crate) mod config_staging {
             None => text.to_string(),
         })
     }
+
+    /// Leniently scrub a JSON value with the staged catalog, without needing a
+    /// run scope. Used by doctor details so staged secrets are removed even
+    /// when configuration resolution failed.
+    pub fn scrub_value_lenient(value: &mut serde_json::Value) {
+        STAGING.with(|staging| {
+            if let Some(catalog) = staging.borrow().as_ref() {
+                catalog.scrub_value_lenient(value);
+            }
+        });
+    }
 }

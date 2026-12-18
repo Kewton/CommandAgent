@@ -218,10 +218,13 @@ SHA-256 検証後 `~/.local/bin` に配置します（`--version`、`--prefix` �
 config を上書きせず、非公開の拡張雛形と[業務 preset](docs/guide/ja/configuration.md#preset)
 の例を作成します。
 
-OpenAI を使う場合は `OPENAI_API_KEY` を起動プロセスの環境だけに設定します。
-Gemini はプロセス環境またはアクティブなワークスペース直下の `.env` を利用できます。
-LM Studio のサーバー認証を有効にした場合は、任意の `LM_STUDIO_API_TOKEN` を
-起動プロセスの環境へ設定します。CommandAgent はログ内の値を秘匿します。
+OpenAI、Gemini、LM Studio のサーバー認証、`openai-compatible` の認証情報は、
+プロセス環境、続いてオプトインのユーザー共通 store `~/.commandagent/credentials.env`
+（ディレクトリ `700`、ファイル `600`、本人所有の通常ファイル、symlink 不可）の順に
+解決します。Gemini は当面アクティブなワークスペース直下の `.env` へもフォールバックしますが、
+このフォールバックは非推奨です。store を編集したら CommandAgent（REPL と GUI サーバーを含む）を
+起動し直してください。対話型の `./scripts/setup.sh` はキーをリポジトリの `.env` ではなく
+ユーザー共通 store へ書き込みます。CommandAgent はログと投影出力から認証情報の値を秘匿します。
 
 ## 使い方
 
