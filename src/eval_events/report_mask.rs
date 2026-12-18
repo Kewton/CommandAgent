@@ -43,6 +43,34 @@ impl Drop for ReportScope {
     }
 }
 
+pub(super) fn current_report_context() -> Option<crate::sensitive_data::RedactionContext> {
+    REPORT_SCOPE.with(|scope| scope.borrow().clone())
+}
+
+pub(crate) fn active_report_context(
+    events_path: Option<&std::path::Path>,
+    workspace_root: Option<&std::path::Path>,
+) -> Option<crate::sensitive_data::RedactionContext> {
+    crate::sensitive_data::registered_for(events_path)
+        .or_else(|| crate::sensitive_data::registered_for(workspace_root))
+        .map(|context| crate::sensitive_data::report_context(&context))
+        .or_else(current_report_context)
+        .or_else(|| {
+            crate::sensitive_data::current()
+                .map(|context| crate::sensitive_data::report_context(&context))
+        })
+}
+
+pub(crate) fn scrub_report_text(
+    text: &str,
+    events_path: Option<&std::path::Path>,
+    workspace_root: Option<&std::path::Path>,
+) -> String {
+    active_report_context(events_path, workspace_root)
+        .map(|context| context.scrub_text(text))
+        .unwrap_or_else(|| text.to_string())
+}
+
 pub(super) fn scrub_for_snippet(body: &str) -> String {
     REPORT_SCOPE
         .with(|scope| {

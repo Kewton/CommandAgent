@@ -238,6 +238,7 @@ pub(crate) fn run_with_pack_context(
                 &changed,
                 pack_context.locator(),
             )?;
+            let card = scrub_report_for_config(&config, &card);
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 pack change proposal",
@@ -273,13 +274,22 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
-            let directive = match begin_directive_for(
-                &mut boundary_shell,
-                active_identity.as_ref(),
-                raw,
-                &target_run_id,
-                next_round,
-            ) {
+            let begun = {
+                let _report_scope = crate::eval_events::ReportScope::enter(
+                    crate::sensitive_data::report_context_for(
+                        config.eval_events_path.as_deref(),
+                        Some(&config.workspace_root),
+                    ),
+                );
+                begin_directive_for(
+                    &mut boundary_shell,
+                    active_identity.as_ref(),
+                    raw,
+                    &target_run_id,
+                    next_round,
+                )
+            };
+            let directive = match begun {
                 Ok(directive) => directive,
                 Err(refused) => {
                     render_and_remember(&renderer, &mut last_result, refused)?;
@@ -292,8 +302,10 @@ pub(crate) fn run_with_pack_context(
             } else {
                 "Gate 4"
             };
-            let proposal = format!(
-                "# {gate_label} — Directive confirmation\n\n\
+            let proposal = scrub_report_for_config(
+                &config,
+                &format!(
+                    "# {gate_label} — Directive confirmation\n\n\
 - Directive: {}\n\
 - Directive hash: {}\n\
 - Target run ID: {}\n\
@@ -301,11 +313,12 @@ pub(crate) fn run_with_pack_context(
 - Source: human_directive (bounded verbatim)\n\
 - Contract floor: unchanged\n\n\
 Confirm with `/confirm-directive {}` before continuation dispatch.",
-                directive.artifact().raw,
-                directive.hash(),
-                directive.artifact().target_run_id,
-                directive.artifact().round,
-                directive.hash(),
+                    directive.artifact().raw,
+                    directive.hash(),
+                    directive.artifact().target_run_id,
+                    directive.artifact().round,
+                    directive.hash(),
+                ),
             );
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
@@ -400,11 +413,12 @@ Confirm with `/confirm-directive {}` before continuation dispatch.",
                 generated,
                 &continuation,
             );
-            let sheet_path = crate::tui::boundary_shell::sheet::persist_directive_round(
+            let sheet_path = crate::tui::boundary_shell::sheet::persist_directive_round_for_events(
                 &config.state_dir,
                 &identity,
                 &generated,
                 continuation.directive_round,
+                config.eval_events_path.as_deref(),
             )?;
             let terminal = boundary_shell.present_terminal(
                 generated.markdown,
@@ -488,10 +502,11 @@ Confirm with `/confirm-directive {}` before continuation dispatch.",
                 config.eval_events_path.as_deref(),
                 result.is_ok(),
             )?;
-            let sheet_path = crate::tui::boundary_shell::sheet::persist(
+            let sheet_path = crate::tui::boundary_shell::sheet::persist_for_events(
                 &config.state_dir,
                 &identity,
                 &generated,
+                config.eval_events_path.as_deref(),
             )?;
             let terminal = boundary_shell.present_terminal(
                 generated.markdown,
@@ -611,6 +626,7 @@ Confirm with `/confirm-directive {}` before continuation dispatch.",
                 identity,
                 pack_context.locator(),
             )?;
+            let card = scrub_report_for_config(&config, &card);
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 proposal",
@@ -1270,6 +1286,14 @@ fn render_terminal(
             ),
         ],
         pack_context.locator(),
+    )
+}
+
+fn scrub_report_for_config(config: &Config, text: &str) -> String {
+    crate::eval_events::scrub_report_text(
+        text,
+        config.eval_events_path.as_deref(),
+        Some(&config.workspace_root),
     )
 }
 
@@ -4258,6 +4282,47 @@ mod tests {
             &locator,
         )
         .unwrap()
+    }
+
+    /// Issue #1414: Gate 1 and directive display text is scrubbed with the
+    /// events-path report catalog before it is recorded or shown.
+    #[test]
+    fn gate_and_directive_display_use_the_events_path_report_catalog() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &dir.path().to_string_lossy(),
+            "--model",
+            "issue1414-model",
+            "--offline",
+        ]))
+        .unwrap();
+        let alpha = "SYNTHETIC_GATE_DISPLAY_OVERLAP_ALPHA";
+        let spanning = format!("Instruction: {alpha}");
+        let tail = "ALPHA_BETA_TAIL";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        for value in [spanning.as_str(), tail] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        crate::sensitive_data::install_scope(
+            catalog,
+            Some(&config.workspace_root),
+            config.eval_events_path.as_deref(),
+        );
+        crate::sensitive_data::set_current(None);
+        let raw =
+            format!("# Gate 1 — Confirmation\n\n- Route: ingest\n- Request: {alpha}_BETA_TAIL\n");
+        let scrubbed = scrub_report_for_config(&config, &raw);
+        crate::sensitive_data::reset_scopes_for_tests();
+        for leaked in ["SYNTHETIC_GATE_DISPLAY_OVERLAP", "BETA_TAIL"] {
+            assert!(!scrubbed.contains(leaked), "{leaked} leaked: {scrubbed}");
+        }
+        assert!(scrubbed.contains("<redacted>"), "{scrubbed}");
+        assert!(scrubbed.contains("- Route: ingest"), "{scrubbed}");
     }
 
     /// A terminal presentation for `identity`, using its own card hash.

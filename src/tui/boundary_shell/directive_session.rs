@@ -119,20 +119,23 @@ pub fn record_latest_result(
     let persisted = load_for_target(sessions_root, target_run_id)?;
     let mut session = persisted.session;
     let event = latest_stop_event(events_path)?;
+    let scrub = |value: &str| crate::eval_events::scrub_report_text(value, Some(events_path), None);
     let result = DirectiveRoundResult {
-        verdict: event
-            .get("verdict")
-            .or_else(|| event.get("status"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown")
-            .to_string(),
-        stop_reason: event
-            .get("stop_reason")
-            .or_else(|| event.get("primary_reason"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("not_recorded")
-            .to_string(),
-        evidence_source: events_path.display().to_string(),
+        verdict: scrub(
+            event
+                .get("verdict")
+                .or_else(|| event.get("status"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown"),
+        ),
+        stop_reason: scrub(
+            event
+                .get("stop_reason")
+                .or_else(|| event.get("primary_reason"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("not_recorded"),
+        ),
+        evidence_source: scrub(&events_path.display().to_string()),
     };
     let target = session
         .rounds
@@ -499,5 +502,50 @@ mod tests {
         assert!(history.contains("result_verdict: failed"));
         assert!(history.contains("stop_reason: structural gate failed"));
         assert!(!history.contains("second instruction"));
+    }
+
+    #[test]
+    fn recorded_result_uses_the_events_path_report_catalog() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let events = root.path().join("events.jsonl");
+        let alpha = "SYNTHETIC_SESSION_OVERLAP_ALPHA";
+        let tail = "ALPHA_BETA_TAIL";
+        let spanning = format!("Stop reason: {alpha}");
+        let combined = format!("{alpha}_BETA_TAIL");
+        std::fs::write(
+            &events,
+            format!(
+                "{}\n",
+                serde_json::json!({"event": "tui_command_stop", "status": "failed", "stop_reason": combined})
+            ),
+        )
+        .unwrap();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        for value in [spanning.as_str(), tail] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        crate::sensitive_data::install_scope(catalog, None, Some(&events));
+        crate::sensitive_data::set_current(None);
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events).unwrap();
+        let stored = std::fs::read_to_string(persisted.path()).unwrap();
+        crate::sensitive_data::reset_scopes_for_tests();
+        for leaked in ["SYNTHETIC_SESSION_OVERLAP", "BETA_TAIL"] {
+            assert!(!stored.contains(leaked), "{leaked} leaked: {stored}");
+        }
+        assert!(stored.contains("<redacted>"), "{stored}");
     }
 }

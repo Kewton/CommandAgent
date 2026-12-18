@@ -1093,3 +1093,246 @@ fn c11_compatible_api_key_env_short_value_refuses_startup_child() {
     assert!(rendered.contains("shorter than"), "{rendered}");
     assert!(!rendered.contains(COMPATIBLE_SHORT_VALUE), "{rendered}");
 }
+
+/// Issue #1414: catalog scrubs in production render code under `src/eval_events*`,
+/// `src/headless_summary*` and `src/tui*` are allowed only inside the final sink
+/// entry points listed here. Wrapper sink calls are scanned as scrub calls too,
+/// so a call from an intermediate layer is caught even when the sink itself is
+/// allowlisted.
+#[test]
+fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
+    const ALLOWED: &[(&str, &str)] = &[
+        ("src/eval_events.rs", "redact_event"),
+        ("src/eval_events.rs", "redact_stop_reason_detail"),
+        ("src/eval_events.rs", "body_snippet"),
+        ("src/eval_events.rs", "body_snippet_whole_tokens"),
+        ("src/eval_events.rs", "body_tail_snippet"),
+        ("src/eval_events.rs", "scrub_sensitive_text"),
+        ("src/eval_events.rs", "scrub_summary_body"),
+        ("src/eval_events.rs", "safe_preview"),
+        ("src/eval_events/report_mask.rs", "active_report_context"),
+        ("src/eval_events/report_mask.rs", "scrub_report_text"),
+        ("src/eval_events/report_mask.rs", "scrub_for_snippet"),
+        ("src/eval_events/render_text.rs", "apply_report_sink"),
+        (
+            "src/eval_events/render_text.rs",
+            "post_catalog_headless_value",
+        ),
+        (
+            "src/eval_events/render_text.rs",
+            "render_tui_completion_output_scoped",
+        ),
+        (
+            "src/eval_events/render_text.rs",
+            "render_terminal_summary_card",
+        ),
+        (
+            "src/eval_events/render_text.rs",
+            "render_tui_command_failure_block",
+        ),
+        (
+            "src/eval_events/render_text.rs",
+            "render_tui_command_incomplete_notice",
+        ),
+        ("src/eval_events/terminal_report.rs", "mask_projected_text"),
+        ("src/eval_events/provider_turn.rs", "protect"),
+        ("src/headless_summary.rs", "render"),
+        ("src/tui/boundary_shell/sheet.rs", "generate"),
+        ("src/tui/boundary_shell/sheet.rs", "persist_for_events"),
+        (
+            "src/tui/boundary_shell/sheet.rs",
+            "persist_directive_round_for_events",
+        ),
+        (
+            "src/tui/boundary_shell/directive.rs",
+            "persist_at_epoch_for_gate",
+        ),
+        (
+            "src/tui/boundary_shell/directive_session.rs",
+            "record_latest_result",
+        ),
+        ("src/tui/repl.rs", "run_with_pack_context"),
+        ("src/tui/repl.rs", "scrub_report_for_config"),
+        ("src/tui/repl.rs", "present_and_record_terminal"),
+        ("src/tui/editor.rs", "save_history"),
+        ("src/tui/editor.rs", "add_history_entry"),
+        ("src/tui/markdown.rs", "render_to_string"),
+        ("src/tui/markdown.rs", "render_chunks_to_string"),
+        ("src/tui/markdown.rs", "render_assistant"),
+    ];
+    let mut files = Vec::new();
+    collect_guard_rust_files(Path::new("src/eval_events"), &mut files);
+    collect_guard_rust_files(Path::new("src/headless_summary"), &mut files);
+    collect_guard_rust_files(Path::new("src/tui"), &mut files);
+    files.push(std::path::PathBuf::from("src/eval_events.rs"));
+    files.push(std::path::PathBuf::from("src/headless_summary.rs"));
+    files.sort();
+    files.dedup();
+    let mut violations = Vec::new();
+    let mut allowed_seen = 0usize;
+    for path in files {
+        let rel = path.to_string_lossy().replace('\\', "/");
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (line_no, function, line) in production_scrub_calls(&text) {
+            if ALLOWED
+                .iter()
+                .any(|(allowed_path, allowed_fn)| *allowed_path == rel && *allowed_fn == function)
+            {
+                allowed_seen += 1;
+            } else {
+                violations.push(format!("{rel}:{line_no}:{function}: {line}"));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "catalog scrub outside the allowlisted final sinks: {violations:#?}"
+    );
+    assert!(
+        allowed_seen >= 15,
+        "the guard scanned too few allowed sink calls: {allowed_seen}"
+    );
+}
+
+fn collect_guard_rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    if !dir.exists() {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            collect_guard_rust_files(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn production_scrub_calls(source: &str) -> Vec<(usize, String, String)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut classes = vec![false; lines.len()];
+    let mut skip_next_item = false;
+    let mut skipping_block = false;
+    let mut skip_to_eof = false;
+    let mut block_depth = 0i32;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if skip_to_eof {
+            classes[index] = true;
+            continue;
+        }
+        if skipping_block {
+            classes[index] = true;
+            block_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if block_depth <= 0 {
+                skipping_block = false;
+                block_depth = 0;
+            }
+            continue;
+        }
+        if skip_next_item {
+            if trimmed.starts_with("#[") {
+                classes[index] = true;
+                continue;
+            }
+            classes[index] = true;
+            if trimmed.starts_with("mod tests") || trimmed.starts_with("mod ") {
+                skip_to_eof = true;
+                skip_next_item = false;
+                continue;
+            }
+            let delta = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if delta > 0 {
+                skipping_block = true;
+                block_depth = delta;
+            }
+            skip_next_item = false;
+            continue;
+        }
+        if trimmed == "#[cfg(test)]" {
+            classes[index] = true;
+            skip_next_item = true;
+            continue;
+        }
+        if trimmed.starts_with("#[cfg(all(test") {
+            classes[index] = true;
+            skip_next_item = true;
+            continue;
+        }
+    }
+
+    let mut function = String::new();
+    let mut pending_fn: Option<String> = None;
+    let mut fn_depths: Vec<(String, i32)> = Vec::new();
+    let mut depth = 0i32;
+    let mut results = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if classes[index] {
+            continue;
+        }
+        if let Some(name) = parse_guard_fn_name(line) {
+            pending_fn = Some(name);
+        }
+        let opens = line.matches('{').count() as i32;
+        let closes = line.matches('}').count() as i32;
+        if pending_fn.is_some() && opens > 0 {
+            let name = pending_fn.take().expect("pending function name");
+            fn_depths.push((name.clone(), depth + opens));
+            function = name;
+        }
+        depth += opens - closes;
+        while fn_depths
+            .last()
+            .is_some_and(|(_, scope_depth)| depth < *scope_depth)
+        {
+            fn_depths.pop();
+            function = fn_depths
+                .last()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default();
+        }
+        if is_catalog_scrub_call(line) && !function.is_empty() {
+            results.push((index + 1, function.clone(), line.trim().to_string()));
+        }
+    }
+    results
+}
+
+fn parse_guard_fn_name(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || !trimmed.contains("fn ") {
+        return None;
+    }
+    let after = trimmed.split_once("fn ")?.1;
+    let name: String = after
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+fn is_catalog_scrub_call(line: &str) -> bool {
+    [
+        "scrub_for_snippet(",
+        "scrub_active(",
+        "scrub_everything(",
+        "scrub_report_text(",
+        "scrub_report_for_config(",
+        "apply_report_sink(",
+        "active_report_context(",
+        "post_catalog_headless_value(",
+        ".scrub_text(",
+        "scrub_event_lenient(",
+        ".scrub_event_lenient(",
+        "scrub_value_lenient(",
+        ".scrub_value_lenient(",
+        ".scrub_value(",
+        ".scrub_value_free(",
+        ".scrub_key(",
+        ".scrub_yaml(",
+        ".scrub(",
+    ]
+    .iter()
+    .any(|needle| line.contains(needle))
+}

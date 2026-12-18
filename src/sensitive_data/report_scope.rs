@@ -16,7 +16,7 @@
 
 use std::path::Path;
 
-use super::{MIN_GENERIC_SECRET_LEN, RedactionContext, SecretCatalog, active_for};
+use super::{MIN_GENERIC_SECRET_LEN, RedactionContext, SecretCatalog};
 
 /// The catalog a report is masked with: the registered values and their pieces.
 pub fn report_context(context: &RedactionContext) -> RedactionContext {
@@ -50,9 +50,16 @@ pub fn report_context(context: &RedactionContext) -> RedactionContext {
     RedactionContext::from_catalog(catalog)
 }
 
-/// The report catalog for the scope registered for `path` (or the current one).
-pub fn report_context_for(path: Option<&Path>) -> Option<RedactionContext> {
-    active_for(path).map(|context| report_context(&context))
+/// The report catalog for the scope registered for the events path, then the
+/// workspace root, then the current scope.
+pub fn report_context_for(
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Option<RedactionContext> {
+    super::registered_for(events_path)
+        .or_else(|| super::registered_for(workspace_root))
+        .or_else(super::current)
+        .map(|context| report_context(&context))
 }
 
 /// Whether a registered value still stands in `text`, as it is or with its

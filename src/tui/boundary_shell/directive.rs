@@ -268,12 +268,13 @@ fn persist_at_epoch_for_gate(
     issued_gate: &str,
 ) -> anyhow::Result<PersistedDirective> {
     validate_scrubbed_text(raw)?;
+    let raw = crate::eval_events::scrub_report_text(raw, None, None);
     if target_run_id.trim().is_empty() {
         bail!("directive target run ID must not be empty");
     }
     let artifact = DirectiveArtifact {
         schema_version: DIRECTIVE_SCHEMA_VERSION,
-        raw: raw.to_string(),
+        raw,
         epoch,
         target_run_id: target_run_id.to_string(),
         round,

@@ -1,0 +1,338 @@
+//! Issue #1414: scope-aware final-sink scrubs for acceptance/directive sheets,
+//! directive records, headless JSON, terminal summaries and display sinks.
+//! Every value is synthetic and no test mutates the process environment.
+
+use std::path::Path;
+
+use commandagent::planner::adjudication::contract::IntentId;
+use commandagent::planner::profile::ProfileId;
+use commandagent::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+use commandagent::tui::boundary_shell::band_catalog::value_for;
+use commandagent::tui::boundary_shell::confirmation::{
+    ConfirmationIdentity, ExecutionPins, PackSelection,
+};
+use commandagent::tui::boundary_shell::directive;
+use commandagent::tui::boundary_shell::family_catalog::TaskFamilyId;
+use commandagent::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
+use commandagent::tui::boundary_shell::sheet::{self, GeneratedSheet};
+use serde_json::json;
+
+static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn registry_guard() -> std::sync::MutexGuard<'static, ()> {
+    REGISTRY_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn identity(root: &Path) -> ConfirmationIdentity {
+    let route = RouteCandidate {
+        profile: ProfileId::Ingest,
+        intent: IntentId::Create,
+        family: TaskFamilyId::List,
+        bases: vec![RouteBasis {
+            rule: "fixture",
+            observation: "list".to_string(),
+        }],
+        contract_ref: "docs/ingest-profile-contract.md",
+    };
+    ConfirmationIdentity::new(
+        "create ingest".to_string(),
+        root,
+        &route,
+        value_for("ingest", IntentId::Create, TaskFamilyId::List).unwrap(),
+        ExecutionPins {
+            planner_provider: "ollama".to_string(),
+            planner_model: "planner".to_string(),
+            executor_provider: "ollama".to_string(),
+            executor_model: "executor".to_string(),
+            preset: "profile".to_string(),
+            think: None,
+        },
+        PackSelection::None,
+    )
+    .unwrap()
+}
+
+fn write_stop_event(events: &Path, stop_reason: &str) {
+    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+    let event = json!({
+        "event": "tui_command_stop",
+        "effective_profile": "ingest",
+        "status": "failed",
+        "assurance_level": "failed",
+        "runtime_acceptance_status": "failed",
+        "final_acceptance_status": "failed",
+        "release_gate_status": "failed",
+        "stop_reason": stop_reason,
+    });
+    std::fs::write(events, format!("{event}\n")).unwrap();
+}
+
+fn catalog_with(values: &[&str]) -> SecretCatalog {
+    let mut catalog = SecretCatalog::new();
+    for value in values {
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", value)
+            .unwrap();
+    }
+    catalog
+}
+
+fn assert_no_fragments(text: &str, fragments: &[&str]) {
+    for fragment in fragments {
+        assert!(!text.contains(fragment), "{fragment:?} leaked: {text}");
+    }
+    assert!(text.contains("<redacted>"), "no marker: {text}");
+}
+
+#[test]
+fn acceptance_sheet_workspace_scope_masks_label_spanning_value_at_persist() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    let tail = "SYNTHETIC_SHEET_LABEL_TAIL";
+    let spanning = format!("## 5. Stop reason\n\n{tail}");
+    write_stop_event(&events, tail);
+    let identity = identity(&workspace);
+    install_scope(catalog_with(&[spanning.as_str()]), Some(&workspace), None);
+    commandagent::sensitive_data::set_current(None);
+    let generated = sheet::generate(&identity, Some(&events), false).unwrap();
+    let state = workspace.join("state");
+    let path = sheet::persist(&state, &identity, &generated).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    reset_scopes_for_tests();
+    assert_no_fragments(&saved, &["SYNTHETIC_SHEET_LABEL", tail]);
+}
+
+#[test]
+fn acceptance_sheet_overlap_uses_the_report_catalog_before_masking_once() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    let alpha = "SYNTHETIC_SHEET_OVERLAP_ALPHA";
+    let spanning = format!("Stop reason: {alpha}");
+    let tail = "ALPHA_BETA_TAIL";
+    let combined = format!("{alpha}_BETA_TAIL");
+    write_stop_event(&events, &combined);
+    let identity = identity(&workspace);
+    install_scope(
+        catalog_with(&[spanning.as_str(), tail]),
+        Some(&workspace),
+        Some(&events),
+    );
+    let generated = sheet::generate(&identity, Some(&events), false).unwrap();
+    let state = workspace.join("state");
+    let path = sheet::persist_for_events(&state, &identity, &generated, Some(&events)).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    reset_scopes_for_tests();
+    assert_no_fragments(&saved, &["SYNTHETIC_SHEET_OVERLAP", "BETA_TAIL"]);
+}
+
+#[test]
+fn directive_sheet_persist_masks_metadata_with_workspace_and_events_scope() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    write_stop_event(&events, "failed");
+    let identity = identity(&workspace);
+    let secret = "SYNTHETIC_DIRECTIVE_META_SECRET";
+    let sheet = GeneratedSheet {
+        markdown: format!(
+            "# sheet\n\n## Directive continuation metadata\n\n- Continuation plan: {secret}\n"
+        ),
+        full: false,
+        section5: Some("failed".to_string()),
+    };
+    let state = workspace.join("state");
+    install_scope(catalog_with(&[secret]), Some(&workspace), None);
+    commandagent::sensitive_data::set_current(None);
+    let path = sheet::persist_directive_round(&state, &identity, &sheet, 2).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    reset_scopes_for_tests();
+    assert_no_fragments(&saved, &[secret]);
+
+    reset_scopes_for_tests();
+    install_scope(catalog_with(&[secret]), None, Some(&events));
+    commandagent::sensitive_data::set_current(None);
+    let path =
+        sheet::persist_directive_round_for_events(&state, &identity, &sheet, 2, Some(&events))
+            .unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    reset_scopes_for_tests();
+    assert_no_fragments(&saved, &[secret]);
+}
+
+#[test]
+fn directive_record_persist_masks_raw_with_the_scope_report_catalog() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    write_stop_event(&events, "failed");
+    let alpha = "SYNTHETIC_DIRECTIVE_OVERLAP_ALPHA";
+    let spanning = format!("Instruction: {alpha}");
+    let tail = "ALPHA_BETA_TAIL";
+    let raw = format!("Please apply {alpha}_BETA_TAIL");
+    install_scope(
+        catalog_with(&[spanning.as_str(), tail]),
+        Some(&workspace),
+        Some(&events),
+    );
+    let root = workspace.join("boundary-directives");
+    let persisted = directive::persist(&root, &raw, "run-001", 1).unwrap();
+    persisted.validate().unwrap();
+    reset_scopes_for_tests();
+    assert_no_fragments(
+        &persisted.artifact().raw,
+        &["SYNTHETIC_DIRECTIVE_OVERLAP", "BETA_TAIL"],
+    );
+}
+
+#[test]
+fn terminal_card_and_failure_block_mask_overlapping_label_values_with_path_scope() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+    let alpha = "SYNTHETIC_TERM_OVERLAP_ALPHA";
+    let spanning = format!("- Primary stop reason: {alpha}");
+    let tail = "ALPHA_BETA_TAIL";
+    let combined = format!("{alpha}_BETA_TAIL");
+    let event = json!({
+        "event": "run_stop",
+        "ok": false,
+        "status": "failed",
+        "primary_reason": combined,
+    });
+    std::fs::write(&events, format!("{event}\n")).unwrap();
+    install_scope(
+        catalog_with(&[spanning.as_str(), tail]),
+        Some(&workspace),
+        Some(&events),
+    );
+    commandagent::sensitive_data::set_current(None);
+    let projection = commandagent::eval_events::project_completion(
+        false,
+        &commandagent::eval_events::CompletionSnapshot::empty(),
+    );
+    let card = commandagent::eval_events::render_terminal_summary_card(
+        Some(&events),
+        &combined,
+        &projection,
+    );
+    let block = commandagent::eval_events::render_tui_command_failure_block(
+        Some(&events),
+        "fallback",
+        &projection,
+    );
+    reset_scopes_for_tests();
+    for (name, text) in [("card", &card), ("block", &block)] {
+        for fragment in ["SYNTHETIC_TERM_OVERLAP", "BETA_TAIL"] {
+            assert!(
+                !text.contains(fragment),
+                "{name} leaked {fragment:?}: {text}"
+            );
+        }
+        assert!(text.contains("<redacted>"), "{name} has no marker: {text}");
+    }
+}
+
+#[test]
+fn completion_output_masks_with_report_scope_before_the_early_return_and_scoped_path() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    write_stop_event(&events, "failed");
+    let alpha = "SYNTHETIC_COMPLETION_OVERLAP_ALPHA";
+    let spanning = format!("Instruction: {alpha}");
+    let tail = "ALPHA_BETA_TAIL";
+    let output = format!("failed {alpha}_BETA_TAIL");
+    let projection = commandagent::eval_events::project_completion(
+        false,
+        &commandagent::eval_events::CompletionSnapshot::empty(),
+    );
+    install_scope(
+        catalog_with(&[spanning.as_str(), tail]),
+        Some(&workspace),
+        Some(&events),
+    );
+    let rendered = commandagent::eval_events::render_tui_completion_output(&output, &projection);
+    reset_scopes_for_tests();
+    assert_no_fragments(&rendered, &["SYNTHETIC_COMPLETION_OVERLAP", "BETA_TAIL"]);
+
+    reset_scopes_for_tests();
+    install_scope(
+        catalog_with(&[spanning.as_str(), tail]),
+        None,
+        Some(&events),
+    );
+    commandagent::sensitive_data::set_current(None);
+    let rendered = commandagent::eval_events::render_tui_completion_output_scoped(
+        Some(&events),
+        Some(&workspace),
+        &output,
+        &projection,
+    );
+    reset_scopes_for_tests();
+    assert_no_fragments(&rendered, &["SYNTHETIC_COMPLETION_OVERLAP", "BETA_TAIL"]);
+}
+
+#[test]
+fn corpus_fixture_covers_final_sink_fragments() {
+    let fixture = include_str!("corpus/apps/issue1414-final-sink-scrub/fixtures/cases.json");
+    let value: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    let cases = value["cases"].as_array().unwrap();
+    assert!(cases.len() >= 6, "{fixture}");
+    let groups: Vec<&str> = cases
+        .iter()
+        .filter_map(|case| case["group"].as_str())
+        .collect();
+    for expected in ["s1-label-spanning", "s2-partial-value", "s1-s2-overlap"] {
+        assert!(
+            groups.contains(&expected),
+            "fixture missing group {expected}: {groups:?}"
+        );
+    }
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    let identity = identity(&workspace);
+    let state = workspace.join("state");
+    for case in cases {
+        let value = case["value"].as_str().unwrap();
+        let fragments: Vec<&str> = case["fragments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        let values: Vec<&str> = case["values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        reset_scopes_for_tests();
+        write_stop_event(&events, value);
+        install_scope(catalog_with(&values), Some(&workspace), Some(&events));
+        let generated = sheet::generate(&identity, Some(&events), false).unwrap();
+        let path = sheet::persist_for_events(&state, &identity, &generated, Some(&events)).unwrap();
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert_no_fragments(&saved, &fragments);
+    }
+    reset_scopes_for_tests();
+}
