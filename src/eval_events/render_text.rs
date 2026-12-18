@@ -4,10 +4,37 @@ use serde_json::Value;
 
 use super::CompletionProjection;
 use super::report_mask::{
-    collapse_whitespace, final_sink, flatten_newlines, legacy_heuristics, snippet_heuristics,
+    collapse_whitespace, final_sink, final_sink_with_format, flatten_newlines, legacy_heuristics,
+    snippet_heuristics,
 };
 
 const HEADLESS_SCHEMA: &str = "commandagent.headless-summary/v1";
+
+const CARD_FIELD_HEADINGS: &[&str] = &[
+    "| persistence_after_reload | ",
+    "- Primary stop reason: ",
+    "- Phases completed: ",
+    "- Resumed from: ",
+    "- Telemetry: ",
+    "- Time profile: ",
+    "- Recovery prompt: ",
+    "- Recovery UltraPlan: ",
+    "- resume: ",
+    "- Suggested command: ",
+    "- Suggested YAML command: ",
+    "- Next action: ",
+];
+
+const FAILURE_FIELD_HEADINGS: &[&str] = &[
+    "Task status: ",
+    "Failed phase: ",
+    "Phases completed: ",
+    "Primary stop reason: ",
+    "Recovery prompt command: ",
+    "Recovery UltraPlan command: ",
+    "Run summary: ",
+    "=======================================================================",
+];
 
 fn raw_render_stop_reason_text(value: &str) -> String {
     let parts = super::parse_stop_reason_parts(value);
@@ -137,6 +164,15 @@ pub fn render_terminal_summary_card(
     primary_stop_reason: &str,
     projection: &CompletionProjection,
 ) -> String {
+    render_terminal_summary_card_for_scope(path, None, primary_stop_reason, projection)
+}
+
+pub fn render_terminal_summary_card_for_scope(
+    path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    primary_stop_reason: &str,
+    projection: &CompletionProjection,
+) -> String {
     let events = super::read_event_values(path);
     let summary_text = super::read_run_summary(path).unwrap_or_default();
     let (completed, total) = super::phase_counts_from_events(&events)
@@ -214,17 +250,21 @@ pub fn render_terminal_summary_card(
     }
     lines.push(format!("- Next action: {}", projection.next_action));
     let raw = lines.join("\n");
-    let scrubbed = final_sink(&raw, path, None);
-    let mut output_lines: Vec<String> = scrubbed
-        .lines()
-        .map(|line| {
-            if let Some(value) = line.strip_prefix("- Primary stop reason: ") {
-                format!("- Primary stop reason: {}", format_card_stop_reason(value))
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
+    let formatted = final_sink_with_format(
+        &raw,
+        path,
+        workspace_root,
+        CARD_FIELD_HEADINGS,
+        |heading, value| match heading {
+            "- Primary stop reason: " => Some(format_card_stop_reason(value)),
+            "| persistence_after_reload | " => Some(super::truncate_whole_tokens(
+                &collapse_whitespace(value),
+                super::SNIPPET_LIMIT,
+            )),
+            _ => None,
+        },
+    );
+    let mut output_lines: Vec<&str> = formatted.lines().collect();
     output_lines.truncate(25);
     output_lines.join("\n")
 }
@@ -258,6 +298,15 @@ fn phase_progress(completed: Option<usize>, total: Option<usize>) -> String {
 
 pub fn render_tui_command_failure_block(
     path: Option<&Path>,
+    stop_reason: &str,
+    projection: &CompletionProjection,
+) -> String {
+    render_tui_command_failure_block_for_scope(path, None, stop_reason, projection)
+}
+
+pub fn render_tui_command_failure_block_for_scope(
+    path: Option<&Path>,
+    workspace_root: Option<&Path>,
     stop_reason: &str,
     projection: &CompletionProjection,
 ) -> String {
@@ -330,36 +379,42 @@ pub fn render_tui_command_failure_block(
         "=======================================================================".to_string(),
     ]
     .join("\n");
-    let scrubbed = final_sink(&raw, path, None);
-    scrubbed
-        .lines()
-        .map(|line| {
-            if let Some(value) = line.strip_prefix("Primary stop reason: ") {
-                let collapsed = collapse_whitespace(value);
-                format!(
-                    "Primary stop reason: {}",
-                    super::normalize_handoff_display_text(collapsed)
-                )
-            } else if let Some(value) = line.strip_prefix("Recovery prompt command: ") {
-                format!(
-                    "Recovery prompt command: {}",
-                    super::normalize_handoff_display_text(value.to_string())
-                )
-            } else if let Some(value) = line.strip_prefix("Recovery UltraPlan command: ") {
-                format!(
-                    "Recovery UltraPlan command: {}",
-                    super::normalize_handoff_display_text(value.to_string())
-                )
-            } else {
-                line.to_string()
+    final_sink_with_format(
+        &raw,
+        path,
+        workspace_root,
+        FAILURE_FIELD_HEADINGS,
+        |heading, value| {
+            let collapsed = collapse_whitespace(value);
+            match heading {
+                "Primary stop reason: "
+                | "Recovery prompt command: "
+                | "Recovery UltraPlan command: " => Some(super::truncate_whole_tokens(
+                    &super::normalize_handoff_display_text(collapsed),
+                    super::SNIPPET_LIMIT,
+                )),
+                "Task status: " | "Failed phase: " | "Phases completed: " | "Run summary: " => {
+                    Some(super::truncate_whole_tokens(
+                        &collapsed,
+                        super::SNIPPET_LIMIT,
+                    ))
+                }
+                _ => None,
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        },
+    )
 }
 
 pub fn render_tui_command_incomplete_notice(
     path: Option<&Path>,
+    projection: &CompletionProjection,
+) -> Option<String> {
+    render_tui_command_incomplete_notice_for_scope(path, None, projection)
+}
+
+pub fn render_tui_command_incomplete_notice_for_scope(
+    path: Option<&Path>,
+    workspace_root: Option<&Path>,
     projection: &CompletionProjection,
 ) -> Option<String> {
     if projection.command_completion != "completed"
@@ -376,5 +431,5 @@ pub fn render_tui_command_incomplete_notice(
                 .unwrap_or_default(),
         },
     );
-    Some(final_sink(&raw, path, None))
+    Some(final_sink(&raw, path, workspace_root))
 }

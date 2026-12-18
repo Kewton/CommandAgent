@@ -1118,6 +1118,7 @@ fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
         ("src/eval_events/terminal_report.rs", "record_observation"),
         ("src/eval_events/report_mask.rs", "active_report_context"),
         ("src/eval_events/report_mask.rs", "final_sink"),
+        ("src/eval_events/report_mask.rs", "final_sink_with_format"),
         ("src/eval_events/report_mask.rs", "scrub_for_snippet"),
         (
             "src/eval_events/render_text.rs",
@@ -1133,11 +1134,23 @@ fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
         ),
         (
             "src/eval_events/render_text.rs",
+            "render_terminal_summary_card_for_scope",
+        ),
+        (
+            "src/eval_events/render_text.rs",
             "render_tui_command_failure_block",
         ),
         (
             "src/eval_events/render_text.rs",
+            "render_tui_command_failure_block_for_scope",
+        ),
+        (
+            "src/eval_events/render_text.rs",
             "render_tui_command_incomplete_notice",
+        ),
+        (
+            "src/eval_events/render_text.rs",
+            "render_tui_command_incomplete_notice_for_scope",
         ),
         ("src/eval_events/terminal_report.rs", "mask_projected_text"),
         ("src/eval_events/provider_turn.rs", "protect"),
@@ -1326,13 +1339,9 @@ fn parse_guard_fn_name(line: &str) -> Option<String> {
 
 fn is_catalog_scrub_call(line: &str) -> bool {
     [
-        "scrub_for_snippet(",
-        "scrub_active(",
-        "scrub_everything(",
-        "scrub_report_text(",
-        "scrub_report_for_config(",
         "apply_report_sink(",
         "final_sink(",
+        "final_sink_with_format(",
         "body_snippet(",
         "body_snippet_whole_tokens(",
         "body_tail_snippet(",
@@ -1340,6 +1349,11 @@ fn is_catalog_scrub_call(line: &str) -> bool {
         "scrub_summary_body(",
         "safe_preview(",
         "config_staging_scrub(",
+        "scrub_for_snippet(",
+        "scrub_active(",
+        "scrub_everything(",
+        "scrub_report_text(",
+        "scrub_report_for_config(",
         "terminal_card_stop_reason(",
         "active_report_context(",
         "post_catalog_headless_value(",

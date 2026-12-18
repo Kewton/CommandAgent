@@ -47,10 +47,7 @@ pub(crate) fn active_report_context(
     events_path: Option<&std::path::Path>,
     workspace_root: Option<&std::path::Path>,
 ) -> Option<crate::sensitive_data::RedactionContext> {
-    crate::sensitive_data::registered_for(events_path)
-        .or_else(|| crate::sensitive_data::registered_for(workspace_root))
-        .or_else(crate::sensitive_data::current)
-        .map(|context| crate::sensitive_data::report_context(&context))
+    crate::sensitive_data::report_context_for(events_path, workspace_root)
 }
 
 pub(super) fn flatten_newlines(value: &str) -> String {
@@ -142,14 +139,130 @@ pub(super) fn snippet_heuristics(value: &str, marker: &str) -> String {
     home_paths(&snippet_secret_like(value, marker))
 }
 
+/// Split a formatted layout on fixed heading prefixes and format each field's
+/// whole continuation block through `format_field`. Returning `None` leaves
+/// the field untouched (it is still a boundary for the previous field).
+fn format_fields<F>(text: &str, headings: &[&str], format_field: &F) -> String
+where
+    F: Fn(&str, &str) -> Option<String>,
+{
+    if headings.is_empty() {
+        return text.to_string();
+    }
+    let heading_for = |line: &str| {
+        headings
+            .iter()
+            .filter(|heading| line.starts_with(**heading))
+            .max_by_key(|heading| heading.len())
+            .copied()
+    };
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut output = Vec::with_capacity(lines.len());
+    let mut index = 0usize;
+    while index < lines.len() {
+        let Some(heading) = heading_for(lines[index]) else {
+            output.push(lines[index].to_string());
+            index += 1;
+            continue;
+        };
+        let mut end = index + 1;
+        while end < lines.len() && heading_for(lines[end]).is_none() {
+            end += 1;
+        }
+        let mut content = lines[index][heading.len()..].to_string();
+        for line in &lines[index + 1..end] {
+            content.push('\n');
+            content.push_str(line);
+        }
+        if let Some(formatted) = format_field(heading, &content) {
+            output.push(format!("{heading}{formatted}"));
+        } else {
+            output.extend(lines[index..end].iter().map(|line| (*line).to_string()));
+        }
+        index = end;
+    }
+    output.join("\n")
+}
+
+fn cap_long_lines(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            if line.chars().count() > super::SNIPPET_LIMIT {
+                super::truncate_whole_tokens(line, super::SNIPPET_LIMIT)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Fail closed after a formatting pass re-created a registered value (for
+/// example by folding white space). Heading lines that are themselves clean
+/// stay so the report keeps its shape; everything else becomes a safe marker.
+fn fail_closed_output(
+    context: &crate::sensitive_data::RedactionContext,
+    formatted: &str,
+    marker: &str,
+) -> String {
+    let headings: Vec<&str> = formatted
+        .lines()
+        .filter(|line| {
+            line.trim_start().starts_with('#')
+                && !crate::sensitive_data::report_still_holds(context, line)
+        })
+        .collect();
+    if headings.is_empty() {
+        marker.to_string()
+    } else {
+        format!("{}\n\n{marker}", headings.join("\n"))
+    }
+}
+
+fn finish_sink(
+    context: Option<&crate::sensitive_data::RedactionContext>,
+    formatted: String,
+) -> String {
+    match context {
+        Some(context) if crate::sensitive_data::report_still_holds(context, &formatted) => {
+            let marker = crate::sensitive_data::safe_masking_marker(context, |marker| {
+                vec![fail_closed_output(context, &formatted, marker)]
+            });
+            match marker {
+                Some(marker) => fail_closed_output(context, &formatted, &marker),
+                None => String::new(),
+            }
+        }
+        _ => formatted,
+    }
+}
+
 /// The one final text sink for a rendered output: resolve the scope once,
-/// scrub the whole raw text once with its report catalog, then apply the pure
-/// legacy heuristics with that catalog's marker.
+/// scrub the whole raw text once with its report catalog, then apply legacy
+/// heuristics. When the scope is known, verify the finished output with the
+/// whitespace-folded last check and fail closed to a safe marker.
 pub(crate) fn final_sink(
     raw: &str,
     events_path: Option<&std::path::Path>,
     workspace_root: Option<&std::path::Path>,
 ) -> String {
+    final_sink_with_format(raw, events_path, workspace_root, &[], |_, _| None)
+}
+
+/// The shared final sink for a layout whose fields are delimited by fixed
+/// heading prefixes. Scrubbing happens once on the raw text; the closure
+/// formats the whole field content (possibly multiline) afterwards; the last
+/// check runs on the final formatted output.
+pub(crate) fn final_sink_with_format<F>(
+    raw: &str,
+    events_path: Option<&std::path::Path>,
+    workspace_root: Option<&std::path::Path>,
+    headings: &[&str],
+    format_field: F,
+) -> String
+where
+    F: Fn(&str, &str) -> Option<String>,
+{
     let context = active_report_context(events_path, workspace_root);
     let marker = context
         .as_ref()
@@ -159,7 +272,9 @@ pub(crate) fn final_sink(
         Some(context) => context.scrub_text(raw),
         None => raw.to_string(),
     };
-    legacy_heuristics(&scrubbed, &marker)
+    let heuristics = legacy_heuristics(&scrubbed, &marker);
+    let formatted = cap_long_lines(&format_fields(&heuristics, headings, &format_field));
+    finish_sink(context.as_ref(), formatted)
 }
 
 pub(super) fn scrub_for_snippet(body: &str) -> String {

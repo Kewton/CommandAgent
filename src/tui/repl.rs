@@ -234,10 +234,7 @@ pub(crate) fn run_with_pack_context(
                 }
             };
             let changed = changed.clone();
-            let card = crate::tui::boundary_shell::presentation::render_gate_one(
-                &changed,
-                pack_context.locator(),
-            )?;
+            let card = render_gate_one_card(&config, &changed, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 pack change proposal",
@@ -602,10 +599,7 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
-            let card = crate::tui::boundary_shell::presentation::render_gate_one(
-                identity,
-                pack_context.locator(),
-            )?;
+            let card = render_gate_one_card(&config, identity, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 proposal",
@@ -810,6 +804,19 @@ fn boundary_shell_for(config: &Config) -> crate::tui::boundary_shell::BoundarySh
     crate::tui::boundary_shell::BoundaryShell::new(
         config.state_dir.join("boundary-confirmations"),
         config.eval_events_path.clone(),
+    )
+    .with_workspace_root(config.workspace_root.clone())
+}
+
+fn render_gate_one_card(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    pack_context: &pack_selection::ReplPackContext,
+) -> anyhow::Result<String> {
+    crate::tui::boundary_shell::presentation::render_gate_one_for_events(
+        identity,
+        pack_context.locator(),
+        config.eval_events_path.as_deref(),
     )
 }
 
@@ -4328,13 +4335,10 @@ mod tests {
                 .register_credential("SYNTHETIC_API_KEY", value)
                 .unwrap();
         }
-        crate::sensitive_data::install_scope(
-            catalog,
-            Some(&config.workspace_root),
-            config.eval_events_path.as_deref(),
-        );
+        crate::sensitive_data::install_scope(catalog, None, config.eval_events_path.as_deref());
         crate::sensitive_data::set_current(None);
-        let locator = crate::planner::pack::catalog::PackLocator::new(&config.workspace_root);
+        let pack_context =
+            pack_selection::ReplPackContext::new(config.workspace_root.clone(), None);
         let cases = [
             (s1.to_string(), vec!["SYNTHETIC_GATE_S1"], None),
             (s2.to_string(), vec!["SYNTHETIC_GATE_S2"], None),
@@ -4369,9 +4373,7 @@ mod tests {
                 crate::tui::boundary_shell::confirmation::PackSelection::None,
             )
             .unwrap();
-            let card =
-                crate::tui::boundary_shell::presentation::render_gate_one(&identity, &locator)
-                    .unwrap();
+            let card = render_gate_one_card(&config, &identity, &pack_context).unwrap();
             for fragment in leaked {
                 assert!(!card.contains(fragment), "{fragment} leaked: {card}");
             }

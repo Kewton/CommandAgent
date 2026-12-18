@@ -89,6 +89,103 @@ fn assert_no_fragments(text: &str, fragments: &[&str]) {
     assert!(text.contains("<redacted>"), "no marker: {text}");
 }
 
+fn fixture_proposal() -> commandagent::tui::boundary_shell::ambiguity::RouteProposal {
+    commandagent::tui::boundary_shell::ambiguity::RouteProposal {
+        selected: Some(RouteCandidate {
+            profile: ProfileId::Ingest,
+            intent: IntentId::Create,
+            family: TaskFamilyId::List,
+            bases: vec![RouteBasis {
+                rule: "fixture",
+                observation: "list".to_string(),
+            }],
+            contract_ref: "docs/ingest-profile-contract.md",
+        }),
+        alternatives: Vec::new(),
+        classifier: commandagent::tui::boundary_shell::ambiguity::ClassifierProvenance {
+            used: false,
+            provider: "ollama".to_string(),
+            model: "planner".to_string(),
+            prompt_version: "fixture",
+            candidate_keys: Vec::new(),
+            raw_response_hash: None,
+            parse_reason: "deterministic_unique".to_string(),
+        },
+        status: commandagent::tui::boundary_shell::ambiguity::ProposalStatus::AwaitingConfirmation,
+        confirmation_required: true,
+    }
+}
+
+fn fixture_pins() -> ExecutionPins {
+    ExecutionPins {
+        planner_provider: "ollama".to_string(),
+        planner_model: "planner".to_string(),
+        executor_provider: "ollama".to_string(),
+        executor_model: "executor".to_string(),
+        preset: "profile".to_string(),
+        think: None,
+    }
+}
+
+fn failure_ready_shell(
+    workspace: &Path,
+    events: Option<std::path::PathBuf>,
+    workspace_root: Option<&Path>,
+) -> commandagent::tui::boundary_shell::BoundaryShell {
+    if let Some(events) = events.as_deref()
+        && let Some(parent) = events.parent()
+    {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut shell = commandagent::tui::boundary_shell::BoundaryShell::new(
+        workspace.join("state/boundary-confirmations"),
+        events,
+    );
+    if let Some(root) = workspace_root {
+        shell = shell.with_workspace_root(root.to_path_buf());
+    }
+    let card_hash = shell
+        .begin_gate_one(
+            fixture_proposal(),
+            "request",
+            workspace,
+            fixture_pins(),
+            PackSelection::None,
+        )
+        .unwrap()
+        .card_hash()
+        .unwrap();
+    shell.confirm(&card_hash).unwrap();
+    shell.dispatch(|_| Ok("failed".to_string())).unwrap();
+    shell
+        .present_terminal(
+            "# sheet\n\n## 5. Stop reason\nfailed".to_string(),
+            false,
+            Some("failed".to_string()),
+        )
+        .unwrap();
+    shell
+}
+
+fn assert_tree_clean(root: &Path, secret: &str) {
+    if !root.exists() {
+        return;
+    }
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_tree_clean(&path, secret);
+        } else {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(
+                !text.contains(secret),
+                "secret leaked to {}: {text}",
+                path.display()
+            );
+        }
+    }
+}
+
 #[test]
 fn acceptance_sheet_workspace_scope_masks_label_spanning_value_at_persist() {
     let _guard = registry_guard();
@@ -459,7 +556,7 @@ fn slash_command_completion_output_uses_the_events_path_report_catalog() {
 }
 
 #[test]
-fn gate_one_render_uses_the_workspace_report_catalog() {
+fn gate_one_render_uses_the_events_path_report_catalog() {
     let _guard = registry_guard();
     reset_scopes_for_tests();
     let dir = tempfile::tempdir().unwrap();
@@ -492,7 +589,7 @@ fn gate_one_render_uses_the_workspace_report_catalog() {
             tail,
             spaced,
         ]),
-        Some(&config.workspace_root),
+        None,
         Some(&events),
     );
     commandagent::sensitive_data::set_current(None);
@@ -522,9 +619,12 @@ fn gate_one_render_uses_the_workspace_report_catalog() {
     )
     .unwrap();
     let locator = commandagent::planner::pack::catalog::PackLocator::new(&config.workspace_root);
-    let card =
-        commandagent::tui::boundary_shell::presentation::render_gate_one(&identity, &locator)
-            .unwrap();
+    let card = commandagent::tui::boundary_shell::presentation::render_gate_one_for_events(
+        &identity,
+        &locator,
+        Some(&events),
+    )
+    .unwrap();
     reset_scopes_for_tests();
     for leaked in [
         "SYNTHETIC_GATE_API_S1",
@@ -537,6 +637,405 @@ fn gate_one_render_uses_the_workspace_report_catalog() {
     }
     assert!(card.contains("<redacted>"), "{card}");
     assert!(card.contains("short_first short_second"), "{card}");
+}
+
+#[test]
+fn gate_one_card_preserves_draft_manifest_profile_rows() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join(".commandagent/runs/draft/events.jsonl");
+    install_scope(SecretCatalog::new(), None, Some(&events));
+    commandagent::sensitive_data::set_current(None);
+    let mut identity = identity(&workspace);
+    identity.request = "create  ingest\nsecond line".to_string();
+    identity.draft_manifest = Some(
+        commandagent::tui::boundary_shell::confirmation::DraftManifestIdentity {
+            source: "draft-source".to_string(),
+            path: "draft/manifest.toml".to_string(),
+            hash: "sha256:draftmanifest".to_string(),
+            assurance_ceiling: "static".to_string(),
+            base_profile: Some("ingest".to_string()),
+        },
+    );
+    let locator = commandagent::planner::pack::catalog::PackLocator::new(&workspace);
+    let card = commandagent::tui::boundary_shell::presentation::render_gate_one_for_events(
+        &identity,
+        &locator,
+        Some(&events),
+    )
+    .unwrap();
+    reset_scopes_for_tests();
+    let lines: Vec<&str> = card.lines().collect();
+    assert!(
+        lines.contains(&"- 依頼: create ingest second line"),
+        "{card}"
+    );
+    assert!(
+        lines.contains(&"- プロファイル: ingest（draft / 未承認 / 保証上限 static）"),
+        "{card}"
+    );
+    assert!(
+        lines.contains(&"- manifest: sha256:draftmanifest"),
+        "{card}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            *line
+                == "- overlay: ingest / base: ingest（admitted） / source: draft-source / sha256:draftmanifest"
+        }),
+        "{card}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("- プロファイル:"))
+            .count(),
+        1,
+        "{card}"
+    );
+}
+
+#[test]
+fn card_and_failure_block_collapse_multiline_fields_without_pushing_headings() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join(".commandagent/runs/multi/events.jsonl");
+    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+    let long_stop = format!("first line\nsecond line\n{}", "x".repeat(800));
+    let long_recovery = format!("command first\ncommand second\n{}", "y".repeat(800));
+    let long_yaml = format!("yaml first\nyaml second\n{}", "z".repeat(800));
+    let event = json!({
+        "event": "run_stop",
+        "status": "failed",
+        "primary_reason": long_stop,
+        "suggested_recovery_command": long_recovery,
+        "suggested_recovery_yaml_command": long_yaml,
+    });
+    std::fs::write(&events, format!("{event}\n")).unwrap();
+    install_scope(SecretCatalog::new(), None, Some(&events));
+    commandagent::sensitive_data::set_current(None);
+    let mut snapshot = commandagent::eval_events::CompletionSnapshot::empty();
+    snapshot.recovery_prompt_path = ".anvil/repairs/prompt.md".to_string();
+    snapshot.recovery_ultra_plan_path = ".anvil/plans/plan.yaml".to_string();
+    let projection = commandagent::eval_events::project_completion(false, &snapshot);
+    let card = commandagent::eval_events::render_terminal_summary_card_for_scope(
+        Some(&events),
+        Some(&workspace),
+        &long_stop,
+        &projection,
+    );
+    let block = commandagent::eval_events::render_tui_command_failure_block_for_scope(
+        Some(&events),
+        Some(&workspace),
+        "fallback",
+        &projection,
+    );
+    reset_scopes_for_tests();
+    assert!(
+        card.contains("- Primary stop reason: first line second line"),
+        "{card}"
+    );
+    assert!(
+        !card.lines().any(|line| line.trim() == "second line"),
+        "{card}"
+    );
+    assert!(card.contains("- Recovery prompt:"), "{card}");
+    assert!(card.contains("- Next action:"), "{card}");
+    assert!(card.lines().count() <= 25, "{card}");
+    for expected in [
+        "Primary stop reason: first line second line",
+        "Recovery prompt command: command first command second",
+        "Recovery UltraPlan command: yaml first yaml second",
+        "Run summary:",
+    ] {
+        assert!(block.contains(expected), "missing {expected}: {block}");
+    }
+    for line in block.lines() {
+        assert!(
+            line.chars().count() <= 525,
+            "field line overflowed: {} chars: {line}",
+            line.chars().count()
+        );
+    }
+    assert!(
+        !block.lines().any(|line| line.trim() == "command second"),
+        "{block}"
+    );
+}
+
+#[test]
+fn normalization_does_not_recreate_registered_values() {
+    let _guard = registry_guard();
+    let cases: &[(&str, &[&str])] = &[
+        ("AB12 CD34", &["AB12  CD34", "AB12\nCD34"]),
+        ("AB12\nCD34", &["AB12\nCD34", "AB12  CD34"]),
+    ];
+    for (registered, inputs) in cases {
+        for input in *inputs {
+            reset_scopes_for_tests();
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = std::fs::canonicalize(dir.path()).unwrap();
+            let events = workspace.join(".commandagent/runs/norm/events.jsonl");
+            std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+            write_stop_event(&events, input);
+            install_scope(catalog_with(&[registered]), None, Some(&events));
+            commandagent::sensitive_data::set_current(None);
+            let mut identity = identity(&workspace);
+            identity.request = format!("request {input} end");
+            let locator = commandagent::planner::pack::catalog::PackLocator::new(&workspace);
+            let gate_card =
+                commandagent::tui::boundary_shell::presentation::render_gate_one_for_events(
+                    &identity,
+                    &locator,
+                    Some(&events),
+                )
+                .unwrap();
+            let projection = commandagent::eval_events::project_completion(
+                false,
+                &commandagent::eval_events::CompletionSnapshot::empty(),
+            );
+            let card = commandagent::eval_events::render_terminal_summary_card_for_scope(
+                Some(&events),
+                Some(&workspace),
+                input,
+                &projection,
+            );
+            let block = commandagent::eval_events::render_tui_command_failure_block_for_scope(
+                Some(&events),
+                Some(&workspace),
+                input,
+                &projection,
+            );
+            reset_scopes_for_tests();
+            for (name, text) in [("gate1", &gate_card), ("card", &card), ("failure", &block)] {
+                assert!(!text.contains("AB12"), "{name} leaked AB12: {text}");
+                let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(
+                    !folded.contains("AB12 CD34"),
+                    "{name} leaked folded secret: {text}"
+                );
+                assert!(text.contains("<redacted>"), "{name} has no marker: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn masked_headings_keep_gate_one_card_and_failure_fields_bounded() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join(".commandagent/runs/masked/events.jsonl");
+    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+    let tail = "x".repeat(800);
+    let card_secret = "SYNTHETIC_MASKED_CARD_HEAD";
+    let gate_secret = "SYNTHETIC_MASKED_GATE_HEAD";
+    let block_secret = "SYNTHETIC_MASKED_BLOCK_HEAD";
+    let card_span = format!("- Primary stop reason: {card_secret}");
+    let gate_span = format!("- 依頼: {gate_secret}");
+    let block_span = format!("Primary stop reason: {block_secret}");
+    install_scope(
+        catalog_with(&[card_span.as_str(), gate_span.as_str(), block_span.as_str()]),
+        None,
+        Some(&events),
+    );
+    commandagent::sensitive_data::set_current(None);
+    let mut identity = identity(&workspace);
+    identity.request = format!("{gate_secret}{tail}");
+    let locator = commandagent::planner::pack::catalog::PackLocator::new(&workspace);
+    let gate = commandagent::tui::boundary_shell::presentation::render_gate_one_for_events(
+        &identity,
+        &locator,
+        Some(&events),
+    )
+    .unwrap();
+    let projection = commandagent::eval_events::project_completion(
+        false,
+        &commandagent::eval_events::CompletionSnapshot::empty(),
+    );
+    let card = commandagent::eval_events::render_terminal_summary_card_for_scope(
+        Some(&events),
+        Some(&workspace),
+        &format!("{card_secret}{tail}"),
+        &projection,
+    );
+    write_stop_event(&events, &format!("{block_secret}{tail}"));
+    let block = commandagent::eval_events::render_tui_command_failure_block_for_scope(
+        Some(&events),
+        Some(&workspace),
+        "fallback",
+        &projection,
+    );
+    reset_scopes_for_tests();
+    for (name, text) in [("gate1", &gate), ("card", &card), ("failure", &block)] {
+        for secret in [card_secret, gate_secret, block_secret] {
+            assert!(!text.contains(secret), "{name} leaked {secret}: {text}");
+        }
+        for line in text.lines() {
+            assert!(
+                line.chars().count() <= 525,
+                "{name} line overflowed: {} chars: {line}",
+                line.chars().count()
+            );
+        }
+    }
+    assert!(gate.contains("# Gate 1"), "{gate}");
+    assert!(card.contains("- Next action:"), "{card}");
+    assert!(block.contains("Run summary:"), "{block}");
+}
+
+fn directive_continuation(
+    workspace: &Path,
+    directive: &commandagent::tui::boundary_shell::directive::PersistedDirective,
+    target_run_id: &str,
+) -> commandagent::tui::boundary_shell::directive::DirectiveContinuation {
+    let plan_path = workspace.join("directive-plan.yaml");
+    std::fs::write(&plan_path, "goal: directive\n").unwrap();
+    commandagent::tui::boundary_shell::directive::DirectiveContinuation {
+        plan_path,
+        plan_workspace_path: "directive-plan.yaml".to_string(),
+        target_run_id: target_run_id.to_string(),
+        directive_round: 1,
+        directive_hash: directive.hash().to_string(),
+        regression_freeze: None,
+    }
+}
+
+#[test]
+fn workspace_only_scope_masks_boundary_shell_directive_records_and_proposal() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let secret = "SYNTHETIC_WS_ONLY_DIRECTIVE_51";
+    let events = workspace.join("custom-events/events.jsonl");
+    let mut config = commandagent::config::Config::from_cli(commandagent::cli::Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &workspace.to_string_lossy(),
+        "--model",
+        "wsonly1414",
+        "--offline",
+    ]))
+    .unwrap();
+    config.eval_events_path = Some(events.clone());
+    install_scope(catalog_with(&[secret]), Some(&workspace), None);
+    commandagent::sensitive_data::set_current(None);
+    let mut shell = failure_ready_shell(&workspace, Some(events.clone()), Some(&workspace));
+    let raw = format!("apply {secret}");
+    let directive = shell.begin_directive(&raw, "run-001", 1).unwrap().clone();
+    directive.validate().unwrap();
+    assert!(!directive.artifact().raw.contains(secret));
+    assert_tree_clean(&workspace.join("state/boundary-directives"), secret);
+    assert_tree_clean(&workspace.join("state/boundary-sessions"), secret);
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = directive_continuation(&workspace, &directive, "run-001");
+    shell
+        .dispatch_directive(&continuation, || {
+            let event = json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "verdict": format!("verdict {secret}"),
+                "stop_reason": format!("stop {secret}"),
+            });
+            std::fs::write(&events, format!("{event}\n")).unwrap();
+            Ok("done".to_string())
+        })
+        .unwrap();
+    assert_tree_clean(&workspace.join("state/boundary-sessions"), secret);
+    let proposal = commandagent::tui::repl::render_directive_proposal_for_test(
+        &config,
+        "Gate 4",
+        &raw,
+        directive.hash(),
+        "run-001",
+        1,
+    );
+    let projection = commandagent::eval_events::project_completion(
+        false,
+        &commandagent::eval_events::CompletionSnapshot::empty(),
+    );
+    let card = commandagent::eval_events::render_terminal_summary_card_for_scope(
+        Some(&events),
+        Some(&workspace),
+        &format!("failed {secret}"),
+        &projection,
+    );
+    let block = commandagent::eval_events::render_tui_command_failure_block_for_scope(
+        Some(&events),
+        Some(&workspace),
+        &format!("failed {secret}"),
+        &projection,
+    );
+    reset_scopes_for_tests();
+    for (name, text) in [
+        ("proposal", &proposal),
+        ("card", &card),
+        ("failure", &block),
+    ] {
+        assert!(!text.contains(secret), "{name} leaked: {text}");
+        assert!(text.contains("<redacted>"), "{name} has no marker: {text}");
+    }
+}
+
+#[test]
+fn workspace_scope_fallback_from_standard_events_path_masks_directive_and_cards() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let secret = "SYNTHETIC_WS_FALLBACK_SECRET_52";
+    let events = workspace.join(".commandagent/runs/run-fallback/events.jsonl");
+    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+    install_scope(catalog_with(&[secret]), Some(&workspace), None);
+    commandagent::sensitive_data::set_current(None);
+    let mut shell = failure_ready_shell(&workspace, Some(events.clone()), None);
+    let raw = format!("apply {secret}");
+    let directive = shell
+        .begin_directive(&raw, "run-fallback", 1)
+        .unwrap()
+        .clone();
+    assert!(!directive.artifact().raw.contains(secret));
+    assert_tree_clean(&workspace.join("state/boundary-directives"), secret);
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = directive_continuation(&workspace, &directive, "run-fallback");
+    shell
+        .dispatch_directive(&continuation, || {
+            let event = json!({
+                "event": "tui_command_stop",
+                "status": "failed",
+                "verdict": format!("verdict {secret}"),
+                "stop_reason": format!("stop {secret}"),
+            });
+            std::fs::write(&events, format!("{event}\n")).unwrap();
+            Ok("done".to_string())
+        })
+        .unwrap();
+    assert_tree_clean(&workspace.join("state/boundary-sessions"), secret);
+    let projection = commandagent::eval_events::project_completion(
+        false,
+        &commandagent::eval_events::CompletionSnapshot::empty(),
+    );
+    let card = commandagent::eval_events::render_terminal_summary_card(
+        Some(&events),
+        &format!("failed {secret}"),
+        &projection,
+    );
+    let block = commandagent::eval_events::render_tui_command_failure_block(
+        Some(&events),
+        &format!("failed {secret}"),
+        &projection,
+    );
+    reset_scopes_for_tests();
+    for (name, text) in [("card", &card), ("failure", &block)] {
+        assert!(!text.contains(secret), "{name} leaked: {text}");
+        assert!(text.contains("<redacted>"), "{name} has no marker: {text}");
+    }
 }
 
 #[test]

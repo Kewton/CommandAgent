@@ -17,13 +17,14 @@ mod render_text;
 mod report_mask;
 pub(crate) use render_text::post_catalog_headless_value;
 pub use render_text::{
-    render_terminal_summary_card, render_tui_command_failure_block,
-    render_tui_command_incomplete_notice, render_tui_completion_output,
-    render_tui_completion_output_scoped,
+    render_terminal_summary_card, render_terminal_summary_card_for_scope,
+    render_tui_command_failure_block, render_tui_command_failure_block_for_scope,
+    render_tui_command_incomplete_notice, render_tui_command_incomplete_notice_for_scope,
+    render_tui_completion_output, render_tui_completion_output_scoped,
 };
 use report_mask::scrub_for_snippet;
 pub(crate) use report_mask::{
-    ReportScope, active_report_context, final_sink, masked_report_pieces,
+    ReportScope, active_report_context, final_sink, final_sink_with_format, masked_report_pieces,
 };
 pub use report_mask::{masked_gate_display, masked_gate_transcript};
 pub(crate) mod provider_turn;
@@ -33,7 +34,7 @@ pub(crate) mod terminal_report;
 mod timing;
 pub(crate) mod typed;
 
-const SNIPPET_LIMIT: usize = 500;
+pub(crate) const SNIPPET_LIMIT: usize = 500;
 const SUMMARY_LIMIT: usize = 8_000;
 pub const GENERIC_REDUCED_ASSURANCE_REASON: &str =
     "generic profile — no capability contract, no behavioral verification";
@@ -2616,7 +2617,7 @@ pub(crate) fn scrub_sensitive_text(value: &str) -> String {
     redact_home_paths(&clean)
 }
 
-fn truncate_whole_tokens(value: &str, limit: usize) -> String {
+pub(crate) fn truncate_whole_tokens(value: &str, limit: usize) -> String {
     if value.chars().count() <= limit {
         return value.to_string();
     }

@@ -12,24 +12,41 @@ enum GateOneSurface {
     Gui,
 }
 
+const GATE_ONE_FIELD_HEADINGS: &[&str] = &[
+    "- 依頼: ",
+    "- プロファイル: ",
+    "- manifest: ",
+    "- overlay: ",
+    "- 作業内容: ",
+];
+
 pub fn render_gate_one(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
 ) -> anyhow::Result<String> {
-    render_gate_one_for_surface(identity, pack_locator, GateOneSurface::Cli)
+    render_gate_one_for_events(identity, pack_locator, None)
+}
+
+pub fn render_gate_one_for_events(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+) -> anyhow::Result<String> {
+    render_gate_one_for_surface(identity, pack_locator, GateOneSurface::Cli, events_path)
 }
 
 pub fn render_gate_one_for_gui(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
 ) -> anyhow::Result<String> {
-    render_gate_one_for_surface(identity, pack_locator, GateOneSurface::Gui)
+    render_gate_one_for_surface(identity, pack_locator, GateOneSurface::Gui, None)
 }
 
 fn render_gate_one_for_surface(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
     surface: GateOneSurface,
+    events_path: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
     validate_complete_identity_with_locator(identity, pack_locator)?;
     let card_hash = identity.card_hash()?;
@@ -161,28 +178,20 @@ fn render_gate_one_for_surface(
         },
     ]);
     let raw = lines.join("\n");
-    let scrubbed =
-        crate::eval_events::final_sink(&raw, None, Some(std::path::Path::new(&identity.workspace)));
-    Ok(inline_gate_one_request(&scrubbed))
-}
-
-fn inline_gate_one_request(card: &str) -> String {
-    let Some(start) = card.find("- 依頼: ") else {
-        return card.to_string();
-    };
-    let value_start = start + "- 依頼: ".len();
-    let rest = &card[value_start..];
-    let end = rest
-        .find("\n- 作業内容: ")
-        .or_else(|| rest.find('\n'))
-        .map(|offset| value_start + offset)
-        .unwrap_or(card.len());
-    format!(
-        "{}{}{}",
-        &card[..value_start],
-        inline(&card[value_start..end]),
-        &card[end..]
-    )
+    Ok(crate::eval_events::final_sink_with_format(
+        &raw,
+        events_path,
+        Some(std::path::Path::new(&identity.workspace)),
+        GATE_ONE_FIELD_HEADINGS,
+        |heading, value| {
+            (heading == "- 依頼: ").then(|| {
+                crate::eval_events::truncate_whole_tokens(
+                    &inline(value),
+                    crate::eval_events::SNIPPET_LIMIT,
+                )
+            })
+        },
+    ))
 }
 
 fn duration_estimate_line(identity: &ConfirmationIdentity) -> String {

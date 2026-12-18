@@ -50,14 +50,34 @@ pub fn report_context(context: &RedactionContext) -> RedactionContext {
     RedactionContext::from_catalog(catalog)
 }
 
+/// The workspace root implied by a standard run events path
+/// (`<ws>/.commandagent/runs/<id>/events.jsonl` or the `.anvil` variant).
+fn workspace_root_from_events_path(events_path: &Path) -> Option<std::path::PathBuf> {
+    let run_dir = events_path.parent()?;
+    let runs_dir = run_dir.parent()?;
+    let state_dir = runs_dir.parent()?;
+    if events_path.file_name()?.to_str()? == "events.jsonl"
+        && runs_dir.file_name()?.to_str()? == "runs"
+        && matches!(state_dir.file_name()?.to_str()?, ".commandagent" | ".anvil")
+    {
+        state_dir.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
 /// The report catalog for the scope registered for the events path, then the
-/// workspace root, then the current scope.
+/// workspace root, then the current scope. When the workspace root is not
+/// supplied, a standard events path derives it.
 pub fn report_context_for(
     events_path: Option<&Path>,
     workspace_root: Option<&Path>,
 ) -> Option<RedactionContext> {
+    let workspace_root = workspace_root
+        .map(Path::to_path_buf)
+        .or_else(|| events_path.and_then(workspace_root_from_events_path));
     super::registered_for(events_path)
-        .or_else(|| super::registered_for(workspace_root))
+        .or_else(|| super::registered_for(workspace_root.as_deref()))
         .or_else(super::current)
         .map(|context| report_context(&context))
 }
