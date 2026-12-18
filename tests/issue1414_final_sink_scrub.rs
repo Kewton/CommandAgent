@@ -4,9 +4,13 @@
 
 use std::path::Path;
 
+use clap::Parser;
 use commandagent::planner::adjudication::contract::IntentId;
 use commandagent::planner::profile::ProfileId;
+use commandagent::providers::{AssistantReply, ChatClient};
 use commandagent::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+use commandagent::state::ConversationMessage;
+use commandagent::tools::registry::ToolSpec;
 use commandagent::tui::boundary_shell::band_catalog::value_for;
 use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, ExecutionPins, PackSelection,
@@ -287,6 +291,94 @@ fn completion_output_masks_with_report_scope_before_the_early_return_and_scoped_
     );
     reset_scopes_for_tests();
     assert_no_fragments(&rendered, &["SYNTHETIC_COMPLETION_OVERLAP", "BETA_TAIL"]);
+}
+
+struct StaticClient {
+    reply: String,
+}
+
+impl StaticClient {
+    fn new(reply: impl Into<String>) -> Self {
+        Self {
+            reply: reply.into(),
+        }
+    }
+}
+
+impl ChatClient for StaticClient {
+    fn label(&self) -> &str {
+        "static-issue1414"
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(Self::new(self.reply.clone()))
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        Ok(AssistantReply::text(self.reply.clone()))
+    }
+}
+
+#[test]
+fn slash_command_completion_output_uses_the_events_path_report_catalog() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let s1 = "Stop reason: SYNTHETIC_SLASH_S1_TAIL";
+    let s2 = "Instruction: SYNTHETIC_SLASH_S2_PART";
+    let overlap_span = "Stop reason: SYNTHETIC_SLASH_OVERLAP_ALPHA";
+    let overlap_tail = "ALPHA_BETA_TAIL";
+    let workspace_name =
+        format!("{s1}__SYNTHETIC_SLASH_S2_PART__SYNTHETIC_SLASH_OVERLAP_ALPHA_BETA_TAIL");
+    let workspace = dir.path().join(workspace_name);
+    std::fs::create_dir_all(&workspace).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+    let mut config = commandagent::config::Config::from_cli(commandagent::cli::Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &workspace.to_string_lossy(),
+        "--model",
+        "slash1414",
+        "--offline",
+    ]))
+    .unwrap();
+    config.eval_events_path = Some(events.clone());
+    config.state_dir = workspace.join("state");
+    std::fs::create_dir_all(&config.state_dir).unwrap();
+    install_scope(
+        catalog_with(&[s1, s2, overlap_span, overlap_tail]),
+        None,
+        Some(&events),
+    );
+    commandagent::sensitive_data::set_current(None);
+    let plan = r#"{"goal":"test","steps":[{"id":"s1","kind":"report","instruction":"say done","expected_paths":[],"verify":[],"expected_result":"pass"}]}"#;
+    let mut planner = StaticClient::new(plan);
+    let mut execution = StaticClient::new("unused");
+    let output = commandagent::tui::slash::handle_command(
+        "/plan-steps test",
+        &config,
+        &mut planner,
+        &mut execution,
+        &commandagent::tui::NOOP_UI,
+    )
+    .unwrap();
+    reset_scopes_for_tests();
+    assert_no_fragments(
+        &output,
+        &[
+            "SYNTHETIC_SLASH_S1",
+            "SYNTHETIC_SLASH_S2",
+            "SYNTHETIC_SLASH_OVERLAP",
+            "BETA_TAIL",
+        ],
+    );
 }
 
 #[test]

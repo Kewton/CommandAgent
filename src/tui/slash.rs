@@ -535,7 +535,12 @@ pub fn handle_command(
             ) {
                 eprintln!("{notice}");
             }
-            let output = crate::eval_events::render_tui_completion_output(&output, &completion);
+            let output = crate::eval_events::render_tui_completion_output_scoped(
+                config.eval_events_path.as_deref(),
+                Some(&config.workspace_root),
+                &output,
+                &completion,
+            );
             if crate::tui::terminal_summary::applies_to(&parsed.command) {
                 let card = crate::eval_events::render_terminal_summary_card(
                     config.eval_events_path.as_deref(),
