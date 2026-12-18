@@ -54,13 +54,20 @@ pub fn report_context(context: &RedactionContext) -> RedactionContext {
 /// (`<ws>/.commandagent/runs/<id>/events.jsonl` or the `.anvil` variant).
 fn workspace_root_from_events_path(events_path: &Path) -> Option<std::path::PathBuf> {
     let run_dir = events_path.parent()?;
+    let run_name = run_dir.file_name()?.to_str()?;
+    if run_name.is_empty() {
+        return None;
+    }
     let runs_dir = run_dir.parent()?;
     let state_dir = runs_dir.parent()?;
     if events_path.file_name()?.to_str()? == "events.jsonl"
         && runs_dir.file_name()?.to_str()? == "runs"
         && matches!(state_dir.file_name()?.to_str()?, ".commandagent" | ".anvil")
     {
-        state_dir.parent().map(Path::to_path_buf)
+        state_dir
+            .parent()
+            .filter(|workspace| !workspace.as_os_str().is_empty())
+            .map(Path::to_path_buf)
     } else {
         None
     }

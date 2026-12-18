@@ -12,12 +12,46 @@ enum GateOneSurface {
     Gui,
 }
 
-const GATE_ONE_FIELD_HEADINGS: &[&str] = &[
-    "- 依頼: ",
+const GATE_ONE_FIELD_HEADINGS: &[&str] = &["- 依頼: "];
+
+const GATE_ONE_BOUNDARY_HEADINGS: &[&str] = &[
+    "# Gate 1 — 実行前の確認",
+    "## 実行する内容",
     "- プロファイル: ",
     "- manifest: ",
     "- overlay: ",
     "- 作業内容: ",
+    "- この作業として判定した根拠: ",
+    "- 契約の参照先: ",
+    "## 必須チェック",
+    "## 類似実行の結果",
+    "- 全必須チェックに合格した実行: ",
+    "- 比較対象: ",
+    "- 類似実行の平均所要時間: ",
+    "- 証跡の参照先: ",
+    "- 合格の条件: ",
+    "## ファイルへのアクセス",
+    "- 変更可能な範囲: ",
+    "## モデルとプリセット",
+    "- 計画モデル: ",
+    "- 実行モデル: ",
+    "- 計画プリセット: ",
+    "- プリセット: ",
+    "- Ollama thinking: ",
+    "- Recovery Plan 自動実行上限: ",
+    "- Plan 実行総数の上限: ",
+    "- 時間・コストの上限目安: ",
+    "- 追加の検証パック: ",
+    "- 検証パックの完全一致 ID: ",
+    "- 検証パックの供給元: ",
+    "- 検証箇所: ",
+    "- 検証パックの状態: ",
+    "- 警告: ",
+    "- ほかに利用可能な検証パック: ",
+    "## 確認",
+    "- 確認 ID (内容が1つでも変わると ID も変わります): ",
+    "これは提案であり、実行結果ではありません。",
+    "実行前にこの ID と完全一致する内容を確認してください。",
 ];
 
 pub fn render_gate_one(
@@ -183,14 +217,10 @@ fn render_gate_one_for_surface(
         events_path,
         Some(std::path::Path::new(&identity.workspace)),
         GATE_ONE_FIELD_HEADINGS,
-        |heading, value| {
-            (heading == "- 依頼: ").then(|| {
-                crate::eval_events::truncate_whole_tokens(
-                    &inline(value),
-                    crate::eval_events::SNIPPET_LIMIT,
-                )
-            })
-        },
+        GATE_ONE_BOUNDARY_HEADINGS,
+        None,
+        None,
+        |heading, value| (heading == "- 依頼: ").then(|| inline(value)),
     ))
 }
 

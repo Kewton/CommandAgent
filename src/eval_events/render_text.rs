@@ -10,9 +10,10 @@ use super::report_mask::{
 
 const HEADLESS_SCHEMA: &str = "commandagent.headless-summary/v1";
 
-const CARD_FIELD_HEADINGS: &[&str] = &[
+const CARD_FIELD_HEADINGS: &[&str] = &["- Primary stop reason: "];
+
+const CARD_BOUNDARY_HEADINGS: &[&str] = &[
     "| persistence_after_reload | ",
-    "- Primary stop reason: ",
     "- Phases completed: ",
     "- Resumed from: ",
     "- Telemetry: ",
@@ -26,12 +27,15 @@ const CARD_FIELD_HEADINGS: &[&str] = &[
 ];
 
 const FAILURE_FIELD_HEADINGS: &[&str] = &[
-    "Task status: ",
-    "Failed phase: ",
-    "Phases completed: ",
     "Primary stop reason: ",
     "Recovery prompt command: ",
     "Recovery UltraPlan command: ",
+];
+
+const FAILURE_BOUNDARY_HEADINGS: &[&str] = &[
+    "Task status: ",
+    "Failed phase: ",
+    "Phases completed: ",
     "Run summary: ",
     "=======================================================================",
 ];
@@ -255,13 +259,11 @@ pub fn render_terminal_summary_card_for_scope(
         path,
         workspace_root,
         CARD_FIELD_HEADINGS,
-        |heading, value| match heading {
-            "- Primary stop reason: " => Some(format_card_stop_reason(value)),
-            "| persistence_after_reload | " => Some(super::truncate_whole_tokens(
-                &collapse_whitespace(value),
-                super::SNIPPET_LIMIT,
-            )),
-            _ => None,
+        CARD_BOUNDARY_HEADINGS,
+        Some(super::SNIPPET_LIMIT),
+        None,
+        |heading, value| {
+            (heading == "- Primary stop reason: ").then(|| format_card_stop_reason(value))
         },
     );
     let mut output_lines: Vec<&str> = formatted.lines().collect();
@@ -384,6 +386,9 @@ pub fn render_tui_command_failure_block_for_scope(
         path,
         workspace_root,
         FAILURE_FIELD_HEADINGS,
+        FAILURE_BOUNDARY_HEADINGS,
+        Some(super::SNIPPET_LIMIT),
+        None,
         |heading, value| {
             let collapsed = collapse_whitespace(value);
             match heading {
@@ -393,12 +398,6 @@ pub fn render_tui_command_failure_block_for_scope(
                     &super::normalize_handoff_display_text(collapsed),
                     super::SNIPPET_LIMIT,
                 )),
-                "Task status: " | "Failed phase: " | "Phases completed: " | "Run summary: " => {
-                    Some(super::truncate_whole_tokens(
-                        &collapsed,
-                        super::SNIPPET_LIMIT,
-                    ))
-                }
                 _ => None,
             }
         },

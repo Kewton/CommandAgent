@@ -1319,6 +1319,13 @@ pub fn render_directive_proposal_for_test(
     )
 }
 
+const GATE3_TRANSCRIPT_FAIL_CLOSED: &str =
+    "# Gate 3 — Acceptance\n\n{marker}\n\nSheet path: {marker}";
+const GATE4_TRANSCRIPT_FAIL_CLOSED: &str =
+    "# Gate 4 — Failure and next action\n\n{marker}\n\nSheet path: {marker}";
+const GATE3_DISPLAY_FAIL_CLOSED: &str = "# Gate 3 — Acceptance\n\n{marker}";
+const GATE4_DISPLAY_FAIL_CLOSED: &str = "# Gate 4 — Failure and next action\n\n{marker}";
+
 /// Render and record the Gate 3/Gate 4 terminal for a confirmed run, after its
 /// stop event and sheet are recorded. A pack that changed or moved during the
 /// run fails revalidation here; the terminal is still recorded and shown with
@@ -1341,16 +1348,31 @@ fn present_and_record_terminal(
         }
     };
     let gate = if terminal.full { "Gate 3" } else { "Gate 4" };
+    let (transcript_template, display_template) = if terminal.full {
+        (GATE3_TRANSCRIPT_FAIL_CLOSED, GATE3_DISPLAY_FAIL_CLOSED)
+    } else {
+        (GATE4_TRANSCRIPT_FAIL_CLOSED, GATE4_DISPLAY_FAIL_CLOSED)
+    };
     let raw_body = format!("{rendered}\n\nSheet path: {}", sheet_path.display());
-    let body = crate::eval_events::final_sink(
+    let body = crate::eval_events::final_sink_with_format(
         &raw_body,
         config.eval_events_path.as_deref(),
         Some(&config.workspace_root),
+        &[],
+        &[],
+        None,
+        Some(transcript_template),
+        |_, _| None,
     );
-    let display = crate::eval_events::final_sink(
+    let display = crate::eval_events::final_sink_with_format(
         &rendered,
         config.eval_events_path.as_deref(),
         Some(&config.workspace_root),
+        &[],
+        &[],
+        None,
+        Some(display_template),
+        |_, _| None,
     );
     let transcript_path = config.state_dir.join("boundary-transcript.md");
     let saved = std::fs::read_to_string(&transcript_path).unwrap_or_default();

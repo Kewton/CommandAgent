@@ -139,97 +139,114 @@ pub(super) fn snippet_heuristics(value: &str, marker: &str) -> String {
     home_paths(&snippet_secret_like(value, marker))
 }
 
-/// Split a formatted layout on fixed heading prefixes and format each field's
-/// whole continuation block through `format_field`. Returning `None` leaves
-/// the field untouched (it is still a boundary for the previous field).
-fn format_fields<F>(text: &str, headings: &[&str], format_field: &F) -> String
+enum FieldHeading<'a> {
+    Formatted(&'a str),
+    Boundary,
+}
+
+fn match_heading<'a>(
+    line: &str,
+    field_headings: &'a [&str],
+    boundary_headings: &'a [&str],
+) -> Option<FieldHeading<'a>> {
+    let formatted = field_headings
+        .iter()
+        .filter(|heading| line.starts_with(**heading))
+        .map(|heading| (*heading, FieldHeading::Formatted(heading)));
+    let boundary = boundary_headings
+        .iter()
+        .filter(|heading| line.starts_with(**heading))
+        .map(|heading| (*heading, FieldHeading::Boundary));
+    formatted
+        .chain(boundary)
+        .max_by_key(|(heading, _)| heading.len())
+        .map(|(_, kind)| kind)
+}
+
+/// Split a formatted layout on fixed heading prefixes. A formatted heading
+/// owns its whole continuation block; a boundary heading is a single line and
+/// never absorbs the next line. Unmatched lines stay independent and take the
+/// opt-in line cap.
+fn format_fields<F>(
+    text: &str,
+    field_headings: &[&str],
+    boundary_headings: &[&str],
+    line_cap: Option<usize>,
+    format_field: &F,
+) -> String
 where
     F: Fn(&str, &str) -> Option<String>,
 {
-    if headings.is_empty() {
+    if field_headings.is_empty() && boundary_headings.is_empty() {
         return text.to_string();
     }
-    let heading_for = |line: &str| {
-        headings
-            .iter()
-            .filter(|heading| line.starts_with(**heading))
-            .max_by_key(|heading| heading.len())
-            .copied()
-    };
+    let heading_for = |line: &str| match_heading(line, field_headings, boundary_headings);
     let lines: Vec<&str> = text.split('\n').collect();
     let mut output = Vec::with_capacity(lines.len());
     let mut index = 0usize;
     while index < lines.len() {
-        let Some(heading) = heading_for(lines[index]) else {
-            output.push(lines[index].to_string());
-            index += 1;
-            continue;
-        };
-        let mut end = index + 1;
-        while end < lines.len() && heading_for(lines[end]).is_none() {
-            end += 1;
+        match heading_for(lines[index]) {
+            Some(FieldHeading::Boundary) => {
+                output.push(lines[index].to_string());
+                index += 1;
+            }
+            Some(FieldHeading::Formatted(heading)) => {
+                let mut end = index + 1;
+                while end < lines.len() && heading_for(lines[end]).is_none() {
+                    end += 1;
+                }
+                let mut content = lines[index][heading.len()..].to_string();
+                for line in &lines[index + 1..end] {
+                    content.push('\n');
+                    content.push_str(line);
+                }
+                if let Some(formatted) = format_field(heading, &content) {
+                    let value = match line_cap {
+                        Some(cap) if formatted.chars().count() > cap => {
+                            super::truncate_whole_tokens(&formatted, cap)
+                        }
+                        _ => formatted,
+                    };
+                    output.push(format!("{heading}{value}"));
+                } else {
+                    output.extend(lines[index..end].iter().map(|line| (*line).to_string()));
+                }
+                index = end;
+            }
+            None => {
+                let line = match line_cap {
+                    Some(cap) if lines[index].chars().count() > cap => {
+                        super::truncate_whole_tokens(lines[index], cap)
+                    }
+                    _ => lines[index].to_string(),
+                };
+                output.push(line);
+                index += 1;
+            }
         }
-        let mut content = lines[index][heading.len()..].to_string();
-        for line in &lines[index + 1..end] {
-            content.push('\n');
-            content.push_str(line);
-        }
-        if let Some(formatted) = format_field(heading, &content) {
-            output.push(format!("{heading}{formatted}"));
-        } else {
-            output.extend(lines[index..end].iter().map(|line| (*line).to_string()));
-        }
-        index = end;
     }
     output.join("\n")
 }
 
-fn cap_long_lines(text: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            if line.chars().count() > super::SNIPPET_LIMIT {
-                super::truncate_whole_tokens(line, super::SNIPPET_LIMIT)
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Fail closed after a formatting pass re-created a registered value (for
-/// example by folding white space). Heading lines that are themselves clean
-/// stay so the report keeps its shape; everything else becomes a safe marker.
-fn fail_closed_output(
-    context: &crate::sensitive_data::RedactionContext,
-    formatted: &str,
-    marker: &str,
-) -> String {
-    let headings: Vec<&str> = formatted
-        .lines()
-        .filter(|line| {
-            line.trim_start().starts_with('#')
-                && !crate::sensitive_data::report_still_holds(context, line)
-        })
-        .collect();
-    if headings.is_empty() {
-        marker.to_string()
-    } else {
-        format!("{}\n\n{marker}", headings.join("\n"))
-    }
+fn fill_template(template: &str, marker: &str) -> String {
+    template.replace("{marker}", marker)
 }
 
 fn finish_sink(
     context: Option<&crate::sensitive_data::RedactionContext>,
     formatted: String,
+    fail_closed_template: Option<&'static str>,
 ) -> String {
     match context {
         Some(context) if crate::sensitive_data::report_still_holds(context, &formatted) => {
-            let marker = crate::sensitive_data::safe_masking_marker(context, |marker| {
-                vec![fail_closed_output(context, &formatted, marker)]
-            });
+            let build = |marker: &str| match fail_closed_template {
+                Some(template) => fill_template(template, marker),
+                None => marker.to_string(),
+            };
+            let marker =
+                crate::sensitive_data::safe_masking_marker(context, |marker| vec![build(marker)]);
             match marker {
-                Some(marker) => fail_closed_output(context, &formatted, &marker),
+                Some(marker) => build(&marker),
                 None => String::new(),
             }
         }
@@ -240,24 +257,43 @@ fn finish_sink(
 /// The one final text sink for a rendered output: resolve the scope once,
 /// scrub the whole raw text once with its report catalog, then apply legacy
 /// heuristics. When the scope is known, verify the finished output with the
-/// whitespace-folded last check and fail closed to a safe marker.
+/// whitespace-folded last check and fail closed to a safe marker or a
+/// compile-time template supplied by the caller.
 pub(crate) fn final_sink(
     raw: &str,
     events_path: Option<&std::path::Path>,
     workspace_root: Option<&std::path::Path>,
 ) -> String {
-    final_sink_with_format(raw, events_path, workspace_root, &[], |_, _| None)
+    final_sink_with_format(
+        raw,
+        events_path,
+        workspace_root,
+        &[],
+        &[],
+        None,
+        None,
+        |_, _| None,
+    )
 }
 
 /// The shared final sink for a layout whose fields are delimited by fixed
-/// heading prefixes. Scrubbing happens once on the raw text; the closure
-/// formats the whole field content (possibly multiline) afterwards; the last
-/// check runs on the final formatted output.
+/// heading prefixes. Scrubbing happens once on the raw text; formatted fields
+/// own their whole continuation block, boundary headings are single lines,
+/// and unmatched lines stay independent. The last check runs on the finished
+/// output; on a hit only the caller's constant template (with `{marker}`) or
+/// a fixed safe marker is returned.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the shared sink keeps scope, field layout, cap and fail-closed template explicit"
+)]
 pub(crate) fn final_sink_with_format<F>(
     raw: &str,
     events_path: Option<&std::path::Path>,
     workspace_root: Option<&std::path::Path>,
-    headings: &[&str],
+    field_headings: &[&str],
+    boundary_headings: &[&str],
+    line_cap: Option<usize>,
+    fail_closed_template: Option<&'static str>,
     format_field: F,
 ) -> String
 where
@@ -273,8 +309,14 @@ where
         None => raw.to_string(),
     };
     let heuristics = legacy_heuristics(&scrubbed, &marker);
-    let formatted = cap_long_lines(&format_fields(&heuristics, headings, &format_field));
-    finish_sink(context.as_ref(), formatted)
+    let formatted = format_fields(
+        &heuristics,
+        field_headings,
+        boundary_headings,
+        line_cap,
+        &format_field,
+    );
+    finish_sink(context.as_ref(), formatted, fail_closed_template)
 }
 
 pub(super) fn scrub_for_snippet(body: &str) -> String {

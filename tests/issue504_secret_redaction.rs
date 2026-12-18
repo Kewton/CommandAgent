@@ -1130,23 +1130,11 @@ fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
         ),
         (
             "src/eval_events/render_text.rs",
-            "render_terminal_summary_card",
-        ),
-        (
-            "src/eval_events/render_text.rs",
             "render_terminal_summary_card_for_scope",
         ),
         (
             "src/eval_events/render_text.rs",
-            "render_tui_command_failure_block",
-        ),
-        (
-            "src/eval_events/render_text.rs",
             "render_tui_command_failure_block_for_scope",
-        ),
-        (
-            "src/eval_events/render_text.rs",
-            "render_tui_command_incomplete_notice",
         ),
         (
             "src/eval_events/render_text.rs",
