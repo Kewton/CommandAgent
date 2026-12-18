@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Security: fixed report labels cannot be registered as secrets and a registered value spanning a label and its value is masked in `summary.md`, the Gate 3/Gate 4 transcript, and its display; the remaining limits are documented in `SECURITY.md`. (#1079)
 - Bash path confinement: search-path assignments now have their values checked wherever the assignment word stands, refusing entries that leave the workspace or cannot be proven to stay in it, and auxiliary checks refuse most ways a listed name or `env` can set a search path; workspace-relative entries remain allowed and ordinary commands keep their previous decisions. (#1425)
 
 ## [0.1.18] - 2026-12-17

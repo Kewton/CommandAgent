@@ -281,6 +281,52 @@ pub(crate) fn pinned_indices(messages: &[ConversationMessage]) -> Vec<usize> {
     indices
 }
 
+pub(crate) const PROTECTED_MESSAGE_CAP: usize = 6;
+
+const STAGE_CONTEXT_TOOL: &str = "get_stage_context";
+
+/// Host-generated rejection or failure feedback a tool result can start with.
+/// A reply that begins with one of these is not a successful answer and must
+/// not take a protected slot.
+const HOST_REJECTION_PREFIXES: &[&str] = &[
+    "Tool rejected:",
+    "extension_tool_rejected:",
+    "profile_tool_refused:",
+    "protected_path_mutation_rejected:",
+    "Tool call `",
+    "read-only tools are suspended;",
+];
+
+fn is_successful_tool_reply(message: &ConversationMessage) -> bool {
+    if message.role != "tool" || message.refusal.is_some() {
+        return false;
+    }
+    let text = message.content.trim_start();
+    !HOST_REJECTION_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
+fn is_stage_context_reply(message: &ConversationMessage) -> bool {
+    message.name.as_deref() == Some(STAGE_CONTEXT_TOOL) && is_successful_tool_reply(message)
+}
+
+fn is_commit_reply(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content.trim())
+        .ok()
+        .and_then(|value| value.get("committed").and_then(serde_json::Value::as_bool))
+        == Some(true)
+}
+
+fn is_submit_reply(message: &ConversationMessage) -> bool {
+    message
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with("submit_"))
+        && is_successful_tool_reply(message)
+        && is_commit_reply(&message.content)
+}
+
 pub(crate) fn protected_indices(messages: &[ConversationMessage]) -> Vec<usize> {
     let mut indices = Vec::new();
     if messages
@@ -292,12 +338,25 @@ pub(crate) fn protected_indices(messages: &[ConversationMessage]) -> Vec<usize> 
     if let Some(index) = messages.iter().rposition(|message| message.role == "user") {
         indices.push(index);
     }
+    // Issue #1403: the newest stage context reply and the newest submit_*
+    // commit reply share the existing cap, so they are placed before the
+    // evidence window takes its remaining slots.
+    if let Some(index) = messages.iter().rposition(is_stage_context_reply)
+        && !indices.contains(&index)
+    {
+        indices.push(index);
+    }
+    if let Some(index) = messages.iter().rposition(is_submit_reply)
+        && !indices.contains(&index)
+    {
+        indices.push(index);
+    }
     for (index, message) in messages.iter().enumerate().rev() {
-        if is_evidence_message(message) {
+        if indices.len() >= PROTECTED_MESSAGE_CAP {
+            break;
+        }
+        if !indices.contains(&index) && is_evidence_message(message) {
             indices.push(index);
-            if indices.len() >= 6 {
-                break;
-            }
         }
     }
     indices.sort_unstable();
@@ -388,6 +447,270 @@ mod tests {
                 .iter()
                 .any(|message| message.name.as_deref() == Some("Edit")
                     && message.content.contains("edit_anchor_not_found"))
+        );
+    }
+
+    /// Issue #1403: only the newest stage context reply is protected; an older
+    /// copy is not.
+    #[test]
+    fn protected_set_keeps_only_the_newest_stage_context_reply() {
+        let messages = vec![
+            ConversationMessage::system("system"),
+            ConversationMessage::tool_result("get_stage_context", None::<String>, "older"),
+            ConversationMessage::tool_result("get_stage_context", None::<String>, "newest"),
+            ConversationMessage::user("latest user"),
+        ];
+        let protected = protected_indices(&messages);
+        assert!(protected.contains(&2), "the newest reply is kept");
+        assert!(
+            !protected.contains(&1),
+            "the older reply is not protected: {protected:?}"
+        );
+    }
+
+    /// Issue #1403: only the newest submit_* commit reply is protected; an older
+    /// copy is not.
+    #[test]
+    fn protected_set_keeps_only_the_newest_submit_reply() {
+        let messages = vec![
+            ConversationMessage::system("system"),
+            ConversationMessage::tool_result(
+                "submit_artifact",
+                None::<String>,
+                json!({"committed": true, "path": "out/older.json"}).to_string(),
+            ),
+            ConversationMessage::tool_result(
+                "submit_artifact",
+                None::<String>,
+                json!({"committed": true, "path": "out/newest.json"}).to_string(),
+            ),
+            ConversationMessage::user("latest user"),
+        ];
+        let protected = protected_indices(&messages);
+        assert!(protected.contains(&2), "the newest submit reply is kept");
+        assert!(
+            !protected.contains(&1),
+            "the older submit reply is not protected: {protected:?}"
+        );
+    }
+
+    /// Issue #1403: a rejected or failed stage context reply is not a protected
+    /// slot; the last successful reply stays protected even when a rejection
+    /// follows it.
+    #[test]
+    fn protected_set_keeps_the_valid_stage_context_reply_after_a_rejection() {
+        let mut messages = vec![
+            ConversationMessage::system("system"),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                None::<String>,
+                "the adopted stage context",
+            ),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                None::<String>,
+                "Tool rejected: no stage context",
+            ),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                None::<String>,
+                "extension_tool_rejected: `get_stage_context`: schema_violation",
+            ),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                None::<String>,
+                "Tool call `get_stage_context` was rejected: bad arguments",
+            ),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                None::<String>,
+                "Tool call `get_stage_context` failed: missing",
+            ),
+        ];
+        messages.push(ConversationMessage::tool_refusal(
+            "get_stage_context",
+            None::<String>,
+            "a typed refusal",
+            crate::state::RefusalDiagnostic::new("stage", Vec::new()),
+        ));
+        messages.push(ConversationMessage::user("latest user"));
+        let protected = protected_indices(&messages);
+        assert!(protected.contains(&1), "the valid reply stays protected");
+        for rejected in 2..=6 {
+            assert!(
+                !protected.contains(&rejected),
+                "the rejection at {rejected} is not protected: {protected:?}"
+            );
+        }
+    }
+
+    /// Issue #1403: a submit_* reply is protected only when it is a commit
+    /// (`"committed": true`); rejections, uncommitted replies, non-JSON replies,
+    /// and typed refusals take no slot, and the valid commit stays protected.
+    #[test]
+    fn protected_set_keeps_the_valid_submit_commit_after_rejections() {
+        let mut messages = vec![
+            ConversationMessage::system("system"),
+            ConversationMessage::tool_result(
+                "submit_artifact",
+                None::<String>,
+                r#"{"committed": true, "path": "out/new.json"}"#,
+            ),
+            ConversationMessage::tool_result(
+                "submit_artifact",
+                None::<String>,
+                "extension_tool_rejected: `submit_artifact`: schema_violation",
+            ),
+            ConversationMessage::tool_result(
+                "submit_artifact",
+                None::<String>,
+                json!({"committed": false, "path": "out/new.json"}).to_string(),
+            ),
+            ConversationMessage::tool_result("submit_artifact", None::<String>, "committed"),
+            ConversationMessage::tool_result(
+                "submit_artifact",
+                None::<String>,
+                "Tool rejected: commit refused",
+            ),
+        ];
+        messages.push(ConversationMessage::tool_refusal(
+            "submit_artifact",
+            None::<String>,
+            json!({"committed": true, "path": "out/refused.json"}).to_string(),
+            crate::state::RefusalDiagnostic::new("stage", Vec::new()),
+        ));
+        messages.push(ConversationMessage::user("latest user"));
+        let protected = protected_indices(&messages);
+        assert!(protected.contains(&1), "the valid commit stays protected");
+        for rejected in 2..=6 {
+            assert!(
+                !protected.contains(&rejected),
+                "the non-commit at {rejected} is not protected: {protected:?}"
+            );
+        }
+    }
+
+    /// Issue #1403: the newest stage context and submit replies share the
+    /// existing cap of 6, so the whole protected set stays at or below 6.
+    #[test]
+    fn protected_set_stays_within_the_existing_cap() {
+        let mut messages = vec![ConversationMessage::system("system")];
+        for _ in 0..8 {
+            messages.push(ConversationMessage::tool_result(
+                "Read",
+                None::<String>,
+                "evidence",
+            ));
+        }
+        messages.push(ConversationMessage::tool_result(
+            "get_stage_context",
+            None::<String>,
+            "ctx",
+        ));
+        messages.push(ConversationMessage::tool_result(
+            "submit_artifact",
+            None::<String>,
+            json!({"committed": true, "path": "out/x.json"}).to_string(),
+        ));
+        messages.push(ConversationMessage::user("latest user"));
+        let protected = protected_indices(&messages);
+        assert!(
+            protected.len() <= PROTECTED_MESSAGE_CAP,
+            "the cap is respected: {protected:?}"
+        );
+        assert_eq!(protected.len(), PROTECTED_MESSAGE_CAP);
+        assert!(protected.contains(&9), "the newest stage context stays");
+        assert!(protected.contains(&10), "the newest submit reply stays");
+        assert!(protected.contains(&0) && protected.contains(&11));
+        assert!(
+            !protected.contains(&1),
+            "the oldest evidence yields its slot to the stage replies"
+        );
+    }
+
+    /// Issue #1403: a compaction spares the newest stage context reply while it
+    /// removes older history, including the older copy.
+    #[test]
+    fn compaction_keeps_the_newest_stage_context_reply_and_removes_the_older_copy() {
+        let call = |id: &str, name: &str| {
+            ConversationMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: json!({}),
+                }],
+            )
+        };
+        let mut messages = vec![
+            ConversationMessage::system("system"),
+            call("ctx-old", "get_stage_context"),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                Some("ctx-old"),
+                "OLD_STAGE_CONTEXT",
+            ),
+            call("ctx-new", "get_stage_context"),
+            ConversationMessage::tool_result(
+                "get_stage_context",
+                Some("ctx-new"),
+                "NEW_STAGE_CONTEXT",
+            ),
+            call("fill", "Write"),
+            ConversationMessage::tool_result("Write", Some("fill"), "F".repeat(500)),
+            ConversationMessage::user("latest user"),
+        ];
+        compact_if_needed(&mut messages, 100);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content == "NEW_STAGE_CONTEXT"),
+            "the newest stage context reply is kept: {messages:#?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content == "OLD_STAGE_CONTEXT"),
+            "the older reply is removed: {messages:#?}"
+        );
+    }
+
+    /// Issue #1403: a compaction also spares the newest submit_* commit reply
+    /// and removes an older commit copy.
+    #[test]
+    fn compaction_keeps_the_newest_submit_commit_and_removes_the_older_copy() {
+        let call = |id: &str| {
+            ConversationMessage::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.to_string(),
+                    name: "submit_artifact".to_string(),
+                    arguments: json!({}),
+                }],
+            )
+        };
+        let older = json!({"committed": true, "path": "out/old.json"}).to_string();
+        let newest = json!({"committed": true, "path": "out/new.json"}).to_string();
+        let mut messages = vec![
+            ConversationMessage::system("system"),
+            call("submit-old"),
+            ConversationMessage::tool_result("submit_artifact", Some("submit-old"), older),
+            call("submit-new"),
+            ConversationMessage::tool_result("submit_artifact", Some("submit-new"), newest.clone()),
+            call("fill"),
+            ConversationMessage::tool_result("submit_artifact", Some("fill"), "F".repeat(500)),
+            ConversationMessage::user("latest user"),
+        ];
+        compact_if_needed(&mut messages, 130);
+        assert!(
+            messages.iter().any(|message| message.content == newest),
+            "the newest submit commit is kept: {messages:#?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.content.contains("out/old.json")),
+            "the older submit commit is removed: {messages:#?}"
         );
     }
 

@@ -13,6 +13,10 @@ mod completion_render;
 pub(crate) mod event_reader;
 pub mod failure_explanation;
 mod human_summary;
+mod report_mask;
+use report_mask::scrub_for_snippet;
+pub(crate) use report_mask::{ReportScope, masked_report_pieces};
+pub use report_mask::{masked_gate_display, masked_gate_transcript};
 pub(crate) mod provider_turn;
 mod recovery_resolution;
 pub(crate) mod summary_language;
@@ -116,7 +120,9 @@ fn append_stop_reason_section(lines: &mut Vec<String>, label: &str, values: &[St
 }
 
 fn redact_stop_reason_detail(value: &str) -> String {
-    redact_home_paths(&redact_secret_like(value)).replace(['\n', '\r'], " ")
+    // Issue #1079: mask with the catalog before the heuristics rewrite a value.
+    let value = scrub_for_snippet(value);
+    redact_home_paths(&redact_secret_like(&value)).replace(['\n', '\r'], " ")
 }
 
 pub fn path_from_env() -> Option<PathBuf> {
@@ -197,7 +203,9 @@ pub fn write_run_summary(path: Option<&Path>, text: &str) {
         return;
     };
     let summary = parent.join("summary.md");
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(Some(path)));
     let content = human_summary::render(path, &summary_body(path, text));
+    let content = human_summary::final_net(path, content);
     if let Err(err) = std::fs::create_dir_all(parent) {
         eprintln!("warning: failed to create run summary directory: {err}");
         return;
@@ -215,6 +223,7 @@ pub fn append_run_summary(path: Option<&Path>, text: &str) {
         return;
     };
     let summary = parent.join("summary.md");
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(Some(path)));
     let content = summary_body(path, text);
     if let Err(err) = std::fs::create_dir_all(parent) {
         eprintln!("warning: failed to create run summary directory: {err}");
@@ -236,6 +245,7 @@ pub fn append_run_summary(path: Option<&Path>, text: &str) {
     // The decision reads this same joined, capped body, so it cannot disagree
     // with what is displayed.
     let rendered = human_summary::render(path, &combined);
+    let rendered = human_summary::final_net(path, rendered);
     if let Err(err) = std::fs::write(summary, format!("{rendered}\n")) {
         eprintln!("warning: failed to append run summary: {err}");
     }
@@ -1187,6 +1197,8 @@ pub fn append_completion_summary(
     failure_kind: &str,
     projection: &CompletionProjection,
 ) {
+    // Issue #1079: the report catalog of `path` masks before any cut.
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(path));
     append_run_summary(
         path,
         &render_completion_summary(
@@ -1210,6 +1222,7 @@ pub fn write_tui_command_completion_summary(
 ) {
     let events = read_event_values(path);
     let previous_summary = read_run_summary(path).unwrap_or_default();
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(path));
     write_run_summary(
         path,
         &render_tui_command_completion_summary(
@@ -2624,6 +2637,10 @@ fn render_completion_summary(
     failure_kind: &str,
     projection: &CompletionProjection,
 ) -> String {
+    let _scope = ReportScope::enter_if_absent(|| {
+        crate::sensitive_data::current()
+            .map(|context| crate::sensitive_data::report_context(&context))
+    });
     completion_render::render(
         lifecycle_stage,
         action,
@@ -2790,7 +2807,7 @@ pub fn argument_shape(arguments: &Value) -> Value {
 pub fn body_snippet(body: &str) -> String {
     // Scrub the complete value first: newline flattening and whitespace
     // normalization must not be able to hide a registered value's fragments.
-    let scrubbed = crate::sensitive_data::scrub_active(body);
+    let scrubbed = scrub_for_snippet(body);
     let mut clean = scrubbed.replace('\n', " ");
     clean = clean.replace('\r', " ");
     clean = redact_secret_like(&clean);
@@ -2817,7 +2834,7 @@ pub(crate) fn body_tail_snippet(body: &str) -> String {
 }
 
 pub fn body_snippet_whole_tokens(body: &str) -> String {
-    let scrubbed = crate::sensitive_data::scrub_active(body);
+    let scrubbed = scrub_for_snippet(body);
     let mut clean = scrubbed.replace('\n', " ");
     clean = clean.replace('\r', " ");
     clean = redact_secret_like(&clean);
@@ -2907,7 +2924,7 @@ fn masked_summary_body(events_path: &Path, body: &str) -> String {
 /// Scrub summary body text with the scope registered for the events path,
 /// falling back to the thread-local scope.
 fn scrub_summary_body(events_path: &Path, body: &str) -> String {
-    match crate::sensitive_data::active_for(Some(events_path)) {
+    match crate::sensitive_data::report_context_for(Some(events_path)) {
         Some(context) => context.scrub_text(body),
         None => body.to_string(),
     }

@@ -125,7 +125,7 @@ pub(crate) fn project(
     // renderer compares some of them, and the language translates them); any
     // other value is one free-text value, masked as a whole so a multi-line
     // value still matches.
-    let context = crate::sensitive_data::active_for(events_path);
+    let context = crate::sensitive_data::report_context_for(events_path);
     let assurance = mask_projected(context.as_ref(), assurance, CLOSED_ASSURANCE);
     let gate = mask_projected(context.as_ref(), gate, CLOSED_GATE);
     let stop_reason = mask_projected(context.as_ref(), stop_reason, CLOSED_STOP_REASON);
