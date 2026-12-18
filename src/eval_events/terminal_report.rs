@@ -666,7 +666,7 @@ mod tests {
             .join(".commandagent/runs/heading-run/events.jsonl");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut catalog = crate::sensitive_data::SecretCatalog::new();
-        catalog.register("Machine details");
+        catalog.register_unfiltered_for_test("Machine details");
         crate::sensitive_data::install_scope(catalog, Some(root.path()), Some(&path));
 
         crate::eval_events::write_run_summary(
@@ -811,6 +811,12 @@ mod tests {
             std::fs::write(&path, format!("{event}\n")).unwrap();
             let mut catalog = crate::sensitive_data::SecretCatalog::new();
             for value in &registered {
+                if matches!(case, Case::FixedLabel) {
+                    // Issue #1079: the product refuses fixed labels at the
+                    // normal entry points, so force this fixture value in.
+                    catalog.register_unfiltered_for_test(value);
+                    continue;
+                }
                 // The closed acceptance word and other fixed identifiers are
                 // refused here (r8); the other shapes register normally.
                 let _ = catalog.register_credential("SYNTHETIC_VALUE", value);
