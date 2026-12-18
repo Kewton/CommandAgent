@@ -34,8 +34,8 @@ adoption when any of those inputs changes.
 | Ollama | `ollama` | none for a local server | [Ollama quickstart](https://docs.ollama.com/quickstart) | `--ollama-host`, default `http://localhost:11434`; `/api/chat` is appended | `--provider ollama --model <model-id>` |
 | LM Studio | `lm-studio` | none by default; `LM_STUDIO_API_TOKEN` when server authentication is enabled | [LM Studio local server](https://lmstudio.ai/docs/developer/core/server) | `--lm-studio-host`, default `http://localhost:1234`; OpenAI-compatible `/v1` routes are appended | `--provider lm-studio --model <model-id>` |
 | Generic OpenAI-compatible | `openai-compatible` | none by default; the process variable named by `--api-key-env` when authentication is enabled | server or gateway documentation | explicit `--base-url`; an optional trailing `/v1` is normalized | `--provider openai-compatible --base-url <url> --model <model-id>` |
-| OpenAI | `openai` | `OPENAI_API_KEY` | [Create an OpenAI API key](https://platform.openai.com/api-keys) | fixed `https://api.openai.com`; explicit `--api chat-completions` (default) or `--api responses` | process environment only |
-| Gemini | `gemini` | `GEMINI_API_KEY` | [Create a Gemini API key in Google AI Studio](https://aistudio.google.com/app/apikey) | fixed Google Generative Language endpoints | process environment or workspace `.env` |
+| OpenAI | `openai` | `OPENAI_API_KEY` | [Create an OpenAI API key](https://platform.openai.com/api-keys) | fixed `https://api.openai.com`; explicit `--api chat-completions` (default) or `--api responses` | user credentials store or process environment |
+| Gemini | `gemini` | `GEMINI_API_KEY` | [Create a Gemini API key in Google AI Studio](https://aistudio.google.com/app/apikey) | fixed Google Generative Language endpoints | user credentials store, process environment, or deprecated workspace `.env` |
 
 CommandAgent does not accept `GOOGLE_API_KEY` as a substitute for
 `GEMINI_API_KEY`, even though some Google client libraries do. When planner and
@@ -44,19 +44,55 @@ explicit planner model.
 
 ## Configure credentials
 
-`OPENAI_API_KEY` is read only from the process environment. It is intentionally
-rejected from command arguments, presets, suite definitions, and workspace
-`.env` files. `GEMINI_API_KEY` first checks the process environment and then
-falls back to `<workspace>/.env`, where the workspace is the canonical `--cwd`
-or current directory.
+`OPENAI_API_KEY`, `GEMINI_API_KEY`, `LM_STUDIO_API_TOKEN`, and the variable named
+by `--api-key-env` or preset `api_key_env` resolve in this order: the process
+environment, then the user-wide credentials store at
+`~/.commandagent/credentials.env`, then (for Gemini only, temporarily) the
+workspace `.env` fallback. A process environment value always overrides the
+store. CommandAgent never accepts a key value in command arguments or presets.
 
-`LM_STUDIO_API_TOKEN` is optional and read only from the process environment.
-Leave it unset for the default unauthenticated local server. Set it only when
-LM Studio's Require Authentication setting is enabled.
+`LM_STUDIO_API_TOKEN` is optional and read from the same sources. Leave it
+unset for the default unauthenticated local server. Set it only when LM
+Studio's Require Authentication setting is enabled. The GUI server's LM Studio
+model discovery reads the process environment only; a token that exists only in
+`~/.commandagent/credentials.env` is not used for that discovery.
 
 The generic provider never accepts a key value in arguments or presets.
 `--api-key-env <NAME>` or preset `api_key_env = "NAME"` names an optional
-process-environment variable; omit it for an unauthenticated server.
+credential variable; omit it for an unauthenticated server.
+
+### User-wide credentials store
+
+The opt-in store is `~/.commandagent/credentials.env`. If the file does not
+exist, CommandAgent falls back cleanly to the process environment. Write one
+`KEY=VALUE` line per file line (blank lines and `#` comments are ignored;
+whitespace is trimmed and one pair of surrounding quotes is stripped). Do not
+add the shell-only `export` prefix; values are not expanded as shell
+expressions.
+
+On Unix, the store must be a regular file owned by the current user with mode
+`0600` inside a real `~/.commandagent` directory owned by the current user with
+mode `0700`. CommandAgent refuses a symlink, non-regular file, hard link,
+group/world-accessible file (`mode & 0o077 != 0`), or group/world-writable
+parent directory, and reports the refusal in `commandagent --doctor`
+(`credentials.store`, `✗`). If `~/.commandagent` is a symlink or not a
+directory, the store is ignored without reading it, normal runs use only the
+process environment, and `--doctor` reports a warning.
+
+Credential values in the store are protected by four layers: the OS read
+sandbox denies `.commandagent/credentials.env` (macOS Seatbelt and Linux
+Landlock), the tool path guard blocks direct Read/Write/Edit/Glob/Grep/Bash
+references, startup secret scrubbing registers every non-empty value including
+custom `api_key_env` values so logs, Gate 1 cards, and Acceptance Sheets redact
+them, and the permission/owner/symlink checks enforce the store's hygiene.
+
+CommandAgent reads the store once at process start. Restart CommandAgent,
+including the REPL and the GUI server, after editing the file. A key added
+while the GUI server is running is read by delegated CLI children at their own
+start, but the GUI server's projection catalog does not know the new value
+until the server restarts. If the store or the combined secret catalog exceeds
+its bounds, the CLI refuses to start, the GUI withholds projected content, and
+`--doctor` reports a failure.
 
 ### Shell environment
 
@@ -74,20 +110,21 @@ Do not run `echo $OPENAI_API_KEY`, `env`, `printenv`, or shell tracing to verify
 the value on a shared screen or in captured logs. After startup, use `/status`
 to confirm the effective provider and model settings; it does not print the key.
 
-### Workspace `.env`
+### Workspace `.env` (deprecated fallback)
 
-For Gemini only, you can instead create `.env` at the active workspace root:
+For Gemini only, the `<workspace>/.env` fallback remains temporarily, where the
+workspace is the canonical `--cwd` or current directory:
 
 ```dotenv
 GEMINI_API_KEY=<secret>
 ```
 
-The small parser accepts one `KEY=value` per line, ignores blank lines and lines
-starting with `#`, trims whitespace, and strips one pair of surrounding single
-or double quotes. Do not add the shell-only `export` prefix. Values are not
-expanded as shell expressions.
-
-Restrict the file to its owner on Unix-like systems:
+This fallback is deprecated; prefer `~/.commandagent/credentials.env` or the
+process environment. When a selected executor, planner, or classifier uses
+Gemini and its key comes from workspace `.env`, `--doctor` reports the
+deprecation in its Gemini key check and the interactive REPL prints a one-time
+notice to stderr. It is not emitted as an extra line on non-interactive stdout
+or `--summary-json`. Restrict the file to its owner on Unix-like systems:
 
 ```bash
 chmod 600 .env
@@ -463,15 +500,21 @@ security consequences; follow the official
 
 ## Secret-handling checklist
 
-- Store the OpenAI key only in the launching process environment. Gemini may
-  also use workspace `.env`. Never put a cloud key in `config.toml`, a preset,
-  a suite, a goal, or a command argument.
-- Store an LM Studio token only in the launching process environment when
-  server authentication is enabled; it is unnecessary for the default server.
-- Set `.env` permissions to `600` where Unix permissions are available.
+- Store cloud keys and tokens in `~/.commandagent/credentials.env` (mode `600`,
+  directory `700`) or only in the launching process environment. Gemini may
+  temporarily also use workspace `.env`. Never put a cloud key in
+  `config.toml`, a preset, a suite, a goal, or a command argument.
+- Store an LM Studio token only in the same credential sources when server
+  authentication is enabled; it is unnecessary for the default server.
+- Enforce owner-only permissions (`600`) on the credentials store and any
+  temporary workspace `.env` where Unix permissions are available, and avoid
+  symlinks for the store.
+- Restart CommandAgent, including the REPL and GUI server, after editing
+  `~/.commandagent/credentials.env`.
 - Do not display a key value on screen, include it in screenshots, paste it into
   issues, or capture it in terminal transcripts.
-- Keep `.env` out of version control and review staged files before committing.
+- Keep credential files out of version control and review staged files before
+  committing.
 - Use separate, least-privilege keys where the provider supports them, and
   rotate a key immediately after suspected exposure.
 - Treat the Ollama host as a service endpoint. Do not expose an unauthenticated

@@ -191,6 +191,47 @@ manifest_value() {
     printf '%s\n' "$line" | sed -E 's/^[^"]*"([^"]+)".*$/\1/'
 }
 
+credentials_store_file() {
+    if [[ -z "${HOME:-}" || "$HOME" != /* ]]; then
+        return 1
+    fi
+    printf '%s\n' "$HOME/.commandagent/credentials.env"
+}
+
+credentials_env_readable() {
+    local file=""
+    local directory=""
+    file="$(credentials_store_file)" || return 1
+    directory="${file%/*}"
+    [[ -d "$directory" && ! -L "$directory" && -O "$directory" ]] || return 1
+    [[ -f "$file" && ! -L "$file" && -O "$file" ]] || return 1
+}
+
+credentials_env_configured() {
+    local key=$1
+    local file=""
+    credentials_env_readable || return 1
+    file="$(credentials_store_file)" || return 1
+    grep -q -E "^[[:space:]]*${key}=" "$file"
+}
+
+private_mode() {
+    local path=$1
+    local mode=""
+    mode="$(stat -c '%a' -- "$path" 2>/dev/null || stat -f '%Lp' -- "$path")" || return 1
+    printf '%s\n' "$mode"
+}
+
+mode_is_group_or_world_writable() {
+    local mode=$1
+    (( (8#$mode & 8#022) != 0 ))
+}
+
+mode_has_broad_permissions() {
+    local mode=$1
+    (( (8#$mode & 8#077) != 0 ))
+}
+
 key_is_configured() {
     local key=$1
     case "$key" in
@@ -201,7 +242,15 @@ key_is_configured() {
             [[ -n "${OPENAI_API_KEY:-}" ]] && return 0
             ;;
     esac
-    [[ -f "$repo_root/.env" ]] && grep -q -E "^[[:space:]]*${key}=" "$repo_root/.env"
+    credentials_env_configured "$key" && return 0
+    case "$key" in
+        GEMINI_API_KEY)
+            [[ -f "$repo_root/.env" ]] && grep -q -E "^[[:space:]]*${key}=" "$repo_root/.env"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 check_prerequisites() {
@@ -521,15 +570,18 @@ setup_shell_completion() {
 append_api_key() {
     local key=$1
     local provider=$2
-    local env_file="$repo_root/.env"
+    local store_dir=""
+    local store_file=""
+    local temp_file=""
     local secret_value=""
-    local created=false
+    local mode=""
+    local grep_status=0
 
     if key_is_configured "$key"; then
         printf 'skipped: %s is already configured; its value was not read or changed\n' "$key"
         return 2
     fi
-    if ! confirm "Configure $provider with $key in .env?"; then
+    if ! confirm "Configure $provider with $key in ~/.commandagent/credentials.env?"; then
         return 2
     fi
 
@@ -539,45 +591,101 @@ append_api_key() {
     fi
     printf '\n'
     if [[ -z "$secret_value" ]]; then
-        printf 'warning: %s was left empty; set it manually in .env or the process environment\n' "$key" >&2
+        printf 'warning: %s was left empty; set it manually in ~/.commandagent/credentials.env or the process environment\n' "$key" >&2
         unset secret_value
+        return 3
+    fi
+    if [[ "$secret_value" == *$'\n'* || "$secret_value" == *$'\r'* ]]; then
+        unset secret_value
+        printf 'warning: %s was not written because the value contains a line break\n' "$key" >&2
+        return 3
+    fi
+    if [[ -z "${HOME:-}" || "$HOME" != /* ]]; then
+        unset secret_value
+        fail "HOME must be set to an absolute path to configure ~/.commandagent/credentials.env"
+    fi
+    store_dir="$HOME/.commandagent"
+    store_file="$store_dir/credentials.env"
+
+    if [[ -L "$store_dir" || ( -e "$store_dir" && ! -d "$store_dir" ) ]]; then
+        unset secret_value
+        printf 'warning: %s is a symlink or not a directory; set %s in the process environment manually\n' "$store_dir" "$key" >&2
+        return 3
+    fi
+    if [[ ! -d "$store_dir" ]]; then
+        if ! (umask 077 && mkdir -p -- "$store_dir"); then
+            unset secret_value
+            printf 'warning: could not create %s; set %s in the process environment manually\n' "$store_dir" "$key" >&2
+            return 3
+        fi
+    fi
+    if [[ ! -O "$store_dir" ]]; then
+        unset secret_value
+        printf 'warning: %s is not owned by the current user; set %s in the process environment manually\n' "$store_dir" "$key" >&2
+        return 3
+    fi
+    if ! mode="$(private_mode "$store_dir")"; then
+        unset secret_value
+        printf 'warning: could not inspect %s; set %s in the process environment manually\n' "$store_dir" "$key" >&2
+        return 3
+    fi
+    if mode_is_group_or_world_writable "$mode"; then
+        unset secret_value
+        printf 'warning: %s is writable by group or others; fix its permissions before storing %s\n' "$store_dir" "$key" >&2
         return 3
     fi
 
-    if [[ -L "$env_file" ]]; then
-        printf 'warning: .env is a symbolic link; set %s manually rather than following the link\n' "$key" >&2
-        unset secret_value
-        return 3
-    fi
-    if [[ ! -e "$env_file" ]]; then
-        if ! (umask 177 && : >"$env_file"); then
+    if [[ -e "$store_file" || -L "$store_file" ]]; then
+        if [[ -L "$store_file" || ! -f "$store_file" ]]; then
             unset secret_value
-            printf 'warning: .env creation failed; set %s in the process environment manually\n' "$key" >&2
+            printf 'warning: %s is a symlink or not a regular file; set %s in the process environment manually\n' "$store_file" "$key" >&2
             return 3
         fi
-        created=true
-    elif [[ ! -f "$env_file" ]]; then
-        unset secret_value
-        printf 'warning: .env is not a regular file; set %s in the process environment manually\n' "$key" >&2
-        return 3
+        if [[ ! -O "$store_file" ]]; then
+            unset secret_value
+            printf 'warning: %s is not owned by the current user; set %s in the process environment manually\n' "$store_file" "$key" >&2
+            return 3
+        fi
+        if ! mode="$(private_mode "$store_file")"; then
+            unset secret_value
+            printf 'warning: could not inspect %s; set %s in the process environment manually\n' "$store_file" "$key" >&2
+            return 3
+        fi
+        if mode_has_broad_permissions "$mode"; then
+            unset secret_value
+            printf 'warning: %s is readable or writable by group or others; fix its permissions before storing %s\n' "$store_file" "$key" >&2
+            return 3
+        fi
     fi
 
-    if [[ -s "$env_file" ]]; then
-        if ! printf '\n%s=%s\n' "$key" "$secret_value" >>"$env_file"; then
+    if ! temp_file="$(umask 077 && mktemp "$store_dir/credentials.env.tmp.XXXXXX")"; then
+        unset secret_value
+        printf 'warning: could not create a temporary credentials file; set %s in the process environment manually\n' "$key" >&2
+        return 3
+    fi
+    if [[ -f "$store_file" ]]; then
+        grep_status=0
+        grep -v -E "^[[:space:]]*${key}=" "$store_file" >"$temp_file" || grep_status=$?
+        if (( grep_status > 1 )); then
+            rm -f -- "$temp_file"
             unset secret_value
-            printf 'warning: writing %s failed; set it in .env or the process environment manually\n' "$key" >&2
+            printf 'warning: could not read %s; set %s in the process environment manually\n' "$store_file" "$key" >&2
             return 3
         fi
-    elif ! printf '%s=%s\n' "$key" "$secret_value" >>"$env_file"; then
+    fi
+    if ! printf '%s=%s\n' "$key" "$secret_value" >>"$temp_file"; then
+        rm -f -- "$temp_file"
         unset secret_value
-        printf 'warning: writing %s failed; set it in .env or the process environment manually\n' "$key" >&2
+        printf 'warning: writing %s failed; set it in the process environment manually\n' "$key" >&2
         return 3
     fi
     unset secret_value
-    if [[ "$created" == true ]]; then
-        chmod 600 "$env_file"
+    if ! chmod 600 "$temp_file" || ! mv -- "$temp_file" "$store_file"; then
+        rm -f -- "$temp_file"
+        printf 'warning: could not install %s; set %s in the process environment manually\n' "$store_file" "$key" >&2
+        return 3
     fi
-    printf 'ok: added %s to .env without changing existing entries\n' "$key"
+    printf 'ok: added %s to ~/.commandagent/credentials.env without changing other entries\n' "$key"
     return 0
 }
 

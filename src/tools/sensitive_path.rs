@@ -146,6 +146,9 @@ fn contains_sequence(haystack: &[String], needle: &[&str]) -> bool {
 
 fn path_rule(components: &[String]) -> Option<&'static str> {
     let (last, parents) = components.split_last()?;
+    if contains_sequence(components, &[".commandagent", "credentials.env"]) {
+        return Some("commandagent_credentials");
+    }
     if contains_sequence(components, &[".aws", "credentials"]) {
         return Some("aws_credentials");
     }
@@ -383,6 +386,7 @@ pub fn find_exclusion_expression() -> String {
         "-iname '*.private.pem'".to_string(),
         "-iname '*.p12'".to_string(),
         "-iname '*.pfx'".to_string(),
+        "-ipath '*/.commandagent/credentials.env'".to_string(),
         "-ipath '*/.aws/credentials'".to_string(),
         "-ipath '*/.cargo/credentials.toml'".to_string(),
         "-ipath '*/.cargo/credentials'".to_string(),
@@ -706,6 +710,79 @@ mod tests {
         assert_eq!(
             classify_workspace_path(&root, &root.join("link.txt")),
             PathVerdict::Inside
+        );
+    }
+
+    #[test]
+    fn commandagent_credentials_store_is_denied_case_insensitively() {
+        for path in [
+            ".commandagent/credentials.env",
+            ".CommandAgent/Credentials.Env",
+            "home/.COMMANDAGENT/CREDENTIALS.ENV",
+        ] {
+            assert_eq!(
+                relative_path_rule(Path::new(path)),
+                Some("commandagent_credentials"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            relative_path_rule(Path::new(".commandagent/config.toml")),
+            None
+        );
+        assert_eq!(
+            relative_path_rule(Path::new(".commandagent/other.env")),
+            None
+        );
+
+        for command in [
+            "cat ~/.commandagent/credentials.env",
+            "cat /home/alice/.CommandAgent/Credentials.Env",
+            "cat .commandagent/credentials.env",
+        ] {
+            assert!(
+                command_references_secret(command).is_some(),
+                "{command} must be refused"
+            );
+        }
+        assert!(command_references_secret("cat .commandagent/config.toml").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let credential = root.join(".commandagent/credentials.env");
+        std::fs::create_dir_all(credential.parent().unwrap()).unwrap();
+        std::fs::write(&credential, "CANARY\n").unwrap();
+        for name in ["Read", "Write", "Edit"] {
+            assert!(
+                argument_reference_rejection(
+                    name,
+                    &serde_json::json!({ "path": credential.to_string_lossy() }),
+                    &root,
+                )
+                .is_some(),
+                "{name} must be refused"
+            );
+        }
+        assert!(
+            argument_reference_rejection(
+                "Bash",
+                &serde_json::json!({ "command": "cat .commandagent/credentials.env" }),
+                &root,
+            )
+            .is_some()
+        );
+        assert!(
+            argument_reference_rejection(
+                "Glob",
+                &serde_json::json!({ "pattern": "**/.commandagent/credentials.env" }),
+                &root,
+            )
+            .is_some()
+        );
+        let exclusions = find_exclusion_expression();
+        assert!(
+            exclusions.contains("-ipath '*/.commandagent/credentials.env'"),
+            "{exclusions}"
         );
     }
 }

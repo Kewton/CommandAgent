@@ -42,6 +42,8 @@ const GH_CANARY: &str = "HOME_GH_CANARY_657";
 const WS_CANARY: &str = "WORKSPACE_SECRET_CANARY_657";
 /// The content of a readable dotenv template.
 const TEMPLATE_OK: &str = "TEMPLATE_OK_657";
+/// The fake user-wide credentials store canary (Issue #1358).
+const CREDENTIALS_STORE_CANARY: &str = "CREDENTIALS_STORE_CANARY_1358";
 /// The nested-sandbox reason used to simulate an unavailable backend.
 const NESTED: &str = "sandbox-exec probe exited with exit status: 71";
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -523,6 +525,49 @@ fn applied_launch_point_denies_an_indirect_read() {
         outcome.summary
     );
 
+    os_sandbox::reset_for_test();
+}
+
+/// The user-wide credentials store at `~/.commandagent/credentials.env` is
+/// denied by both read layers (plain and mixed-case names), while
+/// `~/.commandagent/config.toml` stays readable.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn applied_credentials_store_is_denied_case_insensitively() {
+    let _guard = sandbox_lock();
+    if !read_layer_ready() {
+        return;
+    }
+    let fixture = fixture();
+    let store_dir = fixture.home.join(".commandagent");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = store_dir.join("credentials.env");
+    std::fs::write(&store, format!("{CREDENTIALS_STORE_CANARY}\n")).unwrap();
+    std::fs::write(store_dir.join("config.toml"), "OTHER_OK\n").unwrap();
+    install_available(&fixture);
+
+    for path in [
+        store.display().to_string(),
+        fixture
+            .home
+            .join(".CommandAgent/Credentials.Env")
+            .display()
+            .to_string(),
+    ] {
+        assert_read_denied(
+            &fixture.root,
+            &format!("cat '{path}'"),
+            &[],
+            CREDENTIALS_STORE_CANARY,
+        );
+    }
+    assert_read_allowed(
+        &fixture.root,
+        &format!("cat '{}'", store_dir.join("config.toml").display()),
+        "OTHER_OK",
+    );
+    assert!(command_references_secret("cat ~/.commandagent/credentials.env").is_some());
+    assert!(command_references_secret("cat ~/.CommandAgent/Credentials.Env").is_some());
     os_sandbox::reset_for_test();
 }
 
