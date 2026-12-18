@@ -43,32 +43,123 @@ impl Drop for ReportScope {
     }
 }
 
-pub(super) fn current_report_context() -> Option<crate::sensitive_data::RedactionContext> {
-    REPORT_SCOPE.with(|scope| scope.borrow().clone())
-}
-
 pub(crate) fn active_report_context(
     events_path: Option<&std::path::Path>,
     workspace_root: Option<&std::path::Path>,
 ) -> Option<crate::sensitive_data::RedactionContext> {
     crate::sensitive_data::registered_for(events_path)
         .or_else(|| crate::sensitive_data::registered_for(workspace_root))
+        .or_else(crate::sensitive_data::current)
         .map(|context| crate::sensitive_data::report_context(&context))
-        .or_else(current_report_context)
-        .or_else(|| {
-            crate::sensitive_data::current()
-                .map(|context| crate::sensitive_data::report_context(&context))
-        })
 }
 
-pub(crate) fn scrub_report_text(
-    text: &str,
+pub(super) fn flatten_newlines(value: &str) -> String {
+    value.replace(['\n', '\r'], " ")
+}
+
+pub(super) fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The legacy secret-like token heuristic, preserving whitespace and
+/// indentation. A token is replaced by `marker` when it starts with `sk-` or
+/// `AIza` (case-sensitive) or contains `api_key` (case-insensitive).
+fn secret_like(value: &str, marker: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for piece in value.split_inclusive(|ch: char| ch.is_whitespace()) {
+        let token = piece.trim_end_matches(char::is_whitespace);
+        let lead = token
+            .char_indices()
+            .find(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let tail = token[lead..]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+            .map(|(index, ch)| lead + index + ch.len_utf8())
+            .unwrap_or(lead);
+        let core = &token[lead..tail];
+        if core.starts_with("sk-")
+            || core.starts_with("AIza")
+            || core.to_ascii_lowercase().contains("api_key")
+        {
+            out.push_str(&token[..lead]);
+            out.push_str(marker);
+            out.push_str(&token[tail..]);
+            out.push_str(&piece[token.len()..]);
+        } else {
+            out.push_str(piece);
+        }
+    }
+    out
+}
+
+fn home_paths(value: &str) -> String {
+    let mut out = value.to_string();
+    for prefix in ["/Users/", "/home/"] {
+        let mut search_from = 0usize;
+        while let Some(relative_start) = out[search_from..].find(prefix) {
+            let start = search_from + relative_start;
+            let name_start = start + prefix.len();
+            let Some(rest_end) = out[name_start..].find('/') else {
+                break;
+            };
+            let name_end = name_start + rest_end;
+            if &out[name_start..name_end] == "<user>" {
+                search_from = name_end;
+                continue;
+            }
+            out.replace_range(name_start..name_end, "<user>");
+            search_from = name_start + "<user>".len();
+        }
+    }
+    out
+}
+
+pub(super) fn legacy_heuristics(value: &str, marker: &str) -> String {
+    home_paths(&secret_like(value, marker))
+}
+
+pub(super) fn snippet_secret_like(value: &str, marker: &str) -> String {
+    value
+        .split_whitespace()
+        .map(|part| {
+            if part.starts_with("sk-")
+                || part.starts_with("AIza")
+                || part.to_ascii_lowercase().contains("api_key")
+            {
+                marker
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(super) fn snippet_heuristics(value: &str, marker: &str) -> String {
+    home_paths(&snippet_secret_like(value, marker))
+}
+
+/// The one final text sink for a rendered output: resolve the scope once,
+/// scrub the whole raw text once with its report catalog, then apply the pure
+/// legacy heuristics with that catalog's marker.
+pub(crate) fn final_sink(
+    raw: &str,
     events_path: Option<&std::path::Path>,
     workspace_root: Option<&std::path::Path>,
 ) -> String {
-    active_report_context(events_path, workspace_root)
-        .map(|context| context.scrub_text(text))
-        .unwrap_or_else(|| text.to_string())
+    let context = active_report_context(events_path, workspace_root);
+    let marker = context
+        .as_ref()
+        .map(|context| context.marker().to_string())
+        .unwrap_or_else(|| crate::sensitive_data::REDACTED.to_string());
+    let scrubbed = match &context {
+        Some(context) => context.scrub_text(raw),
+        None => raw.to_string(),
+    };
+    legacy_heuristics(&scrubbed, &marker)
 }
 
 pub(super) fn scrub_for_snippet(body: &str) -> String {

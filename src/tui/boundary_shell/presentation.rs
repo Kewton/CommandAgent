@@ -38,7 +38,7 @@ fn render_gate_one_for_surface(
         String::new(),
         "## 実行する内容".to_string(),
         String::new(),
-        format!("- 依頼: {}", inline(&identity.request)),
+        format!("- 依頼: {}", identity.request),
         format!("- 作業内容: {}", work_type(identity)),
         format!(
             "- この作業として判定した根拠: {}",
@@ -160,7 +160,29 @@ fn render_gate_one_for_surface(
             }
         },
     ]);
-    Ok(lines.join("\n"))
+    let raw = lines.join("\n");
+    let scrubbed =
+        crate::eval_events::final_sink(&raw, None, Some(std::path::Path::new(&identity.workspace)));
+    Ok(inline_gate_one_request(&scrubbed))
+}
+
+fn inline_gate_one_request(card: &str) -> String {
+    let Some(start) = card.find("- 依頼: ") else {
+        return card.to_string();
+    };
+    let value_start = start + "- 依頼: ".len();
+    let rest = &card[value_start..];
+    let end = rest
+        .find("\n- 作業内容: ")
+        .or_else(|| rest.find('\n'))
+        .map(|offset| value_start + offset)
+        .unwrap_or(card.len());
+    format!(
+        "{}{}{}",
+        &card[..value_start],
+        inline(&card[value_start..end]),
+        &card[end..]
+    )
 }
 
 fn duration_estimate_line(identity: &ConfirmationIdentity) -> String {

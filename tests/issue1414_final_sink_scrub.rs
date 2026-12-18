@@ -15,7 +15,6 @@ use commandagent::tui::boundary_shell::band_catalog::value_for;
 use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, ExecutionPins, PackSelection,
 };
-use commandagent::tui::boundary_shell::directive;
 use commandagent::tui::boundary_shell::family_catalog::TaskFamilyId;
 use commandagent::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
 use commandagent::tui::boundary_shell::sheet::{self, GeneratedSheet};
@@ -129,6 +128,7 @@ fn acceptance_sheet_overlap_uses_the_report_catalog_before_masking_once() {
         Some(&workspace),
         Some(&events),
     );
+    commandagent::sensitive_data::set_current(None);
     let generated = sheet::generate(&identity, Some(&events), false).unwrap();
     let state = workspace.join("state");
     let path = sheet::persist_for_events(&state, &identity, &generated, Some(&events)).unwrap();
@@ -184,19 +184,106 @@ fn directive_record_persist_masks_raw_with_the_scope_report_catalog() {
     let alpha = "SYNTHETIC_DIRECTIVE_OVERLAP_ALPHA";
     let spanning = format!("Instruction: {alpha}");
     let tail = "ALPHA_BETA_TAIL";
-    let raw = format!("Please apply {alpha}_BETA_TAIL");
+    let s1 = "SYNTHETIC_DIRECTIVE_S1_TAIL";
+    let s1_spanning = format!("- Directive: {s1}");
+    let raw = format!("{s1} Please apply {alpha}_BETA_TAIL");
     install_scope(
-        catalog_with(&[spanning.as_str(), tail]),
-        Some(&workspace),
+        catalog_with(&[spanning.as_str(), tail, s1_spanning.as_str()]),
+        None,
         Some(&events),
     );
-    let root = workspace.join("boundary-directives");
-    let persisted = directive::persist(&root, &raw, "run-001", 1).unwrap();
+    commandagent::sensitive_data::set_current(None);
+    let mut shell = commandagent::tui::boundary_shell::BoundaryShell::new(
+        workspace.join("state/boundary-confirmations"),
+        Some(events.clone()),
+    );
+    let proposal = commandagent::tui::boundary_shell::ambiguity::RouteProposal {
+        selected: Some(RouteCandidate {
+            profile: ProfileId::Ingest,
+            intent: IntentId::Create,
+            family: TaskFamilyId::List,
+            bases: vec![RouteBasis {
+                rule: "fixture",
+                observation: "list".to_string(),
+            }],
+            contract_ref: "docs/ingest-profile-contract.md",
+        }),
+        alternatives: Vec::new(),
+        classifier: commandagent::tui::boundary_shell::ambiguity::ClassifierProvenance {
+            used: false,
+            provider: "ollama".to_string(),
+            model: "planner".to_string(),
+            prompt_version: "fixture",
+            candidate_keys: Vec::new(),
+            raw_response_hash: None,
+            parse_reason: "deterministic_unique".to_string(),
+        },
+        status: commandagent::tui::boundary_shell::ambiguity::ProposalStatus::AwaitingConfirmation,
+        confirmation_required: true,
+    };
+    let card_hash = shell
+        .begin_gate_one(
+            proposal,
+            "request",
+            &workspace,
+            ExecutionPins {
+                planner_provider: "ollama".to_string(),
+                planner_model: "planner".to_string(),
+                executor_provider: "ollama".to_string(),
+                executor_model: "executor".to_string(),
+                preset: "profile".to_string(),
+                think: None,
+            },
+            PackSelection::None,
+        )
+        .unwrap()
+        .card_hash()
+        .unwrap();
+    shell.confirm(&card_hash).unwrap();
+    shell.dispatch(|_| Ok("failed".to_string())).unwrap();
+    shell
+        .present_terminal(
+            "# sheet\n\n## 5. Stop reason\nfailed".to_string(),
+            false,
+            Some("failed".to_string()),
+        )
+        .unwrap();
+    let persisted = shell.begin_directive(&raw, "run-001", 1).unwrap().clone();
     persisted.validate().unwrap();
+    let mut config = commandagent::config::Config::from_cli(commandagent::cli::Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &workspace.to_string_lossy(),
+        "--model",
+        "directive1414",
+        "--offline",
+    ]))
+    .unwrap();
+    config.eval_events_path = Some(events.clone());
+    let proposal = commandagent::tui::repl::render_directive_proposal_for_test(
+        &config,
+        "Gate 4",
+        &raw,
+        persisted.hash(),
+        "run-001",
+        1,
+    );
     reset_scopes_for_tests();
     assert_no_fragments(
         &persisted.artifact().raw,
-        &["SYNTHETIC_DIRECTIVE_OVERLAP", "BETA_TAIL"],
+        &[
+            "SYNTHETIC_DIRECTIVE_OVERLAP",
+            "BETA_TAIL",
+            "SYNTHETIC_DIRECTIVE_S1",
+        ],
+    );
+    assert_no_fragments(
+        &proposal,
+        &[
+            "SYNTHETIC_DIRECTIVE_OVERLAP",
+            "BETA_TAIL",
+            "SYNTHETIC_DIRECTIVE_S1",
+        ],
     );
 }
 
@@ -267,16 +354,6 @@ fn completion_output_masks_with_report_scope_before_the_early_return_and_scoped_
         false,
         &commandagent::eval_events::CompletionSnapshot::empty(),
     );
-    install_scope(
-        catalog_with(&[spanning.as_str(), tail]),
-        Some(&workspace),
-        Some(&events),
-    );
-    let rendered = commandagent::eval_events::render_tui_completion_output(&output, &projection);
-    reset_scopes_for_tests();
-    assert_no_fragments(&rendered, &["SYNTHETIC_COMPLETION_OVERLAP", "BETA_TAIL"]);
-
-    reset_scopes_for_tests();
     install_scope(
         catalog_with(&[spanning.as_str(), tail]),
         None,
@@ -382,6 +459,162 @@ fn slash_command_completion_output_uses_the_events_path_report_catalog() {
 }
 
 #[test]
+fn gate_one_render_uses_the_workspace_report_catalog() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    let config = commandagent::config::Config::from_cli(commandagent::cli::Cli::parse_from([
+        "commandagent",
+        "--cwd",
+        &workspace.to_string_lossy(),
+        "--model",
+        "gate1414",
+        "--offline",
+    ]))
+    .unwrap();
+    let s1 = "SYNTHETIC_GATE_API_S1_TAIL";
+    let s1_spanning = format!("依頼: {s1}");
+    let s2 = "SYNTHETIC_GATE_API_S2_PART";
+    let s2_spanning = format!("Instruction: {s2}");
+    let alpha = "SYNTHETIC_GATE_API_OVERLAP_ALPHA";
+    let overlap_spanning = format!("Instruction: {alpha}");
+    let tail = "ALPHA_BETA_TAIL";
+    let combined = format!("{alpha}_BETA_TAIL");
+    let spaced = "SYNTHETIC_GATE_API_SPACE_A  SYNTHETIC_GATE_API_SPACE_B";
+    let request = format!("依頼: {s1} {s2} {combined} {spaced} short_first\nshort_second");
+    install_scope(
+        catalog_with(&[
+            s1_spanning.as_str(),
+            s2_spanning.as_str(),
+            overlap_spanning.as_str(),
+            tail,
+            spaced,
+        ]),
+        Some(&config.workspace_root),
+        Some(&events),
+    );
+    commandagent::sensitive_data::set_current(None);
+    let identity = ConfirmationIdentity::new(
+        request,
+        &config.workspace_root,
+        &RouteCandidate {
+            profile: ProfileId::Ingest,
+            intent: IntentId::Create,
+            family: TaskFamilyId::List,
+            bases: vec![RouteBasis {
+                rule: "fixture",
+                observation: "list".to_string(),
+            }],
+            contract_ref: "docs/ingest-profile-contract.md",
+        },
+        value_for("ingest", IntentId::Create, TaskFamilyId::List).unwrap(),
+        ExecutionPins {
+            planner_provider: "ollama".to_string(),
+            planner_model: "planner".to_string(),
+            executor_provider: "ollama".to_string(),
+            executor_model: "executor".to_string(),
+            preset: "profile".to_string(),
+            think: None,
+        },
+        PackSelection::None,
+    )
+    .unwrap();
+    let locator = commandagent::planner::pack::catalog::PackLocator::new(&config.workspace_root);
+    let card =
+        commandagent::tui::boundary_shell::presentation::render_gate_one(&identity, &locator)
+            .unwrap();
+    reset_scopes_for_tests();
+    for leaked in [
+        "SYNTHETIC_GATE_API_S1",
+        "SYNTHETIC_GATE_API_S2",
+        "SYNTHETIC_GATE_API_OVERLAP",
+        "BETA_TAIL",
+        "SYNTHETIC_GATE_API_SPACE",
+    ] {
+        assert!(!card.contains(leaked), "{leaked} leaked: {card}");
+    }
+    assert!(card.contains("<redacted>"), "{card}");
+    assert!(card.contains("short_first short_second"), "{card}");
+}
+
+#[test]
+fn terminal_card_and_failure_block_scrub_cross_line_values() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+    let card_secret = "AB12\n- Phases completed";
+    let primary_secret = "AB12\nRecovery prompt command";
+    let summary_secret = "AB12\nRun summary";
+    let event = json!({
+        "event": "fixture",
+        "suggested_recovery_yaml_command": "AB12",
+    });
+    std::fs::write(&events, format!("{event}\n")).unwrap();
+    install_scope(
+        catalog_with(&[card_secret, primary_secret, summary_secret]),
+        Some(&workspace),
+        Some(&events),
+    );
+    commandagent::sensitive_data::set_current(None);
+    let projection = commandagent::eval_events::project_completion(
+        false,
+        &commandagent::eval_events::CompletionSnapshot::empty(),
+    );
+    let card =
+        commandagent::eval_events::render_terminal_summary_card(Some(&events), "AB12", &projection);
+    let block = commandagent::eval_events::render_tui_command_failure_block(
+        Some(&events),
+        "AB12",
+        &projection,
+    );
+    reset_scopes_for_tests();
+    for (name, text) in [("card", &card), ("block", &block)] {
+        assert!(!text.contains("AB12"), "{name} leaked AB12: {text}");
+        assert!(!text.contains(card_secret), "{name} leaked S1: {text}");
+        assert!(text.contains("<redacted>"), "{name} has no marker: {text}");
+    }
+}
+
+#[test]
+fn acceptance_sheet_generate_keeps_raw_values_for_the_final_sink() {
+    let _guard = registry_guard();
+    reset_scopes_for_tests();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(dir.path()).unwrap();
+    let events = workspace.join("run/events.jsonl");
+    let secret = "SYNTHETIC_SHEET_RAW_TRANSFER_42";
+    write_stop_event(&events, &format!("failed {secret}"));
+    let identity = identity(&workspace);
+    install_scope(catalog_with(&[secret]), Some(&workspace), Some(&events));
+    commandagent::sensitive_data::set_current(None);
+    let generated = sheet::generate(&identity, Some(&events), false).unwrap();
+    assert!(
+        generated.markdown.contains(secret),
+        "{}",
+        generated.markdown
+    );
+    assert!(
+        generated
+            .section5
+            .as_deref()
+            .unwrap_or_default()
+            .contains(secret),
+        "{:?}",
+        generated.section5
+    );
+    let state = workspace.join("state");
+    let path = sheet::persist_for_events(&state, &identity, &generated, Some(&events)).unwrap();
+    let saved = std::fs::read_to_string(path).unwrap();
+    reset_scopes_for_tests();
+    assert_no_fragments(&saved, &[secret]);
+}
+
+#[test]
 fn corpus_fixture_covers_final_sink_fragments() {
     let fixture = include_str!("corpus/apps/issue1414-final-sink-scrub/fixtures/cases.json");
     let value: serde_json::Value = serde_json::from_str(fixture).unwrap();
@@ -421,6 +654,7 @@ fn corpus_fixture_covers_final_sink_fragments() {
         reset_scopes_for_tests();
         write_stop_event(&events, value);
         install_scope(catalog_with(&values), Some(&workspace), Some(&events));
+        commandagent::sensitive_data::set_current(None);
         let generated = sheet::generate(&identity, Some(&events), false).unwrap();
         let path = sheet::persist_for_events(&state, &identity, &generated, Some(&events)).unwrap();
         let saved = std::fs::read_to_string(path).unwrap();

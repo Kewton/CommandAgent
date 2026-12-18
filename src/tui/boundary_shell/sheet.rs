@@ -122,23 +122,6 @@ pub fn generate(
         }
         markdown = markdown.replacen(&route_line, &format!("{route_line}{manifest_lines}"), 1);
     }
-    // Path-scoped runs keep the raw sheet for the final presentation,
-    // transcript and persist sinks to scrub once with the report catalog.
-    // Legacy direct callers with only a thread-local scope keep a safe snapshot.
-    let has_path_scope = crate::sensitive_data::registered_for(events_path).is_some()
-        || crate::sensitive_data::registered_for(Some(Path::new(&identity.workspace))).is_some();
-    let (markdown, section5) = if has_path_scope {
-        (markdown, section5)
-    } else if let Some(context) = crate::sensitive_data::current()
-        .map(|context| crate::sensitive_data::report_context(&context))
-    {
-        (
-            context.scrub_text(&markdown),
-            section5.map(|section| context.scrub_text(&section)),
-        )
-    } else {
-        (markdown, section5)
-    };
     Ok(GeneratedSheet {
         markdown,
         full,
@@ -167,7 +150,7 @@ pub fn persist_for_events(
         "{}.md",
         identity.card_hash()?.trim_start_matches("sha256:")
     ));
-    let content = crate::eval_events::scrub_report_text(
+    let content = crate::eval_events::final_sink(
         &sheet.markdown,
         events_path,
         Some(Path::new(&identity.workspace)),
@@ -218,7 +201,7 @@ pub fn persist_directive_round_for_events(
         "{}-directive-round-{round}.md",
         identity.card_hash()?.trim_start_matches("sha256:")
     ));
-    let content = crate::eval_events::scrub_report_text(
+    let content = crate::eval_events::final_sink(
         &sheet.markdown,
         events_path,
         Some(Path::new(&identity.workspace)),

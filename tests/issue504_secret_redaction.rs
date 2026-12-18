@@ -1110,10 +1110,15 @@ fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
         ("src/eval_events.rs", "scrub_sensitive_text"),
         ("src/eval_events.rs", "scrub_summary_body"),
         ("src/eval_events.rs", "safe_preview"),
+        ("src/eval_events.rs", "render_stop_reason"),
+        ("src/eval_events.rs", "argument_shape"),
+        ("src/eval_events.rs", "argument_value_summary"),
+        ("src/eval_events.rs", "masked_summary_body"),
+        ("src/eval_events/completion_render.rs", "push_failure_tail"),
+        ("src/eval_events/terminal_report.rs", "record_observation"),
         ("src/eval_events/report_mask.rs", "active_report_context"),
-        ("src/eval_events/report_mask.rs", "scrub_report_text"),
+        ("src/eval_events/report_mask.rs", "final_sink"),
         ("src/eval_events/report_mask.rs", "scrub_for_snippet"),
-        ("src/eval_events/render_text.rs", "apply_report_sink"),
         (
             "src/eval_events/render_text.rs",
             "post_catalog_headless_value",
@@ -1137,7 +1142,6 @@ fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
         ("src/eval_events/terminal_report.rs", "mask_projected_text"),
         ("src/eval_events/provider_turn.rs", "protect"),
         ("src/headless_summary.rs", "render"),
-        ("src/tui/boundary_shell/sheet.rs", "generate"),
         ("src/tui/boundary_shell/sheet.rs", "persist_for_events"),
         (
             "src/tui/boundary_shell/sheet.rs",
@@ -1145,15 +1149,20 @@ fn catalog_scrub_calls_occur_only_inside_allowlisted_sinks() {
         ),
         (
             "src/tui/boundary_shell/directive.rs",
-            "persist_at_epoch_for_gate",
+            "persist_at_epoch_for_gate_scoped",
         ),
         (
             "src/tui/boundary_shell/directive_session.rs",
             "record_latest_result",
         ),
-        ("src/tui/repl.rs", "run_with_pack_context"),
-        ("src/tui/repl.rs", "scrub_report_for_config"),
+        (
+            "src/tui/boundary_shell/presentation.rs",
+            "render_gate_one_for_surface",
+        ),
         ("src/tui/repl.rs", "present_and_record_terminal"),
+        ("src/tui/repl.rs", "render_directive_proposal"),
+        ("src/tui/slash.rs", "handle_command"),
+        ("src/tui/slash.rs", "emit_panic_caught"),
         ("src/tui/editor.rs", "save_history"),
         ("src/tui/editor.rs", "add_history_entry"),
         ("src/tui/markdown.rs", "render_to_string"),
@@ -1214,14 +1223,9 @@ fn production_scrub_calls(source: &str) -> Vec<(usize, String, String)> {
     let mut classes = vec![false; lines.len()];
     let mut skip_next_item = false;
     let mut skipping_block = false;
-    let mut skip_to_eof = false;
     let mut block_depth = 0i32;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if skip_to_eof {
-            classes[index] = true;
-            continue;
-        }
         if skipping_block {
             classes[index] = true;
             block_depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
@@ -1237,8 +1241,16 @@ fn production_scrub_calls(source: &str) -> Vec<(usize, String, String)> {
                 continue;
             }
             classes[index] = true;
-            if trimmed.starts_with("mod tests") || trimmed.starts_with("mod ") {
-                skip_to_eof = true;
+            if trimmed.starts_with("mod ") || trimmed.starts_with("pub mod ") {
+                if trimmed.ends_with(';') {
+                    skip_next_item = false;
+                    continue;
+                }
+                let delta = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                if delta > 0 {
+                    skipping_block = true;
+                    block_depth = delta;
+                }
                 skip_next_item = false;
                 continue;
             }
@@ -1320,6 +1332,15 @@ fn is_catalog_scrub_call(line: &str) -> bool {
         "scrub_report_text(",
         "scrub_report_for_config(",
         "apply_report_sink(",
+        "final_sink(",
+        "body_snippet(",
+        "body_snippet_whole_tokens(",
+        "body_tail_snippet(",
+        "scrub_sensitive_text(",
+        "scrub_summary_body(",
+        "safe_preview(",
+        "config_staging_scrub(",
+        "terminal_card_stop_reason(",
         "active_report_context(",
         "post_catalog_headless_value(",
         ".scrub_text(",

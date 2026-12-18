@@ -23,7 +23,7 @@ pub use render_text::{
 };
 use report_mask::scrub_for_snippet;
 pub(crate) use report_mask::{
-    ReportScope, active_report_context, masked_report_pieces, scrub_report_text,
+    ReportScope, active_report_context, final_sink, masked_report_pieces,
 };
 pub use report_mask::{masked_gate_display, masked_gate_transcript};
 pub(crate) mod provider_turn;
@@ -1290,12 +1290,6 @@ fn persistence_display(projection: &CompletionProjection) -> String {
             projection.persistence_after_reload, projection.persistence_after_reload_reason
         )
     }
-}
-
-fn terminal_card_stop_reason(value: &str) -> String {
-    let rendered = render_stop_reason_text(value);
-    let first_line = rendered.lines().next().unwrap_or("unknown");
-    body_snippet_whole_tokens(first_line)
 }
 
 fn phase_count_display(completed: Option<usize>, total: Option<usize>) -> String {

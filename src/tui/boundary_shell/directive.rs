@@ -142,12 +142,22 @@ pub fn persist(
     raw: &str,
     target_run_id: &str,
     round: u32,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
 ) -> anyhow::Result<PersistedDirective> {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch")?
         .as_secs();
-    persist_at_epoch(root, raw, target_run_id, round, epoch)
+    persist_at_epoch_scoped(
+        root,
+        raw,
+        target_run_id,
+        round,
+        epoch,
+        events_path,
+        workspace_root,
+    )
 }
 
 pub fn persist_for_gate(
@@ -156,12 +166,23 @@ pub fn persist_for_gate(
     target_run_id: &str,
     round: u32,
     issued_gate: &str,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
 ) -> anyhow::Result<PersistedDirective> {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch")?
         .as_secs();
-    persist_at_epoch_for_gate(root, raw, target_run_id, round, epoch, issued_gate)
+    persist_at_epoch_for_gate_scoped(
+        root,
+        raw,
+        target_run_id,
+        round,
+        epoch,
+        issued_gate,
+        events_path,
+        workspace_root,
+    )
 }
 
 pub fn load(root: &Path, hash: &str) -> anyhow::Result<PersistedDirective> {
@@ -249,26 +270,43 @@ fn confirm_at_epoch(
     Ok(confirmed)
 }
 
-fn persist_at_epoch(
+fn persist_at_epoch_scoped(
     root: &Path,
     raw: &str,
     target_run_id: &str,
     round: u32,
     epoch: u64,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
 ) -> anyhow::Result<PersistedDirective> {
-    persist_at_epoch_for_gate(root, raw, target_run_id, round, epoch, "gate_4")
+    persist_at_epoch_for_gate_scoped(
+        root,
+        raw,
+        target_run_id,
+        round,
+        epoch,
+        "gate_4",
+        events_path,
+        workspace_root,
+    )
 }
 
-fn persist_at_epoch_for_gate(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "persist identity and the two scope paths are explicit at the final sink"
+)]
+fn persist_at_epoch_for_gate_scoped(
     root: &Path,
     raw: &str,
     target_run_id: &str,
     round: u32,
     epoch: u64,
     issued_gate: &str,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
 ) -> anyhow::Result<PersistedDirective> {
     validate_scrubbed_text(raw)?;
-    let raw = crate::eval_events::scrub_report_text(raw, None, None);
+    let raw = crate::eval_events::final_sink(raw, events_path, workspace_root);
     if target_run_id.trim().is_empty() {
         bail!("directive target run ID must not be empty");
     }
@@ -312,6 +350,17 @@ fn persist_at_epoch_for_gate(
 }
 
 #[cfg(test)]
+fn persist_at_epoch(
+    root: &Path,
+    raw: &str,
+    target_run_id: &str,
+    round: u32,
+    epoch: u64,
+) -> anyhow::Result<PersistedDirective> {
+    persist_at_epoch_scoped(root, raw, target_run_id, round, epoch, None, None)
+}
+
+#[cfg(test)]
 pub(super) fn persist_at_epoch_for_test(
     root: &Path,
     raw: &str,
@@ -331,7 +380,16 @@ pub(super) fn persist_at_epoch_for_gate_for_test(
     epoch: u64,
     issued_gate: &str,
 ) -> anyhow::Result<PersistedDirective> {
-    persist_at_epoch_for_gate(root, raw, target_run_id, round, epoch, issued_gate)
+    persist_at_epoch_for_gate_scoped(
+        root,
+        raw,
+        target_run_id,
+        round,
+        epoch,
+        issued_gate,
+        None,
+        None,
+    )
 }
 
 pub fn render(directive: &PersistedDirective, max_rendered_bytes: usize) -> anyhow::Result<String> {
@@ -390,6 +448,7 @@ pub fn prepare_continuation(
             &directive.artifact().target_run_id,
             directive.artifact().round - 1,
             events_path,
+            Some(workspace),
         )?;
         let history = super::directive_session::render_history(
             session.session(),

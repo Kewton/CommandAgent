@@ -3,125 +3,11 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::CompletionProjection;
+use super::report_mask::{
+    collapse_whitespace, final_sink, flatten_newlines, legacy_heuristics, snippet_heuristics,
+};
 
 const HEADLESS_SCHEMA: &str = "commandagent.headless-summary/v1";
-const CARD_STOP_OPEN: &str = "\u{1}CA1414CARDSTOPOPEN\u{1}";
-const CARD_STOP_CLOSE: &str = "\u{1}CA1414CARDSTOPCLOSE\u{1}";
-const BLOCK_PRIMARY_OPEN: &str = "\u{1}CA1414BLOCKPRIMARYOPEN\u{1}";
-const BLOCK_PRIMARY_CLOSE: &str = "\u{1}CA1414BLOCKPRIMARYCLOSE\u{1}";
-const BLOCK_PROMPT_OPEN: &str = "\u{1}CA1414BLOCKPROMPTOPEN\u{1}";
-const BLOCK_PROMPT_CLOSE: &str = "\u{1}CA1414BLOCKPROMPTCLOSE\u{1}";
-const BLOCK_PLAN_OPEN: &str = "\u{1}CA1414BLOCKPLANOPEN\u{1}";
-const BLOCK_PLAN_CLOSE: &str = "\u{1}CA1414BLOCKPLANCLOSE\u{1}";
-
-fn marker_for(context: Option<&crate::sensitive_data::RedactionContext>) -> String {
-    context
-        .map(|context| context.marker().to_string())
-        .unwrap_or_else(crate::sensitive_data::active_marker)
-}
-
-fn apply_report_sink(
-    raw: &str,
-    events_path: Option<&Path>,
-    workspace_root: Option<&Path>,
-) -> String {
-    let context = super::active_report_context(events_path, workspace_root);
-    let marker = marker_for(context.as_ref());
-    let scrubbed = match &context {
-        Some(context) => context.scrub_text(raw),
-        None => raw.to_string(),
-    };
-    legacy_heuristics(&scrubbed, &marker)
-}
-
-fn flatten_newlines(value: &str) -> String {
-    value.replace(['\n', '\r'], " ")
-}
-
-fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// The legacy secret-like token heuristic, preserving whitespace and
-/// indentation. A token is replaced by `marker` when it starts with `sk-` or
-/// `AIza` (case-sensitive) or contains `api_key` (case-insensitive).
-fn secret_like(value: &str, marker: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for piece in value.split_inclusive(|ch: char| ch.is_whitespace()) {
-        let token = piece.trim_end_matches(char::is_whitespace);
-        let lead = token
-            .char_indices()
-            .find(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        let tail = token[lead..]
-            .char_indices()
-            .rev()
-            .find(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
-            .map(|(index, ch)| lead + index + ch.len_utf8())
-            .unwrap_or(lead);
-        let core = &token[lead..tail];
-        if core.starts_with("sk-")
-            || core.starts_with("AIza")
-            || core.to_ascii_lowercase().contains("api_key")
-        {
-            out.push_str(&token[..lead]);
-            out.push_str(marker);
-            out.push_str(&token[tail..]);
-            out.push_str(&piece[token.len()..]);
-        } else {
-            out.push_str(piece);
-        }
-    }
-    out
-}
-
-fn home_paths(value: &str) -> String {
-    let mut out = value.to_string();
-    for prefix in ["/Users/", "/home/"] {
-        let mut search_from = 0usize;
-        while let Some(relative_start) = out[search_from..].find(prefix) {
-            let start = search_from + relative_start;
-            let name_start = start + prefix.len();
-            let Some(rest_end) = out[name_start..].find('/') else {
-                break;
-            };
-            let name_end = name_start + rest_end;
-            if &out[name_start..name_end] == "<user>" {
-                search_from = name_end;
-                continue;
-            }
-            out.replace_range(name_start..name_end, "<user>");
-            search_from = name_start + "<user>".len();
-        }
-    }
-    out
-}
-
-fn legacy_heuristics(value: &str, marker: &str) -> String {
-    home_paths(&secret_like(value, marker))
-}
-
-fn snippet_secret_like(value: &str, marker: &str) -> String {
-    value
-        .split_whitespace()
-        .map(|part| {
-            if part.starts_with("sk-")
-                || part.starts_with("AIza")
-                || part.to_ascii_lowercase().contains("api_key")
-            {
-                marker
-            } else {
-                part
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn snippet_heuristics(value: &str, marker: &str) -> String {
-    home_paths(&snippet_secret_like(value, marker))
-}
 
 fn raw_render_stop_reason_text(value: &str) -> String {
     let parts = super::parse_stop_reason_parts(value);
@@ -150,6 +36,12 @@ fn raw_render_stop_reason_text(value: &str) -> String {
     }
 }
 
+fn format_card_stop_reason(value: &str) -> String {
+    let rendered = raw_render_stop_reason_text(value);
+    let first_line = rendered.lines().next().unwrap_or("unknown");
+    super::truncate_whole_tokens(first_line, super::SNIPPET_LIMIT)
+}
+
 pub(crate) fn post_catalog_headless_value(marker: &str, value: &mut Value) {
     let is_headless = value
         .get("schema_version")
@@ -173,27 +65,6 @@ pub(crate) fn post_catalog_headless_value(marker: &str, value: &mut Value) {
     }
 }
 
-fn replace_delimited(
-    text: &str,
-    open: &str,
-    close: &str,
-    transform: impl Fn(&str) -> String,
-) -> String {
-    let Some(start) = text.find(open) else {
-        return text.to_string();
-    };
-    let after = &text[start + open.len()..];
-    let Some(end) = after.find(close) else {
-        return text.to_string();
-    };
-    format!(
-        "{}{}{}",
-        &text[..start],
-        transform(&after[..end]),
-        &after[end + close.len()..]
-    )
-}
-
 pub fn render_tui_completion_output(output: &str, projection: &CompletionProjection) -> String {
     render_tui_completion_output_scoped(None, None, output, projection)
 }
@@ -208,7 +79,7 @@ pub fn render_tui_completion_output_scoped(
         && projection.final_acceptance == "not_checked"
         && projection.runtime_acceptance == "not_checked"
     {
-        return apply_report_sink(output, events_path, workspace_root);
+        return final_sink(output, events_path, workspace_root);
     }
     let mut output = format!(
         "{}\n\nCommand status: {}\nCommand completion: {}\nTask status: {}\nRuntime acceptance: {}\nFinal acceptance: {}\nRelease gate: {}\ncompletion_contract_verification_enabled={}\nexternal_contract_checked={}\nPlanner diagnostics: normalizations={} retries={} quality_warnings={} quality_issues={}\nPlanner release risk: {}\nNext action: {}",
@@ -258,7 +129,7 @@ pub fn render_tui_completion_output_scoped(
             output.push_str(&projection.suggested_recovery_command);
         }
     }
-    apply_report_sink(&output, events_path, workspace_root)
+    final_sink(&output, events_path, workspace_root)
 }
 
 pub fn render_terminal_summary_card(
@@ -298,7 +169,7 @@ pub fn render_terminal_summary_card(
             "| persistence_after_reload | {} |",
             super::persistence_display(projection)
         ),
-        format!("{CARD_STOP_OPEN}- Primary stop reason: {primary_stop_reason}{CARD_STOP_CLOSE}"),
+        format!("- Primary stop reason: {primary_stop_reason}"),
         format!(
             "- Phases completed: {}",
             super::phase_count_display(completed, total)
@@ -343,18 +214,17 @@ pub fn render_terminal_summary_card(
     }
     lines.push(format!("- Next action: {}", projection.next_action));
     let raw = lines.join("\n");
-    let finalized = apply_report_sink(&raw, path, None);
-    let transformed = replace_delimited(&finalized, CARD_STOP_OPEN, CARD_STOP_CLOSE, |inner| {
-        if let Some(value) = inner.strip_prefix("- Primary stop reason: ") {
-            format!(
-                "- Primary stop reason: {}",
-                super::terminal_card_stop_reason(value)
-            )
-        } else {
-            inner.to_string()
-        }
-    });
-    let mut output_lines: Vec<&str> = transformed.lines().collect();
+    let scrubbed = final_sink(&raw, path, None);
+    let mut output_lines: Vec<String> = scrubbed
+        .lines()
+        .map(|line| {
+            if let Some(value) = line.strip_prefix("- Primary stop reason: ") {
+                format!("- Primary stop reason: {}", format_card_stop_reason(value))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
     output_lines.truncate(25);
     output_lines.join("\n")
 }
@@ -445,58 +315,47 @@ pub fn render_tui_command_failure_block(
             phase_progress(completed_phases, total_phases)
         ),
         format!(
-            "{BLOCK_PRIMARY_OPEN}Primary stop reason: {}{BLOCK_PRIMARY_CLOSE}",
+            "Primary stop reason: {}",
             display_or_missing(&primary_stop_reason)
         ),
         format!(
-            "{BLOCK_PROMPT_OPEN}Recovery prompt command: {}{BLOCK_PROMPT_CLOSE}",
+            "Recovery prompt command: {}",
             display_or_missing(&suggested_recovery_command)
         ),
         format!(
-            "{BLOCK_PLAN_OPEN}Recovery UltraPlan command: {}{BLOCK_PLAN_CLOSE}",
+            "Recovery UltraPlan command: {}",
             display_or_missing(&suggested_recovery_yaml_command)
         ),
         format!("Run summary: {}", display_or_missing(&summary_path)),
         "=======================================================================".to_string(),
     ]
     .join("\n");
-    let finalized = apply_report_sink(&raw, path, None);
-    let finalized = replace_delimited(
-        &finalized,
-        BLOCK_PRIMARY_OPEN,
-        BLOCK_PRIMARY_CLOSE,
-        |inner| {
-            if let Some(value) = inner.strip_prefix("Primary stop reason: ") {
+    let scrubbed = final_sink(&raw, path, None);
+    scrubbed
+        .lines()
+        .map(|line| {
+            if let Some(value) = line.strip_prefix("Primary stop reason: ") {
                 let collapsed = collapse_whitespace(value);
                 format!(
                     "Primary stop reason: {}",
                     super::normalize_handoff_display_text(collapsed)
                 )
+            } else if let Some(value) = line.strip_prefix("Recovery prompt command: ") {
+                format!(
+                    "Recovery prompt command: {}",
+                    super::normalize_handoff_display_text(value.to_string())
+                )
+            } else if let Some(value) = line.strip_prefix("Recovery UltraPlan command: ") {
+                format!(
+                    "Recovery UltraPlan command: {}",
+                    super::normalize_handoff_display_text(value.to_string())
+                )
             } else {
-                inner.to_string()
+                line.to_string()
             }
-        },
-    );
-    let finalized = replace_delimited(&finalized, BLOCK_PROMPT_OPEN, BLOCK_PROMPT_CLOSE, |inner| {
-        if let Some(value) = inner.strip_prefix("Recovery prompt command: ") {
-            format!(
-                "Recovery prompt command: {}",
-                super::normalize_handoff_display_text(value.to_string())
-            )
-        } else {
-            inner.to_string()
-        }
-    });
-    replace_delimited(&finalized, BLOCK_PLAN_OPEN, BLOCK_PLAN_CLOSE, |inner| {
-        if let Some(value) = inner.strip_prefix("Recovery UltraPlan command: ") {
-            format!(
-                "Recovery UltraPlan command: {}",
-                super::normalize_handoff_display_text(value.to_string())
-            )
-        } else {
-            inner.to_string()
-        }
-    })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn render_tui_command_incomplete_notice(
@@ -517,5 +376,5 @@ pub fn render_tui_command_incomplete_notice(
                 .unwrap_or_default(),
         },
     );
-    Some(apply_report_sink(&raw, path, None))
+    Some(final_sink(&raw, path, None))
 }

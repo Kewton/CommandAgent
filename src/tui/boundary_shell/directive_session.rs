@@ -115,11 +115,13 @@ pub fn record_latest_result(
     target_run_id: &str,
     round: u32,
     events_path: &Path,
+    workspace_root: Option<&Path>,
 ) -> anyhow::Result<PersistedDirectiveSession> {
     let persisted = load_for_target(sessions_root, target_run_id)?;
     let mut session = persisted.session;
     let event = latest_stop_event(events_path)?;
-    let scrub = |value: &str| crate::eval_events::scrub_report_text(value, Some(events_path), None);
+    let scrub =
+        |value: &str| crate::eval_events::final_sink(value, Some(events_path), workspace_root);
     let result = DirectiveRoundResult {
         verdict: scrub(
             event
@@ -496,7 +498,7 @@ mod tests {
             "{\"event\":\"tui_command_stop\",\"status\":\"failed\",\"stop_reason\":\"structural gate failed\"}\n",
         )
         .unwrap();
-        let persisted = record_latest_result(&sessions, "run-001", 1, &events).unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
         let history = render_history(persisted.session(), 2, MAX_HISTORY_RENDERED_BYTES).unwrap();
         assert!(history.contains("first instruction"));
         assert!(history.contains("result_verdict: failed"));
@@ -540,7 +542,7 @@ mod tests {
         }
         crate::sensitive_data::install_scope(catalog, None, Some(&events));
         crate::sensitive_data::set_current(None);
-        let persisted = record_latest_result(&sessions, "run-001", 1, &events).unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
         let stored = std::fs::read_to_string(persisted.path()).unwrap();
         crate::sensitive_data::reset_scopes_for_tests();
         for leaked in ["SYNTHETIC_SESSION_OVERLAP", "BETA_TAIL"] {
