@@ -22,18 +22,27 @@
 //!   so it contains no registered value; re-applying the scrub is idempotent.
 
 mod fixed_identifiers;
+mod label_inventory;
 mod redaction;
+mod report_scope;
 #[cfg(test)]
 mod tests;
 
 pub use fixed_identifiers::{
-    FIXED_IDENTIFIERS, FIXED_SCHEMA_CONTAINERS, FIXED_SCHEMA_KEYS, collides_with_fixed_identifier,
-    is_fixed_container, is_fixed_identifier, is_fixed_schema_key,
+    FIXED_IDENTIFIERS, FIXED_LABELS, FIXED_SCHEMA_CONTAINERS, FIXED_SCHEMA_KEYS,
+    MIN_FIXED_LABEL_FRAGMENT_LEN, collides_with_fixed_identifier, collides_with_fixed_label,
+    collides_with_report_piece, is_fixed_container, is_fixed_identifier, is_fixed_label,
+    is_fixed_schema_key,
 };
+pub use label_inventory::{assert_rendered_labels_are_reserved, rendered_label_inventory};
 pub use redaction::{
     CollectionFailure, CollectionRefusal, DotenvCollection, RegistrationRefusal, ReservedKind,
     RunnableSecretRefusal, SecretScrubError, StreamScrubber, collect_scoped_dotenv, parse_dotenv,
     refuse_identity, refuse_runnable, runnable_yaml_contains_secret, scrub_yaml_value,
+};
+pub use report_scope::{
+    report_context, report_context_for, report_still_holds, safe_masking_marker,
+    safe_report_separator_line,
 };
 
 use std::cell::RefCell;
@@ -135,10 +144,28 @@ impl SecretCatalog {
     }
 
     /// Register a value leniently: a value shorter than
-    /// [`MIN_GENERIC_SECRET_LEN`] characters is not a secret and is not
-    /// registered. Used by tests and by forced registration; the config path
-    /// uses the checked [`Self::register_credential`] / [`Self::register_plain`].
+    /// [`MIN_GENERIC_SECRET_LEN`] characters is not a secret, and a value equal
+    /// to a reserved marker or colliding with a fixed label or fixed report
+    /// piece is not registered. Used by tests and by forced registration; the
+    /// config path uses the checked [`Self::register_credential`] /
+    /// [`Self::register_plain`].
     pub fn register(&mut self, value: &str) {
+        let value = value.trim();
+        if value.is_empty()
+            || value.chars().count() < MIN_GENERIC_SECRET_LEN
+            || is_marker_candidate(value)
+            || fixed_identifiers::collides_with_fixed_label(value)
+            || fixed_identifiers::collides_with_report_piece(value)
+        {
+            return;
+        }
+        let _ = self.try_push(value);
+    }
+
+    /// Register a value with only the length rule, for tests that need a
+    /// fixed label or a marker candidate in the catalog (Issue #1079, Q-A).
+    #[cfg(test)]
+    pub(crate) fn register_unfiltered_for_test(&mut self, value: &str) {
         let value = value.trim();
         if value.is_empty() || value.chars().count() < MIN_GENERIC_SECRET_LEN {
             return;
@@ -553,6 +580,12 @@ pub fn active_marker() -> String {
     current()
         .map(|context| context.marker().to_string())
         .unwrap_or_else(|| REDACTED.to_string())
+}
+
+/// Scrub with the staged config catalog alone. A report applies its own catalog
+/// after this (Issue #1079).
+pub fn config_staging_scrub(text: &str) -> String {
+    config_staging::scrub(text)
 }
 
 /// Scrub with the staged config catalog and then the active run scope. Used

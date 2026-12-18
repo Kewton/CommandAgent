@@ -806,6 +806,211 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "zero_charge",
 ];
 
+/// The fixed labels rendered around values in `summary.md` and the Gate 3/Gate
+/// 4 boundary transcript (Issue #1079). These are the labels written by
+/// `eval_events::human_summary`, `summary_language`, `eval_events`'s summary
+/// body, `tui::repl::present_and_record_terminal`, and
+/// `tui::boundary_shell::transcript`. A secret equal to a label or a fragment
+/// of one is refused so masking a whole labelled line cannot rewrite the
+/// record's structure.
+pub const FIXED_LABELS: &[&str] = &[
+    "1. Confirmed identity",
+    "2. Terminal projection",
+    "3. Definition of done",
+    "4. Machine evidence",
+    "5. Stop reason",
+    "Action",
+    "Action hooks",
+    "Active Goal",
+    "Active Run ID",
+    "Active command",
+    "Active profile",
+    "Active prompt layout",
+    "Active requested port",
+    "Active style",
+    "Assurance",
+    "Assurance ceiling",
+    "Browser readiness",
+    "Browser readiness evidence",
+    "Build",
+    "Card hash",
+    "Changed files",
+    "Command",
+    "Command completion",
+    "Command status",
+    "Command succeeded",
+    "Commands",
+    "Compatible reasoning replay",
+    "Compile rollback applied",
+    "Completed before this plan",
+    "Completed phases",
+    "Completion status",
+    "Confirmation ID",
+    "Confirmed Full meaning",
+    "Context budget",
+    "Context truncation warning",
+    "Continuation plan",
+    "Continued modification",
+    "Contract",
+    "Contract checks",
+    "Contract origin",
+    "Current activity",
+    "Current phase",
+    "Current scope",
+    "Current step",
+    "D-3c acceptance sheet",
+    "Declared tariff charge",
+    "Depth profile",
+    "Directive continuation metadata",
+    "Directive hash",
+    "Directive round",
+    "Effective profile",
+    "Event stream",
+    "Evidence arbitration",
+    "Exit code",
+    "Failed phase",
+    "Failed phases",
+    "Failure kind",
+    "Final acceptance",
+    "Footer",
+    "Full meaning",
+    "Gate",
+    "Gate 3",
+    "Gate 3 — Acceptance",
+    "Gate 4",
+    "Gate 4 — Failure and next action",
+    "Generation profile (duration-weighted eval tokens)",
+    "Goal",
+    "Host env",
+    "Inference",
+    "Interaction evidence",
+    "Interaction evidence path",
+    "Interaction probe preflight",
+    "Interaction verification",
+    "Lifecycle",
+    "Machine details",
+    "Manifest",
+    "Manifest hash",
+    "Manifest source",
+    "Missing tokens",
+    "Model",
+    "Narration",
+    "Next action",
+    "Output token limit",
+    "Overlay base",
+    "Pack",
+    "Pack source",
+    "Paths",
+    "Phases completed",
+    "Pending phases",
+    "Phase",
+    "Phase list",
+    "Plan",
+    "Plan adherence",
+    "Planner diagnostics",
+    "Planner model",
+    "Planner provider",
+    "Planner release risk",
+    "Primary stop reason",
+    "Planner repaired",
+    "Port",
+    "Present tokens",
+    "Probe",
+    "Process",
+    "Product summary",
+    "Profile",
+    "Profile promoted",
+    "profile_inferred",
+    "Prompt layout",
+    "Provider",
+    "Provider billed cost",
+    "Provider usage by role",
+    "Recovery UltraPlan YAML saved",
+    "Recovery handoff",
+    "Recovery next action",
+    "Recovery UltraPlan command",
+    "Recovery prompt command",
+    "Recovery prompt saved",
+    "Release gate",
+    "Release gate reasons",
+    "Release quality completion",
+    "Request",
+    "Requested port",
+    "Restart verification",
+    "Result",
+    "Route",
+    "Run budget sends",
+    "Run budget latch",
+    "Run budget stop",
+    "Run budget unknown sends",
+    "Run result",
+    "Run summary",
+    "Runtime acceptance",
+    "Section 5",
+    "Session/REPL status",
+    "Sheet path",
+    "State dimensions changed",
+    "Status",
+    "Stop reason",
+    "Streaming",
+    "Structured stages",
+    "Suggested recovery command",
+    "Suggested YAML command",
+    "Suggested command",
+    "Surface fit",
+    "Surface fit guidance",
+    "TUI command failed",
+    "Target run ID",
+    "Telemetry",
+    "Terminal summary",
+    "Task status",
+    "Text entry target",
+    "Text input state change",
+    "Time profile",
+    "Time profile by phase",
+    "Timeout",
+    "Token echoed",
+    "Typed next actions",
+    "Typed token",
+    "UltraPlan accepted",
+    "Unverified (probe required)",
+    "Value tag at confirmation",
+    "Verification",
+    "Verification commands",
+    "Workspace",
+    "browser_readiness_applicable",
+    "browser_readiness_execution_status",
+    "resume",
+    "close",
+    "completion_contract_generated",
+    "completion_contract_path",
+    "completion_contract_path_merge_enabled",
+    "completion_contract_verification_enabled",
+    "elevated_model",
+    "external_contract_checked",
+    "external_contract_ok",
+    "human_directive",
+    "interaction_evidence_applicable",
+    "interaction_evidence_execution_status",
+    "pack_change",
+    "plan normalized",
+    "recovery_circle",
+    "retry",
+    "ゲート",
+    "保証",
+    "停止理由",
+    "変更ファイル",
+    "実行後の検証パック再確認に失敗しました",
+    "実行結果",
+    "未実行",
+    "検証",
+    "検証コマンド",
+    "次の一手",
+    "終了コード",
+    "結果",
+    "通過",
+];
+
 /// Whether `key` is a schema key whose value is a fixed identifier.
 pub fn is_fixed_schema_key(key: &str) -> bool {
     FIXED_SCHEMA_KEYS.contains(&key)
@@ -816,22 +1021,127 @@ pub fn is_fixed_container(key: &str) -> bool {
     FIXED_SCHEMA_CONTAINERS.contains(&key)
 }
 
+/// Normalize a rendered label or candidate value so leading bullets/headings
+/// and a trailing colon/space do not change whether it names a fixed label.
+fn normalize_label(value: &str) -> String {
+    let mut text = value.trim();
+    loop {
+        if let Some(rest) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
+            text = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix('#') {
+            text = rest.trim_start_matches('#').trim_start();
+            continue;
+        }
+        break;
+    }
+    let text = text.trim_end();
+    let text = text
+        .strip_suffix(':')
+        .or_else(|| text.strip_suffix('：'))
+        .unwrap_or(text)
+        .trim_end();
+    text.to_string()
+}
+
+/// The shortest normalized label fragment refused at registration. Eight
+/// characters is the credential minimum; 12 keeps ordinary eight- and
+/// nine-character words that happen to occur inside a longer label registrable
+/// while still refusing any fragment long enough to be a likely label.
+pub const MIN_FIXED_LABEL_FRAGMENT_LEN: usize = 12;
+
+/// The dynamic `Run budget (…)` line is a fixed label whose parenthesized
+/// basis/ID vary per run. Reserve only the exact fixed prefix or a complete
+/// label body ending in `)` with no colon or inner closing parenthesis, so a
+/// value that contains the label is not refused.
+fn is_run_budget_label(normalized: &str) -> bool {
+    const PREFIX: &str = "Run budget (";
+    if normalized == PREFIX {
+        return true;
+    }
+    let Some(body) = normalized
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    !body.contains(['\n', '\r', ')']) && !normalized.contains([':', '：'])
+}
+
 /// Whether `value` is exactly one of the fixed identifiers.
 pub fn is_fixed_identifier(value: &str) -> bool {
     FIXED_IDENTIFIERS.contains(&value)
 }
 
-/// Whether a credential/plain value collides with the fixed identifiers.
+/// Whether `value` is a fixed label after markup/colon normalization.
+pub fn is_fixed_label(value: &str) -> bool {
+    let normalized = normalize_label(value);
+    !normalized.is_empty()
+        && (is_run_budget_label(&normalized)
+            || FIXED_LABELS
+                .iter()
+                .any(|label| normalize_label(label) == normalized))
+}
+
+/// Whether a credential/plain value collides with the fixed labels.
 ///
-/// True when the value equals a fixed identifier, is a substring of one (a
-/// fragment of a fixed identifier would corrupt the schema when redacted), or
-/// starts with the reserved `commandagent.` schema prefix. The reverse — a fixed
-/// value appearing only inside a longer value — is not a collision.
+/// Only two shapes are refused: a normalized value equal to a normalized label,
+/// or a normalized value that is a contiguous substring of a normalized label
+/// and is at least [`MIN_FIXED_LABEL_FRAGMENT_LEN`] characters long. A label
+/// that appears inside a longer value is not refused: the longer value spans
+/// the label and is handled by the whole-line scrub.
+pub fn collides_with_fixed_label(value: &str) -> bool {
+    let normalized = normalize_label(value);
+    if normalized.is_empty() {
+        return false;
+    }
+    if is_run_budget_label(&normalized) {
+        return true;
+    }
+    let normalized_len = normalized.chars().count();
+    FIXED_LABELS.iter().any(|label| {
+        let label = normalize_label(label);
+        label == normalized
+            || (normalized_len >= MIN_FIXED_LABEL_FRAGMENT_LEN && label.contains(&normalized))
+    })
+}
+
+/// Issue #1079 rule 4: whether `value` is, at [`super::MIN_GENERIC_SECRET_LEN`]
+/// characters or more, a substring of a fixed piece that stays in a report
+/// after the whole report is masked (a heading or label with the real line
+/// breaks around it), as it is or with white space folded. Such a value would
+/// survive the masking, so it is refused instead.
+pub fn collides_with_report_piece(value: &str) -> bool {
+    let value = value.trim();
+    if value.chars().count() < super::MIN_GENERIC_SECRET_LEN {
+        return false;
+    }
+    let folded = fold_whitespace(value);
+    crate::eval_events::masked_report_pieces()
+        .iter()
+        .any(|piece| piece.contains(value) || fold_whitespace(piece).contains(&folded))
+}
+
+fn fold_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a credential/plain value collides with the fixed identifiers or
+/// fixed labels.
+///
+/// True when the value equals a fixed identifier, is a substring of one, starts
+/// with the reserved `commandagent.` schema prefix, or collides with a fixed
+/// label under [`collides_with_fixed_label`]. The reverse — a fixed value
+/// appearing only inside a longer value — is not a collision.
 pub fn collides_with_fixed_identifier(value: &str) -> bool {
     if value.is_empty() {
         return false;
     }
-    if value.starts_with("commandagent.") {
+    if value.starts_with("commandagent.")
+        || collides_with_fixed_label(value)
+        || collides_with_report_piece(value)
+    {
         return true;
     }
     FIXED_IDENTIFIERS
