@@ -104,8 +104,10 @@ evidence を読みます。能力マップ／band と repository run 一覧は�
    installer は SHA-256 チェックサムを検証し、`commandagent` を `~/.local/bin`
    へ配置します。そこが `PATH` に無ければ、installer が表示する案内に従って
    追加してください。先に script を確認する場合は、ダウンロードしてから
-   `sh install.sh` を実行します。`--version` でリリースを選び、`--prefix` で
-   インストール先を変更できます。
+   `sh install.sh` を実行します。パイプで渡す script に option を渡すときは
+   `sh -s --` の後に続けます（例: `... | sh -s -- --version <release> --prefix <dir>`）。
+   ダウンロードした script には直接渡せます（`sh install.sh --version <release> --prefix <dir>`）。
+   `--version` でリリースを選び、`--prefix` でインストール先を変更できます。
 
 4. 信頼できるプロジェクトへ移動し、REPL を起動します。
 
@@ -190,15 +192,6 @@ Linux `aarch64` はソースビルドはできてもリリース対象には含�
 サンドボックスで Seatbelt が使えない場合、Windows では `unavailable` と報告します。
 バックエンドごとの制約は[SECURITY.md](SECURITY.md)を参照してください。
 
-### ソースからの導入
-
-```bash
-git clone https://github.com/Kewton/CommandAgent.git
-cd CommandAgent
-cargo install --path .
-commandagent --help
-```
-
 ### リリース済みバイナリ
 
 Rust ツールチェーンなしで macOS（Apple Silicon・Intel）または Linux
@@ -210,10 +203,22 @@ curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/in
 ```
 
 SHA-256 検証後 `~/.local/bin` に配置します（`--version`、`--prefix` で指定可能）。
+パイプで渡す script に option を渡すときは `sh -s --` の後に続けます
+（例: `... | sh -s -- --version <release> --prefix <dir>`）。ダウンロードした
+script には直接渡せます（`sh install.sh --version <release> --prefix <dir>`）。
 `--version` を省略すると最新の安定版を、安定版がまだ無い間は最新の
 プレリリースを導入します。
 リモートスクリプトのパイプ実行にはリスクがあります。`scripts/setup.sh` はバイナリ
 取得ではなく、ソースビルドと開発環境の準備を行います。
+
+### ソースからの導入
+
+```bash
+git clone https://github.com/Kewton/CommandAgent.git
+cd CommandAgent
+cargo install --path .
+commandagent --help
+```
 
 前提条件の確認、インストール、任意のプロバイダー／プローブ設定を対話形式で
 進めるには、`./scripts/setup.sh` を実行します。非対話の安全な既定値には
@@ -283,20 +288,19 @@ commandagent --provider openai --model "<openai-model>" \
 
 REPL では、実行は必ず Gate 1 を通ります。依頼をスラッシュなしの平文で入力し、
 Gate 1 カードを確認して、表示された hash とともに `/confirm <hash>` を入力します。
-次のコマンドは状態の確認や TUI の操作を行うものです。
+次のコマンドは REPL でそのまま動作し、状態の確認や TUI の操作を行うものです。
 
 | コマンド | 用途 |
 | --- | --- |
 | `/help` | 利用できる全スラッシュコマンドを表示 |
 | `/status` | 有効な設定と準備状況を表示 |
 | `/runs` | 最近の実行と復旧可否を一覧表示 |
-| `/resume [run-id\|yaml-path]` | Gate 1 フローを通して復旧用 UltraPlan を準備 |
 | `/exit` または `/quit` | TUI を終了 |
 
-`/plan-run <goal>` と `/ultra-plan-run <goal>` は REPL では直接実行されません。
-`/resume` と同様に、依頼が確認されるまで Gate 1 フローへ戻る案内を表示します。
-直接実行するには、上に示した CLI の flag `--plan-run` と `--ultra-plan-run` を
-使います。
+`/plan-run`、`/ultra-plan-run`、`/run-plan`、`/run-ultra-plan`、`/resume` の
+ような実行のスラッシュコマンドは REPL では直接実行されず、常に Gate 1 の
+案内を返します。直接実行するには、`commandagent` で対応する CLI の flag
+`--plan-run`、`--ultra-plan-run`、`--run-plan`、`--run-ultra-plan` を使います。
 
 CLI と REPL の全リファレンスは[ユーザーガイド](docs/guide/README.md)を参照して
 ください。コントリビュータ向け契約、検証手順、歴史記録は
@@ -319,8 +323,8 @@ state ディレクトリを使います。既存の `.anvil/` runtime 入力と 
 session state は移行期間中も読み取り可能なままです。
 
 preset は `commandagent --preset <name>` で選択し、1 つの `extends` 親と
-`${ENV_NAME}` 参照を利用できます。最初に見つかる設定ファイルのトップレベル
-`default_preset = "<name>"` は `--preset` を省略したときに preset を選び、
+`${ENV_NAME}` 参照を利用できます。`--preset` を省略したときは、設定ファイルの
+探索パスで最初に見つかるトップレベル `default_preset = "<name>"` が preset を選び、
 `--no-preset` はその呼び出しで `default_preset` を無効にします。対応フィールドと
 優先順位は[設定ガイド](docs/guide/ja/configuration.md)を参照してください。
 

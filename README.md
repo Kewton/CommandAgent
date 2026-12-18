@@ -106,8 +106,11 @@ provider, and the default install path does not need a Rust toolchain.
    The installer verifies the SHA-256 checksum and installs `commandagent` to
    `~/.local/bin`; add that directory to `PATH` as the installer prints if it
    is not already there. To inspect the script first, download it and run
-   `sh install.sh`. Pass `--version` to choose a release or `--prefix` to
-   change the install directory.
+   `sh install.sh`. Pass options to the piped script after `sh -s --`, for
+   example `... | sh -s -- --version <release> --prefix <dir>`; a downloaded
+   copy takes them directly as `sh install.sh --version <release> --prefix <dir>`.
+   Use `--version` to choose a release and `--prefix` to change the install
+   directory.
 
 4. Move to a trusted project and start the REPL:
 
@@ -194,15 +197,6 @@ sandbox backend is probed at run start and reports `unavailable` below Landlock
 ABI1 (kernel 5.13), when a nested sandbox hides Seatbelt, or on Windows; see
 [SECURITY.md](SECURITY.md) for the per-backend limits.
 
-### From source
-
-```bash
-git clone https://github.com/Kewton/CommandAgent.git
-cd CommandAgent
-cargo install --path .
-commandagent --help
-```
-
 ### Prebuilt release binary
 
 Install a verified macOS (Apple Silicon or Intel) or Linux `x86_64` binary
@@ -214,10 +208,23 @@ curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/in
 ```
 
 The installer verifies SHA-256 and installs to `~/.local/bin`; use `--version`
-or `--prefix` to customize it. Without `--version` it installs the latest
-stable release, or the newest pre-release while no stable release exists. Piping a remote script has supply-chain risks.
+or `--prefix` to customize it. Pass options to the piped script after
+`sh -s --`, for example `... | sh -s -- --version <release> --prefix <dir>`;
+a downloaded copy takes them directly as
+`sh install.sh --version <release> --prefix <dir>`. Without `--version` it
+installs the latest stable release, or the newest pre-release while no stable
+release exists. Piping a remote script has supply-chain risks.
 Unlike this binary download, `scripts/setup.sh` builds from source and prepares
 the development environment.
+
+### From source
+
+```bash
+git clone https://github.com/Kewton/CommandAgent.git
+cd CommandAgent
+cargo install --path .
+commandagent --help
+```
 
 For guided prerequisite checks, installation, and optional provider/probe
 setup, run `./scripts/setup.sh`. Use `--yes` for non-interactive safe defaults
@@ -290,20 +297,21 @@ commandagent --provider openai --model "<openai-model>" \
 
 Inside the REPL, a run always goes through Gate 1: type the request as plain
 text, review the Gate 1 card, and enter `/confirm <hash>` with the printed
-hash. These commands check state or control the TUI session:
+hash. These commands work directly in the REPL to inspect state or control the
+TUI session:
 
 | Command | Purpose |
 | --- | --- |
 | `/help` | Show every available slash command |
 | `/status` | Show effective configuration and readiness |
 | `/runs` | List recent runs and recovery availability |
-| `/resume [run-id\|yaml-path]` | Prepare a recovery UltraPlan through the Gate 1 flow |
 | `/exit` or `/quit` | Leave the TUI |
 
-`/plan-run <goal>` and `/ultra-plan-run <goal>` do not run directly in the
-REPL; like `/resume`, they point back to the Gate 1 flow until the request is
-confirmed. To run them directly, use the CLI flags `--plan-run` and
-`--ultra-plan-run` shown above.
+Execution slash commands such as `/plan-run`, `/ultra-plan-run`, `/run-plan`,
+`/run-ultra-plan`, and `/resume` do not run directly in the REPL; they always
+return the Gate 1 guidance instead. To run those actions directly, use the CLI
+flags `--plan-run`, `--ultra-plan-run`, `--run-plan`, and `--run-ultra-plan`
+with `commandagent`.
 
 See the [user guide](docs/guide/README.md) for the full CLI and REPL reference.
 Browse the [documentation index](docs/README.md) for contributor contracts,
@@ -326,9 +334,9 @@ automatically. New runs, plans, repairs, and evidence use the matching
 `anvilminimal` session state remain readable during migration.
 
 A preset is selected with `commandagent --preset <name>` and may use one
-`extends` parent plus `${ENV_NAME}` references. A top-level
-`default_preset = "<name>"` in the first configuration file found selects the
-preset when `--preset` is omitted, and `--no-preset` disables it for that
+`extends` parent plus `${ENV_NAME}` references. When `--preset` is omitted, the
+first top-level `default_preset = "<name>"` found across the configuration
+search paths selects the preset, and `--no-preset` disables it for that
 invocation. See the [configuration guide](docs/guide/en/configuration.md) for
 the supported fields and precedence rules.
 
