@@ -2,10 +2,7 @@ use crate::planner::pack::catalog::PackLocator;
 
 use super::confirmation::{ConfirmationIdentity, PackSelection};
 use super::pack_catalog;
-use super::presentation::{
-    GATE_ONE_BOUNDARY_HEADINGS, GATE_ONE_FIELD_HEADINGS, contract_check_description, inline,
-    validate_complete_identity_with_locator, work_type,
-};
+use super::presentation::{contract_check_description, inline, work_type};
 
 const COMPACT_CONFIRM_PROMPT: &str = "- 確認: [y] 実行 / [n] キャンセル / [/detail] 詳細表示";
 
@@ -14,7 +11,13 @@ pub fn render_gate_one_compact(
     pack_locator: &PackLocator,
     events_path: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
-    validate_complete_identity_with_locator(identity, pack_locator)?;
+    super::presentation::render_gate_one_compact_for_events(identity, pack_locator, events_path)
+}
+
+pub(super) fn compact_card_body(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+) -> anyhow::Result<String> {
     let mut lines = vec![
         "# Gate 1 — 実行前の確認（概要）".to_string(),
         format!("- 依頼: {}", inline(&identity.request)),
@@ -38,17 +41,7 @@ pub fn render_gate_one_compact(
     }));
     compact_pack_lines(identity, pack_locator, &mut lines)?;
     lines.push(COMPACT_CONFIRM_PROMPT.to_string());
-    let raw = lines.join("\n");
-    Ok(crate::eval_events::final_sink_with_format(
-        &raw,
-        events_path,
-        Some(std::path::Path::new(&identity.workspace)),
-        GATE_ONE_FIELD_HEADINGS,
-        GATE_ONE_BOUNDARY_HEADINGS,
-        None,
-        None,
-        |heading, value| (heading == "- 依頼: ").then(|| inline(value)),
-    ))
+    Ok(lines.join("\n"))
 }
 
 fn compact_profile_line(identity: &ConfirmationIdentity) -> String {

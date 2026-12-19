@@ -9,6 +9,7 @@ use super::pack_catalog;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GateOneSurface {
     Cli,
+    CliCompact,
     Gui,
 }
 
@@ -76,6 +77,19 @@ pub fn render_gate_one_for_gui(
     render_gate_one_for_surface(identity, pack_locator, GateOneSurface::Gui, None)
 }
 
+pub(super) fn render_gate_one_compact_for_events(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+) -> anyhow::Result<String> {
+    render_gate_one_for_surface(
+        identity,
+        pack_locator,
+        GateOneSurface::CliCompact,
+        events_path,
+    )
+}
+
 fn render_gate_one_for_surface(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
@@ -83,6 +97,19 @@ fn render_gate_one_for_surface(
     events_path: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
     validate_complete_identity_with_locator(identity, pack_locator)?;
+    if surface == GateOneSurface::CliCompact {
+        let raw = super::compact_presentation::compact_card_body(identity, pack_locator)?;
+        return Ok(crate::eval_events::final_sink_with_format(
+            &raw,
+            events_path,
+            Some(std::path::Path::new(&identity.workspace)),
+            GATE_ONE_FIELD_HEADINGS,
+            GATE_ONE_BOUNDARY_HEADINGS,
+            None,
+            None,
+            |heading, value| (heading == "- 依頼: ").then(|| inline(value)),
+        ));
+    }
     let card_hash = identity.card_hash()?;
     let mut lines = vec![
         "# Gate 1 — 実行前の確認".to_string(),
@@ -163,7 +190,7 @@ fn render_gate_one_for_surface(
         ),
         match surface {
             GateOneSurface::Cli => format!("- 計画プリセット: {}", identity.pins.preset),
-            GateOneSurface::Gui => format!(
+            GateOneSurface::Gui | GateOneSurface::CliCompact => format!(
                 "- プリセット: {} 既定（選択したプロファイルの標準設定）",
                 identity.pins.preset
             ),
@@ -215,7 +242,7 @@ fn render_gate_one_for_surface(
         "これは提案であり、実行結果ではありません。".to_string(),
         match surface {
             GateOneSurface::Cli => format!("実行前にこの ID と完全一致する内容を確認してください。CLI では /confirm {card_hash} を使用します。"),
-            GateOneSurface::Gui => {
+            GateOneSurface::Gui | GateOneSurface::CliCompact => {
                 "実行前にこの ID と完全一致する内容を確認してください。".to_string()
             }
         },
