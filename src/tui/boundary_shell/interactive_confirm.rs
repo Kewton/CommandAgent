@@ -85,6 +85,24 @@ pub fn handle_gate_one_input(
     is_tty: bool,
     from_queue: bool,
 ) -> GateOneInput {
+    handle_gate_one_input_with_explicit(
+        raw_line,
+        normalized_line.strip_prefix("/confirm ").map(str::trim),
+        awaiting_hash,
+        strict,
+        is_tty,
+        from_queue,
+    )
+}
+
+pub fn handle_gate_one_input_with_explicit(
+    raw_line: &str,
+    explicit_confirm: Option<&str>,
+    awaiting_hash: Option<&str>,
+    strict: bool,
+    is_tty: bool,
+    from_queue: bool,
+) -> GateOneInput {
     match classify(
         raw_line,
         awaiting_hash.is_some(),
@@ -103,7 +121,7 @@ pub fn handle_gate_one_input(
             message: empty_enter_message(strict, is_tty),
         },
         ConfirmInput::ShorthandRefused(message) => GateOneInput::ShorthandRefused { message },
-        ConfirmInput::Other => match normalized_line.strip_prefix("/confirm ").map(str::trim) {
+        ConfirmInput::Other => match explicit_confirm {
             Some(supplied) => GateOneInput::Confirm {
                 supplied_hash: supplied.to_string(),
             },

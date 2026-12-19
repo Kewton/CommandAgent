@@ -9,8 +9,11 @@ use rustyline::error::ReadlineError;
 
 use crate::config::Config;
 use crate::tools::profile_tools::pre_run::refused_before_gate_one;
+#[cfg(test)]
+use crate::tui::boundary_shell::interactive_confirm::handle_gate_one_input;
 use crate::tui::boundary_shell::interactive_confirm::{
-    GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one, handle_gate_one_input,
+    GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one,
+    handle_gate_one_input_with_explicit,
 };
 use crate::tui::editor::{PromptInterruptAction, ReplEditor, normalize_multiline_input};
 use crate::tui::markdown::TerminalMarkdownRenderer;
@@ -93,9 +96,9 @@ pub(crate) fn run_with_pack_context(
         let line = normalize_multiline_input(&raw_line);
         let line = line.trim();
         let strict_confirmation = strict_confirmation_enabled();
-        let pending_confirm = match handle_gate_one_input(
+        let pending_confirm = match handle_gate_one_input_with_explicit(
             &raw_line,
-            line,
+            line.strip_prefix("/confirm ").map(str::trim),
             awaiting_confirmation_hash(boundary_shell.state()),
             strict_confirmation,
             interactive_tty,
