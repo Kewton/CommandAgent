@@ -9,7 +9,9 @@ use rustyline::error::ReadlineError;
 
 use crate::config::Config;
 use crate::tools::profile_tools::pre_run::refused_before_gate_one;
-use crate::tui::boundary_shell::interactive_confirm::{ConfirmInput, classify};
+use crate::tui::boundary_shell::interactive_confirm::{
+    GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one, handle_gate_one_input,
+};
 use crate::tui::editor::{PromptInterruptAction, ReplEditor, normalize_multiline_input};
 use crate::tui::markdown::TerminalMarkdownRenderer;
 use crate::tui::{InteractionUi, OutputRenderer, TerminalUi};
@@ -64,17 +66,17 @@ pub(crate) fn run_with_pack_context(
     let mut last_result = None;
 
     loop {
-        let line = if let Some(line) = ui.take_queued_input() {
+        let (line, from_queue) = if let Some(line) = ui.take_queued_input() {
             eprintln!(
                 "processing queued: {}",
                 crate::tui::input_queue::preview(&line)
             );
-            line
+            (line, true)
         } else {
             let _prompt_guard = ui.pause_for_prompt();
             let pending = ui.take_pending_input().unwrap_or_default();
             match editor.readline_with_initial("commandagent> ", (&pending, "")) {
-                Ok(line) => line,
+                Ok(line) => (line, false),
                 Err(ReadlineError::Interrupted) => match editor.take_interrupt_action() {
                     PromptInterruptAction::ClearLine => continue,
                     PromptInterruptAction::WarnBeforeExit => {
@@ -87,33 +89,26 @@ pub(crate) fn run_with_pack_context(
                 Err(err) => return Err(err.into()),
             }
         };
-        let line = normalize_multiline_input(&line);
+        let raw_line = line;
+        let line = normalize_multiline_input(&raw_line);
         let line = line.trim();
-        let awaiting_confirmation = matches!(
-            boundary_shell.state(),
-            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
-        );
         let strict_confirmation = strict_confirmation_enabled();
-        let mut shorthand_confirm = false;
-        match classify(
+        let pending_confirm = match handle_gate_one_input(
+            &raw_line,
             line,
-            awaiting_confirmation,
+            awaiting_confirmation_hash(boundary_shell.state()),
             strict_confirmation,
             interactive_tty,
+            from_queue,
         ) {
-            ConfirmInput::EmptyRefused => {
-                render_and_remember(
-                    &renderer,
-                    &mut last_result,
-                    "Empty Enter does not confirm the pending Gate 1 card. Enter an explicit `/confirm sha256:<hash>`, or in an interactive TTY `y`, `yes`, or `/confirm`; `n`, `no`, or `/cancel` discards it.",
-                )?;
+            GateOneInput::EmptyRefused { message } => {
+                render_and_remember(&renderer, &mut last_result, message)?;
                 ui.reset_interrupt();
                 continue;
             }
-            ConfirmInput::Cancel => {
-                match boundary_shell.cancel_pending_confirmation() {
+            GateOneInput::Cancel => {
+                match cancel_pending_gate_one(&mut boundary_shell, &mut active_pack_directory) {
                     Ok(()) => {
-                        active_pack_directory = None;
                         render_and_remember(
                             &renderer,
                             &mut last_result,
@@ -131,18 +126,18 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             }
-            ConfirmInput::ShorthandRefused(reason) => {
+            GateOneInput::ShorthandRefused { message } => {
                 render_and_remember(
                     &renderer,
                     &mut last_result,
-                    format!("Confirmation refused: {reason}"),
+                    format!("Confirmation refused: {message}"),
                 )?;
                 ui.reset_interrupt();
                 continue;
             }
-            ConfirmInput::Confirm => shorthand_confirm = true,
-            ConfirmInput::Other => {}
-        }
+            GateOneInput::Confirm { supplied_hash } => Some(supplied_hash),
+            GateOneInput::Other => None,
+        };
         if line.is_empty() {
             continue;
         }
@@ -470,23 +465,7 @@ pub(crate) fn run_with_pack_context(
             ui.reset_interrupt();
             continue;
         }
-        let shorthand_hash = if shorthand_confirm {
-            match boundary_shell.state() {
-                crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
-                    card_hash,
-                    ..
-                } => Some(card_hash.clone()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let confirm_supplied = line
-            .strip_prefix("/confirm ")
-            .map(str::trim)
-            .map(str::to_string)
-            .or(shorthand_hash);
-        if let Some(card_hash) = confirm_supplied.as_deref() {
+        if let Some(card_hash) = pending_confirm.as_deref() {
             let resolved_hash = match resolve_confirmation_hash(
                 boundary_shell.state(),
                 card_hash,
@@ -2015,12 +1994,9 @@ mod tests {
     }
 
     fn awaiting_card_hash(shell: &crate::tui::boundary_shell::BoundaryShell) -> String {
-        match shell.state() {
-            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
-                card_hash, ..
-            } => card_hash.clone(),
-            state => panic!("unexpected state: {state:?}"),
-        }
+        awaiting_confirmation_hash(shell.state())
+            .expect("a Gate 1 card is awaiting confirmation")
+            .to_string()
     }
 
     #[test]
@@ -2043,9 +2019,20 @@ mod tests {
             )
             .unwrap();
         let expected = awaiting_card_hash(&shorthand_shell);
-        assert_eq!(classify("y", true, false, true), ConfirmInput::Confirm);
+        let shorthand_decision = handle_gate_one_input(
+            "y\n",
+            "y",
+            awaiting_confirmation_hash(shorthand_shell.state()),
+            false,
+            true,
+            false,
+        );
+        let GateOneInput::Confirm { supplied_hash } = shorthand_decision else {
+            panic!("shorthand was not confirmed: {shorthand_decision:?}");
+        };
+        assert_eq!(supplied_hash, expected);
         let resolved =
-            resolve_confirmation_hash(shorthand_shell.state(), &expected, false).unwrap();
+            resolve_confirmation_hash(shorthand_shell.state(), &supplied_hash, false).unwrap();
         let shorthand_identity =
             confirm_gate_one(&mut shorthand_shell, &config, &context, None, &resolved).unwrap();
 
@@ -2064,12 +2051,30 @@ mod tests {
             .unwrap();
         let explicit_expected = awaiting_card_hash(&explicit_shell);
         assert_eq!(expected, explicit_expected);
+        let explicit_line = format!("/confirm {explicit_expected}");
+        let explicit_decision = handle_gate_one_input(
+            &explicit_line,
+            &explicit_line,
+            awaiting_confirmation_hash(explicit_shell.state()),
+            false,
+            true,
+            false,
+        );
+        let GateOneInput::Confirm {
+            supplied_hash: explicit_supplied,
+        } = explicit_decision
+        else {
+            panic!("explicit hash was not accepted: {explicit_decision:?}");
+        };
+        assert_eq!(explicit_supplied, explicit_expected);
+        let explicit_resolved =
+            resolve_confirmation_hash(explicit_shell.state(), &explicit_supplied, false).unwrap();
         let explicit_identity = confirm_gate_one(
             &mut explicit_shell,
             &config,
             &context,
             None,
-            &explicit_expected,
+            &explicit_resolved,
         )
         .unwrap();
         assert_eq!(shorthand_identity, explicit_identity);
@@ -2113,12 +2118,21 @@ mod tests {
         let expected = awaiting_card_hash(&shell);
         for line in ["n", "no", "/cancel"] {
             assert_eq!(
-                classify(line, true, false, true),
-                ConfirmInput::Cancel,
+                handle_gate_one_input(
+                    line,
+                    line,
+                    awaiting_confirmation_hash(shell.state()),
+                    false,
+                    true,
+                    false,
+                ),
+                GateOneInput::Cancel,
                 "{line:?}"
             );
         }
-        shell.cancel_pending_confirmation().unwrap();
+        let mut active_pack_directory = Some(root.path().join("packs/frozen"));
+        cancel_pending_gate_one(&mut shell, &mut active_pack_directory).unwrap();
+        assert!(active_pack_directory.is_none());
         assert_eq!(
             shell.state(),
             &crate::tui::boundary_shell::BoundaryState::Collecting
@@ -2165,20 +2179,34 @@ mod tests {
         let prefix = format!("sha256:{}", &digest[..8]);
 
         for line in ["y", "yes", "/confirm"] {
-            match classify(line, true, true, true) {
-                ConfirmInput::ShorthandRefused(reason) => {
+            match handle_gate_one_input(
+                line,
+                line,
+                awaiting_confirmation_hash(shell.state()),
+                true,
+                true,
+                false,
+            ) {
+                GateOneInput::ShorthandRefused { message } => {
                     assert!(
-                        reason.contains("full Gate 1 confirmation hash"),
-                        "{line:?}: {reason}"
+                        message.contains("full Gate 1 confirmation hash"),
+                        "{line:?}: {message}"
                     );
                 }
                 other => panic!("{line:?}: {other:?}"),
             }
-            match classify(line, true, false, false) {
-                ConfirmInput::ShorthandRefused(reason) => {
+            match handle_gate_one_input(
+                line,
+                line,
+                awaiting_confirmation_hash(shell.state()),
+                false,
+                false,
+                false,
+            ) {
+                GateOneInput::ShorthandRefused { message } => {
                     assert!(
-                        reason.contains("explicit Gate 1 hash"),
-                        "{line:?}: {reason}"
+                        message.contains("explicit Gate 1 hash"),
+                        "{line:?}: {message}"
                     );
                 }
                 other => panic!("{line:?}: {other:?}"),
