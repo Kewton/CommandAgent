@@ -1024,7 +1024,16 @@ where
                     reasoning,
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
-                let result = apply_default_model_guidance(config, scope, &model, overrides, result);
+                let elapsed = clock.elapsed();
+                let probe_allowed = !review && config.field_sources.run_budget.is_none();
+                let result = apply_default_model_guidance_with_detection(
+                    config,
+                    scope,
+                    &model,
+                    overrides,
+                    result,
+                    probe_allowed,
+                );
                 let response = response.filter(|_| result.is_ok());
                 // Only a reply that survived both the limit and its own parse
                 // keeps the reasoning of this call; a failed or cut turn lends
@@ -1033,7 +1042,6 @@ where
                     (Ok(_), Some(carry)) => Some(carry),
                     _ => None,
                 };
-                let elapsed = clock.elapsed();
                 crate::tui::status_bus::publish_provider_finished(elapsed);
                 if result.is_ok() {
                     crate::tui::presentation::emit_provider_turn_completed(
@@ -1421,15 +1429,64 @@ fn apply_default_model_guidance(
     overrides: Option<ProviderCallOverrides>,
     result: anyhow::Result<AssistantReply>,
 ) -> anyhow::Result<AssistantReply> {
+    apply_default_model_guidance_with_models(config, scope, model, overrides, result, None)
+}
+
+fn apply_default_model_guidance_with_models(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+    result: anyhow::Result<AssistantReply>,
+    models: Option<&[String]>,
+) -> anyhow::Result<AssistantReply> {
     match result {
         Ok(reply) => Ok(reply),
         Err(error) => {
             if model_uses_builtin_default(config, scope, model, overrides) {
-                Err(default_model::rewrite_ollama_model_not_found(error, model))
+                match models {
+                    Some(models) => Err(default_model::rewrite_ollama_model_not_found_with_models(
+                        error,
+                        model,
+                        Some(models),
+                    )),
+                    None => Err(default_model::rewrite_ollama_model_not_found(error, model)),
+                }
             } else {
                 Err(error)
             }
         }
+    }
+}
+
+fn apply_default_model_guidance_with_detection(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+    result: anyhow::Result<AssistantReply>,
+    probe_allowed: bool,
+) -> anyhow::Result<AssistantReply> {
+    let error = match result {
+        Ok(reply) => return Ok(reply),
+        Err(error) => error,
+    };
+    if !model_uses_builtin_default(config, scope, model, overrides) {
+        return Err(error);
+    }
+    if !probe_allowed || !default_model::is_ollama_model_not_found(&error, model) {
+        return apply_default_model_guidance(config, scope, model, overrides, Err(error));
+    }
+    match default_model::detect_ollama_models(&config.ollama_host, config.offline) {
+        Some(models) => apply_default_model_guidance_with_models(
+            config,
+            scope,
+            model,
+            overrides,
+            Err(error),
+            Some(&models),
+        ),
+        None => apply_default_model_guidance(config, scope, model, overrides, Err(error)),
     }
 }
 
@@ -2597,6 +2654,384 @@ mod tests {
 
         assert!(message.contains("ollama pull"), "{message}");
         assert!(!message.contains("built-in default"), "{message}");
+    }
+
+    struct OllamaGuidanceMock {
+        host: String,
+        chat_hits: Arc<AtomicUsize>,
+        tags_hits: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl OllamaGuidanceMock {
+        fn spawn(tags_body: &'static str, tags_delay: Duration) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+            let host = format!("http://{}", listener.local_addr().expect("address"));
+            listener.set_nonblocking(true).expect("nonblocking");
+            let chat_hits = Arc::new(AtomicUsize::new(0));
+            let tags_hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (chat, tags, flag) = (chat_hits.clone(), tags_hits.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut data = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    while !data.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => data.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&data);
+                    if request.starts_with("GET /api/tags ") {
+                        tags.fetch_add(1, Ordering::SeqCst);
+                        let until = Instant::now() + tags_delay;
+                        while Instant::now() < until && !flag.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        let body = tags_body;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    } else if request.starts_with("POST /api/chat ") {
+                        chat.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"error":"model not found"}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    } else {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    }
+                }
+            });
+            Self {
+                host,
+                chat_hits,
+                tags_hits,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn stop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+
+        fn chat_hits(&self) -> usize {
+            self.chat_hits.load(Ordering::SeqCst)
+        }
+
+        fn tags_hits(&self) -> usize {
+            self.tags_hits.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for OllamaGuidanceMock {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn run_ollama_guidance_chat(
+        config: &mut Config,
+        mock: &OllamaGuidanceMock,
+        scope: ProviderCallScope,
+    ) -> ProviderCallOutcome {
+        config.ollama_host = mock.host.clone();
+        config.chat_retries = 0;
+        let mut client =
+            crate::providers::client_from_config(config, false).expect("ollama client");
+        chat(
+            client.as_mut(),
+            config,
+            scope,
+            &config.model,
+            &[ConversationMessage::user("hello")],
+            &[],
+            false,
+        )
+    }
+
+    #[test]
+    fn default_source_probes_tags_once_and_lists_models_in_the_production_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut mock = OllamaGuidanceMock::spawn(
+            r#"{"models":[{"name":"qwen3:latest"},{"name":"llama3:8b"}]}"#,
+            Duration::ZERO,
+        );
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+
+        let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
+        let message = outcome.result.expect_err("guidance").to_string();
+        mock.stop();
+
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("`qwen3:latest`"), "{message}");
+        assert!(message.contains("`llama3:8b`"), "{message}");
+        assert!(message.contains("commandagent --init"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+        assert_eq!(mock.chat_hits(), 1);
+        assert_eq!(mock.tags_hits(), 1);
+    }
+
+    #[test]
+    fn explicit_flag_or_preset_404_does_not_probe_tags_and_keeps_pull_guidance() {
+        for source in ["flag", "preset:same"] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let mut mock = OllamaGuidanceMock::spawn(
+                r#"{"models":[{"name":"qwen3:latest"}]}"#,
+                Duration::ZERO,
+            );
+            let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+            config.model = crate::config::DEFAULT_MODEL.to_string();
+            config.field_sources.model = source.to_string();
+
+            let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
+            let message = outcome.result.expect_err("404").to_string();
+            mock.stop();
+
+            assert!(message.contains("ollama pull"), "{source}: {message}");
+            assert!(!message.contains("built-in default"), "{source}: {message}");
+            assert_eq!(mock.chat_hits(), 1, "{source}");
+            assert_eq!(mock.tags_hits(), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn offline_default_404_still_probes_the_loopback_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut mock =
+            OllamaGuidanceMock::spawn(r#"{"models":[{"name":"qwen3:latest"}]}"#, Duration::ZERO);
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.offline = true;
+
+        let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
+        let message = outcome.result.expect_err("guidance").to_string();
+        mock.stop();
+
+        assert!(message.contains("`qwen3:latest`"), "{message}");
+        assert!(message.contains("commandagent --init"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+        assert_eq!(mock.chat_hits(), 1);
+        assert_eq!(mock.tags_hits(), 1);
+    }
+
+    #[test]
+    fn offline_default_404_does_not_probe_a_non_loopback_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut mock =
+            OllamaGuidanceMock::spawn(r#"{"models":[{"name":"qwen3:latest"}]}"#, Duration::ZERO);
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.offline = true;
+        config.ollama_host = mock.host.replacen("127.0.0.1", "0.0.0.0", 1);
+        config.chat_retries = 0;
+        let mut client =
+            crate::providers::client_from_config(&config, false).expect("ollama client");
+
+        let outcome = chat(
+            client.as_mut(),
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            &[ConversationMessage::user("hello")],
+            &[],
+            false,
+        );
+        let message = outcome.result.expect_err("guidance").to_string();
+        mock.stop();
+
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("qwen3:latest"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+        assert_eq!(mock.chat_hits(), 1);
+        assert_eq!(mock.tags_hits(), 0);
+    }
+
+    #[test]
+    fn review_single_shot_does_not_probe_tags() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut mock =
+            OllamaGuidanceMock::spawn(r#"{"models":[{"name":"qwen3:latest"}]}"#, Duration::ZERO);
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.ollama_host = mock.host.clone();
+        config.chat_retries = 0;
+        let mut client =
+            crate::providers::client_from_config(&config, false).expect("ollama client");
+
+        let outcome = chat_with_cancel_single_shot(
+            client.as_mut(),
+            &config,
+            ProviderChatRequest {
+                scope: ProviderCallScope::Executor,
+                model: &config.model,
+                messages: &[ConversationMessage::user("review")],
+                tools: &[],
+                native_tools_enabled: false,
+            },
+            || false,
+        );
+        let message = outcome.result.expect_err("guidance").to_string();
+        mock.stop();
+
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("`qwen3:latest`"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+        assert_eq!(mock.chat_hits(), 1);
+        assert_eq!(mock.tags_hits(), 0);
+    }
+
+    #[test]
+    fn short_timeout_404_is_not_classified_as_a_timeout_when_tags_probe_is_slow() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut mock = OllamaGuidanceMock::spawn(
+            r#"{"models":[{"name":"qwen3:latest"}]}"#,
+            Duration::from_millis(1300),
+        );
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 1);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+
+        let started = Instant::now();
+        let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
+        let wall = started.elapsed();
+        let message = outcome.result.as_ref().expect_err("guidance").to_string();
+        mock.stop();
+
+        assert!(message.contains("`qwen3:latest`"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+        assert!(
+            outcome.elapsed < Duration::from_millis(500),
+            "{:?}",
+            outcome.elapsed
+        );
+        assert!(wall >= Duration::from_millis(1200), "{wall:?}");
+        assert!(!outcome.turn_timed_out(config.chat_timeout_secs, outcome.elapsed));
+        assert!(!outcome.timed_out);
+        assert_eq!(mock.chat_hits(), 1);
+        assert_eq!(mock.tags_hits(), 1);
+    }
+
+    #[derive(Clone)]
+    struct NotFoundOllamaClient;
+
+    impl ChatClient for NotFoundOllamaClient {
+        fn label(&self) -> &str {
+            "ollama"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn supports_native_tools(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn single_shot(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn chat(
+            &mut self,
+            model: &str,
+            _messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            Err(ollama_not_found(model))
+        }
+    }
+
+    const RUN_BUDGET_PROBE_CHILD: &str = "PROVIDER_CALL_RUN_BUDGET_PROBE_CHILD";
+
+    #[test]
+    fn run_budget_selected_skips_the_tags_probe() {
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let home = sandbox.path().join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "provider_call::tests::run_budget_probe_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .env(RUN_BUDGET_PROBE_CHILD, "1")
+            .env("COMMANDAGENT_RUN_BUDGET", "wallet-selected-976")
+            .output()
+            .expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn run_budget_probe_child() {
+        if std::env::var_os(RUN_BUDGET_PROBE_CHILD).is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut mock =
+            OllamaGuidanceMock::spawn(r#"{"models":[{"name":"qwen3:latest"}]}"#, Duration::ZERO);
+        let mut config = test_config(tmp.path(), tmp.path().join("events.jsonl"), 2);
+        config.model = crate::config::DEFAULT_MODEL.to_string();
+        config.field_sources.model = "default".to_string();
+        config.ollama_host = mock.host.clone();
+        let mut client = NotFoundOllamaClient;
+
+        let outcome = chat(
+            &mut client,
+            &config,
+            ProviderCallScope::Executor,
+            &config.model,
+            &[ConversationMessage::user("hello")],
+            &[],
+            false,
+        );
+        let message = outcome.result.expect_err("guidance").to_string();
+        mock.stop();
+
+        assert!(message.contains("built-in default"), "{message}");
+        assert!(message.contains("ollama list"), "{message}");
+        assert!(!message.contains("qwen3:latest"), "{message}");
+        assert!(!message.contains("ollama pull"), "{message}");
+        assert_eq!(mock.chat_hits(), 0);
+        assert_eq!(mock.tags_hits(), 0);
     }
 
     #[test]

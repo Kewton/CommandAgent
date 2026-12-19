@@ -9,6 +9,12 @@ use rustyline::error::ReadlineError;
 
 use crate::config::Config;
 use crate::tools::profile_tools::pre_run::refused_before_gate_one;
+#[cfg(test)]
+use crate::tui::boundary_shell::interactive_confirm::handle_gate_one_input;
+use crate::tui::boundary_shell::interactive_confirm::{
+    GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one,
+    handle_gate_one_input_with_explicit,
+};
 use crate::tui::editor::{PromptInterruptAction, ReplEditor, normalize_multiline_input};
 use crate::tui::markdown::TerminalMarkdownRenderer;
 use crate::tui::{InteractionUi, OutputRenderer, TerminalUi};
@@ -24,6 +30,7 @@ pub(crate) fn run_with_pack_context(
 ) -> anyhow::Result<()> {
     crate::planner::structured_stages::session_policy::resolve_from_env()?;
     let stdin_is_terminal = io::stdin().is_terminal();
+    let interactive_tty = stdin_is_terminal && io::stdout().is_terminal();
     if !stdin_is_terminal {
         if !config.fresh_session
             && let Some(resume) = config.resume.as_deref()
@@ -62,17 +69,17 @@ pub(crate) fn run_with_pack_context(
     let mut last_result = None;
 
     loop {
-        let line = if let Some(line) = ui.take_queued_input() {
+        let (line, from_queue) = if let Some(line) = ui.take_queued_input() {
             eprintln!(
                 "processing queued: {}",
                 crate::tui::input_queue::preview(&line)
             );
-            line
+            (line, true)
         } else {
             let _prompt_guard = ui.pause_for_prompt();
             let pending = ui.take_pending_input().unwrap_or_default();
             match editor.readline_with_initial("commandagent> ", (&pending, "")) {
-                Ok(line) => line,
+                Ok(line) => (line, false),
                 Err(ReadlineError::Interrupted) => match editor.take_interrupt_action() {
                     PromptInterruptAction::ClearLine => continue,
                     PromptInterruptAction::WarnBeforeExit => {
@@ -85,8 +92,55 @@ pub(crate) fn run_with_pack_context(
                 Err(err) => return Err(err.into()),
             }
         };
-        let line = normalize_multiline_input(&line);
+        let raw_line = line;
+        let line = normalize_multiline_input(&raw_line);
         let line = line.trim();
+        let strict_confirmation = strict_confirmation_enabled();
+        let pending_confirm = match handle_gate_one_input_with_explicit(
+            &raw_line,
+            line.strip_prefix("/confirm ").map(str::trim),
+            awaiting_confirmation_hash(boundary_shell.state()),
+            strict_confirmation,
+            interactive_tty,
+            from_queue,
+        ) {
+            GateOneInput::EmptyRefused { message } => {
+                render_and_remember(&renderer, &mut last_result, message)?;
+                ui.reset_interrupt();
+                continue;
+            }
+            GateOneInput::Cancel => {
+                match cancel_pending_gate_one(&mut boundary_shell, &mut active_pack_directory) {
+                    Ok(()) => {
+                        render_and_remember(
+                            &renderer,
+                            &mut last_result,
+                            "Cancelled the pending Gate 1 card; returning to Collecting.",
+                        )?;
+                    }
+                    Err(error) => {
+                        render_and_remember(
+                            &renderer,
+                            &mut last_result,
+                            format!("Cancellation refused: {error}"),
+                        )?;
+                    }
+                }
+                ui.reset_interrupt();
+                continue;
+            }
+            GateOneInput::ShorthandRefused { message } => {
+                render_and_remember(
+                    &renderer,
+                    &mut last_result,
+                    format!("Confirmation refused: {message}"),
+                )?;
+                ui.reset_interrupt();
+                continue;
+            }
+            GateOneInput::Confirm { supplied_hash } => Some(supplied_hash),
+            GateOneInput::Other => None,
+        };
         if line.is_empty() {
             continue;
         }
@@ -431,11 +485,11 @@ pub(crate) fn run_with_pack_context(
             ui.reset_interrupt();
             continue;
         }
-        if let Some(card_hash) = line.strip_prefix("/confirm ").map(str::trim) {
+        if let Some(card_hash) = pending_confirm.as_deref() {
             let resolved_hash = match resolve_confirmation_hash(
                 boundary_shell.state(),
                 card_hash,
-                strict_confirmation_enabled(),
+                strict_confirmation,
             ) {
                 Ok(hash) => hash,
                 Err(error) => {
@@ -2015,6 +2069,238 @@ mod tests {
 
         let expanded = resolve_confirmation_hash(shell.state(), &prefix, false).unwrap();
         let confirmed = shell.confirm(&expanded).unwrap();
+        assert_eq!(confirmed.card_hash(), expected);
+    }
+
+    fn awaiting_card_hash(shell: &crate::tui::boundary_shell::BoundaryShell) -> String {
+        awaiting_confirmation_hash(shell.state())
+            .expect("a Gate 1 card is awaiting confirmation")
+            .to_string()
+    }
+
+    #[test]
+    fn gate_one_shorthand_confirm_persists_full_hash_record_and_matches_explicit_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let config = session_config();
+        let context = workspace_context(root.path());
+
+        let mut shorthand_shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("shorthand/confirmations"),
+            Some(root.path().join("shorthand/events.jsonl")),
+        );
+        shorthand_shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        let expected = awaiting_card_hash(&shorthand_shell);
+        let shorthand_decision = handle_gate_one_input(
+            "y\n",
+            "y",
+            awaiting_confirmation_hash(shorthand_shell.state()),
+            false,
+            true,
+            false,
+        );
+        let GateOneInput::Confirm { supplied_hash } = shorthand_decision else {
+            panic!("shorthand was not confirmed: {shorthand_decision:?}");
+        };
+        assert_eq!(supplied_hash, expected);
+        let resolved =
+            resolve_confirmation_hash(shorthand_shell.state(), &supplied_hash, false).unwrap();
+        let shorthand_identity =
+            confirm_gate_one(&mut shorthand_shell, &config, &context, None, &resolved).unwrap();
+
+        let mut explicit_shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("explicit/confirmations"),
+            Some(root.path().join("explicit/events.jsonl")),
+        );
+        explicit_shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        let explicit_expected = awaiting_card_hash(&explicit_shell);
+        assert_eq!(expected, explicit_expected);
+        let explicit_line = format!("/confirm {explicit_expected}");
+        let explicit_decision = handle_gate_one_input(
+            &explicit_line,
+            &explicit_line,
+            awaiting_confirmation_hash(explicit_shell.state()),
+            false,
+            true,
+            false,
+        );
+        let GateOneInput::Confirm {
+            supplied_hash: explicit_supplied,
+        } = explicit_decision
+        else {
+            panic!("explicit hash was not accepted: {explicit_decision:?}");
+        };
+        assert_eq!(explicit_supplied, explicit_expected);
+        let explicit_resolved =
+            resolve_confirmation_hash(explicit_shell.state(), &explicit_supplied, false).unwrap();
+        let explicit_identity = confirm_gate_one(
+            &mut explicit_shell,
+            &config,
+            &context,
+            None,
+            &explicit_resolved,
+        )
+        .unwrap();
+        assert_eq!(shorthand_identity, explicit_identity);
+        assert_eq!(resolved, explicit_expected);
+        assert_eq!(expected.len(), "sha256:".len() + 64, "{expected}");
+
+        let record_path = match shorthand_shell.state() {
+            crate::tui::boundary_shell::BoundaryState::Confirmed(confirmed) => {
+                assert_eq!(confirmed.card_hash(), expected);
+                confirmed.record_path().to_path_buf()
+            }
+            state => panic!("unexpected state: {state:?}"),
+        };
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(record["card_hash"], expected);
+        let events = std::fs::read_to_string(root.path().join("shorthand/events.jsonl")).unwrap();
+        assert!(events.contains("\"event\":\"route_confirmed\""), "{events}");
+        assert!(
+            events.contains(&format!("\"card_hash\":\"{expected}\"")),
+            "{events}"
+        );
+    }
+
+    #[test]
+    fn gate_one_cancel_discards_pending_card_and_returns_to_collecting() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("confirmations"),
+            Some(root.path().join("events.jsonl")),
+        );
+        shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        let expected = awaiting_card_hash(&shell);
+        for line in ["n", "no", "/cancel"] {
+            assert_eq!(
+                handle_gate_one_input(
+                    line,
+                    line,
+                    awaiting_confirmation_hash(shell.state()),
+                    false,
+                    true,
+                    false,
+                ),
+                GateOneInput::Cancel,
+                "{line:?}"
+            );
+        }
+        let mut active_pack_directory = Some(root.path().join("packs/frozen"));
+        cancel_pending_gate_one(&mut shell, &mut active_pack_directory).unwrap();
+        assert!(active_pack_directory.is_none());
+        assert_eq!(
+            shell.state(),
+            &crate::tui::boundary_shell::BoundaryState::Collecting
+        );
+        assert!(resolve_confirmation_hash(shell.state(), &expected, false).is_err());
+        let mut calls = 0;
+        assert!(
+            shell
+                .dispatch(|_| {
+                    calls += 1;
+                    Ok("must not run".to_string())
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 0);
+        let record_path = root
+            .path()
+            .join("confirmations")
+            .join(format!("{}.json", expected.trim_start_matches("sha256:")));
+        assert!(
+            !record_path.exists(),
+            "cancelled card persisted a confirmation record"
+        );
+    }
+
+    #[test]
+    fn gate_one_shorthand_refused_under_strict_or_non_tty_keeps_explicit_hash_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("confirmations"),
+            Some(root.path().join("events.jsonl")),
+        );
+        shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        let expected = awaiting_card_hash(&shell);
+        let digest = expected.strip_prefix("sha256:").unwrap();
+        let prefix = format!("sha256:{}", &digest[..8]);
+
+        for line in ["y", "yes", "/confirm"] {
+            match handle_gate_one_input(
+                line,
+                line,
+                awaiting_confirmation_hash(shell.state()),
+                true,
+                true,
+                false,
+            ) {
+                GateOneInput::ShorthandRefused { message } => {
+                    assert!(
+                        message.contains("full Gate 1 confirmation hash"),
+                        "{line:?}: {message}"
+                    );
+                }
+                other => panic!("{line:?}: {other:?}"),
+            }
+            match handle_gate_one_input(
+                line,
+                line,
+                awaiting_confirmation_hash(shell.state()),
+                false,
+                false,
+                false,
+            ) {
+                GateOneInput::ShorthandRefused { message } => {
+                    assert!(
+                        message.contains("explicit Gate 1 hash"),
+                        "{line:?}: {message}"
+                    );
+                }
+                other => panic!("{line:?}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            resolve_confirmation_hash(shell.state(), &expected, true).unwrap(),
+            expected
+        );
+        assert!(resolve_confirmation_hash(shell.state(), &prefix, true).is_err());
+        assert_eq!(
+            resolve_confirmation_hash(shell.state(), &prefix, false).unwrap(),
+            expected
+        );
+        let confirmed = shell.confirm(&expected).unwrap();
         assert_eq!(confirmed.card_hash(), expected);
     }
 

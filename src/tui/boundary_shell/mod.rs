@@ -7,6 +7,7 @@ pub mod directive_regression;
 pub mod directive_session;
 pub mod family_catalog;
 pub mod generic_route;
+pub mod interactive_confirm;
 pub mod pack_catalog;
 pub mod presentation;
 pub mod recovery_run;
@@ -424,6 +425,14 @@ impl BoundaryShell {
             BoundaryState::Confirmed(confirmed) => Ok(confirmed),
             _ => unreachable!(),
         }
+    }
+
+    pub fn cancel_pending_confirmation(&mut self) -> anyhow::Result<()> {
+        if !matches!(self.state, BoundaryState::AwaitingConfirmation { .. }) {
+            bail!("no Gate 1 proposal is awaiting confirmation");
+        }
+        self.state = BoundaryState::Collecting;
+        Ok(())
     }
 
     pub fn dispatch(
@@ -933,6 +942,51 @@ mod tests {
             repl_source.contains("execution_slash_requires_gate_one(line)"),
             "REPL execution boundary bypassed the D-3c guard"
         );
+    }
+
+    #[test]
+    fn cancel_pending_confirmation_discards_the_card_and_returns_to_collecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = BoundaryShell::new(dir.path().join("confirmations"), None);
+        shell
+            .begin_gate_one(
+                proposal(),
+                "request",
+                dir.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        assert!(matches!(
+            shell.state(),
+            BoundaryState::AwaitingConfirmation { .. }
+        ));
+        shell.cancel_pending_confirmation().unwrap();
+        assert_eq!(shell.state(), &BoundaryState::Collecting);
+        let mut calls = 0;
+        assert!(
+            shell
+                .dispatch(|_| {
+                    calls += 1;
+                    Ok("must not run".to_string())
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 0);
+        assert!(shell.cancel_pending_confirmation().is_err());
+        shell
+            .begin_gate_one(
+                proposal(),
+                "request",
+                dir.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        assert!(matches!(
+            shell.state(),
+            BoundaryState::AwaitingConfirmation { .. }
+        ));
     }
 
     #[test]
