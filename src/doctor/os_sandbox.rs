@@ -22,6 +22,8 @@ pub(crate) fn check(
     offline: bool,
     dev_server_ports: Vec<u16>,
 ) -> DoctorCheck {
+    #[cfg(test)]
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire_unless_owned();
     let diagnosis =
         os_sandbox::diagnose(mode, workspace_root, state_dir, offline, dev_server_ports);
     map(&diagnosis.status)
@@ -226,6 +228,7 @@ mod tests {
 
     #[test]
     fn consistent_status_agrees_with_diagnosis_of_an_explicit_host_free_state() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let policy = SandboxPolicy::new(dir.path(), &dir.path().join("tmp"));
         let available = os_sandbox::diagnosis_for_test(
@@ -247,6 +250,7 @@ mod tests {
 
     #[test]
     fn repl_doctor_diagnose_uses_auto_sandbox_mode() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
         let state_dir = dir.path().join("state").to_string_lossy().into_owned();

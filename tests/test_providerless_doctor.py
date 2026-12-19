@@ -246,6 +246,13 @@ KEV_CHECK_JQ = (
     "( .checks[] | select(.id == \"provider.kev_reachability\") | .message )"
 )
 
+RUN_BUDGET_KEV_JQ = (
+    "( .checks[] | select(.id == \"provider.kev_reachability\") "
+    "| [.id, .status, .details.source, (.details.reachable | tostring), .details.refusal] | @tsv ), "
+    "( .checks[] | select(.id == \"provider.kev_reachability\") | .message ), "
+    "( .checks[] | select(.id == \"provider.run_budget\") | [.id, .status] | @tsv )"
+)
+
 MOCK_FAILURES = [
     "MOCK_NOT_READY",
     "MOCK_NO_HIT",
@@ -255,13 +262,20 @@ MOCK_FAILURES = [
 
 
 def compat_doctor_json_command(
-    request_pattern_lines: str = "", jq_program: str = DOCTOR_JSON_LIST_JQ
+    request_pattern_lines: str = "",
+    jq_program: str = DOCTOR_JSON_LIST_JQ,
+    extra_args: str = "",
+    env_prefix: str = "",
 ) -> str:
+    invocation = '"$BIN" --doctor --json'
+    if extra_args:
+        invocation += f" {extra_args}"
+    invocation += ' </dev/null >"$T/doctor.json" 2>"$T/doctor.err"'
     return "\n".join(
         [
             compat_mock_start(),
             compat_config(request_pattern_lines),
-            '"$BIN" --doctor --json </dev/null >"$T/doctor.json" 2>"$T/doctor.err"',
+            f"{env_prefix}{invocation}",
             "rc=$?",
             mock_stop(),
             f"jq -r '{jq_program}' \"$T/doctor.json\"",
@@ -663,6 +677,126 @@ def test_doctor_json_reports_os_sandbox_and_command_infer_checks_without_kev(
                 "hits=1",
             ],
             must_not_contain=["provider.kev_reachability", *MOCK_FAILURES],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_json_with_enable_kev_reports_kev_reachability(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(
+                jq_program=KEV_CHECK_JQ,
+                extra_args="--enable-kev",
+                env_prefix='KEV_BASE_URL="http://127.0.0.1:$PORT" ',
+            ),
+            exit_code=0,
+            stdout_contains=[
+                "provider.kev_reachability\tprovider\tpass\tkev\ttrue",
+                "CommandKev server reachable",
+                "hits=2",
+            ],
+            must_not_contain=MOCK_FAILURES,
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_json_with_kev_enabled_env_reports_kev_reachability(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(
+                jq_program=KEV_CHECK_JQ,
+                env_prefix='KEV_ENABLED=1 KEV_BASE_URL="http://127.0.0.1:$PORT" ',
+            ),
+            exit_code=0,
+            stdout_contains=[
+                "provider.kev_reachability\tprovider\tpass\tkev\ttrue",
+                "CommandKev server reachable",
+                "hits=2",
+            ],
+            must_not_contain=MOCK_FAILURES,
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+@pytest.mark.parametrize(
+    ("request_pattern_lines", "extra_args", "env_prefix", "source", "refusal"),
+    [
+        (
+            'request_pattern = "jev"\n'
+            'request_pattern_endpoint = "http://127.0.0.1:$PORT/v1/systemone"',
+            "",
+            "COMMANDAGENT_RUN_BUDGET=wallet-1362 ",
+            "request_pattern",
+            "the run budget refused the entry: Unmetered(RequestPattern)",
+        ),
+        (
+            "",
+            "--enable-kev",
+            'KEV_BASE_URL="http://127.0.0.1:$PORT" '
+            "COMMANDAGENT_RUN_BUDGET=wallet-1362 ",
+            "kev",
+            "the run budget refused the entry: Unmetered(KevSidecar)",
+        ),
+        (
+            "",
+            "",
+            'KEV_ENABLED=1 KEV_BASE_URL="http://127.0.0.1:$PORT" '
+            "COMMANDAGENT_RUN_BUDGET=wallet-1362 ",
+            "kev",
+            "the run budget refused the entry: Unmetered(KevSidecar)",
+        ),
+    ],
+    ids=["request-pattern", "enable-kev", "kev-enabled-env"],
+)
+def test_selected_run_budget_sends_no_kev_or_request_pattern_probe(
+    request_pattern_lines: str,
+    extra_args: str,
+    env_prefix: str,
+    source: str,
+    refusal: str,
+    binary: Path,
+    guard: harness.NetworkGuard,
+    case_path: str,
+) -> None:
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(
+                request_pattern_lines,
+                RUN_BUDGET_KEV_JQ,
+                extra_args=extra_args,
+                env_prefix=env_prefix,
+            ),
+            exit_code="nonzero",
+            stdout_contains=[
+                f"provider.kev_reachability\twarn\t{source}\tnull\t{refusal}",
+                "run budget",
+                "provider.run_budget\tfail",
+                "hits=0",
+            ],
+            must_not_contain=[
+                "reachable (HTTP",
+                "unreachable (",
+                *MOCK_FAILURES,
+            ],
         ),
         binary,
         guard,

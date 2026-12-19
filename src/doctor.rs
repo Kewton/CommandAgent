@@ -332,7 +332,9 @@ fn collect_report(
         dev_server_ports,
     ));
     add_interaction_probe_check(&mut checks, root);
-    if let Some(check) = kev::check_for_cli(root, options.kev_enabled, options.request_pattern) {
+    if let Some(check) =
+        kev::check_for_cli(root, resolved, options.kev_enabled, options.request_pattern)
+    {
         checks.push(check);
     }
     checks.push(writable_directory_check(
@@ -2193,6 +2195,7 @@ mod tests {
 
     #[test]
     fn missing_preset_environment_reference_is_a_failed_doctor_check() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
         std::fs::write(
