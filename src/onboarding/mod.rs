@@ -652,6 +652,9 @@ fn handle_remote_key(
     remote: RemoteKind,
 ) -> anyhow::Result<KeyFlow> {
     let key_name = remote.key_name();
+    if ctx.home.is_none() && (ctx.key_present)(key_name) {
+        return Ok(KeyFlow::Present);
+    }
     let home = match ctx.home {
         Some(home) if !home.as_os_str().is_empty() && home.is_absolute() => home,
         Some(home) => {
@@ -707,7 +710,7 @@ fn handle_remote_key(
             return Ok(KeyFlow::Manual);
         }
         StoreState::Loaded(_) => {
-            print_manual_key_steps(terminal, key_name, Some(home), true);
+            print_manual_key_steps(terminal, key_name, Some(home), false);
             return Ok(KeyFlow::Manual);
         }
         StoreState::Absent => {}

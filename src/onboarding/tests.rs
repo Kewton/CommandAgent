@@ -2557,6 +2557,10 @@ struct FakeOps {
     bytes: VecDeque<u8>,
     stdin_results: VecDeque<ReadResult>,
     stdin_nval: bool,
+    timeout_nval: bool,
+    timeout_failed: bool,
+    last_timeout_poll: bool,
+    signal_nval: Option<usize>,
     signals: VecDeque<usize>,
     signal_results: VecDeque<ReadResult>,
     signal_read_fds: Vec<(RawFd, usize)>,
@@ -2580,6 +2584,10 @@ impl FakeOps {
             bytes: bytes.iter().copied().collect(),
             stdin_results: VecDeque::new(),
             stdin_nval: false,
+            timeout_nval: false,
+            timeout_failed: false,
+            last_timeout_poll: false,
+            signal_nval: None,
             signals: VecDeque::new(),
             signal_results: VecDeque::new(),
             signal_read_fds: Vec::new(),
@@ -2650,6 +2658,7 @@ impl TerminalOps for FakeOps {
         for fd in fds.iter_mut() {
             fd.revents = 0;
         }
+        self.last_timeout_poll = timeout_ms >= 0;
         if self.stdin_nval {
             if let Some(slot) = fds.get_mut(0) {
                 slot.revents = libc::POLLNVAL;
@@ -2657,6 +2666,12 @@ impl TerminalOps for FakeOps {
             return PollResult::Ready(1);
         }
         if timeout_ms < 0 {
+            if let Some(index) = self.signal_nval.take() {
+                if let Some(slot) = fds.get_mut(index + 1) {
+                    slot.revents = libc::POLLNVAL;
+                }
+                return PollResult::Ready(1);
+            }
             if let Some(index) = self.signals.pop_front() {
                 if let Some(slot) = fds.get_mut(index + 1) {
                     slot.revents = libc::POLLIN;
@@ -2671,7 +2686,13 @@ impl TerminalOps for FakeOps {
             }
             return PollResult::Ready(0);
         }
-        if !self.bytes.is_empty() || !self.stdin_results.is_empty() {
+        if self.timeout_nval {
+            if let Some(slot) = fds.get_mut(0) {
+                slot.revents = libc::POLLNVAL;
+            }
+            return PollResult::Ready(1);
+        }
+        if !self.bytes.is_empty() || !self.stdin_results.is_empty() || self.timeout_failed {
             if let Some(slot) = fds.get_mut(0) {
                 slot.revents = libc::POLLIN;
             }
@@ -2683,6 +2704,10 @@ impl TerminalOps for FakeOps {
 
     fn read(&mut self, fd: RawFd, buffer: &mut [u8]) -> ReadResult {
         if fd == self.stdin_fd {
+            if self.last_timeout_poll && self.timeout_failed {
+                self.timeout_failed = false;
+                return ReadResult::Failed;
+            }
             if let Some(result) = self.stdin_results.pop_front() {
                 return result;
             }
@@ -2823,6 +2848,36 @@ fn term_read_retry_continues_to_the_line() {
     ops.stdin_results.push_back(ReadResult::Retry);
     let line = expect_line(term::read_hidden_line(&mut ops, 0, "prompt: "));
     assert_eq!(line, "ok");
+    assert_termios_restored(&ops);
+}
+
+#[test]
+fn term_read_byte_timeout_nval_and_failure_cancel_and_restore() {
+    let mut nval = FakeOps::new(&[0x1b]);
+    nval.timeout_nval = true;
+    let err = term::read_hidden_line(&mut nval, 0, "prompt: ")
+        .err()
+        .expect("timeout POLLNVAL cancels");
+    assert_eq!(err.code, 130);
+    assert_termios_restored(&nval);
+
+    let mut failed = FakeOps::new(&[0x1b]);
+    failed.timeout_failed = true;
+    let err = term::read_hidden_line(&mut failed, 0, "prompt: ")
+        .err()
+        .expect("timeout read failure cancels");
+    assert_eq!(err.code, 130);
+    assert_termios_restored(&failed);
+}
+
+#[test]
+fn term_signal_pipe_poll_nval_cancels_and_restores() {
+    let mut ops = FakeOps::new(&[]);
+    ops.signal_nval = Some(1);
+    let err = term::read_hidden_line(&mut ops, 0, "prompt: ")
+        .err()
+        .expect("signal POLLNVAL cancels");
+    assert_eq!(err.code, 130);
     assert_termios_restored(&ops);
 }
 
@@ -3217,4 +3272,78 @@ fn is_present_treats_empty_whitespace_and_non_utf8_env_as_absent() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn home_unset_with_configured_env_key_writes_workspace_config_and_continues() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    let mut config = WizardConfig::new(Path::new("/nonexistent-home-1359"), workspace.path(), &env);
+    config.home = None;
+    config.keys = vec!["OPENAI_API_KEY".to_string()];
+    let mut terminal = ScriptedTerminal::tty().with_lines(&["1", ""]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    )
+    .expect("HOME unset with configured env key");
+    assert!(!exit, "configured key continues to the REPL");
+    assert!(terminal.combined().contains("OPENAI_API_KEY: configured"));
+    assert!(
+        terminal
+            .prompts
+            .iter()
+            .all(|prompt| !prompt.contains("Enter a key"))
+    );
+    let path = workspace.path().join(".commandagent/config.toml");
+    let text = std::fs::read_to_string(&path).expect("workspace config");
+    assert!(text.contains("provider = \"openai\""));
+    assert!(text.contains("model = \"gpt-5.6-terra\""));
+}
+
+#[test]
+fn loaded_snapshot_with_missing_credentials_file_shows_export_only() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let dir = private_dir(home.path());
+    let credentials = dir.join("credentials.env");
+    write_private_file(&credentials, b"OPENAI_API_KEY=\n");
+    let state = crate::config::credentials_store::load_from_home(home.path());
+    assert!(matches!(state, StoreState::Loaded(_)));
+    std::fs::remove_file(&credentials).expect("remove credentials file");
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    let mut config = WizardConfig::new(home.path(), workspace.path(), &env);
+    config.store = state;
+    let mut terminal = ScriptedTerminal::tty().with_lines(&["1", ""]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    )
+    .expect("loaded snapshot without file");
+    assert!(exit);
+    let combined = terminal.combined();
+    assert!(
+        combined.contains("export OPENAI_API_KEY=<your key>"),
+        "{combined}"
+    );
+    assert!(!combined.contains("$EDITOR"), "{combined}");
+    assert!(
+        terminal
+            .prompts
+            .iter()
+            .all(|prompt| !prompt.contains("Enter a key")),
+        "{combined}"
+    );
+    assert!(!credentials.exists());
+    assert!(home.path().join(".commandagent/config.toml").exists());
 }
