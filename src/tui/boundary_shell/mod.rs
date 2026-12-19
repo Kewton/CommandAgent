@@ -1,6 +1,7 @@
 pub mod acceptance;
 pub mod ambiguity;
 pub mod band_catalog;
+pub mod compact_presentation;
 pub mod confirmation;
 pub mod directive;
 pub mod directive_regression;

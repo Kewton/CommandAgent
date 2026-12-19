@@ -12,9 +12,9 @@ enum GateOneSurface {
     Gui,
 }
 
-const GATE_ONE_FIELD_HEADINGS: &[&str] = &["- 依頼: "];
+pub(super) const GATE_ONE_FIELD_HEADINGS: &[&str] = &["- 依頼: "];
 
-const GATE_ONE_BOUNDARY_HEADINGS: &[&str] = &[
+pub(super) const GATE_ONE_BOUNDARY_HEADINGS: &[&str] = &[
     "# Gate 1 — 実行前の確認",
     "## 実行する内容",
     "- プロファイル: ",
@@ -248,11 +248,11 @@ fn duration_estimate_line(identity: &ConfirmationIdentity) -> String {
     }
 }
 
-fn inline(value: &str) -> String {
+pub(super) fn inline(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn work_type(identity: &ConfirmationIdentity) -> String {
+pub(super) fn work_type(identity: &ConfirmationIdentity) -> String {
     let profile = match identity.profile.as_str() {
         "python-cli" => "Python CLI ツール",
         "nextjs" => "Web アプリ",
@@ -281,7 +281,7 @@ fn work_type(identity: &ConfirmationIdentity) -> String {
     )
 }
 
-fn contract_check_description(profile: &str, check: &str, contract_ref: &str) -> String {
+pub(super) fn contract_check_description(profile: &str, check: &str, contract_ref: &str) -> String {
     let description = match (profile, check) {
         ("python-cli", "C1") => "実行動作: 通常のコマンドは成功し、不正な入力はエラーになる",
         ("python-cli", "C2") => {
@@ -657,7 +657,7 @@ fn validate_complete_identity(identity: &ConfirmationIdentity) -> anyhow::Result
     pack_catalog::validate_selection(&identity.profile, &identity.intent, &identity.pack)
 }
 
-fn validate_complete_identity_with_locator(
+pub(super) fn validate_complete_identity_with_locator(
     identity: &ConfirmationIdentity,
     locator: &PackLocator,
 ) -> anyhow::Result<()> {

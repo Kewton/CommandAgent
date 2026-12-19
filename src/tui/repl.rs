@@ -215,6 +215,12 @@ pub(crate) fn run_with_pack_context(
             }
             _ => {}
         }
+        if line == "/detail" {
+            let detail = render_gate_one_detail(&config, boundary_shell.state(), &pack_context);
+            render_command_result(&renderer, &mut last_result, detail)?;
+            ui.reset_interrupt();
+            continue;
+        }
         if line == "/packs" {
             let (profile, intent) = active_identity
                 .as_ref()
@@ -293,11 +299,18 @@ pub(crate) fn run_with_pack_context(
                 }
             };
             let changed = changed.clone();
-            let card = render_gate_one_card(&config, &changed, &pack_context)?;
+            let full_card = render_gate_one_full_card(&config, &changed, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 pack change proposal",
-                &card,
+                &full_card,
+            )?;
+            let card = render_gate_one_card(
+                &config,
+                &changed,
+                &pack_context,
+                interactive_tty,
+                strict_confirmation,
             )?;
             render_and_remember(&renderer, &mut last_result, card)?;
             active_pack_directory = changed_directory;
@@ -672,11 +685,18 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
-            let card = render_gate_one_card(&config, identity, &pack_context)?;
+            let full_card = render_gate_one_full_card(&config, identity, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 proposal",
-                &card,
+                &full_card,
+            )?;
+            let card = render_gate_one_card(
+                &config,
+                identity,
+                &pack_context,
+                interactive_tty,
+                strict_confirmation,
             )?;
             render_and_remember(&renderer, &mut last_result, card)?;
             // Keep the exact directory this card froze, so its confirmation
@@ -901,7 +921,9 @@ fn boundary_shell_for(config: &Config) -> crate::tui::boundary_shell::BoundarySh
     .with_workspace_root(config.workspace_root.clone())
 }
 
-fn render_gate_one_card(
+const DETAIL_REQUIRES_GATE_ONE: &str = "No Gate 1 card is awaiting confirmation; /detail shows the complete card only while a Gate 1 card awaits confirmation.";
+
+fn render_gate_one_full_card(
     config: &Config,
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     pack_context: &pack_selection::ReplPackContext,
@@ -911,6 +933,36 @@ fn render_gate_one_card(
         pack_context.locator(),
         config.eval_events_path.as_deref(),
     )
+}
+
+fn render_gate_one_card(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    pack_context: &pack_selection::ReplPackContext,
+    interactive_tty: bool,
+    strict_confirmation: bool,
+) -> anyhow::Result<String> {
+    if interactive_tty && !strict_confirmation {
+        return crate::tui::boundary_shell::compact_presentation::render_gate_one_compact(
+            identity,
+            pack_context.locator(),
+            config.eval_events_path.as_deref(),
+        );
+    }
+    render_gate_one_full_card(config, identity, pack_context)
+}
+
+fn render_gate_one_detail(
+    config: &Config,
+    state: &crate::tui::boundary_shell::BoundaryState,
+    pack_context: &pack_selection::ReplPackContext,
+) -> anyhow::Result<String> {
+    match state {
+        crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { identity, .. } => {
+            render_gate_one_full_card(config, identity, pack_context)
+        }
+        _ => Ok(DETAIL_REQUIRES_GATE_ONE.to_string()),
+    }
 }
 
 fn generic_pack_refusal(
@@ -5144,7 +5196,8 @@ mod tests {
                 crate::tui::boundary_shell::confirmation::PackSelection::None,
             )
             .unwrap();
-            let card = render_gate_one_card(&config, &identity, &pack_context).unwrap();
+            let card =
+                render_gate_one_card(&config, &identity, &pack_context, false, false).unwrap();
             for fragment in leaked {
                 assert!(!card.contains(fragment), "{fragment} leaked: {card}");
             }
@@ -5171,6 +5224,77 @@ mod tests {
             assert!(proposal.contains("- Directive: "), "{proposal}");
         }
         crate::sensitive_data::reset_scopes_for_tests();
+    }
+
+    #[test]
+    fn gate_one_card_is_compact_only_in_non_strict_interactive_tty() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let context = workspace_context(root.path());
+        let identity = boundary_identity(&config, PackSelection::None, context.locator());
+
+        let compact = render_gate_one_card(&config, &identity, &context, true, false).unwrap();
+        assert!(compact.lines().count() <= 15, "{compact}");
+        assert!(compact.contains("- 変更可能な範囲:"), "{compact}");
+        assert!(
+            compact.contains("- 確認: [y] 実行 / [n] キャンセル / [/detail] 詳細表示"),
+            "{compact}"
+        );
+        assert!(!compact.contains("確認 ID"), "{compact}");
+
+        for (interactive_tty, strict) in [(false, false), (true, true)] {
+            let full = render_gate_one_card(&config, &identity, &context, interactive_tty, strict)
+                .unwrap();
+            assert!(
+                full.contains("確認 ID (内容が1つでも変わると ID も変わります): sha256:"),
+                "{full}"
+            );
+            assert!(full.contains(&identity.card_hash().unwrap()), "{full}");
+        }
+    }
+
+    #[test]
+    fn detail_shows_the_full_card_only_while_gate_one_awaits_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let context = workspace_context(root.path());
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("confirmations"),
+            Some(root.path().join("events.jsonl")),
+        );
+
+        assert_eq!(
+            render_gate_one_detail(&config, shell.state(), &context).unwrap(),
+            DETAIL_REQUIRES_GATE_ONE
+        );
+
+        let identity = shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap()
+            .clone();
+        let before = shell.state().clone();
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+        assert_eq!(shell.state(), &before);
+        assert!(detail.contains("# Gate 1 — 実行前の確認"), "{detail}");
+        assert!(
+            detail.contains("確認 ID (内容が1つでも変わると ID も変わります): "),
+            "{detail}"
+        );
+        assert!(detail.contains(&identity.card_hash().unwrap()), "{detail}");
+        assert!(detail.contains("追加の検証パック: 選択なし"), "{detail}");
+        assert!(detail.contains("ほかに利用可能な検証パック:"), "{detail}");
     }
 
     /// A terminal presentation for `identity`, using its own card hash.
