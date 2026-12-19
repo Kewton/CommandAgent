@@ -4,3 +4,6 @@
 {"command":"/confirm sha256:77cd5e23","minimum_prefix_digits":8,"persisted_hash":"full_sha256","strict_environment":"COMMANDAGENT_STRICT_CONFIRM=1"}
 {"history":"workspace_scoped","legacy_shared_history":"ignored_and_preserved","hint_minimum_characters":2,"hint_scope":"one_terminal_line"}
 {"commands":["/help [command]","/status","/clear","/last"],"help":"grouped","status_first":"current_execution"}
+{"command":"/confirm","shorthand_commands":["y","yes"],"match":"exact_trimmed_case_insensitive","mode":"interactive_tty","persisted_hash":"full_sha256","empty_enter":"refused"}
+{"command":"/cancel","shorthands":["n","no"],"effect":"discard_pending_gate_one_card","returns_to":"Collecting"}
+{"shorthand":"y|yes|/confirm","refused_when":["COMMANDAGENT_STRICT_CONFIRM=1","non_tty_stdin_or_stdout"],"requires":"explicit_hash"}
