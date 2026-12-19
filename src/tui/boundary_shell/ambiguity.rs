@@ -13,6 +13,7 @@ use super::route::{DeterministicResolution, DeterministicRouteResult, RouteCandi
 
 const CLASSIFIER_PROMPT_VERSION: &str = "d3c-route-v1";
 const CLASSIFIER_MAX_RESPONSE_BYTES: usize = 512;
+pub const PARSE_REASON_CLASSIFIER_NO_CANDIDATE: &str = "typed_unknown:classifier_no_candidate";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposalStatus {
@@ -47,6 +48,12 @@ struct ClassifierOutput {
     family: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassifierNoCandidateOutput {
+    none: bool,
+}
+
 pub fn propose_route(
     deterministic: DeterministicRouteResult,
     request: &str,
@@ -79,7 +86,7 @@ pub fn propose_route(
             provenance.used = true;
             classify_closed_candidates(
                 request,
-                &deterministic.candidates,
+                &deterministic,
                 &config.classifier_model,
                 classifier,
                 config,
@@ -107,21 +114,30 @@ pub fn propose_route(
 
 fn classify_closed_candidates(
     request: &str,
-    candidates: &[RouteCandidate],
+    deterministic: &DeterministicRouteResult,
     model: &str,
     classifier: &mut dyn ChatClient,
     config: &Config,
     is_cancelled: &dyn Fn() -> bool,
     provenance: &mut ClassifierProvenance,
 ) -> Option<RouteCandidate> {
+    let candidates = &deterministic.candidates;
+    let allow_no_candidate =
+        !super::generic_route::observations_have_route_evidence(&deterministic.observations);
     let keys = candidates.iter().map(candidate_key).collect::<Vec<_>>();
+    let no_candidate_option = if allow_no_candidate {
+        "\nIf none of the registered candidates applies, return exactly {\"none\": true}."
+    } else {
+        ""
+    };
     let prompt = format!(
         "D-3c route proposal classifier ({CLASSIFIER_PROMPT_VERSION}).\n\
          Choose exactly one registered candidate. This is a proposal and cannot dispatch work.\n\
          Return one JSON object with exactly profile, intent, family.\n\
          Request:\n{request}\n\
-         Registered candidates:\n{}",
-        keys.join("\n")
+         Registered candidates:\n{}{}",
+        keys.join("\n"),
+        no_candidate_option
     );
     let messages = [
         ConversationMessage::system(
@@ -152,9 +168,17 @@ fn classify_closed_candidates(
         }
     };
     provenance.raw_response_hash = Some(sha256(response.as_bytes()));
-    let output = match serde_json::from_str::<ClassifierOutput>(response.trim()) {
+    let trimmed = response.trim();
+    let output = match serde_json::from_str::<ClassifierOutput>(trimmed) {
         Ok(output) => output,
         Err(error) => {
+            if allow_no_candidate
+                && let Ok(choice) = serde_json::from_str::<ClassifierNoCandidateOutput>(trimmed)
+                && choice.none
+            {
+                provenance.parse_reason = PARSE_REASON_CLASSIFIER_NO_CANDIDATE.to_string();
+                return None;
+            }
             provenance.parse_reason = format!("typed_unknown:invalid_output:{error}");
             return None;
         }
@@ -494,6 +518,251 @@ mod tests {
         assert!(proposal.classifier.parse_reason.contains("aborted_by_user"));
         let events = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
         assert!(events.contains("\"event\":\"provider_turn_aborted_by_user\""));
+    }
+
+    #[derive(Clone)]
+    struct RecordingClassifier {
+        response: String,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl RecordingClassifier {
+        fn responding(response: &str) -> Self {
+            Self {
+                response: response.to_string(),
+                prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn last_prompt(&self) -> String {
+            self.prompts
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    impl ChatClient for RecordingClassifier {
+        fn label(&self) -> &str {
+            "recording"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            messages: &[ConversationMessage],
+            _tools: &[ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<AssistantReply> {
+            let prompt = messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.prompts.lock().unwrap().push(prompt);
+            Ok(AssistantReply::text(self.response.clone()))
+        }
+    }
+
+    fn result_with_observations(
+        resolution: DeterministicResolution,
+        candidates: Vec<RouteCandidate>,
+        observations: Vec<RouteBasis>,
+    ) -> DeterministicRouteResult {
+        DeterministicRouteResult {
+            resolution,
+            candidates,
+            observations,
+            inventory_omitted: 0,
+        }
+    }
+
+    fn closed_prompt() -> String {
+        "D-3c route proposal classifier (d3c-route-v1).\n\
+         Choose exactly one registered candidate. This is a proposal and cannot dispatch work.\n\
+         Return one JSON object with exactly profile, intent, family.\n\
+         Request:\nrequest\n\
+         Registered candidates:\n\
+         ingest × create × list\n\
+         ingest × create × table"
+            .to_string()
+    }
+
+    #[test]
+    fn evidence_free_ambiguous_offers_the_explicit_no_candidate_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut classifier = RecordingClassifier::responding(r#"{"none": true}"#);
+        let proposal = propose_route(
+            result(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config(dir.path()),
+            &|| false,
+        );
+        assert!(proposal.selected.is_none());
+        assert_eq!(
+            proposal.classifier.parse_reason,
+            PARSE_REASON_CLASSIFIER_NO_CANDIDATE
+        );
+        assert_eq!(
+            classifier.last_prompt(),
+            format!(
+                "{}\nIf none of the registered candidates applies, return exactly {{\"none\": true}}.",
+                closed_prompt()
+            )
+        );
+    }
+
+    #[test]
+    fn intent_only_observation_is_not_profile_or_family_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut classifier = RecordingClassifier::responding(r#"{"none": true}"#);
+        let proposal = propose_route(
+            result_with_observations(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+                vec![RouteBasis {
+                    rule: "request.intent.create",
+                    observation: "create".to_string(),
+                }],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config(dir.path()),
+            &|| false,
+        );
+        assert_eq!(
+            proposal.classifier.parse_reason,
+            PARSE_REASON_CLASSIFIER_NO_CANDIDATE
+        );
+        assert!(
+            classifier
+                .last_prompt()
+                .ends_with("return exactly {\"none\": true}.")
+        );
+    }
+
+    #[test]
+    fn evidence_bearing_ambiguous_prompt_is_byte_identical_to_the_closed_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        for rule in [
+            "explicit.profile",
+            "workspace.snapshots",
+            "request.profile.cli",
+            "explicit.family",
+            "request.family",
+            "material.family.list",
+        ] {
+            let mut classifier = RecordingClassifier::responding(
+                r#"{"profile":"ingest","intent":"create","family":"table"}"#,
+            );
+            let proposal = propose_route(
+                result_with_observations(
+                    DeterministicResolution::Ambiguous,
+                    vec![
+                        candidate(TaskFamilyId::List),
+                        candidate(TaskFamilyId::Table),
+                    ],
+                    vec![RouteBasis {
+                        rule,
+                        observation: "evidence".to_string(),
+                    }],
+                ),
+                "request",
+                "stub",
+                "stub-model",
+                &mut classifier,
+                &config(dir.path()),
+                &|| false,
+            );
+            assert_eq!(proposal.selected.unwrap().family, TaskFamilyId::Table);
+            assert_eq!(proposal.classifier.parse_reason, "closed_candidate_match");
+            assert_eq!(classifier.last_prompt(), closed_prompt(), "{rule}");
+            assert!(!classifier.last_prompt().contains("none"), "{rule}");
+        }
+    }
+
+    #[test]
+    fn no_candidate_output_is_invalid_when_evidence_or_shape_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut classifier = RecordingClassifier::responding(r#"{"none": true}"#);
+        let proposal = propose_route(
+            result_with_observations(
+                DeterministicResolution::Ambiguous,
+                vec![
+                    candidate(TaskFamilyId::List),
+                    candidate(TaskFamilyId::Table),
+                ],
+                vec![RouteBasis {
+                    rule: "request.profile.cli",
+                    observation: "cli".to_string(),
+                }],
+            ),
+            "request",
+            "stub",
+            "stub-model",
+            &mut classifier,
+            &config(dir.path()),
+            &|| false,
+        );
+        assert!(proposal.selected.is_none());
+        assert!(
+            proposal
+                .classifier
+                .parse_reason
+                .starts_with("typed_unknown:invalid_output")
+        );
+
+        for response in [
+            r#"{"none": false}"#,
+            r#"{"none": true, "reason": "because"}"#,
+        ] {
+            let mut classifier = RecordingClassifier::responding(response);
+            let proposal = propose_route(
+                result(
+                    DeterministicResolution::Ambiguous,
+                    vec![
+                        candidate(TaskFamilyId::List),
+                        candidate(TaskFamilyId::Table),
+                    ],
+                ),
+                "request",
+                "stub",
+                "stub-model",
+                &mut classifier,
+                &config(dir.path()),
+                &|| false,
+            );
+            assert!(proposal.selected.is_none(), "{response}");
+            assert!(
+                proposal
+                    .classifier
+                    .parse_reason
+                    .starts_with("typed_unknown:invalid_output"),
+                "{response}: {}",
+                proposal.classifier.parse_reason
+            );
+        }
     }
 
     #[test]

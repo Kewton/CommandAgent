@@ -215,6 +215,11 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             };
+            if let Some(message) = generic_pack_refusal(&identity) {
+                render_and_remember(&renderer, &mut last_result, message)?;
+                ui.reset_interrupt();
+                continue;
+            }
             let changed = begin_gate_four_pack_change(
                 &mut boundary_shell,
                 &identity,
@@ -316,6 +321,16 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             };
+            if let Some(message) = crate::tui::boundary_shell::generic_route::is_generic_profile(
+                &identity.profile,
+            )
+            .then_some(
+                crate::tui::boundary_shell::generic_route::GENERIC_CONFIRM_DIRECTIVE_OUT_OF_SCOPE,
+            ) {
+                render_and_remember(&renderer, &mut last_result, message)?;
+                ui.reset_interrupt();
+                continue;
+            }
             let directive =
                 match confirm_directive_for(&mut boundary_shell, &identity, directive_hash) {
                     Ok(directive) => directive,
@@ -381,11 +396,12 @@ pub(crate) fn run_with_pack_context(
                     )
                 })
             });
-            let generated = crate::tui::boundary_shell::sheet::generate(
-                &identity,
-                config.eval_events_path.as_deref(),
-                result.is_ok(),
-            )?;
+            let (generated, unmeasured_complete) =
+                crate::tui::boundary_shell::sheet::generate_with_outcome(
+                    &identity,
+                    config.eval_events_path.as_deref(),
+                    result.is_ok(),
+                )?;
             let generated = crate::tui::boundary_shell::sheet::with_directive_metadata(
                 generated,
                 &continuation,
@@ -397,10 +413,11 @@ pub(crate) fn run_with_pack_context(
                 continuation.directive_round,
                 config.eval_events_path.as_deref(),
             )?;
-            let terminal = boundary_shell.present_terminal(
+            let terminal = boundary_shell.present_terminal_with_unmeasured_complete(
                 generated.markdown,
                 generated.full,
                 generated.section5,
+                unmeasured_complete,
             )?;
             let rendered = present_and_record_terminal(
                 &config,
@@ -474,21 +491,23 @@ pub(crate) fn run_with_pack_context(
                     )
                 })
             });
-            let generated = crate::tui::boundary_shell::sheet::generate(
-                &identity,
-                config.eval_events_path.as_deref(),
-                result.is_ok(),
-            )?;
+            let (generated, unmeasured_complete) =
+                crate::tui::boundary_shell::sheet::generate_with_outcome(
+                    &identity,
+                    config.eval_events_path.as_deref(),
+                    result.is_ok(),
+                )?;
             let sheet_path = crate::tui::boundary_shell::sheet::persist_for_events(
                 &config.state_dir,
                 &identity,
                 &generated,
                 config.eval_events_path.as_deref(),
             )?;
-            let terminal = boundary_shell.present_terminal(
+            let terminal = boundary_shell.present_terminal_with_unmeasured_complete(
                 generated.markdown,
                 generated.full,
                 generated.section5,
+                unmeasured_complete,
             )?;
             let rendered = present_and_record_terminal(
                 &config,
@@ -647,27 +666,47 @@ fn route_gate_one(
     {
         return Err(format!("Gate 1 request refused: {refused}"));
     }
+    let explicit_profile = config
+        .profile_explicit
+        .then(|| crate::planner::profile::ProfileId::parse(&config.profile));
     let deterministic = crate::tui::boundary_shell::route::deterministic_route(
         crate::tui::boundary_shell::route::RouteRequest {
             request: &parsed_request.request,
             workspace: &config.workspace_root,
             explicit: crate::tui::boundary_shell::route::ExplicitRouteBinding {
-                profile: config
-                    .profile_explicit
-                    .then(|| crate::planner::profile::ProfileId::parse(&config.profile)),
+                profile: explicit_profile.clone(),
                 intent: config.intent_override,
                 family: None,
             },
         },
     );
-    let proposal = crate::tui::boundary_shell::ambiguity::propose_route(
-        deterministic,
+    let mut proposal = if crate::tui::boundary_shell::generic_route::fallback_applicable(
+        &deterministic,
+        explicit_profile.as_ref(),
+    ) {
+        crate::tui::boundary_shell::generic_route::fallback_proposal(
+            &deterministic,
+            &parsed_request.request,
+            config.provider_label(crate::config::ProviderRole::Planner),
+            &config.planner_model,
+            config.intent_override,
+        )
+    } else {
+        crate::tui::boundary_shell::ambiguity::propose_route(
+            deterministic,
+            &parsed_request.request,
+            config.provider_label(crate::config::ProviderRole::Planner),
+            &config.planner_model,
+            planner,
+            config,
+            is_cancelled,
+        )
+    };
+    crate::tui::boundary_shell::generic_route::apply_classifier_fallback(
+        &mut proposal,
         &parsed_request.request,
-        config.provider_label(crate::config::ProviderRole::Planner),
-        &config.planner_model,
-        planner,
-        config,
-        is_cancelled,
+        config.intent_override,
+        explicit_profile.as_ref(),
     );
     let pack = gate_one_pack(
         pack_context,
@@ -820,6 +859,13 @@ fn render_gate_one_card(
     )
 }
 
+fn generic_pack_refusal(
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) -> Option<&'static str> {
+    crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile)
+        .then_some(crate::tui::boundary_shell::generic_route::GENERIC_PACK_UNAVAILABLE_MESSAGE)
+}
+
 /// `/directive`: proposes a directive for the run of `identity` at Gate 3 or Gate 4, or
 /// returns the refusal the REPL shows.
 fn begin_directive_for<'a>(
@@ -835,6 +881,13 @@ fn begin_directive_for<'a>(
     if let Some(refused) = identity.and_then(|identity| refused_for_held_pack(&identity.pack)) {
         return Err(format!("Directive refused: {refused}"));
     }
+    if let Some(identity) = identity
+        && crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile)
+    {
+        return Err(
+            crate::tui::boundary_shell::generic_route::GENERIC_DIRECTIVE_OUT_OF_SCOPE.to_string(),
+        );
+    }
     boundary_shell
         .begin_directive(raw, target_run_id, round)
         .map_err(|error| format!("Directive refused: {error}"))
@@ -848,6 +901,12 @@ fn confirm_directive_for(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     directive_hash: &str,
 ) -> Result<crate::tui::boundary_shell::directive::PersistedDirective, String> {
+    if crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile) {
+        return Err(
+            crate::tui::boundary_shell::generic_route::GENERIC_CONFIRM_DIRECTIVE_OUT_OF_SCOPE
+                .to_string(),
+        );
+    }
     if let Some(refused) = refused_for_held_pack(&identity.pack) {
         return Err(format!("Directive confirmation refused: {refused}"));
     }
@@ -1220,18 +1279,23 @@ fn render_terminal(
             pack_context.locator(),
         );
     }
+    let generic_profile =
+        crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile);
     // "Available" means a card could actually choose it under the REPL's roots,
     // not merely that the admitted catalog lists one (Issue #1057).
-    let pack_change_available = pack_context
-        .locator()
-        .selectable(&identity.profile, &identity.intent)
-        .iter()
-        .any(|candidate| match &identity.pack {
-            crate::tui::boundary_shell::confirmation::PackSelection::None => true,
-            crate::tui::boundary_shell::confirmation::PackSelection::Pinned {
-                id, version, ..
-            } => candidate.id != *id || candidate.version != *version,
-        });
+    let pack_change_available = !generic_profile
+        && pack_context
+            .locator()
+            .selectable(&identity.profile, &identity.intent)
+            .iter()
+            .any(|candidate| match &identity.pack {
+                crate::tui::boundary_shell::confirmation::PackSelection::None => true,
+                crate::tui::boundary_shell::confirmation::PackSelection::Pinned {
+                    id,
+                    version,
+                    ..
+                } => candidate.id != *id || candidate.version != *version,
+            });
     crate::tui::boundary_shell::presentation::render_gate_four_with_locator(
         identity,
         terminal,
@@ -1254,7 +1318,9 @@ fn render_terminal(
             (
                 crate::tui::boundary_shell::acceptance::NextAction::PackChange,
                 pack_change_available,
-                if pack_change_available {
+                if generic_profile {
+                    "generic の profile には検証パックのカタログがない"
+                } else if pack_change_available {
                     "enter `/pack <id@version>`; returns to Gate 1"
                 } else {
                     "no alternative compatible admitted pack"
@@ -1262,8 +1328,12 @@ fn render_terminal(
             ),
             (
                 crate::tui::boundary_shell::acceptance::NextAction::HumanDirective,
-                true,
-                "enter `/directive <instruction>`; persisted confirmation is required",
+                !generic_profile,
+                if generic_profile {
+                    "generic の profile では追加指示の継続は対象外"
+                } else {
+                    "enter `/directive <instruction>`; persisted confirmation is required"
+                },
             ),
             (
                 crate::tui::boundary_shell::acceptance::NextAction::Close,
@@ -1347,7 +1417,13 @@ fn present_and_record_terminal(
             render_terminal_after_pack_change(identity, terminal, &error, &|text| text.to_string())
         }
     };
-    let gate = if terminal.full { "Gate 3" } else { "Gate 4" };
+    let gate = if terminal.full {
+        "Gate 3"
+    } else if terminal.unmeasured_complete {
+        "Unmeasured completion"
+    } else {
+        "Gate 4"
+    };
     let (transcript_template, display_template) = if terminal.full {
         (GATE3_TRANSCRIPT_FAIL_CLOSED, GATE3_DISPLAY_FAIL_CLOSED)
     } else {
@@ -2362,6 +2438,48 @@ mod tests {
         }
     }
 
+    /// A planner that counts its calls and returns a fixed reply, for classifier answers
+    /// such as the explicit no-candidate object.
+    #[derive(Clone)]
+    struct FixedPlanner {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        reply: String,
+    }
+
+    impl FixedPlanner {
+        fn responding(reply: &str) -> Self {
+            Self {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reply: reply.to_string(),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::providers::ChatClient for FixedPlanner {
+        fn label(&self) -> &str {
+            "fixed-planner"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[crate::state::ConversationMessage],
+            _tools: &[crate::tools::registry::ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<crate::providers::AssistantReply> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::providers::AssistantReply::text(self.reply.clone()))
+        }
+    }
+
     /// `cli-assist@1.1.0` with bytes other than the admitted ones, as a repository pack of
     /// `root`, and the confirmation that holds it: the same selector, another exact-byte hash.
     fn reshaped_python_cli_pack(
@@ -2499,6 +2617,351 @@ mod tests {
                 });
             },
         );
+    }
+
+    fn general_repository() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        root
+    }
+
+    fn general_repository_config(root: &std::path::Path, extra: &[&str]) -> Config {
+        let cwd = root.to_str().unwrap();
+        let mut args = vec!["commandagent", "--cwd", cwd, "--provider", "ollama"];
+        args.extend_from_slice(extra);
+        let mut config = Config::from_cli(crate::cli::Cli::parse_from(args)).unwrap();
+        config.eval_events_path = Some(root.join("events.jsonl"));
+        config.state_dir = root.join("state");
+        config
+    }
+
+    #[test]
+    fn general_repository_ambiguous_requests_with_no_candidate_answer_get_generic() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(!config.profile_explicit);
+        let context = workspace_context(root.path());
+        for (request_text, expected_intent) in [
+            ("Add unit tests for src/main.rs", IntentId::Create),
+            ("Create a README", IntentId::Create),
+            ("Fix the panic in src/main.rs", IntentId::Fix),
+            ("Investigate why cargo test fails", IntentId::Investigate),
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = FixedPlanner::responding(r#"{"none": true}"#);
+            let (proposal, pack) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            assert_eq!(planner.calls(), 1, "{request_text}");
+            assert_eq!(
+                proposal.classifier.parse_reason,
+                crate::tui::boundary_shell::ambiguity::PARSE_REASON_CLASSIFIER_NO_CANDIDATE,
+                "{request_text}"
+            );
+            let selected = proposal.selected.expect("generic fallback route");
+            assert_eq!(selected.profile, ProfileId::Generic, "{request_text}");
+            assert_eq!(selected.intent, expected_intent, "{request_text}");
+            assert_eq!(
+                selected.contract_ref,
+                crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_CONTRACT_REF
+            );
+            assert_eq!(pack.selection, PackSelection::None);
+        }
+    }
+
+    #[test]
+    fn general_repository_ambiguous_requests_call_the_classifier_and_stop() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(!config.profile_explicit);
+        let context = workspace_context(root.path());
+        for request_text in [
+            "Add unit tests for src/main.rs",
+            "Create a README",
+            "Fix the panic in src/main.rs",
+            "Investigate why cargo test fails",
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{request_text}"
+            );
+            assert!(
+                proposal.selected.is_none(),
+                "{request_text}: {:?}",
+                proposal.selected
+            );
+            assert!(
+                proposal
+                    .classifier
+                    .parse_reason
+                    .starts_with("typed_unknown:invalid_output"),
+                "{request_text}: {}",
+                proposal.classifier.parse_reason
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_route_in_general_repository_falls_back_to_generic() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(!config.profile_explicit);
+        let context = workspace_context(root.path());
+        let request =
+            crate::tui::slash::parse_inline_request("Fix the pipe failure in this script").unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, pack) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let selected = proposal.selected.expect("generic fallback route");
+        assert_eq!(selected.profile, ProfileId::Generic);
+        assert_eq!(selected.intent, IntentId::Fix);
+        assert_eq!(
+            selected.contract_ref,
+            crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_CONTRACT_REF
+        );
+        assert_eq!(pack.selection, PackSelection::None);
+    }
+
+    #[test]
+    fn explicit_non_generic_profile_does_not_fall_back_to_generic() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &["--profile", "python-cli"]);
+        assert!(config.profile_explicit);
+        let context = workspace_context(root.path());
+        for (request_text, expected_calls) in [
+            ("Fix the panic in src/main.rs", 0_usize),
+            ("Create a CLI tool", 1_usize),
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                expected_calls,
+                "{request_text}"
+            );
+            assert!(
+                proposal.selected.is_none(),
+                "{request_text}: {:?}",
+                proposal.selected
+            );
+        }
+
+        let request =
+            crate::tui::slash::parse_inline_request("Add unit tests for src/main.rs").unwrap();
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        assert_eq!(planner.calls(), 1);
+        assert!(proposal.selected.is_none(), "{:?}", proposal.selected);
+    }
+
+    #[test]
+    fn generic_repl_refuses_pack_and_directive_continuations() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request =
+            crate::tui::slash::parse_inline_request("Create a pipe failure report").unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, pack) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        let mut shell = boundary_shell_for(&config);
+        let identity = shell
+            .begin_gate_one_with_locator_and_recovery(
+                proposal,
+                &request.request,
+                &config.workspace_root,
+                pins(),
+                pack.selection.clone(),
+                crate::tui::boundary_shell::GateOneOptions {
+                    locator: Some(context.locator()),
+                    recovery_plan_auto_runs: 0,
+                },
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(
+            generic_pack_refusal(&identity),
+            Some(crate::tui::boundary_shell::generic_route::GENERIC_PACK_UNAVAILABLE_MESSAGE)
+        );
+        let mut other = identity.clone();
+        other.profile = "python-cli".to_string();
+        assert_eq!(generic_pack_refusal(&other), None);
+
+        let error =
+            begin_directive_for(&mut shell, Some(&identity), "repair", "run-001", 1).unwrap_err();
+        assert_eq!(
+            error,
+            crate::tui::boundary_shell::generic_route::GENERIC_DIRECTIVE_OUT_OF_SCOPE
+        );
+        let error = confirm_directive_for(&mut shell, &identity, "sha256:fixture").unwrap_err();
+        assert_eq!(
+            error,
+            crate::tui::boundary_shell::generic_route::GENERIC_CONFIRM_DIRECTIVE_OUT_OF_SCOPE
+        );
+    }
+
+    #[test]
+    fn generic_terminal_rendering_distinguishes_completion_from_failure() {
+        for (command_succeeded, event, expected_complete) in [
+            (
+                true,
+                serde_json::json!({
+                    "event": "tui_command_stop",
+                    "effective_profile": "generic",
+                    "status": "completed",
+                    "ok": true,
+                    "assurance_level": "static",
+                    "final_acceptance_status": "full_success",
+                }),
+                true,
+            ),
+            (
+                false,
+                serde_json::json!({
+                    "event": "tui_command_stop",
+                    "effective_profile": "generic",
+                    "status": "failed",
+                    "ok": false,
+                    "assurance_level": "failed",
+                    "final_acceptance_status": "failed",
+                    "stop_reason": "boom",
+                }),
+                false,
+            ),
+        ] {
+            let root = general_repository();
+            let config = general_repository_config(root.path(), &[]);
+            let context = workspace_context(root.path());
+            let request =
+                crate::tui::slash::parse_inline_request("Create a pipe failure report").unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, pack) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            let mut shell = boundary_shell_for(&config);
+            let identity = shell
+                .begin_gate_one_with_locator_and_recovery(
+                    proposal,
+                    &request.request,
+                    &config.workspace_root,
+                    pins(),
+                    pack.selection.clone(),
+                    crate::tui::boundary_shell::GateOneOptions {
+                        locator: Some(context.locator()),
+                        recovery_plan_auto_runs: 0,
+                    },
+                )
+                .unwrap()
+                .clone();
+            let card_hash = match shell.state() {
+                crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                    card_hash,
+                    ..
+                } => card_hash.clone(),
+                state => panic!("unexpected state: {state:?}"),
+            };
+            shell.confirm(&card_hash).unwrap();
+            shell
+                .dispatch(|_| {
+                    Ok(if command_succeeded {
+                        "done".to_string()
+                    } else {
+                        "failed".to_string()
+                    })
+                })
+                .unwrap();
+            let events = config.eval_events_path.clone().unwrap();
+            std::fs::write(&events, format!("{event}\n")).unwrap();
+            let (generated, unmeasured_complete) =
+                crate::tui::boundary_shell::sheet::generate_with_outcome(
+                    &identity,
+                    Some(&events),
+                    command_succeeded,
+                )
+                .unwrap();
+            assert_eq!(unmeasured_complete, expected_complete);
+            let sheet_path = crate::tui::boundary_shell::sheet::persist_for_events(
+                &config.state_dir,
+                &identity,
+                &generated,
+                Some(&events),
+            )
+            .unwrap();
+            let terminal = shell
+                .present_terminal_with_unmeasured_complete(
+                    generated.markdown,
+                    generated.full,
+                    generated.section5,
+                    unmeasured_complete,
+                )
+                .unwrap();
+            let rendered = render_terminal(&identity, terminal, &context).unwrap();
+            if expected_complete {
+                assert!(
+                    rendered.contains(
+                        crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE
+                    ),
+                    "{rendered}"
+                );
+                assert!(!rendered.contains("# Gate 4 — Failure"), "{rendered}");
+            } else {
+                assert!(
+                    rendered.contains("# Gate 4 — Failure and next action"),
+                    "{rendered}"
+                );
+                assert!(!rendered.contains(
+                    crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE
+                ));
+            }
+            let display = present_and_record_terminal_for_test(
+                &config,
+                &identity,
+                terminal,
+                &context,
+                &sheet_path,
+            )
+            .unwrap();
+            if expected_complete {
+                assert!(
+                    display.contains(
+                        crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE
+                    ),
+                    "{display}"
+                );
+            } else {
+                assert!(
+                    display.contains("# Gate 4 — Failure and next action"),
+                    "{display}"
+                );
+            }
+        }
     }
 
     /// Issue #1036 B1: a Gate 4 `/pack` naming the held selector with other bytes makes no

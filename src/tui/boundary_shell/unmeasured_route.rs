@@ -2,7 +2,7 @@ use crate::planner::adjudication::contract::IntentId;
 use crate::planner::profile_descriptor::{NEXTJS_PROFILE_ID, descriptor_for_name};
 
 use super::band_catalog::{BandValue, NEXTJS_MEANING};
-use super::confirmation::ConfirmationIdentity;
+use super::confirmation::{ConfirmationIdentity, PackSelection};
 use super::family_catalog::TaskFamilyId;
 use super::route::{DeterministicResolution, DeterministicRouteResult, RouteBasis, RouteCandidate};
 
@@ -50,10 +50,11 @@ pub fn candidate_for(result: &DeterministicRouteResult) -> Option<RouteCandidate
 pub fn band_for(candidate: &RouteCandidate) -> Option<&'static BandValue> {
     (is_create_candidate(candidate) && candidate.family == TaskFamilyId::Unknown)
         .then_some(&UNMEASURED_CREATE_BAND)
+        .or_else(|| super::generic_route::band_for(candidate))
 }
 
 pub fn is_unmeasured_identity(identity: &ConfirmationIdentity) -> bool {
-    identity.draft_manifest.is_none()
+    let nextjs_unmeasured = identity.draft_manifest.is_none()
         && identity.intent == IntentId::Create.as_str()
         && identity.task_family == TaskFamilyId::Unknown.as_str()
         && identity.band_full == 0
@@ -67,7 +68,29 @@ pub fn is_unmeasured_identity(identity: &ConfirmationIdentity) -> bool {
         .into_iter()
         .all(|value| value == UNMEASURED_LABEL)
         && descriptor_for_name(&identity.profile)
-            .is_some_and(|descriptor| descriptor.canonical == NEXTJS_PROFILE_ID)
+            .is_some_and(|descriptor| descriptor.canonical == NEXTJS_PROFILE_ID);
+    nextjs_unmeasured || is_generic_unmeasured_identity(identity)
+}
+
+pub fn is_generic_unmeasured_identity(identity: &ConfirmationIdentity) -> bool {
+    identity.draft_manifest.is_none()
+        && super::generic_route::is_generic_profile(&identity.profile)
+        && identity.contract_ref == super::generic_route::GENERIC_UNMEASURED_CONTRACT_REF
+        && identity.contract_checks
+            == [super::generic_route::GENERIC_EXECUTION_HONESTY_CHECK.to_string()]
+        && matches!(identity.intent.as_str(), "create" | "fix" | "investigate")
+        && identity.task_family == TaskFamilyId::Unknown.as_str()
+        && identity.band_full == 0
+        && identity.band_denominator == 0
+        && [
+            identity.band_rate.as_str(),
+            identity.band_arm.as_str(),
+            identity.band_measurement.as_str(),
+            identity.band_source.as_str(),
+        ]
+        .into_iter()
+        .all(|value| value == UNMEASURED_LABEL)
+        && matches!(&identity.pack, PackSelection::None)
 }
 
 fn is_create_candidate(candidate: &RouteCandidate) -> bool {
@@ -165,5 +188,105 @@ mod tests {
         });
 
         assert!(candidate_for(&result).is_none());
+    }
+
+    fn generic_identity(root: &std::path::Path) -> ConfirmationIdentity {
+        use crate::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
+        let candidate = RouteCandidate {
+            profile: ProfileId::Generic,
+            intent: IntentId::Create,
+            family: TaskFamilyId::Unknown,
+            bases: vec![RouteBasis {
+                rule: "generic.fallback",
+                observation: UNMEASURED_LABEL.to_string(),
+            }],
+            contract_ref: super::super::generic_route::GENERIC_UNMEASURED_CONTRACT_REF,
+        };
+        let band = super::super::generic_route::band_for(&candidate).unwrap();
+        let mut identity = ConfirmationIdentity::new(
+            "create a helper".to_string(),
+            root,
+            &candidate,
+            band,
+            ExecutionPins {
+                planner_provider: "ollama".to_string(),
+                planner_model: "planner".to_string(),
+                executor_provider: "ollama".to_string(),
+                executor_model: "executor".to_string(),
+                preset: "profile".to_string(),
+                think: None,
+            },
+            PackSelection::None,
+        )
+        .unwrap();
+        identity.contract_checks =
+            vec![super::super::generic_route::GENERIC_EXECUTION_HONESTY_CHECK.to_string()];
+        identity
+    }
+
+    #[test]
+    fn generic_unmeasured_identity_is_explicit_and_measured_profiles_are_not_weakened() {
+        let workspace = tempfile::tempdir().unwrap();
+        let generic = generic_identity(workspace.path());
+        assert!(is_generic_unmeasured_identity(&generic));
+        assert!(is_unmeasured_identity(&generic));
+        assert_eq!(generic.band_denominator, 0);
+        assert_eq!(generic.band_rate, UNMEASURED_LABEL);
+
+        let mut wrong_contract = generic.clone();
+        wrong_contract.contract_ref = "docs/cli-profile-contract.md".to_string();
+        assert!(!is_unmeasured_identity(&wrong_contract));
+
+        let mut wrong_checks = generic.clone();
+        wrong_checks.contract_checks = vec!["create_acceptance".to_string()];
+        assert!(!is_unmeasured_identity(&wrong_checks));
+
+        let mut pinned_pack = generic.clone();
+        pinned_pack.pack = PackSelection::Pinned {
+            id: "cli-assist".to_string(),
+            version: "1.1.0".to_string(),
+            hash: "sha256:fixture".to_string(),
+            point: "cli-validation".to_string(),
+            source: crate::planner::pack::catalog::PackSource::Admitted,
+        };
+        assert!(!is_unmeasured_identity(&pinned_pack));
+
+        let measured = ConfirmationIdentity::new(
+            "create a CLI".to_string(),
+            workspace.path(),
+            &RouteCandidate {
+                profile: ProfileId::PythonCli,
+                intent: IntentId::Create,
+                family: TaskFamilyId::Generic,
+                bases: vec![RouteBasis {
+                    rule: "fixture",
+                    observation: "stats".to_string(),
+                }],
+                contract_ref: "docs/cli-profile-contract.md",
+            },
+            crate::tui::boundary_shell::band_catalog::value_for(
+                PYTHON_CLI_PROFILE_ID,
+                IntentId::Create,
+                TaskFamilyId::Generic,
+            )
+            .unwrap(),
+            crate::tui::boundary_shell::confirmation::ExecutionPins {
+                planner_provider: "ollama".to_string(),
+                planner_model: "planner".to_string(),
+                executor_provider: "ollama".to_string(),
+                executor_model: "executor".to_string(),
+                preset: "profile".to_string(),
+                think: None,
+            },
+            PackSelection::None,
+        )
+        .unwrap();
+        let mut missing_band = measured;
+        missing_band.band_denominator = 0;
+        missing_band.band_rate = UNMEASURED_LABEL.to_string();
+        missing_band.band_arm = UNMEASURED_LABEL.to_string();
+        missing_band.band_measurement = UNMEASURED_LABEL.to_string();
+        missing_band.band_source = UNMEASURED_LABEL.to_string();
+        assert!(!is_unmeasured_identity(&missing_band));
     }
 }
