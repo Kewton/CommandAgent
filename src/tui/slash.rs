@@ -1480,6 +1480,7 @@ mod tests {
 
     #[test]
     fn doctor_slash_command_renders_diagnostics_without_provider_calls() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
