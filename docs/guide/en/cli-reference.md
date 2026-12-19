@@ -333,14 +333,19 @@ instead of asking you to pull the tag you never chose. See
 ## Config template
 
 `--init-config` creates `.commandagent/config.toml` in the active workspace
-(the current directory, or `--cwd`). The starter contains a complete `local`
-preset with explicit provider, model, planner, classifier, budget, profile, and
-display settings. Review the values before selecting it with `--preset local`.
-An existing config is never changed:
+(the current directory, or `--cwd`). It probes local Ollama and LM Studio
+endpoints without sending a prompt (`--ollama-host` and `--lm-studio-host`
+choose the hosts; `--offline` skips non-loopback endpoints). When a local model
+is found, the file contains an active `default_preset = "default"` and
+`[preset.default]` with the detected provider and model, so CommandAgent works
+without flags. When no model is found, `default_preset` and
+`[preset.default]` (`model = "<your-model>"`) are written commented out with
+instructions to uncomment them or run `commandagent --init`. An existing
+config is never changed:
 
 ```bash
 commandagent --init-config
-commandagent --preset local
+commandagent --init
 ```
 
 ## Shell completions and man page
