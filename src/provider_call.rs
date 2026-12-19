@@ -2783,7 +2783,7 @@ mod tests {
         config.field_sources.model = "default".to_string();
 
         let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
-        let message = outcome.result.err().expect("guidance").to_string();
+        let message = outcome.result.expect_err("guidance").to_string();
         mock.stop();
 
         assert!(message.contains("built-in default"), "{message}");
@@ -2809,7 +2809,7 @@ mod tests {
             config.field_sources.model = source.to_string();
 
             let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
-            let message = outcome.result.err().expect("404").to_string();
+            let message = outcome.result.expect_err("404").to_string();
             mock.stop();
 
             assert!(message.contains("ollama pull"), "{source}: {message}");
@@ -2830,7 +2830,7 @@ mod tests {
         config.offline = true;
 
         let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
-        let message = outcome.result.err().expect("guidance").to_string();
+        let message = outcome.result.expect_err("guidance").to_string();
         mock.stop();
 
         assert!(message.contains("`qwen3:latest`"), "{message}");
@@ -2863,7 +2863,7 @@ mod tests {
             &[],
             false,
         );
-        let message = outcome.result.err().expect("guidance").to_string();
+        let message = outcome.result.expect_err("guidance").to_string();
         mock.stop();
 
         assert!(message.contains("built-in default"), "{message}");
@@ -2899,7 +2899,7 @@ mod tests {
             },
             || false,
         );
-        let message = outcome.result.err().expect("guidance").to_string();
+        let message = outcome.result.expect_err("guidance").to_string();
         mock.stop();
 
         assert!(message.contains("built-in default"), "{message}");
@@ -2924,7 +2924,7 @@ mod tests {
         let started = Instant::now();
         let outcome = run_ollama_guidance_chat(&mut config, &mock, ProviderCallScope::Executor);
         let wall = started.elapsed();
-        let message = outcome.result.as_ref().err().expect("guidance").to_string();
+        let message = outcome.result.as_ref().expect_err("guidance").to_string();
         mock.stop();
 
         assert!(message.contains("`qwen3:latest`"), "{message}");
@@ -3023,7 +3023,7 @@ mod tests {
             &[],
             false,
         );
-        let message = outcome.result.err().expect("guidance").to_string();
+        let message = outcome.result.expect_err("guidance").to_string();
         mock.stop();
 
         assert!(message.contains("built-in default"), "{message}");
