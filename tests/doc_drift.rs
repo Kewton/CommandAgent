@@ -1270,6 +1270,7 @@ const ACTION_FLAGS: &[&str] = &[
     "--completions",
     "--generate-man",
     "--init-config",
+    "--init",
     "--validate-manifest",
     "--init-profile",
 ];
@@ -1334,7 +1335,7 @@ fn actions_help_group_matches_pinned_table_and_bilingual_references() {
         ACTION_FLAGS.len(),
         "ACTION_FLAGS has duplicates"
     );
-    assert_eq!(table.len(), 24, "the Actions group is pinned at 24 flags");
+    assert_eq!(table.len(), 25, "the Actions group is pinned at 25 flags");
 
     let command = commandagent::provider_cli::command();
     let clap_actions = command

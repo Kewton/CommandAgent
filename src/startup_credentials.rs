@@ -73,6 +73,15 @@ pub fn var(name: &str) -> Result<String, VarError> {
     }
 }
 
+/// Whether a received credential is present and not blank. Never returns the value.
+pub(crate) fn is_present(name: &str) -> bool {
+    match held(name) {
+        Some(value) => !value.trim().is_empty(),
+        None => std::env::var_os(name)
+            .is_some_and(|value| value.to_str().is_some_and(|text| !text.trim().is_empty())),
+    }
+}
+
 /// The same for the GUI's delegation, the one place a received value goes to a child's
 /// environment: that child's own start removes it again. With nothing received, this is the
 /// plain environment read it was.

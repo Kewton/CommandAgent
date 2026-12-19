@@ -1,0 +1,893 @@
+//! Interactive first-run setup wizard (Issue #1359).
+//!
+//! `--init` runs the wizard in a terminal; bare `commandagent` in a terminal
+//! offers it only when no active `default_preset` and no direct selector were
+//! given. Every side effect (probe, output, input, HOME, environment, key
+//! presence, store snapshot) arrives through [`Context`] and [`Terminal`] so
+//! tests never touch the real user configuration.
+
+pub(crate) mod detect;
+#[cfg(unix)]
+mod secure_fs;
+#[cfg(unix)]
+mod term;
+#[cfg(all(test, unix))]
+mod tests;
+pub(crate) mod write_config;
+pub(crate) mod write_credentials;
+
+use std::fmt;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::cli::Cli;
+use crate::config::ProviderCliOptions;
+use crate::config::credentials_store::StoreState;
+
+use detect::ProbeEndpoints;
+
+#[derive(Debug)]
+pub(crate) struct WizardExit {
+    pub code: i32,
+}
+
+impl fmt::Display for WizardExit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "setup interrupted (exit {})", self.code)
+    }
+}
+
+impl std::error::Error for WizardExit {}
+
+pub(crate) const TTY_REQUIRED_MESSAGE: &str =
+    "`--init` requires an interactive terminal; use `--init-config` or run it in a terminal";
+
+#[cfg(unix)]
+type CreateOps = secure_fs::CreateOps;
+#[cfg(not(unix))]
+type CreateOps = ();
+
+fn default_create_ops() -> CreateOps {
+    #[cfg(unix)]
+    {
+        CreateOps::default()
+    }
+    #[cfg(not(unix))]
+    {
+        ()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WizardDisposition {
+    ContinueRepl,
+    Exit,
+}
+
+pub(crate) enum LineOutcome {
+    Line(Vec<u8>),
+    Eof,
+}
+
+pub(crate) enum SecretRead {
+    Value(write_credentials::SecretInput),
+    Skipped,
+    Unavailable,
+    TooLong,
+}
+
+pub(crate) trait Terminal {
+    fn stdin_is_tty(&self) -> bool;
+    fn stdout_is_tty(&self) -> bool;
+    fn print_line(&mut self, text: &str);
+    fn print_err_line(&mut self, text: &str);
+    fn read_line(&mut self, prompt: &str) -> LineOutcome;
+    fn read_secret(&mut self, prompt: &str) -> Result<SecretRead, WizardExit>;
+}
+
+pub(crate) struct SystemTerminal;
+
+impl Terminal for SystemTerminal {
+    fn stdin_is_tty(&self) -> bool {
+        std::io::stdin().is_terminal()
+    }
+
+    fn stdout_is_tty(&self) -> bool {
+        std::io::stdout().is_terminal()
+    }
+
+    fn print_line(&mut self, text: &str) {
+        println!("{text}");
+    }
+
+    fn print_err_line(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    fn read_line(&mut self, prompt: &str) -> LineOutcome {
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => LineOutcome::Eof,
+            Ok(_) => {
+                let line = line.trim_end_matches('\n').trim_end_matches('\r');
+                LineOutcome::Line(line.as_bytes().to_vec())
+            }
+        }
+    }
+
+    fn read_secret(&mut self, prompt: &str) -> Result<SecretRead, WizardExit> {
+        #[cfg(unix)]
+        {
+            let mut ops = term::SystemOps::new();
+            match term::read_hidden_line(&mut ops, 0, prompt)? {
+                term::HiddenOutcome::Line(secret) => {
+                    if secret.is_empty() {
+                        Ok(SecretRead::Skipped)
+                    } else {
+                        Ok(SecretRead::Value(secret))
+                    }
+                }
+                term::HiddenOutcome::TooLong => Ok(SecretRead::TooLong),
+                term::HiddenOutcome::Unavailable => Ok(SecretRead::Unavailable),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = prompt;
+            Ok(SecretRead::Unavailable)
+        }
+    }
+}
+
+pub(crate) struct Context<'a> {
+    pub(crate) home: Option<&'a Path>,
+    pub(crate) workspace_root: &'a Path,
+    pub(crate) env: &'a dyn detect::EnvLookup,
+    pub(crate) offline: bool,
+    pub(crate) probe_blocked: bool,
+    pub(crate) probe_runner: &'a dyn Fn(&ProbeEndpoints, Duration) -> detect::Detection,
+    pub(crate) key_present: &'a dyn Fn(&str) -> bool,
+    pub(crate) credentials_snapshot: &'a dyn Fn() -> StoreState,
+    pub(crate) create_ops: CreateOps,
+    pub(crate) probe_deadline: Duration,
+    pub(crate) ollama_host: Option<&'a str>,
+    pub(crate) lm_studio_host: Option<&'a str>,
+}
+
+fn bare_trigger_allowed(cli: &Cli, provider_options: &ProviderCliOptions) -> bool {
+    if cli.extensions
+        || cli.packs
+        || cli.pack_verify.is_some()
+        || cli.pack_pin.is_some()
+        || cli.workflow.is_some()
+        || cli.prompt.is_some()
+        || cli.plan_steps
+        || cli.plan_run
+        || cli.run_plan.is_some()
+        || cli.ultra_plan
+        || cli.ultra_plan_run
+        || cli.run_ultra_plan.is_some()
+        || cli.validate_plan.is_some()
+        || cli.setup_interaction_probe
+        || cli.runs.is_some()
+        || cli.ux_demo
+        || cli.model_probe
+        || cli.doctor
+        || cli.operator_check
+        || cli.completions.is_some()
+        || cli.generate_man
+        || cli.init_config
+        || cli.validate_manifest.is_some()
+        || cli.init_profile.is_some()
+        || cli.init
+    {
+        return false;
+    }
+    if cli.trailing_goal().is_some() {
+        return false;
+    }
+    if cli.model.is_some()
+        || cli.provider.is_some()
+        || cli.planner_model.is_some()
+        || cli.planner_provider.is_some()
+        || cli.preset.is_some()
+        || cli.no_preset
+        || provider_options.base_url.is_some()
+        || provider_options.api_key_env.is_some()
+    {
+        return false;
+    }
+    true
+}
+
+/// Decide whether bare `commandagent` should offer the wizard. `None` means
+/// no prompt: non-TTY, a selector was supplied, the workspace root cannot be
+/// canonicalized, or the config could not be resolved cleanly.
+pub(crate) fn bare_prompt_decision(
+    cli: &Cli,
+    provider_options: &ProviderCliOptions,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    resolve_root: &dyn Fn() -> Option<PathBuf>,
+    preset_check: &dyn Fn(&Path) -> anyhow::Result<Option<String>>,
+) -> Option<PathBuf> {
+    if !(stdin_tty && stdout_tty && bare_trigger_allowed(cli, provider_options)) {
+        return None;
+    }
+    let root = resolve_root()?;
+    match preset_check(&root) {
+        Ok(None) => Some(root),
+        Ok(Some(_)) | Err(_) => None,
+    }
+}
+
+fn process_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn probe_is_blocked() -> bool {
+    crate::structured_budget::entry::selected()
+        || crate::structured_budget::entry::refuse_a_control_the_start_takes().is_err()
+}
+
+fn probe_runner(endpoints: &ProbeEndpoints, deadline: Duration) -> detect::Detection {
+    detect::probe(endpoints, deadline)
+}
+
+fn key_present(name: &str) -> bool {
+    crate::startup_credentials::is_present(name)
+}
+
+fn credentials_snapshot() -> StoreState {
+    crate::config::credentials_store::snapshot().clone()
+}
+
+fn resolve_workspace_root(cli: &Cli) -> anyhow::Result<PathBuf> {
+    let root = match cli.cwd.clone() {
+        Some(path) => path,
+        None => std::env::current_dir()
+            .map_err(|error| crate::cli_argument_error(anyhow::anyhow!("{error}")))?,
+    };
+    root.canonicalize().map_err(|error| {
+        crate::cli_argument_error(anyhow::anyhow!(
+            "failed to canonicalize workspace root: {error}"
+        ))
+    })
+}
+
+pub(crate) fn run_explicit_init(
+    cli: &Cli,
+    provider_options: &ProviderCliOptions,
+) -> anyhow::Result<bool> {
+    let workspace_root = resolve_workspace_root(cli)?;
+    let home = process_home();
+    let env = detect::ProcessEnv;
+    let ctx = Context {
+        home: home.as_deref(),
+        workspace_root: &workspace_root,
+        env: &env,
+        offline: cli.offline,
+        probe_blocked: probe_is_blocked(),
+        probe_runner: &probe_runner,
+        key_present: &key_present,
+        credentials_snapshot: &credentials_snapshot,
+        create_ops: default_create_ops(),
+        probe_deadline: detect::PROBE_DEADLINE,
+        ollama_host: Some(&cli.ollama_host),
+        lm_studio_host: Some(&cli.lm_studio_host),
+    };
+    let mut terminal = SystemTerminal;
+    run_explicit_init_with(&mut terminal, &ctx, cli, provider_options)
+}
+
+pub(crate) fn run_explicit_init_with(
+    terminal: &mut dyn Terminal,
+    ctx: &Context,
+    _cli: &Cli,
+    _provider_options: &ProviderCliOptions,
+) -> anyhow::Result<bool> {
+    if !(terminal.stdin_is_tty() && terminal.stdout_is_tty()) {
+        return Err(crate::cli_argument_error(anyhow::anyhow!(
+            TTY_REQUIRED_MESSAGE
+        )));
+    }
+    let disposition = run_wizard(terminal, ctx, Invocation::Explicit)?;
+    Ok(disposition == WizardDisposition::Exit)
+}
+
+pub(crate) fn run_bare_prompt(
+    cli: &Cli,
+    provider_options: &ProviderCliOptions,
+) -> anyhow::Result<bool> {
+    let mut terminal = SystemTerminal;
+    if !(terminal.stdin_is_tty() && terminal.stdout_is_tty()) {
+        return Ok(false);
+    }
+    if !bare_trigger_allowed(cli, provider_options) {
+        return Ok(false);
+    }
+    let Some(workspace_root) = bare_workspace_root(cli) else {
+        return Ok(false);
+    };
+    let home = process_home();
+    let env = detect::ProcessEnv;
+    let ctx = Context {
+        home: home.as_deref(),
+        workspace_root: &workspace_root,
+        env: &env,
+        offline: cli.offline,
+        probe_blocked: probe_is_blocked(),
+        probe_runner: &probe_runner,
+        key_present: &key_present,
+        credentials_snapshot: &credentials_snapshot,
+        create_ops: default_create_ops(),
+        probe_deadline: detect::PROBE_DEADLINE,
+        ollama_host: Some(&cli.ollama_host),
+        lm_studio_host: Some(&cli.lm_studio_host),
+    };
+    run_bare_prompt_with(&mut terminal, &ctx, cli, provider_options, &|root| {
+        crate::config::default_preset::resolve_effective_preset_name(root, None, false)
+    })
+}
+
+fn bare_workspace_root(cli: &Cli) -> Option<PathBuf> {
+    let root = match cli.cwd.clone() {
+        Some(path) => path,
+        None => std::env::current_dir().ok()?,
+    };
+    root.canonicalize().ok()
+}
+
+pub(crate) fn run_bare_prompt_with(
+    terminal: &mut dyn Terminal,
+    ctx: &Context,
+    cli: &Cli,
+    provider_options: &ProviderCliOptions,
+    preset_check: &dyn Fn(&Path) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<bool> {
+    let Some(root) = bare_prompt_decision(
+        cli,
+        provider_options,
+        terminal.stdin_is_tty(),
+        terminal.stdout_is_tty(),
+        &|| Some(ctx.workspace_root.to_path_buf()),
+        preset_check,
+    ) else {
+        return Ok(false);
+    };
+    let _ = root;
+    let prompt = "設定を始めますか [Y/n] ";
+    match terminal.read_line(prompt) {
+        LineOutcome::Line(line) if answer_is_yes(&line) => {}
+        LineOutcome::Line(_) | LineOutcome::Eof => return Ok(false),
+    }
+    let disposition = run_wizard(terminal, ctx, Invocation::Bare)?;
+    Ok(disposition == WizardDisposition::Exit)
+}
+
+fn answer_is_yes(line: &[u8]) -> bool {
+    let text = std::str::from_utf8(line).unwrap_or("").trim();
+    text.is_empty()
+        || text.eq_ignore_ascii_case("y")
+        || text.eq_ignore_ascii_case("yes")
+        || text == "はい"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Invocation {
+    Explicit,
+    Bare,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalKind {
+    Ollama,
+    LmStudio,
+    CommandInfer,
+    Vllm,
+}
+
+impl LocalKind {
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::CommandInfer => "CommandInfer",
+            Self::Vllm => "vLLM",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteKind {
+    OpenAi,
+    Gemini,
+}
+
+impl RemoteKind {
+    fn key_name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OPENAI_API_KEY",
+            Self::Gemini => "GEMINI_API_KEY",
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi => "gpt-5.6-terra",
+            Self::Gemini => "gemini-3.5-flash",
+        }
+    }
+
+    fn provider(self) -> write_config::PresetProvider {
+        match self {
+            Self::OpenAi => write_config::PresetProvider::OpenAi,
+            Self::Gemini => write_config::PresetProvider::Gemini,
+        }
+    }
+}
+
+enum Choice {
+    Local {
+        kind: LocalKind,
+        models: Vec<detect::ProbedModel>,
+    },
+    Remote(RemoteKind),
+}
+
+fn build_choices(detection: &detect::Detection, offline: bool) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    if let Some(models) = detection.ollama.as_ref() {
+        choices.push(Choice::Local {
+            kind: LocalKind::Ollama,
+            models: models.clone(),
+        });
+    }
+    if let Some(models) = detection.lm_studio.as_ref() {
+        choices.push(Choice::Local {
+            kind: LocalKind::LmStudio,
+            models: models.clone(),
+        });
+    }
+    if let Some(models) = detection.commandinfer.as_ref() {
+        choices.push(Choice::Local {
+            kind: LocalKind::CommandInfer,
+            models: models.clone(),
+        });
+    }
+    if let Some(models) = detection.vllm.as_ref() {
+        choices.push(Choice::Local {
+            kind: LocalKind::Vllm,
+            models: models.clone(),
+        });
+    }
+    if !offline {
+        choices.push(Choice::Remote(RemoteKind::OpenAi));
+        choices.push(Choice::Remote(RemoteKind::Gemini));
+    }
+    choices
+}
+
+fn describe_choice(choice: &Choice) -> String {
+    match choice {
+        Choice::Local { kind, models } => {
+            if models.is_empty() {
+                kind.display_name().to_string()
+            } else {
+                let names = models
+                    .iter()
+                    .map(detect::ProbedModel::display)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{} ({names})", kind.display_name())
+            }
+        }
+        Choice::Remote(remote) => match remote {
+            RemoteKind::OpenAi => "OpenAI (remote)".to_string(),
+            RemoteKind::Gemini => "Gemini (remote)".to_string(),
+        },
+    }
+}
+
+fn print_shortest_guidance(terminal: &mut dyn Terminal, offline: bool) {
+    terminal.print_line("No local provider was detected.");
+    terminal.print_line("- Install Ollama and pull a model, then run `commandagent --init` again.");
+    if !offline {
+        terminal.print_line(
+            "- Configure an API key for OpenAI or Gemini in ~/.commandagent/credentials.env or your shell environment.",
+        );
+    }
+    terminal.print_line("- Try the offline demo: `commandagent --ux-demo`");
+}
+
+fn print_manual_key_steps(
+    terminal: &mut dyn Terminal,
+    key_name: &str,
+    home: Option<&Path>,
+    include_editor: bool,
+) {
+    let path_text = home
+        .map(|home| {
+            write_credentials::credentials_path(home)
+                .display()
+                .to_string()
+        })
+        .unwrap_or_else(|| "~/.commandagent/credentials.env".to_string());
+    terminal.print_line("To add the key manually:");
+    if include_editor {
+        terminal.print_line(&format!("  $EDITOR {path_text}"));
+        terminal.print_line(&format!("  add the line: {key_name}=<your key>"));
+        terminal.print_line("  keep the file mode at 0600");
+        terminal.print_line("or, in your shell:");
+    } else {
+        terminal.print_line("Set it in your shell environment:");
+    }
+    terminal.print_line(&format!("  export {key_name}=<your key>"));
+}
+
+fn selection_prompt(choices: &[Choice]) -> String {
+    format!("Select a provider [1-{}] (Enter = 1): ", choices.len())
+}
+
+fn choose_provider(
+    terminal: &mut dyn Terminal,
+    choices: &[Choice],
+) -> Result<Option<usize>, WizardExit> {
+    loop {
+        let line = match terminal.read_line(&selection_prompt(choices)) {
+            LineOutcome::Line(line) => line,
+            LineOutcome::Eof => return Ok(None),
+        };
+        let text = std::str::from_utf8(&line).unwrap_or("").trim();
+        if text.is_empty() {
+            return Ok(Some(0));
+        }
+        if let Ok(index) = text.parse::<usize>()
+            && index >= 1
+            && index <= choices.len()
+        {
+            return Ok(Some(index - 1));
+        }
+        terminal.print_line("Enter one of the numbers in the list.");
+    }
+}
+
+fn remote_model_valid(remote: RemoteKind, model: &str) -> bool {
+    if !detect::model_id_writable(model) {
+        return false;
+    }
+    match remote {
+        RemoteKind::OpenAi => crate::openai_model::validate_strict_id(model, "executor").is_ok(),
+        RemoteKind::Gemini => true,
+    }
+}
+
+fn prompt_remote_model(
+    terminal: &mut dyn Terminal,
+    remote: RemoteKind,
+) -> Result<Option<String>, WizardExit> {
+    let default = remote.default_model();
+    loop {
+        let line = match terminal.read_line(&format!("Model [{default}]: ")) {
+            LineOutcome::Line(line) => line,
+            LineOutcome::Eof => return Ok(None),
+        };
+        let text = std::str::from_utf8(&line).unwrap_or("").trim();
+        let candidate = if text.is_empty() { default } else { text };
+        if remote_model_valid(remote, candidate) {
+            return Ok(Some(candidate.to_string()));
+        }
+        terminal.print_line("Enter a valid model ID (letters, digits, and . _ : / @ + - only).");
+    }
+}
+
+fn local_draft(
+    kind: LocalKind,
+    models: &[detect::ProbedModel],
+    detection: &detect::Detection,
+) -> Option<write_config::PresetDraft> {
+    let model = models.iter().find(|model| model.writable)?.id.clone();
+    let (provider, base_url) = match kind {
+        LocalKind::Ollama => (write_config::PresetProvider::Ollama, None),
+        LocalKind::LmStudio => {
+            let base = detection
+                .lm_studio_base
+                .as_deref()
+                .unwrap_or("http://localhost:1234");
+            if base == "http://localhost:1234" {
+                (write_config::PresetProvider::LmStudio, None)
+            } else {
+                (
+                    write_config::PresetProvider::OpenAiCompatible,
+                    Some(base.to_string()),
+                )
+            }
+        }
+        LocalKind::CommandInfer => (
+            write_config::PresetProvider::OpenAiCompatible,
+            detection.commandinfer_base.clone(),
+        ),
+        LocalKind::Vllm => (
+            write_config::PresetProvider::OpenAiCompatible,
+            detection.vllm_base.clone(),
+        ),
+    };
+    if provider == write_config::PresetProvider::OpenAiCompatible && base_url.is_none() {
+        return None;
+    }
+    Some(write_config::PresetDraft {
+        provider,
+        base_url,
+        model,
+    })
+}
+
+enum KeyFlow {
+    Present,
+    Saved,
+    Manual,
+}
+
+fn key_is_configured(ctx: &Context, name: &str) -> bool {
+    if (ctx.key_present)(name) {
+        return true;
+    }
+    match (ctx.credentials_snapshot)() {
+        StoreState::Loaded(store) => {
+            crate::config::credentials_store::resolve(&store, name).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn handle_remote_key(
+    terminal: &mut dyn Terminal,
+    ctx: &Context,
+    remote: RemoteKind,
+) -> anyhow::Result<KeyFlow> {
+    let key_name = remote.key_name();
+    if key_is_configured(ctx, key_name) {
+        return Ok(KeyFlow::Present);
+    }
+    let state = (ctx.credentials_snapshot)();
+    match state {
+        StoreState::Refused(refusal) => {
+            terminal.print_err_line(&refusal.to_string());
+            print_manual_key_steps(terminal, key_name, ctx.home, false);
+            return Ok(KeyFlow::Manual);
+        }
+        StoreState::Ignored(reason) => {
+            let path_text = ctx
+                .home
+                .map(|home| {
+                    write_credentials::credentials_path(home)
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_else(|| "~/.commandagent/credentials.env".to_string());
+            terminal.print_err_line(&format!("{path_text}: {reason}"));
+            print_manual_key_steps(terminal, key_name, ctx.home, false);
+            return Ok(KeyFlow::Manual);
+        }
+        StoreState::Loaded(_) => {
+            print_manual_key_steps(terminal, key_name, ctx.home, true);
+            return Ok(KeyFlow::Manual);
+        }
+        StoreState::Absent => {}
+    }
+    let home = match ctx.home {
+        Some(home) if !home.as_os_str().is_empty() && home.is_absolute() => home,
+        Some(home) => {
+            return Err(anyhow::anyhow!(
+                "{}: base directory must be an absolute path",
+                home.display()
+            ));
+        }
+        None => {
+            return Err(anyhow::anyhow!(
+                "saving a credential requires HOME to be set"
+            ));
+        }
+    };
+    if write_credentials::credentials_state(home)? {
+        print_manual_key_steps(terminal, key_name, Some(home), true);
+        return Ok(KeyFlow::Manual);
+    }
+    let path = write_credentials::credentials_path(home);
+    let prompt = format!(
+        "Save {key_name} to {}? Enter a key, or press Enter to skip: ",
+        path.display()
+    );
+    let outcome = terminal.read_secret(&prompt)?;
+    match outcome {
+        SecretRead::Value(secret) => {
+            let Some(text) = secret.as_str() else {
+                terminal.print_line("the entered value is not valid UTF-8");
+                print_manual_key_steps(terminal, key_name, Some(home), false);
+                return Ok(KeyFlow::Manual);
+            };
+            if let Err(refusal) = write_credentials::validate_credential_value(key_name, text) {
+                terminal.print_line(refusal.message());
+                print_manual_key_steps(terminal, key_name, Some(home), false);
+                return Ok(KeyFlow::Manual);
+            }
+            let outcome =
+                write_credentials::write_credentials(home, key_name, &secret, &ctx.create_ops)?;
+            match outcome {
+                write_credentials::CredentialsOutcome::Written(saved) => {
+                    terminal.print_line(&format!(
+                        "Saved {key_name} to {}. Run `commandagent` again.",
+                        saved.display()
+                    ));
+                    Ok(KeyFlow::Saved)
+                }
+                write_credentials::CredentialsOutcome::Existing(_) => {
+                    print_manual_key_steps(terminal, key_name, Some(home), true);
+                    Ok(KeyFlow::Manual)
+                }
+                write_credentials::CredentialsOutcome::Unsupported(_) => {
+                    print_manual_key_steps(terminal, key_name, Some(home), false);
+                    Ok(KeyFlow::Manual)
+                }
+            }
+        }
+        SecretRead::Skipped | SecretRead::Unavailable => {
+            print_manual_key_steps(terminal, key_name, Some(home), false);
+            Ok(KeyFlow::Manual)
+        }
+        SecretRead::TooLong => {
+            terminal.print_line("the entered value is too long for an API key");
+            print_manual_key_steps(terminal, key_name, Some(home), false);
+            Ok(KeyFlow::Manual)
+        }
+    }
+}
+
+fn choose_config_base(ctx: &Context) -> anyhow::Result<(PathBuf, bool)> {
+    if write_config::config_state(ctx.workspace_root)? == write_config::ConfigTargetState::Existing
+    {
+        return Ok((ctx.workspace_root.to_path_buf(), true));
+    }
+    match ctx.home {
+        Some(home) => {
+            let state = write_config::config_state(home)?;
+            Ok((
+                home.to_path_buf(),
+                state == write_config::ConfigTargetState::Existing,
+            ))
+        }
+        None => Ok((ctx.workspace_root.to_path_buf(), false)),
+    }
+}
+
+enum ConfigResult {
+    Written,
+    Stopped,
+}
+
+fn apply_config(
+    terminal: &mut dyn Terminal,
+    ctx: &Context,
+    base: &Path,
+    draft: &write_config::PresetDraft,
+) -> anyhow::Result<ConfigResult> {
+    let outcome = write_config::write_config(base, draft, &ctx.create_ops)?;
+    match outcome {
+        write_config::ConfigOutcome::Written(path) => {
+            terminal.print_line(&format!("Created config at {}.", path.display()));
+            Ok(ConfigResult::Written)
+        }
+        write_config::ConfigOutcome::Existing { path, fragment } => {
+            terminal.print_line(&format!(
+                "{} already exists; add this fragment manually:",
+                path.display()
+            ));
+            terminal.print_line(&fragment);
+            Ok(ConfigResult::Stopped)
+        }
+        write_config::ConfigOutcome::Unsupported(path) => {
+            terminal.print_line(&format!(
+                "Could not write {} on this platform; add this fragment manually:",
+                path.display()
+            ));
+            if let Some(fragment) = write_config::preset_toml("default", draft) {
+                terminal.print_line(&fragment);
+            }
+            Ok(ConfigResult::Stopped)
+        }
+    }
+}
+
+fn run_wizard(
+    terminal: &mut dyn Terminal,
+    ctx: &Context,
+    _invocation: Invocation,
+) -> anyhow::Result<WizardDisposition> {
+    if ctx.probe_blocked {
+        print_shortest_guidance(terminal, ctx.offline);
+        return Ok(WizardDisposition::Exit);
+    }
+    let mut endpoints = ProbeEndpoints::from_env(ctx.env, ctx.offline);
+    if let Some(url) = ctx.ollama_host.and_then(detect::url_from_base) {
+        endpoints.ollama = url;
+    }
+    if let Some(url) = ctx.lm_studio_host.and_then(detect::url_from_base) {
+        endpoints.lm_studio = url;
+    }
+    let detection = (ctx.probe_runner)(&endpoints, ctx.probe_deadline);
+    let choices = build_choices(&detection, ctx.offline);
+    let any_local = detection.ollama.is_some()
+        || detection.lm_studio.is_some()
+        || detection.commandinfer.is_some()
+        || detection.vllm.is_some();
+    if !any_local {
+        terminal.print_line("No local provider was detected.");
+    }
+    if detection.kev_reachable {
+        terminal
+            .print_line("CommandKev is reachable on loopback (informational only; not enabled).");
+    }
+    if !ctx.offline {
+        for name in ["OPENAI_API_KEY", "GEMINI_API_KEY"] {
+            let state = if key_is_configured(ctx, name) {
+                "configured"
+            } else {
+                "not configured"
+            };
+            terminal.print_line(&format!("{name}: {state}"));
+        }
+    }
+    if choices.is_empty() {
+        print_shortest_guidance(terminal, ctx.offline);
+        return Ok(WizardDisposition::Exit);
+    }
+    for (index, choice) in choices.iter().enumerate() {
+        terminal.print_line(&format!("{}) {}", index + 1, describe_choice(choice)));
+    }
+    let Some(selected) = choose_provider(terminal, &choices)? else {
+        print_shortest_guidance(terminal, ctx.offline);
+        return Ok(WizardDisposition::Exit);
+    };
+    let (base, config_existing) = choose_config_base(ctx)?;
+    match &choices[selected] {
+        Choice::Local { kind, models } => {
+            let Some(draft) = local_draft(*kind, models, &detection) else {
+                terminal.print_line("No usable model ID was detected for that provider.");
+                print_shortest_guidance(terminal, ctx.offline);
+                return Ok(WizardDisposition::Exit);
+            };
+            let config = apply_config(terminal, ctx, &base, &draft)?;
+            Ok(match config {
+                ConfigResult::Written => WizardDisposition::ContinueRepl,
+                ConfigResult::Stopped => WizardDisposition::Exit,
+            })
+        }
+        Choice::Remote(remote) => {
+            let Some(model) = prompt_remote_model(terminal, *remote)? else {
+                print_shortest_guidance(terminal, ctx.offline);
+                return Ok(WizardDisposition::Exit);
+            };
+            let draft = write_config::PresetDraft {
+                provider: remote.provider(),
+                base_url: None,
+                model,
+            };
+            let key_flow = if config_existing {
+                KeyFlow::Manual
+            } else {
+                handle_remote_key(terminal, ctx, *remote)?
+            };
+            let config = apply_config(terminal, ctx, &base, &draft)?;
+            Ok(match (config, key_flow) {
+                (ConfigResult::Stopped, _) => WizardDisposition::Exit,
+                (ConfigResult::Written, KeyFlow::Present) => WizardDisposition::ContinueRepl,
+                (ConfigResult::Written, KeyFlow::Saved | KeyFlow::Manual) => {
+                    WizardDisposition::Exit
+                }
+            })
+        }
+    }
+}
