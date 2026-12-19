@@ -4,7 +4,7 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ enum StubReply {
 
 struct StubServer {
     url: String,
+    port: u16,
+    accepted: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -48,30 +50,45 @@ impl StubServer {
         Self::start(StubReply::Close)
     }
 
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn connections(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
     fn start(reply: StubReply) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_count = Arc::clone(&accepted);
         let handle = std::thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => match reply {
-                        StubReply::Close => drop(stream),
-                        StubReply::Body(body) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let mut buffer = [0u8; 2048];
-                            let _ = stream.read(&mut buffer);
-                            let response = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            let _ = stream.write_all(response.as_bytes());
-                            let _ = stream.flush();
+                    Ok((mut stream, _)) => {
+                        accepted_count.fetch_add(1, Ordering::SeqCst);
+                        stream.set_nonblocking(false).unwrap();
+                        match reply {
+                            StubReply::Close => drop(stream),
+                            StubReply::Body(body) => {
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                                let mut buffer = [0u8; 2048];
+                                let _ = stream.read(&mut buffer);
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                            }
                         }
-                    },
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -81,6 +98,8 @@ impl StubServer {
         });
         Self {
             url,
+            port,
+            accepted,
             stop,
             handle: Some(handle),
         }
@@ -96,13 +115,16 @@ impl Drop for StubServer {
     }
 }
 
-fn run_init_config(
+fn run_init_config_env(
     directory: &Path,
     ollama_host: &str,
     lm_studio_host: &str,
     extra: &[&str],
+    env: &[(&str, &str)],
 ) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_commandagent"))
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
+    command
         .args([
             "--init-config",
             "--ollama-host",
@@ -112,10 +134,20 @@ fn run_init_config(
         ])
         .args(extra)
         .current_dir(directory)
-        .env_remove("COMMANDINFER_BASE_URL")
-        .env_remove("VLLM_BASE_URL")
-        .output()
-        .unwrap()
+        .env("HOME", home.path());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().unwrap()
+}
+
+fn run_init_config(
+    directory: &Path,
+    ollama_host: &str,
+    lm_studio_host: &str,
+    extra: &[&str],
+) -> Output {
+    run_init_config_env(directory, ollama_host, lm_studio_host, extra, &[])
 }
 
 fn strict_config(directory: &Path, extra: &[&str]) -> Config {
@@ -323,12 +355,12 @@ fn init_config_rejects_invalid_host_urls_without_writing() {
         ("--lm-studio-host", "ftp://127.0.0.1:1234"),
     ] {
         let directory = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
         let stub = StubServer::closing();
         let mut command = Command::new(env!("CARGO_BIN_EXE_commandagent"));
         command
             .current_dir(directory.path())
-            .env_remove("COMMANDINFER_BASE_URL")
-            .env_remove("VLLM_BASE_URL");
+            .env("HOME", home.path());
         if flag == "--ollama-host" {
             command.args([
                 "--init-config",
@@ -352,4 +384,104 @@ fn init_config_rejects_invalid_host_urls_without_writing() {
         assert!(error.contains(flag), "{error}");
         assert!(!directory.path().join(".commandagent").exists());
     }
+}
+
+#[test]
+fn init_config_ignores_commandinfer_and_vllm_environment_hosts() {
+    let directory = tempfile::tempdir().unwrap();
+    let vllm = StubServer::responding(r#"{"data":[{"id":"env-vllm:latest"}]}"#);
+    let commandinfer = StubServer::responding(r#"{"data":[{"id":"env-commandinfer:latest"}]}"#);
+    let closed_ollama = StubServer::closing();
+    let closed_lm_studio = StubServer::closing();
+    let output = run_init_config_env(
+        directory.path(),
+        &closed_ollama.url,
+        &closed_lm_studio.url,
+        &[],
+        &[
+            ("VLLM_BASE_URL", vllm.url.as_str()),
+            ("COMMANDINFER_BASE_URL", commandinfer.url.as_str()),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(vllm.connections(), 0);
+    assert_eq!(commandinfer.connections(), 0);
+
+    let contents = fs::read_to_string(directory.path().join(".commandagent/config.toml")).unwrap();
+    let parsed = contents.parse::<toml::Value>().unwrap();
+    assert!(parsed.get("default_preset").is_none(), "{contents}");
+    assert!(
+        contents.contains("# default_preset = \"default\""),
+        "{contents}"
+    );
+}
+
+#[test]
+fn init_config_falls_back_to_placeholder_for_unusable_model_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let ollama = StubServer::responding(r#"{"models":[{"name":"bad\nmodel"}]}"#);
+    let closed_lm_studio = StubServer::closing();
+    let output = run_init_config(directory.path(), &ollama.url, &closed_lm_studio.url, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(ollama.connections() >= 1);
+
+    let contents = fs::read_to_string(directory.path().join(".commandagent/config.toml")).unwrap();
+    let parsed = contents.parse::<toml::Value>().unwrap();
+    assert!(parsed.get("default_preset").is_none(), "{contents}");
+    assert!(parsed.get("preset").is_none(), "{contents}");
+    assert!(
+        contents.contains("# default_preset = \"default\""),
+        "{contents}"
+    );
+    assert!(contents.contains("# [preset.default]"), "{contents}");
+    assert!(contents.contains("commandagent --init"), "{contents}");
+}
+
+#[test]
+fn init_config_run_budget_prevents_probing() {
+    let directory = tempfile::tempdir().unwrap();
+    let ollama = StubServer::responding(r#"{"models":[{"name":"mock-budget:latest"}]}"#);
+    let lm_studio = StubServer::responding(r#"{"data":[{"id":"mock-budget-lm"}]}"#);
+    let output = run_init_config_env(
+        directory.path(),
+        &ollama.url,
+        &lm_studio.url,
+        &[],
+        &[("COMMANDAGENT_RUN_BUDGET", "1")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(ollama.connections(), 0);
+    assert_eq!(lm_studio.connections(), 0);
+
+    let contents = fs::read_to_string(directory.path().join(".commandagent/config.toml")).unwrap();
+    let parsed = contents.parse::<toml::Value>().unwrap();
+    assert!(parsed.get("default_preset").is_none(), "{contents}");
+    assert!(
+        contents.contains("# default_preset = \"default\""),
+        "{contents}"
+    );
+}
+
+#[test]
+fn init_config_offline_skips_non_loopback_hosts_without_connecting() {
+    let directory = tempfile::tempdir().unwrap();
+    let ollama = StubServer::responding(r#"{"models":[{"name":"mock-remote:latest"}]}"#);
+    let closed_lm_studio = StubServer::closing();
+    let non_loopback = format!("http://0.0.0.0:{}", ollama.port());
+    let output = run_init_config(
+        directory.path(),
+        &non_loopback,
+        &closed_lm_studio.url,
+        &["--offline"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(ollama.connections(), 0);
+
+    let contents = fs::read_to_string(directory.path().join(".commandagent/config.toml")).unwrap();
+    let parsed = contents.parse::<toml::Value>().unwrap();
+    assert!(parsed.get("default_preset").is_none(), "{contents}");
+    assert!(
+        contents.contains("# default_preset = \"default\""),
+        "{contents}"
+    );
 }

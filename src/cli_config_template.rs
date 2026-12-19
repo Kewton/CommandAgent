@@ -1,9 +1,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 
 use crate::cli::Cli;
 use crate::onboarding::detect;
@@ -36,9 +36,17 @@ fn create_with(
             .with_context(|| format!("failed to canonicalize workspace {}", path.display()))?,
         None => std::env::current_dir().context("failed to read current directory")?,
     };
-    let template = render_template(cli, probe)?;
     let directory = workspace.join(".commandagent");
     let path = directory.join("config.toml");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Err(existing_config(&path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect config file {}", path.display()));
+        }
+    }
+    let template = render_template(cli, probe)?;
     fs::create_dir_all(&directory)
         .with_context(|| format!("failed to create {}", directory.display()))?;
 
@@ -52,10 +60,7 @@ fn create_with(
     let mut file = match options.open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            bail!(
-                "config file {} already exists; refusing to overwrite it",
-                path.display()
-            )
+            return Err(existing_config(&path));
         }
         Err(error) => {
             return Err(error)
@@ -67,6 +72,13 @@ fn create_with(
     file.flush()
         .with_context(|| format!("failed to flush config file {}", path.display()))?;
     Ok(path)
+}
+
+fn existing_config(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "config file {} already exists; refusing to overwrite it",
+        path.display()
+    )
 }
 
 fn render_template(
@@ -86,11 +98,14 @@ fn render_template(
 }
 
 fn probe_endpoints(cli: &Cli) -> anyhow::Result<detect::ProbeEndpoints> {
-    let mut endpoints = detect::ProbeEndpoints::from_env(&detect::ProcessEnv, cli.offline);
-    endpoints.ollama = host_url("--ollama-host", &cli.ollama_host)?;
-    endpoints.lm_studio = host_url("--lm-studio-host", &cli.lm_studio_host)?;
-    endpoints.kev = None;
-    Ok(endpoints)
+    Ok(detect::ProbeEndpoints {
+        ollama: host_url("--ollama-host", &cli.ollama_host)?,
+        lm_studio: host_url("--lm-studio-host", &cli.lm_studio_host)?,
+        commandinfer: None,
+        vllm: None,
+        kev: None,
+        offline: cli.offline,
+    })
 }
 
 fn host_url(flag: &str, raw: &str) -> anyhow::Result<reqwest::Url> {
@@ -378,5 +393,53 @@ mod tests {
             assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
             assert!(!directory.path().join(".commandagent").exists());
         }
+    }
+
+    #[test]
+    fn probe_endpoints_uses_only_the_configured_hosts() {
+        let cli = Cli::parse_from([
+            "commandagent",
+            "--init-config",
+            "--offline",
+            "--ollama-host",
+            "http://127.0.0.1:11434",
+            "--lm-studio-host",
+            "http://127.0.0.1:1234/v1",
+        ]);
+        let endpoints = probe_endpoints(&cli).unwrap();
+        assert_eq!(endpoints.ollama.as_str(), "http://127.0.0.1:11434/");
+        assert_eq!(endpoints.lm_studio.as_str(), "http://127.0.0.1:1234/");
+        assert!(endpoints.commandinfer.is_none());
+        assert!(endpoints.vllm.is_none());
+        assert!(endpoints.kev.is_none());
+        assert!(endpoints.offline);
+
+        let online = Cli::parse_from(["commandagent", "--init-config"]);
+        let endpoints = probe_endpoints(&online).unwrap();
+        assert_eq!(endpoints.ollama.as_str(), "http://localhost:11434/");
+        assert_eq!(endpoints.lm_studio.as_str(), "http://localhost:1234/");
+        assert!(endpoints.commandinfer.is_none());
+        assert!(endpoints.vllm.is_none());
+        assert!(endpoints.kev.is_none());
+        assert!(!endpoints.offline);
+    }
+
+    #[test]
+    fn existing_config_is_refused_before_probing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".commandagent/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "existing = true\n").unwrap();
+        let cli = parse_cli(directory.path());
+        let probe_calls = AtomicUsize::new(0);
+        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            Detection::empty()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "existing = true\n");
     }
 }
