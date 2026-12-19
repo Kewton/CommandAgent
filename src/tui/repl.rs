@@ -1,3 +1,5 @@
+#[path = "repl/model_switch.rs"]
+pub mod model_switch;
 #[path = "repl/pack_selection.rs"]
 pub mod pack_selection;
 
@@ -151,29 +153,23 @@ pub(crate) fn run_with_pack_context(
         let _ = editor.add_history_entry(line);
         let words = crate::tui::slash::parse_words(line);
         match words.first().map(String::as_str) {
-            Some("/model") => {
-                let result = update_executor_model(&config, &words).map(|updated| {
-                    config = updated;
-                    ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
-                    format!(
-                        "Executor model set to `{}` for new Gate 1 cards. Existing cards remain unchanged.",
-                        config.model
-                    )
-                });
-                render_command_result(&renderer, &mut last_result, result)?;
-                ui.reset_interrupt();
-                continue;
-            }
-            Some("/provider") => {
-                let result = update_executor_provider(&config, &words).and_then(|updated| {
-                    let replacement = crate::providers::client_from_config(&updated, false)?;
-                    config = updated;
-                    execution = replacement;
-                    ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
-                    Ok(format!(
-                        "Executor provider set to `{}` for new Gate 1 cards. Existing cards remain unchanged.",
-                        config.provider.as_str()
-                    ))
+            Some("/model") | Some("/provider") => {
+                let command = words[0].as_str();
+                let result = model_switch::handle_command(
+                    &mut config,
+                    &mut execution,
+                    &mut planner,
+                    command,
+                    &words[1..],
+                    &pack_context,
+                    &model_switch::RealBackend,
+                )
+                .map(|outcome| match outcome {
+                    model_switch::Outcome::Applied(message) => {
+                        ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
+                        message
+                    }
+                    model_switch::Outcome::Display(message) => message,
                 });
                 render_command_result(&renderer, &mut last_result, result)?;
                 ui.reset_interrupt();
@@ -851,9 +847,9 @@ fn confirm_gate_one(
     {
         return Err(format!("Confirmation refused: {refused}"));
     }
-    let _ = config;
     boundary_shell
         .confirm_with_validation(card_hash, |identity| {
+            revalidate_confirmed_model_and_provider(config, identity)?;
             revalidate_confirmed_pack(pack_context, identity, active_pack_directory).map_err(
                 |error| {
                     anyhow::anyhow!(
@@ -865,6 +861,37 @@ fn confirm_gate_one(
         })
         .map(|confirmed| confirmed.identity().clone())
         .map_err(|error| format!("Confirmation refused: {error}"))
+}
+
+/// The model/provider revalidation a Gate 1 confirmation makes before recording.
+/// A `/model` or `/provider` switch while the card awaited changes the live
+/// config; confirming the older card would record the old pins while executing
+/// the new settings, so it is refused instead.
+fn revalidate_confirmed_model_and_provider(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) -> anyhow::Result<()> {
+    let pins = &identity.pins;
+    let mut changed = Vec::new();
+    if pins.executor_provider != config.provider_label(crate::config::ProviderRole::Executor) {
+        changed.push("executor provider");
+    }
+    if pins.executor_model != config.model {
+        changed.push("executor model");
+    }
+    if pins.planner_provider != config.provider_label(crate::config::ProviderRole::Planner) {
+        changed.push("planner provider");
+    }
+    if pins.planner_model != config.planner_model {
+        changed.push("planner model");
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "model or provider changed since the Gate 1 card was shown ({}); submit the request again to review a new Gate 1 card, restore the previous model/provider, or run /cancel",
+        changed.join(", ")
+    )
 }
 
 /// The pack-level revalidation a Gate 1 confirmation makes before recording.
@@ -984,38 +1011,6 @@ fn resume_preflight_error(root: &Path, line: &str) -> Option<anyhow::Error> {
     }
     let target = words[1..].join(" ");
     crate::runs::prepare_resume(root, &target).err()
-}
-
-fn update_executor_model(config: &Config, words: &[String]) -> anyhow::Result<Config> {
-    let value = single_argument(words, "/model", "<id>")?;
-    if value.chars().any(char::is_whitespace) {
-        bail!("/model requires one model ID without whitespace");
-    }
-    if config.provider == crate::config::Provider::Openai {
-        crate::openai_model::validate_strict_id(value, "executor")?;
-    }
-    let mut updated = config.clone();
-    updated.model = value.to_string();
-    updated.field_sources.model = "repl".to_string();
-    Ok(updated)
-}
-
-fn update_executor_provider(config: &Config, words: &[String]) -> anyhow::Result<Config> {
-    let value = single_argument(words, "/provider", "<name>")?;
-    let provider = match value {
-        "ollama" => crate::config::Provider::Ollama,
-        "lm-studio" => crate::config::Provider::LmStudio,
-        "openai" => crate::config::Provider::Openai,
-        "gemini" => crate::config::Provider::Gemini,
-        _ => bail!("unknown provider `{value}`; expected ollama, lm-studio, openai, or gemini"),
-    };
-    if provider == crate::config::Provider::Openai {
-        crate::openai_model::validate_strict_id(&config.model, "executor")?;
-    }
-    let mut updated = config.clone();
-    updated.provider = provider;
-    updated.field_sources.provider = "repl".to_string();
-    Ok(updated)
 }
 
 fn update_profile(config: &Config, words: &[String]) -> anyhow::Result<Config> {
@@ -1846,6 +1841,21 @@ mod tests {
         }
     }
 
+    fn pins_for(config: &Config) -> ExecutionPins {
+        ExecutionPins {
+            planner_provider: config
+                .provider_label(crate::config::ProviderRole::Planner)
+                .to_string(),
+            planner_model: config.planner_model.clone(),
+            executor_provider: config
+                .provider_label(crate::config::ProviderRole::Executor)
+                .to_string(),
+            executor_model: config.model.clone(),
+            preset: "profile".to_string(),
+            think: None,
+        }
+    }
+
     fn failed_shell(
         root: &std::path::Path,
     ) -> (
@@ -1926,26 +1936,40 @@ mod tests {
         .unwrap()
     }
 
+    struct NoProbeBackend;
+
+    impl model_switch::Backend for NoProbeBackend {
+        fn build_client(
+            &self,
+            _config: &Config,
+            _planner: bool,
+        ) -> anyhow::Result<Box<dyn crate::providers::ChatClient>> {
+            bail!("the display test builds no client")
+        }
+
+        fn probe_one(
+            &self,
+            _kind: crate::onboarding::detect::LocalProbeKind,
+            _base: &reqwest::Url,
+            _offline: bool,
+            _deadline: std::time::Duration,
+        ) -> crate::onboarding::detect::Detection {
+            crate::onboarding::detect::Detection::empty()
+        }
+    }
+
     #[test]
     fn session_switches_are_validated_and_preserve_planner_settings() {
         let config = session_config();
 
-        let model = update_executor_model(
-            &config,
-            &crate::tui::slash::parse_words("/model executor-new"),
-        )
-        .unwrap();
+        let model = model_switch::apply_model(&config, "executor-new").unwrap();
         assert_eq!(model.model, "executor-new");
         assert_eq!(model.provider, crate::config::Provider::Ollama);
         assert_eq!(model.planner_model, "planner-fixed");
         assert_eq!(model.planner_provider, crate::config::Provider::Gemini);
         assert_eq!(model.field_sources.model, "repl");
 
-        let provider = update_executor_provider(
-            &model,
-            &crate::tui::slash::parse_words("/provider lm-studio"),
-        )
-        .unwrap();
+        let provider = model_switch::apply_provider(&model, "lm-studio").unwrap();
         assert_eq!(provider.provider, crate::config::Provider::LmStudio);
         assert_eq!(provider.planner_provider, crate::config::Provider::Gemini);
         assert_eq!(provider.field_sources.provider, "repl");
@@ -1960,17 +1984,18 @@ mod tests {
         assert!(profile.profile_inference.is_none());
         assert_eq!(profile.field_sources.profile, "repl");
 
-        assert!(
-            update_executor_provider(
-                &config,
-                &crate::tui::slash::parse_words("/provider unknown")
-            )
-            .is_err()
-        );
+        assert!(model_switch::apply_provider(&config, "unknown").is_err());
         assert!(
             update_profile(&config, &crate::tui::slash::parse_words("/profile missing")).is_err()
         );
-        assert!(update_executor_model(&config, &crate::tui::slash::parse_words("/model")).is_err());
+        let display = model_switch::describe_current(&config, "/model", &NoProbeBackend);
+        assert!(display.contains("executor"), "{display}");
+        assert!(display.contains("executor-old"), "{display}");
+        assert!(display.contains("planner-fixed"), "{display}");
+        assert!(
+            display.contains("Available providers: ollama, lm-studio, openai, gemini"),
+            "{display}"
+        );
     }
 
     /// Issue #976 (3e): `/profile` under a wallet pins the profile in it once, the same one again
@@ -2093,7 +2118,7 @@ mod tests {
                 python_cli_proposal(),
                 "Python CLI filter",
                 root.path(),
-                pins(),
+                pins_for(&config),
                 PackSelection::None,
             )
             .unwrap();
@@ -2124,7 +2149,7 @@ mod tests {
                 python_cli_proposal(),
                 "Python CLI filter",
                 root.path(),
-                pins(),
+                pins_for(&config),
                 PackSelection::None,
             )
             .unwrap();
@@ -2391,7 +2416,7 @@ mod tests {
                 TaskFamilyId::Filter,
             )
             .unwrap(),
-            pins(),
+            pins_for(&config),
             crate::tui::boundary_shell::pack_catalog::select(
                 "python-cli",
                 "create",
@@ -3330,7 +3355,7 @@ mod tests {
                                 python_cli_proposal(),
                                 "Python CLI filter",
                                 shell_root.path(),
-                                pins(),
+                                pins_for(&config),
                                 other.pack.clone(),
                             )
                             .unwrap()
@@ -3387,7 +3412,7 @@ mod tests {
                 python_cli_proposal(),
                 "Python CLI filter",
                 &config.workspace_root,
-                pins(),
+                pins_for(config),
                 pack,
             )
             .unwrap()
@@ -4210,7 +4235,7 @@ mod tests {
                             python_cli_proposal(),
                             "Python CLI filter",
                             &config.workspace_root,
-                            pins(),
+                            pins_for(&config),
                             selection.clone(),
                             crate::tui::boundary_shell::GateOneOptions {
                                 locator: Some(context.locator()),
@@ -4296,7 +4321,7 @@ mod tests {
                             python_cli_proposal(),
                             "Python CLI filter",
                             &config.workspace_root,
-                            pins(),
+                            pins_for(&config),
                             fresh,
                             crate::tui::boundary_shell::GateOneOptions {
                                 locator: Some(context.locator()),
@@ -5171,6 +5196,255 @@ mod tests {
             assert!(proposal.contains("- Directive: "), "{proposal}");
         }
         crate::sensitive_data::reset_scopes_for_tests();
+    }
+
+    #[derive(Clone)]
+    struct ReplFakeClient;
+
+    impl crate::providers::ChatClient for ReplFakeClient {
+        fn label(&self) -> &str {
+            "repl-fake"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[crate::state::ConversationMessage],
+            _tools: &[crate::tools::registry::ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<crate::providers::AssistantReply> {
+            anyhow::bail!("the repl test client is not called")
+        }
+    }
+
+    struct ReplFakeBackend;
+
+    impl model_switch::Backend for ReplFakeBackend {
+        fn build_client(
+            &self,
+            _config: &Config,
+            _planner: bool,
+        ) -> anyhow::Result<Box<dyn crate::providers::ChatClient>> {
+            Ok(Box::new(ReplFakeClient))
+        }
+
+        fn probe_one(
+            &self,
+            _kind: crate::onboarding::detect::LocalProbeKind,
+            _base: &reqwest::Url,
+            _offline: bool,
+            _deadline: std::time::Duration,
+        ) -> crate::onboarding::detect::Detection {
+            crate::onboarding::detect::Detection::empty()
+        }
+    }
+
+    fn run_model_switch_command(
+        config: &mut Config,
+        command: &str,
+        args: &[&str],
+    ) -> anyhow::Result<model_switch::Outcome> {
+        let mut execution: Box<dyn crate::providers::ChatClient> = Box::new(ReplFakeClient);
+        let mut planner: Box<dyn crate::providers::ChatClient> = Box::new(ReplFakeClient);
+        let context = pack_selection::ReplPackContext::new(config.workspace_root.clone(), None);
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        model_switch::handle_command(
+            config,
+            &mut execution,
+            &mut planner,
+            command,
+            &args,
+            &context,
+            &ReplFakeBackend,
+        )
+    }
+
+    fn gate_one_switching_config(root: &std::path::Path) -> Config {
+        Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--no-preset",
+            "--provider",
+            "ollama",
+            "--model",
+            "m1",
+        ]))
+        .unwrap()
+    }
+
+    fn gate_one_shell(
+        root: &std::path::Path,
+        config: &Config,
+    ) -> (crate::tui::boundary_shell::BoundaryShell, String) {
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.join("confirmations"),
+            Some(root.join("events.jsonl")),
+        );
+        shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root,
+                pins_for(config),
+                PackSelection::None,
+            )
+            .unwrap();
+        let card = awaiting_card_hash(&shell);
+        (shell, card)
+    }
+
+    fn resolve_approval(
+        shell: &crate::tui::boundary_shell::BoundaryShell,
+        card: &str,
+        shorthand: bool,
+    ) -> String {
+        let supplied = if shorthand {
+            match handle_gate_one_input(
+                "y",
+                "y",
+                awaiting_confirmation_hash(shell.state()),
+                false,
+                true,
+                false,
+            ) {
+                GateOneInput::Confirm { supplied_hash } => supplied_hash,
+                other => panic!("shorthand was not confirmed: {other:?}"),
+            }
+        } else {
+            let line = format!("/confirm {card}");
+            match handle_gate_one_input(
+                &line,
+                &line,
+                awaiting_confirmation_hash(shell.state()),
+                false,
+                true,
+                false,
+            ) {
+                GateOneInput::Confirm { supplied_hash } => supplied_hash,
+                other => panic!("explicit hash was not confirmed: {other:?}"),
+            }
+        };
+        resolve_confirmation_hash(shell.state(), &supplied, false).unwrap()
+    }
+
+    #[test]
+    fn switching_model_or_provider_while_gate_one_awaits_is_refused_for_both_approvals() {
+        for (command, args) in [("/model", vec!["m2"]), ("/provider", vec!["lm-studio"])] {
+            for shorthand in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let mut config = gate_one_switching_config(root.path());
+                let context = workspace_context(root.path());
+                let (mut shell, card) = gate_one_shell(root.path(), &config);
+                let outcome = run_model_switch_command(&mut config, command, &args).unwrap();
+                assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+                let resolved = resolve_approval(&shell, &card, shorthand);
+                let refused =
+                    confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap_err();
+                assert!(refused.starts_with("Confirmation refused: "), "{refused}");
+                assert!(refused.contains("Gate 1 card"), "{refused}");
+                assert!(refused.contains("/cancel"), "{refused}");
+                assert!(matches!(
+                    shell.state(),
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+                ));
+                assert_eq!(count_entries(&root.path().join("confirmations")), 0);
+                let events =
+                    std::fs::read_to_string(root.path().join("events.jsonl")).unwrap_or_default();
+                assert!(
+                    !events.contains("\"event\":\"route_confirmed\""),
+                    "{events}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_card_after_switching_model_or_provider_confirms() {
+        for shorthand in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = gate_one_switching_config(root.path());
+            let context = workspace_context(root.path());
+            let (old_shell, _old_card) = gate_one_shell(root.path(), &config);
+            let outcome =
+                run_model_switch_command(&mut config, "/provider", &["lm-studio"]).unwrap();
+            assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+            assert!(matches!(
+                old_shell.state(),
+                crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+            ));
+            let fresh_dir = root.path().join("fresh");
+            let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+                fresh_dir.join("confirmations"),
+                Some(fresh_dir.join("events.jsonl")),
+            );
+            shell
+                .begin_gate_one(
+                    python_cli_proposal(),
+                    "Python CLI filter",
+                    root.path(),
+                    pins_for(&config),
+                    PackSelection::None,
+                )
+                .unwrap();
+            let card = awaiting_card_hash(&shell);
+            let resolved = resolve_approval(&shell, &card, shorthand);
+            let confirmed =
+                confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap();
+            assert_eq!(confirmed.pins.executor_provider, "lm-studio");
+            assert_eq!(confirmed.pins.planner_provider, "lm-studio");
+            assert!(count_entries(&fresh_dir.join("confirmations")) > 0);
+            let events = std::fs::read_to_string(fresh_dir.join("events.jsonl")).unwrap();
+            assert!(events.contains("\"event\":\"route_confirmed\""), "{events}");
+        }
+    }
+
+    #[test]
+    fn display_only_and_refused_model_commands_keep_the_pending_card_confirmable() {
+        let cases: [(&str, Vec<&str>, bool); 4] = [
+            ("/model", vec![], true),
+            ("/provider", vec![], true),
+            ("/provider", vec!["unknown"], false),
+            ("/model", vec!["--unknown"], false),
+        ];
+        for (command, args, expect_display) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = gate_one_switching_config(root.path());
+            let context = workspace_context(root.path());
+            let (mut shell, card) = gate_one_shell(root.path(), &config);
+            let before = (
+                config.provider,
+                config.model.clone(),
+                config.planner_provider,
+                config.planner_model.clone(),
+            );
+            let outcome = run_model_switch_command(&mut config, command, &args);
+            if expect_display {
+                assert!(matches!(
+                    outcome.unwrap(),
+                    model_switch::Outcome::Display(_)
+                ));
+            } else {
+                assert!(outcome.is_err());
+            }
+            assert_eq!(
+                (
+                    config.provider,
+                    config.model.clone(),
+                    config.planner_provider,
+                    config.planner_model.clone(),
+                ),
+                before
+            );
+            let resolved = resolve_approval(&shell, &card, false);
+            let confirmed =
+                confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap();
+            assert_eq!(confirmed.pins, pins_for(&config));
+        }
     }
 
     /// A terminal presentation for `identity`, using its own card hash.

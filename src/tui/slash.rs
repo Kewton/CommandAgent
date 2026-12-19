@@ -232,14 +232,14 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/model",
         aliases: &[],
         help_usage: "/model <id>",
-        description: "set the executor model for new Gate 1 cards",
+        description: "set the executor model for new Gate 1 cards; /model without an id shows current values, and --save persists the change",
         kind: SlashCommandKind::Model,
     },
     SlashCommandSpec {
         name: "/provider",
         aliases: &[],
         help_usage: "/provider <name>",
-        description: "set the executor provider for new Gate 1 cards",
+        description: "set the executor provider for new Gate 1 cards; /provider without a name shows current providers, and --save persists the change",
         kind: SlashCommandKind::Provider,
     },
     SlashCommandSpec {
