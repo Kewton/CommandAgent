@@ -1,0 +1,54 @@
+{
+  "case": "issue1079-fixed-labels-not-secrets",
+  "synthetic": true,
+  "cases": [
+    {
+      "id": "F-01",
+      "group": "label-refused",
+      "value": "Sheet path: ",
+      "expect": "refused"
+    },
+    {
+      "id": "F-02",
+      "group": "label-refused",
+      "value": "## Machine details",
+      "expect": "refused"
+    },
+    {
+      "id": "F-03",
+      "group": "label-refused",
+      "value": "Machine details",
+      "expect": "refused"
+    },
+    {
+      "id": "F-04",
+      "group": "label-refused",
+      "value": "Gate 4 — Failure and next action",
+      "expect": "refused"
+    },
+    {
+      "id": "F-05",
+      "group": "label-refused",
+      "value": "Failure and",
+      "expect": "refused"
+    },
+    {
+      "id": "F-06",
+      "group": "label-refused",
+      "value": "Recovery next action:",
+      "expect": "refused"
+    },
+    {
+      "id": "M-01",
+      "group": "label-spanning-masked",
+      "value": "Status: completed",
+      "expect": "masked"
+    },
+    {
+      "id": "M-02",
+      "group": "label-spanning-masked",
+      "value": "Stop reason: SYNTHETIC_CORPUS_VALUE",
+      "expect": "masked"
+    }
+  ]
+}

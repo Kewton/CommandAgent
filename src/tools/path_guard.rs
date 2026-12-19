@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, bail};
 
 mod bash_pattern;
+pub(crate) use bash_pattern::expand_braces;
 
 const EXPECTED_PATH_FORM: &str = "use workspace-relative paths";
 

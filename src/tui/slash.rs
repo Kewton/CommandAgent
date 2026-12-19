@@ -520,8 +520,9 @@ pub fn handle_command(
             let markdown = if terminal_status == TuiTerminalStatus::Interrupted {
                 crate::tui::repl_output::render_interrupted(line, &stop_reason, &completion)
             } else {
-                crate::eval_events::render_tui_command_failure_block(
+                crate::eval_events::render_tui_command_failure_block_for_scope(
                     config.eval_events_path.as_deref(),
+                    Some(&config.workspace_root),
                     &err.to_string(),
                     &completion,
                 )
@@ -529,16 +530,23 @@ pub fn handle_command(
             Err(crate::tui::repl_output::RenderedCommandError::new(markdown).into())
         }
         Ok(output) => {
-            if let Some(notice) = crate::eval_events::render_tui_command_incomplete_notice(
+            if let Some(notice) = crate::eval_events::render_tui_command_incomplete_notice_for_scope(
                 config.eval_events_path.as_deref(),
+                Some(&config.workspace_root),
                 &completion,
             ) {
                 eprintln!("{notice}");
             }
-            let output = crate::eval_events::render_tui_completion_output(&output, &completion);
+            let output = crate::eval_events::render_tui_completion_output_scoped(
+                config.eval_events_path.as_deref(),
+                Some(&config.workspace_root),
+                &output,
+                &completion,
+            );
             if crate::tui::terminal_summary::applies_to(&parsed.command) {
-                let card = crate::eval_events::render_terminal_summary_card(
+                let card = crate::eval_events::render_terminal_summary_card_for_scope(
                     config.eval_events_path.as_deref(),
+                    Some(&config.workspace_root),
                     &stop_reason,
                     &completion,
                 );

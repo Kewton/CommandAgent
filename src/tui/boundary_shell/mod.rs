@@ -72,6 +72,7 @@ pub struct BoundaryShell {
     directive_session_root: PathBuf,
     regression_freeze_root: PathBuf,
     audit_events_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
 }
 
 impl BoundaryShell {
@@ -89,7 +90,13 @@ impl BoundaryShell {
             directive_session_root: state_root.join("boundary-sessions"),
             regression_freeze_root: state_root.join("boundary-regression-freezes"),
             audit_events_path,
+            workspace_root: None,
         }
+    }
+
+    pub fn with_workspace_root(mut self, workspace_root: PathBuf) -> Self {
+        self.workspace_root = Some(workspace_root);
+        self
     }
 
     pub fn state(&self) -> &BoundaryState {
@@ -444,7 +451,14 @@ impl BoundaryShell {
         let card_hash = terminal.card_hash.clone();
         let directive = if issued_gate == "gate_4" {
             // v0 compatibility boundary: preserve the exact Gate 4 artifact bytes.
-            directive::persist(&self.directive_root, raw, target_run_id, round)?
+            directive::persist(
+                &self.directive_root,
+                raw,
+                target_run_id,
+                round,
+                self.audit_events_path.as_deref(),
+                self.workspace_root.as_deref(),
+            )?
         } else {
             directive::persist_for_gate(
                 &self.directive_root,
@@ -452,6 +466,8 @@ impl BoundaryShell {
                 target_run_id,
                 round,
                 issued_gate,
+                self.audit_events_path.as_deref(),
+                self.workspace_root.as_deref(),
             )?
         };
         directive_session::record_directive(
@@ -528,6 +544,7 @@ impl BoundaryShell {
                         &directive.artifact().target_run_id,
                         directive.artifact().round - 1,
                         events_path,
+                        Some(workspace),
                     )?;
                     Some(directive_session::render_history(
                         session.session(),
@@ -657,6 +674,7 @@ impl BoundaryShell {
                 &continuation.target_run_id,
                 continuation.directive_round,
                 events_path,
+                self.workspace_root.as_deref(),
             )?;
         }
         crate::eval_events::emit(

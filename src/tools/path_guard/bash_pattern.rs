@@ -69,7 +69,7 @@ fn has_glob_meta(value: &str) -> bool {
     value.chars().any(|ch| matches!(ch, '*' | '?' | '['))
 }
 
-fn expand_braces(raw: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn expand_braces(raw: &str) -> anyhow::Result<Vec<String>> {
     if count_expansions(raw, MAX_BRACE_EXPANSIONS).is_none() {
         bail!(
             "Bash write target brace expansion exceeds the {MAX_BRACE_EXPANSIONS}-expansion limit; the target cannot be proven to remain in the workspace"

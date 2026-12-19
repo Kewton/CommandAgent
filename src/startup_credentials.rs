@@ -116,7 +116,11 @@ pub(crate) fn cli_api_key_env() -> Option<String> {
         .and_then(|root| root.canonicalize().ok());
     match parsed.provider_options.api_key_env {
         Some(name) => frame::is_name(name.trim()).then(|| name.trim().to_string()),
-        None => crate::config::preset_api_key_env(&root?, parsed.cli.preset.as_deref()),
+        None => crate::config::preset_api_key_env(
+            &root?,
+            parsed.cli.preset.as_deref(),
+            parsed.cli.no_preset,
+        ),
     }
 }
 

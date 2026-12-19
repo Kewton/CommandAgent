@@ -91,6 +91,33 @@ line is marked only for an outside absolute-path candidate or when a
 system-prefix candidate has a non-plain character followed later by another
 `/`.
 
+A search-path assignment check covers the assignment word for a listed
+search-path variable (for example `PATH` or `PYTHONPATH`), wherever that word
+stands: at the start of a command, after `env`, `export`, a `VAR=` argument to
+another program, or after `set -k`. Its value is checked: an entry that contains
+a parent-directory component (absolute or relative), names a home-relative
+location, a remaining glob, a quoted self-reference, a brace form that cannot be
+resolved, a shell operator, or an unprovable expansion is refused; an entry that
+stays in the workspace is still confined as a read and write target from the
+workspace root and every working-directory candidate. After a command changes
+the working directory, a relative search-path entry that contains a
+parent-directory component is refused even when the value would stay inside the
+workspace, matching the existing refusal of a relative path after such a
+change.
+
+On top of that value check, auxiliary checks are best-effort additions and not
+a guarantee: they refuse most ways a listed name or an `env` word can set a
+search-path variable. They cover a whole listed name on a line with a binding
+built-in (`read`, `mapfile`, `readarray`, `getopts`, `coproc`, `wait`,
+`printf -v`, or a keyword option for `set`/`shopt`), a `for`/`select` name, a
+listed name or `env` on a line with an indirect built-in (`eval`, `trap`,
+`alias`, `compgen`, `complete`, `bind`, or a declarer with an option), an
+unquoted or declarer subscript word, and an `env` option that selects a path or
+parses a string (`-P`, `-S`, `--path`, `--split-string`). These include the
+existing `env -P`, `read` / `printf -v` / `mapfile`, `xargs`, and alias forms:
+most are refused by the auxiliary checks, but a form no simpler than the limits
+below can still get through.
+
 Remaining limits of this lexical check:
 
 - Quote removal makes a quoted or escaped shell or alias word count wherever it
@@ -135,6 +162,13 @@ Remaining limits of this lexical check:
   (for example `env -P` or `java -cp`) are not inspected either, apart from the
   same best-effort check. Use `--sandbox required` when you need to prevent
   writes and reads of home secrets.
+- The search-path checks leave these limits: the code string passed to a shell
+  with `-c`; code strings handed to `eval`, `trap`, `compgen -C`/`-W`,
+  `complete -C`, or `bind -x` when quoting, escaping, or expansion splits a
+  listed name; arithmetic and subscript integer values (creating an outward
+  symlink named by the resulting integer is still refused); and arguments that
+  another program interprets in its own option form rather than as an
+  assignment word.
 - `--sandbox required` does not close reads outside the workspace other than
   the home secret locations. When no kernel sandbox backend is applied (for
   example `--sandbox off`, an unavailable backend under the default `auto`, an
@@ -255,7 +289,8 @@ command before the shell starts.
   non-readable stdin rather than a behavior change.
 - Read confinement (Issue #657) denies reading the home secret locations
   (`.ssh`, `.aws`, `.gnupg`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`,
-  `.docker/config.json`, `.kube`, `.config/gh`, `.config/gcloud`) and, on macOS,
+  `.docker/config.json`, `.kube`, `.config/gh`, `.config/gcloud`,
+  `.commandagent/credentials.env`) and, on macOS,
   a workspace credential named by the #501 rule (`.env`, `.env.*`, `.envrc`,
   `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`, `.ssh`, `service-account*.json`,
   `*.private.key`, `*.private.pem`, `*.p12`, `*.pfx`); the three strict dotenv
@@ -287,8 +322,8 @@ command before the shell starts.
   still applies. `--sandbox required` refuses Bash, verifier, and dependency-setup
   commands with `bash_sandbox_unavailable` when the backend is unavailable; the
   default `auto` continues with lexical checks only in that case. The credentials
-  denied by a path sequence (`.aws/credentials`, `.docker/config.json`,
-  `.config/gcloud/application_default_credentials.json`,
+  denied by a path sequence (`.commandagent/credentials.env`, `.aws/credentials`,
+  `.docker/config.json`, `.config/gcloud/application_default_credentials.json`,
   `.cargo/credentials.toml`, `.cargo/credentials`) can also be reached by
   renaming a parent directory; that limit is unchanged.
   - A secret reached from an off-list path through a bind mount, or through a
@@ -503,7 +538,8 @@ workspace credentials in this change.
 
 - Denied names (ASCII case-insensitive, nested components included): `.env`,
   `.env.*`, `.envrc`, `.npmrc`, `.pypirc`, `.netrc`, `.git-credentials`,
-  anything under `.ssh`, `.aws/credentials`, `.docker/config.json`,
+  anything under `.ssh`, `.commandagent/credentials.env`, `.aws/credentials`,
+  `.docker/config.json`,
   `.config/gcloud/application_default_credentials.json`, `service-account*.json`,
   `*.private.key`, `*.private.pem`, `*.p12`, and `*.pfx`.
 - The only exceptions are the exact basenames `.env.example`, `.env.sample`, and
@@ -548,6 +584,53 @@ OS read sandbox above also denies the home secret locations (and, on macOS,
 workspace credentials) at the kernel; the remaining forms are tracked by #502.
 Keep real secrets outside the agent workspace and edit the template files
 instead.
+
+## User-Wide Credentials Store
+
+CommandAgent supports an opt-in user-wide store at
+`~/.commandagent/credentials.env` (Issue #1358). If the file does not exist,
+resolution falls back to the process environment. Credentials resolve as
+process environment, then the store, then (for Gemini only, temporarily) the
+workspace `.env` fallback for callers that keep it. The store is read once at
+process start; editing it requires restarting CommandAgent, including the REPL
+and the GUI server.
+
+On Unix the loader walks from `$HOME` with `openat`/`fstatat` without following
+symlinks. It requires `~/.commandagent` to be a real directory owned by the
+current user with no group/world write bits (`mode & 0o022 == 0`) and
+`credentials.env` to be a regular file owned by the current user, not a symlink,
+with `mode & 0o077 == 0` and a single hard link; it also bounds the file to the
+dotenv byte cap and requires UTF-8. Refusals report the path and reason only,
+never values or key names. If `~/.commandagent` is a symlink or not a directory,
+the store is ignored without being read and normal runs use the process
+environment only; `--doctor` reports a warning. A refused store is a `Fail` in
+`--doctor`.
+
+The store is protected by four layers:
+
+- OS read sandbox: `.commandagent/credentials.env` is in the shared home secret
+  locations (macOS Seatbelt and Linux Landlock) and in the macOS workspace path
+  sequence deny rule.
+- Tool path guard: `path_rule` refuses the `.commandagent`/`credentials.env`
+  sequence case-insensitively for Read/Write/Edit/Glob/Grep/Bash references, and
+  the broad-walk exclusion expression contains the same path.
+- Startup secret scrubbing: every non-empty value in the store, including custom
+  `api_key_env` values and duplicate key lines, is registered in the bounded
+  secret catalog before workspace `.env` values claim slots. A combined overflow
+  or refused value fails closed: the CLI refuses startup, the GUI projects
+  `Withheld` fixed text instead of content, and `--doctor` fails.
+- Permission and symlink enforcement: the loader checks above reject symlinked,
+  group/world-readable, non-regular, hard-linked, foreign-owned, oversized, or
+  non-UTF-8 stores.
+
+The GUI server does not copy store values into delegated child environments.
+Delegated CLI children read the same store through their inherited `HOME` at
+their own start. A key added to the store while the GUI server is running is
+therefore known to newly started children but not to the GUI server's cached
+projection catalog until the server restarts. The GUI LM Studio model discovery
+still reads the process environment only. `scripts/setup.sh` writes the store
+with mode `0600` and directory `0700` (or refuses unsafe existing paths and
+symlinks) and no longer writes repository `.env`.
 
 ## Documented Limits Carried Over from #697
 
@@ -613,6 +696,24 @@ rest of the security model.
   but building the status reason resolves the caches again. If the filesystem
   changes after install, the reported reason can disagree with the actual grant;
   this is a reporting limit only.
+
+## Run Report Redaction Limits
+
+Run reports (`summary.md`, the Gate 3/Gate 4 transcript, and its display) mask
+registered values with the run's exact-value catalog, including report-only
+pieces split around a label separator. Three limits remain (Issue #1079):
+
+- A registered value that includes free text before or after the value itself
+  is masked only as that whole string. When the same secret appears elsewhere in
+  the report as the value alone, without that free text, the shorter form
+  remains.
+- When a registered value begins or ends partway through a word, the part of
+  the word that still appears inside another unrelated value remains.
+- Two whole-match behaviors change the report's shape without leaking: a match
+  by the report catalog that spans a heading or label masks that heading or
+  label together with the value, so the shape breaks locally; the last check
+  that masks the whole document keeps the headings and labels and replaces
+  every value with a marker.
 
 ## Backlog
 

@@ -1,0 +1,12 @@
+{
+  "issue": "#1079",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "owner": "src/sensitive_data/fixed_identifiers.rs, src/sensitive_data/report_scope.rs, src/eval_events/human_summary.rs: fixed label refusal and report masked pieces",
+  "origin_note": "Issue #1079 regression rows derived from the synthetic design v7 cases; no real host path, secret, provider response, or recorded run is stored",
+  "derived_fixture": "tests/issue1079_fixed_labels.rs reads fixtures/cases.json",
+  "regenerate_digests": "shasum -a 256 fixtures/cases.json",
+  "fixture_sha256": {
+    "cases.json": "af387026131ba780748dd1fb82de5cd9c8f97ac71c7f0c1950e2f7f3b0b5ee5e"
+  }
+}

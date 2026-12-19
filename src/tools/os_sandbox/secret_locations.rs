@@ -36,6 +36,7 @@ const HOME_SECRET_LOCATIONS: &[&str] = &[
     ".kube",
     ".config/gh",
     ".config/gcloud",
+    ".commandagent/credentials.env",
     ".cargo/credentials.toml",
     ".cargo/credentials",
 ];
@@ -203,6 +204,7 @@ const WORKSPACE_CREDENTIAL_BASENAMES: &[&str] = &[
 /// `path_rule` (Issue #657): the credential is a fixed parent/child pair.
 #[cfg(target_os = "macos")]
 const WORKSPACE_CREDENTIAL_PATH_SEQUENCES: &[&str] = &[
+    r"\.commandagent/credentials\.env",
     r"\.aws/credentials",
     r"\.docker/config\.json",
     r"\.config/gcloud/application_default_credentials\.json",
@@ -302,6 +304,25 @@ fn escape_regex(value: &str) -> String {
     escaped
 }
 
+#[cfg(test)]
+mod credentials_store_location_tests {
+    use super::home_secret_locations_with;
+    use std::path::Path;
+
+    #[test]
+    fn home_locations_include_the_user_credentials_store() {
+        let home = Path::new("/home/alice");
+        let locations = home_secret_locations_with(home, None);
+        assert!(locations.contains(&home.join(".commandagent/credentials.env")));
+        assert!(
+            !locations
+                .iter()
+                .any(|location| home.join(".commandagent/config.toml").starts_with(location)),
+            "config.toml must stay readable: {locations:?}"
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -374,6 +395,40 @@ mod tests {
         let re_deny = workspace_template_under_secret_regex(&link);
         assert!(re_deny.contains(r"\.[sS][sS][hH]"), "{re_deny}");
         assert!(re_deny.ends_with('$'), "{re_deny}");
+    }
+
+    #[test]
+    fn credentials_store_is_denied_by_home_and_workspace_lists_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let locations = home_secret_locations_with(&home, None);
+        assert!(
+            locations.contains(&home.join(".commandagent/credentials.env")),
+            "{locations:?}"
+        );
+        assert!(
+            !locations
+                .iter()
+                .any(|location| home.join(".commandagent/config.toml").starts_with(location)),
+            "config.toml must stay readable: {locations:?}"
+        );
+
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let deny = workspace_credential_regex(&workspace);
+        let deny_re = regex::Regex::new(&deny).expect("the deny regex must compile");
+        let real = workspace.canonicalize().unwrap();
+        for variant in [
+            ".commandagent/credentials.env",
+            ".CommandAgent/Credentials.Env",
+            "sub/.COMMANDAGENT/CREDENTIALS.ENV",
+        ] {
+            assert!(
+                deny_re.is_match(&format!("{}/{}", real.display(), variant)),
+                "{variant} must be denied by {deny}"
+            );
+        }
+        assert!(!deny_re.is_match(&format!("{}/.commandagent/config.toml", real.display())));
     }
 }
 

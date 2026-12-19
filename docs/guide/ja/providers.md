@@ -29,8 +29,8 @@ universal quality tier ではありません。いずれかが変わった場合
 | Ollama | `ollama` | ローカルサーバーでは不要 | [Ollama quickstart](https://docs.ollama.com/quickstart) | `--ollama-host`、既定値 `http://localhost:11434`。`/api/chat` を付加 | `--provider ollama --model <model-id>` |
 | LM Studio | `lm-studio` | 既定では不要。サーバー認証時は `LM_STUDIO_API_TOKEN` | [LM Studio local server](https://lmstudio.ai/docs/developer/core/server) | `--lm-studio-host`、既定値 `http://localhost:1234`。OpenAI 互換の `/v1` ルートを付加 | `--provider lm-studio --model <model-id>` |
 | 汎用 OpenAI 互換 | `openai-compatible` | 既定では不要。認証時は `--api-key-env` で指定したプロセス環境変数 | server または gateway のドキュメント | 明示した `--base-url`。末尾の任意の `/v1` は正規化 | `--provider openai-compatible --base-url <url> --model <model-id>` |
-| OpenAI | `openai` | `OPENAI_API_KEY` | [OpenAI API キーの作成](https://platform.openai.com/api-keys) | 固定の `https://api.openai.com`。明示 `--api chat-completions`（既定）または `--api responses` | プロセス環境のみ |
-| Gemini | `gemini` | `GEMINI_API_KEY` | [Google AI Studio で Gemini API キーを作成](https://aistudio.google.com/app/apikey) | 固定の Google Generative Language endpoint | プロセス環境またはワークスペース `.env` |
+| OpenAI | `openai` | `OPENAI_API_KEY` | [OpenAI API キーの作成](https://platform.openai.com/api-keys) | 固定の `https://api.openai.com`。明示 `--api chat-completions`（既定）または `--api responses` | ユーザー credentials store またはプロセス環境 |
+| Gemini | `gemini` | `GEMINI_API_KEY` | [Google AI Studio で Gemini API キーを作成](https://aistudio.google.com/app/apikey) | 固定の Google Generative Language endpoint | ユーザー credentials store、プロセス環境、または非推奨のワークスペース `.env` |
 
 Google の一部 client library と異なり、CommandAgent は `GOOGLE_API_KEY` を
 `GEMINI_API_KEY` の代わりに受け付けません。planner と実行で異なるクラウドプロバイダを使う場合、
@@ -38,18 +38,46 @@ Google の一部 client library と異なり、CommandAgent は `GOOGLE_API_KEY`
 
 ## 認証情報の設定
 
-`OPENAI_API_KEY` はプロセス環境だけから読みます。コマンド引数、preset、suite 定義、
-workspace の `.env` からの指定は意図的に拒否します。`GEMINI_API_KEY` は最初にプロセス環境を
-確認し、存在しない場合は `<workspace>/.env` へフォールバックします。workspace は正規化した
-`--cwd` または現在のディレクトリです。
+`OPENAI_API_KEY`、`GEMINI_API_KEY`、`LM_STUDIO_API_TOKEN`、および `--api-key-env` または
+preset の `api_key_env` で指定した変数は、プロセス環境、ユーザー共通の credentials store
+`~/.commandagent/credentials.env`、（Gemini に限る一時的なフォールバックとして）workspace
+`.env` の順に解決します。プロセス環境の値は常に store を上書きします。キー値をコマンド引数や
+preset から受け付けることはありません。
 
-`LM_STUDIO_API_TOKEN` は任意で、プロセス環境だけから読みます。既定の認証なしローカル
-サーバーでは未設定のままにし、LM Studio の Require Authentication を有効にした場合だけ
-設定してください。
+`LM_STUDIO_API_TOKEN` は任意で、同じ解決順から読みます。既定の認証なしローカルサーバーでは
+未設定のままにし、LM Studio の Require Authentication を有効にした場合だけ設定してください。
+GUI サーバーの LM Studio model discovery はプロセス環境だけを読みます。
+`~/.commandagent/credentials.env` だけに存在する token はその discovery には使われません。
 
 汎用 provider は key の値を引数や preset から受け付けません。`--api-key-env <NAME>` または
-preset の `api_key_env = "NAME"` には任意のプロセス環境変数名だけを指定します。認証なし
-server では省略してください。
+preset の `api_key_env = "NAME"` には任意の認証情報変数名だけを指定します。認証なし server
+では省略してください。
+
+### ユーザー共通の credentials store
+
+オプトインの store は `~/.commandagent/credentials.env` です。ファイルが存在しない場合は
+プロセス環境へ従来どおりフォールバックします。1 行 1 個の `KEY=VALUE` を書き、空行と `#`
+で始まる行は無視され、空白は trim され、前後を囲むクォート 1 組が取り除かれます。シェル専用の
+`export` prefix は付けず、値はシェル式として展開されません。
+
+Unix では、store は現在のユーザーが所有し mode `0600` の通常ファイルで、現在のユーザーが所有し
+mode `0700` の実ディレクトリ `~/.commandagent` の中に置きます。symlink、通常ファイル以外、
+hard link、group または other からアクセス可能なファイル（`mode & 0o077 != 0`）、group または
+other が書き込める親ディレクトリは拒否され、`commandagent --doctor`（`credentials.store`、`✗`）
+に表示されます。`~/.commandagent` が symlink またはディレクトリでない場合は、中を読まずに
+store を無視し、通常実行はプロセス環境だけで動き、`--doctor` は警告を出します。
+
+store の値は 4 層で守られます。OS の読み取り sandbox が `.commandagent/credentials.env` を
+拒否し（macOS Seatbelt と Linux Landlock）、tool の path guard が Read/Write/Edit/Glob/Grep/
+Bash での直接参照を拒否し、起動時の秘密の登録が空でない値をすべて（custom `api_key_env` を
+含む）登録してログ・Gate 1 カード・Acceptance Sheet から伏せ、上記の permission・所有者・
+symlink 検査が store の衛生を保ちます。
+
+CommandAgent は起動時に store を 1 回だけ読みます。ファイルを編集したら CommandAgent
+（REPL と GUI サーバーを含む）を起動し直してください。GUI サーバー起動中に追加したキーは、
+委任された CLI の子が自分の起動時に読みますが、GUI サーバーの投影 catalog は再起動までそれを
+知りません。store または合わせた秘密の catalog が上限を超えた場合、CLI は起動を拒否し、GUI は
+投影内容を伏せ（withheld）、`--doctor` は失敗を報告します。
 
 ### シェル環境
 
@@ -67,18 +95,19 @@ commandagent --provider openai --api responses --model <openai-model-id>
 shell trace を実行しないでください。起動後は `/status` で実効 provider と model の設定を確認できます。
 キーは表示されません。
 
-### ワークスペースの `.env`
+### ワークスペースの `.env`（非推奨フォールバック）
 
-Gemini に限り、代わりにアクティブなワークスペース直下へ `.env` を作成できます。
+Gemini に限り、当面 `<workspace>/.env` へのフォールバックが残ります。workspace は正規化した
+`--cwd` または現在のディレクトリです。
 
 ```dotenv
 GEMINI_API_KEY=<secret>
 ```
 
-小さなパーサーは 1 行 1 個の `KEY=value` を受け付け、空行と `#` で始まる行を無視し、空白を
-trim して、前後を囲むシングルクォートまたはダブルクォートを 1 組取り除きます。シェル専用の
-`export` prefix は追加しないでください。値をシェル式として展開することもありません。
-
+このフォールバックは非推奨です。`~/.commandagent/credentials.env` またはプロセス環境を優先して
+ください。executor・planner・classifier のいずれかが Gemini で、そのキーが workspace `.env`
+から来た場合、`--doctor` の Gemini キー検査に非推奨の文が付き、対話型 REPL は起動時に stderr へ
+1 回だけ通知を出します。非対話の stdout や `--summary-json` へ別行として出すことはありません。
 Unix 系システムでは所有者だけにファイルを許可してください。
 
 ```bash
@@ -403,12 +432,16 @@ localhost の外へ Ollama を公開するとネットワーク上のセキュ�
 
 ## 秘密情報の取り扱いチェックリスト
 
-- OpenAI キーは起動プロセスの環境だけに保存します。Gemini は workspace `.env` も利用できます。
-  クラウドキーを `config.toml`、preset、suite、ゴール、コマンド引数には保存しません。
-- LM Studio tokenはサーバー認証を有効にした場合だけ、起動プロセスの環境へ保存します。
-- Unix permission が使える環境では `.env` を `600` に設定します。
+- クラウドのキーと token は `~/.commandagent/credentials.env`（mode `600`、ディレクトリ
+  `700`）または起動プロセスの環境だけに保存します。Gemini は当面 workspace `.env` も利用
+  できます。キーを `config.toml`、preset、suite、ゴール、コマンド引数には保存しません。
+- LM Studio token はサーバー認証を有効にした場合だけ、同じ認証情報源へ保存します。
+- Unix permission が使える環境では credentials store と一時的な workspace `.env` を `600` に
+  設定し、store に symlink を使いません。
+- `~/.commandagent/credentials.env` を編集したら CommandAgent（REPL と GUI サーバーを含む）を
+  起動し直します。
 - キー値を画面表示、screenshot、issue への貼り付け、端末 transcript の採取対象にしません。
-- `.env` を version control から除外し、commit 前に stage 済みファイルを確認します。
+- 認証情報のファイルを version control から除外し、commit 前に stage 済みファイルを確認します。
 - プロバイダが対応する場合は用途別の最小権限キーを使い、露出が疑われたら直ちに rotate します。
 - Ollama host をサービス endpoint として扱い、認証のないローカルサーバーを信頼できない
   ネットワークへ公開しません。

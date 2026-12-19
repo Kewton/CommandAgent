@@ -391,13 +391,44 @@ fn r27_sheet_persist_scrubs_after_directive_metadata() {
     let identity = identity(dir.path(), format!("create ingest with {C1}"));
 
     let generated = sheet::generate(&identity, Some(&events), false).unwrap();
-    assert!(!generated.markdown.contains(C1), "{}", generated.markdown);
+    let state = dir.path().join("state");
+    let persisted_path = sheet::persist(&state, &identity, &generated).unwrap();
+    let persisted = read(&persisted_path);
+    let scope = sensitive_data::current().unwrap();
+    let mut config = config(dir.path());
+    config.eval_events_path = Some(events.clone());
+    config.state_dir = state;
+    sensitive_data::install_scope(
+        scope.catalog().clone(),
+        Some(&config.workspace_root),
+        config.eval_events_path.as_deref(),
+    );
+    let terminal = commandagent::tui::boundary_shell::acceptance::TerminalPresentation::new(
+        identity.card_hash().unwrap(),
+        generated.markdown.clone(),
+        generated.full,
+        generated.section5.clone(),
+    )
+    .unwrap();
+    let pack_context = commandagent::tui::repl::pack_selection::ReplPackContext::new(
+        config.workspace_root.clone(),
+        None,
+    );
+    let display = commandagent::tui::repl::present_and_record_terminal_for_test(
+        &config,
+        &identity,
+        &terminal,
+        &pack_context,
+        &persisted_path,
+    )
+    .unwrap();
     assert!(
-        !generated
-            .section5
-            .as_deref()
-            .unwrap_or_default()
-            .contains(C1)
+        !persisted.contains(C1) && !persisted.contains(&C1[..12]),
+        "{persisted}"
+    );
+    assert!(
+        !display.contains(C1) && !display.contains(&C1[..12]),
+        "{display}"
     );
 
     let described = sheet::with_directive_metadata(
@@ -423,6 +454,7 @@ fn r27_sheet_persist_scrubs_after_directive_metadata() {
             .unwrap()
             .starts_with(identity.card_hash().unwrap().trim_start_matches("sha256:"))
     );
+    sensitive_data::reset_scopes_for_tests();
 }
 
 // Row 28: a confirmation identity with a secret in a nested field is refused

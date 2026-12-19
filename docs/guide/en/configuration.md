@@ -33,6 +33,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `profile` | CLI > preset > goal/workspace inference > `generic` |
 | `pack` | CLI `--pack` > selected preset; contradictory explicit values fail |
 | `extension_root` | CLI `--extension-root` > top-level key > repository-only search |
+| `default_preset` | `--no-preset` > `--preset` > first top-level `default_preset` across the config search paths > none |
 | `ollama_host`, `think`, `lm_studio_host`, `max_iterations`, `chat_retries`, `style`, `state_dir`, and other CLI-only fields | CLI value or CLI-declared/built-in default; config files do not accept them |
 
 The timeout default is `600` seconds if any executor, planner, or classifier
@@ -95,9 +96,10 @@ copying forward existing state.
 
 ## Presets
 
-Select a preset with `--preset <name>`. A preset section accepts all 28 current
-keys below. String/enumeration values must be double-quoted; numeric values are
-unquoted integers.
+Select a preset with `--preset <name>`, or rely on a top-level `default_preset`
+when `--preset` is omitted. A preset section accepts all 28 current keys below.
+String/enumeration values must be double-quoted; numeric values are unquoted
+integers.
 
 | Preset key | Accepted value | Effective fallback when absent everywhere |
 | --- | --- | --- |
@@ -268,11 +270,12 @@ Responses API), without ever printing reasoning text.
 
 ## Top-level keys
 
-Only eleven keys are valid at the top level of a `config.toml` file:
+Only twelve keys are valid at the top level of a `config.toml` file:
 
 | Key | Accepted value | Matching CLI override |
 | --- | --- | --- |
 | `extension_root` | directory path string | `--extension-root` |
+| `default_preset` | preset name string | `--preset`, `--no-preset` |
 | `narration` | `"normal"` or `"quiet"` | `--quiet` forces `quiet` |
 | `footer` | `"on"` or `"off"` | `--footer`, `--no-footer` |
 | `stream` | `"on"` or `"off"` | `--stream` |
@@ -283,6 +286,19 @@ Only eleven keys are valid at the top level of a `config.toml` file:
 | `request_pattern_endpoint` | `http` or `https` URL without userinfo (default `https://api.typesafe.ai/v1/systemone`) | none |
 | `request_pattern_model` | printable ASCII without whitespace, at most 64 characters (default `jev-latest`) | none |
 | `request_pattern_timeout_secs` | integer from `1` to `60` (default `3`) | none |
+
+The first top-level `default_preset = "<name>"` found across the configuration
+search paths selects `[preset.<name>]` when `--preset` is omitted; workspace
+files win over `$HOME` files. An explicit `--preset` overrides it, and
+`--no-preset` disables `default_preset` completely for that invocation (it is a
+Clap-level conflict with `--preset`). A `default_preset` naming a preset that
+does not exist fails at startup and reports `✗` in `--doctor`; it never falls
+back to the built-in defaults. When a CLI override against an active
+`default_preset` hits a role or preset-pack conflict, the error hints at
+`--no-preset`. The value is a literal preset name only: `${ENV}` references are
+not expanded, a value containing `$` is rejected without echoing the value, and
+an empty or whitespace-only value is an error instead of falling through to
+`$HOME`.
 
 An explicit `stream = "on"` (from `--stream on`, a preset, or this key) also
 carries the `openai-compatible` provider's `chat_completions` transport as a

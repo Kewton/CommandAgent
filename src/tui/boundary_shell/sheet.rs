@@ -122,13 +122,10 @@ pub fn generate(
         }
         markdown = markdown.replacen(&route_line, &format!("{route_line}{manifest_lines}"), 1);
     }
-    // The sheet is a saved/displayed copy: strip registered secrets from both
-    // the body and the stop-reason section. Scrubbing is idempotent, so an
-    // input the run already protected is unchanged.
     Ok(GeneratedSheet {
-        markdown: crate::sensitive_data::scrub_active(&markdown),
+        markdown,
         full,
-        section5: section5.map(|section| crate::sensitive_data::scrub_active(&section)),
+        section5,
     })
 }
 
@@ -137,6 +134,15 @@ pub fn persist(
     identity: &ConfirmationIdentity,
     sheet: &GeneratedSheet,
 ) -> anyhow::Result<PathBuf> {
+    persist_for_events(state_root, identity, sheet, None)
+}
+
+pub fn persist_for_events(
+    state_root: &Path,
+    identity: &ConfirmationIdentity,
+    sheet: &GeneratedSheet,
+    events_path: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
     let directory = state_root.join("boundary-sheets");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("create sheet directory {}", directory.display()))?;
@@ -144,7 +150,11 @@ pub fn persist(
         "{}.md",
         identity.card_hash()?.trim_start_matches("sha256:")
     ));
-    let content = crate::sensitive_data::scrub_active(&sheet.markdown);
+    let content = crate::eval_events::final_sink(
+        &sheet.markdown,
+        events_path,
+        Some(Path::new(&identity.workspace)),
+    );
     std::fs::write(&path, content.as_bytes())
         .with_context(|| format!("write acceptance sheet {}", path.display()))?;
     Ok(path)
@@ -174,6 +184,16 @@ pub fn persist_directive_round(
     sheet: &GeneratedSheet,
     round: u32,
 ) -> anyhow::Result<PathBuf> {
+    persist_directive_round_for_events(state_root, identity, sheet, round, None)
+}
+
+pub fn persist_directive_round_for_events(
+    state_root: &Path,
+    identity: &ConfirmationIdentity,
+    sheet: &GeneratedSheet,
+    round: u32,
+    events_path: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
     let directory = state_root.join("boundary-sheets");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("create sheet directory {}", directory.display()))?;
@@ -181,7 +201,11 @@ pub fn persist_directive_round(
         "{}-directive-round-{round}.md",
         identity.card_hash()?.trim_start_matches("sha256:")
     ));
-    let content = crate::sensitive_data::scrub_active(&sheet.markdown);
+    let content = crate::eval_events::final_sink(
+        &sheet.markdown,
+        events_path,
+        Some(Path::new(&identity.workspace)),
+    );
     std::fs::write(&path, content.as_bytes())
         .with_context(|| format!("write directive acceptance sheet {}", path.display()))?;
     Ok(path)

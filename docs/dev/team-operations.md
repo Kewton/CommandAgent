@@ -760,3 +760,126 @@ When codex stops on the OpenAI filter during a review: resend the same brief onc
 codex に 1 回だけ送り直し、だめなら judge（推奨）
 ```
 <!-- commandmate-promote:end op=bbd3c83c-a96c-4ecb-bae8-9ffb08eaffe8 -->
+<!-- commandmate-promote:begin op=46f5b2fa-f73c-402e-8dcd-8dac56937bf5 sha256=71f725aa9a2f4bc958bcb04f3f44e1dc79047c1d7361a9c6d7648804f8a1029c -->
+<!-- commandmate-promote:op=46f5b2fa-f73c-402e-8dcd-8dac56937bf5; item=8a2a5552-5ad9-4e6b-9af3-470ef9c2db26 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 8a2a5552-5ad9-4e6b-9af3-470ef9c2db26 v1・ブランチ: develop・差分の作成: 2026-12-17T15:50:24.136Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-04T06:45:41.719Z）
+
+決定（Agent の記録）:
+```
+autoYes は全セッション（worker 含む）24h・同じ停止パターンで入れる。読むだけの操作は自動応答で止めない（許可の一覧、または auto-yes と contract の denyPatterns）
+```
+
+人が画面で確かめた引用（2026-12-17T15:50:24.060Z）:
+```
+auto yesの設定を許可します
+```
+<!-- commandmate-promote:end op=46f5b2fa-f73c-402e-8dcd-8dac56937bf5 -->
+<!-- commandmate-promote:begin op=2c4b5daa-7fed-403d-a3ec-82bd28179032 sha256=2417a1d65174742292b08d17ebb95419ea6e6c2e1980489d6f1de5ce202867be -->
+<!-- commandmate-promote:op=2c4b5daa-7fed-403d-a3ec-82bd28179032; item=aa9d005c-8a68-4e94-ad91-2920c372749c -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: aa9d005c-8a68-4e94-ad91-2920c372749c v1・ブランチ: develop・差分の作成: 2026-12-17T15:50:42.104Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-04T06:45:42.871Z）
+
+決定（Agent の記録）:
+```
+Issue に着手する前に PM が本文（対象ファイル・完了条件など）を確かめ、足りなければユーザーへ伝える。本文の補いはユーザーが Antigravity に頼む
+```
+
+人が画面で確かめた引用（2026-12-17T15:50:42.022Z）:
+```
+着手する前にIssueの記載内容を確認し、記載内容が不足していれば教えてください。Antigravityに依頼します。
+```
+<!-- commandmate-promote:end op=2c4b5daa-7fed-403d-a3ec-82bd28179032 -->
+<!-- commandmate-promote:begin op=898a59a8-0afa-40b1-acf5-db82d1abb39e sha256=54955b5431f0ee1855c2a85ee0d3781146e113af4c5153669efa645093da1a0d -->
+<!-- commandmate-promote:op=898a59a8-0afa-40b1-acf5-db82d1abb39e; item=514896b4-862b-4961-8042-7f78bd38ba41 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 514896b4-862b-4961-8042-7f78bd38ba41 v2・ブランチ: develop・差分の作成: 2026-12-17T15:51:34.652Z（承認は人が画面で行う）
+- 書いたもの: Agent claude（2026-12-05T03:49:10.630Z）
+
+決定（Agent の記録）:
+```
+Antigravity を実験的に許可: scripts/agy-parallel.py で agy -p を並列に起動する（条件は docs/dev/parallel-dev-harness.md 1a）。改定は PR #1253（merge はユーザー、merge まで develop は禁止のまま）。PM へ運用化を依頼済み（2026-12-05）。ユーザーの発言「このリポジトリで許可したい。また、同時に複数依頼指定も良い。」「実験的にagy -p を直接複数起動する方法としたいです。」
+```
+<!-- commandmate-promote:end op=898a59a8-0afa-40b1-acf5-db82d1abb39e -->
+<!-- commandmate-promote:begin op=ae2931b6-bc69-4285-97dd-4bd5ec7f91b5 sha256=7f4b0c0e31ab870cb0e40664ddd5c6e30a51fb85ed38369bd00ca5db0f688555 -->
+<!-- commandmate-promote:op=ae2931b6-bc69-4285-97dd-4bd5ec7f91b5; item=0b173767-44da-4741-80ad-eb6fc12af2aa -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 0b173767-44da-4741-80ad-eb6fc12af2aa v1・ブランチ: develop・差分の作成: 2026-12-17T15:52:50.806Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-17T06:20:50.251Z）
+
+決定（Agent の記録）:
+```
+開発ワーカーの同時の並列度は最大 5 本（12-15 の 6 本を置き換え）
+```
+
+人が画面で確かめた引用（2026-12-17T15:52:50.724Z）:
+```
+開発ワーカーの並列度を最大5まで増やしてよいです。
+```
+<!-- commandmate-promote:end op=ae2931b6-bc69-4285-97dd-4bd5ec7f91b5 -->
+<!-- commandmate-promote:begin op=bc23c1a0-6f67-4ff9-ada4-1904e7259281 sha256=85064c88237da6a2ce18f7fbe313110de25732c9c2e9b4e31675b5a2e86d3dd7 -->
+<!-- commandmate-promote:op=bc23c1a0-6f67-4ff9-ada4-1904e7259281; item=dcc633ee-dd41-4699-a036-9e8a22472c7c -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: dcc633ee-dd41-4699-a036-9e8a22472c7c v2・ブランチ: develop・差分の作成: 2026-12-17T15:58:32.801Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-05T03:27:49.479Z）
+
+決定（Agent の記録）:
+```
+対象ファイルの追加は、(a) assert を弱めない試験と manifest・digest の追記、(b) Issue 本文に呼び出し元として書かれ対象一覧に漏れた file に限り、PM が承認して後で報告する。仕様・セキュリティ・runtime・運用文書・gate・baseline は含まない（2026-12-05、ledger に記録）
+```
+
+人が画面で確かめた引用（2026-12-17T15:58:32.594Z）:
+```
+実行して良い
+```
+<!-- commandmate-promote:end op=bc23c1a0-6f67-4ff9-ada4-1904e7259281 -->
+<!-- commandmate-promote:begin op=aff2ff16-04c0-4d3b-a58c-1cc3f12b6471 sha256=60806767bda9f124405b64127a98b9a0d2cf7e4d175122f36ac9941d6c098e3e -->
+<!-- commandmate-promote:op=aff2ff16-04c0-4d3b-a58c-1cc3f12b6471; item=4abcf7a9-798a-4ab0-8dac-01c034461806 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 4abcf7a9-798a-4ab0-8dac-01c034461806 v2・ブランチ: develop・差分の作成: 2026-12-17T15:58:48.934Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-05T05:21:43.623Z）
+
+決定（Agent の記録）:
+```
+agy-parallel は不在中も PM が実行してよい。了承はまとめて 1 回でよい。独立レビューは Codex を使わず必要なら judge（PR #1253 b1942349 に反映、merge はユーザー）
+```
+
+人が画面で確かめた引用（2026-12-17T15:58:48.345Z）:
+```
+PMが agy -p を使用して実施するようにしてほしい
+```
+<!-- commandmate-promote:end op=aff2ff16-04c0-4d3b-a58c-1cc3f12b6471 -->
+<!-- commandmate-promote:begin op=8be74281-d469-4318-adbc-a7e2200d2c97 sha256=b88e8f64b3ce9be745d8b7ac4c4e9104c93bb7e1c419d3245aa089f9ee262b6e -->
+<!-- commandmate-promote:op=8be74281-d469-4318-adbc-a7e2200d2c97; item=61d902c7-f225-4cae-a9ff-ac0cec390257 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 61d902c7-f225-4cae-a9ff-ac0cec390257 v2・ブランチ: develop・差分の作成: 2026-12-17T15:59:03.519Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-11T01:22:29.601Z）
+
+決定（Agent の記録）:
+```
+PM が定期的（約20分ごと）に worker worktree の commit を直接確認し、管理が拾っていなければ督促する（管理 watcher の取りこぼし対策）
+```
+
+人が画面で確かめた引用（2026-12-17T15:59:03.445Z）:
+```
+私が定期的に worker の commit を直接確かめる -> これで
+```
+<!-- commandmate-promote:end op=8be74281-d469-4318-adbc-a7e2200d2c97 -->
+<!-- commandmate-promote:begin op=8e0038be-a832-4cbb-bf32-3b1b49af9dd7 sha256=98a33fe4d0bb3fd3d0384017a9022f220aa705e6954c805d2a53194b0aec719f -->
+<!-- commandmate-promote:op=8e0038be-a832-4cbb-bf32-3b1b49af9dd7; item=3f219f49-9ad3-4af1-af80-7a6859dd2ee3 -->
+**CommandMate: 決定の記録**（仕様を変える決定・反映待ち）
+- 項目: 3f219f49-9ad3-4af1-af80-7a6859dd2ee3 v2・ブランチ: develop・差分の作成: 2026-12-17T15:59:19.287Z（承認は人が画面で行う）
+- 書いたもの: Agent claude-2（2026-12-14T03:19:40.595Z）
+
+決定（Agent の記録）:
+```
+Antigravity（scripts/agy-parallel.py 経由の読み取り review）の回数上限を撤廃。v0.1.17・v0.1.18 の割り振りは今のまま
+```
+
+人が画面で確かめた引用（2026-12-17T15:59:19.209Z）:
+```
+Antigravity の枠の制限を無くします
+```
+<!-- commandmate-promote:end op=8e0038be-a832-4cbb-bf32-3b1b49af9dd7 -->

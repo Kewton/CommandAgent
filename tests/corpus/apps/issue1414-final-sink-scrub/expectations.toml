@@ -1,0 +1,25 @@
+case_id = "issue1414-final-sink-scrub"
+source = "Issue #1414: scope-aware final-sink scrubs mask label-spanning, partial-value and overlapping registered values once on the raw text; tests/issue1414_final_sink_scrub.rs drives the production rendering sinks over fixtures/cases.json."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.json = [
+  "\"id\": \"S1-01\"",
+  "\"id\": \"S2-01\"",
+  "\"id\": \"O-01\"",
+  "\"group\": \"s1-label-spanning\"",
+  "\"group\": \"s2-partial-value\"",
+  "\"group\": \"s1-s2-overlap\"",
+  "\"value\": \"SYNTHETIC_CORPUS_S2_PART\""
+]

@@ -34,7 +34,10 @@ pub(crate) fn run_with_pack_context(
     }
 
     crate::tui::banner::print_startup_banner(&config)?;
-    for warning in crate::providers::startup::warnings(&config, stdin_is_terminal) {
+    for warning in crate::providers::startup::warnings(&config, stdin_is_terminal)
+        .into_iter()
+        .chain(crate::config::workspace_dotenv_notice(&config))
+    {
         eprintln!("{warning}");
     }
     let ui = TerminalUi::new_with_input_queue(&config);
@@ -231,10 +234,7 @@ pub(crate) fn run_with_pack_context(
                 }
             };
             let changed = changed.clone();
-            let card = crate::tui::boundary_shell::presentation::render_gate_one(
-                &changed,
-                pack_context.locator(),
-            )?;
+            let card = render_gate_one_card(&config, &changed, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 pack change proposal",
@@ -289,20 +289,13 @@ pub(crate) fn run_with_pack_context(
             } else {
                 "Gate 4"
             };
-            let proposal = format!(
-                "# {gate_label} — Directive confirmation\n\n\
-- Directive: {}\n\
-- Directive hash: {}\n\
-- Target run ID: {}\n\
-- Directive round: {}\n\
-- Source: human_directive (bounded verbatim)\n\
-- Contract floor: unchanged\n\n\
-Confirm with `/confirm-directive {}` before continuation dispatch.",
-                directive.artifact().raw,
+            let proposal = render_directive_proposal(
+                &config,
+                gate_label,
+                raw,
                 directive.hash(),
-                directive.artifact().target_run_id,
+                &directive.artifact().target_run_id,
                 directive.artifact().round,
-                directive.hash(),
             );
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
@@ -397,11 +390,12 @@ Confirm with `/confirm-directive {}` before continuation dispatch.",
                 generated,
                 &continuation,
             );
-            let sheet_path = crate::tui::boundary_shell::sheet::persist_directive_round(
+            let sheet_path = crate::tui::boundary_shell::sheet::persist_directive_round_for_events(
                 &config.state_dir,
                 &identity,
                 &generated,
                 continuation.directive_round,
+                config.eval_events_path.as_deref(),
             )?;
             let terminal = boundary_shell.present_terminal(
                 generated.markdown,
@@ -485,10 +479,11 @@ Confirm with `/confirm-directive {}` before continuation dispatch.",
                 config.eval_events_path.as_deref(),
                 result.is_ok(),
             )?;
-            let sheet_path = crate::tui::boundary_shell::sheet::persist(
+            let sheet_path = crate::tui::boundary_shell::sheet::persist_for_events(
                 &config.state_dir,
                 &identity,
                 &generated,
+                config.eval_events_path.as_deref(),
             )?;
             let terminal = boundary_shell.present_terminal(
                 generated.markdown,
@@ -604,10 +599,7 @@ Confirm with `/confirm-directive {}` before continuation dispatch.",
                     continue;
                 }
             };
-            let card = crate::tui::boundary_shell::presentation::render_gate_one(
-                identity,
-                pack_context.locator(),
-            )?;
+            let card = render_gate_one_card(&config, identity, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 proposal",
@@ -812,6 +804,19 @@ fn boundary_shell_for(config: &Config) -> crate::tui::boundary_shell::BoundarySh
     crate::tui::boundary_shell::BoundaryShell::new(
         config.state_dir.join("boundary-confirmations"),
         config.eval_events_path.clone(),
+    )
+    .with_workspace_root(config.workspace_root.clone())
+}
+
+fn render_gate_one_card(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    pack_context: &pack_selection::ReplPackContext,
+) -> anyhow::Result<String> {
+    crate::tui::boundary_shell::presentation::render_gate_one_for_events(
+        identity,
+        pack_context.locator(),
+        config.eval_events_path.as_deref(),
     )
 }
 
@@ -1270,6 +1275,57 @@ fn render_terminal(
     )
 }
 
+fn render_directive_proposal(
+    config: &Config,
+    gate_label: &str,
+    raw: &str,
+    directive_hash: &str,
+    target_run_id: &str,
+    round: u32,
+) -> String {
+    let raw = format!(
+        "# {gate_label} — Directive confirmation\n\n\
+- Directive: {raw}\n\
+- Directive hash: {directive_hash}\n\
+- Target run ID: {target_run_id}\n\
+- Directive round: {round}\n\
+- Source: human_directive (bounded verbatim)\n\
+- Contract floor: unchanged\n\n\
+Confirm with `/confirm-directive {directive_hash}` before continuation dispatch.",
+    );
+    crate::eval_events::final_sink(
+        &raw,
+        config.eval_events_path.as_deref(),
+        Some(&config.workspace_root),
+    )
+}
+
+#[doc(hidden)]
+pub fn render_directive_proposal_for_test(
+    config: &Config,
+    gate_label: &str,
+    raw: &str,
+    directive_hash: &str,
+    target_run_id: &str,
+    round: u32,
+) -> String {
+    render_directive_proposal(
+        config,
+        gate_label,
+        raw,
+        directive_hash,
+        target_run_id,
+        round,
+    )
+}
+
+const GATE3_TRANSCRIPT_FAIL_CLOSED: &str =
+    "# Gate 3 — Acceptance\n\n{marker}\n\nSheet path: {marker}";
+const GATE4_TRANSCRIPT_FAIL_CLOSED: &str =
+    "# Gate 4 — Failure and next action\n\n{marker}\n\nSheet path: {marker}";
+const GATE3_DISPLAY_FAIL_CLOSED: &str = "# Gate 3 — Acceptance\n\n{marker}";
+const GATE4_DISPLAY_FAIL_CLOSED: &str = "# Gate 4 — Failure and next action\n\n{marker}";
+
 /// Render and record the Gate 3/Gate 4 terminal for a confirmed run, after its
 /// stop event and sheet are recorded. A pack that changed or moved during the
 /// run fails revalidation here; the terminal is still recorded and shown with
@@ -1282,24 +1338,163 @@ fn present_and_record_terminal(
     pack_context: &pack_selection::ReplPackContext,
     sheet_path: &std::path::Path,
 ) -> anyhow::Result<String> {
+    let context = crate::sensitive_data::registered_for(config.eval_events_path.as_deref())
+        .or_else(|| crate::sensitive_data::registered_for(Some(&config.workspace_root)))
+        .or_else(crate::sensitive_data::current);
     let rendered = match render_terminal(identity, terminal, pack_context) {
         Ok(rendered) => rendered,
-        Err(error) => render_terminal_after_pack_change(identity, terminal, &error),
+        Err(error) => {
+            render_terminal_after_pack_change(identity, terminal, &error, &|text| text.to_string())
+        }
     };
     let gate = if terminal.full { "Gate 3" } else { "Gate 4" };
-    // The transcript is saved outside any later display boundary, so the reason
-    // body and the sheet path's value are each masked with the run's registered
-    // scope here. A `--state-dir` can contain a registered value, and the path
-    // must not be persisted raw (Issue #1057 r3).
-    //
-    // Only the *value* is masked; the fixed label `Sheet path: ` is joined
-    // afterwards, so registering that label cannot rewrite the record's
-    // structure (Issue #1057 r4).
-    let body = crate::sensitive_data::scrub_everything(&rendered);
-    let masked_path = crate::sensitive_data::scrub_everything(&sheet_path.display().to_string());
-    let body = format!("{body}\n\nSheet path: {masked_path}");
-    crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)?;
-    Ok(rendered)
+    let (transcript_template, display_template) = if terminal.full {
+        (GATE3_TRANSCRIPT_FAIL_CLOSED, GATE3_DISPLAY_FAIL_CLOSED)
+    } else {
+        (GATE4_TRANSCRIPT_FAIL_CLOSED, GATE4_DISPLAY_FAIL_CLOSED)
+    };
+    let raw_body = format!("{rendered}\n\nSheet path: {}", sheet_path.display());
+    let body = crate::eval_events::final_sink_with_format(
+        &raw_body,
+        config.eval_events_path.as_deref(),
+        Some(&config.workspace_root),
+        &[],
+        &[],
+        None,
+        Some(transcript_template),
+        |_, _| None,
+    );
+    let display = crate::eval_events::final_sink_with_format(
+        &rendered,
+        config.eval_events_path.as_deref(),
+        Some(&config.workspace_root),
+        &[],
+        &[],
+        None,
+        Some(display_template),
+        |_, _| None,
+    );
+    let transcript_path = config.state_dir.join("boundary-transcript.md");
+    let saved = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+    let separator_choice = if saved.is_empty() {
+        Some(None)
+    } else {
+        crate::sensitive_data::safe_report_separator_line(context.as_ref()).map(Some)
+    };
+    let entry = |body: &str| format!("\n## {gate}\n\n{body}\n\n");
+    let mut held = false;
+    let mut marker_choice = None;
+    if let (Some(context), Some(separator_line)) = (&context, &separator_choice) {
+        let prefix = separator_line
+            .as_ref()
+            .map(|separator| format!("\n{separator}\n"))
+            .unwrap_or_default();
+        // The final net and the marker choice read only what this append
+        // writes (the separator line and the new entry) and the display;
+        // previous entries cannot be changed by an append.
+        let written = |body: &str, display: &str| {
+            vec![format!("{prefix}{}", entry(body)), display.to_string()]
+        };
+        held = written(&body, &display)
+            .iter()
+            .any(|text| crate::sensitive_data::report_still_holds(context, text));
+        if held {
+            let full = terminal.full;
+            marker_choice = crate::sensitive_data::safe_masking_marker(context, |marker| {
+                written(
+                    &crate::eval_events::masked_gate_transcript(full, marker),
+                    &crate::eval_events::masked_gate_display(full, marker),
+                )
+            });
+        }
+    }
+    match terminal_record(
+        terminal.full,
+        separator_choice,
+        held,
+        marker_choice,
+        body,
+        display,
+    ) {
+        TerminalRecord::Write {
+            separator,
+            body,
+            display,
+        } => {
+            if let Some(separator) = separator {
+                append_transcript_separator(&transcript_path, &separator)?;
+            }
+            crate::tui::boundary_shell::transcript::append(&config.state_dir, gate, &body)?;
+            Ok(display)
+        }
+        // Fail closed: when no safe separator line or masking marker exists,
+        // neither the transcript nor the display receives this entry.
+        TerminalRecord::Omit => Ok(String::new()),
+    }
+}
+
+enum TerminalRecord {
+    Write {
+        separator: Option<String>,
+        body: String,
+        display: String,
+    },
+    Omit,
+}
+
+fn terminal_record(
+    full: bool,
+    separator_choice: Option<Option<String>>,
+    held: bool,
+    marker_choice: Option<String>,
+    body: String,
+    display: String,
+) -> TerminalRecord {
+    let Some(separator) = separator_choice else {
+        return TerminalRecord::Omit;
+    };
+    if held {
+        let Some(marker) = marker_choice else {
+            return TerminalRecord::Omit;
+        };
+        return TerminalRecord::Write {
+            separator,
+            body: crate::eval_events::masked_gate_transcript(full, &marker),
+            display: crate::eval_events::masked_gate_display(full, &marker),
+        };
+    }
+    TerminalRecord::Write {
+        separator,
+        body,
+        display,
+    }
+}
+
+/// Append a separator line of `separator` to the boundary transcript before
+/// the next entry, so no registered value can match across the entry boundary.
+fn append_transcript_separator(path: &std::path::Path, separator: &str) -> anyhow::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open boundary transcript {}", path.display()))?;
+    writeln!(file, "\n{separator}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Present and record a Gate 3/Gate 4 terminal through the same path the REPL
+/// takes after a confirmed dispatch. Exposed for the Issue #1079 regression
+/// tests.
+#[doc(hidden)]
+pub fn present_and_record_terminal_for_test(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    terminal: &crate::tui::boundary_shell::acceptance::TerminalPresentation,
+    pack_context: &pack_selection::ReplPackContext,
+    sheet_path: &std::path::Path,
+) -> anyhow::Result<String> {
+    present_and_record_terminal(config, identity, terminal, pack_context, sheet_path)
 }
 
 /// The terminal transcript for a confirmed run whose pack no longer
@@ -1311,6 +1506,7 @@ fn render_terminal_after_pack_change(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     terminal: &crate::tui::boundary_shell::acceptance::TerminalPresentation,
     error: &anyhow::Error,
+    scrub: &dyn Fn(&str) -> String,
 ) -> String {
     let gate = if terminal.full {
         "Gate 3 — Acceptance"
@@ -1319,7 +1515,7 @@ fn render_terminal_after_pack_change(
     };
     // Mask with the run's registered scope before display, as a startup refusal
     // does; never quote the pack's bytes.
-    let reason = crate::sensitive_data::scrub_everything(&format!("{error:#}"));
+    let reason = scrub(&format!("{error:#}"));
     let card_hash = identity
         .card_hash()
         .unwrap_or_else(|_| "<unavailable>".to_string());
@@ -1365,6 +1561,45 @@ mod tests {
     use crate::tui::boundary_shell::family_catalog::TaskFamilyId;
     use crate::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
     use clap::Parser;
+
+    /// Issue #1079 fix3: when separator or marker candidates run out, the
+    /// fail-closed decision omits both the transcript entry and the display.
+    #[test]
+    fn terminal_record_omits_the_entry_when_candidates_are_exhausted() {
+        assert!(matches!(
+            terminal_record(
+                false,
+                None,
+                false,
+                None,
+                "body".to_string(),
+                "display".to_string()
+            ),
+            TerminalRecord::Omit
+        ));
+        assert!(matches!(
+            terminal_record(
+                false,
+                Some(None),
+                true,
+                None,
+                "body".to_string(),
+                "display".to_string()
+            ),
+            TerminalRecord::Omit
+        ));
+        assert!(matches!(
+            terminal_record(
+                false,
+                Some(None),
+                false,
+                None,
+                "body".to_string(),
+                "display".to_string()
+            ),
+            TerminalRecord::Write { .. }
+        ));
+    }
 
     #[test]
     fn missing_repl_resume_is_reported_before_gate_one() {
@@ -2650,6 +2885,7 @@ mod tests {
                                 &target,
                                 prior.round,
                                 &events,
+                                None,
                             )
                             .unwrap();
                         }
@@ -3569,10 +3805,20 @@ mod tests {
         let value_carrying = anyhow::anyhow!(
             "pack `canary-pack@1.0.0` pin mismatch: expected `{CANARY}`, observed `sha256:other`"
         );
+        let report = crate::sensitive_data::current()
+            .map(|context| crate::sensitive_data::report_context(&context));
+        let scrub = |text: &str| {
+            let staged = crate::sensitive_data::config_staging_scrub(text);
+            match &report {
+                Some(report) => report.scrub_text(&staged),
+                None => staged,
+            }
+        };
         let rendered = render_terminal_after_pack_change(
             &identity,
             &terminal_for(&identity, false),
             &value_carrying,
+            &scrub,
         );
         reset_scopes_for_tests();
 
@@ -3843,7 +4089,15 @@ mod tests {
 
         reset_scopes_for_tests();
         let mut catalog = SecretCatalog::new();
-        catalog.register_credential("SYNTHETIC_KEY", LABEL).unwrap();
+        assert!(matches!(
+            catalog.register_credential("SYNTHETIC_KEY", LABEL),
+            Err(crate::sensitive_data::RegistrationRefusal::Reserved {
+                kind: crate::sensitive_data::ReservedKind::FixedIdentifier,
+                ..
+            })
+        ));
+        catalog.register(LABEL);
+        assert!(catalog.is_empty());
         let _scope = install_scope(catalog, Some(&workspace), None);
 
         let normal =
@@ -4062,6 +4316,112 @@ mod tests {
             &locator,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn gate_and_directive_display_use_the_events_path_report_catalog() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            &workspace.to_string_lossy(),
+            "--model",
+            "issue1414-model",
+            "--offline",
+        ]))
+        .unwrap();
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        config.state_dir = workspace.join("state");
+        std::fs::create_dir_all(&config.state_dir).unwrap();
+        let s1 = "SYNTHETIC_GATE_S1_TAIL";
+        let s1_spanning = format!("- 依頼: {s1}");
+        let s2 = "SYNTHETIC_GATE_S2_PART";
+        let s2_spanning = format!("Instruction: {s2}");
+        let overlap_alpha = "SYNTHETIC_GATE_OVERLAP_ALPHA";
+        let overlap_spanning = format!("Instruction: {overlap_alpha}");
+        let overlap_tail = "ALPHA_BETA_TAIL";
+        let combined = format!("{overlap_alpha}_BETA_TAIL");
+        let spaced = "SYNTHETIC_GATE_SPACE_A  SYNTHETIC_GATE_SPACE_B";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        for value in [
+            s1_spanning.as_str(),
+            s2_spanning.as_str(),
+            overlap_spanning.as_str(),
+            overlap_tail,
+            spaced,
+        ] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        crate::sensitive_data::install_scope(catalog, None, config.eval_events_path.as_deref());
+        crate::sensitive_data::set_current(None);
+        let pack_context =
+            pack_selection::ReplPackContext::new(config.workspace_root.clone(), None);
+        let cases = [
+            (s1.to_string(), vec!["SYNTHETIC_GATE_S1"], None),
+            (s2.to_string(), vec!["SYNTHETIC_GATE_S2"], None),
+            (
+                combined.clone(),
+                vec!["SYNTHETIC_GATE_OVERLAP", "BETA_TAIL"],
+                None,
+            ),
+            (
+                format!("left   {spaced}   right"),
+                vec!["SYNTHETIC_GATE_SPACE"],
+                Some("- 依頼: left <redacted> right"),
+            ),
+            (
+                "short_first\nshort_second".to_string(),
+                vec![],
+                Some("- 依頼: short_first short_second"),
+            ),
+        ];
+        for (request, leaked, card_contains) in &cases {
+            let identity = crate::tui::boundary_shell::confirmation::ConfirmationIdentity::new(
+                request.clone(),
+                &config.workspace_root,
+                &python_cli_route(),
+                crate::tui::boundary_shell::band_catalog::value_for(
+                    "python-cli",
+                    IntentId::Create,
+                    TaskFamilyId::Filter,
+                )
+                .unwrap(),
+                pins(),
+                crate::tui::boundary_shell::confirmation::PackSelection::None,
+            )
+            .unwrap();
+            let card = render_gate_one_card(&config, &identity, &pack_context).unwrap();
+            for fragment in leaked {
+                assert!(!card.contains(fragment), "{fragment} leaked: {card}");
+            }
+            if !leaked.is_empty() {
+                assert!(card.contains("<redacted>"), "{card}");
+            }
+            if let Some(expected) = card_contains {
+                assert!(card.contains(expected), "expected {expected:?}: {card}");
+            }
+            let proposal = render_directive_proposal(
+                &config,
+                "Gate 4",
+                request,
+                &format!("sha256:{}", "a".repeat(64)),
+                "run-001",
+                1,
+            );
+            for fragment in leaked {
+                assert!(
+                    !proposal.contains(fragment),
+                    "proposal leaked {fragment}: {proposal}"
+                );
+            }
+            assert!(proposal.contains("- Directive: "), "{proposal}");
+        }
+        crate::sensitive_data::reset_scopes_for_tests();
     }
 
     /// A terminal presentation for `identity`, using its own card hash.

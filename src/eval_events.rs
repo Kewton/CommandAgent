@@ -13,6 +13,20 @@ mod completion_render;
 pub(crate) mod event_reader;
 pub mod failure_explanation;
 mod human_summary;
+mod render_text;
+mod report_mask;
+pub(crate) use render_text::post_catalog_headless_value;
+pub use render_text::{
+    render_terminal_summary_card, render_terminal_summary_card_for_scope,
+    render_tui_command_failure_block, render_tui_command_failure_block_for_scope,
+    render_tui_command_incomplete_notice, render_tui_command_incomplete_notice_for_scope,
+    render_tui_completion_output, render_tui_completion_output_scoped,
+};
+use report_mask::scrub_for_snippet;
+pub(crate) use report_mask::{
+    ReportScope, active_report_context, final_sink, final_sink_with_format, masked_report_pieces,
+};
+pub use report_mask::{masked_gate_display, masked_gate_transcript};
 pub(crate) mod provider_turn;
 mod recovery_resolution;
 pub(crate) mod summary_language;
@@ -20,7 +34,7 @@ pub(crate) mod terminal_report;
 mod timing;
 pub(crate) mod typed;
 
-const SNIPPET_LIMIT: usize = 500;
+pub(crate) const SNIPPET_LIMIT: usize = 500;
 const SUMMARY_LIMIT: usize = 8_000;
 pub const GENERIC_REDUCED_ASSURANCE_REASON: &str =
     "generic profile — no capability contract, no behavioral verification";
@@ -116,7 +130,9 @@ fn append_stop_reason_section(lines: &mut Vec<String>, label: &str, values: &[St
 }
 
 fn redact_stop_reason_detail(value: &str) -> String {
-    redact_home_paths(&redact_secret_like(value)).replace(['\n', '\r'], " ")
+    // Issue #1079: mask with the catalog before the heuristics rewrite a value.
+    let value = scrub_for_snippet(value);
+    redact_home_paths(&redact_secret_like(&value)).replace(['\n', '\r'], " ")
 }
 
 pub fn path_from_env() -> Option<PathBuf> {
@@ -197,7 +213,9 @@ pub fn write_run_summary(path: Option<&Path>, text: &str) {
         return;
     };
     let summary = parent.join("summary.md");
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(Some(path), None));
     let content = human_summary::render(path, &summary_body(path, text));
+    let content = human_summary::final_net(path, content);
     if let Err(err) = std::fs::create_dir_all(parent) {
         eprintln!("warning: failed to create run summary directory: {err}");
         return;
@@ -215,6 +233,7 @@ pub fn append_run_summary(path: Option<&Path>, text: &str) {
         return;
     };
     let summary = parent.join("summary.md");
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(Some(path), None));
     let content = summary_body(path, text);
     if let Err(err) = std::fs::create_dir_all(parent) {
         eprintln!("warning: failed to create run summary directory: {err}");
@@ -236,6 +255,7 @@ pub fn append_run_summary(path: Option<&Path>, text: &str) {
     // The decision reads this same joined, capped body, so it cannot disagree
     // with what is displayed.
     let rendered = human_summary::render(path, &combined);
+    let rendered = human_summary::final_net(path, rendered);
     if let Err(err) = std::fs::write(summary, format!("{rendered}\n")) {
         eprintln!("warning: failed to append run summary: {err}");
     }
@@ -1187,6 +1207,8 @@ pub fn append_completion_summary(
     failure_kind: &str,
     projection: &CompletionProjection,
 ) {
+    // Issue #1079: the report catalog of `path` masks before any cut.
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(path, None));
     append_run_summary(
         path,
         &render_completion_summary(
@@ -1210,6 +1232,7 @@ pub fn write_tui_command_completion_summary(
 ) {
     let events = read_event_values(path);
     let previous_summary = read_run_summary(path).unwrap_or_default();
+    let _scope = ReportScope::enter(crate::sensitive_data::report_context_for(path, None));
     write_run_summary(
         path,
         &render_tui_command_completion_summary(
@@ -1222,150 +1245,6 @@ pub fn write_tui_command_completion_summary(
             &previous_summary,
         ),
     );
-}
-
-pub fn render_tui_completion_output(output: &str, projection: &CompletionProjection) -> String {
-    if projection.release_gate == "not_applicable"
-        && projection.final_acceptance == "not_checked"
-        && projection.runtime_acceptance == "not_checked"
-    {
-        return output.to_string();
-    }
-    let mut output = format!(
-        "{}\n\nCommand status: {}\nCommand completion: {}\nTask status: {}\nRuntime acceptance: {}\nFinal acceptance: {}\nRelease gate: {}\ncompletion_contract_verification_enabled={}\nexternal_contract_checked={}\nPlanner diagnostics: normalizations={} retries={} quality_warnings={} quality_issues={}\nPlanner release risk: {}\nNext action: {}",
-        output,
-        projection.command_completion,
-        projection.command_completion,
-        projection.task_status,
-        projection.runtime_acceptance,
-        projection.final_acceptance,
-        projection.release_gate,
-        projection.completion_contract_verification_enabled,
-        projection.external_contract_checked,
-        projection.planner_verify_normalization_count,
-        projection.planner_retry_count,
-        projection.planner_quality_warning_count,
-        projection.planner_quality_issue_count,
-        projection.planner_release_risk,
-        projection.next_action
-    );
-    if !projection.assurance_level.is_empty() {
-        output.push_str("\nAssurance: ");
-        output.push_str(&projection.assurance_level);
-        if !projection.assurance_reason.is_empty() {
-            output.push_str(" (");
-            output.push_str(&projection.assurance_reason);
-            output.push(')');
-        }
-    }
-    if !projection.recovery_ultra_plan_path.is_empty()
-        || !projection.suggested_recovery_yaml_command.is_empty()
-    {
-        output.push_str("\nRecovery UltraPlan: ");
-        output.push_str(missing_if_empty(&projection.recovery_ultra_plan_path));
-        if !projection.suggested_recovery_yaml_command.is_empty() {
-            output.push_str("\nSuggested recovery command: ");
-            output.push_str(&projection.suggested_recovery_yaml_command);
-        }
-    } else if !projection.recovery_prompt_path.is_empty()
-        || !projection.suggested_recovery_command.is_empty()
-    {
-        output.push_str("\nRecovery prompt: ");
-        output.push_str(missing_if_empty(&projection.recovery_prompt_path));
-        if !projection.suggested_recovery_command.is_empty() {
-            output.push_str("\nSuggested recovery command: ");
-            output.push_str(&projection.suggested_recovery_command);
-        }
-    }
-    output
-}
-
-pub fn render_terminal_summary_card(
-    path: Option<&Path>,
-    primary_stop_reason: &str,
-    projection: &CompletionProjection,
-) -> String {
-    let events = read_event_values(path);
-    let summary_text = read_run_summary(path).unwrap_or_default();
-    let (completed, total) = phase_counts_from_events(&events)
-        .or_else(|| phase_counts_from_summary(&summary_text))
-        .unwrap_or((None, None));
-    let mut lines = vec![
-        "### Terminal summary".to_string(),
-        format!(
-            "- Status: {} · Assurance: {}",
-            projection.status,
-            assurance_display(projection)
-        ),
-        "| Gate | Recorded value |".to_string(),
-        "| --- | --- |".to_string(),
-        format!("| task_status | {} |", projection.task_status),
-        format!("| release_gate_status | {} |", projection.release_gate),
-        format!(
-            "| final_acceptance_status | {} |",
-            projection.final_acceptance
-        ),
-        format!(
-            "| browser_readiness_status | execution={} status={} |",
-            projection.browser_readiness_execution_status, projection.browser_readiness
-        ),
-        format!(
-            "| interaction_evidence_status | execution={} status={} |",
-            projection.interaction_evidence_execution_status, projection.interaction_evidence
-        ),
-        format!(
-            "| persistence_after_reload | {} |",
-            persistence_display(projection)
-        ),
-        format!(
-            "- Primary stop reason: {}",
-            terminal_card_stop_reason(primary_stop_reason)
-        ),
-        format!(
-            "- Phases completed: {}",
-            phase_count_display(completed, total)
-        ),
-    ];
-    if let Some(resumed_from) = latest_event_field(&events, &["resumed_from"]) {
-        lines.push(format!("- Resumed from: {resumed_from}"));
-    }
-    if let Some(telemetry) = terminal_card_telemetry(projection) {
-        lines.push(format!("- Telemetry: {telemetry}"));
-    }
-    let time_profile = crate::time_profile::aggregate_events(&events);
-    if time_profile.total_ms() > 0 {
-        lines.push(format!("- {}", time_profile.summary_line()));
-    }
-    if !projection.recovery_prompt_path.is_empty() {
-        lines.push(format!(
-            "- Recovery prompt: {}",
-            projection.recovery_prompt_path
-        ));
-    }
-    if !projection.recovery_ultra_plan_path.is_empty() {
-        lines.push(format!(
-            "- Recovery UltraPlan: {}",
-            projection.recovery_ultra_plan_path
-        ));
-        if let Some(command) = resume_command_for_run(path) {
-            lines.push(format!("- resume: {command}"));
-        }
-    }
-    if !projection.suggested_recovery_command.is_empty() {
-        lines.push(format!(
-            "- Suggested command: {}",
-            projection.suggested_recovery_command
-        ));
-    }
-    if !projection.suggested_recovery_yaml_command.is_empty() {
-        lines.push(format!(
-            "- Suggested YAML command: {}",
-            projection.suggested_recovery_yaml_command
-        ));
-    }
-    lines.push(format!("- Next action: {}", projection.next_action));
-    lines.truncate(25);
-    lines.join("\n")
 }
 
 fn resume_command_for_run(path: Option<&Path>) -> Option<String> {
@@ -1414,12 +1293,6 @@ fn persistence_display(projection: &CompletionProjection) -> String {
     }
 }
 
-fn terminal_card_stop_reason(value: &str) -> String {
-    let rendered = render_stop_reason_text(value);
-    let first_line = rendered.lines().next().unwrap_or("unknown");
-    body_snippet_whole_tokens(first_line)
-}
-
 fn phase_count_display(completed: Option<usize>, total: Option<usize>) -> String {
     match (completed, total) {
         (Some(completed), Some(total)) => format!("{completed}/{total}"),
@@ -1459,88 +1332,6 @@ fn terminal_card_telemetry(projection: &CompletionProjection) -> Option<String> 
         ));
     }
     (!parts.is_empty()).then(|| parts.join(" "))
-}
-
-pub fn render_tui_command_failure_block(
-    path: Option<&Path>,
-    stop_reason: &str,
-    projection: &CompletionProjection,
-) -> String {
-    let events = read_event_values(path);
-    let summary_text = read_run_summary(path).unwrap_or_default();
-    let failed_phase = latest_event_field(
-        &events,
-        &["failed_phase_id", "failed_phase", "phase_id", "step_id"],
-    )
-    .or_else(|| failed_phase_from_summary(&summary_text))
-    .unwrap_or_else(|| "unknown".to_string());
-    let (completed_phases, total_phases) = phase_counts_from_events(&events)
-        .or_else(|| phase_counts_from_summary(&summary_text))
-        .unwrap_or((None, None));
-    let primary_stop_reason = normalize_handoff_display_text(tui_primary_stop_reason(
-        &events,
-        &summary_text,
-        stop_reason,
-    ));
-    let suggested_recovery_command = latest_event_field(&events, &["suggested_recovery_command"])
-        .filter(|value| !value.is_empty())
-        .or_else(|| non_empty(projection.suggested_recovery_command.clone()))
-        .or_else(|| {
-            summary_value(
-                &summary_text,
-                &[
-                    "Suggested prompt command:",
-                    "Suggested command:",
-                    "Recovery prompt command:",
-                    "Suggested recovery command:",
-                ],
-            )
-        })
-        .map(normalize_handoff_display_text)
-        .unwrap_or_default();
-    let suggested_recovery_yaml_command =
-        latest_event_field(&events, &["suggested_recovery_yaml_command"])
-            .filter(|value| !value.is_empty())
-            .or_else(|| non_empty(projection.suggested_recovery_yaml_command.clone()))
-            .or_else(|| {
-                summary_value(
-                    &summary_text,
-                    &["Suggested YAML command:", "Recovery UltraPlan command:"],
-                )
-            })
-            .map(normalize_handoff_display_text)
-            .unwrap_or_default();
-    let summary_path = run_summary_path(path)
-        .map(|path| handoff_display_path(&path))
-        .unwrap_or_default();
-    crate::tui::status::render_task_failure_block(&crate::tui::status::TaskFailureBlock {
-        task_status: projection.task_status.clone(),
-        failed_phase,
-        completed_phases,
-        total_phases,
-        primary_stop_reason,
-        recovery_prompt_command: suggested_recovery_command,
-        recovery_ultra_plan_command: suggested_recovery_yaml_command,
-        summary_path,
-    })
-}
-
-pub fn render_tui_command_incomplete_notice(
-    path: Option<&Path>,
-    projection: &CompletionProjection,
-) -> Option<String> {
-    if projection.command_completion != "completed" || !command_returned_incomplete(projection) {
-        return None;
-    }
-    Some(crate::tui::status::render_task_incomplete_notice(
-        &crate::tui::status::TaskIncompleteNotice {
-            status: projection.status.clone(),
-            task_status: projection.task_status.clone(),
-            summary_path: run_summary_path(path)
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-        },
-    ))
 }
 
 fn read_event_values(path: Option<&Path>) -> Vec<Value> {
@@ -1902,19 +1693,6 @@ fn clean_phase_value(value: &str) -> Option<String> {
         .trim()
         .trim_matches('`');
     (!value.is_empty() && value != "none").then(|| value.to_string())
-}
-
-fn tui_primary_stop_reason(events: &[Value], summary_text: &str, stop_reason: &str) -> String {
-    let missing_evidence = latest_missing_evidence_keys(events, stop_reason);
-    if !missing_evidence.is_empty() {
-        return missing_evidence.join(", ");
-    }
-    latest_event_field(events, &["primary_reason", "stop_reason", "reason"])
-        .or_else(|| summary_value(summary_text, &["Failure:", "Stop reason:"]))
-        .unwrap_or_else(|| stop_reason.to_string())
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn summary_value(text: &str, prefixes: &[&str]) -> Option<String> {
@@ -2624,6 +2402,10 @@ fn render_completion_summary(
     failure_kind: &str,
     projection: &CompletionProjection,
 ) -> String {
+    let _scope = ReportScope::enter_if_absent(|| {
+        crate::sensitive_data::current()
+            .map(|context| crate::sensitive_data::report_context(&context))
+    });
     completion_render::render(
         lifecycle_stage,
         action,
@@ -2790,7 +2572,7 @@ pub fn argument_shape(arguments: &Value) -> Value {
 pub fn body_snippet(body: &str) -> String {
     // Scrub the complete value first: newline flattening and whitespace
     // normalization must not be able to hide a registered value's fragments.
-    let scrubbed = crate::sensitive_data::scrub_active(body);
+    let scrubbed = scrub_for_snippet(body);
     let mut clean = scrubbed.replace('\n', " ");
     clean = clean.replace('\r', " ");
     clean = redact_secret_like(&clean);
@@ -2817,7 +2599,7 @@ pub(crate) fn body_tail_snippet(body: &str) -> String {
 }
 
 pub fn body_snippet_whole_tokens(body: &str) -> String {
-    let scrubbed = crate::sensitive_data::scrub_active(body);
+    let scrubbed = scrub_for_snippet(body);
     let mut clean = scrubbed.replace('\n', " ");
     clean = clean.replace('\r', " ");
     clean = redact_secret_like(&clean);
@@ -2835,7 +2617,7 @@ pub(crate) fn scrub_sensitive_text(value: &str) -> String {
     redact_home_paths(&clean)
 }
 
-fn truncate_whole_tokens(value: &str, limit: usize) -> String {
+pub(crate) fn truncate_whole_tokens(value: &str, limit: usize) -> String {
     if value.chars().count() <= limit {
         return value.to_string();
     }
@@ -2907,7 +2689,7 @@ fn masked_summary_body(events_path: &Path, body: &str) -> String {
 /// Scrub summary body text with the scope registered for the events path,
 /// falling back to the thread-local scope.
 fn scrub_summary_body(events_path: &Path, body: &str) -> String {
-    match crate::sensitive_data::active_for(Some(events_path)) {
+    match crate::sensitive_data::report_context_for(Some(events_path), None) {
         Some(context) => context.scrub_text(body),
         None => body.to_string(),
     }

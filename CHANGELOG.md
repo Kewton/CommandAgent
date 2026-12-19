@@ -8,6 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.19] - 2026-12-18
+
+### Added
+
+- User-wide credentials store: an opt-in `~/.commandagent/credentials.env` (real directory `0700`, regular file `0600`, owner-only, no symlinks) now supplies `OPENAI_API_KEY`, `GEMINI_API_KEY`, `LM_STUDIO_API_TOKEN`, and `openai-compatible` `api_key_env` values across workspaces with process-environment precedence; every non-empty stored value is registered for startup secret scrubbing before workspace `.env` values claim catalog slots, the OS read sandbox (macOS Seatbelt and Linux Landlock) and tool path guard deny the store path, refused or overflowing stores fail closed (CLI refuses startup, GUI withholds projection, `--doctor` fails), `commandagent --doctor` reports the store state, the interactive REPL warns when Gemini still uses the deprecated workspace `.env` fallback, and `scripts/setup.sh` writes keys to the user-wide store instead of repository `.env`. (#1358)
+- Configuration: a top-level `default_preset` key in the workspace or `$HOME` `.commandagent/config.toml` (workspace wins) selects a `[preset.<name>]` when `--preset` is omitted, and the new `--no-preset` flag turns it off for one run; an explicit `--preset` still wins, unknown or empty names fail (and `--doctor` reports `config.preset` as `Fail`), names containing `$` are rejected without echoing the value, conflicting `--provider`/`--pack` overrides suggest `--no-preset`, GUI-delegated runs pass `--no-preset`, and every `--doctor --json` detail string is scrubbed. (#1355)
+- Distribution: `scripts/release/homebrew-formula.sh` renders a Homebrew `commandagent.rb` formula from the release archives and checksums and the release workflow uploads it as the `homebrew-formula` artifact (a failed formula step now fails the release job; publishing to a tap stays manual), the crate's `include` list now packages the embedded production assets so `cargo package --locked` (with and without `--features gui`) builds, `docs/release/crates-io.md` lists the manual publish steps, and `scripts/install.sh` names the rc file and line to add for the user's login shell when the install prefix is not on `PATH` (it never edits rc files). (#1356)
+
+### Changed
+
+- Context compaction keeps the newest successful `get_stage_context` reply and the newest successful `submit_*` commit reply, so the model does not fetch the stage context again; refusals and host rejections are not protected, and compaction budgets and caps are unchanged. (#1403)
+- Docs: the `README.md` / `README.ja.md` Quickstart starts from the prebuilt installer (`install.sh`, checksum-verified, no Rust toolchain), explains passing installer options, documents `default_preset` / `--no-preset`, and the REPL command table lists only the commands that run directly (`/help`, `/status`, `/runs`, `/exit`/`/quit`), with runs going through Gate 1 and `/confirm`. (#1357)
+
+### Fixed
+
+- Security: fixed report labels cannot be registered as secrets and a registered value spanning a label and its value is masked in `summary.md`, the Gate 3/Gate 4 transcript, and its display; the remaining limits are documented in `SECURITY.md`. (#1079)
+- Bash path confinement: search-path assignments now have their values checked wherever the assignment word stands, refusing entries that leave the workspace or cannot be proven to stay in it, and auxiliary checks refuse most ways a listed name or `env` can set a search path; workspace-relative entries remain allowed and ordinary commands keep their previous decisions. (#1425)
+- Security: registered secrets are now masked once at the final output by a shared sink, using the run's `events_path` or workspace scope catalog, for the Gate 3/4 acceptance sheets, directive records, sessions and proposals, the Gate 1/3/4 displays, TUI completion output, and the terminal summary card and failure block; formatting runs after masking, a fail-closed final check emits fixed text if any registered value (including whitespace-folded variants) remains, the 500-character cap stays limited to card and failure-block values, and the headless JSON summary keeps its heuristics without a scope. (#1414)
+
 ## [0.1.18] - 2026-12-17
 
 ### Changed

@@ -14,22 +14,27 @@ use crate::planner::profile::{ProfileInference, infer_profile, resolve_profile_r
 
 pub(crate) mod compatible_classifier_thinking;
 pub mod compatible_reasoning_replay;
+pub mod credentials_store;
+pub(crate) mod default_preset;
 mod env_deferral;
 mod num_predict;
 pub mod openrouter_routing;
 mod preset_keys;
 mod resolution;
+mod secret_sources;
 pub(crate) mod stream_timeouts;
 mod toml_comment;
 mod top_level_keys;
 mod validation;
+#[cfg(target_os = "macos")]
+pub(crate) use default_preset::preset_api_key_env;
+pub(crate) use default_preset::{config_paths, selected_preset_pack};
 pub use preset_keys::{
     DEFAULT_RECOVERABLE_TOOL_ERROR_REPEAT_LIMIT, SUPPORTED_PRESET_KEYS, StepWallClockCap,
     install_recoverable_tool_error_repeat_limit, recoverable_tool_error_repeat_limit,
 };
 use resolution::{
-    ProviderResolution, load_named_preset, merge_preset, preset_missing_keys, resolve_named_preset,
-    resolve_providers,
+    ProviderResolution, merge_preset, preset_missing_keys, resolve_named_preset, resolve_providers,
 };
 pub use top_level_keys::SUPPORTED_TOP_LEVEL_KEYS;
 
@@ -651,6 +656,7 @@ impl Config {
         // config, so a rejected `${ENV}` base_url never echoes its expansion
         // value through an error chain.
         crate::sensitive_data::config_staging::begin();
+        secret_sources::stage_store_values(credentials_store::snapshot());
         let workspace_root = cli
             .cwd
             .clone()
@@ -660,7 +666,8 @@ impl Config {
         toml_comment::validate_config_files(&workspace_root)?;
         validation::validate_config_files(&workspace_root)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
-        let preset = load_named_preset(&workspace_root, cli.preset.as_deref())?;
+        let preset = default_preset::load(&workspace_root, cli.preset.as_deref(), cli.no_preset)?;
+        let default_preset_active = cli.preset.is_none() && !cli.no_preset && preset.is_some();
         let extension_root =
             resolve_extension_root(&workspace_root, cli.extension_root.as_deref())?;
         if let Some(extension_root) = extension_root.as_deref() {
@@ -683,7 +690,8 @@ impl Config {
             classifier_provider,
             classifier_model,
             openai_compatible,
-        } = resolve_providers(&cli, &preset, &provider_options)?;
+        } = resolve_providers(&cli, &preset, &provider_options)
+            .map_err(|error| default_preset::add_hint(error, default_preset_active))?;
         let secret_sources = build_secret_sources(&workspace_root, openai_compatible.as_ref());
         match secret_sources {
             Ok(sources) => {
@@ -1150,19 +1158,6 @@ fn legacy_config_file_value<T>(
     None
 }
 
-pub(crate) fn config_paths(root: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![
-        root.join(".commandagent").join("config.toml"),
-        root.join(".anvil").join("config.toml"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        paths.push(home.join(".commandagent").join("config.toml"));
-        paths.push(home.join(".anvil").join("config.toml"));
-    }
-    paths
-}
-
 pub(crate) fn inspect_config_files(root: &Path, preset_name: Option<&str>) -> ConfigInspection {
     let preset_name = preset_name.map(str::trim).filter(|name| !name.is_empty());
     let mut merged = PresetConfig::default();
@@ -1315,6 +1310,9 @@ fn parse_top_level_key(path: &Path, line_no: usize, key: &str, value: &str) -> a
     }
     match key {
         "extension_root" => parse_string_value(path, line_no, key, value).map(drop),
+        "default_preset" => {
+            default_preset::parse_default_preset_value(path, line_no, key, value).map(drop)
+        }
         "narration" => parse_narration_value(path, line_no, key, value).map(drop),
         "footer" => parse_footer_value(path, line_no, key, value).map(drop),
         "stream" => parse_stream_value(path, line_no, key, value).map(drop),
@@ -1329,13 +1327,6 @@ fn config_file_source(path: &Path) -> String {
         "config:{}",
         path.file_name().unwrap_or_default().to_string_lossy()
     )
-}
-
-pub(crate) fn selected_preset_pack(
-    root: &Path,
-    name: Option<&str>,
-) -> anyhow::Result<Option<String>> {
-    Ok(load_named_preset(root, name)?.and_then(|preset| preset.pack.map(|value| value.value)))
 }
 
 pub(crate) fn preset_names(root: &Path) -> Vec<String> {
@@ -1488,7 +1479,7 @@ pub(crate) fn normalize_openai_compatible_base_url(value: &str) -> anyhow::Resul
     Ok(normalized.to_string())
 }
 
-fn validate_api_key_env_name(value: &str) -> anyhow::Result<String> {
+pub(crate) fn validate_api_key_env_name(value: &str) -> anyhow::Result<String> {
     let value = value.trim();
     let mut characters = value.chars();
     let valid_start = characters
@@ -1780,15 +1771,9 @@ pub fn default_state_dir() -> PathBuf {
     crate::runtime_paths::default_state_dir()
 }
 
-/// The key name the selected preset chooses, by the loader a run uses, if it is one a run takes.
-#[cfg(target_os = "macos")]
-pub(crate) fn preset_api_key_env(root: &Path, preset: Option<&str>) -> Option<String> {
-    let name = load_named_preset(root, preset).ok()??.api_key_env?.value;
-    validate_api_key_env_name(&name).ok()
-}
-
 /// Build the run's secret sources: every non-empty built-in provider key, the
-/// compatible `api_key_env`, and the bounded root dotenv values.
+/// compatible `api_key_env`, the received values, the user credentials store,
+/// and the bounded root dotenv values.
 ///
 /// Registration is not limited to the selected roles. A too-short/reserved
 /// credential value, an unreadable source, or a combined overflow past the
@@ -1798,67 +1783,31 @@ pub(crate) fn build_secret_sources(
     root: &Path,
     compatible: Option<&OpenAiCompatibleConfig>,
 ) -> Result<crate::sensitive_data::SecretCatalog, crate::sensitive_data::CollectionFailure> {
-    use crate::sensitive_data::{CollectionFailure, CollectionRefusal, SecretCatalog};
-    let mut catalog = SecretCatalog::new();
-    let mut refusals: Vec<CollectionRefusal> = Vec::new();
-    for name in crate::startup_credentials::BUILT_IN_CREDENTIAL_NAMES {
-        if let Ok(value) = load_api_key(root, name)
-            && let Err(refusal) = catalog.register_credential(name, &value)
-        {
-            refusals.push(collection_refusal(name, refusal));
-        }
-    }
-    if let Some(name) = compatible.and_then(|compatible| compatible.api_key_env.as_deref())
-        && let Ok(value) = load_api_key(root, name)
-        && let Err(refusal) = catalog.register_credential(name, &value)
-    {
-        refusals.push(collection_refusal(name, refusal));
-    }
-    // A received value this run does not select, such as a preset's key name with no compatible
-    // role, is still a value this process holds. One too short to be a secret is left out here,
-    // as it was before it travelled: only a selected credential is refused for that.
-    for value in crate::startup_credentials::held_values() {
-        if value.trim().chars().count() >= crate::sensitive_data::MIN_GENERIC_SECRET_LEN
-            && let Err(refusal) = catalog.register_credential("received", value)
-        {
-            refusals.push(collection_refusal("received", refusal));
-        }
-    }
-    match crate::sensitive_data::collect_scoped_dotenv(root) {
-        Ok(collection) => {
-            if let Err(refusal) = catalog.try_merge(&collection.catalog) {
-                refusals.push(collection_refusal("dotenv", refusal));
-            }
-        }
-        Err(failure) => {
-            if let Err(refusal) = catalog.try_merge(&failure.catalog) {
-                refusals.push(collection_refusal("dotenv", refusal));
-            }
-            refusals.extend(failure.refusals);
-        }
-    }
-    if refusals.is_empty() {
-        Ok(catalog)
-    } else {
-        Err(CollectionFailure { refusals, catalog })
-    }
-}
-
-fn collection_refusal(
-    name: &str,
-    refusal: crate::sensitive_data::RegistrationRefusal,
-) -> crate::sensitive_data::CollectionRefusal {
-    use crate::sensitive_data::{CollectionRefusal, RegistrationRefusal};
-    match refusal {
-        RegistrationRefusal::TooShort { .. } => CollectionRefusal::CredentialTooShort {
-            name: name.to_string(),
-            limit: crate::sensitive_data::MIN_GENERIC_SECRET_LEN,
-        },
-        RegistrationRefusal::Reserved { .. } => CollectionRefusal::ReservedValue {
-            name: name.to_string(),
-        },
-        RegistrationRefusal::CatalogFull { limit } => CollectionRefusal::TooManyValues { limit },
-    }
+    let built_in = crate::startup_credentials::BUILT_IN_CREDENTIAL_NAMES
+        .iter()
+        .filter_map(|name| {
+            crate::startup_credentials::var(name)
+                .ok()
+                .map(|value| (name.to_string(), value))
+        })
+        .collect::<Vec<_>>();
+    let compatible_process = compatible
+        .and_then(|compatible| compatible.api_key_env.as_deref())
+        .and_then(|name| {
+            crate::startup_credentials::var(name)
+                .ok()
+                .map(|value| (name.to_string(), value))
+        });
+    let held = crate::startup_credentials::held_values();
+    secret_sources::build_secret_sources(
+        root,
+        &built_in,
+        compatible_process
+            .as_ref()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+        &held,
+        credentials_store::snapshot(),
+    )
 }
 
 /// Install a run scope for direct minimal-loop use, keyed by the config's own
@@ -1903,54 +1852,41 @@ pub fn install_run_secret_scope(
 }
 
 pub fn load_api_key(workspace_root: &std::path::Path, name: &str) -> anyhow::Result<String> {
-    if let Ok(value) = crate::startup_credentials::var(name)
-        && !value.trim().is_empty()
-    {
-        return Ok(value);
-    }
-    let env = read_dotenv(workspace_root);
-    env.get(name)
-        .filter(|value| !value.trim().is_empty())
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{name} is not set. Set {name} in the environment or workspace .env, then run `commandagent --doctor`."
-            )
-        })
+    let process = crate::startup_credentials::var(name).ok();
+    secret_sources::load_api_key(
+        workspace_root,
+        name,
+        process.as_deref(),
+        credentials_store::snapshot_store(),
+    )
 }
 
 pub fn load_process_api_key(name: &str) -> anyhow::Result<String> {
-    crate::startup_credentials::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{name} is not set. Set {name} in the process environment, then run `commandagent --doctor`."
-            )
-        })
+    let process = crate::startup_credentials::var(name).ok();
+    secret_sources::load_process_api_key(
+        name,
+        process.as_deref(),
+        credentials_store::snapshot_store(),
+    )
 }
 
 pub fn read_dotenv(workspace_root: &std::path::Path) -> HashMap<String, String> {
-    let path = workspace_root.join(".env");
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    content
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return None;
-            }
-            let (key, value) = line.split_once('=')?;
-            let value = value
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .to_string();
-            Some((key.trim().to_string(), value))
-        })
-        .collect()
+    secret_sources::read_dotenv(workspace_root)
+}
+
+/// A one-time startup notice for interactive REPL sessions when a selected
+/// role uses Gemini and its key comes from the deprecated workspace `.env`.
+pub(crate) fn workspace_dotenv_notice(config: &Config) -> Option<String> {
+    let gemini_selected = config.provider == Provider::Gemini
+        || config.planner_provider == Provider::Gemini
+        || config.classifier_provider == Provider::Gemini;
+    let process = crate::startup_credentials::var("GEMINI_API_KEY").ok();
+    secret_sources::workspace_dotenv_notice(
+        gemini_selected,
+        process.as_deref(),
+        credentials_store::snapshot_store(),
+        &config.workspace_root,
+    )
 }
 
 pub fn redact(value: &str) -> String {
