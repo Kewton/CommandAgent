@@ -13,9 +13,9 @@ enum GateOneSurface {
     Gui,
 }
 
-pub(super) const GATE_ONE_FIELD_HEADINGS: &[&str] = &["- 依頼: "];
+const GATE_ONE_FIELD_HEADINGS: &[&str] = &["- 依頼: "];
 
-pub(super) const GATE_ONE_BOUNDARY_HEADINGS: &[&str] = &[
+const GATE_ONE_BOUNDARY_HEADINGS: &[&str] = &[
     "# Gate 1 — 実行前の確認",
     "## 実行する内容",
     "- プロファイル: ",
@@ -190,10 +190,13 @@ fn render_gate_one_for_surface(
         ),
         match surface {
             GateOneSurface::Cli => format!("- 計画プリセット: {}", identity.pins.preset),
-            GateOneSurface::Gui | GateOneSurface::CliCompact => format!(
+            GateOneSurface::Gui => format!(
                 "- プリセット: {} 既定（選択したプロファイルの標準設定）",
                 identity.pins.preset
             ),
+            GateOneSurface::CliCompact => {
+                unreachable!("compact Gate 1 cards render before the full card")
+            }
         },
     ]);
     if let Some(think) = identity.pins.think {
@@ -242,8 +245,11 @@ fn render_gate_one_for_surface(
         "これは提案であり、実行結果ではありません。".to_string(),
         match surface {
             GateOneSurface::Cli => format!("実行前にこの ID と完全一致する内容を確認してください。CLI では /confirm {card_hash} を使用します。"),
-            GateOneSurface::Gui | GateOneSurface::CliCompact => {
+            GateOneSurface::Gui => {
                 "実行前にこの ID と完全一致する内容を確認してください。".to_string()
+            }
+            GateOneSurface::CliCompact => {
+                unreachable!("compact Gate 1 cards render before the full card")
             }
         },
     ]);
@@ -275,7 +281,7 @@ fn duration_estimate_line(identity: &ConfirmationIdentity) -> String {
     }
 }
 
-pub(super) fn inline(value: &str) -> String {
+fn inline(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

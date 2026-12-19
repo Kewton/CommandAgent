@@ -2,7 +2,7 @@ use crate::planner::pack::catalog::PackLocator;
 
 use super::confirmation::{ConfirmationIdentity, PackSelection};
 use super::pack_catalog;
-use super::presentation::{contract_check_description, inline, work_type};
+use super::presentation::{contract_check_description, work_type};
 
 const COMPACT_CONFIRM_PROMPT: &str = "- 確認: [y] 実行 / [n] キャンセル / [/detail] 詳細表示";
 
@@ -20,7 +20,7 @@ pub(super) fn compact_card_body(
 ) -> anyhow::Result<String> {
     let mut lines = vec![
         "# Gate 1 — 実行前の確認（概要）".to_string(),
-        format!("- 依頼: {}", inline(&identity.request)),
+        format!("- 依頼: {}", identity.request),
         format!("- 作業内容: {}", work_type(identity)),
         compact_profile_line(identity),
         format!("- 変更可能な範囲: {}", identity.workspace),
@@ -157,18 +157,61 @@ mod tests {
         assert!(!card.contains("CLI では /confirm"), "{card}");
     }
 
+    const MINIMAL_ASSIST: &str = "\
+schema_version: commandagent.pack.assist/v0
+pack:
+  id: cli-assist
+  version: 1.1.0
+  profile: python-cli
+  intent: create
+inject:
+  - point: cli-validation
+    source: cli_probe
+    required: true
+    params:
+      case: normal
+      fields:
+        - argv
+        - exit_code
+        - stdout
+        - stderr
+      max_bytes_per_stream: 4000
+";
+
+    const MINIMAL_INGEST_ASSIST: &str = "\
+schema_version: commandagent.pack.assist/v0
+pack:
+  id: ingest-assist
+  version: 1.0.0
+  profile: ingest
+  intent: create
+inject:
+  - point: declare-ingest-inspection
+    source: ingest_snapshot_structure_injected
+    required: true
+    params:
+      max_files: 8
+";
+
     #[test]
     fn compact_card_marks_pinned_pack_and_warns_when_its_bytes_changed() {
-        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let identity = identity(PackSelection::Pinned {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("packs/cli-assist/1.1.0");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("assist.yaml"), MINIMAL_ASSIST).unwrap();
+        let hash = crate::planner::pack::exact_byte_hash(Some(MINIMAL_ASSIST.as_bytes()), None);
+        std::fs::write(directory.join("pack.sha256"), format!("{hash}\n")).unwrap();
+        let locator = PackLocator::new(temp.path());
+
+        let mut consistent = identity(PackSelection::None);
+        consistent.pack = PackSelection::Pinned {
             id: "cli-assist".to_string(),
             version: "1.1.0".to_string(),
-            hash: ADMITTED_PACKS[1].hash.to_string(),
+            hash: hash.clone(),
             point: "cli-validation".to_string(),
-            source: PackSource::Admitted,
-        });
-        let current =
-            render_gate_one_compact(&identity, &PackLocator::new(repository_root), None).unwrap();
+            source: PackSource::Repository,
+        };
+        let current = render_gate_one_compact(&consistent, &locator, None).unwrap();
         assert!(current.lines().count() <= 15, "{current}");
         assert!(
             current.contains("- 追加の検証パック: cli-assist@1.1.0"),
@@ -179,21 +222,78 @@ mod tests {
             "{current}"
         );
 
-        let temp = tempfile::tempdir().unwrap();
-        let destination = temp.path().join("packs/cli-assist/1.1.0");
-        std::fs::create_dir_all(&destination).unwrap();
-        let mut bytes =
-            std::fs::read(repository_root.join("packs/cli-assist/1.1.0/assist.yaml")).unwrap();
-        bytes.extend_from_slice(b"\n# stale bytes\n");
-        std::fs::write(destination.join("assist.yaml"), bytes).unwrap();
-
-        let stale =
-            render_gate_one_compact(&identity, &PackLocator::new(temp.path()), None).unwrap();
+        let stale = identity(PackSelection::Pinned {
+            id: "cli-assist".to_string(),
+            version: "1.1.0".to_string(),
+            hash: ADMITTED_PACKS[1].hash.to_string(),
+            point: "cli-validation".to_string(),
+            source: PackSource::Admitted,
+        });
+        let stale_card = render_gate_one_compact(&stale, &locator, None).unwrap();
         assert!(
-            stale.contains("警告: 検証パックが変更されています"),
-            "{stale}"
+            stale_card.contains("警告: 検証パックが変更されています"),
+            "{stale_card}"
         );
-        assert!(stale.lines().count() <= 15, "{stale}");
+        assert!(stale_card.lines().count() <= 15, "{stale_card}");
+    }
+
+    #[test]
+    fn compact_card_fits_fifteen_lines_for_ingest_with_a_pinned_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("packs/ingest-assist/1.0.0");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("assist.yaml"), MINIMAL_INGEST_ASSIST).unwrap();
+        let hash =
+            crate::planner::pack::exact_byte_hash(Some(MINIMAL_INGEST_ASSIST.as_bytes()), None);
+        std::fs::write(directory.join("pack.sha256"), format!("{hash}\n")).unwrap();
+        let locator = PackLocator::new(temp.path());
+        let route = RouteCandidate {
+            profile: ProfileId::Ingest,
+            intent: IntentId::Create,
+            family: TaskFamilyId::List,
+            bases: vec![RouteBasis {
+                rule: "fixture",
+                observation: "list".to_string(),
+            }],
+            contract_ref: "docs/ingest-profile-contract.md",
+        };
+        let identity = ConfirmationIdentity::new_with_locator(
+            "create an ingest run".to_string(),
+            temp.path(),
+            &route,
+            value_for("ingest", IntentId::Create, TaskFamilyId::List).unwrap(),
+            ExecutionPins {
+                planner_provider: "ollama".to_string(),
+                planner_model: "planner".to_string(),
+                executor_provider: "ollama".to_string(),
+                executor_model: "executor".to_string(),
+                preset: "profile".to_string(),
+                think: None,
+            },
+            PackSelection::Pinned {
+                id: "ingest-assist".to_string(),
+                version: "1.0.0".to_string(),
+                hash,
+                point: "declare-ingest-inspection".to_string(),
+                source: PackSource::Repository,
+            },
+            &locator,
+        )
+        .unwrap();
+
+        let card = render_gate_one_compact(&identity, &locator, None).unwrap();
+        assert_eq!(card.lines().count(), 15, "{card}");
+        for check in ["N1 —", "N2 —", "N3 —", "N4 —", "N5 —"] {
+            assert!(card.contains(&format!("- 必須チェック: {check}")), "{card}");
+        }
+        assert!(
+            card.contains("- 追加の検証パック: ingest-assist@1.0.0"),
+            "{card}"
+        );
+        assert!(
+            card.contains("- 検証パックの状態: バイト単位で一致"),
+            "{card}"
+        );
     }
 
     #[test]

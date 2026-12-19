@@ -215,8 +215,11 @@ pub(crate) fn run_with_pack_context(
             }
             _ => {}
         }
-        if line == "/detail" {
-            let detail = render_gate_one_detail(&config, boundary_shell.state(), &pack_context);
+        if words.first().map(String::as_str) == Some("/detail") {
+            let detail = match require_no_arguments(&words, "/detail") {
+                Ok(()) => render_gate_one_detail(&config, boundary_shell.state(), &pack_context),
+                Err(error) => Err(error),
+            };
             render_command_result(&renderer, &mut last_result, detail)?;
             ui.reset_interrupt();
             continue;
@@ -5295,6 +5298,130 @@ mod tests {
         assert!(detail.contains(&identity.card_hash().unwrap()), "{detail}");
         assert!(detail.contains("追加の検証パック: 選択なし"), "{detail}");
         assert!(detail.contains("ほかに利用可能な検証パック:"), "{detail}");
+    }
+
+    #[test]
+    fn detail_renders_the_full_generic_gate_one_card() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let context = workspace_context(root.path());
+        let mut identity = boundary_identity(&config, PackSelection::None, context.locator());
+        identity.profile = "generic".to_string();
+        identity.task_family = TaskFamilyId::Unknown.as_str().to_string();
+        identity.contract_ref =
+            crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_CONTRACT_REF.to_string();
+        identity.contract_checks = vec![
+            crate::tui::boundary_shell::generic_route::GENERIC_EXECUTION_HONESTY_CHECK.to_string(),
+        ];
+        identity.band_full = 0;
+        identity.band_denominator = 0;
+        identity.band_rate = "未計測".to_string();
+        identity.band_arm = "未計測".to_string();
+        identity.band_measurement = "未計測".to_string();
+        identity.band_source = "未計測".to_string();
+        identity.full_meaning =
+            crate::tui::boundary_shell::generic_route::GENERIC_FULL_MEANING.to_string();
+        let card_hash = identity.card_hash().unwrap();
+        let state = crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+            identity,
+            card_hash: card_hash.clone(),
+        };
+
+        let detail = render_gate_one_detail(&config, &state, &context).unwrap();
+
+        assert!(detail.contains("# Gate 1 — 実行前の確認"), "{detail}");
+        assert!(
+            detail.contains(crate::tui::boundary_shell::generic_route::GENERIC_GATE_ONE_NOTICE),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("- プロファイル: generic（未計測）"),
+            "{detail}"
+        );
+        assert!(detail.contains("generic_execution_honesty"), "{detail}");
+        assert!(detail.contains(&card_hash), "{detail}");
+        assert!(!detail.contains("（概要）"), "{detail}");
+    }
+
+    #[test]
+    fn detail_slash_is_other_input_and_refuses_arguments() {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        for line in ["/detail", "/detail extra", "/detail  extra"] {
+            assert_eq!(
+                handle_gate_one_input(line, line, Some(&hash), false, true, false,),
+                GateOneInput::Other,
+                "{line}"
+            );
+        }
+        assert!(
+            require_no_arguments(&crate::tui::slash::parse_words("/detail"), "/detail").is_ok()
+        );
+        assert_eq!(
+            require_no_arguments(&crate::tui::slash::parse_words("/detail extra"), "/detail")
+                .unwrap_err()
+                .to_string(),
+            "usage: /detail"
+        );
+    }
+
+    #[test]
+    fn compact_card_scrubs_spaced_and_multiline_secrets_without_losing_its_lines() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let spaced = "SYNTHETIC_GATE_SPACE_A  SYNTHETIC_GATE_SPACE_B";
+        let multiline = "SYNTHETIC_GATE_NL_A\nSYNTHETIC_GATE_NL_B";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        for value in [spaced, multiline] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        crate::sensitive_data::install_scope(catalog, None, config.eval_events_path.as_deref());
+        crate::sensitive_data::set_current(None);
+        let context = workspace_context(root.path());
+
+        for request in [
+            format!("left   {spaced}   right"),
+            format!("left {multiline} right"),
+        ] {
+            let identity = crate::tui::boundary_shell::confirmation::ConfirmationIdentity::new(
+                request.clone(),
+                &config.workspace_root,
+                &python_cli_route(),
+                crate::tui::boundary_shell::band_catalog::value_for(
+                    "python-cli",
+                    IntentId::Create,
+                    TaskFamilyId::Filter,
+                )
+                .unwrap(),
+                pins(),
+                crate::tui::boundary_shell::confirmation::PackSelection::None,
+            )
+            .unwrap();
+            let card = render_gate_one_card(&config, &identity, &context, true, false).unwrap();
+            assert!(card.lines().count() <= 15, "{card}");
+            assert!(card.contains("- 依頼: left <redacted> right"), "{card}");
+            assert!(!card.contains(spaced), "{card}");
+            assert!(!card.contains(multiline), "{card}");
+            for required in [
+                "- 変更可能な範囲:",
+                "- 計画モデル: ollama / planner",
+                "- 実行モデル: ollama / executor",
+                "- 必須チェック: C1 — 実行動作",
+                "- 追加の検証パック: 選択なし",
+                "- 確認: [y] 実行 / [n] キャンセル / [/detail] 詳細表示",
+            ] {
+                assert!(card.contains(required), "{card}");
+            }
+        }
+        crate::sensitive_data::reset_scopes_for_tests();
     }
 
     /// A terminal presentation for `identity`, using its own card hash.
