@@ -15,7 +15,7 @@ for the TUI. The action selectors are `--workflow`, `--prompt`, `--plan-steps`,
 `--run-ultra-plan`, `--validate-plan`, `--setup-interaction-probe`, `--runs`,
 `--ux-demo`, `--model-probe`, `--doctor`, `--operator-check`, and `--extensions`. The offline pack
 actions `--packs`, `--pack-verify`, and `--pack-pin`, generated-artifact actions
-`--completions` and `--generate-man`, config action `--init-config`, and
+`--completions` and `--generate-man`, config actions `--init` and `--init-config`, and
 delegated manifest actions `--validate-manifest` and `--init-profile` are
 displayed in the same `Actions (use one)` help group. CommandAgent rejects
 combinations whose action contracts are mutually exclusive, either in Clap
@@ -23,7 +23,7 @@ before parsing finishes or in the resolved configuration after parsing; see
 [Conflicts and combinations](#conflicts-and-combinations).
 
 Clap also generates `-h`/`--help` and `-V`/`--version`. They are not part of the
-70 application flags below. The hidden `--completion-contract-json <PATH>` is an
+71 application flags below. The hidden `--completion-contract-json <PATH>` is an
 internal integration surface and is intentionally not a public user flag. The
 hidden `--step-wall-clock-cap-secs <SECONDS>` sets the per-stage wall-clock cap
 described in [Configuration](configuration.md#environment-variables); the preset
@@ -83,6 +83,7 @@ public set.
 | `--completions` | `<SHELL>`: `bash`, `elvish`, `fish`, `powershell`, `zsh` | none | Generate a completion script from the current Clap definition and write it to stdout. | [Shell completions and man page](#shell-completions-and-man-page) |
 | `--generate-man` | none | off | Generate the `commandagent(1)` man page from the current Clap definition and write it to stdout. | [Shell completions and man page](#shell-completions-and-man-page) |
 | `--init-config` | none | off | Create `.commandagent/config.toml` from a starter template without overwriting an existing file. | [Config template](#config-template) |
+| `--init` | none | off | Run the interactive first-run setup wizard to detect a local provider or configure an API key, writing configuration without overwriting existing files. | [Config template](#config-template) |
 | `--validate-manifest` | `<PATH>` | none | Validate an external profile manifest without running it. | [Manifest v2](../../dev/profile-manifest.md) |
 | `--init-profile` | `<ID>` | none | Initialize a draft profile manifest under `--extension-root`. | [Manifest v2](../../dev/profile-manifest.md) |
 | `--profile` | `<PROFILE>` | inferred, then `generic` | Set a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`. | [Profile inference](slash-commands.md#profile-inference) |

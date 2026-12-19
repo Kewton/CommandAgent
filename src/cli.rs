@@ -494,6 +494,20 @@ pub struct Cli {
     pub init_config: bool,
     #[arg(
         long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = [
+            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
+            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
+            "operator_check", "completions", "generate_man", "init_config", "validate_manifest",
+            "init_profile", "json", "summary_json", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Run the interactive first-run setup wizard to detect a local provider or configure an API key, writing configuration without overwriting existing files."
+    )]
+    pub init: bool,
+    #[arg(
+        long,
         value_name = "PATH",
         conflicts_with_all = [
             "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
