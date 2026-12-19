@@ -327,6 +327,7 @@
         "status": null
       }
     },
+    <HOST:environment.os_sandbox>,
     <HOST:interaction.playwright>,
     {
       "id": "state.directory_writable",

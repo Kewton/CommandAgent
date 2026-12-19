@@ -157,6 +157,120 @@ def http_mock_start(deadline_sec: int = 30, ready_sec: int = 20) -> str:
     )
 
 
+# An OpenAI-compatible /v1/models stand-in that also answers the opt-in
+# request_pattern reachability probe. Every connection gets a 200 JSON body
+# naming "infer-model", so doctor's `/v1/models` reachability and model-presence
+# checks and the request_pattern endpoint check all pass.
+COMPAT_MOCK_SOURCE = """
+import os, signal, socket, sys
+
+hits = 0
+
+def stop(*_):
+    raise SystemExit
+
+signal.signal(signal.SIGTERM, stop)
+server = socket.socket()
+server.bind(("127.0.0.1", 0))
+server.listen(8)
+server.settimeout(float(sys.argv[1]))
+print(server.getsockname()[1], os.getpid(), flush=True)
+body = b"{\\"object\\":\\"list\\",\\"data\\":[{\\"id\\":\\"infer-model\\"}]}"
+try:
+    while True:
+        conn, _ = server.accept()
+        hits += 1
+        conn.settimeout(2)
+        try:
+            conn.recv(4096)
+        except OSError:
+            pass
+        conn.sendall(
+            b"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n"
+            + b"Content-Length: "
+            + str(len(body)).encode()
+            + b"\\r\\nConnection: close\\r\\n\\r\\n"
+            + body
+        )
+        conn.close()
+except (SystemExit, socket.timeout):
+    pass
+finally:
+    print("hits=%d" % hits, flush=True)
+"""
+assert "'" not in COMPAT_MOCK_SOURCE
+
+
+def compat_mock_start(deadline_sec: int = 30, ready_sec: int = 20) -> str:
+    """Start the multi-request OpenAI-compatible mock on fd 3."""
+    return (
+        f"exec 3< <(python3 -I -c '{COMPAT_MOCK_SOURCE}' {deadline_sec})\n"
+        f"read -r -t {ready_sec} -u 3 PORT MPID || {{ echo MOCK_NOT_READY; exit 1; }}\n"
+    )
+
+
+def compat_config(request_pattern_lines: str = "") -> str:
+    """Write a workspace config with an openai-compatible default_preset at $PORT."""
+    lines = [
+        "mkdir -p .commandagent",
+        "cat > .commandagent/config.toml <<EOF",
+        'default_preset = "infer"',
+    ]
+    if request_pattern_lines:
+        lines.append(request_pattern_lines)
+    lines.extend(
+        [
+            "[preset.infer]",
+            'provider = "openai-compatible"',
+            'base_url = "http://127.0.0.1:$PORT"',
+            'model = "infer-model"',
+            'planner_provider = "openai-compatible"',
+            'planner_model = "infer-model"',
+            "EOF",
+        ]
+    )
+    return "\n".join(lines)
+
+
+DOCTOR_JSON_LIST_JQ = (
+    "( .checks[] | select(.id == \"environment.os_sandbox\") "
+    "| [.id, .category, (.status == \"pass\" or .status == \"warn\")] | @tsv ), "
+    "( .checks[] | select(.id | startswith(\"provider.openai_compatible\")) "
+    "| [.id, .status] | @tsv ), "
+    "( .checks[] | select(.id == \"provider.kev_reachability\") | [.id, .status] | @tsv )"
+)
+
+KEV_CHECK_JQ = (
+    "( .checks[] | select(.id == \"provider.kev_reachability\") "
+    "| [.id, .category, .status, .details.source, (.details.reachable | tostring)] | @tsv ), "
+    "( .checks[] | select(.id == \"provider.kev_reachability\") | .message )"
+)
+
+MOCK_FAILURES = [
+    "MOCK_NOT_READY",
+    "MOCK_NO_HIT",
+    "MOCK_NO_REPORT",
+    "panicked at",
+]
+
+
+def compat_doctor_json_command(
+    request_pattern_lines: str = "", jq_program: str = DOCTOR_JSON_LIST_JQ
+) -> str:
+    return "\n".join(
+        [
+            compat_mock_start(),
+            compat_config(request_pattern_lines),
+            '"$BIN" --doctor --json </dev/null >"$T/doctor.json" 2>"$T/doctor.err"',
+            "rc=$?",
+            mock_stop(),
+            f"jq -r '{jq_program}' \"$T/doctor.json\"",
+            'cat "$T/doctor.err"',
+            "exit $rc",
+        ]
+    )
+
+
 # ----------------------------------------------------------------- fixtures
 
 
@@ -496,6 +610,111 @@ def test_preset_default_id_doctor_keeps_pull_for_the_inherited_planner(
                 "MOCK_NO_REPORT",
                 "built-in default",
             ],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_human_reports_os_sandbox(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    command = "\n".join(
+        [
+            compat_mock_start(),
+            compat_config(),
+            '"$BIN" --doctor </dev/null >"$T/doctor.out" 2>&1',
+            "rc=$?",
+            mock_stop(),
+            'cat "$T/doctor.out"',
+            "exit $rc",
+        ]
+    )
+    result = harness.run_case(
+        mock_case(
+            command,
+            exit_code=0,
+            stdout_contains=["CommandAgent doctor:", "OS sandbox", "hits=1"],
+            must_not_contain=MOCK_FAILURES,
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_json_reports_os_sandbox_and_command_infer_checks_without_kev(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(),
+            exit_code=0,
+            stdout_contains=[
+                "environment.os_sandbox\tenvironment\ttrue",
+                "provider.openai_compatible.reachable\tpass",
+                "provider.openai_compatible.executor_model\tpass",
+                "provider.openai_compatible.planner_model\tpass",
+                "hits=1",
+            ],
+            must_not_contain=["provider.kev_reachability", *MOCK_FAILURES],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_json_with_request_pattern_jev_reports_kev_reachability(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    request_pattern = (
+        'request_pattern = "jev"\n'
+        'request_pattern_endpoint = "http://127.0.0.1:$PORT/v1/systemone"'
+    )
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(request_pattern, KEV_CHECK_JQ),
+            exit_code=0,
+            stdout_contains=[
+                "provider.kev_reachability\tprovider\tpass\trequest_pattern\ttrue",
+                "request-pattern endpoint reachable",
+                "hits=2",
+            ],
+            must_not_contain=MOCK_FAILURES,
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_json_with_request_pattern_jev_reports_unreachable_endpoint(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    request_pattern = (
+        'request_pattern = "jev"\n'
+        'request_pattern_endpoint = "$OLLAMA_UNREACHABLE/v1/systemone"'
+    )
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(request_pattern, KEV_CHECK_JQ),
+            exit_code=0,
+            stdout_contains=[
+                "provider.kev_reachability\tprovider\twarn\trequest_pattern\tfalse",
+                "unreachable",
+                "hits=1",
+            ],
+            must_not_contain=["127.0.0.1:9", *MOCK_FAILURES],
         ),
         binary,
         guard,
