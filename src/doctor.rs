@@ -8,20 +8,37 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::cli::Cli;
+use crate::cli::{Cli, RequestPatternArg};
 use crate::config::credentials_store::{self, StoreState};
 use crate::config::{Config, OllamaThink, OpenAiApi, Provider, ProviderCliOptions, ProviderRole};
 use crate::minimal_loop::interaction_probe::{
     INTERACTION_PROBE_SETUP_REMEDIATION, ProbeAvailability,
 };
 use crate::providers::guidance::default_model;
+use crate::tools::os_sandbox::SandboxMode;
 
 mod compatible_effort;
+mod kev;
 mod openrouter_routing;
+mod os_sandbox;
 
 const SCHEMA_VERSION: &str = "1";
 const OLLAMA_TIMEOUT: Duration = Duration::from_secs(2);
 const OPENAI_ENDPOINT: &str = "https://api.openai.com";
+
+#[derive(Debug, Clone, Copy)]
+struct ReportOptions {
+    sandbox_mode: SandboxMode,
+    offline: bool,
+    kev_enabled: bool,
+    request_pattern: Option<RequestPatternArg>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PresetSelection<'a> {
+    name: Option<&'a str>,
+    error: Option<&'a str>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -226,10 +243,18 @@ pub fn diagnose_cli_with_provider_options(
         &root,
         resolved.as_ref().ok(),
         resolution_error.as_deref(),
-        effective_preset_name.as_deref(),
-        preset_error.as_deref(),
+        PresetSelection {
+            name: effective_preset_name.as_deref(),
+            error: preset_error.as_deref(),
+        },
         &fallback_state_dir,
         pack,
+        ReportOptions {
+            sandbox_mode: cli.sandbox,
+            offline: cli.offline,
+            kev_enabled: cli.enable_kev,
+            request_pattern: cli.request_pattern,
+        },
     ))
 }
 
@@ -239,10 +264,18 @@ pub fn diagnose(config: &Config) -> DoctorReport {
         &config.workspace_root,
         Some(config),
         None,
-        preset.as_deref(),
-        None,
+        PresetSelection {
+            name: preset.as_deref(),
+            error: None,
+        },
         &config.state_dir,
         Some(Ok(None)),
+        ReportOptions {
+            sandbox_mode: SandboxMode::Auto,
+            offline: config.offline,
+            kev_enabled: crate::minimal_loop::kev_client::is_kev_enabled(),
+            request_pattern: None,
+        },
     )
 }
 
@@ -250,10 +283,10 @@ fn collect_report(
     root: &Path,
     resolved: Option<&Config>,
     resolution_error: Option<&str>,
-    preset_name: Option<&str>,
-    preset_error: Option<&str>,
+    preset: PresetSelection<'_>,
     fallback_state_dir: &Path,
     pack: Option<Result<Option<crate::cli_pack::ResolvedPack>, String>>,
+    options: ReportOptions,
 ) -> DoctorReport {
     let mut checks = Vec::new();
     match resolved {
@@ -271,8 +304,8 @@ fn collect_report(
     add_config_file_checks(
         &mut checks,
         root,
-        preset_name,
-        preset_error,
+        preset.name,
+        preset.error,
         resolution_error.is_some(),
     );
     checks.push(pack_selection_check(pack));
@@ -280,10 +313,30 @@ fn collect_report(
     if let Some(config) = resolved {
         add_provider_checks(&mut checks, config);
     }
-    add_interaction_probe_check(&mut checks, root);
     let state_dir = resolved
         .map(|config| config.state_dir.as_path())
         .unwrap_or(fallback_state_dir);
+    let dev_server_ports = resolved
+        .map(|config| {
+            crate::tools::os_sandbox::dev_server_ports(
+                &config.profile,
+                crate::config::action_goal(&config.action),
+            )
+        })
+        .unwrap_or_default();
+    checks.push(os_sandbox::check(
+        options.sandbox_mode,
+        root,
+        state_dir,
+        options.offline,
+        dev_server_ports,
+    ));
+    add_interaction_probe_check(&mut checks, root);
+    if let Some(check) =
+        kev::check_for_cli(root, resolved, options.kev_enabled, options.request_pattern)
+    {
+        checks.push(check);
+    }
     checks.push(writable_directory_check(
         "state.directory_writable",
         "state",
@@ -2142,6 +2195,7 @@ mod tests {
 
     #[test]
     fn missing_preset_environment_reference_is_a_failed_doctor_check() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".commandagent")).unwrap();
         std::fs::write(

@@ -9,8 +9,9 @@
 //! - the per-test temporary directory, written as `<ROOT>`, and the repository root, written as
 //!   `<REPO>`;
 //! - `duration_secs` in the run summary, the wall clock of the run, written as `<DURATION>`;
-//! - the doctor's `interaction.playwright` check, which reports whether Playwright is installed on
-//!   the host, replaced as a whole by one `<HOST:interaction.playwright>` line.
+//! - the doctor's `environment.os_sandbox` and `interaction.playwright` checks, which report
+//!   host-dependent sandbox and Playwright availability, replaced as a whole by one
+//!   `<HOST:<id>>` line each.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -152,7 +153,10 @@ fn doctor_json_stdout() -> (Output, String) {
         .arg(&state)
         .output()
         .unwrap();
-    let stdout = without_check(&text(&output.stdout, &root), "interaction.playwright");
+    let stdout = without_check(
+        &without_check(&text(&output.stdout, &root), "environment.os_sandbox"),
+        "interaction.playwright",
+    );
     (output, stdout)
 }
 
