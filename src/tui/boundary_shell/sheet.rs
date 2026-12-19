@@ -18,6 +18,17 @@ pub fn generate(
     events_path: Option<&Path>,
     command_succeeded: bool,
 ) -> anyhow::Result<GeneratedSheet> {
+    generate_with_outcome(identity, events_path, command_succeeded)
+        .map(|(sheet, _unmeasured_complete)| sheet)
+}
+
+/// [`generate`] plus the structured unmeasured-completion outcome, so callers
+/// never have to recover success by scanning untrusted sheet text.
+pub fn generate_with_outcome(
+    identity: &ConfirmationIdentity,
+    events_path: Option<&Path>,
+    command_succeeded: bool,
+) -> anyhow::Result<(GeneratedSheet, bool)> {
     let event = crate::eval_events::latest_tui_command_stop_event(events_path)
         .context("tui_command_stop is required to generate the acceptance sheet")?;
     let event_profile = string(&event, "effective_profile")
@@ -42,10 +53,19 @@ pub fn generate(
         } else {
             "unknown failure"
         });
-    let full = command_succeeded
+    let generic_profile = super::generic_route::is_generic_profile(&identity.profile);
+    let full = !generic_profile
+        && command_succeeded
         && assurance == "full"
         && matches!(final_acceptance, "full" | "full_success" | "completed")
         && status == "completed";
+    let unmeasured_complete =
+        super::generic_route::event_unmeasured_complete(identity, command_succeeded, full, &event);
+    let assurance_display = if generic_profile && assurance == "full" {
+        "static"
+    } else {
+        assurance
+    };
     let events_display = events_path
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "not_recorded".to_string());
@@ -93,7 +113,7 @@ pub fn generate(
         identity.band_arm,
         command_succeeded,
         status,
-        assurance,
+        assurance_display,
         if assurance_reason.is_empty() {
             String::new()
         } else {
@@ -122,11 +142,14 @@ pub fn generate(
         }
         markdown = markdown.replacen(&route_line, &format!("{route_line}{manifest_lines}"), 1);
     }
-    Ok(GeneratedSheet {
-        markdown,
-        full,
-        section5,
-    })
+    Ok((
+        GeneratedSheet {
+            markdown,
+            full,
+            section5,
+        },
+        unmeasured_complete,
+    ))
 }
 
 pub fn persist(

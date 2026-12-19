@@ -116,6 +116,15 @@ fn render_gate_one_for_surface(
         }
         lines.splice(5..5, profile_lines);
     }
+    if super::generic_route::is_generic_identity(identity) {
+        lines.splice(
+            5..5,
+            [
+                format!("- プロファイル: {}（未計測）", identity.profile),
+                format!("- {}", super::generic_route::GENERIC_GATE_ONE_NOTICE),
+            ],
+        );
+    }
     lines.extend(identity.contract_checks.iter().map(|check| {
         format!(
             "- {}",
@@ -295,6 +304,9 @@ fn contract_check_description(profile: &str, check: &str, contract_ref: &str) ->
         ("nextjs", "T1_testimony") => {
             "記述の正確さ: ユーザー向け説明がブラウザで観測した動作と一致する"
         }
+        ("generic", "generic_execution_honesty") => {
+            "実行の正直さ: コマンドの成否と、profile 専用の検証契約がないことを区別し、保証水準を上げない"
+        }
         _ => {
             return format!("{check} — 必須証跡の内容は契約 {contract_ref} で定義されています");
         }
@@ -316,6 +328,7 @@ fn full_meaning(identity: &ConfirmationIdentity) -> &str {
         ("nextjs", "create") => {
             "ビルド、実ブラウザ表示、操作、状態変化、記述の各チェックがすべて合格すること"
         }
+        ("generic", _) => super::generic_route::GENERIC_FULL_MEANING,
         (_, "fix") => "修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと",
         (_, "investigate") => "失敗を再現する検証を実行し、調査報告の記述が観測証跡と一致すること",
         _ => identity.full_meaning.as_str(),
@@ -348,6 +361,9 @@ fn render_gate_three_with(
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
+    if super::generic_route::is_generic_profile(&identity.profile) {
+        bail!("generic runs have no Gate 3 acceptance");
+    }
     if !terminal.full {
         bail!("non-full terminals must use Gate 4");
     }
@@ -385,6 +401,14 @@ fn render_gate_four_with(
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
+    if !terminal.full && terminal.unmeasured_complete {
+        return Ok(format!(
+            "# Unmeasured completion — generic\n\n{}\n\nConfirmed Full meaning: {}\n\n{}",
+            super::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE,
+            identity.full_meaning,
+            terminal.acceptance_sheet
+        ));
+    }
     if terminal.full {
         bail!("full terminals must use Gate 3");
     }
