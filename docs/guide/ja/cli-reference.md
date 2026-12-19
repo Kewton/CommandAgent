@@ -262,13 +262,17 @@ preset の `model` を案内します。詳細は
 ## 設定雛形
 
 `--init-config` はアクティブな workspace（現在の directory、または `--cwd`）に
-`.commandagent/config.toml` を作成します。雛形の `local` preset には provider、model、planner、
-classifier、budget、profile、表示設定が明示されています。`--preset local` で選ぶ前に値を確認してください。
-既存の config は変更しません。
+`.commandagent/config.toml` を作成します。prompt を送らずにローカルの Ollama / LM Studio
+endpoint を probe します（`--ollama-host` と `--lm-studio-host` で host を選び、`--offline`
+では loopback 以外の endpoint を見ません）。ローカルモデルが見つかると、検出した provider と
+model を持つ active な `default_preset = "default"` と `[preset.default]` を書き込むため、
+フラグなしで CommandAgent を動かせます。モデルが見つからない場合は、`default_preset` と
+`[preset.default]`（`model = "<your-model>"`）をコメントアウトして書き、コメントを外すか
+`commandagent --init` を実行するよう案内します。既存の config は変更しません。
 
 ```bash
 commandagent --init-config
-commandagent --preset local
+commandagent --init
 ```
 
 ## シェル補完と man ページ
