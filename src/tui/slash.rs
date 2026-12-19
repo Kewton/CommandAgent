@@ -591,6 +591,10 @@ pub fn render_help() -> String {
         "Interrupt: Ctrl-C always interrupts; Esc clears non-empty pending input, otherwise interrupts; a repeated interrupt force-finalizes."
             .to_string(),
     );
+    lines.push(
+        "Gate 1 confirmation: in an interactive TTY type y, yes, or /confirm to approve the pending card, or n, no, or /cancel to discard it; empty Enter is refused and strict or non-TTY confirmation requires the explicit hash."
+            .to_string(),
+    );
     lines.join("\n")
 }
 

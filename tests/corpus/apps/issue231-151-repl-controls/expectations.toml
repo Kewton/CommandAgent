@@ -34,5 +34,12 @@ fixtures/repl-contract.jsonl = [
   "\"legacy_shared_history\":\"ignored_and_preserved\"",
   "\"hint_minimum_characters\":2",
   "\"help\":\"grouped\"",
-  "\"status_first\":\"current_execution\""
+  "\"status_first\":\"current_execution\"",
+  "\"shorthand_commands\":[\"y\",\"yes\"]",
+  "\"match\":\"exact_trimmed_case_insensitive\"",
+  "\"empty_enter\":\"refused\"",
+  "\"shorthands\":[\"n\",\"no\"]",
+  "\"returns_to\":\"Collecting\"",
+  "\"refused_when\":[\"COMMANDAGENT_STRICT_CONFIRM=1\",\"non_tty_stdin_or_stdout\"]",
+  "\"requires\":\"explicit_hash\""
 ]
