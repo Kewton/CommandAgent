@@ -23,12 +23,45 @@ use crate::tui::boundary_shell::confirmation::PackSelection;
 pub struct ReplPackContext {
     locator: PackLocator,
     startup: Option<ResolvedPack>,
+    preset: Option<String>,
+    no_preset: bool,
+    home: Option<PathBuf>,
+}
+
+fn process_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty() && path.is_absolute())
 }
 
 impl ReplPackContext {
     /// The roots alone, with no pack held at startup.
     pub fn new(workspace_root: impl Into<PathBuf>, extension_root: Option<PathBuf>) -> Self {
         Self::with_startup(workspace_root, extension_root, None)
+    }
+
+    pub(crate) fn with_save_env(
+        mut self,
+        preset: Option<String>,
+        no_preset: bool,
+        home: Option<PathBuf>,
+    ) -> Self {
+        self.preset = preset;
+        self.no_preset = no_preset;
+        self.home = home.filter(|path| !path.as_os_str().is_empty() && path.is_absolute());
+        self
+    }
+
+    pub(crate) fn preset(&self) -> Option<&str> {
+        self.preset.as_deref()
+    }
+
+    pub(crate) fn no_preset(&self) -> bool {
+        self.no_preset
+    }
+
+    pub(crate) fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
     }
 
     /// The roots plus the pack a CLI `--pack` resolved, held for the REPL's life.
@@ -40,6 +73,9 @@ impl ReplPackContext {
         Self {
             locator: PackLocator::with_extension_root(workspace_root, extension_root),
             startup,
+            preset: None,
+            no_preset: false,
+            home: process_home(),
         }
     }
 
@@ -56,7 +92,11 @@ impl ReplPackContext {
         )
         .ok()
         .flatten();
-        Self::with_startup(config.workspace_root.clone(), extension_root, startup)
+        Self::with_startup(config.workspace_root.clone(), extension_root, startup).with_save_env(
+            cli.preset.clone(),
+            cli.no_preset,
+            process_home(),
+        )
     }
 
     /// The context a REPL started without a CLI-resolved pack reads: the

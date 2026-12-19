@@ -21,6 +21,19 @@ const DEFAULT_OLLAMA_URL: &str = "http://localhost:11434";
 const DEFAULT_LM_STUDIO_URL: &str = "http://localhost:1234";
 const DEFAULT_KEV_URL: &str = "http://127.0.0.1:18081";
 
+pub(crate) fn default_base(kind: LocalProbeKind) -> &'static str {
+    match kind {
+        LocalProbeKind::Ollama => DEFAULT_OLLAMA_URL,
+        LocalProbeKind::LmStudio => DEFAULT_LM_STUDIO_URL,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LocalProbeKind {
+    Ollama,
+    LmStudio,
+}
+
 pub(crate) trait EnvLookup {
     fn get(&self, name: &str) -> Option<String>;
 }
@@ -227,6 +240,78 @@ fn build_tasks(endpoints: &ProbeEndpoints) -> Vec<Task> {
     tasks
 }
 
+fn budget_blocks_probe() -> bool {
+    crate::structured_budget::entry::selected()
+        || crate::structured_budget::entry::refuse_a_control_the_start_takes().is_err()
+}
+
+/// Probe one local provider only, with the same bounds and budget rules as
+/// [`probe`]. An offline run never contacts a non-loopback address.
+pub(crate) fn probe_one(
+    kind: LocalProbeKind,
+    base: &Url,
+    offline: bool,
+    deadline: Duration,
+) -> Detection {
+    probe_one_with(kind, base, offline, deadline, budget_blocks_probe())
+}
+
+fn probe_one_with(
+    kind: LocalProbeKind,
+    base: &Url,
+    offline: bool,
+    deadline: Duration,
+    budget_selected: bool,
+) -> Detection {
+    if budget_selected {
+        return Detection::empty();
+    }
+    let Some(normalized) = validate_base_url(base.as_str()) else {
+        return Detection::empty();
+    };
+    if offline && !is_loopback(base) {
+        return Detection::empty();
+    }
+    let target = match kind {
+        LocalProbeKind::Ollama => TargetKind::Ollama,
+        LocalProbeKind::LmStudio => TargetKind::LmStudio,
+    };
+    let path = match kind {
+        LocalProbeKind::Ollama => "/api/tags",
+        LocalProbeKind::LmStudio => "/v1/models",
+    };
+    let start = Instant::now();
+    let request_url = format!("{normalized}{path}");
+    let timeout = deadline.max(Duration::from_millis(1));
+    let (sender, receiver) = mpsc::channel::<(TargetKind, String, Answer)>();
+    std::thread::spawn(move || {
+        if let Some(answer) = fetch(target, &request_url, timeout) {
+            let _ = sender.send((target, normalized, answer));
+        }
+    });
+    let mut detection = Detection::empty();
+    let Some(remaining) = deadline.checked_sub(start.elapsed()) else {
+        return detection;
+    };
+    if remaining.is_zero() {
+        return detection;
+    }
+    if let Ok((answered, base, answer)) = receiver.recv_timeout(remaining) {
+        match (answered, answer) {
+            (TargetKind::Ollama, Answer::Models(models)) => {
+                detection.ollama = Some(models);
+                detection.ollama_base = Some(base);
+            }
+            (TargetKind::LmStudio, Answer::Models(models)) => {
+                detection.lm_studio = Some(models);
+                detection.lm_studio_base = Some(base);
+            }
+            _ => {}
+        }
+    }
+    detection
+}
+
 pub(crate) fn probe(endpoints: &ProbeEndpoints, deadline: Duration) -> Detection {
     probe_with_connect_url(endpoints, deadline, &|url| url.to_string())
 }
@@ -352,4 +437,98 @@ fn fetch(kind: TargetKind, url: &str, timeout: Duration) -> Option<Answer> {
         })
         .collect();
     Some(Answer::Models(models))
+}
+
+#[cfg(test)]
+mod probe_one_tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn serve_once(body: &str) -> (Url, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+        (Url::parse(&format!("http://{address}")).unwrap(), handle)
+    }
+
+    #[test]
+    fn probes_the_one_requested_provider_and_never_the_other() {
+        let (ollama_url, handle) = serve_once(r#"{"models":[{"name":"candidate-1"}]}"#);
+        let lm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        lm_listener.set_nonblocking(true).unwrap();
+        let detection = probe_one(
+            LocalProbeKind::Ollama,
+            &ollama_url,
+            false,
+            Duration::from_secs(2),
+        );
+        handle.join().unwrap();
+        let models = detection.ollama.expect("ollama models");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "candidate-1");
+        assert!(models[0].writable);
+        assert!(detection.lm_studio.is_none());
+        assert!(
+            lm_listener.accept().is_err(),
+            "the LM Studio endpoint was contacted"
+        );
+
+        let (lm_url, handle) = serve_once(r#"{"data":[{"id":"lm-model-1"}]}"#);
+        let detection = probe_one(
+            LocalProbeKind::LmStudio,
+            &lm_url,
+            false,
+            Duration::from_secs(2),
+        );
+        handle.join().unwrap();
+        let models = detection.lm_studio.expect("lm studio models");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "lm-model-1");
+        assert!(detection.ollama.is_none());
+    }
+
+    #[test]
+    fn an_offline_probe_skips_a_non_loopback_address() {
+        let url = Url::parse("http://192.0.2.10:11434").unwrap();
+        let detection = probe_one(
+            LocalProbeKind::Ollama,
+            &url,
+            true,
+            Duration::from_millis(100),
+        );
+        assert!(detection.ollama.is_none());
+        assert!(detection.lm_studio.is_none());
+    }
+
+    #[test]
+    fn a_selected_run_budget_never_contacts_the_mock() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let detection = probe_one_with(
+            LocalProbeKind::Ollama,
+            &url,
+            false,
+            Duration::from_millis(500),
+            true,
+        );
+        assert!(detection.ollama.is_none());
+        assert!(detection.lm_studio.is_none());
+        assert!(
+            listener.accept().is_err(),
+            "probe_one contacted the mock under a run budget"
+        );
+    }
 }
