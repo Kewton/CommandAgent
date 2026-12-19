@@ -7,8 +7,9 @@
 //! tests never touch the real user configuration.
 
 pub(crate) mod detect;
+pub(crate) mod edit_config;
 #[cfg(unix)]
-mod secure_fs;
+pub(crate) mod secure_fs;
 #[cfg(unix)]
 mod term;
 #[cfg(all(test, unix))]

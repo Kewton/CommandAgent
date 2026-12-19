@@ -1,3 +1,5 @@
+#[path = "repl/model_switch.rs"]
+pub mod model_switch;
 #[path = "repl/pack_selection.rs"]
 pub mod pack_selection;
 
@@ -97,29 +99,23 @@ pub(crate) fn run_with_pack_context(
         let _ = editor.add_history_entry(line);
         let words = crate::tui::slash::parse_words(line);
         match words.first().map(String::as_str) {
-            Some("/model") => {
-                let result = update_executor_model(&config, &words).map(|updated| {
-                    config = updated;
-                    ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
-                    format!(
-                        "Executor model set to `{}` for new Gate 1 cards. Existing cards remain unchanged.",
-                        config.model
-                    )
-                });
-                render_command_result(&renderer, &mut last_result, result)?;
-                ui.reset_interrupt();
-                continue;
-            }
-            Some("/provider") => {
-                let result = update_executor_provider(&config, &words).and_then(|updated| {
-                    let replacement = crate::providers::client_from_config(&updated, false)?;
-                    config = updated;
-                    execution = replacement;
-                    ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
-                    Ok(format!(
-                        "Executor provider set to `{}` for new Gate 1 cards. Existing cards remain unchanged.",
-                        config.provider.as_str()
-                    ))
+            Some("/model") | Some("/provider") => {
+                let command = words[0].as_str();
+                let result = model_switch::handle_command(
+                    &mut config,
+                    &mut execution,
+                    &mut planner,
+                    command,
+                    &words[1..],
+                    &pack_context,
+                    &model_switch::RealBackend,
+                )
+                .map(|outcome| match outcome {
+                    model_switch::Outcome::Applied(message) => {
+                        ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
+                        message
+                    }
+                    model_switch::Outcome::Display(message) => message,
                 });
                 render_command_result(&renderer, &mut last_result, result)?;
                 ui.reset_interrupt();
@@ -871,38 +867,6 @@ fn resume_preflight_error(root: &Path, line: &str) -> Option<anyhow::Error> {
     }
     let target = words[1..].join(" ");
     crate::runs::prepare_resume(root, &target).err()
-}
-
-fn update_executor_model(config: &Config, words: &[String]) -> anyhow::Result<Config> {
-    let value = single_argument(words, "/model", "<id>")?;
-    if value.chars().any(char::is_whitespace) {
-        bail!("/model requires one model ID without whitespace");
-    }
-    if config.provider == crate::config::Provider::Openai {
-        crate::openai_model::validate_strict_id(value, "executor")?;
-    }
-    let mut updated = config.clone();
-    updated.model = value.to_string();
-    updated.field_sources.model = "repl".to_string();
-    Ok(updated)
-}
-
-fn update_executor_provider(config: &Config, words: &[String]) -> anyhow::Result<Config> {
-    let value = single_argument(words, "/provider", "<name>")?;
-    let provider = match value {
-        "ollama" => crate::config::Provider::Ollama,
-        "lm-studio" => crate::config::Provider::LmStudio,
-        "openai" => crate::config::Provider::Openai,
-        "gemini" => crate::config::Provider::Gemini,
-        _ => bail!("unknown provider `{value}`; expected ollama, lm-studio, openai, or gemini"),
-    };
-    if provider == crate::config::Provider::Openai {
-        crate::openai_model::validate_strict_id(&config.model, "executor")?;
-    }
-    let mut updated = config.clone();
-    updated.provider = provider;
-    updated.field_sources.provider = "repl".to_string();
-    Ok(updated)
 }
 
 fn update_profile(config: &Config, words: &[String]) -> anyhow::Result<Config> {
@@ -1796,26 +1760,40 @@ mod tests {
         .unwrap()
     }
 
+    struct NoProbeBackend;
+
+    impl model_switch::Backend for NoProbeBackend {
+        fn build_client(
+            &self,
+            _config: &Config,
+            _planner: bool,
+        ) -> anyhow::Result<Box<dyn crate::providers::ChatClient>> {
+            bail!("the display test builds no client")
+        }
+
+        fn probe_one(
+            &self,
+            _kind: crate::onboarding::detect::LocalProbeKind,
+            _base: &reqwest::Url,
+            _offline: bool,
+            _deadline: std::time::Duration,
+        ) -> crate::onboarding::detect::Detection {
+            crate::onboarding::detect::Detection::empty()
+        }
+    }
+
     #[test]
     fn session_switches_are_validated_and_preserve_planner_settings() {
         let config = session_config();
 
-        let model = update_executor_model(
-            &config,
-            &crate::tui::slash::parse_words("/model executor-new"),
-        )
-        .unwrap();
+        let model = model_switch::apply_model(&config, "executor-new").unwrap();
         assert_eq!(model.model, "executor-new");
         assert_eq!(model.provider, crate::config::Provider::Ollama);
         assert_eq!(model.planner_model, "planner-fixed");
         assert_eq!(model.planner_provider, crate::config::Provider::Gemini);
         assert_eq!(model.field_sources.model, "repl");
 
-        let provider = update_executor_provider(
-            &model,
-            &crate::tui::slash::parse_words("/provider lm-studio"),
-        )
-        .unwrap();
+        let provider = model_switch::apply_provider(&model, "lm-studio").unwrap();
         assert_eq!(provider.provider, crate::config::Provider::LmStudio);
         assert_eq!(provider.planner_provider, crate::config::Provider::Gemini);
         assert_eq!(provider.field_sources.provider, "repl");
@@ -1830,17 +1808,18 @@ mod tests {
         assert!(profile.profile_inference.is_none());
         assert_eq!(profile.field_sources.profile, "repl");
 
-        assert!(
-            update_executor_provider(
-                &config,
-                &crate::tui::slash::parse_words("/provider unknown")
-            )
-            .is_err()
-        );
+        assert!(model_switch::apply_provider(&config, "unknown").is_err());
         assert!(
             update_profile(&config, &crate::tui::slash::parse_words("/profile missing")).is_err()
         );
-        assert!(update_executor_model(&config, &crate::tui::slash::parse_words("/model")).is_err());
+        let display = model_switch::describe_current(&config, "/model", &NoProbeBackend);
+        assert!(display.contains("executor"), "{display}");
+        assert!(display.contains("executor-old"), "{display}");
+        assert!(display.contains("planner-fixed"), "{display}");
+        assert!(
+            display.contains("Available providers: ollama, lm-studio, openai, gemini"),
+            "{display}"
+        );
     }
 
     /// Issue #976 (3e): `/profile` under a wallet pins the profile in it once, the same one again

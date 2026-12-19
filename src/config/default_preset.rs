@@ -14,7 +14,7 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn config_paths_with_home(root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn config_paths_with_home(root: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = vec![
         root.join(".commandagent").join("config.toml"),
         root.join(".anvil").join("config.toml"),

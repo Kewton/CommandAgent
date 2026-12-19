@@ -58,7 +58,7 @@ fn tui_pty_smoke() {
     );
     for expected in [
         "start: plain-text request → review Gate 1 → /confirm <hash> | help: /help",
-        "D-3c Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.",
+        "Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.",
     ] {
         assert!(
             text.contains(expected),
@@ -1738,7 +1738,7 @@ fn run_first_run_script(bin: &str, cwd: &std::path::Path) -> std::io::Result<std
     let mark = session.mark();
     session.send(b"/plan-run first request\n")?;
     session.wait_for_text_then_prompt(
-        "D-3c Gate 1 confirmation is required before execution.",
+        "Gate 1 confirmation is required before execution.",
         mark,
         STEP_TIMEOUT,
     )?;

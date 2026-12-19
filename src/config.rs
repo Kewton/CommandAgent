@@ -21,6 +21,7 @@ mod num_predict;
 pub mod openrouter_routing;
 mod preset_keys;
 mod resolution;
+pub(crate) mod save_check;
 mod secret_sources;
 pub(crate) mod stream_timeouts;
 mod toml_comment;
