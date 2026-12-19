@@ -592,6 +592,10 @@ pub fn render_help() -> String {
             .to_string(),
     );
     lines.push(
+        "Gate 1 detail: while a Gate 1 card awaits confirmation, /detail shows the complete card with the full confirmation ID; strict or non-TTY shows the full card directly."
+            .to_string(),
+    );
+    lines.push(
         "Interrupt: Ctrl-C always interrupts; Esc clears non-empty pending input, otherwise interrupts; a repeated interrupt force-finalizes."
             .to_string(),
     );
