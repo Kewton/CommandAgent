@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::config::{DEFAULT_MODEL, Provider};
 
 const MAX_DISPLAYED_MODELS: usize = 10;
+const MAX_MODEL_ID_CHARS: usize = 120;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Whether `model` is the built-in default model ID.
@@ -112,8 +113,7 @@ pub(crate) fn missing_default_model_guidance_with_models(
 fn displayed_models(models: &[String]) -> String {
     let safe: Vec<String> = models
         .iter()
-        .map(|id| crate::onboarding::detect::display_safe(id))
-        .filter(|id| !id.is_empty())
+        .filter_map(|id| display_model_id(id))
         .collect();
     let shown = safe.len().min(MAX_DISPLAYED_MODELS);
     let mut text = safe[..shown]
@@ -127,17 +127,44 @@ fn displayed_models(models: &[String]) -> String {
     text
 }
 
+fn display_model_id(id: &str) -> Option<String> {
+    let sanitized = crate::onboarding::detect::display_safe(id);
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|character| *character != '`')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.chars().count() > MAX_MODEL_ID_CHARS {
+        let mut truncated: String = cleaned.chars().take(MAX_MODEL_ID_CHARS).collect();
+        truncated.push_str("...");
+        Some(truncated)
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub(crate) fn allowed_probe_base(host: &str, offline: bool) -> Option<String> {
+    let normalized = crate::onboarding::detect::validate_base_url(host)?;
+    let base = reqwest::Url::parse(&normalized).ok()?;
+    if offline && !crate::onboarding::detect::is_loopback(&base) {
+        return None;
+    }
+    Some(normalized)
+}
+
 pub(crate) fn detect_ollama_models(host: &str, offline: bool) -> Option<Vec<String>> {
     if crate::structured_budget::entry::selected()
         || crate::structured_budget::entry::refuse_a_control_the_start_takes().is_err()
     {
         return None;
     }
-    let normalized = crate::onboarding::detect::validate_base_url(host)?;
-    let base = reqwest::Url::parse(&normalized).ok()?;
-    if offline && !crate::onboarding::detect::is_loopback(&base) {
-        return None;
-    }
+    let normalized = allowed_probe_base(host, offline)?;
     let url = format!("{normalized}/api/tags");
     let deadline = crate::onboarding::detect::PROBE_DEADLINE;
     let (sender, receiver) = mpsc::channel();
@@ -433,6 +460,29 @@ mod tests {
     }
 
     #[test]
+    fn guidance_truncates_long_model_ids_and_drops_noisy_ids() {
+        let long = "a".repeat(500);
+        let models = vec![
+            long.clone(),
+            "   ".to_string(),
+            "qwen`3".to_string(),
+            "\u{1b}".to_string(),
+        ];
+        let guidance = missing_default_model_guidance_with_models(DEFAULT_MODEL, Some(&models));
+        let listed = guidance
+            .split("Detected local models: ")
+            .nth(1)
+            .expect("detected list");
+
+        assert!(!guidance.contains(&long), "long id leaked: {guidance}");
+        assert!(guidance.contains("..."), "{guidance}");
+        assert!(listed.len() < 400, "{listed}");
+        assert!(guidance.contains("`qwen3`"), "{guidance}");
+        assert!(!guidance.contains("qwen`3"), "{guidance}");
+        assert!(!guidance.contains("`   `"), "{guidance}");
+    }
+
+    #[test]
     fn empty_or_unsafe_model_lists_fall_back_to_the_plain_guidance() {
         let empty = missing_default_model_guidance_with_models(DEFAULT_MODEL, Some(&[]));
         let unsafe_ids = vec!["\u{1b}".to_string(), "\u{202e}".to_string()];
@@ -538,7 +588,79 @@ mod tests {
 
     #[test]
     fn offline_probe_skips_non_loopback_hosts() {
-        assert_eq!(detect_ollama_models("http://example.invalid", true), None);
+        assert_eq!(allowed_probe_base("http://192.0.2.10:11434", true), None);
+        assert!(
+            allowed_probe_base("http://192.0.2.10:11434", false).is_some(),
+            "online runs probe their configured Ollama host"
+        );
+        assert!(
+            allowed_probe_base("http://127.0.0.1:11434", true).is_some(),
+            "offline runs still probe a loopback Ollama host"
+        );
+        assert!(allowed_probe_base("http://localhost:11434", true).is_some());
+    }
+
+    #[test]
+    fn offline_probe_reads_tags_from_a_loopback_host() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking");
+                        let mut request = [0_u8; 1024];
+                        let _ = stream.read(&mut request).expect("request");
+                        let body = r#"{"models":[{"name":"qwen3:latest"}]}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .expect("response");
+                        return;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+
+        let models = detect_ollama_models(&format!("http://{address}"), true);
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("server");
+
+        assert_eq!(models, Some(vec!["qwen3:latest".to_string()]));
+    }
+
+    #[test]
+    fn detect_models_gives_up_at_the_probe_deadline() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).expect("request");
+            std::thread::sleep(Duration::from_secs(3));
+        });
+
+        let started = std::time::Instant::now();
+        let models = detect_ollama_models(&format!("http://{address}"), false);
+        let elapsed = started.elapsed();
+        drop(server);
+
+        assert_eq!(models, None);
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
     }
 
     #[test]
