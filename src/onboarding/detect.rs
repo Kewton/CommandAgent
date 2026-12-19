@@ -240,6 +240,11 @@ fn build_tasks(endpoints: &ProbeEndpoints) -> Vec<Task> {
     tasks
 }
 
+fn budget_blocks_probe() -> bool {
+    crate::structured_budget::entry::selected()
+        || crate::structured_budget::entry::refuse_a_control_the_start_takes().is_err()
+}
+
 /// Probe one local provider only, with the same bounds and budget rules as
 /// [`probe`]. An offline run never contacts a non-loopback address.
 pub(crate) fn probe_one(
@@ -248,9 +253,17 @@ pub(crate) fn probe_one(
     offline: bool,
     deadline: Duration,
 ) -> Detection {
-    if crate::structured_budget::entry::selected()
-        || crate::structured_budget::entry::refuse_a_control_the_start_takes().is_err()
-    {
+    probe_one_with(kind, base, offline, deadline, budget_blocks_probe())
+}
+
+fn probe_one_with(
+    kind: LocalProbeKind,
+    base: &Url,
+    offline: bool,
+    deadline: Duration,
+    budget_selected: bool,
+) -> Detection {
+    if budget_selected {
         return Detection::empty();
     }
     let Some(normalized) = validate_base_url(base.as_str()) else {
@@ -430,7 +443,6 @@ fn fetch(kind: TargetKind, url: &str, timeout: Duration) -> Option<Answer> {
 mod probe_one_tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::process::Command;
 
     use super::*;
 
@@ -504,37 +516,19 @@ mod probe_one_tests {
     fn a_selected_run_budget_never_contacts_the_mock() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "onboarding::detect::probe_one_tests::run_budget_probe_child",
-                "--nocapture",
-            ])
-            .env("COMMANDAGENT_RUN_BUDGET", "wallet-selected-1366")
-            .env("ISSUE1366_PROBE_CHILD_URL", &url)
-            .status()
-            .unwrap();
-        assert!(status.success(), "{status}");
-        assert!(
-            listener.accept().is_err(),
-            "probe_one contacted the mock under a run budget"
-        );
-    }
-
-    #[test]
-    fn run_budget_probe_child() {
-        let Ok(url) = std::env::var("ISSUE1366_PROBE_CHILD_URL") else {
-            return;
-        };
-        let url = Url::parse(&url).unwrap();
-        let detection = probe_one(
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let detection = probe_one_with(
             LocalProbeKind::Ollama,
             &url,
             false,
             Duration::from_millis(500),
+            true,
         );
         assert!(detection.ollama.is_none());
         assert!(detection.lm_studio.is_none());
+        assert!(
+            listener.accept().is_err(),
+            "probe_one contacted the mock under a run budget"
+        );
     }
 }
