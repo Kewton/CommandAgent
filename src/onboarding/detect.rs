@@ -430,6 +430,7 @@ fn fetch(kind: TargetKind, url: &str, timeout: Duration) -> Option<Answer> {
 mod probe_one_tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::process::Command;
 
     use super::*;
 
@@ -494,6 +495,44 @@ mod probe_one_tests {
             &url,
             true,
             Duration::from_millis(100),
+        );
+        assert!(detection.ollama.is_none());
+        assert!(detection.lm_studio.is_none());
+    }
+
+    #[test]
+    fn a_selected_run_budget_never_contacts_the_mock() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "onboarding::detect::probe_one_tests::run_budget_probe_child",
+                "--nocapture",
+            ])
+            .env("COMMANDAGENT_RUN_BUDGET", "wallet-selected-1366")
+            .env("ISSUE1366_PROBE_CHILD_URL", &url)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        assert!(
+            listener.accept().is_err(),
+            "probe_one contacted the mock under a run budget"
+        );
+    }
+
+    #[test]
+    fn run_budget_probe_child() {
+        let Ok(url) = std::env::var("ISSUE1366_PROBE_CHILD_URL") else {
+            return;
+        };
+        let url = Url::parse(&url).unwrap();
+        let detection = probe_one(
+            LocalProbeKind::Ollama,
+            &url,
+            false,
+            Duration::from_millis(500),
         );
         assert!(detection.ollama.is_none());
         assert!(detection.lm_studio.is_none());

@@ -18,6 +18,11 @@ use crate::sensitive_data::MAX_DOTENV_BYTES;
 
 pub(crate) const COMMANDAGENT_DIR: &CStr = c".commandagent";
 
+pub(crate) const ATOMIC_SWAP_SUPPORTED: bool = cfg!(any(
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+));
+
 #[derive(Debug)]
 pub(crate) struct Refusal {
     message: String,
@@ -721,6 +726,17 @@ fn lock_exclusive(dir_fd: RawFd, dir_path: &Path) -> Result<(), Refusal> {
     }
 }
 
+struct FlockGuard {
+    dir_fd: RawFd,
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `dir_fd` is the descriptor locked by `flock` in `lock_exclusive`.
+        let _ = unsafe { libc::flock(self.dir_fd, libc::LOCK_UN) };
+    }
+}
+
 #[cfg(target_os = "macos")]
 unsafe fn errno_ptr() -> *mut libc::c_int {
     // SAFETY: `__error` returns the thread-local errno pointer.
@@ -733,16 +749,11 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    // SAFETY: the fallback has no errno access; callers never dereference this.
-    std::ptr::null_mut()
-}
-
 fn temp_prefix(final_text: &str) -> Vec<u8> {
     format!(".{final_text}.tmp-").into_bytes()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn scan_temp_leftovers(
     dir_fd: RawFd,
     dir_path: &Path,
@@ -792,6 +803,15 @@ fn scan_temp_leftovers(
     // SAFETY: `directory` was returned by `fdopendir` and is owned here.
     unsafe { libc::closedir(directory) };
     Ok(leftover)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn scan_temp_leftovers(
+    _dir_fd: RawFd,
+    dir_path: &Path,
+    _prefix: &[u8],
+) -> Result<Option<PathBuf>, Refusal> {
+    Err(Refusal::new(dir_path, "could not scan the directory"))
 }
 
 fn unsupported_errno(errno: i32) -> bool {
@@ -991,27 +1011,6 @@ fn revert_swap(
             Some(temp_path.to_path_buf()),
         ));
     }
-    let temp_stat = match stat_at(dir_fd, temp_name, temp_path) {
-        Ok(Some(stat)) => stat,
-        _ => {
-            return Err(Refusal::after_write(
-                format!(
-                    "config.toml keeps the new content; the previous file could not be inspected at {}",
-                    temp_path.display()
-                ),
-                Some(temp_path.to_path_buf()),
-            ));
-        }
-    };
-    if temp_stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(Refusal::after_write(
-            format!(
-                "config.toml keeps the new content; the entry at {} is not a regular file and was not swapped back",
-                temp_path.display()
-            ),
-            Some(temp_path.to_path_buf()),
-        ));
-    }
     if let Some(hook) = ops.before_second_swap {
         hook();
     }
@@ -1048,6 +1047,7 @@ where
         hook();
     }
     lock_exclusive(dir_fd, dir_path)?;
+    let _flock = FlockGuard { dir_fd };
     let final_text = name
         .to_str()
         .map_err(|_| Refusal::for_name(path, "name is not valid text"))?;
@@ -1225,7 +1225,7 @@ where
 #[cfg(test)]
 mod replace_tests {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
@@ -1538,37 +1538,49 @@ mod replace_tests {
     }
 
     #[test]
-    fn a_symlink_at_the_temp_path_is_refused_without_swapping_it_back() {
+    fn a_symlink_at_the_temp_path_is_restored_as_changed() {
         let fixture = Fixture::new("old");
         let dir_path = fixture.dir_path.clone();
-        let before_verify = || {
-            let temp = std::fs::read_dir(&dir_path)
-                .unwrap()
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.path())
-                .find(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with(".config.toml.tmp-"))
-                })
-                .unwrap();
+        let target = fixture.temp.path().join("symlink-target");
+        std::fs::write(&target, "target").unwrap();
+        let link_target = target.clone();
+        let before_verify = move || {
+            let temp = temp_path_in(&dir_path);
             std::fs::remove_file(&temp).unwrap();
-            std::os::unix::fs::symlink("elsewhere", &temp).unwrap();
+            std::os::unix::fs::symlink(&link_target, &temp).unwrap();
         };
         let ops = ReplaceOps {
             before_verify: Some(&before_verify),
             ..ReplaceOps::default()
         };
-        let error = fixture.replace(b"new", &ops).unwrap_err();
-        assert!(error.wrote(), "{error}");
-        assert_eq!(std::fs::read(&fixture.path).unwrap(), b"new");
-        let retained = error.retained().expect("retained temp path");
-        assert!(
-            std::fs::symlink_metadata(retained)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        let outcome = fixture.replace(b"new", &ops).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Changed);
+        let metadata = std::fs::symlink_metadata(&fixture.path).unwrap();
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&fixture.path).unwrap(), target);
+        assert!(fixture.left_temps().is_empty());
+    }
+
+    #[test]
+    fn a_fifo_at_the_temp_path_is_restored_as_changed() {
+        let fixture = Fixture::new("old");
+        let dir_path = fixture.dir_path.clone();
+        let before_verify = move || {
+            let temp = temp_path_in(&dir_path);
+            std::fs::remove_file(&temp).unwrap();
+            let name = CString::new(temp.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `name` is a NUL-terminated path and mkfifo takes no other pointers.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        };
+        let ops = ReplaceOps {
+            before_verify: Some(&before_verify),
+            ..ReplaceOps::default()
+        };
+        let outcome = fixture.replace(b"new", &ops).unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Changed);
+        let metadata = std::fs::symlink_metadata(&fixture.path).unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert!(fixture.left_temps().is_empty());
     }
 
     #[test]
@@ -1968,5 +1980,72 @@ mod replace_tests {
                 "{name}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_directory_config_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir_path = temp.path().join(".commandagent");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir_path)
+            .unwrap();
+        let path = dir_path.join("config.toml");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let base = open_base(temp.path()).unwrap();
+        let dir = open_existing_named_dir(base.as_raw_fd(), COMMANDAGENT_DIR, &dir_path)
+            .unwrap()
+            .unwrap();
+        let error = replace_existing_file(
+            dir.as_raw_fd(),
+            c"config.toml",
+            &path,
+            |_snapshot| Ok(Build::Write(b"new".to_vec())),
+            &ReplaceOps::default(),
+        )
+        .unwrap_err();
+        assert!(!error.wrote(), "{error}");
+        assert!(error.to_string().contains("regular file"), "{error}");
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn a_replacement_during_build_is_changed() {
+        let fixture = Fixture::new("old");
+        let config_path = fixture.path.clone();
+        let dir_path = fixture.dir_path.clone();
+        let outcome = replace_existing_file(
+            fixture.dir_fd(),
+            c"config.toml",
+            &fixture.path,
+            move |_snapshot| {
+                let replacement = dir_path.join("replacement.tmp");
+                std::fs::write(&replacement, "third-party").unwrap();
+                std::fs::rename(&replacement, &config_path).unwrap();
+                Ok(Build::Write(b"new".to_vec()))
+            },
+            &ReplaceOps::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome, ReplaceOutcome::Changed);
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), b"third-party");
+        assert!(fixture.left_temps().is_empty());
+    }
+
+    #[test]
+    fn the_real_scan_refuses_a_non_directory_descriptor() {
+        let fixture = Fixture::new("old");
+        let file = std::fs::File::open(&fixture.path).unwrap();
+        let error = scan_temp_leftovers(file.as_raw_fd(), &fixture.dir_path, b".config.toml.tmp-")
+            .unwrap_err();
+        assert!(!error.wrote(), "{error}");
+        assert!(
+            error.to_string().contains("could not scan the directory"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), b"old");
     }
 }

@@ -26,12 +26,21 @@ impl SettingKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SaveRefusal {
     pub(crate) message: String,
+    pub(crate) wrote: bool,
 }
 
 impl SaveRefusal {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            wrote: false,
+        }
+    }
+
+    fn after_write(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            wrote: true,
         }
     }
 }
@@ -152,7 +161,23 @@ fn with_snippet(
 }
 
 #[cfg(unix)]
+struct OwnerSubstitute<'a> {
+    kind: LayerKind,
+    path: &'a Path,
+    bytes: &'a [u8],
+}
+
+#[cfg(unix)]
 fn read_layers(workspace_root: &Path, home: Option<&Path>) -> Result<Vec<Layer>, SaveRefusal> {
+    read_layers_with_substitute(workspace_root, home, None)
+}
+
+#[cfg(unix)]
+fn read_layers_with_substitute(
+    workspace_root: &Path,
+    home: Option<&Path>,
+    substitute: Option<OwnerSubstitute<'_>>,
+) -> Result<Vec<Layer>, SaveRefusal> {
     use std::os::fd::AsRawFd;
 
     use crate::onboarding::secure_fs;
@@ -171,6 +196,17 @@ fn read_layers(workspace_root: &Path, home: Option<&Path>) -> Result<Vec<Layer>,
         } else {
             workspace_root
         };
+        if let Some(substitute) = substitute.as_ref()
+            && substitute.kind == kind
+            && substitute.path == path
+        {
+            layers.push(Layer {
+                path,
+                kind,
+                bytes: substitute.bytes.to_vec(),
+            });
+            continue;
+        }
         let dir_path = base_root.join(kind.dir_name());
         let dir_name = std::ffi::CString::new(kind.dir_name())
             .map_err(|_| SaveRefusal::new("directory name contains a NUL byte"))?;
@@ -411,6 +447,37 @@ fn save_setting_unix(
     key: SettingKey,
     value: &str,
 ) -> SaveOutcome {
+    use crate::onboarding::secure_fs;
+
+    save_setting_unix_with(
+        workspace_root,
+        home,
+        cli_preset,
+        no_preset,
+        config,
+        key,
+        value,
+        &secure_fs::ReplaceOps::default(),
+        &secure_fs::CreateOps::default(),
+    )
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "forwards the save arguments plus the injectable replace and create operations"
+)]
+fn save_setting_unix_with(
+    workspace_root: &Path,
+    home: Option<&Path>,
+    cli_preset: Option<&str>,
+    no_preset: bool,
+    config: &Config,
+    key: SettingKey,
+    value: &str,
+    replace_ops: &crate::onboarding::secure_fs::ReplaceOps<'_>,
+    create_ops: &crate::onboarding::secure_fs::CreateOps,
+) -> SaveOutcome {
     use std::os::fd::AsRawFd;
 
     use crate::onboarding::{secure_fs, write_config};
@@ -424,6 +491,7 @@ fn save_setting_unix(
         Ok(name) => name,
         Err(refusal) => return SaveOutcome::Refused(refusal),
     };
+    let check_default_preset = cli_preset.map(str::trim).unwrap_or("").is_empty();
     let Some(preset_name) = preset_name else {
         if no_preset {
             return SaveOutcome::Refused(SaveRefusal::new(
@@ -452,7 +520,7 @@ fn save_setting_unix(
             Ok(draft) => draft,
             Err(refusal) => return SaveOutcome::Refused(refusal),
         };
-        let outcome = write_config::write_config(home, &draft, &secure_fs::CreateOps::default());
+        let outcome = write_config::write_config(home, &draft, create_ops);
         return match outcome {
             Ok(write_config::ConfigOutcome::Written(path)) => {
                 let mut notes = Vec::new();
@@ -538,6 +606,15 @@ fn save_setting_unix(
             value,
         )));
     }
+    if !secure_fs::ATOMIC_SWAP_SUPPORTED {
+        return SaveOutcome::Refused(SaveRefusal::new(with_snippet(
+            "nothing was saved: this platform cannot swap the config file atomically",
+            &owner.path,
+            &preset_name,
+            key,
+            value,
+        )));
+    }
     let base_root = if owner.kind.is_home() {
         match home {
             Some(home) => home,
@@ -574,6 +651,7 @@ fn save_setting_unix(
         Err(error) => return SaveOutcome::Refused(SaveRefusal::new(error.to_string())),
     };
     let owner_path = owner.path.clone();
+    let owner_kind = owner.kind;
     let workspace_owned = workspace_root.to_path_buf();
     let home_owned = home.map(Path::to_path_buf);
     let preset_owned = preset_name.clone();
@@ -581,8 +659,17 @@ fn save_setting_unix(
     let owner_path_for_build = owner_path.clone();
     let build_new =
         move |snapshot: &secure_fs::Snapshot| -> Result<secure_fs::Build, secure_fs::Refusal> {
-            let fresh_layers = read_layers(&workspace_owned, home_owned.as_deref())
-                .map_err(|refusal| secure_fs::Refusal::plain(refusal.message))?;
+            let substitute = OwnerSubstitute {
+                kind: owner_kind,
+                path: &owner_path_for_build,
+                bytes: &snapshot.bytes,
+            };
+            let fresh_layers = read_layers_with_substitute(
+                &workspace_owned,
+                home_owned.as_deref(),
+                Some(substitute),
+            )
+            .map_err(|refusal| secure_fs::Refusal::plain(refusal.message))?;
             if let Some(offender) = fresh_layers
                 .iter()
                 .find(|layer| has_env_reference(&layer.bytes))
@@ -599,25 +686,25 @@ fn save_setting_unix(
                         owner_path_for_build.display()
                     )
                 };
-                return Err(secure_fs::Refusal::plain(with_snippet(
-                    &reason,
-                    &owner_path_for_build,
-                    &preset_owned,
-                    key,
-                    &value_owned,
-                )));
+                return Err(secure_fs::Refusal::plain(reason));
             }
-            let same_owner = find_owner(&fresh_layers, &preset_owned) == Some(owner_index)
-                && fresh_layers
-                    .get(owner_index)
-                    .is_some_and(|layer| layer.path == owner_path_for_build)
-                && fresh_layers
-                    .get(owner_index)
-                    .is_some_and(|layer| layer.bytes == snapshot.bytes);
-            if !same_owner {
+            let Some(fresh_owner_index) = fresh_layers
+                .iter()
+                .position(|layer| layer.kind == owner_kind && layer.path == owner_path_for_build)
+            else {
+                return Ok(secure_fs::Build::Changed);
+            };
+            if find_owner(&fresh_layers, &preset_owned) != Some(fresh_owner_index)
+                || fresh_layers[fresh_owner_index].kind.is_anvil()
+            {
                 return Ok(secure_fs::Build::Changed);
             }
-            if fresh_layers[owner_index].kind.is_anvil() {
+            if check_default_preset
+                && !matches!(
+                    effective_preset_name(&fresh_layers, None, false),
+                    Ok(Some(name)) if name == preset_owned
+                )
+            {
                 return Ok(secure_fs::Build::Changed);
             }
             let new_bytes = crate::onboarding::edit_config::edit_preset_setting(
@@ -627,30 +714,14 @@ fn save_setting_unix(
                 key.as_str(),
                 &value_owned,
             )
-            .map_err(|error| {
-                secure_fs::Refusal::plain(with_snippet(
-                    &format!("{error:#}"),
-                    &owner_path_for_build,
-                    &preset_owned,
-                    key,
-                    &value_owned,
-                ))
-            })?;
-            validate_next_start(&fresh_layers, owner_index, &new_bytes, &preset_owned).map_err(
-                |refusal| {
-                    let reason = format!(
+            .map_err(|error| secure_fs::Refusal::plain(format!("{error:#}")))?;
+            validate_next_start(&fresh_layers, fresh_owner_index, &new_bytes, &preset_owned)
+                .map_err(|refusal| {
+                    secure_fs::Refusal::plain(format!(
                         "the saved settings would make the next start fail: {}",
                         refusal.message
-                    );
-                    secure_fs::Refusal::plain(with_snippet(
-                        &reason,
-                        &owner_path_for_build,
-                        &preset_owned,
-                        key,
-                        &value_owned,
                     ))
-                },
-            )?;
+                })?;
             Ok(secure_fs::Build::Write(new_bytes))
         };
     let outcome = secure_fs::replace_existing_file(
@@ -658,7 +729,7 @@ fn save_setting_unix(
         c"config.toml",
         &owner_path,
         build_new,
-        &secure_fs::ReplaceOps::default(),
+        replace_ops,
     );
     match outcome {
         Ok(secure_fs::ReplaceOutcome::Replaced { tightened }) => {
@@ -687,8 +758,9 @@ fn save_setting_unix(
             )))
         }
         Err(refusal) => {
+            let wrote = refusal.wrote();
             let mut reason = refusal.to_string();
-            if refusal.wrote() {
+            if wrote {
                 reason.push_str(" (the save was not fully rolled back; see the path above)");
             }
             if let Some(retained) = refusal.retained()
@@ -696,13 +768,12 @@ fn save_setting_unix(
             {
                 reason.push_str(&format!(" (retained path: {})", retained.display()));
             }
-            SaveOutcome::Refused(SaveRefusal::new(with_snippet(
-                &reason,
-                &owner_path,
-                &preset_name,
-                key,
-                value,
-            )))
+            let message = with_snippet(&reason, &owner_path, &preset_name, key, value);
+            SaveOutcome::Refused(if wrote {
+                SaveRefusal::after_write(message)
+            } else {
+                SaveRefusal::new(message)
+            })
         }
     }
 }
@@ -808,12 +879,42 @@ pub(crate) fn save_setting(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::ffi::CStr;
+    use std::os::fd::RawFd;
     use std::os::unix::fs::DirBuilderExt;
 
     use clap::Parser;
 
     use super::*;
     use crate::cli::Cli;
+    use crate::onboarding::secure_fs;
+
+    fn make_fifo(path: &Path) {
+        let name = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+            .unwrap();
+        // SAFETY: `name` is a NUL-terminated path and mkfifo takes no other pointers.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    fn conflicting_rename(dir_fd: RawFd, _from: &CStr, to: &CStr) -> std::io::Result<()> {
+        // SAFETY: `dir_fd` is open and `to` is a valid NUL-terminated path.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                to.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY,
+                libc::c_uint::from(0o600_u16),
+            )
+        };
+        if fd >= 0 {
+            let body = b"existing by someone else";
+            // SAFETY: `fd` is open for writing and `body` is readable for its length.
+            let _ = unsafe { libc::write(fd, body.as_ptr().cast(), body.len()) };
+            // SAFETY: `fd` was just opened here and is owned once.
+            unsafe { libc::close(fd) };
+        }
+        Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+    }
 
     fn chmod_path(path: &Path, mode: libc::mode_t) {
         let name = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
@@ -1424,5 +1525,171 @@ mod tests {
         );
         let staged = crate::sensitive_data::config_staging::take();
         assert_eq!(staged.len(), 1);
+    }
+
+    #[test]
+    fn default_preset_change_before_the_lock_is_changed() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let session_ws = tempfile::tempdir().unwrap();
+        let home_body = "default_preset = \"work\"\n\n[preset.work]\nprovider = \"ollama\"\nmodel = \"old\"\n\n[preset.other]\nprovider = \"ollama\"\nmodel = \"other\"\n";
+        let home_path = write_layer_in(home.path(), ".commandagent", home_body, 0o600);
+        let config = session(session_ws.path(), "ollama", "new");
+        let hook_path = home_path.clone();
+        let before_lock = move || {
+            let text = std::fs::read_to_string(&hook_path).unwrap();
+            let changed =
+                text.replacen("default_preset = \"work\"", "default_preset = \"other\"", 1);
+            std::fs::write(&hook_path, changed).unwrap();
+        };
+        let ops = secure_fs::ReplaceOps {
+            before_lock: Some(&before_lock),
+            ..secure_fs::ReplaceOps::default()
+        };
+        let outcome = save_setting_unix_with(
+            workspace.path(),
+            Some(home.path()),
+            None,
+            false,
+            &config,
+            SettingKey::Model,
+            "new",
+            &ops,
+            &secure_fs::CreateOps::default(),
+        );
+        let message = refused_message(outcome);
+        assert!(message.contains("changed while saving"), "{message}");
+        let text = std::fs::read_to_string(&home_path).unwrap();
+        assert!(text.contains("default_preset = \"other\""), "{text}");
+        assert!(text.contains("model = \"old\""), "{text}");
+        assert!(!text.contains("model = \"new\""), "{text}");
+    }
+
+    #[test]
+    fn extends_parent_env_reference_refuses_once_with_snippet_and_keeps_staging() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let session_ws = tempfile::tempdir().unwrap();
+        let ws_body =
+            "default_preset = \"child\"\n\n[preset.child]\nextends = \"base\"\nmodel = \"old\"\n";
+        let home_body =
+            "[preset.base]\nprovider = \"ollama\"\nmodel = \"${ISSUE1366_PARENT_ENV}\"\n";
+        let ws_path = write_layer(workspace.path(), ws_body);
+        let home_path = write_layer_in(home.path(), ".commandagent", home_body, 0o600);
+        let config = session(session_ws.path(), "ollama", "new");
+        crate::sensitive_data::config_staging::begin();
+        assert!(
+            crate::sensitive_data::config_staging::register_plain(
+                "ISSUE1366_STAGED_SENTINEL_VALUE"
+            )
+            .is_ok()
+        );
+        let before_scrub =
+            crate::sensitive_data::config_staging_scrub("ISSUE1366_STAGED_SENTINEL_VALUE");
+        let message = refused_message(save_setting(
+            workspace.path(),
+            Some(home.path()),
+            None,
+            false,
+            &config,
+            SettingKey::Model,
+            "new",
+        ));
+        assert!(
+            message.contains(&home_path.display().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&ws_path.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("environment reference"), "{message}");
+        assert_eq!(
+            message.matches("To apply it manually").count(),
+            1,
+            "{message}"
+        );
+        assert_eq!(std::fs::read_to_string(&ws_path).unwrap(), ws_body);
+        assert_eq!(std::fs::read_to_string(&home_path).unwrap(), home_body);
+        assert_eq!(
+            crate::sensitive_data::config_staging_scrub("ISSUE1366_STAGED_SENTINEL_VALUE"),
+            before_scrub
+        );
+        let staged = crate::sensitive_data::config_staging::take();
+        assert_eq!(staged.len(), 1);
+    }
+
+    #[test]
+    fn a_fifo_higher_layer_refuses_without_falling_through() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let session_ws = tempfile::tempdir().unwrap();
+        let ws_dir = workspace.path().join(".commandagent");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ws_dir)
+            .unwrap();
+        let ws_path = ws_dir.join("config.toml");
+        make_fifo(&ws_path);
+        let home_body =
+            "default_preset = \"work\"\n\n[preset.work]\nprovider = \"ollama\"\nmodel = \"old\"\n";
+        let home_path = write_layer_in(home.path(), ".commandagent", home_body, 0o600);
+        let config = session(session_ws.path(), "ollama", "new");
+        let message = refused_message(save_setting(
+            workspace.path(),
+            Some(home.path()),
+            None,
+            false,
+            &config,
+            SettingKey::Model,
+            "new",
+        ));
+        assert!(
+            message.contains(&ws_path.display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("regular file"), "{message}");
+        assert_eq!(std::fs::read_to_string(&home_path).unwrap(), home_body);
+    }
+
+    #[test]
+    fn rule_two_conflict_refuses_with_fragment_and_keeps_the_existing_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let session_ws = tempfile::tempdir().unwrap();
+        let config = session(session_ws.path(), "ollama", "fresh");
+        let create_ops = secure_fs::CreateOps {
+            write: None,
+            rename: Some(conflicting_rename),
+        };
+        let outcome = save_setting_unix_with(
+            workspace.path(),
+            Some(home.path()),
+            None,
+            false,
+            &config,
+            SettingKey::Model,
+            "fresh",
+            &secure_fs::ReplaceOps::default(),
+            &create_ops,
+        );
+        let message = refused_message(outcome);
+        assert!(message.contains("already exists"), "{message}");
+        assert!(message.contains("Add this fragment manually"), "{message}");
+        assert!(
+            message.contains("default_preset = \"default\""),
+            "{message}"
+        );
+        assert!(message.contains("model = \"fresh\""), "{message}");
+        let dir = home.path().join(".commandagent");
+        let path = dir.join("config.toml");
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing by someone else");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

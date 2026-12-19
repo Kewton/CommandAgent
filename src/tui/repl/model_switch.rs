@@ -344,6 +344,14 @@ pub(crate) fn describe_current(config: &Config, command: &str, backend: &dyn Bac
     lines.join("\n")
 }
 
+fn save_refusal_line(refusal: &save_check::SaveRefusal) -> String {
+    if refusal.wrote {
+        format!("Save interrupted: {}", refusal.message)
+    } else {
+        format!("Not saved: {}", refusal.message)
+    }
+}
+
 pub(crate) fn handle_command(
     config: &mut Config,
     execution: &mut Box<dyn ChatClient>,
@@ -403,7 +411,8 @@ pub(crate) fn handle_command(
                 }
             }
             SaveOutcome::Refused(refusal) => {
-                message.push_str(&format!("\nNot saved: {}", refusal.message));
+                message.push('\n');
+                message.push_str(&save_refusal_line(&refusal));
             }
         }
     }
@@ -931,5 +940,113 @@ mod tests {
             "{display}"
         );
         assert!(backend.probe_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_provider_switch_without_save_ignores_think_and_replay_settings() {
+        let workspace = tempfile::tempdir().unwrap();
+        let backend = FakeBackend::ok();
+        let context = ReplPackContext::new(workspace.path().to_path_buf(), None);
+        let mut config = config_no_preset(
+            workspace.path(),
+            &["--provider", "ollama", "--model", "m1", "--think"],
+        );
+        assert!(config.ollama_think.is_some());
+        let (mut execution, mut planner) = clients();
+        let outcome = handle_command(
+            &mut config,
+            &mut execution,
+            &mut planner,
+            "/provider",
+            &args(&["lm-studio"]),
+            &context,
+            &backend,
+        )
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Applied(_)));
+        assert_eq!(config.provider, Provider::LmStudio);
+        assert!(config.ollama_think.is_some());
+
+        let mut compat = compat_config(workspace.path());
+        compat.field_sources.compatible_reasoning_replay =
+            crate::config::compatible_reasoning_replay::Resolved {
+                enabled: true,
+                source: "preset:replay".to_string(),
+            };
+        assert!(compat.openai_compatible.is_some());
+        let (mut execution, mut planner) = clients();
+        let outcome = handle_command(
+            &mut compat,
+            &mut execution,
+            &mut planner,
+            "/provider",
+            &args(&["ollama"]),
+            &context,
+            &backend,
+        )
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Applied(_)));
+        assert_eq!(compat.provider, Provider::Ollama);
+        assert!(compat.openai_compatible.is_none());
+    }
+
+    #[test]
+    fn rule_two_save_after_switching_from_openai_compatible_writes_the_new_provider() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let backend = FakeBackend::ok();
+        let context = ReplPackContext::new(workspace.path().to_path_buf(), None).with_save_env(
+            None,
+            false,
+            Some(home.path().to_path_buf()),
+        );
+        let mut config = compat_config(workspace.path());
+        let (mut execution, mut planner) = clients();
+        handle_command(
+            &mut config,
+            &mut execution,
+            &mut planner,
+            "/provider",
+            &args(&["ollama"]),
+            &context,
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(config.provider, Provider::Ollama);
+        assert!(config.openai_compatible.is_none());
+        let outcome = handle_command(
+            &mut config,
+            &mut execution,
+            &mut planner,
+            "/model",
+            &args(&["m2", "--save"]),
+            &context,
+            &backend,
+        )
+        .unwrap();
+        let Outcome::Applied(message) = outcome else {
+            panic!("expected applied outcome");
+        };
+        assert!(message.contains("Saved model = `m2`"), "{message}");
+        let saved =
+            std::fs::read_to_string(home.path().join(".commandagent").join("config.toml")).unwrap();
+        assert!(saved.contains("provider = \"ollama\""), "{saved}");
+        assert!(saved.contains("model = \"m2\""), "{saved}");
+        assert!(!saved.contains("lm-studio"), "{saved}");
+        assert!(!saved.contains("openai-compatible"), "{saved}");
+    }
+
+    #[test]
+    fn save_refusal_heading_separates_a_write_from_a_plain_refusal() {
+        let not_saved = save_check::SaveRefusal {
+            message: "reason".to_string(),
+            wrote: false,
+        };
+        assert_eq!(save_refusal_line(&not_saved), "Not saved: reason");
+        let interrupted = save_check::SaveRefusal {
+            message: "reason".to_string(),
+            wrote: true,
+        };
+        assert_eq!(save_refusal_line(&interrupted), "Save interrupted: reason");
     }
 }
