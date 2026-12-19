@@ -15,14 +15,14 @@
 `--validate-plan`、`--setup-interaction-probe`、`--runs`、`--ux-demo`、`--model-probe`、
 `--doctor`、`--operator-check`、`--extensions` です。
 オフライン pack アクションの `--packs`、`--pack-verify`、`--pack-pin`、生成アクションの
-`--completions` と `--generate-man`、設定アクションの `--init-config`、委譲された manifest
+`--completions` と `--generate-man`、設定アクションの `--init` と `--init-config`、委譲された manifest
 アクションの `--validate-manifest` と `--init-profile` も、help の
 `Actions (use one)` グループに表示します。相互排他の action contract を組み合わせると、Clap が
 構文解析中に拒否するものと、構文解析後の解決済み設定が拒否するものがあります。詳細は
 [排他関係と組み合わせ](#排他関係と組み合わせ)を参照してください。
 
 Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリケーション固有の
-70 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
+71 フラグには含めません。非表示の `--completion-contract-json <PATH>` は内部連携用であり、
 公開ユーザーフラグではありません。非表示の `--step-wall-clock-cap-secs <SECONDS>` は
 [構成](configuration.md#環境変数)に書かれた stage ごとの壁時計上限を設定し、preset の
 `step_wall_clock_cap_secs` と `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` も同じ値を設定します。
@@ -80,6 +80,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--completions` | `<SHELL>`: `bash`、`elvish`、`fish`、`powershell`、`zsh` | なし | 現在の Clap 定義から補完スクリプトを生成し、stdout に出力します。 | [シェル補完と man ページ](#シェル補完と-man-ページ) |
 | `--generate-man` | なし | オフ | 現在の Clap 定義から `commandagent(1)` man ページを生成し、stdout に出力します。 | [シェル補完と man ページ](#シェル補完と-man-ページ) |
 | `--init-config` | なし | オフ | 既存ファイルを上書きせず、雛形から `.commandagent/config.toml` を作成します。 | [設定雛形](#設定雛形) |
+| `--init` | なし | オフ | ローカルプロバイダを検出するか API キーを設定する対話型の初回セットアップウィザードを実行し、既存ファイルを上書きせずに設定を書きます。 | [設定雛形](#設定雛形) |
 | `--validate-manifest` | `<PATH>` | なし | 外部 profile manifest を実行せずに検証します。 | [Manifest v2](../../dev/profile-manifest.md) |
 | `--init-profile` | `<ID>` | なし | `--extension-root` 配下に draft profile manifest を初期化します。 | [Manifest v2](../../dev/profile-manifest.md) |
 | `--profile` | `<PROFILE>` | 推論後に `generic` | 組み込み profile または外部 draft ID を明示します。外部 ID には `profiles/<id>/manifest.toml` を宣言する extension root が必要です。 | [プロファイル推論](slash-commands.md#プロファイル推論) |
@@ -261,13 +262,17 @@ preset の `model` を案内します。詳細は
 ## 設定雛形
 
 `--init-config` はアクティブな workspace（現在の directory、または `--cwd`）に
-`.commandagent/config.toml` を作成します。雛形の `local` preset には provider、model、planner、
-classifier、budget、profile、表示設定が明示されています。`--preset local` で選ぶ前に値を確認してください。
-既存の config は変更しません。
+`.commandagent/config.toml` を作成します。prompt を送らずにローカルの Ollama / LM Studio
+endpoint を probe します（`--ollama-host` と `--lm-studio-host` で host を選び、`--offline`
+では loopback 以外の endpoint を見ません）。ローカルモデルが見つかると、検出した provider と
+model を持つ active な `default_preset = "default"` と `[preset.default]` を書き込むため、
+フラグなしで CommandAgent を動かせます。モデルが見つからない場合は、`default_preset` と
+`[preset.default]`（`model = "<your-model>"`）をコメントアウトして書き、コメントを外すか
+`commandagent --init` を実行するよう案内します。既存の config は変更しません。
 
 ```bash
 commandagent --init-config
-commandagent --preset local
+commandagent --init
 ```
 
 ## シェル補完と man ページ
