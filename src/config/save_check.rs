@@ -1384,4 +1384,45 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&home_path).unwrap(), home_body);
     }
+
+    #[test]
+    fn rule_two_ignores_workspace_env_references_and_leaves_staging_unchanged() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let session_ws = tempfile::tempdir().unwrap();
+        let body =
+            "[preset.default]\nprovider = \"ollama\"\nmodel = \"${ISSUE1366_UNSET_ENV_REF}\"\n";
+        let workspace_path = write_layer(workspace.path(), body);
+        let config = session(session_ws.path(), "ollama", "fresh");
+        crate::sensitive_data::config_staging::begin();
+        assert!(
+            crate::sensitive_data::config_staging::register_plain(
+                "ISSUE1366_STAGED_SENTINEL_VALUE"
+            )
+            .is_ok()
+        );
+        let before_scrub =
+            crate::sensitive_data::config_staging_scrub("ISSUE1366_STAGED_SENTINEL_VALUE");
+        assert_ne!(before_scrub, "ISSUE1366_STAGED_SENTINEL_VALUE");
+        let (saved, _) = saved_path(save_setting(
+            workspace.path(),
+            Some(home.path()),
+            None,
+            false,
+            &config,
+            SettingKey::Model,
+            "fresh",
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            "default_preset = \"default\"\n\n[preset.default]\nprovider = \"ollama\"\nmodel = \"fresh\"\n"
+        );
+        assert_eq!(std::fs::read_to_string(&workspace_path).unwrap(), body);
+        assert_eq!(
+            crate::sensitive_data::config_staging_scrub("ISSUE1366_STAGED_SENTINEL_VALUE"),
+            before_scrub
+        );
+        let staged = crate::sensitive_data::config_staging::take();
+        assert_eq!(staged.len(), 1);
+    }
 }

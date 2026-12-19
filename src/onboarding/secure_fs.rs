@@ -547,14 +547,28 @@ fn rename_noreplace(_dir_fd: RawFd, _from: &CStr, _to: &CStr) -> io::Result<()> 
 }
 
 type SwapFn = fn(RawFd, &CStr, &CStr) -> io::Result<()>;
+type UnlinkFn = fn(RawFd, &CStr, i32) -> io::Result<()>;
+type ScanFn = fn(RawFd, &Path, &[u8]) -> Result<Option<PathBuf>, Refusal>;
 
 #[derive(Default)]
 pub(crate) struct ReplaceOps<'a> {
     pub(crate) write: Option<WriteFn>,
     pub(crate) swap: Option<SwapFn>,
+    pub(crate) unlink: Option<UnlinkFn>,
+    pub(crate) scan: Option<ScanFn>,
     pub(crate) before_lock: Option<&'a dyn Fn()>,
     pub(crate) before_verify: Option<&'a dyn Fn()>,
+    pub(crate) before_retire: Option<&'a dyn Fn()>,
     pub(crate) before_second_swap: Option<&'a dyn Fn()>,
+}
+
+fn unlink_name(dir_fd: RawFd, name: &CStr, flags: i32) -> io::Result<()> {
+    // SAFETY: `dir_fd` is open and `name` is a valid NUL-terminated path.
+    if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -897,6 +911,7 @@ fn retire_temp_with_new_bytes(
     temp_dev: libc::dev_t,
     temp_ino: libc::ino_t,
     new_bytes: &[u8],
+    ops: &ReplaceOps<'_>,
 ) -> Result<ReplaceOutcome, Refusal> {
     match verify_regular(
         dir_fd,
@@ -917,8 +932,8 @@ fn retire_temp_with_new_bytes(
             ));
         }
     }
-    // SAFETY: `dir_fd` is open and `temp_name` is a valid NUL-terminated path.
-    if unsafe { libc::unlinkat(dir_fd, temp_name.as_ptr(), 0) } != 0 {
+    let unlink = ops.unlink.unwrap_or(unlink_name);
+    if unlink(dir_fd, temp_name, 0).is_err() {
         return Err(Refusal::after_write(
             format!(
                 "config.toml was restored to the previous file; could not remove {}",
@@ -1011,7 +1026,9 @@ fn revert_swap(
             Some(temp_path.to_path_buf()),
         ));
     }
-    retire_temp_with_new_bytes(dir_fd, temp_name, temp_path, temp_dev, temp_ino, new_bytes)
+    retire_temp_with_new_bytes(
+        dir_fd, temp_name, temp_path, temp_dev, temp_ino, new_bytes, ops,
+    )
 }
 
 /// Replace an existing regular file atomically, keeping every failure mode from
@@ -1035,7 +1052,8 @@ where
         .to_str()
         .map_err(|_| Refusal::for_name(path, "name is not valid text"))?;
     let prefix = temp_prefix(final_text);
-    if let Some(leftover) = scan_temp_leftovers(dir_fd, dir_path, &prefix)? {
+    let scan = ops.scan.unwrap_or(scan_temp_leftovers);
+    if let Some(leftover) = scan(dir_fd, dir_path, &prefix)? {
         return Err(Refusal::new(
             dir_path,
             &format!("a previous save left a file behind: {}", leftover.display()),
@@ -1157,6 +1175,9 @@ where
             return Ok(outcome);
         }
     }
+    if let Some(hook) = ops.before_retire {
+        hook();
+    }
     let recheck = stat_at(dir_fd, &temp_name, &temp_path).ok().flatten();
     let final_recheck = stat_at(dir_fd, name, path).ok().flatten();
     let temp_still_snapshot = recheck.is_some_and(|stat| {
@@ -1185,8 +1206,8 @@ where
             Some(temp_path.to_path_buf()),
         ));
     }
-    // SAFETY: `dir_fd` is open and `temp_name` is a valid NUL-terminated path.
-    if unsafe { libc::unlinkat(dir_fd, temp_name.as_ptr(), 0) } != 0 {
+    let unlink = ops.unlink.unwrap_or(unlink_name);
+    if unlink(dir_fd, &temp_name, 0).is_err() {
         return Err(Refusal::after_write(
             format!(
                 "config.toml has the new content; the previous file remains at {}",
@@ -1801,5 +1822,151 @@ mod replace_tests {
         assert!(content.contains("+two"), "{content}");
         assert_eq!(content.matches('+').count(), 2, "{content}");
         assert!(fixture.left_temps().is_empty());
+    }
+
+    fn temp_path_in(dir_path: &Path) -> PathBuf {
+        std::fs::read_dir(dir_path)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".config.toml.tmp-"))
+            })
+            .expect("a temporary file was created")
+    }
+
+    #[test]
+    fn a_recheck_mismatch_before_retiring_keeps_the_previous_file_and_refuses() {
+        let fixture = Fixture::new("old");
+        let dir_path = fixture.dir_path.clone();
+        let hard = fixture.temp.path().join("hard-retire");
+        let before_retire = move || {
+            let temp = temp_path_in(&dir_path);
+            std::fs::hard_link(temp, &hard).unwrap();
+        };
+        let ops = ReplaceOps {
+            before_retire: Some(&before_retire),
+            ..ReplaceOps::default()
+        };
+        let error = fixture.replace(b"new", &ops).unwrap_err();
+        assert!(error.wrote(), "{error}");
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), b"new");
+        let retained = error.retained().expect("retained temp path");
+        let temps = fixture.left_temps();
+        assert_eq!(temps, vec![retained.to_path_buf()]);
+        assert_eq!(std::fs::read(retained).unwrap(), b"old");
+        assert!(
+            error.to_string().contains(&retained.display().to_string()),
+            "{error}"
+        );
+    }
+
+    fn fail_unlink(_dir_fd: RawFd, _name: &CStr, _flags: i32) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    #[test]
+    fn a_step5_unlink_failure_keeps_the_previous_file_and_refuses() {
+        let fixture = Fixture::new("old");
+        let ops = ReplaceOps {
+            unlink: Some(fail_unlink),
+            ..ReplaceOps::default()
+        };
+        let error = fixture.replace(b"new", &ops).unwrap_err();
+        assert!(error.wrote(), "{error}");
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), b"new");
+        let retained = error.retained().expect("retained temp path");
+        let temps = fixture.left_temps();
+        assert_eq!(temps, vec![retained.to_path_buf()]);
+        assert_eq!(std::fs::read(retained).unwrap(), b"old");
+        assert!(
+            error.to_string().contains(&retained.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_step6_unlink_failure_keeps_the_temporary_file_and_refuses() {
+        let fixture = Fixture::new("old");
+        let dir_path = fixture.dir_path.clone();
+        let hard = fixture.temp.path().join("hard-step6-unlink");
+        let before_verify = move || {
+            let temp = temp_path_in(&dir_path);
+            std::fs::hard_link(temp, &hard).unwrap();
+        };
+        let ops = ReplaceOps {
+            unlink: Some(fail_unlink),
+            before_verify: Some(&before_verify),
+            ..ReplaceOps::default()
+        };
+        let error = fixture.replace(b"new", &ops).unwrap_err();
+        assert!(error.wrote(), "{error}");
+        assert_eq!(std::fs::read(&fixture.path).unwrap(), b"old");
+        let retained = error.retained().expect("retained temp path");
+        let temps = fixture.left_temps();
+        assert_eq!(temps, vec![retained.to_path_buf()]);
+        assert_eq!(std::fs::read(retained).unwrap(), b"new");
+        assert!(
+            error.to_string().contains(&retained.display().to_string()),
+            "{error}"
+        );
+    }
+
+    fn scan_fail_openat(
+        _dir_fd: RawFd,
+        dir_path: &Path,
+        _prefix: &[u8],
+    ) -> Result<Option<PathBuf>, Refusal> {
+        Err(Refusal::new(
+            dir_path,
+            "could not scan the directory (openat failed)",
+        ))
+    }
+
+    fn scan_fail_fdopendir(
+        _dir_fd: RawFd,
+        dir_path: &Path,
+        _prefix: &[u8],
+    ) -> Result<Option<PathBuf>, Refusal> {
+        Err(Refusal::new(
+            dir_path,
+            "could not scan the directory (fdopendir failed)",
+        ))
+    }
+
+    fn scan_fail_readdir(
+        _dir_fd: RawFd,
+        dir_path: &Path,
+        _prefix: &[u8],
+    ) -> Result<Option<PathBuf>, Refusal> {
+        Err(Refusal::new(
+            dir_path,
+            "could not scan the directory (readdir failed)",
+        ))
+    }
+
+    #[test]
+    fn a_leftover_scan_failure_refuses_without_writing() {
+        let scans: [(&str, ScanFn); 3] = [
+            ("openat", scan_fail_openat),
+            ("fdopendir", scan_fail_fdopendir),
+            ("readdir", scan_fail_readdir),
+        ];
+        for (name, scan) in scans {
+            let fixture = Fixture::new("old");
+            let ops = ReplaceOps {
+                scan: Some(scan),
+                ..ReplaceOps::default()
+            };
+            let error = fixture.replace(b"new", &ops).unwrap_err();
+            assert!(!error.wrote(), "{name}: {error}");
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), b"old");
+            assert!(
+                error.to_string().contains(&format!("{name} failed")),
+                "{name}: {error}"
+            );
+        }
     }
 }
