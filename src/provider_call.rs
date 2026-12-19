@@ -1024,7 +1024,9 @@ where
                     reasoning,
                 } = *worker_result;
                 let result = enforce_response_limit(result, max_response_bytes);
-                let result = apply_default_model_guidance(config, scope, &model, overrides, result);
+                let result = apply_default_model_guidance_with_detection(
+                    config, scope, &model, overrides, result,
+                );
                 let response = response.filter(|_| result.is_ok());
                 // Only a reply that survived both the limit and its own parse
                 // keeps the reasoning of this call; a failed or cut turn lends
@@ -1421,15 +1423,62 @@ fn apply_default_model_guidance(
     overrides: Option<ProviderCallOverrides>,
     result: anyhow::Result<AssistantReply>,
 ) -> anyhow::Result<AssistantReply> {
+    apply_default_model_guidance_with_models(config, scope, model, overrides, result, None)
+}
+
+fn apply_default_model_guidance_with_models(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+    result: anyhow::Result<AssistantReply>,
+    models: Option<&[String]>,
+) -> anyhow::Result<AssistantReply> {
     match result {
         Ok(reply) => Ok(reply),
         Err(error) => {
             if model_uses_builtin_default(config, scope, model, overrides) {
-                Err(default_model::rewrite_ollama_model_not_found(error, model))
+                match models {
+                    Some(models) => Err(default_model::rewrite_ollama_model_not_found_with_models(
+                        error,
+                        model,
+                        Some(models),
+                    )),
+                    None => Err(default_model::rewrite_ollama_model_not_found(error, model)),
+                }
             } else {
                 Err(error)
             }
         }
+    }
+}
+
+fn apply_default_model_guidance_with_detection(
+    config: &Config,
+    scope: ProviderCallScope,
+    model: &str,
+    overrides: Option<ProviderCallOverrides>,
+    result: anyhow::Result<AssistantReply>,
+) -> anyhow::Result<AssistantReply> {
+    let error = match result {
+        Ok(reply) => return Ok(reply),
+        Err(error) => error,
+    };
+    if !model_uses_builtin_default(config, scope, model, overrides)
+        || !default_model::is_ollama_model_not_found(&error, model)
+    {
+        return Err(error);
+    }
+    match default_model::detect_ollama_models(&config.ollama_host, config.offline) {
+        Some(models) => apply_default_model_guidance_with_models(
+            config,
+            scope,
+            model,
+            overrides,
+            Err(error),
+            Some(&models),
+        ),
+        None => apply_default_model_guidance(config, scope, model, overrides, Err(error)),
     }
 }
 
