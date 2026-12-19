@@ -56,6 +56,7 @@ pub(crate) struct CreateOps {
 pub(crate) enum CreateOutcome {
     Created,
     AlreadyExists,
+    Unsupported,
 }
 
 fn cstring_path(path: &Path) -> Result<CString, Refusal> {
@@ -316,31 +317,47 @@ impl Drop for TempGuard {
     }
 }
 
+fn fsync_retry(fd: RawFd) -> io::Result<()> {
+    loop {
+        // SAFETY: `fd` is an open descriptor and takes no pointer.
+        if unsafe { libc::fsync(fd) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
+    }
+}
+
 fn default_write(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
     let mut written = 0;
     while written < bytes.len() {
         let pending = &bytes[written..];
         // SAFETY: `pending` is readable for this many bytes and `fd` is open for writing.
         let answer = unsafe { libc::write(fd, pending.as_ptr().cast(), pending.len()) };
-        match usize::try_from(answer) {
-            Ok(count) if count > 0 => written += count,
-            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
-            _ => return Err(io::Error::last_os_error()),
+        if answer > 0 {
+            written += answer as usize;
+            continue;
         }
+        if answer == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write returned zero bytes",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
     }
-    // SAFETY: `fd` is open and takes no pointer.
-    if unsafe { libc::fsync(fd) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    fsync_retry(fd)
 }
 
 fn sync_directory(dir_fd: RawFd) -> io::Result<()> {
-    // SAFETY: `dir_fd` is an open descriptor and takes no pointer.
-    if unsafe { libc::fsync(dir_fd) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    fsync_retry(dir_fd)
 }
 
 /// Create a brand-new file with mode 0600 without replacing an existing name.
@@ -363,7 +380,7 @@ pub(crate) fn create_new_file(
             dir_fd,
             temp_name.as_ptr(),
             libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_WRONLY,
-            0o600,
+            libc::c_uint::from(0o600_u16),
         )
     };
     if fd < 0 {
@@ -408,10 +425,7 @@ pub(crate) fn create_new_file(
         }
         Err(_) => {
             drop(guard);
-            Err(Refusal::for_name(
-                path,
-                "could not create the file atomically",
-            ))
+            Ok(CreateOutcome::Unsupported)
         }
     }
 }

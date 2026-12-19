@@ -92,11 +92,7 @@ pub(crate) enum ConfigTargetState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigOutcome {
     Written(PathBuf),
-    Existing {
-        path: PathBuf,
-        fragment: String,
-    },
-    #[allow(dead_code, reason = "constructed only by the non-unix writer")]
+    Existing { path: PathBuf, fragment: String },
     Unsupported(PathBuf),
 }
 
@@ -232,6 +228,7 @@ pub(crate) fn write_config(
                 })?;
             existing_outcome(&existing, &path, draft)
         }
+        super::secure_fs::CreateOutcome::Unsupported => Ok(ConfigOutcome::Unsupported(path)),
     }
 }
 

@@ -209,7 +209,6 @@ pub(crate) fn validate_credential_value<'a>(
 pub(crate) enum CredentialsOutcome {
     Written(PathBuf),
     Existing(PathBuf),
-    #[allow(dead_code, reason = "constructed only by the non-unix writer")]
     Unsupported(PathBuf),
 }
 
@@ -277,6 +276,7 @@ pub(crate) fn write_credentials(
                 ))
             }
         }
+        super::secure_fs::CreateOutcome::Unsupported => Ok(CredentialsOutcome::Unsupported(path)),
     }
 }
 

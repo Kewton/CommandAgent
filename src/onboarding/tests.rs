@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ use clap::Parser;
 use reqwest::Url;
 
 use super::detect::{self, Detection, EnvLookup, ProbeEndpoints, ProbedModel};
-use super::term::{self, HiddenOutcome, PollResult, TerminalOps};
+use super::term::{self, HiddenOutcome, PollResult, ReadResult, TerminalOps};
 use super::write_config::{self, ConfigOutcome, ConfigTargetState, PresetDraft, PresetProvider};
 use super::write_credentials::{self, CredentialsOutcome, SecretInput, ValueRefusal};
 use super::*;
@@ -46,11 +47,23 @@ fn private_dir(base: &Path) -> PathBuf {
     dir
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) {
+fn write_file_with_mode(path: &Path, bytes: &[u8], mode: u32) {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true).mode(0o600);
-    let mut file = options.open(path).expect("open private file");
-    file.write_all(bytes).expect("write private file");
+    options.write(true).create(true).truncate(true).mode(mode);
+    let mut file = options.open(path).expect("open file");
+    file.write_all(bytes).expect("write file");
+    // SAFETY: `file` is open and the mode fits `mode_t` on this platform.
+    let result = unsafe {
+        libc::fchmod(
+            file.as_raw_fd(),
+            libc::mode_t::try_from(mode).expect("mode fits mode_t"),
+        )
+    };
+    assert_eq!(result, 0, "fchmod failed");
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) {
+    write_file_with_mode(path, bytes, 0o600);
 }
 
 fn list_tree(root: &Path) -> Vec<PathBuf> {
@@ -77,6 +90,15 @@ fn file_contains(path: &Path, needle: &str) -> bool {
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).contains(needle))
         .unwrap_or(false)
+}
+
+fn assert_no_temp_files(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!name.contains(".tmp-"), "temporary file remained: {name}");
+        }
+    }
 }
 
 fn metadata_snapshot(path: &Path) -> (u64, i64, i64, Vec<u8>) {
@@ -578,6 +600,14 @@ fn conflicting_rename(
     Err(std::io::Error::from_raw_os_error(libc::EEXIST))
 }
 
+fn eopnotsupp_rename(
+    _dir_fd: RawFd,
+    _from: &std::ffi::CStr,
+    _to: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+}
+
 // ------------------------------------------------------------ value validation
 
 #[test]
@@ -812,6 +842,74 @@ fn rename_existing_conflict_does_not_overwrite() {
         std::fs::read(home2.path().join(".commandagent/credentials.env")).expect("final file"),
         b"existing by someone else"
     );
+}
+
+#[test]
+fn unsupported_rename_leaves_no_files_and_reports_unsupported() {
+    let ops = super::secure_fs::CreateOps {
+        write: None,
+        rename: Some(eopnotsupp_rename),
+    };
+    let home = tempfile::tempdir().expect("home");
+    let outcome = write_config::write_config(home.path(), &dummy_draft(), &ops)
+        .expect("unsupported rename outcome");
+    assert!(matches!(outcome, ConfigOutcome::Unsupported(_)));
+    assert!(!home.path().join(".commandagent/config.toml").exists());
+    assert_no_temp_files(&home.path().join(".commandagent"));
+
+    let home2 = tempfile::tempdir().expect("home2");
+    let outcome = write_credentials::write_credentials(
+        home2.path(),
+        "OPENAI_API_KEY",
+        &secret_from(SYNTHETIC_KEY),
+        &ops,
+    )
+    .expect("unsupported rename outcome");
+    assert!(matches!(outcome, CredentialsOutcome::Unsupported(_)));
+    assert!(!home2.path().join(".commandagent/credentials.env").exists());
+    assert_no_temp_files(&home2.path().join(".commandagent"));
+}
+
+#[test]
+fn wizard_prints_manual_steps_when_atomic_rename_is_unsupported() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    let mut config = WizardConfig::new(home.path(), workspace.path(), &env);
+    config.create_ops = super::secure_fs::CreateOps {
+        write: None,
+        rename: Some(eopnotsupp_rename),
+    };
+    let mut terminal = ScriptedTerminal::tty()
+        .with_lines(&["1", ""])
+        .with_secrets(&[SecretRead::Value(secret_from(SYNTHETIC_KEY))]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    )
+    .expect("unsupported rename wizard");
+    assert!(exit);
+    let combined = terminal.combined();
+    assert!(
+        combined.contains("export OPENAI_API_KEY=<your key>"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("add this fragment manually"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("default_preset = \"default\""),
+        "{combined}"
+    );
+    assert!(!home.path().join(".commandagent/config.toml").exists());
+    assert!(!home.path().join(".commandagent/credentials.env").exists());
+    assert_no_temp_files(&home.path().join(".commandagent"));
 }
 
 #[test]
@@ -2078,48 +2176,203 @@ fn wizard_stops_on_existing_credentials_symlink_dir_or_fifo_without_editor() {
     write_private_file(&target, b"target contents stay");
     let before = metadata_snapshot(&target);
     symlink(&target, dir.join("credentials.env")).expect("symlink");
-    let config = WizardConfig::new(home.path(), workspace.path(), &env);
+    let state = crate::config::credentials_store::load_from_home(home.path());
+    assert!(matches!(
+        state,
+        crate::config::credentials_store::StoreState::Refused(_)
+    ));
+    assert_credentials_file_stops(
+        &cli,
+        &provider_options,
+        &env,
+        home.path(),
+        workspace.path(),
+        state,
+        "symlink",
+    );
+    assert_eq!(metadata_snapshot(&target), before);
+
+    for kind in ["dir", "fifo", "mode0644", "nlink2", "commandagent_symlink"] {
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        if kind == "commandagent_symlink" {
+            let real = tempfile::tempdir().expect("real");
+            symlink(real.path(), home.path().join(".commandagent")).expect("dir symlink");
+            let state = crate::config::credentials_store::load_from_home(home.path());
+            assert!(
+                matches!(
+                    state,
+                    crate::config::credentials_store::StoreState::Ignored(_)
+                        | crate::config::credentials_store::StoreState::Refused(_)
+                ),
+                "{kind}: {state:?}"
+            );
+            assert_credentials_file_stops(
+                &cli,
+                &provider_options,
+                &env,
+                home.path(),
+                workspace.path(),
+                state,
+                kind,
+            );
+            assert!(!real.path().join("config.toml").exists());
+            continue;
+        }
+        let dir = private_dir(home.path());
+        let credentials = dir.join("credentials.env");
+        match kind {
+            "dir" => std::fs::create_dir(&credentials).expect("dir"),
+            "fifo" => make_fifo(&credentials),
+            "mode0644" => write_file_with_mode(
+                &credentials,
+                b"OPENAI_API_KEY=synthetic-mode-value-0000\n",
+                0o644,
+            ),
+            "nlink2" => {
+                write_private_file(&credentials, b"OPENAI_API_KEY=synthetic-link-value-0000\n");
+                std::fs::hard_link(&credentials, dir.join("credentials.second"))
+                    .expect("hard link");
+            }
+            _ => unreachable!(),
+        }
+        let state = crate::config::credentials_store::load_from_home(home.path());
+        assert!(
+            matches!(
+                state,
+                crate::config::credentials_store::StoreState::Refused(_)
+            ),
+            "{kind}: {state:?}"
+        );
+        assert_credentials_file_stops(
+            &cli,
+            &provider_options,
+            &env,
+            home.path(),
+            workspace.path(),
+            state,
+            kind,
+        );
+    }
+}
+
+fn assert_credentials_file_stops(
+    cli: &Cli,
+    provider_options: &ProviderCliOptions,
+    env: &MapEnv,
+    home: &Path,
+    workspace: &Path,
+    state: crate::config::credentials_store::StoreState,
+    label: &str,
+) {
+    let mut config = WizardConfig::new(home, workspace, env);
+    config.store = state;
     let mut terminal = ScriptedTerminal::tty().with_lines(&["1", ""]);
     let probe_calls = AtomicUsize::new(0);
-    let err = run_explicit_ctx(
+    let started = Instant::now();
+    let err = match run_explicit_ctx(&config, &mut terminal, cli, provider_options, &probe_calls) {
+        Ok(_) => panic!("{label}: expected an error"),
+        Err(err) => err,
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{label}: blocked"
+    );
+    assert_eq!(crate::cli_error_exit_code(&err), 1, "{label}");
+    let combined = terminal.combined();
+    assert!(!combined.contains("$EDITOR"), "{label}: {combined}");
+    assert!(!combined.contains("Saved"), "{label}: {combined}");
+    assert!(
+        !home.join(".commandagent/config.toml").exists(),
+        "{label}: config.toml must not be created"
+    );
+}
+
+#[test]
+fn existing_credentials_with_refused_snapshot_shows_export_without_editor() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let dir = private_dir(home.path());
+    let credentials = dir.join("credentials.env");
+    let huge = vec![b'A'; 1024 * 1024 + 64];
+    write_private_file(&credentials, &huge);
+    let state = crate::config::credentials_store::load_from_home(home.path());
+    assert!(matches!(
+        state,
+        crate::config::credentials_store::StoreState::Refused(_)
+    ));
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    let mut config = WizardConfig::new(home.path(), workspace.path(), &env);
+    config.store = state;
+    let mut terminal = ScriptedTerminal::tty().with_lines(&["1", ""]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
         &config,
         &mut terminal,
         &cli,
         &provider_options,
         &probe_calls,
     )
-    .expect_err("credentials symlink must stop with an error");
+    .expect("valid oversized credentials file");
+    assert!(exit);
+    let combined = terminal.combined();
+    assert!(
+        combined.contains("export OPENAI_API_KEY=<your key>"),
+        "{combined}"
+    );
+    assert!(!combined.contains("$EDITOR"), "{combined}");
+    assert!(
+        terminal
+            .prompts
+            .iter()
+            .all(|prompt| !prompt.contains("Enter a key")),
+        "{combined}"
+    );
+    assert_eq!(
+        std::fs::metadata(&credentials).expect("metadata").len(),
+        huge.len() as u64
+    );
+    assert!(home.path().join(".commandagent/config.toml").exists());
+}
+
+#[test]
+fn post_start_loaded_snapshot_still_rechecks_the_credentials_file() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let dir = private_dir(home.path());
+    let credentials = dir.join("credentials.env");
+    write_private_file(&credentials, b"OPENAI_API_KEY=\n");
+    let state = crate::config::credentials_store::load_from_home(home.path());
+    assert!(matches!(
+        state,
+        crate::config::credentials_store::StoreState::Loaded(_)
+    ));
+    std::fs::remove_file(&credentials).expect("remove");
+    let target = home.path().join("swapped-target");
+    write_private_file(&target, b"swapped target stays");
+    let before = metadata_snapshot(&target);
+    symlink(&target, &credentials).expect("swap to symlink");
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    let mut config = WizardConfig::new(home.path(), workspace.path(), &env);
+    config.store = state;
+    let mut terminal = ScriptedTerminal::tty().with_lines(&["1", ""]);
+    let probe_calls = AtomicUsize::new(0);
+    let err = match run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    ) {
+        Ok(_) => panic!("post-start symlink swap must error"),
+        Err(err) => err,
+    };
     assert_eq!(crate::cli_error_exit_code(&err), 1);
     assert!(!terminal.combined().contains("$EDITOR"));
-    assert!(!terminal.combined().contains("Saved"));
+    assert!(!home.path().join(".commandagent/config.toml").exists());
     assert_eq!(metadata_snapshot(&target), before);
-
-    for kind in ["dir", "fifo"] {
-        let home = tempfile::tempdir().expect("home");
-        let workspace = tempfile::tempdir().expect("workspace");
-        let dir = private_dir(home.path());
-        if kind == "dir" {
-            std::fs::create_dir(dir.join("credentials.env")).expect("dir");
-        } else {
-            make_fifo(&dir.join("credentials.env"));
-        }
-        let config = WizardConfig::new(home.path(), workspace.path(), &env);
-        let mut terminal = ScriptedTerminal::tty().with_lines(&["1", ""]);
-        let probe_calls = AtomicUsize::new(0);
-        let started = Instant::now();
-        let err = run_explicit_ctx(
-            &config,
-            &mut terminal,
-            &cli,
-            &provider_options,
-            &probe_calls,
-        )
-        .expect_err("existing non-regular credentials must stop");
-        assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(crate::cli_error_exit_code(&err), 1);
-        assert!(!terminal.combined().contains("$EDITOR"));
-        assert!(!home.path().join(".commandagent/config.toml").exists());
-    }
 }
 
 #[test]
@@ -2222,6 +2475,11 @@ fn offline_wizard_omits_remote_guidance_and_remote_choices() {
     assert!(exit);
     let combined = terminal.combined();
     assert!(combined.contains("commandagent --ux-demo"), "{combined}");
+    assert_eq!(
+        combined.matches("No local provider was detected.").count(),
+        1,
+        "{combined}"
+    );
     assert!(!combined.contains("OPENAI_API_KEY"), "{combined}");
     assert!(!combined.contains("GEMINI_API_KEY"), "{combined}");
     assert!(!combined.contains("OpenAI"), "{combined}");
@@ -2297,9 +2555,10 @@ struct FakeOps {
     set_ok: bool,
     register_ok: bool,
     bytes: VecDeque<u8>,
-    force_stdin_zero: bool,
+    stdin_results: VecDeque<ReadResult>,
+    stdin_nval: bool,
     signals: VecDeque<usize>,
-    signal_reads: VecDeque<isize>,
+    signal_results: VecDeque<ReadResult>,
     signal_read_fds: Vec<(RawFd, usize)>,
     next_pipe: usize,
     registered: Vec<(i32, u64)>,
@@ -2319,9 +2578,10 @@ impl FakeOps {
             set_ok: true,
             register_ok: true,
             bytes: bytes.iter().copied().collect(),
-            force_stdin_zero: false,
+            stdin_results: VecDeque::new(),
+            stdin_nval: false,
             signals: VecDeque::new(),
-            signal_reads: VecDeque::new(),
+            signal_results: VecDeque::new(),
             signal_read_fds: Vec::new(),
             next_pipe: 0,
             registered: Vec::new(),
@@ -2333,9 +2593,9 @@ impl FakeOps {
         }
     }
 
-    fn signal(mut self, index: usize, read_result: isize) -> Self {
+    fn signal(mut self, index: usize, read_result: ReadResult) -> Self {
         self.signals.push_back(index);
-        self.signal_reads.push_back(read_result);
+        self.signal_results.push_back(read_result);
         self
     }
 }
@@ -2390,6 +2650,12 @@ impl TerminalOps for FakeOps {
         for fd in fds.iter_mut() {
             fd.revents = 0;
         }
+        if self.stdin_nval {
+            if let Some(slot) = fds.get_mut(0) {
+                slot.revents = libc::POLLNVAL;
+            }
+            return PollResult::Ready(1);
+        }
         if timeout_ms < 0 {
             if let Some(index) = self.signals.pop_front() {
                 if let Some(slot) = fds.get_mut(index + 1) {
@@ -2397,7 +2663,7 @@ impl TerminalOps for FakeOps {
                 }
                 return PollResult::Ready(1);
             }
-            if !self.bytes.is_empty() || self.force_stdin_zero {
+            if !self.bytes.is_empty() || !self.stdin_results.is_empty() {
                 if let Some(slot) = fds.get_mut(0) {
                     slot.revents = libc::POLLIN;
                 }
@@ -2405,7 +2671,7 @@ impl TerminalOps for FakeOps {
             }
             return PollResult::Ready(0);
         }
-        if !self.bytes.is_empty() {
+        if !self.bytes.is_empty() || !self.stdin_results.is_empty() {
             if let Some(slot) = fds.get_mut(0) {
                 slot.revents = libc::POLLIN;
             }
@@ -2415,29 +2681,29 @@ impl TerminalOps for FakeOps {
         }
     }
 
-    fn read(&mut self, fd: RawFd, buffer: &mut [u8]) -> isize {
+    fn read(&mut self, fd: RawFd, buffer: &mut [u8]) -> ReadResult {
         if fd == self.stdin_fd {
-            if self.force_stdin_zero && self.bytes.is_empty() {
-                return 0;
+            if let Some(result) = self.stdin_results.pop_front() {
+                return result;
             }
             let Some(byte) = self.bytes.pop_front() else {
-                return 0;
+                return ReadResult::Eof;
             };
             buffer[0] = byte;
-            return 1;
+            return ReadResult::Bytes(1);
         }
         if self
             .signal_read_fds
             .iter()
             .any(|(candidate, _)| *candidate == fd)
         {
-            let count = self.signal_reads.pop_front().unwrap_or(0);
-            if count > 0 {
+            let result = self.signal_results.pop_front().unwrap_or(ReadResult::Eof);
+            if let ReadResult::Bytes(_) = result {
                 buffer[0] = b'X';
             }
-            return count;
+            return result;
         }
-        0
+        ReadResult::Failed
     }
 
     fn write_prompt(&mut self, prompt: &str) {
@@ -2492,7 +2758,7 @@ fn term_ctrl_c_and_ctrl_d_cancel_with_exit_130_and_restore_termios() {
 #[test]
 fn term_self_pipe_signals_return_their_distinct_exit_codes() {
     for (index, code) in [(0_usize, 130_i32), (1, 143), (2, 129)] {
-        let mut ops = FakeOps::new(&[]).signal(index, 1);
+        let mut ops = FakeOps::new(&[]).signal(index, ReadResult::Bytes(1));
         let err = term::read_hidden_line(&mut ops, 0, "prompt: ")
             .err()
             .expect("signal cancels");
@@ -2506,17 +2772,58 @@ fn term_self_pipe_signals_return_their_distinct_exit_codes() {
 #[test]
 fn term_eof_on_stdin_or_signal_pipe_is_cancel_130() {
     let mut stdin_ops = FakeOps::new(&[]);
-    stdin_ops.force_stdin_zero = true;
+    stdin_ops.stdin_results.push_back(ReadResult::Eof);
     let err = term::read_hidden_line(&mut stdin_ops, 0, "prompt: ")
         .err()
         .expect("stdin EOF cancels");
     assert_eq!(err.code, 130);
 
-    let mut signal_ops = FakeOps::new(&[]).signal(1, 0);
+    let mut signal_ops = FakeOps::new(&[]).signal(1, ReadResult::Eof);
     let err = term::read_hidden_line(&mut signal_ops, 0, "prompt: ")
         .err()
         .expect("signal pipe EOF cancels");
     assert_eq!(err.code, 130);
+}
+
+fn assert_termios_restored(ops: &FakeOps) {
+    assert_eq!(ops.set_calls.len(), 2, "raw set and restore");
+    assert_eq!(ops.set_calls[1], ops.orig.c_lflag);
+    assert_eq!(ops.unregistered.len(), 3);
+}
+
+#[test]
+fn term_read_failure_and_poll_nval_cancel_and_restore_termios() {
+    let mut failed = FakeOps::new(&[]);
+    failed.stdin_results.push_back(ReadResult::Failed);
+    let err = term::read_hidden_line(&mut failed, 0, "prompt: ")
+        .err()
+        .expect("failed read cancels");
+    assert_eq!(err.code, 130);
+    assert_termios_restored(&failed);
+
+    let mut nval = FakeOps::new(&[]);
+    nval.stdin_nval = true;
+    let err = term::read_hidden_line(&mut nval, 0, "prompt: ")
+        .err()
+        .expect("POLLNVAL cancels");
+    assert_eq!(err.code, 130);
+    assert_termios_restored(&nval);
+
+    let mut signal_failed = FakeOps::new(&[]).signal(1, ReadResult::Failed);
+    let err = term::read_hidden_line(&mut signal_failed, 0, "prompt: ")
+        .err()
+        .expect("signal read failure cancels");
+    assert_eq!(err.code, 130);
+    assert_termios_restored(&signal_failed);
+}
+
+#[test]
+fn term_read_retry_continues_to_the_line() {
+    let mut ops = FakeOps::new(b"ok\n");
+    ops.stdin_results.push_back(ReadResult::Retry);
+    let line = expect_line(term::read_hidden_line(&mut ops, 0, "prompt: "));
+    assert_eq!(line, "ok");
+    assert_termios_restored(&ops);
 }
 
 #[test]
@@ -2750,4 +3057,164 @@ fn configured_store_key_continues_and_empty_store_key_stays_unset() {
             .all(|prompt| !prompt.contains("Enter a key"))
     );
     assert!(home2.path().join(".commandagent/config.toml").exists());
+}
+
+#[test]
+fn existing_template_config_still_runs_remote_key_flow() {
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let dir = private_dir(workspace.path());
+    let config_path = dir.join("config.toml");
+    let template = b"# default_preset = \"default\"\n# [preset.default]\n# provider = \"ollama\"\n# model = \"qwen3:latest\"\n";
+    write_private_file(&config_path, template);
+    let before = metadata_snapshot(&config_path);
+    let config = WizardConfig::new(home.path(), workspace.path(), &env);
+    let mut terminal = ScriptedTerminal::tty()
+        .with_lines(&["1", ""])
+        .with_secrets(&[SecretRead::Value(secret_from(SYNTHETIC_KEY))]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    )
+    .expect("template config save key");
+    assert!(exit);
+    let credentials_path = home.path().join(".commandagent/credentials.env");
+    assert_eq!(
+        std::fs::read_to_string(&credentials_path).expect("credentials"),
+        format!("OPENAI_API_KEY={SYNTHETIC_KEY}\n")
+    );
+    assert!(terminal.combined().contains("Saved OPENAI_API_KEY"));
+    assert!(terminal.combined().contains("already exists"));
+    assert!(!terminal.combined().contains(SYNTHETIC_KEY));
+    assert_eq!(metadata_snapshot(&config_path), before);
+    assert_no_temp_files(&dir);
+
+    let home2 = tempfile::tempdir().expect("home2");
+    let workspace2 = tempfile::tempdir().expect("workspace2");
+    let dir2 = private_dir(workspace2.path());
+    let config_path2 = dir2.join("config.toml");
+    write_private_file(
+        &config_path2,
+        crate::cli_config_template::TEMPLATE.as_bytes(),
+    );
+    let before2 = metadata_snapshot(&config_path2);
+    let config = WizardConfig::new(home2.path(), workspace2.path(), &env);
+    let mut terminal = ScriptedTerminal::tty()
+        .with_lines(&["1", ""])
+        .with_secrets(&[SecretRead::Skipped]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    )
+    .expect("template config skip key");
+    assert!(exit);
+    assert!(!home2.path().join(".commandagent/credentials.env").exists());
+    let combined = terminal.combined();
+    assert!(
+        combined.contains("export OPENAI_API_KEY=<your key>"),
+        "{combined}"
+    );
+    assert!(!combined.contains("$EDITOR"), "{combined}");
+    assert!(combined.contains("already exists"), "{combined}");
+    assert_eq!(metadata_snapshot(&config_path2), before2);
+    assert_no_temp_files(&dir2);
+}
+
+#[test]
+fn invalid_ollama_and_lm_studio_hosts_stop_with_cli_error() {
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    for (ollama_host, lm_studio_host) in [
+        (Some("http://user:pass@127.0.0.1:1"), None),
+        (None, Some("not a url")),
+    ] {
+        let home = tempfile::tempdir().expect("home");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls_runner = probe_calls.clone();
+        let probe_runner = move |_endpoints: &ProbeEndpoints, _deadline: Duration| {
+            probe_calls_runner.fetch_add(1, Ordering::SeqCst);
+            Detection::empty()
+        };
+        let key_present = |_: &str| false;
+        let snapshot = || StoreState::Absent;
+        let ctx = Context {
+            home: Some(home.path()),
+            workspace_root: workspace.path(),
+            env: &env,
+            offline: true,
+            probe_blocked: false,
+            probe_runner: &probe_runner,
+            key_present: &key_present,
+            credentials_snapshot: &snapshot,
+            create_ops: default_create_ops(),
+            probe_deadline: Duration::from_millis(50),
+            ollama_host,
+            lm_studio_host,
+        };
+        let mut terminal = ScriptedTerminal::tty();
+        let err = match run_explicit_init_with(&mut terminal, &ctx, &cli, &provider_options) {
+            Ok(_) => panic!("invalid host must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(crate::cli_error_exit_code(&err), 2);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert!(terminal.prompts.is_empty());
+        assert!(!home.path().join(".commandagent").exists());
+    }
+}
+
+const IS_PRESENT_ENV_CHILD: &str = "ONBOARDING_TEST_IS_PRESENT_ENV_CHILD";
+
+#[test]
+fn is_present_env_child() {
+    if std::env::var_os(IS_PRESENT_ENV_CHILD).is_none() {
+        return;
+    }
+    assert!(!crate::startup_credentials::is_present("OPENAI_API_KEY"));
+    assert!(!crate::startup_credentials::is_present("GEMINI_API_KEY"));
+    assert!(!crate::startup_credentials::is_present(
+        "LM_STUDIO_API_TOKEN"
+    ));
+    assert!(crate::startup_credentials::is_present("JEV_API_KEY"));
+}
+
+#[test]
+fn is_present_treats_empty_whitespace_and_non_utf8_env_as_absent() {
+    let (_, module) = module_path!().split_once("::").expect("module path");
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args([
+            "--exact",
+            &format!("{module}::is_present_env_child"),
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(IS_PRESENT_ENV_CHILD, "1")
+        .env("TMPDIR", std::env::temp_dir())
+        .env("OPENAI_API_KEY", "")
+        .env("LM_STUDIO_API_TOKEN", "   ")
+        .env("JEV_API_KEY", "present-env-value-0000")
+        .env(
+            "GEMINI_API_KEY",
+            std::ffi::OsStr::from_bytes(&[0xff, 0xfe, 0x80]),
+        );
+    let output = std::process::Command::output(&mut command).expect("spawn env child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

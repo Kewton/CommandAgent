@@ -122,7 +122,11 @@ impl Terminal for SystemTerminal {
         #[cfg(unix)]
         {
             let mut ops = term::SystemOps::new();
-            match term::read_hidden_line(&mut ops, 0, prompt)? {
+            let result = term::read_hidden_line(&mut ops, 0, prompt);
+            if !matches!(&result, Ok(term::HiddenOutcome::Unavailable)) {
+                println!();
+            }
+            match result? {
                 term::HiddenOutcome::Line(secret) => {
                     if secret.is_empty() {
                         Ok(SecretRead::Skipped)
@@ -493,7 +497,6 @@ fn describe_choice(choice: &Choice) -> String {
 }
 
 fn print_shortest_guidance(terminal: &mut dyn Terminal, offline: bool) {
-    terminal.print_line("No local provider was detected.");
     terminal.print_line("- Install Ollama and pull a model, then run `commandagent --init` again.");
     if !offline {
         terminal.print_line(
@@ -649,35 +652,6 @@ fn handle_remote_key(
     remote: RemoteKind,
 ) -> anyhow::Result<KeyFlow> {
     let key_name = remote.key_name();
-    if key_is_configured(ctx, key_name) {
-        return Ok(KeyFlow::Present);
-    }
-    let state = (ctx.credentials_snapshot)();
-    match state {
-        StoreState::Refused(refusal) => {
-            terminal.print_err_line(&refusal.to_string());
-            print_manual_key_steps(terminal, key_name, ctx.home, false);
-            return Ok(KeyFlow::Manual);
-        }
-        StoreState::Ignored(reason) => {
-            let path_text = ctx
-                .home
-                .map(|home| {
-                    write_credentials::credentials_path(home)
-                        .display()
-                        .to_string()
-                })
-                .unwrap_or_else(|| "~/.commandagent/credentials.env".to_string());
-            terminal.print_err_line(&format!("{path_text}: {reason}"));
-            print_manual_key_steps(terminal, key_name, ctx.home, false);
-            return Ok(KeyFlow::Manual);
-        }
-        StoreState::Loaded(_) => {
-            print_manual_key_steps(terminal, key_name, ctx.home, true);
-            return Ok(KeyFlow::Manual);
-        }
-        StoreState::Absent => {}
-    }
     let home = match ctx.home {
         Some(home) if !home.as_os_str().is_empty() && home.is_absolute() => home,
         Some(home) => {
@@ -692,9 +666,51 @@ fn handle_remote_key(
             ));
         }
     };
-    if write_credentials::credentials_state(home)? {
-        print_manual_key_steps(terminal, key_name, Some(home), true);
+    let existing = write_credentials::credentials_state(home)?;
+    if (ctx.key_present)(key_name) {
+        return Ok(KeyFlow::Present);
+    }
+    let state = (ctx.credentials_snapshot)();
+    if let StoreState::Loaded(store) = &state
+        && crate::config::credentials_store::resolve(store, key_name).is_some()
+    {
+        return Ok(KeyFlow::Present);
+    }
+    let path_text = write_credentials::credentials_path(home)
+        .display()
+        .to_string();
+    if existing {
+        match state {
+            StoreState::Refused(refusal) => {
+                terminal.print_err_line(&refusal.to_string());
+                print_manual_key_steps(terminal, key_name, Some(home), false);
+            }
+            StoreState::Ignored(reason) => {
+                terminal.print_err_line(&format!("{path_text}: {reason}"));
+                print_manual_key_steps(terminal, key_name, Some(home), false);
+            }
+            StoreState::Loaded(_) | StoreState::Absent => {
+                print_manual_key_steps(terminal, key_name, Some(home), true);
+            }
+        }
         return Ok(KeyFlow::Manual);
+    }
+    match state {
+        StoreState::Refused(refusal) => {
+            terminal.print_err_line(&refusal.to_string());
+            print_manual_key_steps(terminal, key_name, Some(home), false);
+            return Ok(KeyFlow::Manual);
+        }
+        StoreState::Ignored(reason) => {
+            terminal.print_err_line(&format!("{path_text}: {reason}"));
+            print_manual_key_steps(terminal, key_name, Some(home), false);
+            return Ok(KeyFlow::Manual);
+        }
+        StoreState::Loaded(_) => {
+            print_manual_key_steps(terminal, key_name, Some(home), true);
+            return Ok(KeyFlow::Manual);
+        }
+        StoreState::Absent => {}
     }
     let path = write_credentials::credentials_path(home);
     let prompt = format!(
@@ -746,21 +762,37 @@ fn handle_remote_key(
     }
 }
 
-fn choose_config_base(ctx: &Context) -> anyhow::Result<(PathBuf, bool)> {
+fn choose_config_base(ctx: &Context) -> anyhow::Result<PathBuf> {
     if write_config::config_state(ctx.workspace_root)? == write_config::ConfigTargetState::Existing
     {
-        return Ok((ctx.workspace_root.to_path_buf(), true));
+        return Ok(ctx.workspace_root.to_path_buf());
     }
     match ctx.home {
         Some(home) => {
-            let state = write_config::config_state(home)?;
-            Ok((
-                home.to_path_buf(),
-                state == write_config::ConfigTargetState::Existing,
-            ))
+            let _ = write_config::config_state(home)?;
+            Ok(home.to_path_buf())
         }
-        None => Ok((ctx.workspace_root.to_path_buf(), false)),
+        None => Ok(ctx.workspace_root.to_path_buf()),
     }
+}
+
+fn wizard_endpoints(ctx: &Context) -> anyhow::Result<ProbeEndpoints> {
+    let mut endpoints = ProbeEndpoints::from_env(ctx.env, ctx.offline);
+    if let Some(host) = ctx.ollama_host {
+        endpoints.ollama = detect::url_from_base(host).ok_or_else(|| {
+            crate::cli_argument_error(anyhow::anyhow!(
+                "--ollama-host is not a valid http(s) base URL"
+            ))
+        })?;
+    }
+    if let Some(host) = ctx.lm_studio_host {
+        endpoints.lm_studio = detect::url_from_base(host).ok_or_else(|| {
+            crate::cli_argument_error(anyhow::anyhow!(
+                "--lm-studio-host is not a valid http(s) base URL"
+            ))
+        })?;
+    }
+    Ok(endpoints)
 }
 
 enum ConfigResult {
@@ -806,16 +838,10 @@ fn run_wizard(
     ctx: &Context,
     _invocation: Invocation,
 ) -> anyhow::Result<WizardDisposition> {
+    let endpoints = wizard_endpoints(ctx)?;
     if ctx.probe_blocked {
         print_shortest_guidance(terminal, ctx.offline);
         return Ok(WizardDisposition::Exit);
-    }
-    let mut endpoints = ProbeEndpoints::from_env(ctx.env, ctx.offline);
-    if let Some(url) = ctx.ollama_host.and_then(detect::url_from_base) {
-        endpoints.ollama = url;
-    }
-    if let Some(url) = ctx.lm_studio_host.and_then(detect::url_from_base) {
-        endpoints.lm_studio = url;
     }
     let detection = (ctx.probe_runner)(&endpoints, ctx.probe_deadline);
     let choices = build_choices(&detection, ctx.offline);
@@ -851,7 +877,7 @@ fn run_wizard(
         print_shortest_guidance(terminal, ctx.offline);
         return Ok(WizardDisposition::Exit);
     };
-    let (base, config_existing) = choose_config_base(ctx)?;
+    let base = choose_config_base(ctx)?;
     match &choices[selected] {
         Choice::Local { kind, models } => {
             let Some(draft) = local_draft(*kind, models, &detection) else {
@@ -875,11 +901,7 @@ fn run_wizard(
                 base_url: None,
                 model,
             };
-            let key_flow = if config_existing {
-                KeyFlow::Manual
-            } else {
-                handle_remote_key(terminal, ctx, *remote)?
-            };
+            let key_flow = handle_remote_key(terminal, ctx, *remote)?;
             let config = apply_config(terminal, ctx, &base, &draft)?;
             Ok(match (config, key_flow) {
                 (ConfigResult::Stopped, _) => WizardDisposition::Exit,

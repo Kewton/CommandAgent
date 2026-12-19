@@ -27,6 +27,14 @@ pub(crate) enum PollResult {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadResult {
+    Bytes(usize),
+    Eof,
+    Retry,
+    Failed,
+}
+
 pub(crate) trait TerminalOps {
     fn make_pipe(&mut self) -> Option<(OwnedFd, OwnedFd)>;
     fn register_signal(&mut self, signal: c_int, write: OwnedFd) -> Option<u64>;
@@ -35,7 +43,7 @@ pub(crate) trait TerminalOps {
     fn tcsetattr(&mut self, fd: RawFd, mode: &libc::termios) -> bool;
     fn tcflush(&mut self, fd: RawFd, queue: c_int);
     fn poll(&mut self, fds: &mut [libc::pollfd], timeout_ms: c_int) -> PollResult;
-    fn read(&mut self, fd: RawFd, buffer: &mut [u8]) -> isize;
+    fn read(&mut self, fd: RawFd, buffer: &mut [u8]) -> ReadResult;
     fn write_prompt(&mut self, prompt: &str);
 }
 
@@ -66,6 +74,7 @@ impl TerminalOps for SystemOps {
         // SAFETY: as above.
         let write = unsafe { OwnedFd::from_raw_fd(write_fd) };
         set_nonblocking_and_cloexec(read.as_raw_fd());
+        set_nonblocking_and_cloexec(write.as_raw_fd());
         Some((read, write))
     }
 
@@ -105,8 +114,18 @@ impl TerminalOps for SystemOps {
     }
 
     fn tcsetattr(&mut self, fd: RawFd, mode: &libc::termios) -> bool {
-        // SAFETY: `fd` is open and `mode` is a valid `termios` reference.
-        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, mode) == 0 }
+        const ATTEMPTS: usize = 8;
+        for attempt in 0..ATTEMPTS {
+            // SAFETY: `fd` is open and `mode` is a valid `termios` reference.
+            if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, mode) } == 0 {
+                return true;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted || attempt + 1 == ATTEMPTS {
+                return false;
+            }
+        }
+        false
     }
 
     fn tcflush(&mut self, fd: RawFd, queue: c_int) {
@@ -128,9 +147,20 @@ impl TerminalOps for SystemOps {
         }
     }
 
-    fn read(&mut self, fd: RawFd, buffer: &mut [u8]) -> isize {
+    fn read(&mut self, fd: RawFd, buffer: &mut [u8]) -> ReadResult {
         // SAFETY: `fd` is open and `buffer` is writable for its length.
-        unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) }
+        let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if count > 0 {
+            return ReadResult::Bytes(count as usize);
+        }
+        if count == 0 {
+            return ReadResult::Eof;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => ReadResult::Retry,
+            _ => ReadResult::Failed,
+        }
     }
 
     fn write_prompt(&mut self, prompt: &str) {
@@ -245,7 +275,7 @@ impl HiddenReader<'_> {
     fn run(&mut self, prompt: &str) -> Result<HiddenOutcome, WizardExit> {
         self.ops.write_prompt(prompt);
         let mut input = SecretInput::new();
-        loop {
+        'outer: loop {
             let mut fds = Vec::with_capacity(1 + self.pipes.len());
             fds.push(libc::pollfd {
                 fd: self.fd,
@@ -266,32 +296,38 @@ impl HiddenReader<'_> {
                 PollResult::Ready(_) => {}
             }
             for index in 0..self.pipes.len() {
-                if fds[index + 1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                let revents = fds[index + 1].revents;
+                if revents & libc::POLLNVAL != 0 {
+                    return Err(WizardExit { code: 130 });
+                }
+                if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
                     continue;
                 }
                 let mut byte = [0_u8; 1];
-                let count = self
+                match self
                     .ops
-                    .read(self.pipes[index].read_fd.as_raw_fd(), &mut byte);
-                if count == 0 {
-                    return Err(WizardExit { code: 130 });
+                    .read(self.pipes[index].read_fd.as_raw_fd(), &mut byte)
+                {
+                    ReadResult::Bytes(_) => {
+                        let code = self.pipes[index].code;
+                        return Err(WizardExit { code });
+                    }
+                    ReadResult::Eof | ReadResult::Failed => return Err(WizardExit { code: 130 }),
+                    ReadResult::Retry => continue 'outer,
                 }
-                if count < 0 {
-                    continue;
-                }
-                let code = self.pipes[index].code;
-                return Err(WizardExit { code });
             }
-            if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+            let stdin_revents = fds[0].revents;
+            if stdin_revents & libc::POLLNVAL != 0 {
+                return Err(WizardExit { code: 130 });
+            }
+            if stdin_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
                 continue;
             }
             let mut byte = [0_u8; 1];
-            let count = self.ops.read(self.fd, &mut byte);
-            if count == 0 {
-                return Err(WizardExit { code: 130 });
-            }
-            if count < 0 {
-                continue;
+            match self.ops.read(self.fd, &mut byte) {
+                ReadResult::Bytes(count) if count > 0 => {}
+                ReadResult::Bytes(_) | ReadResult::Retry => continue,
+                ReadResult::Eof | ReadResult::Failed => return Err(WizardExit { code: 130 }),
             }
             let mut current = byte[0];
             loop {
@@ -333,17 +369,18 @@ impl HiddenReader<'_> {
             PollResult::Ready(0) => return Ok(None),
             PollResult::Ready(_) => {}
         }
-        if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+        let revents = fds[0].revents;
+        if revents & libc::POLLNVAL != 0 {
+            return Err(WizardExit { code: 130 });
+        }
+        if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
             return Ok(None);
         }
         let mut byte = [0_u8; 1];
-        let count = self.ops.read(self.fd, &mut byte);
-        if count == 1 {
-            Ok(Some(byte[0]))
-        } else if count == 0 {
-            Err(WizardExit { code: 130 })
-        } else {
-            Ok(None)
+        match self.ops.read(self.fd, &mut byte) {
+            ReadResult::Bytes(count) if count > 0 => Ok(Some(byte[0])),
+            ReadResult::Bytes(_) | ReadResult::Retry => Ok(None),
+            ReadResult::Eof | ReadResult::Failed => Err(WizardExit { code: 130 }),
         }
     }
 
