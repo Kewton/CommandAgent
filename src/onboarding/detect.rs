@@ -228,6 +228,23 @@ fn build_tasks(endpoints: &ProbeEndpoints) -> Vec<Task> {
 }
 
 pub(crate) fn probe(endpoints: &ProbeEndpoints, deadline: Duration) -> Detection {
+    probe_with_connect_url(endpoints, deadline, &|url| url.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn probe_with_connect_url_for_test(
+    endpoints: &ProbeEndpoints,
+    deadline: Duration,
+    connect_url: &dyn Fn(&str) -> String,
+) -> Detection {
+    probe_with_connect_url(endpoints, deadline, connect_url)
+}
+
+fn probe_with_connect_url(
+    endpoints: &ProbeEndpoints,
+    deadline: Duration,
+    connect_url: &dyn Fn(&str) -> String,
+) -> Detection {
     if crate::structured_budget::entry::selected()
         || crate::structured_budget::entry::refuse_a_control_the_start_takes().is_err()
     {
@@ -244,7 +261,7 @@ pub(crate) fn probe(endpoints: &ProbeEndpoints, deadline: Duration) -> Detection
     for task in tasks.iter() {
         let kind = task.kind;
         let base = task.base.clone();
-        let request_url = task.request_url.clone();
+        let request_url = connect_url(&task.request_url);
         let sender = sender.clone();
         std::thread::spawn(move || {
             if let Some(answer) = fetch(kind, &request_url, timeout) {

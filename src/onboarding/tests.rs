@@ -137,11 +137,30 @@ impl MockServer {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         accepts_thread.fetch_add(1, Ordering::SeqCst);
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(1000)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
-                        let mut buffer = [0_u8; 4096];
-                        let read = stream.read(&mut buffer).unwrap_or(0);
-                        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
+                        let mut request = String::new();
+                        while !stop_thread.load(Ordering::SeqCst) {
+                            let mut buffer = [0_u8; 4096];
+                            match stream.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                                    break;
+                                }
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock
+                                        || error.kind() == std::io::ErrorKind::TimedOut
+                                        || error.kind() == std::io::ErrorKind::Interrupted =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if request.is_empty() {
+                            continue;
+                        }
                         requests_thread
                             .lock()
                             .expect("requests lock")
@@ -1095,7 +1114,12 @@ fn probe_skips_userinfo_urls_and_invalid_env_base_urls() {
 
 #[test]
 fn offline_skips_non_loopback_remote_endpoints_and_kev_is_always_loopback_only() {
-    let remote_host = |port| format!("http://localhost.:{port}");
+    let remote_host = |port| format!("http://remote.invalid:{port}");
+    let resolve_to_mock = |url: &str| {
+        url.strip_prefix("http://remote.invalid:")
+            .map(|rest| format!("http://127.0.0.1:{rest}"))
+            .unwrap_or_else(|| url.to_string())
+    };
     let reachable = model_server(&["m1"]);
     let commandinfer = Url::parse(&format!("{}/v1", remote_host(reachable.port))).expect("url");
     let endpoints = endpoints_for(
@@ -1106,10 +1130,14 @@ fn offline_skips_non_loopback_remote_endpoints_and_kev_is_always_loopback_only()
         None,
         false,
     );
-    let detection = detect::probe(&endpoints, Duration::from_millis(3000));
+    let detection = detect::probe_with_connect_url_for_test(
+        &endpoints,
+        Duration::from_millis(3000),
+        &resolve_to_mock,
+    );
     assert!(
         reachable.accepts() >= 1,
-        "control: localhost. reaches the loopback listener online"
+        "control: an online non-loopback URL reaches its resolved target"
     );
     assert!(detection.commandinfer.is_some());
 
@@ -1126,7 +1154,11 @@ fn offline_skips_non_loopback_remote_endpoints_and_kev_is_always_loopback_only()
         Some(kev),
         true,
     );
-    let detection = detect::probe(&endpoints, Duration::from_millis(3000));
+    let detection = detect::probe_with_connect_url_for_test(
+        &endpoints,
+        Duration::from_millis(3000),
+        &resolve_to_mock,
+    );
     assert_eq!(offline_server.accepts(), 0);
     assert!(detection.commandinfer.is_none());
     assert!(detection.vllm.is_none());
@@ -1135,7 +1167,11 @@ fn offline_skips_non_loopback_remote_endpoints_and_kev_is_always_loopback_only()
     let online_kev_server = model_server(&["m1"]);
     let kev = Url::parse(&remote_host(online_kev_server.port)).expect("url");
     let endpoints = endpoints_for(skip_url(), skip_url(), None, None, Some(kev), false);
-    let detection = detect::probe(&endpoints, Duration::from_millis(3000));
+    let detection = detect::probe_with_connect_url_for_test(
+        &endpoints,
+        Duration::from_millis(3000),
+        &resolve_to_mock,
+    );
     assert_eq!(online_kev_server.accepts(), 0);
     assert!(!detection.kev_reachable);
 }
