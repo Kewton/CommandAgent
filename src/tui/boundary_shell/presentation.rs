@@ -1243,7 +1243,41 @@ mod tests {
 
     #[test]
     fn english_card_localizes_pinned_stale_and_overlay_packs() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        const ASSIST: &str = r#"schema_version: commandagent.pack.assist/v0
+pack:
+  id: cli-assist
+  version: 1.1.0
+  profile: python-cli
+  intent: create
+inject:
+  - point: cli-validation
+    source: cli_probe
+    required: true
+    params:
+      case: normal
+      fields:
+        - argv
+        - exit_code
+        - stdout
+        - stderr
+      max_bytes_per_stream: 4000
+  - point: cli-validation
+    source: c3_binding
+    required: true
+    params:
+      max_claims: 64
+      max_bytes_per_text: 4000
+      max_rendered_bytes: 64000
+"#;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("packs/cli-assist/1.1.0");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("assist.yaml"), ASSIST).unwrap();
+        let hash = crate::planner::pack::exact_byte_hash(Some(ASSIST.as_bytes()), None);
+        std::fs::write(directory.join("pack.sha256"), format!("{hash}\n")).unwrap();
+        let locator = PackLocator::new(temp.path());
+
         let pinned = identity(PackSelection::Pinned {
             id: "cli-assist".to_string(),
             version: "1.1.0".to_string(),
@@ -1252,8 +1286,7 @@ mod tests {
             source: PackSource::Admitted,
         });
         let pinned_card =
-            render_gate_one_with_locale(&pinned, &PackLocator::new(root), GateOneLocale::En)
-                .unwrap();
+            render_gate_one_with_locale(&pinned, &locator, GateOneLocale::En).unwrap();
         for required in [
             "- Additional verification pack: cli-assist@1.1.0",
             &format!("- Exact verification pack ID: {}", ADMITTED_PACKS[1].hash),
@@ -1268,12 +1301,10 @@ mod tests {
         }
         assert!(!pinned_card.contains("検証パック"), "{pinned_card}");
 
-        let temp = tempfile::tempdir().unwrap();
-        let destination = temp.path().join("packs/cli-assist/1.1.0");
-        std::fs::create_dir_all(&destination).unwrap();
-        let mut bytes = std::fs::read(root.join("packs/cli-assist/1.1.0/assist.yaml")).unwrap();
-        bytes.extend_from_slice(b"\n# stale bytes\n");
-        std::fs::write(destination.join("assist.yaml"), bytes).unwrap();
+        let stale_bytes = format!("{ASSIST}\n# stale bytes\n");
+        std::fs::write(directory.join("assist.yaml"), &stale_bytes).unwrap();
+        let stale_hash = crate::planner::pack::exact_byte_hash(Some(stale_bytes.as_bytes()), None);
+        std::fs::write(directory.join("pack.sha256"), format!("{stale_hash}\n")).unwrap();
         let stale = identity(PackSelection::Pinned {
             id: "cli-assist".to_string(),
             version: "1.1.0".to_string(),
@@ -1281,9 +1312,7 @@ mod tests {
             point: "cli-validation".to_string(),
             source: PackSource::Admitted,
         });
-        let stale_card =
-            render_gate_one_with_locale(&stale, &PackLocator::new(temp.path()), GateOneLocale::En)
-                .unwrap();
+        let stale_card = render_gate_one_with_locale(&stale, &locator, GateOneLocale::En).unwrap();
         assert!(
             stale_card.contains(&format!(
                 "- Warning: verification pack changed (confirmed {}, current ",
@@ -1303,8 +1332,7 @@ mod tests {
             base_profile: Some("ingest".to_string()),
         });
         let overlay_card =
-            render_gate_one_with_locale(&overlay, &PackLocator::new(root), GateOneLocale::En)
-                .unwrap();
+            render_gate_one_with_locale(&overlay, &locator, GateOneLocale::En).unwrap();
         assert!(
             overlay_card.contains(
                 "- overlay: python-cli / base: ingest (admitted) / source: draft-source / sha256:draftmanifest"
