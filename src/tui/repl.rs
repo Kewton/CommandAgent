@@ -17,6 +17,7 @@ use crate::tui::boundary_shell::interactive_confirm::{
     GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one,
     handle_gate_one_input_with_explicit,
 };
+use crate::tui::boundary_shell::locale::GateOneLocale;
 use crate::tui::editor::{PromptInterruptAction, ReplEditor, normalize_multiline_input};
 use crate::tui::markdown::TerminalMarkdownRenderer;
 use crate::tui::{InteractionUi, OutputRenderer, TerminalUi};
@@ -958,10 +959,11 @@ fn render_gate_one_full_card(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     pack_context: &pack_selection::ReplPackContext,
 ) -> anyhow::Result<String> {
-    crate::tui::boundary_shell::presentation::render_gate_one_for_events(
+    crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale(
         identity,
         pack_context.locator(),
         config.eval_events_path.as_deref(),
+        GateOneLocale::current(),
     )
 }
 
@@ -973,10 +975,11 @@ fn render_gate_one_card(
     strict_confirmation: bool,
 ) -> anyhow::Result<String> {
     if interactive_tty && !strict_confirmation {
-        return crate::tui::boundary_shell::compact_presentation::render_gate_one_compact(
+        return crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
             identity,
             pack_context.locator(),
             config.eval_events_path.as_deref(),
+            GateOneLocale::current(),
         );
     }
     render_gate_one_full_card(config, identity, pack_context)
@@ -1400,7 +1403,7 @@ fn render_terminal(
                     ..
                 } => candidate.id != *id || candidate.version != *version,
             });
-    crate::tui::boundary_shell::presentation::render_gate_four_with_locator(
+    crate::tui::boundary_shell::presentation::render_gate_four_with_locator_and_locale(
         identity,
         terminal,
         &[
@@ -1446,6 +1449,7 @@ fn render_terminal(
             ),
         ],
         pack_context.locator(),
+        GateOneLocale::current(),
     )
 }
 
@@ -5531,6 +5535,32 @@ mod tests {
             );
             assert!(full.contains(&identity.card_hash().unwrap()), "{full}");
         }
+    }
+
+    #[test]
+    fn gate_one_card_render_follows_the_installed_locale() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let context = workspace_context(root.path());
+        let identity = boundary_identity(&config, PackSelection::None, context.locator());
+
+        GateOneLocale::En.install();
+        let compact = render_gate_one_card(&config, &identity, &context, true, false).unwrap();
+        let full = render_gate_one_card(&config, &identity, &context, false, false).unwrap();
+        GateOneLocale::Ja.install();
+
+        assert!(compact.contains("- Request:"), "{compact}");
+        assert!(
+            compact.contains("- Confirm: [y] run / [n] cancel / [/detail] details"),
+            "{compact}"
+        );
+        assert!(!compact.contains("- 依頼:"), "{compact}");
+        assert!(full.contains("## What will run"), "{full}");
+        assert!(full.contains("- Request:"), "{full}");
+        assert!(!full.contains("- 依頼:"), "{full}");
     }
 
     #[test]

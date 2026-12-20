@@ -17,6 +17,7 @@ pub mod compatible_reasoning_replay;
 pub mod credentials_store;
 pub(crate) mod default_preset;
 mod env_deferral;
+mod lang;
 mod num_predict;
 pub mod openrouter_routing;
 mod preset_keys;
@@ -666,6 +667,7 @@ impl Config {
             .context("failed to canonicalize workspace root")?;
         toml_comment::validate_config_files(&workspace_root)?;
         validation::validate_config_files(&workspace_root)?;
+        lang::install(lang::resolve(&workspace_root, cli.lang)?);
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
         let preset = default_preset::load(&workspace_root, cli.preset.as_deref(), cli.no_preset)?;
         let default_preset_active = cli.preset.is_none() && !cli.no_preset && preset.is_some();
@@ -1319,6 +1321,7 @@ fn parse_top_level_key(path: &Path, line_no: usize, key: &str, value: &str) -> a
         "stream" => parse_stream_value(path, line_no, key, value).map(drop),
         "prompt_layout" => parse_prompt_layout_value(path, line_no, key, value).map(drop),
         "plan_preset" => parse_plan_preset_value(path, line_no, key, value).map(drop),
+        "lang" => lang::parse_value(path, line_no, key, value).map(drop),
         _ => crate::minimal_loop::request_pattern::check_config_value(path, line_no, key, value),
     }
 }

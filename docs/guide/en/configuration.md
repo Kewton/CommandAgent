@@ -19,6 +19,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | Fields | Implemented order |
 | --- | --- |
 | `prompt_layout`, `plan_preset` | CLI > preset > top-level key > computed/built-in default |
+| `lang` | CLI `--lang` > top-level key > `LC_ALL`/`LANG` (`en*` -> `en`, `ja*` -> `ja`, otherwise `ja`) |
 | `narration` | `--quiet` > preset > top-level key > `normal` |
 | `footer` | `--no-footer` or `--footer` > preset > top-level key > `on` |
 | `stream` | `--stream` > preset > top-level key > on for REPL, off for direct actions |
@@ -270,7 +271,7 @@ Responses API), without ever printing reasoning text.
 
 ## Top-level keys
 
-Only twelve keys are valid at the top level of a `config.toml` file:
+Only thirteen keys are valid at the top level of a `config.toml` file:
 
 | Key | Accepted value | Matching CLI override |
 | --- | --- | --- |
@@ -281,6 +282,7 @@ Only twelve keys are valid at the top level of a `config.toml` file:
 | `stream` | `"on"` or `"off"` | `--stream` |
 | `prompt_layout` | `"stable"` or `"legacy"` | `--prompt-layout` |
 | `plan_preset` | `"none"` or `"profile"` | `--plan-preset` |
+| `lang` | `"en"` or `"ja"`; selects the language for CLI Gate 1 confirmation cards (default `ja` when unset, `C`, or `POSIX`) | `--lang` |
 | `request_pattern` | `"off"` or `"jev"`; jev classifies a direct `--prompt` request to add request guidance | `--request-pattern` |
 | `request_pattern_threshold` | number from `0` to `1` (default `0.8`); a lower jev confidence adds no guidance | none |
 | `request_pattern_endpoint` | `http` or `https` URL without userinfo (default `https://api.typesafe.ai/v1/systemone`) | none |

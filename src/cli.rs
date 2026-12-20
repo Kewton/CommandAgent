@@ -53,6 +53,12 @@ pub enum PromptLayoutArg {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LangArg {
+    En,
+    Ja,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PlanPresetArg {
     Profile,
     None,
@@ -262,6 +268,14 @@ pub struct Cli {
         help = "Choose prompt section order for A/B measurement."
     )]
     pub prompt_layout: Option<PromptLayoutArg>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "en|ja",
+        help_heading = "Display",
+        help = "Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LANG > default ja."
+    )]
+    pub lang: Option<LangArg>,
     #[arg(
         long,
         value_enum,
@@ -1208,6 +1222,26 @@ mod tests {
     fn help_includes_quiet() {
         let help = Cli::command().render_long_help().to_string();
         assert!(help.contains("--quiet"));
+    }
+
+    #[test]
+    fn help_includes_lang_and_accepts_only_en_or_ja() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--lang"), "{help}");
+        assert!(help.contains("en|ja"), "{help}");
+        assert_eq!(
+            Cli::try_parse_from(["commandagent", "--lang", "en"])
+                .unwrap()
+                .lang,
+            Some(LangArg::En)
+        );
+        assert_eq!(
+            Cli::try_parse_from(["commandagent", "--lang", "ja"])
+                .unwrap()
+                .lang,
+            Some(LangArg::Ja)
+        );
+        assert!(Cli::try_parse_from(["commandagent", "--lang", "fr"]).is_err());
     }
 
     #[test]
