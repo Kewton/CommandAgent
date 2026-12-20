@@ -4,7 +4,27 @@ use std::process::Command;
 use commandagent::provider_cli;
 
 const QUICK_START_FLAGS: [&str; 4] = ["--provider", "--model", "--preset", "--no-preset"];
-const ONBOARDING_ACTION_FLAGS: [&str; 3] = ["--init", "--doctor", "--prompt"];
+const LEADING_ACTION_FLAGS: [&str; 3] = ["--init", "--doctor", "--prompt"];
+const BASIC_FLAGS: [&str; 7] = [
+    "--provider",
+    "--model",
+    "--preset",
+    "--no-preset",
+    "--init",
+    "--doctor",
+    "--prompt",
+];
+const AFTER_HELP: &str = "Run 'commandagent --help' for all options.";
+const LONG_HELP_HEADINGS: [&str; 8] = [
+    "Quick Start",
+    "Actions (use one)",
+    "Models and Providers",
+    "Planning and Verification",
+    "Workspace and State",
+    "Display",
+    "Goal",
+    "Help",
+];
 
 fn rendered_help(flag: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_commandagent"))
@@ -31,7 +51,14 @@ fn help_sections(help: &str) -> Vec<(String, Vec<String>)> {
     sections
 }
 
-fn rendered_flag_names(text: &str) -> BTreeSet<String> {
+fn section_headings(sections: &[(String, Vec<String>)]) -> Vec<&str> {
+    sections
+        .iter()
+        .map(|(heading, _)| heading.as_str())
+        .collect()
+}
+
+fn rendered_flag_names(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| {
             let indent = line.len() - line.trim_start().len();
@@ -56,44 +83,6 @@ fn rendered_flag_names(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn assert_help_sections(help: &str) {
-    let sections = help_sections(help);
-    let headings = sections
-        .iter()
-        .map(|(heading, _)| heading.as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        headings.first().copied(),
-        Some("Actions (use one)"),
-        "help must open with the Actions heading, got {headings:?}:\n{help}"
-    );
-    assert_eq!(
-        headings.get(1).copied(),
-        Some("Quick Start"),
-        "help must show Quick Start right after Actions, got {headings:?}:\n{help}"
-    );
-
-    let actions = rendered_flag_names(&sections[0].1.join("\n"));
-    for flag in ONBOARDING_ACTION_FLAGS {
-        assert!(
-            actions.contains(flag),
-            "{flag} must stay in the first Actions section: {actions:?}"
-        );
-    }
-
-    let quick_start = rendered_flag_names(&sections[1].1.join("\n"));
-    for flag in QUICK_START_FLAGS {
-        assert!(
-            quick_start.contains(flag),
-            "{flag} must be listed in Quick Start: {quick_start:?}"
-        );
-        assert!(
-            !actions.contains(flag),
-            "{flag} must not remain in Actions: {actions:?}"
-        );
-    }
-}
-
 fn public_flag_names() -> BTreeSet<String> {
     provider_cli::command()
         .get_arguments()
@@ -103,22 +92,101 @@ fn public_flag_names() -> BTreeSet<String> {
 }
 
 #[test]
-fn long_help_puts_actions_first_and_quick_start_next() {
-    assert_help_sections(&rendered_help("--help"));
+fn long_help_lists_quick_start_first_then_actions() {
+    let help = rendered_help("--help");
+    let sections = help_sections(&help);
+    assert_eq!(section_headings(&sections), &LONG_HELP_HEADINGS[..]);
+
+    let quick_start_names = rendered_flag_names(&sections[0].1.join("\n"));
+    let quick_start: Vec<&str> = quick_start_names.iter().map(String::as_str).collect();
+    assert_eq!(quick_start, QUICK_START_FLAGS);
+
+    let actions = rendered_flag_names(&sections[1].1.join("\n"));
+    assert_eq!(actions.len(), 25, "Actions membership changed: {actions:?}");
+    let leading_actions: Vec<&str> = actions[..3].iter().map(String::as_str).collect();
+    assert_eq!(leading_actions, LEADING_ACTION_FLAGS);
+
+    let ordered = rendered_flag_names(&help);
+    let leading: Vec<&str> = ordered.iter().take(7).map(String::as_str).collect();
+    assert_eq!(
+        leading, BASIC_FLAGS,
+        "--help must start with the seven onboarding flags: {leading:?}"
+    );
 }
 
 #[test]
-fn short_help_puts_actions_first_and_quick_start_next() {
-    assert_help_sections(&rendered_help("-h"));
-}
+fn short_help_lists_only_the_basic_flags_and_the_after_help_note() {
+    let help = rendered_help("-h");
+    assert!(
+        help.trim_end().ends_with(AFTER_HELP),
+        "-h must end with the long-help note:\n{help}"
+    );
+    assert!(help.contains(AFTER_HELP));
 
-#[test]
-fn long_help_lists_every_public_flag() {
-    let rendered = rendered_flag_names(&rendered_help("--help"));
-    for flag in public_flag_names() {
+    let sections = help_sections(&help);
+    assert_eq!(
+        section_headings(&sections)
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>(),
+        vec!["Quick Start", "Actions (use one)"]
+    );
+
+    let rendered = rendered_flag_names(&help);
+    for flag in BASIC_FLAGS {
         assert!(
-            rendered.contains(&flag),
-            "{flag} is missing from --help output: {rendered:?}"
+            rendered.iter().any(|item| item == flag),
+            "{flag} must appear in -h: {rendered:?}"
         );
     }
+    for flag in [
+        "--pack-verify",
+        "--operator-check",
+        "--recovery-plan-auto-runs",
+    ] {
+        assert!(
+            !rendered.iter().any(|item| item == flag),
+            "{flag} must stay hidden from -h: {rendered:?}"
+        );
+    }
+
+    let listed: BTreeSet<String> = rendered
+        .into_iter()
+        .filter(|flag| flag != "--help" && flag != "--version")
+        .collect();
+    let basic: BTreeSet<String> = BASIC_FLAGS.iter().map(|flag| flag.to_string()).collect();
+    assert_eq!(
+        listed, basic,
+        "-h must list only the basic flags (plus built-in help/version)"
+    );
+}
+
+#[test]
+fn long_help_lists_every_public_flag_and_all_headings_without_the_short_note() {
+    let help = rendered_help("--help");
+    let rendered: BTreeSet<String> = rendered_flag_names(&help).into_iter().collect();
+    let public = public_flag_names();
+    assert_eq!(public.len(), 72, "the public flag count must stay 72");
+
+    let listed: BTreeSet<String> = rendered
+        .iter()
+        .filter(|flag| flag.as_str() != "--help" && flag.as_str() != "--version")
+        .cloned()
+        .collect();
+    assert_eq!(
+        listed, public,
+        "--help must list every public flag and nothing else"
+    );
+
+    let sections = help_sections(&help);
+    assert_eq!(section_headings(&sections), LONG_HELP_HEADINGS);
+
+    assert!(
+        !help.contains(AFTER_HELP),
+        "--help must not include the short-help note:\n{help}"
+    );
+    assert!(
+        !help.contains("Run 'commandagent --help'"),
+        "--help must not include the short-help note:\n{help}"
+    );
 }

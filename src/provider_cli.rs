@@ -77,6 +77,7 @@ pub fn command() -> clap::Command {
             Arg::new("base_url")
                 .long("base-url")
                 .value_name("URL")
+                .hide_short_help(true)
                 .help_heading("Models and Providers")
                 .help("Set the base URL for the generic OpenAI-compatible provider; an optional trailing `/v1` is normalized."),
         )
@@ -84,6 +85,7 @@ pub fn command() -> clap::Command {
             Arg::new("api_key_env")
                 .long("api-key-env")
                 .value_name("NAME")
+                .hide_short_help(true)
                 .help_heading("Models and Providers")
                 .help("Read an optional OpenAI-compatible bearer token from this process-environment variable."),
         )

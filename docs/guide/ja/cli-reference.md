@@ -17,8 +17,8 @@
 オフライン pack アクションの `--packs`、`--pack-verify`、`--pack-pin`、生成アクションの
 `--completions` と `--generate-man`、設定アクションの `--init` と `--init-config`、委譲された manifest
 アクションの `--validate-manifest` と `--init-profile` も、help の
-`Actions (use one)` グループに表示します。help では `Actions (use one)` グループを最初に、
-続いて `Quick Start` グループを表示します。相互排他の action contract を組み合わせると、Clap が
+`Actions (use one)` グループに表示します。help では `Quick Start` グループを最初に、
+続いて `Actions (use one)` グループを表示します。相互排他の action contract を組み合わせると、Clap が
 構文解析中に拒否するものと、構文解析後の解決済み設定が拒否するものがあります。詳細は
 [排他関係と組み合わせ](#排他関係と組み合わせ)を参照してください。
 
@@ -33,7 +33,16 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 
 ## フラグ一覧
 
-`commandagent --help` は、以下の小見出しと同じ見出し・同じ順でフラグを表示します。
+`commandagent --help` は、以下の見出しの順にすべての公開フラグを表示します。`commandagent -h` は `Quick Start` と `Actions (use one)` の基本フラグだけを表示し、末尾に `commandagent --help` を使う案内を出します。
+
+### Quick Start
+
+| フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |
+| --- | --- | --- | --- | --- |
+| `--provider` | `<PROVIDER>`: `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`、`openai-compatible` | `ollama` | 実行プロバイダを選びます。 | [プロバイダ](providers.md) |
+| `--model` | `<MODEL>` | `qwen3.6:27b-coding-nvfp4` | 実行モデル ID を設定します。 | [プロバイダ](providers.md) |
+| `--preset` | `<PRESET>` | なし | 設定ファイルから組み立てた名前付き `[preset.<name>]` を選びます。 | [Preset](configuration.md#preset) |
+| `--no-preset` | なし | オフ | この呼び出しでは `default_preset` とそれが指す preset を無視します。`--preset` と排他です。 | [Preset](configuration.md#preset) |
 
 ### Actions (use one)
 
@@ -64,15 +73,6 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--init-config` | なし | オフ | 既存ファイルを上書きせず、雛形から `.commandagent/config.toml` を作成します。 | [設定雛形](#設定雛形) |
 | `--validate-manifest` | `<PATH>` | なし | 外部 profile manifest を実行せずに検証します。 | [Manifest v2](../../dev/profile-manifest.md) |
 | `--init-profile` | `<ID>` | なし | `--extension-root` 配下に draft profile manifest を初期化します。 | [Manifest v2](../../dev/profile-manifest.md) |
-
-### Quick Start
-
-| フラグ | 引数 | 省略時の既定値 | 説明 | 関連項目 |
-| --- | --- | --- | --- | --- |
-| `--provider` | `<PROVIDER>`: `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`、`openai-compatible` | `ollama` | 実行プロバイダを選びます。 | [プロバイダ](providers.md) |
-| `--model` | `<MODEL>` | `qwen3.6:27b-coding-nvfp4` | 実行モデル ID を設定します。 | [プロバイダ](providers.md) |
-| `--preset` | `<PRESET>` | なし | 設定ファイルから組み立てた名前付き `[preset.<name>]` を選びます。 | [Preset](configuration.md#preset) |
-| `--no-preset` | なし | オフ | この呼び出しでは `default_preset` とそれが指す preset を無視します。`--preset` と排他です。 | [Preset](configuration.md#preset) |
 
 ### Models and Providers
 
@@ -136,7 +136,6 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--stream` | `<on\|off>` | TUI ではオン、直接アクションではオフ | プロバイダ出力をストリームで運び、stdin と stdout の両方が対話型 TTY で可視チャンクを描画できる場面では executor と repair のチャンクを描画します（planner の機械形式出力は表示しません）。明示的な `on` は、何も描画しない場面でも `openai-compatible` の輸送をストリームにします。 | [トップレベルキー](configuration.md#トップレベルキー) |
 | `--footer` | `<on\|off>` | `on` | 固定 TUI フッターを制御します。off でもスクロールバックの breadcrumb は残ります。 | [フッターの問題](troubleshooting.md#フッター描画の問題) |
 | `--no-footer` | なし | オフ | 固定 TUI フッターを無効にします。効果は `--footer off` と同じです。 | [フッターの問題](troubleshooting.md#フッター描画の問題) |
-
 
 ## OS 書き込み・読み取り・ネットワークサンドボックス
 

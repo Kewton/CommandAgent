@@ -18,7 +18,7 @@ actions `--packs`, `--pack-verify`, and `--pack-pin`, generated-artifact actions
 `--completions` and `--generate-man`, config actions `--init` and `--init-config`, and
 delegated manifest actions `--validate-manifest` and `--init-profile` are
 displayed in the same `Actions (use one)` help group. In the help output the
-`Actions (use one)` group appears first, followed by the `Quick Start` group.
+`Quick Start` group appears first, followed by the `Actions (use one)` group.
 CommandAgent rejects combinations whose action contracts are mutually exclusive, either in Clap
 before parsing finishes or in the resolved configuration after parsing; see
 [Conflicts and combinations](#conflicts-and-combinations).
@@ -36,7 +36,16 @@ public set.
 
 ## Flag reference
 
-`commandagent --help` prints these flags under the same headings and in the same order as the subsections below.
+`commandagent --help` prints every public flag under these headings in the order below. `commandagent -h` prints only the basic flags in `Quick Start` and `Actions (use one)` and ends with a note to run `commandagent --help` for all options.
+
+### Quick Start
+
+| Flag | Argument | Default when omitted | Description | Related |
+| --- | --- | --- | --- | --- |
+| `--provider` | `<PROVIDER>`: `ollama`, `lm-studio`, `openai`, `gemini`, `anthropic`, or `openai-compatible` | `ollama` | Select the executor provider. | [Providers](providers.md) |
+| `--model` | `<MODEL>` | `qwen3.6:27b-coding-nvfp4` | Set the executor model ID. | [Providers](providers.md) |
+| `--preset` | `<PRESET>` | none | Select a named `[preset.<name>]` assembled from configuration files. | [Presets](configuration.md#presets) |
+| `--no-preset` | none | off | Ignore `default_preset` and the preset it names for this invocation. Conflicts with `--preset`. | [Presets](configuration.md#presets) |
 
 ### Actions (use one)
 
@@ -67,15 +76,6 @@ public set.
 | `--init-config` | none | off | Create `.commandagent/config.toml` from a starter template without overwriting an existing file. | [Config template](#config-template) |
 | `--validate-manifest` | `<PATH>` | none | Validate an external profile manifest without running it. | [Manifest v2](../../dev/profile-manifest.md) |
 | `--init-profile` | `<ID>` | none | Initialize a draft profile manifest under `--extension-root`. | [Manifest v2](../../dev/profile-manifest.md) |
-
-### Quick Start
-
-| Flag | Argument | Default when omitted | Description | Related |
-| --- | --- | --- | --- | --- |
-| `--provider` | `<PROVIDER>`: `ollama`, `lm-studio`, `openai`, `gemini`, `anthropic`, or `openai-compatible` | `ollama` | Select the executor provider. | [Providers](providers.md) |
-| `--model` | `<MODEL>` | `qwen3.6:27b-coding-nvfp4` | Set the executor model ID. | [Providers](providers.md) |
-| `--preset` | `<PRESET>` | none | Select a named `[preset.<name>]` assembled from configuration files. | [Presets](configuration.md#presets) |
-| `--no-preset` | none | off | Ignore `default_preset` and the preset it names for this invocation. Conflicts with `--preset`. | [Presets](configuration.md#presets) |
 
 ### Models and Providers
 
@@ -139,7 +139,6 @@ public set.
 | `--stream` | `<on\|off>` | on for the TUI, off for direct actions | Carry provider output as a stream and, where an interactive stdin and stdout TTY makes visible chunks possible, render executor and repair chunks (planner machine output stays hidden). An explicit `on` also streams the `openai-compatible` transport where nothing is rendered. | [Top-level keys](configuration.md#top-level-keys) |
 | `--footer` | `<on\|off>` | `on` | Control the fixed TUI footer; off keeps scrollback breadcrumbs. | [Footer problems](troubleshooting.md#footer-rendering-problems) |
 | `--no-footer` | none | off | Disable the fixed TUI footer. Equivalent in effect to `--footer off`. | [Footer problems](troubleshooting.md#footer-rendering-problems) |
-
 
 ## OS write, read, and network sandbox
 

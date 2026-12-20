@@ -111,6 +111,10 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     about = "Local-first coding agent with verified minimal-loop and structured-plan workflows"
 )]
 #[command(version = crate::build_info::VERSION)]
+#[command(
+    after_help = "Run 'commandagent --help' for all options.",
+    after_long_help = ""
+)]
 #[command(group(
     ArgGroup::new("pack_direct_action")
         .args(["packs", "pack_verify", "pack_pin"])
@@ -122,258 +126,6 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
         .multiple(false)
 ))]
 pub struct Cli {
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = [
-            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
-            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
-            "operator_check", "completions", "generate_man", "init_config", "validate_manifest",
-            "init_profile", "json", "summary_json", "goal"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Run the interactive first-run setup wizard to detect a local provider or configure an API key, writing configuration without overwriting existing files."
-    )]
-    pub init: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Diagnose configuration files, provider readiness, interaction probes, and the local environment. Depending on the configured provider, reachability checks connect to that host (for example OpenAI /v1/models or Responses, Ollama, or LM Studio); a check is skipped when its API key is absent."
-    )]
-    pub doctor: bool,
-    #[arg(
-        long,
-        help_heading = "Actions (use one)",
-        help = "Run one minimal-loop prompt instead of entering the TUI."
-    )]
-    pub prompt: Option<String>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = [
-            "pack", "pack_hash", "packs", "pack_verify", "pack_pin", "profile", "intent",
-            "workflow", "prompt", "plan_steps", "plan_run", "run_plan", "ultra_plan",
-            "ultra_plan_run", "run_ultra_plan", "validate_plan", "setup_interaction_probe",
-            "runs", "ux_demo", "model_probe", "doctor", "completions", "generate_man",
-            "init_config", "validate_manifest", "init_profile", "goal"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Inspect profiles, overlays, packs, usability reasons, and the latest journal record under the extension root."
-    )]
-    pub extensions: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        requires_all = ["profile", "intent"],
-        conflicts_with_all = [
-            "pack", "pack_hash", "workflow", "prompt", "plan_steps", "plan_run", "run_plan",
-            "ultra_plan", "ultra_plan_run", "run_ultra_plan", "setup_interaction_probe", "runs",
-            "ux_demo", "model_probe", "doctor", "completions", "generate_man"
-        ],
-        help_heading = "Actions (use one)",
-        help = "List compatible admitted packs and conformant packs found under `--extension-root`, including each source. Requires `--profile` and `--intent`."
-    )]
-    pub packs: bool,
-    #[arg(
-        long,
-        value_name = "DIR",
-        conflicts_with_all = [
-            "pack", "pack_hash", "extension_root", "workflow", "prompt", "plan_steps", "plan_run",
-            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan", "setup_interaction_probe",
-            "runs", "ux_demo", "model_probe", "doctor", "completions", "generate_man"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Run strict conformance for one pack directory and print the same JSON report as `pack_conformance`."
-    )]
-    pub pack_verify: Option<PathBuf>,
-    #[arg(
-        long,
-        value_name = "DIR",
-        conflicts_with_all = [
-            "pack", "pack_hash", "extension_root", "workflow", "prompt", "plan_steps", "plan_run",
-            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan", "setup_interaction_probe",
-            "runs", "ux_demo", "model_probe", "doctor", "completions", "generate_man"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Create `pack.sha256` after green conformance, keep an identical pin unchanged, and reject a stale pin."
-    )]
-    pub pack_pin: Option<PathBuf>,
-    #[arg(
-        long,
-        conflicts_with = "intent",
-        help_heading = "Actions (use one)",
-        help = "Run a declarative workflow-circle definition. Mutually exclusive with `--intent`."
-    )]
-    pub workflow: Option<PathBuf>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Generate and save a step plan for the trailing goal."
-    )]
-    pub plan_steps: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Generate and run a step plan for the trailing goal."
-    )]
-    pub plan_run: bool,
-    #[arg(
-        long,
-        help_heading = "Actions (use one)",
-        help = "Run an existing step-plan YAML file."
-    )]
-    pub run_plan: Option<PathBuf>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Generate and save an UltraPlan for the trailing goal."
-    )]
-    pub ultra_plan: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Generate and run an UltraPlan for the trailing goal."
-    )]
-    pub ultra_plan_run: bool,
-    #[arg(
-        long,
-        help_heading = "Actions (use one)",
-        help = "Run an existing UltraPlan YAML file."
-    )]
-    pub run_ultra_plan: Option<PathBuf>,
-    #[arg(
-        long,
-        value_name = "PATH",
-        conflicts_with_all = [
-            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
-            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
-            "generate_man", "init_config", "validate_manifest", "init_profile", "goal"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Validate a step-plan or UltraPlan YAML file without executing it; errors include line and column numbers."
-    )]
-    pub validate_plan: Option<PathBuf>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Install or validate the managed Playwright interaction probe."
-    )]
-    pub setup_interaction_probe: bool,
-    #[arg(
-        long,
-        value_name = "ID",
-        num_args = 0..=1,
-        conflicts_with_all = [
-            "extensions", "completions", "generate_man", "init_config", "validate_manifest",
-            "init_profile", "doctor"
-        ],
-        help_heading = "Actions (use one)",
-        help = "List recent runs, or show one run by ID, without creating provider clients."
-    )]
-    pub runs: Option<Option<String>>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Run the offline presentation UX demo."
-    )]
-    pub ux_demo: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Run the bounded model behavior probe battery."
-    )]
-    pub model_probe: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = [
-            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
-            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
-            "completions", "generate_man", "init_config", "validate_manifest", "init_profile",
-            "summary_json", "goal"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Check, without a provider call and leaving nothing behind, whether a non-interactive --prompt run's admission accepts the operator root's declarations (profile tools, structured stages, run budget) for this configuration, and show their pins. The isolation probe makes and removes a temporary area under the system temporary directory, holds a loopback socket, and starts a sandboxed child. Exit 0 when every check passes, 1 when one fails."
-    )]
-    pub operator_check: bool,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "SHELL",
-        conflicts_with_all = [
-            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
-            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
-            "generate_man", "init_config", "validate_manifest", "init_profile", "goal"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Generate a completion script from the current Clap definition and write it to stdout."
-    )]
-    pub completions: Option<Shell>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = [
-            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
-            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
-            "completions", "init_config", "validate_manifest", "init_profile", "goal"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Generate the `commandagent(1)` man page from the current Clap definition and write it to stdout."
-    )]
-    pub generate_man: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = [
-            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
-            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
-            "generate_man", "validate_manifest", "init_profile"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Create `.commandagent/config.toml` from a starter template without overwriting an existing file."
-    )]
-    pub init_config: bool,
-    #[arg(
-        long,
-        value_name = "PATH",
-        conflicts_with_all = [
-            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
-            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
-            "generate_man", "init_config", "init_profile"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Validate an external profile manifest without running it."
-    )]
-    pub validate_manifest: Option<PathBuf>,
-    #[arg(
-        long,
-        value_name = "ID",
-        requires = "extension_root",
-        conflicts_with_all = [
-            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
-            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
-            "generate_man", "init_config", "validate_manifest"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Initialize a draft profile manifest under `--extension-root`."
-    )]
-    pub init_profile: Option<String>,
     #[arg(
         long,
         value_enum,
@@ -404,11 +156,287 @@ pub struct Cli {
     pub no_preset: bool,
     #[arg(
         long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = [
+            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
+            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
+            "operator_check", "completions", "generate_man", "init_config", "validate_manifest",
+            "init_profile", "json", "summary_json", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Run the interactive first-run setup wizard to detect a local provider or configure an API key, writing configuration without overwriting existing files."
+    )]
+    pub init: bool,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Diagnose configuration files, provider readiness, interaction probes, and the local environment. Depending on the configured provider, reachability checks connect to that host (for example OpenAI /v1/models or Responses, Ollama, or LM Studio); a check is skipped when its API key is absent."
+    )]
+    pub doctor: bool,
+    #[arg(
+        long,
+        help_heading = "Actions (use one)",
+        help = "Run one minimal-loop prompt instead of entering the TUI."
+    )]
+    pub prompt: Option<String>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = [
+            "pack", "pack_hash", "packs", "pack_verify", "pack_pin", "profile", "intent",
+            "workflow", "prompt", "plan_steps", "plan_run", "run_plan", "ultra_plan",
+            "ultra_plan_run", "run_ultra_plan", "validate_plan", "setup_interaction_probe",
+            "runs", "ux_demo", "model_probe", "doctor", "completions", "generate_man",
+            "init_config", "validate_manifest", "init_profile", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Inspect profiles, overlays, packs, usability reasons, and the latest journal record under the extension root."
+    )]
+    pub extensions: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        requires_all = ["profile", "intent"],
+        conflicts_with_all = [
+            "pack", "pack_hash", "workflow", "prompt", "plan_steps", "plan_run", "run_plan",
+            "ultra_plan", "ultra_plan_run", "run_ultra_plan", "setup_interaction_probe", "runs",
+            "ux_demo", "model_probe", "doctor", "completions", "generate_man"
+        ],
+        help_heading = "Actions (use one)",
+        help = "List compatible admitted packs and conformant packs found under `--extension-root`, including each source. Requires `--profile` and `--intent`."
+    )]
+    pub packs: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        value_name = "DIR",
+        conflicts_with_all = [
+            "pack", "pack_hash", "extension_root", "workflow", "prompt", "plan_steps", "plan_run",
+            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan", "setup_interaction_probe",
+            "runs", "ux_demo", "model_probe", "doctor", "completions", "generate_man"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Run strict conformance for one pack directory and print the same JSON report as `pack_conformance`."
+    )]
+    pub pack_verify: Option<PathBuf>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        value_name = "DIR",
+        conflicts_with_all = [
+            "pack", "pack_hash", "extension_root", "workflow", "prompt", "plan_steps", "plan_run",
+            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan", "setup_interaction_probe",
+            "runs", "ux_demo", "model_probe", "doctor", "completions", "generate_man"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Create `pack.sha256` after green conformance, keep an identical pin unchanged, and reject a stale pin."
+    )]
+    pub pack_pin: Option<PathBuf>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        conflicts_with = "intent",
+        help_heading = "Actions (use one)",
+        help = "Run a declarative workflow-circle definition. Mutually exclusive with `--intent`."
+    )]
+    pub workflow: Option<PathBuf>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Generate and save a step plan for the trailing goal."
+    )]
+    pub plan_steps: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Generate and run a step plan for the trailing goal."
+    )]
+    pub plan_run: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        help_heading = "Actions (use one)",
+        help = "Run an existing step-plan YAML file."
+    )]
+    pub run_plan: Option<PathBuf>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Generate and save an UltraPlan for the trailing goal."
+    )]
+    pub ultra_plan: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Generate and run an UltraPlan for the trailing goal."
+    )]
+    pub ultra_plan_run: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        help_heading = "Actions (use one)",
+        help = "Run an existing UltraPlan YAML file."
+    )]
+    pub run_ultra_plan: Option<PathBuf>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        value_name = "PATH",
+        conflicts_with_all = [
+            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
+            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
+            "generate_man", "init_config", "validate_manifest", "init_profile", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Validate a step-plan or UltraPlan YAML file without executing it; errors include line and column numbers."
+    )]
+    pub validate_plan: Option<PathBuf>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Install or validate the managed Playwright interaction probe."
+    )]
+    pub setup_interaction_probe: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        value_name = "ID",
+        num_args = 0..=1,
+        conflicts_with_all = [
+            "extensions", "completions", "generate_man", "init_config", "validate_manifest",
+            "init_profile", "doctor"
+        ],
+        help_heading = "Actions (use one)",
+        help = "List recent runs, or show one run by ID, without creating provider clients."
+    )]
+    pub runs: Option<Option<String>>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Run the offline presentation UX demo."
+    )]
+    pub ux_demo: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Run the bounded model behavior probe battery."
+    )]
+    pub model_probe: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = [
+            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
+            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
+            "completions", "generate_man", "init_config", "validate_manifest", "init_profile",
+            "summary_json", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Check, without a provider call and leaving nothing behind, whether a non-interactive --prompt run's admission accepts the operator root's declarations (profile tools, structured stages, run budget) for this configuration, and show their pins. The isolation probe makes and removes a temporary area under the system temporary directory, holds a loopback socket, and starts a sandboxed child. Exit 0 when every check passes, 1 when one fails."
+    )]
+    pub operator_check: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        value_enum,
+        value_name = "SHELL",
+        conflicts_with_all = [
+            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
+            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
+            "generate_man", "init_config", "validate_manifest", "init_profile", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Generate a completion script from the current Clap definition and write it to stdout."
+    )]
+    pub completions: Option<Shell>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = [
+            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
+            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
+            "completions", "init_config", "validate_manifest", "init_profile", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Generate the `commandagent(1)` man page from the current Clap definition and write it to stdout."
+    )]
+    pub generate_man: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = [
+            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
+            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
+            "generate_man", "validate_manifest", "init_profile"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Create `.commandagent/config.toml` from a starter template without overwriting an existing file."
+    )]
+    pub init_config: bool,
+    #[arg(
+        hide_short_help = true,
+        long,
+        value_name = "PATH",
+        conflicts_with_all = [
+            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
+            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
+            "generate_man", "init_config", "init_profile"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Validate an external profile manifest without running it."
+    )]
+    pub validate_manifest: Option<PathBuf>,
+    #[arg(
+        hide_short_help = true,
+        long,
+        value_name = "ID",
+        requires = "extension_root",
+        conflicts_with_all = [
+            "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
+            "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor", "completions",
+            "generate_man", "init_config", "validate_manifest"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Initialize a draft profile manifest under `--extension-root`."
+    )]
+    pub init_profile: Option<String>,
+    #[arg(
+        hide_short_help = true,
+        long,
         help_heading = "Models and Providers",
         help = "Set the approximate conversation compaction budget."
     )]
     pub context_budget: Option<usize>,
     #[arg(
+        hide_short_help = true,
         long = "api",
         value_enum,
         value_name = "chat-completions|responses",
@@ -417,6 +445,7 @@ pub struct Cli {
     )]
     pub openai_api: Option<OpenAiApiArg>,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "native|text",
@@ -425,6 +454,7 @@ pub struct Cli {
     )]
     pub tool_protocol: Option<ToolProtocolArg>,
     #[arg(
+        hide_short_help = true,
         long,
         add = clap_complete::ArgValueCompleter::new(crate::cli_completion::complete_model_ids),
         help_heading = "Models and Providers",
@@ -432,6 +462,7 @@ pub struct Cli {
     )]
     pub planner_model: Option<String>,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         help_heading = "Models and Providers",
@@ -439,6 +470,7 @@ pub struct Cli {
     )]
     pub planner_provider: Option<ProviderArg>,
     #[arg(
+        hide_short_help = true,
         long,
         default_value = "http://localhost:11434",
         help_heading = "Models and Providers",
@@ -446,6 +478,7 @@ pub struct Cli {
     )]
     pub ollama_host: String,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "true|false|low|medium|high",
@@ -457,6 +490,7 @@ pub struct Cli {
     )]
     pub think: Option<OllamaThinkArg>,
     #[arg(
+        hide_short_help = true,
         long,
         default_value = "http://localhost:1234",
         help_heading = "Models and Providers",
@@ -464,12 +498,14 @@ pub struct Cli {
     )]
     pub lm_studio_host: String,
     #[arg(
+        hide_short_help = true,
         long,
         help_heading = "Models and Providers",
         help = "Set the maximum provider output-token request."
     )]
     pub num_predict: Option<usize>,
     #[arg(
+        hide_short_help = true,
         long,
         default_value_t = 12,
         value_parser = parse_positive_usize,
@@ -478,6 +514,7 @@ pub struct Cli {
     )]
     pub max_iterations: usize,
     #[arg(
+        hide_short_help = true,
         long,
         value_parser = clap::value_parser!(u64).range(1..),
         help_heading = "Models and Providers",
@@ -489,6 +526,7 @@ pub struct Cli {
     // unchanged. The flags are real and documented in the CLI reference; they are
     // simply not part of the counted public set.
     #[arg(
+        hide_short_help = true,
         long,
         hide = true,
         value_parser = clap::value_parser!(u64).range(1..),
@@ -497,6 +535,7 @@ pub struct Cli {
     )]
     pub stream_idle_timeout_secs: Option<u64>,
     #[arg(
+        hide_short_help = true,
         long,
         hide = true,
         value_parser = clap::value_parser!(u64).range(1..),
@@ -505,6 +544,7 @@ pub struct Cli {
     )]
     pub stream_total_timeout_secs: Option<u64>,
     #[arg(
+        hide_short_help = true,
         long,
         hide = true,
         help_heading = "Models and Providers",
@@ -512,6 +552,7 @@ pub struct Cli {
     )]
     pub step_wall_clock_cap_secs: Option<u64>,
     #[arg(
+        hide_short_help = true,
         long,
         default_value_t = 1,
         help_heading = "Models and Providers",
@@ -519,6 +560,7 @@ pub struct Cli {
     )]
     pub chat_retries: usize,
     #[arg(
+        hide_short_help = true,
         long,
         value_name = "ID@VERSION",
         help_heading = "Planning and Verification",
@@ -526,6 +568,7 @@ pub struct Cli {
     )]
     pub pack: Option<String>,
     #[arg(
+        hide_short_help = true,
         long,
         value_name = "SHA256",
         requires = "pack",
@@ -534,6 +577,7 @@ pub struct Cli {
     )]
     pub pack_hash: Option<String>,
     #[arg(
+        hide_short_help = true,
         long,
         value_name = "DIR",
         help_heading = "Planning and Verification",
@@ -541,6 +585,7 @@ pub struct Cli {
     )]
     pub extension_root: Option<PathBuf>,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "stable|legacy",
@@ -549,6 +594,7 @@ pub struct Cli {
     )]
     pub prompt_layout: Option<PromptLayoutArg>,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "profile|none",
@@ -557,6 +603,7 @@ pub struct Cli {
     )]
     pub plan_preset: Option<PlanPresetArg>,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "create|fix|investigate",
@@ -565,6 +612,7 @@ pub struct Cli {
     )]
     pub intent: Option<IntentArg>,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "off|jev",
@@ -573,6 +621,7 @@ pub struct Cli {
     )]
     pub request_pattern: Option<RequestPatternArg>,
     #[arg(
+        hide_short_help = true,
         long,
         requires = "workflow",
         help_heading = "Planning and Verification",
@@ -580,12 +629,14 @@ pub struct Cli {
     )]
     pub origin: Option<PathBuf>,
     #[arg(
+        hide_short_help = true,
         long,
         help_heading = "Planning and Verification",
         help = "Set a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`."
     )]
     pub profile: Option<String>,
     #[arg(
+        hide_short_help = true,
         long,
         default_value = "default",
         help_heading = "Planning and Verification",
@@ -593,6 +644,7 @@ pub struct Cli {
     )]
     pub style: String,
     #[arg(
+        hide_short_help = true,
         long,
         default_value_t = 0,
         value_parser = clap::value_parser!(u8).range(0..=20),
@@ -605,6 +657,7 @@ pub struct Cli {
     // unchanged. `N` means "stop the step on the Nth occurrence of the same
     // recoverable tool error"; the default is 3.
     #[arg(
+        hide_short_help = true,
         long,
         hide = true,
         value_parser = parse_positive_usize,
@@ -613,6 +666,7 @@ pub struct Cli {
     )]
     pub recoverable_tool_error_repeat_limit: Option<usize>,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         help_heading = "Workspace and State",
@@ -620,6 +674,7 @@ pub struct Cli {
     )]
     pub yes: bool,
     #[arg(
+        hide_short_help = true,
         long,
         value_name = "read|write|bash:verify",
         value_delimiter = ',',
@@ -629,12 +684,14 @@ pub struct Cli {
     )]
     pub allow: Vec<crate::tools::allow_policy::AllowTarget>,
     #[arg(
+        hide_short_help = true,
         long,
         help_heading = "Workspace and State",
         help = "Load the named saved minimal-loop session for a direct `--prompt` run."
     )]
     pub resume: Option<String>,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         help_heading = "Workspace and State",
@@ -642,6 +699,7 @@ pub struct Cli {
     )]
     pub offline: bool,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "auto|required|off",
@@ -651,6 +709,7 @@ pub struct Cli {
     )]
     pub sandbox: crate::tools::os_sandbox::SandboxMode,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         help_heading = "Workspace and State",
@@ -658,18 +717,21 @@ pub struct Cli {
     )]
     pub trace: bool,
     #[arg(
+        hide_short_help = true,
         long,
         help_heading = "Workspace and State",
         help = "Override saved session and REPL history storage; the default loader retains the legacy `anvilminimal` fallback."
     )]
     pub state_dir: Option<PathBuf>,
     #[arg(
+        hide_short_help = true,
         long,
         help_heading = "Workspace and State",
         help = "Set and canonicalize the active workspace before config discovery and execution."
     )]
     pub cwd: Option<PathBuf>,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         help_heading = "Workspace and State",
@@ -677,6 +739,7 @@ pub struct Cli {
     )]
     pub fresh_session: bool,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "en|ja",
@@ -685,6 +748,7 @@ pub struct Cli {
     )]
     pub lang: Option<LangArg>,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         requires = "runs",
@@ -693,6 +757,7 @@ pub struct Cli {
     )]
     pub events: bool,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "phase|tool|provider",
@@ -702,6 +767,7 @@ pub struct Cli {
     )]
     pub filter: Option<RunEventFilterArg>,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         requires = "json_action",
@@ -710,6 +776,7 @@ pub struct Cli {
     )]
     pub json: bool,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         help_heading = "Display",
@@ -717,6 +784,7 @@ pub struct Cli {
     )]
     pub quiet: bool,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         help_heading = "Display",
@@ -724,6 +792,7 @@ pub struct Cli {
     )]
     pub summary_json: bool,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "on|off",
@@ -732,6 +801,7 @@ pub struct Cli {
     )]
     pub stream: Option<StreamArg>,
     #[arg(
+        hide_short_help = true,
         long,
         value_enum,
         value_name = "on|off",
@@ -740,6 +810,7 @@ pub struct Cli {
     )]
     pub footer: Option<FooterArg>,
     #[arg(
+        hide_short_help = true,
         long,
         action = ArgAction::SetTrue,
         conflicts_with = "footer",
