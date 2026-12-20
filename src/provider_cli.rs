@@ -92,7 +92,9 @@ pub fn command() -> clap::Command {
 }
 
 fn parse_command() -> clap::Command {
-    let mut command = command();
+    let mut command = command()
+        .after_help("Run 'commandagent --help' for all options.")
+        .after_long_help("");
     command.build();
     command
         .mut_arg("help", |argument| argument.help_heading("Help"))

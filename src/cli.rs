@@ -111,10 +111,6 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     about = "Local-first coding agent with verified minimal-loop and structured-plan workflows"
 )]
 #[command(version = crate::build_info::VERSION)]
-#[command(
-    after_help = "Run 'commandagent --help' for all options.",
-    after_long_help = ""
-)]
 #[command(group(
     ArgGroup::new("pack_direct_action")
         .args(["packs", "pack_verify", "pack_pin"])

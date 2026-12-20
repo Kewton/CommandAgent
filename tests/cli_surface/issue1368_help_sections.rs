@@ -190,3 +190,17 @@ fn long_help_lists_every_public_flag_and_all_headings_without_the_short_note() {
         "--help must not include the short-help note:\n{help}"
     );
 }
+
+#[test]
+fn man_page_has_no_empty_extra_section_or_short_help_note() {
+    let man = rendered_help("--generate-man");
+    assert!(man.contains(".TH commandagent 1"), "{man}");
+    assert!(
+        !man.contains(".SH EXTRA"),
+        "the man page must not include an empty EXTRA section:\n{man}"
+    );
+    assert!(
+        !man.contains("Run 'commandagent --help'"),
+        "the man page must not include the short-help note:\n{man}"
+    );
+}
