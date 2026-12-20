@@ -32,5 +32,7 @@ pub(crate) fn write_completions(shell: Shell, writer: &mut dyn Write) -> anyhow:
 }
 
 pub(crate) fn write_man_page(writer: &mut dyn Write) -> std::io::Result<()> {
-    Man::new(crate::provider_cli::command()).render(writer)
+    let command =
+        crate::provider_cli::command().mut_args(|argument| argument.hide_short_help(false));
+    Man::new(command).render(writer)
 }
