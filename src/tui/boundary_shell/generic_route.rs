@@ -270,8 +270,10 @@ mod tests {
         ClassifierProvenance, ProposalStatus, RouteProposal, propose_route,
     };
     use crate::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
+    use crate::tui::boundary_shell::locale::GateOneLocale;
     use crate::tui::boundary_shell::presentation::{
-        render_gate_four, render_gate_one, render_gate_three,
+        render_gate_four, render_gate_four_with_locale, render_gate_one,
+        render_gate_one_with_locale, render_gate_three,
     };
     use crate::tui::boundary_shell::route::{
         DeterministicResolution, DeterministicRouteResult, ExplicitRouteBinding, RouteRequest,
@@ -1277,6 +1279,98 @@ mod tests {
                 .to_string()
                 .contains("generic runs have no Gate 3 acceptance"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn english_locale_renders_generic_card_and_terminal_summary() {
+        let dir = general_repo();
+        let events = dir.path().join("events.jsonl");
+        let mut shell = BoundaryShell::new(dir.path().join("confirmations"), Some(events.clone()));
+        let identity = generic_identity(dir.path(), UNKNOWN_CREATE_REQUEST, &mut shell);
+        let locator = crate::planner::pack::catalog::PackLocator::new(dir.path());
+
+        let full = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
+        for required in [
+            "# Gate 1 — Confirmation before execution",
+            "- Request: Create a pipe failure report",
+            "- Work: Create a new feature (create): generic (generic) / unknown (unknown)",
+            "- Profile: generic (unmeasured)",
+            "- Generic profile (unmeasured) has no profile-specific automatic acceptance contract",
+            "generic_execution_honesty — Execution honesty:",
+            "0 of 0 (unmeasured)",
+            "- Passing condition: Without a profile-specific acceptance contract, assurance stays unverified/static even when commands succeed",
+        ] {
+            assert!(full.contains(required), "missing {required:?}: {full}");
+        }
+        assert!(!full.contains("未計測"), "{full}");
+
+        let compact =
+            crate::tui::boundary_shell::compact_presentation::render_gate_one_compact_with_locale(
+                &identity,
+                &locator,
+                None,
+                GateOneLocale::En,
+            )
+            .unwrap();
+        for required in [
+            "# Gate 1 — Confirmation before execution (summary)",
+            "- Profile: generic / unmeasured",
+            "- Required check: generic_execution_honesty — Execution honesty:",
+            "- Confirm: [y] run / [n] cancel / [/detail] details",
+        ] {
+            assert!(
+                compact.contains(required),
+                "missing {required:?}: {compact}"
+            );
+        }
+        assert!(!compact.contains("未計測"), "{compact}");
+
+        let card_hash = match shell.state() {
+            BoundaryState::AwaitingConfirmation { card_hash, .. } => card_hash.clone(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+        shell.confirm(&card_hash).unwrap();
+        shell.dispatch(|_| Ok("done".to_string())).unwrap();
+        write_event(
+            &events,
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "effective_profile": "generic",
+                "status": "completed",
+                "ok": true,
+                "assurance_level": "static",
+                "final_acceptance_status": "full_success",
+            }),
+        );
+        let (generated, unmeasured_complete) =
+            sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+        let terminal = shell
+            .present_terminal_with_unmeasured_complete(
+                generated.markdown,
+                generated.full,
+                generated.section5,
+                unmeasured_complete,
+            )
+            .unwrap()
+            .clone();
+        let rendered =
+            render_gate_four_with_locale(&identity, &terminal, &[], GateOneLocale::En).unwrap();
+        assert!(
+            rendered.contains(
+                "Execution complete (generic / no dedicated verification contract, assurance level: unverified/static)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "Confirmed Full meaning: Without a profile-specific acceptance contract, assurance stays unverified/static even when commands succeed"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(GENERIC_UNMEASURED_TERMINAL_NOTICE),
+            "{rendered}"
         );
     }
 }

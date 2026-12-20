@@ -112,17 +112,20 @@ commandagent> Create a CLI --pattern filter command
 
 ![Gate 1 card in the terminal](../../assets/tutorial/cli-gate1.png)
 
-The card is rendered in Japanese by the product. Its sections are always the
-same, so you can read it even without the language:
+The CLI card is rendered in Japanese by default. Start with `--lang en`, set a
+top-level `lang = "en"` in `config.toml`, or run under an English locale
+(`LANG=en_US.UTF-8`) to render the same card in English; `--lang ja` and
+`LC_ALL=C` keep Japanese. The management GUI labels remain Japanese. The card
+sections are always the same:
 
-| Section | Meaning |
+| Section (Japanese / English) | Meaning |
 | --- | --- |
-| 実行する内容 | The request, the resolved intent/profile/family, and the contract it is bound to. |
-| 必須チェック | The checks (`C1`–`C4` for `python-cli`) that must pass for a full verdict. |
-| 類似実行の結果 | How many comparable recorded runs passed all checks, and the evidence path. |
-| ファイルへのアクセス | The only directory the run may change. |
-| モデルとプリセット | Planner/executor models, preset, and any pinned verification pack. |
-| 確認 | The card hash. Any change to the card changes this hash. |
+| 実行する内容 / What will run | The request, the resolved intent/profile/family, and the contract it is bound to. |
+| 必須チェック / Required checks | The checks (`C1`–`C4` for `python-cli`) that must pass for a full verdict. |
+| 類似実行の結果 / Similar run results | How many comparable recorded runs passed all checks, and the evidence path. |
+| ファイルへのアクセス / File access | The only directory the run may change. |
+| モデルとプリセット / Models and presets | Planner/executor models, preset, and any pinned verification pack. |
+| 確認 / Confirmation | The card hash. Any change to the card changes this hash. |
 
 Nothing has been executed yet. If the card does not describe what you meant,
 do not confirm it; type a corrected request and a new card appears.
