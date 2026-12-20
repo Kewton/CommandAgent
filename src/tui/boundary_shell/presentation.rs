@@ -342,9 +342,6 @@ pub(super) fn contract_check_description(
 }
 
 fn full_meaning(identity: &ConfirmationIdentity, locale: GateOneLocale) -> &str {
-    if identity.draft_manifest.is_some() && identity.full_meaning == DRAFT_FULL_MEANING {
-        return locale.draft_full_meaning();
-    }
     match (identity.profile.as_str(), identity.intent.as_str()) {
         ("python-cli", "create") => locale.full_meaning_text(FullMeaningKey::PythonCliCreate),
         ("data", "create") => locale.full_meaning_text(FullMeaningKey::DataCreate),
@@ -353,6 +350,9 @@ fn full_meaning(identity: &ConfirmationIdentity, locale: GateOneLocale) -> &str 
         ("generic", _) => locale.generic_full_meaning(),
         (_, "fix") => locale.full_meaning_text(FullMeaningKey::Fix),
         (_, "investigate") => locale.full_meaning_text(FullMeaningKey::Investigate),
+        _ if identity.draft_manifest.is_some() && identity.full_meaning == DRAFT_FULL_MEANING => {
+            locale.draft_full_meaning()
+        }
         _ => identity.full_meaning.as_str(),
     }
 }
@@ -1340,5 +1340,44 @@ inject:
             "{overlay_card}"
         );
         assert!(!overlay_card.contains("（admitted）"), "{overlay_card}");
+    }
+
+    #[test]
+    fn draft_fix_card_keeps_the_preexisting_japanese_condition_and_english_fix() {
+        use crate::tui::boundary_shell::locale::DRAFT_FULL_MEANING;
+
+        let temp = tempfile::tempdir().unwrap();
+        let locator = PackLocator::new(temp.path());
+        let mut draft = identity(PackSelection::None);
+        draft.intent = "fix".to_string();
+        draft.draft_manifest = Some(DraftManifestIdentity {
+            source: "operator-local".to_string(),
+            path: "profiles/static-site.yaml".to_string(),
+            hash: "sha256:draft".to_string(),
+            assurance_ceiling: "static".to_string(),
+            base_profile: None,
+        });
+        draft.full_meaning = DRAFT_FULL_MEANING.to_string();
+
+        let ja = render_gate_one_with_locale(&draft, &locator, GateOneLocale::Ja).unwrap();
+        assert!(
+            ja.contains(
+                "- 合格の条件: 修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと"
+            ),
+            "{ja}"
+        );
+        assert!(
+            !ja.contains(&format!("- 合格の条件: {DRAFT_FULL_MEANING}")),
+            "{ja}"
+        );
+
+        let en = render_gate_one_with_locale(&draft, &locator, GateOneLocale::En).unwrap();
+        assert!(
+            en.contains(
+                "- Passing condition: The original problem reproduces before the fix, checks pass after the fix, and no regressions remain"
+            ),
+            "{en}"
+        );
+        assert!(!en.contains("修正前"), "{en}");
     }
 }
