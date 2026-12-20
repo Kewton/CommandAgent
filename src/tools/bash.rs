@@ -1768,14 +1768,35 @@ mod tests {
         assert_eq!(outcome.kind, BashOutcomeKind::Success);
         assert!(outcome.stdout.starts_with("1\n"), "{}", outcome.stdout);
         assert!(outcome.stdout.ends_with("10000\n"), "{}", outcome.stdout);
-        assert!(
-            outcome
-                .stdout
-                .contains("[commandagent: bash output truncated: omitted lines "),
-            "{}",
-            outcome.stdout
+
+        let original: String = (1..=10_000).map(|number| format!("{number}\n")).collect();
+        let marker_start = outcome.stdout.find("[commandagent:").expect("marker line");
+        let marker_end = marker_start
+            + outcome.stdout[marker_start..]
+                .find('\n')
+                .expect("marker newline");
+        let marker = &outcome.stdout[marker_start..marker_end];
+        let head_text = &outcome.stdout[..marker_start];
+        let tail_text = &outcome.stdout[marker_end + 1..];
+
+        let total_lines = original.lines().count();
+        let head_lines = head_text.lines().count();
+        let tail_lines = tail_text.lines().count();
+        let first = head_lines + 1;
+        let last = total_lines - tail_lines;
+        let omitted_lines = last - first + 1;
+        let omitted_bytes = original.len() - head_text.len() - tail_text.len();
+        let expected = format!(
+            "[commandagent: bash output truncated: omitted lines {first}-{last} ({omitted_lines} lines, {omitted_bytes} bytes) of {total_lines}; kept first {} and last {} bytes]",
+            head_text.len(),
+            tail_text.len()
         );
-        assert!(outcome.stdout.contains("of 10000;"), "{}", outcome.stdout);
+        assert_eq!(marker, expected, "{}", outcome.stdout);
+        assert!(
+            head_text.len() + tail_text.len() <= MAX_STREAM_BYTES,
+            "kept {} bytes",
+            head_text.len() + tail_text.len()
+        );
     }
 
     #[test]
@@ -1795,6 +1816,22 @@ mod tests {
         let stderr_marker = marker_bytes(&outcome.stderr);
         assert!(outcome.stdout.contains("bash output truncated"));
         assert!(outcome.stderr.contains("bash output truncated"));
+        assert_eq!(
+            outcome
+                .stdout
+                .lines()
+                .filter(|line| line.starts_with("[commandagent: bash output truncated"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome
+                .stderr
+                .lines()
+                .filter(|line| line.starts_with("[commandagent: bash output truncated"))
+                .count(),
+            1
+        );
         assert!(
             outcome.stdout.len() <= MAX_STREAM_BYTES + stdout_marker + 2,
             "stdout {} bytes",

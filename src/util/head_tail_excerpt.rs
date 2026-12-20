@@ -43,20 +43,22 @@ fn line_marker(
     )
 }
 
-fn byte_marker(
-    heading: &str,
-    line: usize,
-    total_lines: usize,
-    omitted_start: usize,
-    omitted_end: usize,
-    head_len: usize,
-    tail_len: usize,
-) -> String {
+fn byte_marker(heading: &str, value: &str, head_end: usize, tail_start: usize) -> String {
+    let start_line = line_number_at(value, head_end);
+    let end_line = line_number_at(value, tail_start - 1);
+    let total_lines = value.lines().count();
+    let head_len = head_end;
+    let tail_len = value.len() - tail_start;
+    let lines = if start_line == end_line {
+        format!("on line {start_line} of {total_lines}")
+    } else {
+        format!("on lines {start_line}-{end_line} of {total_lines}")
+    };
     format!(
-        "[commandagent: {heading}: omitted bytes {}-{} ({} bytes) on line {line} of {total_lines}; kept first {head_len} and last {tail_len} bytes]",
-        omitted_start + 1,
-        omitted_end,
-        omitted_end - omitted_start,
+        "[commandagent: {heading}: omitted bytes {}-{} ({} bytes) {lines}; kept first {head_len} and last {tail_len} bytes]",
+        head_end + 1,
+        tail_start,
+        tail_start - head_end,
     )
 }
 
@@ -66,14 +68,18 @@ fn byte_marker(
 fn line_split(value: &str, head_budget: usize, tail_budget: usize) -> Option<(usize, usize)> {
     let head_end = value[..floor_char_boundary(value, head_budget)].rfind('\n')? + 1;
     let boundary = ceil_char_boundary(value, value.len() - tail_budget);
-    let tail_start = boundary + value[boundary..].find('\n')? + 1;
+    let tail_start = if boundary > 0 && value.as_bytes()[boundary - 1] == b'\n' {
+        boundary
+    } else {
+        boundary + value[boundary..].find('\n')? + 1
+    };
     (tail_start < value.len() && head_end < tail_start).then_some((head_end, tail_start))
 }
 
 fn assemble(value: &str, head_end: usize, tail_start: usize, marker: &str) -> String {
     let mut out = String::with_capacity(head_end + marker.len() + 2 + (value.len() - tail_start));
     out.push_str(&value[..head_end]);
-    if !out.ends_with('\n') {
+    if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     out.push_str(marker);
@@ -109,15 +115,7 @@ pub fn head_tail_excerpt(value: &str, max: usize, head_budget: usize, heading: &
     }
     let head_end = floor_char_boundary(value, head_budget);
     let tail_start = ceil_char_boundary(value, value.len().saturating_sub(tail_budget));
-    let marker = byte_marker(
-        heading,
-        line_number_at(value, head_end),
-        value.lines().count(),
-        head_end,
-        tail_start,
-        head_end,
-        value.len() - tail_start,
-    );
+    let marker = byte_marker(heading, value, head_end, tail_start);
     assemble(value, head_end, tail_start, &marker)
 }
 
@@ -133,37 +131,82 @@ mod tests {
             .collect()
     }
 
-    fn body_bytes(excerpt: &str) -> usize {
-        let marker = excerpt
-            .lines()
-            .find(|line| line.starts_with("[commandagent:"))
-            .expect("marker line");
-        let kept = marker
-            .split("kept first ")
-            .nth(1)
-            .expect("kept byte counts")
-            .trim_end_matches(']');
-        let (first, last) = kept.split_once(" and last ").expect("two byte counts");
-        let first: usize = first.parse().expect("head bytes");
-        let last: usize = last.trim_end_matches(" bytes").parse().expect("tail bytes");
-        first + last
+    /// Splits an excerpt into its head text, marker line, and tail text.
+    fn split_excerpt(excerpt: &str) -> (&str, &str, &str) {
+        let start = excerpt.find("[commandagent:").expect("marker line");
+        let end = start + excerpt[start..].find('\n').expect("marker newline");
+        (&excerpt[..start], &excerpt[start..end], &excerpt[end + 1..])
+    }
+
+    fn newlines_before(value: &str, end: usize) -> usize {
+        value[..end].bytes().filter(|byte| *byte == b'\n').count()
+    }
+
+    /// Checks the line marker against the excerpt's own head and tail text.
+    fn assert_line_marker_matches_text(value: &str, max: usize, head: usize) -> String {
+        let excerpt = head_tail_excerpt(value, max, head, BASH_HEADING);
+        let (head_text, marker, tail_text) = split_excerpt(&excerpt);
+        let total_lines = value.lines().count();
+        let head_lines = head_text.lines().count();
+        let tail_lines = tail_text.lines().count();
+        let first = head_lines + 1;
+        let last = total_lines - tail_lines;
+        let omitted_lines = last - first + 1;
+        let omitted_bytes = value.len() - head_text.len() - tail_text.len();
+        let expected = format!(
+            "[commandagent: {BASH_HEADING}: omitted lines {first}-{last} ({omitted_lines} lines, {omitted_bytes} bytes) of {total_lines}; kept first {} and last {} bytes]",
+            head_text.len(),
+            tail_text.len()
+        );
+        assert_eq!(marker, expected, "excerpt:\n{excerpt}");
+        assert!(
+            head_text.len() + tail_text.len() <= max,
+            "kept {} bytes over max {max}",
+            head_text.len() + tail_text.len()
+        );
+        excerpt
+    }
+
+    /// Builds the exact expected output for a byte-basis split.
+    fn byte_split_expected(
+        value: &str,
+        head_end: usize,
+        tail_start: usize,
+        start_line: usize,
+        end_line: usize,
+    ) -> String {
+        let total_lines = value.lines().count();
+        let line_range = if start_line == end_line {
+            format!("on line {start_line} of {total_lines}")
+        } else {
+            format!("on lines {start_line}-{end_line} of {total_lines}")
+        };
+        let marker = format!(
+            "[commandagent: {BASH_HEADING}: omitted bytes {}-{} ({} bytes) {line_range}; kept first {head_end} and last {} bytes]",
+            head_end + 1,
+            tail_start,
+            tail_start - head_end,
+            value.len() - tail_start
+        );
+        let mut expected = value[..head_end].to_string();
+        if !expected.ends_with('\n') {
+            expected.push('\n');
+        }
+        expected.push_str(&marker);
+        expected.push('\n');
+        expected.push_str(&value[tail_start..]);
+        expected
     }
 
     #[test]
     fn keeps_head_and_tail_with_line_marker() {
         let value = numbered_lines(4_400);
-        let excerpt = head_tail_excerpt(&value, 24_000, 8_000, BASH_HEADING);
+        let excerpt = assert_line_marker_matches_text(&value, 24_000, 8_000);
 
         assert!(excerpt.starts_with("line 1\n"), "{excerpt}");
         assert!(excerpt.ends_with("line 4400\n"), "{excerpt}");
         assert!(excerpt.contains("line 500\n"));
         assert!(excerpt.contains("line 4000\n"));
-        assert!(
-            excerpt.contains("[commandagent: bash output truncated: omitted lines "),
-            "{excerpt}"
-        );
-        assert!(excerpt.contains("of 4400;"), "{excerpt}");
-        assert!(body_bytes(&excerpt) <= 24_000, "{}", body_bytes(&excerpt));
     }
 
     #[test]
@@ -176,36 +219,54 @@ mod tests {
 
         let one_over = format!("{}\n", "a".repeat(100));
         let excerpt = head_tail_excerpt(&one_over, 100, 40, BASH_HEADING);
-        assert!(excerpt.contains("omitted bytes"), "{excerpt}");
-        assert!(excerpt.starts_with("aaaa"), "{excerpt}");
-        assert!(excerpt.ends_with('\n'), "{excerpt}");
-        assert!(body_bytes(&excerpt) <= 100, "{}", body_bytes(&excerpt));
+        assert_eq!(
+            excerpt,
+            byte_split_expected(&one_over, 40, 41, 1, 1),
+            "{excerpt}"
+        );
     }
 
     #[test]
     fn line_aligned_split_handles_multibyte_lines() {
         let value = "あああ\n".repeat(100);
-        let excerpt = head_tail_excerpt(&value, 120, 50, BASH_HEADING);
+        assert!(!value.is_char_boundary(52), "the head budget splits a char");
+        assert!(
+            !value.is_char_boundary(value.len() - (117 - 52)),
+            "the tail boundary splits a char"
+        );
+        let excerpt = assert_line_marker_matches_text(&value, 117, 52);
 
         assert!(excerpt.starts_with("あああ\n"), "{excerpt}");
         assert!(excerpt.ends_with("あああ\n"), "{excerpt}");
-        assert!(excerpt.contains("omitted lines"), "{excerpt}");
-        assert!(body_bytes(&excerpt) <= 120, "{}", body_bytes(&excerpt));
+        let (head_text, _, tail_text) = split_excerpt(&excerpt);
+        assert_eq!(head_text.len(), 50);
+        assert_eq!(tail_text.len(), 60);
     }
 
     #[test]
     fn byte_split_handles_multibyte_boundaries_on_both_sides() {
-        let value = "あ".repeat(2_000);
-        let excerpt = head_tail_excerpt(&value, 1_000, 400, BASH_HEADING);
-
-        assert!(excerpt.contains("omitted bytes"), "{excerpt}");
-        let body: String = excerpt
-            .lines()
-            .filter(|line| !line.starts_with("[commandagent:"))
-            .collect();
-        assert_eq!(body.chars().count(), 333);
-        assert!(body.chars().all(|ch| ch == 'あ'), "{body}");
-        assert!(body_bytes(&excerpt) <= 1_000, "{}", body_bytes(&excerpt));
+        for (ch, repeat, max, head, head_end, tail_start) in [
+            ('あ', 2_000usize, 1_001usize, 400usize, 399usize, 5_400usize),
+            ('😀', 2_000, 1_001, 398, 396, 7_400),
+        ] {
+            let value = ch.to_string().repeat(repeat);
+            let tail_budget = max - head;
+            assert!(
+                !value.is_char_boundary(head),
+                "{ch}: the head budget splits a char"
+            );
+            assert!(
+                !value.is_char_boundary(value.len() - tail_budget),
+                "{ch}: the tail boundary splits a char"
+            );
+            let excerpt = head_tail_excerpt(&value, max, head, BASH_HEADING);
+            assert_eq!(
+                excerpt,
+                byte_split_expected(&value, head_end, tail_start, 1, 1),
+                "{ch}"
+            );
+            assert!(head_end + (value.len() - tail_start) <= max, "{ch}");
+        }
     }
 
     #[test]
@@ -213,11 +274,83 @@ mod tests {
         let value = "x".repeat(50_000);
         let excerpt = head_tail_excerpt(&value, 24_000, 8_000, BASH_HEADING);
 
-        assert!(excerpt.contains("omitted bytes 8001-34000"), "{excerpt}");
-        assert!(excerpt.contains("on line 1 of 1"), "{excerpt}");
+        assert_eq!(
+            excerpt,
+            byte_split_expected(&value, 8_000, 34_000, 1, 1),
+            "{excerpt}"
+        );
         assert!(excerpt.starts_with(&"x".repeat(100)), "{excerpt}");
         assert!(excerpt.ends_with(&"x".repeat(100)), "{excerpt}");
-        assert!(body_bytes(&excerpt) <= 24_000, "{}", body_bytes(&excerpt));
+    }
+
+    /// The head budget sits inside one long first line, so the line-aligned
+    /// split fails there while the tail still lands in short lines.
+    #[test]
+    fn byte_marker_reports_every_omitted_line_below_a_long_head_line() {
+        let mut value = format!("{}\n", "x".repeat(10_000));
+        for number in 1..=500 {
+            value.push_str(&format!("short line {number:04} {}\n", "s".repeat(23)));
+        }
+        assert!(value.len() > 24_000);
+        let head_end = 8_000;
+        let tail_start = value.len() - 16_000;
+        let start_line = newlines_before(&value, head_end) + 1;
+        let end_line = newlines_before(&value, tail_start - 1) + 1;
+        assert_eq!(start_line, 1);
+        assert!(start_line < end_line, "{start_line} vs {end_line}");
+
+        let excerpt = head_tail_excerpt(&value, 24_000, 8_000, BASH_HEADING);
+        assert_eq!(
+            excerpt,
+            byte_split_expected(&value, head_end, tail_start, start_line, end_line),
+            "{excerpt}"
+        );
+    }
+
+    /// The tail budget sits inside one long last line, so only the tail side
+    /// fails the line-aligned split.
+    #[test]
+    fn byte_marker_reports_every_omitted_line_above_a_long_tail_line() {
+        let mut value = String::new();
+        for number in 1..=500 {
+            value.push_str(&format!("short line {number:04} {}\n", "s".repeat(23)));
+        }
+        value.push_str(&"y".repeat(20_000));
+        assert!(value.len() > 24_000);
+        let head_end = 8_000;
+        let tail_start = value.len() - 16_000;
+        let start_line = newlines_before(&value, head_end) + 1;
+        let end_line = newlines_before(&value, tail_start - 1) + 1;
+        assert_eq!(end_line, 501);
+        assert!(start_line < end_line, "{start_line} vs {end_line}");
+
+        let excerpt = head_tail_excerpt(&value, 24_000, 8_000, BASH_HEADING);
+        assert_eq!(
+            excerpt,
+            byte_split_expected(&value, head_end, tail_start, start_line, end_line),
+            "{excerpt}"
+        );
+    }
+
+    #[test]
+    fn tail_start_reuses_a_boundary_that_follows_a_newline() {
+        let value: String = (0..100).map(|number| format!("{number:04}\n")).collect();
+        let excerpt = head_tail_excerpt(&value, 220, 20, BASH_HEADING);
+        let (head_text, _, tail_text) = split_excerpt(&excerpt);
+
+        assert_eq!(head_text.len(), 20);
+        assert_eq!(tail_text.len(), 200);
+        assert!(head_text.ends_with("0003\n"), "{head_text}");
+        assert!(tail_text.starts_with("0060\n"), "{tail_text}");
+    }
+
+    #[test]
+    fn empty_head_does_not_emit_a_leading_blank_line() {
+        let value = "z".repeat(200);
+        let excerpt = head_tail_excerpt(&value, 50, 0, BASH_HEADING);
+
+        assert!(excerpt.starts_with("[commandagent:"), "{excerpt}");
+        assert!(excerpt.ends_with(&"z".repeat(50)), "{excerpt}");
     }
 
     #[test]
@@ -226,9 +359,10 @@ mod tests {
         value.push_str(&"m\n".repeat(20_000));
         value.push_str("TAIL\n");
         let excerpt = head_tail_excerpt(&value, 24_000, 8_000, BASH_HEADING);
+        let (head_text, _, tail_text) = split_excerpt(&excerpt);
 
         assert_eq!(excerpt.matches("HEAD\n").count(), 1, "{excerpt}");
         assert_eq!(excerpt.matches("TAIL\n").count(), 1, "{excerpt}");
-        assert!(body_bytes(&excerpt) <= 24_000, "{}", body_bytes(&excerpt));
+        assert!(head_text.len() + tail_text.len() <= 24_000);
     }
 }
