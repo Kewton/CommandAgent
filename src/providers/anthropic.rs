@@ -617,6 +617,8 @@ fn parse_response(body: &str) -> anyhow::Result<(AssistantReply, ProviderRespons
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::tools::registry::ToolRegistry;
@@ -665,6 +667,252 @@ mod tests {
             String::from_utf8_lossy(&data).to_string()
         });
         (format!("http://{address}"), handle)
+    }
+
+    /// A loopback server that counts every request it receives and answers it, so
+    /// a regression that builds and sends a client is visible as a count above
+    /// zero instead of a hang.
+    struct CountingServer {
+        base_url: String,
+        requests: std::sync::Arc<AtomicUsize>,
+        stop: std::sync::Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CountingServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let base_url = format!("http://{}", listener.local_addr().expect("address"));
+            let requests = std::sync::Arc::new(AtomicUsize::new(0));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let counted = requests.clone();
+            let stopped = stop.clone();
+            let handle = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buffer = [0_u8; 4096];
+                            let _ = stream.read(&mut buffer);
+                            let body = r#"{"id":"msg_mock","content":[],"usage":{"input_tokens":1,"output_tokens":1}}"#;
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn base_url(&self) -> &str {
+            &self.base_url
+        }
+
+        fn finish(mut self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    fn config_from(root: &std::path::Path, args: &[&str]) -> anyhow::Result<Config> {
+        let cwd = root.to_string_lossy().into_owned();
+        let state = root.join("state").to_string_lossy().into_owned();
+        let mut argv = vec![
+            "commandagent".to_string(),
+            "--cwd".to_string(),
+            cwd,
+            "--state-dir".to_string(),
+            state,
+        ];
+        argv.extend(args.iter().map(|arg| arg.to_string()));
+        let parsed = crate::provider_cli::parse_from(argv).expect("cli");
+        Config::from_cli(parsed.cli)
+    }
+
+    /// If a refusal regressed and a config resolved, this sends once to the
+    /// counting server so the test fails on the observed request.
+    fn send_probe_to_mock(mock: &CountingServer) {
+        let mut client = AnthropicClient::for_test(mock.base_url());
+        let _ = client.send(
+            "claude-test",
+            &[ConversationMessage::user("hi")],
+            &[],
+            false,
+        );
+    }
+
+    /// A `usage_tariff` (Responses) wallet on the run, in its own ledger
+    /// directory. Only the direct Responses route is countable under it.
+    fn holding_a_responses_wallet(config: &mut Config, root: &std::path::Path) {
+        use crate::structured_budget::ledger::{CommandWrites, LedgerEntry};
+        use crate::structured_budget::ledger_v2::LedgerOpenV2;
+        use crate::structured_budget::policy_v2::RunBudgetPolicyV2;
+        use crate::structured_budget::policy_v2::test_support::{
+            WALLET as WALLET_V2, policy_v2_value,
+        };
+        use crate::structured_budget::test_support::FakeClock;
+        use crate::structured_budget::transport::RunBudgetHandle;
+        use crate::tools::os_sandbox::SandboxPolicy;
+
+        let mut value = policy_v2_value();
+        value["ledger_dir"] = json!(root.join("ledgers").to_str().unwrap());
+        let policy = RunBudgetPolicyV2::decode(value.to_string().as_bytes(), WALLET_V2).unwrap();
+        let workspace = config.workspace_root.clone();
+        let run_tmp = root.join("run-tmp");
+        std::fs::create_dir_all(&run_tmp).unwrap();
+        let writes = SandboxPolicy::with_home(&workspace, &run_tmp, root.join("home"));
+        let handle = RunBudgetHandle::open_responses(LedgerOpenV2 {
+            policy: std::sync::Arc::new(policy),
+            workspace: &workspace,
+            explicit_profile: None,
+            entry: LedgerEntry::Fresh,
+            clock: FakeClock::at(1),
+            command_writes: Some(CommandWrites::of(writes)),
+        })
+        .unwrap();
+        config.field_sources.run_budget = Some(std::sync::Arc::new(handle));
+    }
+
+    #[test]
+    fn think_with_only_anthropic_roles_is_refused_before_the_mock() {
+        let mock = CountingServer::start();
+        let root = tempfile::tempdir().unwrap();
+        let config = config_from(
+            root.path(),
+            &["--provider", "anthropic", "--model", "claude-x", "--think"],
+        );
+        if config.is_ok() {
+            send_probe_to_mock(&mock);
+        }
+        let error = config.unwrap_err().to_string();
+        assert!(
+            error.contains("--think requires provider or planner_provider to be ollama"),
+            "{error}"
+        );
+        assert_eq!(mock.finish(), 0, "a refused run must send no request");
+    }
+
+    #[test]
+    fn responses_api_with_an_anthropic_role_is_refused_before_the_mock() {
+        let mock = CountingServer::start();
+
+        let root = tempfile::tempdir().unwrap();
+        let executor = config_from(
+            root.path(),
+            &[
+                "--provider",
+                "anthropic",
+                "--model",
+                "claude-x",
+                "--api",
+                "responses",
+            ],
+        );
+        if executor.is_ok() {
+            send_probe_to_mock(&mock);
+        }
+        assert!(executor.unwrap_err().to_string().contains("Responses API"));
+
+        let root = tempfile::tempdir().unwrap();
+        let planner = config_from(
+            root.path(),
+            &[
+                "--provider",
+                "ollama",
+                "--model",
+                "qwen3",
+                "--planner-provider",
+                "anthropic",
+                "--planner-model",
+                "claude-x",
+                "--api",
+                "responses",
+            ],
+        );
+        if planner.is_ok() {
+            send_probe_to_mock(&mock);
+        }
+        assert!(planner.unwrap_err().to_string().contains("Responses API"));
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".commandagent")).unwrap();
+        std::fs::write(
+            root.path().join(".commandagent/config.toml"),
+            r#"
+[preset.cls]
+provider = "ollama"
+model = "qwen3"
+planner_provider = "ollama"
+planner_model = "qwen3"
+classifier_provider = "anthropic"
+classifier_model = "claude-x"
+"#,
+        )
+        .unwrap();
+        let classifier = config_from(root.path(), &["--preset", "cls", "--api", "responses"]);
+        if classifier.is_ok() {
+            send_probe_to_mock(&mock);
+        }
+        assert!(
+            classifier
+                .unwrap_err()
+                .to_string()
+                .contains("Responses API")
+        );
+
+        assert_eq!(mock.finish(), 0, "a refused run must send no request");
+    }
+
+    #[test]
+    fn responses_run_budget_with_anthropic_is_refused_before_the_mock() {
+        let mock = CountingServer::start();
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = config_from(
+            &workspace,
+            &["--provider", "anthropic", "--model", "claude-x"],
+        )
+        .expect("anthropic config");
+        holding_a_responses_wallet(&mut config, base.path());
+
+        let outcome = crate::providers::client_from_config_for_role(
+            &config,
+            crate::config::ProviderRole::Executor,
+        );
+        if outcome.is_ok() {
+            send_probe_to_mock(&mock);
+        }
+        let error = outcome
+            .err()
+            .expect("the wallet must refuse the client")
+            .to_string();
+        assert!(
+            error.contains("the run budget refused the client"),
+            "{error}"
+        );
+        assert!(error.contains("RouteNotCountable"), "{error}");
+        assert_eq!(mock.finish(), 0, "a refused run must send no request");
     }
 
     #[test]
