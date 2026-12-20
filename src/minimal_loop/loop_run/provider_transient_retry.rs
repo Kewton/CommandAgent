@@ -186,6 +186,32 @@ impl ProviderTransientRetry {
         self.attempts = 0;
     }
 
+    /// Whether the loop should resend the turn after this provider call. A
+    /// timeout, an explicit `--chat-retries 0`, a success, or a non-retryable
+    /// error ends the turn as before.
+    pub(crate) fn should_resend(
+        &mut self,
+        outcome: &crate::provider_call::ProviderCallOutcome,
+        config: &crate::config::Config,
+        remaining: Duration,
+    ) -> bool {
+        if outcome.turn_timed_out(outcome.stream_settlement.timeout_cap_secs, outcome.elapsed)
+            || outcome.deadline_after_first_chunk
+            || config.chat_retries == 0
+        {
+            return false;
+        }
+        let Err(err) = outcome.result.as_ref() else {
+            return false;
+        };
+        self.on_error(
+            err,
+            remaining,
+            config.chat_timeout_secs,
+            config.eval_events_path.as_deref(),
+        )
+    }
+
     /// Records one failed turn attempt. Returns true when the caller must
     /// resend the same request after the backoff; false when the caller must
     /// end the turn as it always did. The retry and exhaustion events are

@@ -869,23 +869,11 @@ fn run_session_planned(
             step_wall_clock.record_sink(provider_stage.as_deref(), attempt_sink.clone());
             record_time_sink(&mut time_sinks, attempt_sink);
             step_wall_clock.stop_structured(config, &options, &time_sinks)?;
-            let attempt_settlement = chat_outcome.stream_settlement;
-            let attempt_timed_out = chat_outcome
-                .turn_timed_out(attempt_settlement.timeout_cap_secs, chat_outcome.elapsed)
-                || chat_outcome.deadline_after_first_chunk;
-            if attempt_timed_out {
-                break chat_outcome;
-            }
-            let retry = match chat_outcome.result.as_ref() {
-                Err(err) if config.chat_retries > 0 => transient_retry.on_error(
-                    err,
-                    step_wall_clock.remaining(Instant::now()),
-                    config.chat_timeout_secs,
-                    config.eval_events_path.as_deref(),
-                ),
-                _ => false,
-            };
-            if !retry {
+            if !transient_retry.should_resend(
+                &chat_outcome,
+                config,
+                step_wall_clock.remaining(Instant::now()),
+            ) {
                 break chat_outcome;
             }
         };
