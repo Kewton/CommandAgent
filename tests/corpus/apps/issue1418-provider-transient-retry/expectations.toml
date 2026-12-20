@@ -1,0 +1,27 @@
+case_id = "issue1418-provider-transient-retry"
+source = "Issue #1418: loop-layer transient provider retry emits provider_transient_retry (attempt, attempt_limit, error_class, backoff_ms, reason via body_snippet) and provider_transient_retry_exhausted (attempts, error_class, why). tests/corpus_regression.rs reads this file only by literal string matching (fixture_contains); the behavior is owned by src/minimal_loop/loop_run/provider_transient_retry.rs and its tests."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.json = [
+  "\"event\": \"provider_transient_retry\"",
+  "\"attempt\": 1",
+  "\"attempt_limit\": 2",
+  "\"error_class\": \"stream_after_partial_output\"",
+  "\"backoff_ms\": 1000",
+  "\"reason\": \"provider stream failed after partial output: SYNTHETIC_CORPUS_STREAM_TAIL\"",
+  "\"event\": \"provider_transient_retry_exhausted\"",
+  "\"attempts\": 3",
+  "\"why\": \"attempt_limit\""
+]
