@@ -29,6 +29,15 @@ Choose one installation path:
   and optional providers. `./scripts/setup.sh --check-only` changes nothing;
   `./scripts/setup.sh --yes` accepts its safe non-interactive defaults.
 
+The prebuilt installer selects a release archive for macOS and Linux (`x86_64`
+or `aarch64`) and verifies its SHA-256; any other target stops with
+`unsupported operating system or architecture`. On Windows, there is no native
+Windows build: run the Linux binary in WSL2 with an Ubuntu distribution, check
+the Landlock sandbox backend with `commandagent --doctor` (kernel 5.13 or
+newer), and keep the workspace in the Linux filesystem rather than under
+`/mnt/c`. See [Windows (WSL2)](../../README.md#windows-wsl2) for the WSL2 setup
+steps and Ollama host options.
+
 Confirm the binary you will run:
 
 ```bash

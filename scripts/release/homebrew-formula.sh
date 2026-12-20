@@ -6,6 +6,7 @@ version=""
 sha_aarch64_apple_darwin=""
 sha_x86_64_apple_darwin=""
 sha_x86_64_unknown_linux_musl=""
+sha_aarch64_unknown_linux_musl=""
 output=""
 repository="${COMMANDAGENT_HOMEBREW_REPOSITORY:-Kewton/CommandAgent}"
 
@@ -15,6 +16,7 @@ Usage: homebrew-formula.sh --version VERSION \
     --aarch64-apple-darwin SHA256 \
     --x86_64-apple-darwin SHA256 \
     --x86_64-unknown-linux-musl SHA256 \
+    --aarch64-unknown-linux-musl SHA256 \
     [--output FILE]
 
 Generate the commandagent Homebrew formula from the release archive SHA-256
@@ -25,6 +27,7 @@ checksums. The formula is written to FILE, or to standard output when no
   --aarch64-apple-darwin SHA256       SHA-256 of the macOS arm64 archive
   --x86_64-apple-darwin SHA256        SHA-256 of the macOS x86_64 archive
   --x86_64-unknown-linux-musl SHA256  SHA-256 of the Linux x86_64 archive
+  --aarch64-unknown-linux-musl SHA256 SHA-256 of the Linux aarch64 archive
   --output FILE                       Write the formula to FILE
   -h, --help                          Show this help
 EOF
@@ -55,6 +58,11 @@ while [ "$#" -gt 0 ]; do
         --x86_64-unknown-linux-musl)
             [ "$#" -ge 2 ] || fail "--x86_64-unknown-linux-musl requires a checksum"
             sha_x86_64_unknown_linux_musl=$2
+            shift 2
+            ;;
+        --aarch64-unknown-linux-musl)
+            [ "$#" -ge 2 ] || fail "--aarch64-unknown-linux-musl requires a checksum"
+            sha_aarch64_unknown_linux_musl=$2
             shift 2
             ;;
         --output)
@@ -92,6 +100,7 @@ validate_checksum() {
 validate_checksum aarch64-apple-darwin "$sha_aarch64_apple_darwin"
 validate_checksum x86_64-apple-darwin "$sha_x86_64_apple_darwin"
 validate_checksum x86_64-unknown-linux-musl "$sha_x86_64_unknown_linux_musl"
+validate_checksum aarch64-unknown-linux-musl "$sha_aarch64_unknown_linux_musl"
 
 download_root="https://github.com/$repository/releases/download/v$version"
 homepage="https://github.com/$repository"
@@ -116,6 +125,10 @@ class Commandagent < Formula
   end
 
   on_linux do
+    on_arm do
+      url "$download_root/commandagent-$version-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "$sha_aarch64_unknown_linux_musl"
+    end
     on_intel do
       url "$download_root/commandagent-$version-x86_64-unknown-linux-musl.tar.gz"
       sha256 "$sha_x86_64_unknown_linux_musl"

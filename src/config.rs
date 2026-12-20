@@ -17,6 +17,7 @@ pub mod compatible_reasoning_replay;
 pub mod credentials_store;
 pub(crate) mod default_preset;
 mod env_deferral;
+pub(crate) mod lang;
 mod num_predict;
 pub mod openrouter_routing;
 mod preset_keys;
@@ -504,7 +505,7 @@ impl Default for ConfigFieldSources {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Sourced<T> {
+pub(super) struct Sourced<T> {
     value: T,
     source: String,
 }
@@ -671,6 +672,7 @@ impl Config {
             .context("failed to canonicalize workspace root")?;
         toml_comment::validate_config_files(&workspace_root)?;
         validation::validate_config_files(&workspace_root)?;
+        lang::resolve(&workspace_root, cli.lang)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
         let preset = default_preset::load(&workspace_root, cli.preset.as_deref(), cli.no_preset)?;
         let default_preset_active = cli.preset.is_none() && !cli.no_preset && preset.is_some();
@@ -1034,13 +1036,22 @@ fn planner_model_tier(model: &str) -> PlannerModelTier {
         .unwrap_or(PlannerModelTier::Other)
 }
 
-fn read_top_level_key<T>(
+pub(super) fn read_top_level_key<T>(
     root: &Path,
     target_key: &str,
     parse: impl Fn(&Path, usize, &str, &str) -> anyhow::Result<T>,
 ) -> anyhow::Result<Option<Sourced<T>>> {
-    for path in config_paths(root) {
-        let text = match std::fs::read_to_string(&path) {
+    read_top_level_key_with_paths(&config_paths(root), target_key, parse)
+}
+
+pub(super) fn read_top_level_key_with_paths<T>(
+    paths: &[PathBuf],
+    target_key: &str,
+    parse: impl Fn(&Path, usize, &str, &str) -> anyhow::Result<T>,
+) -> anyhow::Result<Option<Sourced<T>>> {
+    for path in paths {
+        let path = path.as_path();
+        let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
@@ -1048,10 +1059,7 @@ fn read_top_level_key<T>(
             }
         };
         if let Err(error) = text.parse::<toml::Table>() {
-            bail!(
-                "{}",
-                validation::invalid_toml_location(&path, &text, &error)
-            );
+            bail!("{}", validation::invalid_toml_location(path, &text, &error));
         }
         // Issue #1219: develop parsed every top-level key of a file it opened,
         // so each key's `${ENV}` expansion was registered for redaction even
@@ -1060,7 +1068,7 @@ fn read_top_level_key<T>(
         let mut found: Option<Sourced<T>> = None;
         for (index, raw_line) in text.lines().enumerate() {
             let line_no = index + 1;
-            toml_comment::reject_uninterpretable(&path, line_no, raw_line)?;
+            toml_comment::reject_uninterpretable(path, line_no, raw_line)?;
             let line = strip_toml_comment(raw_line).trim();
             if line.starts_with('[') {
                 break;
@@ -1072,12 +1080,12 @@ fn read_top_level_key<T>(
             let value = value.trim();
             if key == target_key {
                 found = Some(sourced(
-                    parse(&path, line_no, key, value)?,
-                    config_file_source(&path),
+                    parse(path, line_no, key, value)?,
+                    config_file_source(path),
                 ));
                 continue;
             }
-            let _ = parse_top_level_key(&path, line_no, key, value);
+            let _ = parse_top_level_key(path, line_no, key, value);
         }
         if found.is_some() {
             return Ok(found);
@@ -1324,6 +1332,7 @@ fn parse_top_level_key(path: &Path, line_no: usize, key: &str, value: &str) -> a
         "stream" => parse_stream_value(path, line_no, key, value).map(drop),
         "prompt_layout" => parse_prompt_layout_value(path, line_no, key, value).map(drop),
         "plan_preset" => parse_plan_preset_value(path, line_no, key, value).map(drop),
+        "lang" => lang::parse_value(path, line_no, key, value).map(drop),
         _ => crate::minimal_loop::request_pattern::check_config_value(path, line_no, key, value),
     }
 }
