@@ -1,0 +1,24 @@
+case_id = "issue1417-stagnation-advisory"
+source = "Issue #1417: the additive stagnation_advisory event fixes the no_edit_turn_cap and read_only_streak triggers; tests/issue1417_stagnation_advisory.rs drives the public minimal loop over a loopback fake provider."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"event\":\"stagnation_advisory\"",
+  "\"trigger\":\"no_edit_turn_cap\"",
+  "\"trigger\":\"read_only_streak\"",
+  "\"tool_turns\":26",
+  "\"read_only_streak\":14",
+  "\"edit_count\":0"
+]
