@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -93,13 +92,7 @@ fn events_at(path: &Path) -> Vec<Value> {
 }
 
 fn git(root: &Path, arguments: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(arguments)
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {arguments:?}");
+    super::super::workspace_progress::git_for_test(root, arguments);
 }
 
 fn init_repo(root: &Path) {
@@ -182,7 +175,7 @@ fn losing_the_snapshot_resets_history() {
     let mut advisory = ready_advisory();
     let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 0);
     assert_eq!(blocked, None);
-    std::fs::remove_dir_all(root.join(".git")).unwrap();
+    std::fs::rename(root.join(".git"), root.join(".git-moved")).unwrap();
     let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 1);
     assert_eq!(blocked, None);
     assert_eq!(guard.history.len(), 1);
@@ -208,13 +201,11 @@ fn gaining_a_snapshot_resets_history() {
 
 #[test]
 fn null_sink_failures_block_in_git_and_non_git_workspaces() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
     for git_workspace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
         if git_workspace {
             init_repo(&root);
-        } else {
-            let _ = std::fs::remove_dir_all(root.join(".git"));
         }
         let mut guard = guard_at(&root);
         let mut advisory = ready_advisory();

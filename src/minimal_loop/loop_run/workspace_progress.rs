@@ -426,12 +426,17 @@ fn bounded_digest(path: &Path) -> String {
 }
 
 #[cfg(test)]
+pub(super) fn git_for_test(root: &Path, arguments: &[&str]) {
+    tests::git(root, arguments);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
 
-    fn git(root: &Path, arguments: &[&str]) {
+    pub(super) fn git(root: &Path, arguments: &[&str]) {
         let status = Command::new("git")
             .arg("-C")
             .arg(root)
