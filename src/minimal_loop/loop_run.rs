@@ -869,11 +869,8 @@ fn run_session_planned(
             step_wall_clock.record_sink(provider_stage.as_deref(), attempt_sink.clone());
             record_time_sink(&mut time_sinks, attempt_sink);
             step_wall_clock.stop_structured(config, &options, &time_sinks)?;
-            if !transient_retry.should_resend(
-                &chat_outcome,
-                config,
-                step_wall_clock.remaining(Instant::now()),
-            ) {
+            let retry_remaining = step_wall_clock.remaining(Instant::now());
+            if !transient_retry.should_resend(&chat_outcome, config, retry_remaining, ui) {
                 break chat_outcome;
             }
         };

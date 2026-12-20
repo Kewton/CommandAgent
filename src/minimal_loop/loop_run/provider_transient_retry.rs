@@ -194,6 +194,7 @@ impl ProviderTransientRetry {
         outcome: &crate::provider_call::ProviderCallOutcome,
         config: &crate::config::Config,
         remaining: Duration,
+        ui: &dyn crate::tui::InteractionUi,
     ) -> bool {
         if outcome.turn_timed_out(outcome.stream_settlement.timeout_cap_secs, outcome.elapsed)
             || outcome.deadline_after_first_chunk
@@ -204,11 +205,12 @@ impl ProviderTransientRetry {
         let Err(err) = outcome.result.as_ref() else {
             return false;
         };
-        self.on_error(
+        self.record_failure(
             err,
             remaining,
             config.chat_timeout_secs,
             config.eval_events_path.as_deref(),
+            &mut |attempt, attempt_limit| ui.notify_provider_resend(attempt, attempt_limit),
         )
     }
 
@@ -216,12 +218,30 @@ impl ProviderTransientRetry {
     /// resend the same request after the backoff; false when the caller must
     /// end the turn as it always did. The retry and exhaustion events are
     /// emitted here.
+    #[cfg(test)]
     pub(crate) fn on_error(
         &mut self,
         err: &anyhow::Error,
         remaining: Duration,
         chat_timeout_secs: u64,
         events_path: Option<&Path>,
+    ) -> bool {
+        self.record_failure(
+            err,
+            remaining,
+            chat_timeout_secs,
+            events_path,
+            &mut |_, _| {},
+        )
+    }
+
+    fn record_failure(
+        &mut self,
+        err: &anyhow::Error,
+        remaining: Duration,
+        chat_timeout_secs: u64,
+        events_path: Option<&Path>,
+        notify: &mut dyn FnMut(usize, usize),
     ) -> bool {
         let message = err.to_string();
         let class = classify(&message);
@@ -244,6 +264,7 @@ impl ProviderTransientRetry {
         }
         self.retries += 1;
         emit_retry(events_path, self.retries, class, backoff, &message);
+        notify(self.retries, MAX_RETRIES);
         sleep_for(backoff);
         true
     }
@@ -337,11 +358,43 @@ mod tests {
     use crate::providers::{AssistantReply, ChatClient};
     use crate::state::{ConversationMessage, SessionSnapshot, ToolCall};
     use crate::tools::registry::ToolSpec;
-    use crate::tui::NOOP_UI;
+    use crate::tui::status::UiStatus;
+    use crate::tui::{InteractionUi, NOOP_UI, UiGuard};
     use reqwest::StatusCode;
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, MutexGuard};
+
+    #[derive(Clone, Default)]
+    struct RecordingUi {
+        resends: Arc<Mutex<Vec<(usize, usize)>>>,
+    }
+
+    impl RecordingUi {
+        fn calls(&self) -> Vec<(usize, usize)> {
+            self.resends.lock().unwrap().clone()
+        }
+    }
+
+    impl InteractionUi for RecordingUi {
+        fn before_model_call(&self, _label: &str) -> UiGuard {
+            UiGuard::noop()
+        }
+
+        fn before_tool_call(&self, _name: &str) -> UiGuard {
+            UiGuard::noop()
+        }
+
+        fn publish_status(&self, _status: UiStatus) {}
+
+        fn interrupted(&self) -> bool {
+            false
+        }
+
+        fn notify_provider_resend(&self, attempt: usize, attempt_limit: usize) {
+            self.resends.lock().unwrap().push((attempt, attempt_limit));
+        }
+    }
 
     #[derive(Clone)]
     struct Fake {
@@ -500,13 +553,22 @@ mod tests {
         session: &mut SessionSnapshot,
         config: &Config,
     ) -> anyhow::Result<crate::minimal_loop::loop_run::RunSessionOutcome> {
+        run_with_ui(fake, session, config, &NOOP_UI)
+    }
+
+    fn run_with_ui(
+        fake: &mut Fake,
+        session: &mut SessionSnapshot,
+        config: &Config,
+        ui: &dyn InteractionUi,
+    ) -> anyhow::Result<crate::minimal_loop::loop_run::RunSessionOutcome> {
         run_session_with_outcome_with_ui(
             fake,
             session,
             "Summarize this workspace.",
             &[],
             config,
-            &NOOP_UI,
+            ui,
         )
     }
 
@@ -720,6 +782,46 @@ mod tests {
         assert!(!retry);
         assert!(sleeps.is_empty());
         assert!(!fresh_path.exists());
+    }
+
+    #[test]
+    fn resend_notifications_are_sent_once_per_retry_and_never_without_one() {
+        let failure = "provider stream failed after partial output: OpenAI-compatible stream failed with an inline error";
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path().to_path_buf());
+        let mut fake = Fake::new(vec![
+            Err(anyhow::anyhow!(failure)),
+            Err(anyhow::anyhow!(failure)),
+            Err(anyhow::anyhow!(failure)),
+        ]);
+        let mut session = SessionSnapshot::new();
+        let ui = RecordingUi::default();
+        let (result, sleeps) = capture_sleeps(|| run_with_ui(&mut fake, &mut session, &cfg, &ui));
+        assert!(result.is_err());
+        assert_eq!(sleeps, vec![FIRST_RETRY_BACKOFF, SECOND_RETRY_BACKOFF]);
+        assert_eq!(ui.calls(), vec![(1, 2), (2, 2)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path().to_path_buf());
+        let bad_request = http_status_text(StatusCode::BAD_REQUEST);
+        let mut fake = Fake::new(vec![Err(anyhow::anyhow!("{bad_request}"))]);
+        let mut session = SessionSnapshot::new();
+        let ui = RecordingUi::default();
+        let (result, sleeps) = capture_sleeps(|| run_with_ui(&mut fake, &mut session, &cfg, &ui));
+        assert!(result.is_err());
+        assert!(sleeps.is_empty());
+        assert!(ui.calls().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path().to_path_buf());
+        let mut fake = Fake::new(vec![Ok(AssistantReply::text("done"))]);
+        let mut session = SessionSnapshot::new();
+        let ui = RecordingUi::default();
+        let (result, sleeps) = capture_sleeps(|| run_with_ui(&mut fake, &mut session, &cfg, &ui));
+        assert_eq!(result.unwrap().final_text, "done");
+        assert!(sleeps.is_empty());
+        assert!(ui.calls().is_empty());
     }
 
     #[test]

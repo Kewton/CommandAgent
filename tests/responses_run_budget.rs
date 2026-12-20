@@ -1821,20 +1821,180 @@ mod off_control {
     }
 }
 
+/// Issue #1418: takes the loop-layer resends back out of the off-control
+/// record before the base comparison. Only `direct-responses-retry` carries
+/// them; every other row must have no retry event and the same connections.
+fn without_loop_retry_additions(base: &Value, now: &mut Value) {
+    let id = now["id"].as_str().unwrap();
+    let lines = now["events"].as_array().unwrap().clone();
+    let parse = |line: &Value| serde_json::from_str::<Value>(line.as_str().unwrap()).unwrap();
+    let events = lines.iter().map(parse).collect::<Vec<_>>();
+    let named = |name: &str| {
+        events
+            .iter()
+            .filter(|event| event["event"] == name)
+            .collect::<Vec<_>>()
+    };
+    let retries = named("provider_transient_retry");
+    let exhausted = named("provider_transient_retry_exhausted");
+    if id != "direct-responses-retry" {
+        assert!(
+            retries.is_empty(),
+            "{id}: unexpected provider_transient_retry: {retries:?}"
+        );
+        assert!(
+            exhausted.is_empty(),
+            "{id}: unexpected provider_transient_retry_exhausted: {exhausted:?}"
+        );
+        assert_eq!(
+            now["connects"], base["connects"],
+            "{id}: connects changed without a retry"
+        );
+        return;
+    }
+    let base_connects = base["connects"].as_u64().unwrap();
+    assert_eq!(base_connects, 2, "{id}: base connects");
+    assert_eq!(
+        now["connects"],
+        json!(base_connects * 3),
+        "{id}: three loop attempts, each with its provider retry"
+    );
+    assert_eq!(now["connects"], json!(6), "{id}: connects");
+    assert_eq!(retries.len(), 2, "{id}: {retries:?}");
+    for (index, retry) in retries.iter().enumerate() {
+        assert_eq!(retry["attempt"], json!(index + 1), "{id}: {retry}");
+        assert_eq!(retry["attempt_limit"], json!(2), "{id}: {retry}");
+    }
+    assert_eq!(exhausted.len(), 1, "{id}: {exhausted:?}");
+    assert_eq!(exhausted[0]["attempts"], json!(3), "{id}: {exhausted:?}");
+    let base_lines = base["events"].as_array().unwrap();
+    let base_events = base_lines.iter().map(parse).collect::<Vec<_>>();
+    let added = [
+        "provider_request",
+        "provider_retry",
+        "provider_error",
+        "provider_turn_duration",
+    ];
+    for name in added {
+        let base_count = base_events
+            .iter()
+            .filter(|event| event["event"] == name)
+            .count();
+        let now_count = events.iter().filter(|event| event["event"] == name).count();
+        assert_eq!(base_count, 1, "{id}: {name} in base");
+        assert_eq!(now_count, base_count + 2, "{id}: {name} count");
+        let base_text = base_lines
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .find(|line| {
+                let event: Value = serde_json::from_str(line).unwrap();
+                event["event"] == name
+            })
+            .unwrap();
+        let copies = lines
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .filter(|line| {
+                let event: Value = serde_json::from_str(line).unwrap();
+                event["event"] == name
+            })
+            .collect::<Vec<_>>();
+        if name == "provider_turn_duration" {
+            let base_value: Value = serde_json::from_str(base_text).unwrap();
+            let parsed = copies
+                .iter()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(parsed[0], base_value, "{id}: first {name} line");
+            assert_eq!(parsed[1], parsed[2], "{id}: resend {name} lines");
+            let mut extra = parsed[1].clone();
+            assert_eq!(
+                extra["estimated_stable_prefix_chars"],
+                json!(2375),
+                "{id}: resend {name} prefix estimate"
+            );
+            extra["estimated_stable_prefix_chars"] = json!(0);
+            assert_eq!(extra, base_value, "{id}: resend {name} fields");
+        } else {
+            for line in &copies {
+                assert_eq!(*line, base_text, "{id}: {name} line");
+            }
+        }
+    }
+    let mut kept_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut kept = lines
+        .iter()
+        .filter(|line| {
+            let text = line.as_str().unwrap();
+            let event: Value = serde_json::from_str(text).unwrap();
+            let name = event["event"].as_str().unwrap();
+            if name == "provider_transient_retry" || name == "provider_transient_retry_exhausted" {
+                return false;
+            }
+            if added.contains(&name) {
+                let count = kept_counts.entry(name.to_string()).or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for (name, pointer) in [
+        (
+            "tui_command_stop",
+            "/time_profile/estimated_prompt_tokens_sent",
+        ),
+        ("time_profile", "/profile/estimated_prompt_tokens_sent"),
+    ] {
+        let base_value = base_events
+            .iter()
+            .find(|event| event["event"] == name)
+            .and_then(|event| event.pointer(pointer))
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("{id}: base {name} {pointer}"));
+        assert_eq!(base_value, 588, "{id}: base {name} {pointer}");
+        let index = kept
+            .iter()
+            .position(|line| {
+                let event: Value = serde_json::from_str(line.as_str().unwrap()).unwrap();
+                event["event"] == name
+            })
+            .unwrap_or_else(|| panic!("{id}: no {name} event"));
+        let mut event: Value = serde_json::from_str(kept[index].as_str().unwrap()).unwrap();
+        let now_value = event
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("{id}: no {name} {pointer}"));
+        assert_eq!(
+            now_value,
+            base_value * 3,
+            "{id}: {name} {pointer} counts the three turns"
+        );
+        *event.pointer_mut(pointer).unwrap() = json!(base_value);
+        kept[index] = json!(event.to_string());
+    }
+    now["events"] = json!(kept);
+    now["connects"] = base["connects"].clone();
+}
+
 #[test]
 fn ac7_with_no_wallet_a_run_is_what_the_base_recorded() {
     let golden: Value =
         serde_json::from_str(&std::fs::read_to_string(off_control::GOLDEN).unwrap()).unwrap();
     let paths = golden["paths"].as_array().unwrap();
-    let current = off_control::record_all();
+    let mut current = off_control::record_all();
     assert_eq!(current.len(), paths.len());
     let mut found = Vec::new();
     let mut cache_write_lines = 0;
-    for (base, now) in paths.iter().zip(&current) {
+    for (base, now) in paths.iter().zip(current.iter_mut()) {
         // Issue #1104: before the two provider fields are removed for the byte comparison, each
         // turn carries the value its fake reported (or no field when none was reported), and no
         // other event line carries either name.
         off_control::assert_provider_finish_reasons(now["id"].as_str().unwrap(), now);
+        without_loop_retry_additions(base, now);
         found.extend(off_control::differences(base, now));
         assert_eq!(now["ledger_files"], json!(0), "no ledger with no wallet");
         // The count is of #1006's own fields only: the two #1104 names never make it pass.
