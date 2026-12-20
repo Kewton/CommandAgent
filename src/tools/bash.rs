@@ -14,6 +14,10 @@ mod search_path;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_STREAM_BYTES: usize = 24_000;
+/// Issue #1415: of the 24,000-byte stream cap, keep 8,000 at the head and
+/// 16,000 at the tail; failures usually sit at the end of the output.
+const BASH_STREAM_HEAD_BYTES: usize = 8_000;
+const BASH_STREAM_HEADING: &str = "bash output truncated";
 /// The fixed text that replaces the caller's command in an error message.
 /// Issue #557 keeps the error kind and prefix but never echoes the command.
 const OMITTED_COMMAND: &str = "command text omitted";
@@ -1125,11 +1129,26 @@ fn path_reference_rejection(
 }
 
 fn truncate_stream(value: &str) -> String {
-    let limit = if crate::minimal_loop::kev_client::is_kev_enabled() {
-        crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES
+    if crate::minimal_loop::kev_client::is_kev_enabled() {
+        truncate_kev_delegated_stream(value)
     } else {
-        MAX_STREAM_BYTES
-    };
+        truncate_bash_stream(value)
+    }
+}
+
+fn truncate_bash_stream(value: &str) -> String {
+    crate::util::head_tail_excerpt(
+        value,
+        MAX_STREAM_BYTES,
+        BASH_STREAM_HEAD_BYTES,
+        BASH_STREAM_HEADING,
+    )
+}
+
+/// Kev-enabled Bash keeps the pre-#1415 head-only cap. Whether it also moves to
+/// the head + tail helper is decided after the Issue #1420 evaluation.
+fn truncate_kev_delegated_stream(value: &str) -> String {
+    let limit = crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES;
     crate::util::excerpt_with_newline_marker(
         value,
         limit,
@@ -1732,6 +1751,128 @@ mod tests {
         let truncated = truncate_stream(&value);
         assert!(truncated.contains("bash output truncated"));
         assert!(truncated.len() >= MAX_STREAM_BYTES);
+    }
+
+    #[test]
+    fn bash_large_stream_keeps_head_and_tail_with_line_marker() {
+        let _sandbox = SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_structured(
+            "awk 'BEGIN { for (i = 1; i <= 10000; i++) print i }'",
+            dir.path(),
+            false,
+            DEFAULT_TIMEOUT,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, BashOutcomeKind::Success);
+        assert!(outcome.stdout.starts_with("1\n"), "{}", outcome.stdout);
+        assert!(outcome.stdout.ends_with("10000\n"), "{}", outcome.stdout);
+
+        let original: String = (1..=10_000).map(|number| format!("{number}\n")).collect();
+        let marker_start = outcome.stdout.find("[commandagent:").expect("marker line");
+        let marker_end = marker_start
+            + outcome.stdout[marker_start..]
+                .find('\n')
+                .expect("marker newline");
+        let marker = &outcome.stdout[marker_start..marker_end];
+        let head_text = &outcome.stdout[..marker_start];
+        let tail_text = &outcome.stdout[marker_end + 1..];
+
+        let total_lines = original.lines().count();
+        let head_lines = head_text.lines().count();
+        let tail_lines = tail_text.lines().count();
+        let first = head_lines + 1;
+        let last = total_lines - tail_lines;
+        let omitted_lines = last - first + 1;
+        let omitted_bytes = original.len() - head_text.len() - tail_text.len();
+        let expected = format!(
+            "[commandagent: bash output truncated: omitted lines {first}-{last} ({omitted_lines} lines, {omitted_bytes} bytes) of {total_lines}; kept first {} and last {} bytes]",
+            head_text.len(),
+            tail_text.len()
+        );
+        assert_eq!(marker, expected, "{}", outcome.stdout);
+        assert!(
+            head_text.len() + tail_text.len() <= MAX_STREAM_BYTES,
+            "kept {} bytes",
+            head_text.len() + tail_text.len()
+        );
+    }
+
+    #[test]
+    fn bash_truncates_stdout_and_stderr_within_combined_budget() {
+        let _sandbox = SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_structured(
+            "awk 'BEGIN { for (i = 1; i <= 3000; i++) print \"stdout line \" i }'; awk 'BEGIN { for (i = 1; i <= 3000; i++) print \"stderr line \" i }' >&2",
+            dir.path(),
+            false,
+            DEFAULT_TIMEOUT,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, BashOutcomeKind::Success);
+        let stdout_marker = marker_bytes(&outcome.stdout);
+        let stderr_marker = marker_bytes(&outcome.stderr);
+        assert!(outcome.stdout.contains("bash output truncated"));
+        assert!(outcome.stderr.contains("bash output truncated"));
+        assert_eq!(
+            outcome
+                .stdout
+                .lines()
+                .filter(|line| line.starts_with("[commandagent: bash output truncated"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            outcome
+                .stderr
+                .lines()
+                .filter(|line| line.starts_with("[commandagent: bash output truncated"))
+                .count(),
+            1
+        );
+        assert!(
+            outcome.stdout.len() <= MAX_STREAM_BYTES + stdout_marker + 2,
+            "stdout {} bytes",
+            outcome.stdout.len()
+        );
+        assert!(
+            outcome.stderr.len() <= MAX_STREAM_BYTES + stderr_marker + 2,
+            "stderr {} bytes",
+            outcome.stderr.len()
+        );
+        assert!(
+            outcome.stdout.len() + outcome.stderr.len()
+                <= 2 * MAX_STREAM_BYTES + stdout_marker + stderr_marker + 4,
+            "combined {} bytes",
+            outcome.stdout.len() + outcome.stderr.len()
+        );
+    }
+
+    fn marker_bytes(stream: &str) -> usize {
+        stream
+            .lines()
+            .filter(|line| line.starts_with("[commandagent: bash output truncated"))
+            .map(str::len)
+            .sum()
+    }
+
+    #[test]
+    fn bash_kev_delegated_truncation_keeps_head_only() {
+        let value: String = (0..12_000).map(|n| format!("line-{n:05}\n")).collect();
+        assert!(
+            value.len() > crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES,
+            "{}",
+            value.len()
+        );
+        let truncated = truncate_kev_delegated_stream(&value);
+        assert!(truncated.starts_with("line-00000\n"), "{truncated}");
+        assert!(
+            truncated.ends_with("bash output truncated at 128000 bytes]"),
+            "{truncated}"
+        );
+        assert!(!truncated.contains("line-11999"), "{truncated}");
     }
 
     #[test]

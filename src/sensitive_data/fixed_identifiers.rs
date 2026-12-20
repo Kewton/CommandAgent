@@ -682,6 +682,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "stage_ledger_refused",
     "stage_run_ended",
     "stage_schema_refusal_limit",
+    "stagnation_advisory",
     "state_binding_diagnosis",
     "static",
     "step_capability_evidence_check",
