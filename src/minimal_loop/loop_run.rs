@@ -583,8 +583,7 @@ fn run_session_planned(
     let mut kev_gate =
         super::kev_client::KevGate::from_env(&session.id, user_prompt, &config.workspace_root);
     let mut stagnation_advisory = stagnation_advisory::StagnationAdvisory::default();
-    let stagnation_advisory_enabled =
-        stagnation_advisory::enabled_from_env() && !kev_gate.is_enabled();
+    let stagnation_advisory_enabled = stagnation_advisory::enabled_from_env(kev_gate.is_enabled());
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
@@ -643,7 +642,7 @@ fn run_session_planned(
     let profile_guidance = resolve_profile_runtime(&config.profile).guidance(user_prompt);
 
     for iteration in 0..iteration_limit {
-        stagnation_advisory.discard_pending();
+        stagnation_advisory.begin_batch();
         step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         let short_circuit = if iteration > 0 && pending_feedback.is_none() {
             step_wall_clock.short_circuit_step(
@@ -2359,7 +2358,6 @@ fn run_session_planned(
             {
                 last_blocking_reason = Some(READ_ONLY_STAGNATION_REASON.to_string());
                 pending_feedback = Some(feedback);
-                stagnation_advisory.discard_pending();
                 continue;
             }
         } else if !pressure_read_only_batch {
@@ -2372,9 +2370,10 @@ fn run_session_planned(
                 pressure_state.read_only_streak(),
             );
         }
-        if let Some(advisory) = stagnation_advisory.deliver(config.eval_events_path.as_deref())
-            && let Some(message) = session.messages.last_mut()
+        if let Some(index) = stagnation_advisory::delivery_target_index(&session.messages)
+            && let Some(advisory) = stagnation_advisory.deliver(config.eval_events_path.as_deref())
         {
+            let message = &mut session.messages[index];
             message.content.push('\n');
             message.content.push_str(&advisory);
         }
