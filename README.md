@@ -11,8 +11,8 @@
 minimal loop or structured plans.**
 
 CommandAgent works inside a trusted local workspace, uses Ollama, LM Studio, a
-generic OpenAI-compatible server (including OpenRouter routing), Gemini, or
-OpenAI as its model provider, and keeps implementation tied to verification.
+generic OpenAI-compatible server (including OpenRouter routing), Gemini, OpenAI,
+or Anthropic as its model provider, and keeps implementation tied to verification.
 Start with a single prompt, generate a reusable YAML plan, or let an UltraPlan
 break a larger goal into phases and repair failures along the way.
 
@@ -25,8 +25,11 @@ break a larger goal into phases and repair failures along the way.
 | **Pack** | Additional verification knowledge pinned by exact version and hash and frozen into the Gate 1 confirmation. |
 | **Trial** | One `commandagent` run that the management GUI delegates after an exact Gate 1 confirmation. |
 
-Gate 1 confirmation cards and the management GUI currently render their labels
-in Japanese. The card layout is always the same, so the
+CLI Gate 1 confirmation cards default to Japanese and render in English with
+`--lang en`, top-level `lang = "en"`, or `LANG=en_US.UTF-8`; `--lang ja`,
+`LC_ALL=C`, and an unset locale keep the Japanese labels. The management GUI
+currently renders its labels in Japanese. The card layout is always the same,
+so the
 [section-translation table](docs/guide/en/tutorial.md#type-the-request-and-read-the-gate-1-card)
 maps every Japanese label to its meaning.
 
@@ -77,8 +80,8 @@ walkthrough; it contacts no provider and is not a provider-backed run.
 - **Task profiles** — use `generic`, `nextjs`, `python-cli`, or `data` guidance
   and verification contracts.
 - **Multiple providers** — run locally with Ollama or LM Studio, connect to
-  Gemini or OpenAI, or use a generic `openai-compatible` server (including
-  OpenRouter routing).
+  Gemini, OpenAI, or Anthropic, or use a generic `openai-compatible` server
+  (including OpenRouter routing).
 - **Verification and repair** — check claimed results, collect evidence, and
   feed failures into bounded repair loops.
 - **Interactive TUI** — get a fixed status footer, activity spinner, streaming
@@ -171,7 +174,7 @@ Other entry points:
 | Ollama (optional) | Local model execution |
 | LM Studio (optional) | Local OpenAI-compatible model execution |
 | Generic OpenAI-compatible server (optional) | Local or gateway OpenAI-compatible execution, including OpenRouter routing |
-| `GEMINI_API_KEY` or `OPENAI_API_KEY` (optional) | Gemini or OpenAI execution |
+| `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` (optional) | Gemini, OpenAI, or Anthropic execution |
 | Node.js and npm (optional) | Installing and running the interaction probe |
 | Python 3 (optional) | Evaluation tooling and Python-oriented checks |
 
@@ -186,21 +189,20 @@ and the sandbox status matches [SECURITY.md](SECURITY.md).
 | macOS (Apple Silicon) | Supported | `aarch64-apple-darwin` | Seatbelt (`sandbox-exec`) |
 | macOS (Intel) | Supported | `x86_64-apple-darwin` | Seatbelt (`sandbox-exec`) |
 | Linux (`x86_64`) | Supported | `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl` | Landlock (kernel 5.13 or newer) |
-| Linux (`aarch64`) | Supported | Not published | Landlock (kernel 5.13 or newer) |
-| Windows | Not supported | Not published | Unavailable |
+| Linux (`aarch64`) | Supported | `aarch64-unknown-linux-musl` | Landlock (kernel 5.13 or newer) |
+| Windows | Not supported | Not published | Unavailable; use [WSL2](#windows-wsl2) |
 
 `scripts/install.sh` downloads the prebuilt binary for macOS (Apple Silicon or
-Intel) and Linux `x86_64`, and stops with `unsupported operating system or
-architecture` otherwise. CI builds and publishes only the targets above; a Linux
-`aarch64` source build is available but is not part of the release matrix. The
-sandbox backend is probed at run start and reports `unavailable` below Landlock
-ABI1 (kernel 5.13), when a nested sandbox hides Seatbelt, or on Windows; see
-[SECURITY.md](SECURITY.md) for the per-backend limits.
+Intel) and Linux (`x86_64` or `aarch64`), and stops with `unsupported operating
+system or architecture` otherwise. CI builds and publishes only the targets
+above. The sandbox backend is probed at run start and reports `unavailable`
+below Landlock ABI1 (kernel 5.13), when a nested sandbox hides Seatbelt, or on
+Windows; see [SECURITY.md](SECURITY.md) for the per-backend limits.
 
 ### Prebuilt release binary
 
-Install a verified macOS (Apple Silicon or Intel) or Linux `x86_64` binary
-without a Rust toolchain:
+Install a verified macOS (Apple Silicon or Intel) or Linux (`x86_64` or `aarch64`)
+binary without a Rust toolchain:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh
@@ -236,8 +238,8 @@ create a private extension skeleton and an example
 [business preset](docs/guide/en/configuration.md#presets) without overwriting an
 existing config.
 
-For OpenAI, Gemini, LM Studio server authentication, and `openai-compatible`,
-CommandAgent resolves credentials from the process environment first, then from
+For OpenAI, Gemini, Anthropic, LM Studio server authentication, and
+`openai-compatible`, CommandAgent resolves credentials from the process environment first, then from
 the opt-in user-wide store `~/.commandagent/credentials.env` (directory `700`,
 file `600`, regular file owned by you, no symlinks). Gemini temporarily also
 falls back to `.env` at the active workspace root; that fallback is deprecated.
@@ -245,6 +247,38 @@ Restart CommandAgent, including the REPL and GUI server, after editing the store
 Interactive `./scripts/setup.sh` writes keys to the user-wide store, never to a
 repository `.env`. CommandAgent redacts credential values from logs and
 projected output.
+
+### Windows (WSL2)
+
+Native Windows binaries are not published. On Windows, run the Linux binary
+inside [WSL2](https://learn.microsoft.com/windows/wsl/install) with an Ubuntu
+distribution:
+
+```bash
+wsl --install -d Ubuntu
+```
+
+Inside the distribution, install the prebuilt binary with `scripts/install.sh`
+and confirm the sandbox backend with `commandagent --doctor`. On Linux the OS
+sandbox backend is Landlock, and it is `unavailable` below kernel 5.13;
+`uname -r` reports the WSL kernel version. If `--doctor` reports the backend as
+unavailable, use a WSL2 kernel with Landlock (kernel 5.13 or newer); see
+[SECURITY.md](SECURITY.md) for the per-backend limits.
+
+Keep workspaces in the Linux distribution's filesystem, such as `~/projects`,
+rather than under `/mnt/c`. `/mnt/c` is the Windows drive mount, so file
+operations there cross the Windows boundary and are slower than on the Linux
+filesystem.
+
+Running Ollama inside the same WSL2 distribution uses the default
+`http://localhost:11434` host, which matches the `--ollama-host` default. To use
+an Ollama server running on the Windows host instead, bind it to an address
+reachable from WSL2 in PowerShell (for example
+`$env:OLLAMA_HOST="0.0.0.0:11434"; ollama serve`) and point CommandAgent at it
+with `--ollama-host http://<windows-host>:11434`. Binding `0.0.0.0` exposes
+Ollama to the local network, so restrict access or add a firewall rule when the
+network is shared. On the default NAT network, the Windows host address is the
+nameserver in `/etc/resolv.conf`; the address can change when WSL restarts.
 
 ## Usage
 
@@ -292,6 +326,10 @@ commandagent --provider gemini --model "<gemini-model>" \
 
 export OPENAI_API_KEY="<your-api-key>"
 commandagent --provider openai --model "<openai-model>" \
+  --prompt "Review the current diff."
+
+export ANTHROPIC_API_KEY="<your-api-key>"
+commandagent --provider anthropic --model "<claude-model>" \
   --prompt "Review the current diff."
 ```
 

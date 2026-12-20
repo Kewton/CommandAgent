@@ -11,6 +11,7 @@ pub const SUPPORTED_TOP_LEVEL_KEYS: &[&str] = &[
     "stream",
     "prompt_layout",
     "plan_preset",
+    "lang",
     "request_pattern",
     "request_pattern_threshold",
     "request_pattern_endpoint",

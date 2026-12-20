@@ -9,6 +9,7 @@ pub mod directive_session;
 pub mod family_catalog;
 pub mod generic_route;
 pub mod interactive_confirm;
+pub mod locale;
 pub mod pack_catalog;
 pub mod presentation;
 pub mod recovery_run;

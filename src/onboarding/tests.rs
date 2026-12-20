@@ -1996,6 +1996,49 @@ fn explicit_init_remote_with_configured_key_continues_to_repl_without_prompting(
 }
 
 #[test]
+fn explicit_init_offers_anthropic_and_asks_for_a_model() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    let config =
+        WizardConfig::new(home.path(), workspace.path(), &env).keys(&["ANTHROPIC_API_KEY"]);
+    let mut terminal = ScriptedTerminal::tty().with_lines(&["3", "", "claude-x"]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    )
+    .expect("anthropic setup");
+
+    assert!(!exit, "a configured key continues to the REPL");
+    assert!(terminal.combined().contains("Anthropic (remote)"));
+    assert!(
+        terminal
+            .combined()
+            .contains("ANTHROPIC_API_KEY: configured")
+    );
+    assert!(
+        terminal.combined().contains("Enter a model ID."),
+        "an Anthropic model has no default: {}",
+        terminal.combined()
+    );
+    let config_text =
+        std::fs::read_to_string(home.path().join(".commandagent/config.toml")).expect("config");
+    assert!(
+        config_text.contains("provider = \"anthropic\""),
+        "{config_text}"
+    );
+    assert!(
+        config_text.contains("model = \"claude-x\""),
+        "{config_text}"
+    );
+}
+
+#[test]
 fn explicit_init_remote_with_existing_credentials_file_shows_editor_steps() {
     let home = tempfile::tempdir().expect("home");
     let workspace = tempfile::tempdir().expect("workspace");

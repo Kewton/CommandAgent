@@ -145,6 +145,9 @@ case "$os:$arch" in
     Linux:x86_64|Linux:amd64)
         target="x86_64-unknown-linux-musl"
         ;;
+    Linux:aarch64|Linux:arm64)
+        target="aarch64-unknown-linux-musl"
+        ;;
     *)
         fail "unsupported operating system or architecture: $os/$arch"
         ;;

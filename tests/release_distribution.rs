@@ -344,15 +344,50 @@ fn checksum_mismatch_fails_without_installing_a_binary() {
 #[test]
 fn unsupported_platform_fails_before_downloading_assets() {
     let fixture = InstallFixture::new();
-    let output = fixture.run(&["--version", VERSION], "Linux", "aarch64");
+    let output = fixture.run(&["--version", VERSION], "Linux", "riscv64");
     let text = combined(&output);
 
     assert!(!output.status.success(), "{text}");
     assert!(
-        text.contains("unsupported operating system or architecture: Linux/aarch64"),
+        text.contains("unsupported operating system or architecture: Linux/riscv64"),
         "{text}"
     );
     assert!(fixture.log_text().is_empty());
+}
+
+#[test]
+fn linux_aarch64_resolves_to_the_musl_release_and_verifies_the_checksum() {
+    let fixture = InstallFixture::new();
+    fixture.add_release(VERSION, "aarch64-unknown-linux-musl");
+
+    for arch in ["aarch64", "arm64"] {
+        let prefix = fixture.home.join(format!("aarch64-{arch}"));
+        let prefix_arg = prefix.to_str().unwrap();
+        let output = fixture.run(
+            &["--version", VERSION, "--prefix", prefix_arg],
+            "Linux",
+            arch,
+        );
+        let text = combined(&output);
+
+        assert!(output.status.success(), "{arch}: {text}");
+        assert!(
+            text.contains("for aarch64-unknown-linux-musl"),
+            "{arch}: {text}"
+        );
+        assert!(text.contains("Verified SHA-256 checksum"), "{arch}: {text}");
+        assert!(
+            fixture
+                .log_text()
+                .contains("commandagent-1.2.3-aarch64-unknown-linux-musl.tar.gz"),
+            "{arch}: {}",
+            fixture.log_text()
+        );
+        let installed = prefix.join("commandagent");
+        assert!(installed.is_file(), "{arch}: {text}");
+        let installed_output = Command::new(&installed).output().unwrap();
+        assert!(installed_output.status.success(), "{arch}");
+    }
 }
 
 #[test]
@@ -378,6 +413,10 @@ fn release_workflow_preserves_the_distribution_contract() {
         "runner: macos-15-intel",
         "x86_64-unknown-linux-gnu",
         "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "runner: ubuntu-24.04-arm",
+        "      - if: endsWith(matrix.target, '-linux-musl')\n        run: sudo apt-get update && sudo apt-get install --yes musl-tools",
+        "      - run: cargo build --release --locked --target ${{ matrix.target }}\n        env:\n          CC_aarch64_unknown_linux_musl: musl-gcc",
         "cargo build --release --locked --target",
         "commandagent-${version}-${{ matrix.target }}.tar.gz",
         "shasum -a 256 -c",
@@ -464,6 +503,7 @@ fn homebrew_formula_dry_run_lists_all_targets_and_version() {
     let sha_arm = "a".repeat(64);
     let sha_intel = "b".repeat(64);
     let sha_linux = "c".repeat(64);
+    let sha_linux_aarch64 = "d".repeat(64);
     let output = homebrew_formula_command()
         .args([
             "--version",
@@ -474,6 +514,8 @@ fn homebrew_formula_dry_run_lists_all_targets_and_version() {
             sha_intel.as_str(),
             "--x86_64-unknown-linux-musl",
             sha_linux.as_str(),
+            "--aarch64-unknown-linux-musl",
+            sha_linux_aarch64.as_str(),
         ])
         .output()
         .unwrap();
@@ -488,12 +530,21 @@ fn homebrew_formula_dry_run_lists_all_targets_and_version() {
         "commandagent-1.2.3-aarch64-apple-darwin.tar.gz",
         "commandagent-1.2.3-x86_64-apple-darwin.tar.gz",
         "commandagent-1.2.3-x86_64-unknown-linux-musl.tar.gz",
+        "commandagent-1.2.3-aarch64-unknown-linux-musl.tar.gz",
         sha_arm.as_str(),
         sha_intel.as_str(),
         sha_linux.as_str(),
+        sha_linux_aarch64.as_str(),
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
+    let linux_arm_block = format!(
+        "on_linux do\n    on_arm do\n      url \"https://github.com/Kewton/CommandAgent/releases/download/v1.2.3/commandagent-1.2.3-aarch64-unknown-linux-musl.tar.gz\"\n      sha256 \"{sha_linux_aarch64}\"\n    end\n    on_intel do"
+    );
+    assert!(
+        text.contains(&linux_arm_block),
+        "missing Linux arm block: {text}"
+    );
 }
 
 #[test]
@@ -503,6 +554,7 @@ fn homebrew_formula_can_be_written_to_a_file() {
     let sha_arm = "d".repeat(64);
     let sha_intel = "e".repeat(64);
     let sha_linux = "f".repeat(64);
+    let sha_linux_aarch64 = "9".repeat(64);
     let output = homebrew_formula_command()
         .args([
             "--version",
@@ -513,6 +565,8 @@ fn homebrew_formula_can_be_written_to_a_file() {
             sha_intel.as_str(),
             "--x86_64-unknown-linux-musl",
             sha_linux.as_str(),
+            "--aarch64-unknown-linux-musl",
+            sha_linux_aarch64.as_str(),
             "--output",
             formula_path.to_str().unwrap(),
         ])
@@ -534,6 +588,7 @@ fn homebrew_formula_rejects_invalid_version_and_checksum() {
     let sha_arm = "a".repeat(64);
     let sha_intel = "b".repeat(64);
     let sha_linux = "c".repeat(64);
+    let sha_linux_aarch64 = "d".repeat(64);
     let output = homebrew_formula_command()
         .args([
             "--version",
@@ -544,6 +599,8 @@ fn homebrew_formula_rejects_invalid_version_and_checksum() {
             sha_intel.as_str(),
             "--x86_64-unknown-linux-musl",
             sha_linux.as_str(),
+            "--aarch64-unknown-linux-musl",
+            sha_linux_aarch64.as_str(),
         ])
         .output()
         .unwrap();
@@ -563,6 +620,8 @@ fn homebrew_formula_rejects_invalid_version_and_checksum() {
             sha_intel.as_str(),
             "--x86_64-unknown-linux-musl",
             sha_linux.as_str(),
+            "--aarch64-unknown-linux-musl",
+            sha_linux_aarch64.as_str(),
         ])
         .output()
         .unwrap();
@@ -573,6 +632,50 @@ fn homebrew_formula_rejects_invalid_version_and_checksum() {
         text.contains("aarch64-apple-darwin checksum must be 64 hexadecimal characters"),
         "{text}"
     );
+
+    let output = homebrew_formula_command()
+        .args([
+            "--version",
+            "1.2.3",
+            "--aarch64-apple-darwin",
+            sha_arm.as_str(),
+            "--x86_64-apple-darwin",
+            sha_intel.as_str(),
+            "--x86_64-unknown-linux-musl",
+            sha_linux.as_str(),
+            "--aarch64-unknown-linux-musl",
+            short.as_str(),
+        ])
+        .output()
+        .unwrap();
+    let text = combined(&output);
+
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("aarch64-unknown-linux-musl checksum must be 64 hexadecimal characters"),
+        "{text}"
+    );
+
+    let output = homebrew_formula_command()
+        .args([
+            "--version",
+            "1.2.3",
+            "--aarch64-apple-darwin",
+            sha_arm.as_str(),
+            "--x86_64-apple-darwin",
+            sha_intel.as_str(),
+            "--x86_64-unknown-linux-musl",
+            sha_linux.as_str(),
+        ])
+        .output()
+        .unwrap();
+    let text = combined(&output);
+
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("aarch64-unknown-linux-musl checksum must not be empty"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -580,6 +683,7 @@ fn homebrew_formula_homepage_follows_repository_override() {
     let sha_arm = "a".repeat(64);
     let sha_intel = "b".repeat(64);
     let sha_linux = "c".repeat(64);
+    let sha_linux_aarch64 = "d".repeat(64);
     let output = homebrew_formula_command()
         .env("COMMANDAGENT_HOMEBREW_REPOSITORY", "Example/Repo")
         .args([
@@ -591,6 +695,8 @@ fn homebrew_formula_homepage_follows_repository_override() {
             sha_intel.as_str(),
             "--x86_64-unknown-linux-musl",
             sha_linux.as_str(),
+            "--aarch64-unknown-linux-musl",
+            sha_linux_aarch64.as_str(),
         ])
         .output()
         .unwrap();
@@ -622,6 +728,8 @@ fn release_workflow_wires_homebrew_formula_generation_without_tap_push() {
         "sha_for aarch64-apple-darwin",
         "sha_for x86_64-apple-darwin",
         "sha_for x86_64-unknown-linux-musl",
+        "sha_for aarch64-unknown-linux-musl",
+        "--aarch64-unknown-linux-musl",
         "Kewton/homebrew-tap",
         "maintainer",
     ] {

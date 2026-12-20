@@ -128,7 +128,10 @@ impl ValueRefusal {
 }
 
 pub(crate) fn is_allowed_key_name(key_name: &str) -> bool {
-    matches!(key_name, "OPENAI_API_KEY" | "GEMINI_API_KEY")
+    matches!(
+        key_name,
+        "OPENAI_API_KEY" | "GEMINI_API_KEY" | "ANTHROPIC_API_KEY"
+    )
 }
 
 fn strip_line_ending_once(value: &str) -> &str {

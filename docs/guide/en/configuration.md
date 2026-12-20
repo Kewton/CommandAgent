@@ -19,6 +19,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | Fields | Implemented order |
 | --- | --- |
 | `prompt_layout`, `plan_preset` | CLI > preset > top-level key > computed/built-in default |
+| `lang` | CLI `--lang` > top-level key > `LC_ALL`/`LANG` (`en*` -> `en`, `ja*` -> `ja`, otherwise `ja`) |
 | `narration` | `--quiet` > preset > top-level key > `normal` |
 | `footer` | `--no-footer` or `--footer` > preset > top-level key > `on` |
 | `stream` | `--stream` > preset > top-level key > on for REPL, off for direct actions |
@@ -106,16 +107,16 @@ integers.
 | `extends` | one parent preset name | no parent |
 | `pack` | exact `"id@MAJOR.MINOR.PATCH"` selector | no pack |
 | `model` | model ID string | `qwen3.6:27b-coding-nvfp4` |
-| `provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, or `"gemini"` | `"ollama"` |
+| `provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, `"gemini"`, or `"anthropic"` | `"ollama"` |
 | `base_url` | HTTP(S) URL without credentials, query, or fragment | required for `openai-compatible` |
 | `api_key_env` | process-environment variable name | no bearer authentication |
 | `api` | `"chat_completions"` or `"responses"` | `"chat_completions"` |
 | `tool_protocol` | `"native"` or `"text"` | provider capability default |
 | `planner_model` | model ID string | executor model when providers match; otherwise required |
-| `planner_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, or `"gemini"` | executor provider |
+| `planner_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, `"gemini"`, or `"anthropic"` | executor provider |
 | `planner_think` | `"true"`, `"false"`, `"low"`, `"medium"`, or `"high"` | `"false"` |
 | `classifier_model` | model ID string | planner model when providers match; otherwise required |
-| `classifier_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, or `"gemini"` | planner provider |
+| `classifier_provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, `"gemini"`, or `"anthropic"` | planner provider |
 | `context_budget` | non-negative platform-sized integer | `65536` |
 | `chat_timeout_secs` | non-negative 64-bit integer | provider-dependent `600` or `180` |
 | `step_wall_clock_cap_secs` | non-negative 64-bit integer, applied per structured stage | `900` (15 minutes); a run without structured stages keeps one cap for the whole step |
@@ -270,7 +271,7 @@ Responses API), without ever printing reasoning text.
 
 ## Top-level keys
 
-Only twelve keys are valid at the top level of a `config.toml` file:
+Only thirteen keys are valid at the top level of a `config.toml` file:
 
 | Key | Accepted value | Matching CLI override |
 | --- | --- | --- |
@@ -281,6 +282,7 @@ Only twelve keys are valid at the top level of a `config.toml` file:
 | `stream` | `"on"` or `"off"` | `--stream` |
 | `prompt_layout` | `"stable"` or `"legacy"` | `--prompt-layout` |
 | `plan_preset` | `"none"` or `"profile"` | `--plan-preset` |
+| `lang` | `"en"` or `"ja"`; selects the language for CLI Gate 1 confirmation cards (default `ja` when unset, `C`, or `POSIX`) | `--lang` |
 | `request_pattern` | `"off"` or `"jev"`; jev classifies a direct `--prompt` request to add request guidance | `--request-pattern` |
 | `request_pattern_threshold` | number from `0` to `1` (default `0.8`); a lower jev confidence adds no guidance | none |
 | `request_pattern_endpoint` | `http` or `https` URL without userinfo (default `https://api.typesafe.ai/v1/systemone`) | none |
@@ -417,9 +419,10 @@ configuration.
 
 ## Environment variables
 
-The OpenAI key and optional `LM_STUDIO_API_TOKEN` are read only from the process
-environment. The Gemini key checks the process environment first and then a
-workspace `.env`; see [Providers](providers.md). The following environment
+The OpenAI and Anthropic keys and optional `LM_STUDIO_API_TOKEN` are read only
+from the process environment and the user-wide credentials store. The Gemini key
+checks the process environment first and then a workspace `.env`; see
+[Providers](providers.md). The following environment
 variables also affect normal user-visible behavior:
 
 | Variable | Effect |

@@ -17,6 +17,7 @@ use crate::config::Config;
 use crate::planner::pack::catalog::{LocatedPack, PackLocator, PackSource};
 use crate::planner::pack::{ConformanceError, PackError, PackProfile};
 use crate::tui::boundary_shell::confirmation::PackSelection;
+use crate::tui::boundary_shell::locale::GateOneLocale;
 
 /// The pack roots one REPL reads from, plus the pack its `--pack` held at startup.
 #[derive(Debug, Clone)]
@@ -26,6 +27,7 @@ pub struct ReplPackContext {
     preset: Option<String>,
     no_preset: bool,
     home: Option<PathBuf>,
+    locale: GateOneLocale,
 }
 
 fn process_home() -> Option<PathBuf> {
@@ -64,6 +66,15 @@ impl ReplPackContext {
         self.home.as_deref()
     }
 
+    pub fn locale(&self) -> GateOneLocale {
+        self.locale
+    }
+
+    pub fn with_locale(mut self, locale: GateOneLocale) -> Self {
+        self.locale = locale;
+        self
+    }
+
     /// The roots plus the pack a CLI `--pack` resolved, held for the REPL's life.
     pub(crate) fn with_startup(
         workspace_root: impl Into<PathBuf>,
@@ -76,6 +87,7 @@ impl ReplPackContext {
             preset: None,
             no_preset: false,
             home: process_home(),
+            locale: GateOneLocale::Ja,
         }
     }
 
@@ -92,11 +104,11 @@ impl ReplPackContext {
         )
         .ok()
         .flatten();
-        Self::with_startup(config.workspace_root.clone(), extension_root, startup).with_save_env(
-            cli.preset.clone(),
-            cli.no_preset,
-            process_home(),
-        )
+        let locale = crate::config::lang::resolve(&config.workspace_root, cli.lang)
+            .unwrap_or(GateOneLocale::Ja);
+        Self::with_startup(config.workspace_root.clone(), extension_root, startup)
+            .with_locale(locale)
+            .with_save_env(cli.preset.clone(), cli.no_preset, process_home())
     }
 
     /// The context a REPL started without a CLI-resolved pack reads: the
@@ -756,5 +768,34 @@ pub(crate) mod tests {
         assert!(context.resolved_hash("canary-pack").is_none());
         let reason = context.selector_refusal("canary-pack@1.0.0");
         assert!(!reason.is_empty(), "{reason}");
+    }
+
+    #[test]
+    fn context_locale_defaults_to_ja_and_from_cli_resolves_config_and_flag() {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let config_dir = workspace.join(".commandagent");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("config.toml"), "lang = \"en\"\n").unwrap();
+        let cwd = workspace.to_str().unwrap();
+
+        let cli = Cli::parse_from(["commandagent", "--cwd", cwd, "--offline"]);
+        let config = Config::from_cli(cli.clone()).unwrap();
+        let context = ReplPackContext::from_cli(&cli, &config, None);
+        assert_eq!(context.locale(), GateOneLocale::En);
+
+        let cli_ja = Cli::parse_from(["commandagent", "--cwd", cwd, "--offline", "--lang", "ja"]);
+        let config_ja = Config::from_cli(cli_ja.clone()).unwrap();
+        let context_ja = ReplPackContext::from_cli(&cli_ja, &config_ja, None);
+        assert_eq!(context_ja.locale(), GateOneLocale::Ja);
+
+        let default = ReplPackContext::new(workspace.to_path_buf(), None);
+        assert_eq!(default.locale(), GateOneLocale::Ja);
+        assert_eq!(
+            default.with_locale(GateOneLocale::En).locale(),
+            GateOneLocale::En
+        );
     }
 }

@@ -28,11 +28,12 @@ use std::fmt;
 use std::sync::OnceLock;
 
 /// The provider keys a run always treats as credentials, selected or not.
-pub const BUILT_IN_CREDENTIAL_NAMES: [&str; 4] = [
+pub const BUILT_IN_CREDENTIAL_NAMES: [&str; 5] = [
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "LM_STUDIO_API_TOKEN",
     "JEV_API_KEY",
+    "ANTHROPIC_API_KEY",
 ];
 
 /// The read-only store. It says how many values it holds and nothing about them.
@@ -519,11 +520,12 @@ mod tests {
         );
     }
 
-    const NAMES: [&str; 5] = [
+    const NAMES: [&str; 6] = [
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
         "LM_STUDIO_API_TOKEN",
         "JEV_API_KEY",
+        "ANTHROPIC_API_KEY",
         "DUMMY_GATEWAY_NAME",
     ];
 

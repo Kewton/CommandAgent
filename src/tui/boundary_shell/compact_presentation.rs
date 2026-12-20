@@ -1,10 +1,9 @@
 use crate::planner::pack::catalog::PackLocator;
 
 use super::confirmation::{ConfirmationIdentity, PackSelection};
+use super::locale::GateOneLocale;
 use super::pack_catalog;
 use super::presentation::{contract_check_description, work_type};
-
-const COMPACT_CONFIRM_PROMPT: &str = "- 確認: [y] 実行 / [n] キャンセル / [/detail] 詳細表示";
 
 pub fn render_gate_one_compact(
     identity: &ConfirmationIdentity,
@@ -14,68 +13,89 @@ pub fn render_gate_one_compact(
     super::presentation::render_gate_one_compact_for_events(identity, pack_locator, events_path)
 }
 
+pub fn render_gate_one_compact_with_locale(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+) -> anyhow::Result<String> {
+    super::presentation::render_gate_one_compact_for_events_with_locale(
+        identity,
+        pack_locator,
+        events_path,
+        locale,
+    )
+}
+
 pub(super) fn compact_card_body(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
+    locale: GateOneLocale,
 ) -> anyhow::Result<String> {
+    let copy = locale.copy();
     let mut lines = vec![
-        "# Gate 1 — 実行前の確認（概要）".to_string(),
-        format!("- 依頼: {}", identity.request),
-        format!("- 作業内容: {}", work_type(identity)),
-        compact_profile_line(identity),
-        format!("- 変更可能な範囲: {}", identity.workspace),
+        copy.compact_title.to_string(),
+        format!("{}{}", copy.request_heading, identity.request),
+        format!("{}{}", copy.work_heading, work_type(identity, locale)),
+        compact_profile_line(identity, locale),
+        format!("{}{}", copy.scope_heading, identity.workspace),
         format!(
-            "- 計画モデル: {} / {}",
-            identity.pins.planner_provider, identity.pins.planner_model
+            "{}{} / {}",
+            copy.planner_model_heading, identity.pins.planner_provider, identity.pins.planner_model
         ),
         format!(
-            "- 実行モデル: {} / {}",
-            identity.pins.executor_provider, identity.pins.executor_model
+            "{}{} / {}",
+            copy.executor_model_heading,
+            identity.pins.executor_provider,
+            identity.pins.executor_model
         ),
     ];
     lines.extend(identity.contract_checks.iter().map(|check| {
         format!(
-            "- 必須チェック: {}",
-            contract_check_description(&identity.profile, check, &identity.contract_ref)
+            "{}{}",
+            copy.compact_check_heading,
+            contract_check_description(&identity.profile, check, &identity.contract_ref, locale)
         )
     }));
-    compact_pack_lines(identity, pack_locator, &mut lines)?;
-    lines.push(COMPACT_CONFIRM_PROMPT.to_string());
+    compact_pack_lines(identity, pack_locator, &mut lines, locale)?;
+    lines.push(copy.compact_confirm_prompt.to_string());
     Ok(lines.join("\n"))
 }
 
-fn compact_profile_line(identity: &ConfirmationIdentity) -> String {
+fn compact_profile_line(identity: &ConfirmationIdentity, locale: GateOneLocale) -> String {
     if super::generic_route::is_generic_identity(identity) {
-        return format!("- プロファイル: {} / 未計測", identity.profile);
+        return locale.profile_generic_compact_line(&identity.profile);
     }
     if let Some(manifest) = identity.draft_manifest.as_ref() {
-        return format!(
-            "- プロファイル: {}（draft / 未承認 / 保証上限 {}）",
-            identity.profile, manifest.assurance_ceiling
-        );
+        return locale.profile_draft_line(&identity.profile, &manifest.assurance_ceiling);
     }
-    format!("- プロファイル: {}", identity.profile)
+    format!("{}{}", locale.copy().profile_heading, identity.profile)
 }
 
 fn compact_pack_lines(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
     lines: &mut Vec<String>,
+    locale: GateOneLocale,
 ) -> anyhow::Result<()> {
+    let copy = locale.copy();
     match &identity.pack {
-        PackSelection::None => lines.push("- 追加の検証パック: 選択なし".to_string()),
+        PackSelection::None => lines.push(format!(
+            "{}{}",
+            copy.additional_pack_heading, copy.none_selected
+        )),
         PackSelection::Pinned {
             id, version, hash, ..
         } => {
-            lines.push(format!("- 追加の検証パック: {id}@{version}"));
+            lines.push(format!("{}{id}@{version}", copy.additional_pack_heading));
             let observed = pack_catalog::observed_pin(pack_locator, &identity.pack)?;
             if observed.as_deref() != Some(hash) {
-                lines.push(format!(
-                    "- 警告: 検証パックが変更されています (確認済み {hash}, 現在 {})",
-                    observed.as_deref().unwrap_or("missing")
-                ));
+                lines.push(
+                    locale
+                        .pack_changed_warning_line(hash, observed.as_deref().unwrap_or("missing")),
+                );
             } else {
-                lines.push("- 検証パックの状態: バイト単位で一致".to_string());
+                lines.push(locale.pack_consistent_line());
             }
         }
     }
@@ -366,5 +386,100 @@ inject:
 
         assert!(card.contains("- 依頼: short_first short_second"), "{card}");
         assert!(card.lines().count() <= 15, "{card}");
+    }
+
+    #[test]
+    fn english_locale_renders_the_compact_card_with_english_labels() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+
+        let card =
+            render_gate_one_compact_with_locale(&identity, &locator, None, GateOneLocale::En)
+                .unwrap();
+        assert!(card.lines().count() <= 15, "{card}");
+        for required in [
+            "# Gate 1 — Confirmation before execution (summary)",
+            "- Request: create a CLI",
+            "- Work: Create a new feature (create): Python CLI tool (python-cli) / generic (generic)",
+            "- Profile: python-cli",
+            "- Writable scope: ",
+            "- Planner model: ollama / planner",
+            "- Executor model: ollama / executor",
+            "- Required check: C1 — Behavior: normal commands succeed",
+            "- Required check: C4 — Reproducibility: rerunning the same case",
+            "- Additional verification pack: none",
+            "- Confirm: [y] run / [n] cancel / [/detail] details",
+        ] {
+            assert!(card.contains(required), "missing {required:?}: {card}");
+        }
+        assert!(!card.contains("- 依頼:"), "{card}");
+        assert!(!card.contains("確認 ID"), "{card}");
+    }
+
+    #[test]
+    fn compact_card_stays_japanese_for_ja_c_and_unset() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let existing = render_gate_one_compact(&identity, &locator, None).unwrap();
+
+        for locale in [
+            GateOneLocale::Ja,
+            GateOneLocale::resolve(None, None, Some("C"), None),
+            GateOneLocale::resolve(None, None, None, None),
+        ] {
+            let rendered =
+                render_gate_one_compact_with_locale(&identity, &locator, None, locale).unwrap();
+            assert_eq!(rendered, existing);
+        }
+        let en = render_gate_one_compact_with_locale(&identity, &locator, None, GateOneLocale::En)
+            .unwrap();
+        assert!(en.contains("- Request: create a CLI"), "{en}");
+    }
+
+    #[test]
+    fn english_compact_request_heading_redacts_spaced_and_multiline_secrets() {
+        use crate::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+
+        reset_scopes_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let events = workspace.join("events.jsonl");
+        let spaced = "SYNTHETIC_COMPACT_SPACE_A  SYNTHETIC_COMPACT_SPACE_B";
+        let multiline = "SYNTHETIC_COMPACT_NL_A\nSYNTHETIC_COMPACT_NL_B";
+        let mut catalog = SecretCatalog::new();
+        for value in [spaced, multiline] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        let _scope = install_scope(catalog, Some(&workspace), Some(&events));
+        crate::sensitive_data::set_current(None);
+        let locator = PackLocator::new(&workspace);
+
+        for request in [
+            format!("left   {spaced}   right"),
+            format!("left {multiline} right"),
+        ] {
+            let mut identity = identity(PackSelection::None);
+            identity.request = request;
+            let card = render_gate_one_compact_with_locale(
+                &identity,
+                &locator,
+                Some(&events),
+                GateOneLocale::En,
+            )
+            .unwrap();
+            assert!(card.lines().count() <= 15, "{card}");
+            assert_eq!(
+                card.lines().find(|line| line.starts_with("- Request: ")),
+                Some("- Request: left <redacted> right"),
+                "{card}"
+            );
+            assert!(!card.contains(spaced), "{card}");
+            assert!(!card.contains(multiline), "{card}");
+        }
+        reset_scopes_for_tests();
     }
 }

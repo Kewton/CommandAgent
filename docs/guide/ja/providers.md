@@ -31,6 +31,7 @@ universal quality tier ではありません。いずれかが変わった場合
 | 汎用 OpenAI 互換 | `openai-compatible` | 既定では不要。認証時は `--api-key-env` で指定したプロセス環境変数 | server または gateway のドキュメント | 明示した `--base-url`。末尾の任意の `/v1` は正規化 | `--provider openai-compatible --base-url <url> --model <model-id>` |
 | OpenAI | `openai` | `OPENAI_API_KEY` | [OpenAI API キーの作成](https://platform.openai.com/api-keys) | 固定の `https://api.openai.com`。明示 `--api chat-completions`（既定）または `--api responses` | ユーザー credentials store またはプロセス環境 |
 | Gemini | `gemini` | `GEMINI_API_KEY` | [Google AI Studio で Gemini API キーを作成](https://aistudio.google.com/app/apikey) | 固定の Google Generative Language endpoint | ユーザー credentials store、プロセス環境、または非推奨のワークスペース `.env` |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | [Messages API のドキュメント](https://docs.anthropic.com/en/api/messages) | 固定の `https://api.anthropic.com`。`anthropic-version: 2023-06-01` を付けた `/v1/messages` | ユーザー credentials store またはプロセス環境 |
 
 Google の一部 client library と異なり、CommandAgent は `GOOGLE_API_KEY` を
 `GEMINI_API_KEY` の代わりに受け付けません。planner と実行で異なるクラウドプロバイダを使う場合、
@@ -38,8 +39,9 @@ Google の一部 client library と異なり、CommandAgent は `GOOGLE_API_KEY`
 
 ## 認証情報の設定
 
-`OPENAI_API_KEY`、`GEMINI_API_KEY`、`LM_STUDIO_API_TOKEN`、および `--api-key-env` または
-preset の `api_key_env` で指定した変数は、プロセス環境、ユーザー共通の credentials store
+`OPENAI_API_KEY`、`GEMINI_API_KEY`、`ANTHROPIC_API_KEY`、`LM_STUDIO_API_TOKEN`、および
+`--api-key-env` または preset の `api_key_env` で指定した変数は、プロセス環境、ユーザー共通の
+credentials store
 `~/.commandagent/credentials.env`、（Gemini に限る一時的なフォールバックとして）workspace
 `.env` の順に解決します。プロセス環境の値は常に store を上書きします。キー値をコマンド引数や
 preset から受け付けることはありません。
@@ -142,6 +144,31 @@ planner、classifier に適用されます。これは組み込み OpenAI provid
 そのまま転送する汎用 `openai-compatible` transport には適用しません。REPL では `/model <id>` と
 `/provider openai` への切替が、新しい選択を適用する前に executor の検査を再実行します。
 
+## Anthropic（Claude）
+
+組み込みの `anthropic` プロバイダは、固定の `https://api.anthropic.com/v1/messages` の
+Messages API を呼びます。各要求は固定の `anthropic-version: 2023-06-01` ヘッダーと、API が
+必須とする `max_tokens`（`num_predict` から取得、既定 `8192`）を送ります。base URL は環境変数や
+フラグで変更できないため、run を別のホストへ向けることはできません。
+
+ネイティブの tool use は、assistant の呼び出しを `tool_use` block に、tool の結果を
+`tool_result` block に対応付けます。`--tool-protocol text` では `tools` field を送らず、
+どちらも平文にします。Messages API は `tools` 宣言なしの `tool_use`／`tool_result` block を
+拒否するためです。直後に `tool_result` が続かない `tool_use` を持つ中断された履歴も平文に落とします。
+system と developer のメッセージは top-level の `system` prompt へまとめます。
+
+Anthropic には組み込みの既定 model がありません。役割が明示の model なしで Anthropic に解決された
+場合、要求を送る前に起動が拒否されます。Anthropic を使う各役割に `--model <claude-model>` を渡すか、
+preset の `model` を設定してください。このプロバイダは `--api responses` と組み合わせられません。
+OpenAI の役割には既定の Chat Completions を使ってください。`--think` は従来どおり Ollama 専用の
+検査のままです。streaming は実装しないため、1 turn は単一の非 streaming 応答を使います。
+
+`ANTHROPIC_API_KEY` はプロセス環境、次に `~/.commandagent/credentials.env` から読みます。
+非推奨のワークスペース `.env` フォールバックは Anthropic には使いません。
+`commandagent --doctor` はキーの有無と出所を表示し、キーと固定 version を付けて
+`GET /v1/models` を probe します。`--offline` のときは送らずに未実施として報告します。キーは
+doctor の JSON、エラー案内、Gate 1 カード、Acceptance Sheet のどこにも表示しません。
+
 ## LM Studio のサーバーとモデル
 
 LM Studio の Developer タブまたは `lms` でサーバーを起動し、`/v1/models` が返す正確な
@@ -203,8 +230,8 @@ provider-billed の wallet（`run_budget`）が有効な実行は、いずれも
 LM Studio は同じ transport を既存の `lm-studio`、`--lm-studio-host`、
 `LM_STUDIO_API_TOKEN` 名で使います。これらは後方互換のまま維持され、汎用形式へ自動変換されません。
 
-対話型の `/provider` が受け付けるのは `ollama`、`lm-studio`、`openai`、`gemini` の 4 名だけで、
-この汎用 provider は選べません。役割に設定するには `--provider`、`--base-url`、
+対話型の `/provider` が受け付けるのは `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic` の
+5 名だけで、この汎用 provider は選べません。役割に設定するには `--provider`、`--base-url`、
 `--api-key-env`、または preset を使い、変更する場合は CommandAgent を再起動してください。
 executor、planner、classifier のいずれかが `openai-compatible` に解決される場合、その base URL が
 必要です。

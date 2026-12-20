@@ -19,6 +19,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | フィールド | 実装されている順序 |
 | --- | --- |
 | `prompt_layout`、`plan_preset` | CLI > preset > トップレベルキー > 計算値／組み込み既定値 |
+| `lang` | CLI `--lang` > トップレベルキー > `LC_ALL`／`LANG`（`en*` -> `en`、`ja*` -> `ja`、それ以外は `ja`） |
 | `narration` | `--quiet` > preset > トップレベルキー > `normal` |
 | `footer` | `--no-footer` または `--footer` > preset > トップレベルキー > `on` |
 | `stream` | `--stream` > preset > トップレベルキー > REPL ではオン、直接アクションではオフ |
@@ -97,16 +98,16 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `extends` | 親 preset 名 1 個 | 親なし |
 | `pack` | exact な `"id@MAJOR.MINOR.PATCH"` selector | pack なし |
 | `model` | model ID 文字列 | `qwen3.6:27b-coding-nvfp4` |
-| `provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | `"ollama"` |
+| `provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | `"ollama"` |
 | `base_url` | credential、query、fragment を含まない HTTP(S) URL | `openai-compatible` では必須 |
 | `api_key_env` | プロセス環境変数名 | bearer 認証なし |
 | `api` | `"chat_completions"` または `"responses"` | `"chat_completions"` |
 | `tool_protocol` | `"native"` または `"text"` | プロバイダ能力の既定値 |
 | `planner_model` | model ID 文字列 | プロバイダが同じなら実行モデル。それ以外は必須 |
-| `planner_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | 実行プロバイダ |
+| `planner_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | 実行プロバイダ |
 | `planner_think` | `"true"`、`"false"`、`"low"`、`"medium"`、`"high"` | `"false"` |
 | `classifier_model` | model ID 文字列 | プロバイダが同じなら planner model。それ以外は必須 |
-| `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | planner provider |
+| `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | planner provider |
 | `context_budget` | 非負のプラットフォームサイズ整数 | `65536` |
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
 | `step_wall_clock_cap_secs` | 非負の 64 bit 整数。structured stage ごとに適用 | `900`（15 分）。structured stage の無い run は step 全体で 1 つの上限 |
@@ -139,7 +140,7 @@ provider 送信の各境界で同じ exact-value scrub を適用します。`sk-
 限り、process 全体の環境変数や任意の credential ファイルを再帰的に走査することはありません。
 
 - provider key: 選択した role に関係なく、非空の `OPENAI_API_KEY`、`GEMINI_API_KEY`、
-  `LM_STUDIO_API_TOKEN`、および `openai-compatible` の `api_key_env`。
+  `ANTHROPIC_API_KEY`、`LM_STUDIO_API_TOKEN`、および `openai-compatible` の `api_key_env`。
 - workspace root 直下の `.env` と non-template の `.env.*`（`.env.example` 系は対象外）。
   収集は 64 ファイル・各 1 MiB・catalog 1024 値が上限です。読取失敗、上限超過、symlink の
   dotenv source は秘密を黙って捨てず、**設定解決を honest に拒否**します。
@@ -279,7 +280,7 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 
 ## トップレベルキー
 
-`config.toml` のトップレベルで有効なキーは次の 12 個だけです。
+`config.toml` のトップレベルで有効なキーは次の 13 個だけです。
 
 | キー | 受け付ける値 | 対応する CLI 上書き |
 | --- | --- | --- |
@@ -290,6 +291,7 @@ preset の宣言が決め、どちらも無ければ off です。したがっ�
 | `stream` | `"on"` または `"off"` | `--stream` |
 | `prompt_layout` | `"stable"` または `"legacy"` | `--prompt-layout` |
 | `plan_preset` | `"none"` または `"profile"` | `--plan-preset` |
+| `lang` | `"en"` または `"ja"`。CLI Gate 1 確認カードの言語を選びます（未設定・`C`・`POSIX` は既定 `ja`） | `--lang` |
 | `request_pattern` | `"off"` または `"jev"`。jev は direct の `--prompt` の依頼を判定して案内を足します | `--request-pattern` |
 | `request_pattern_threshold` | `0` から `1` の数（既定 `0.8`）。jev の確信度がこれ未満なら案内を足しません | なし |
 | `request_pattern_endpoint` | userinfo を含まない `http` または `https` の URL（既定 `https://api.typesafe.ai/v1/systemone`） | なし |
@@ -412,7 +414,7 @@ preset はサポートしません。値はクォートあり／なしの両方�
 
 ## 環境変数
 
-OpenAI キーと任意の `LM_STUDIO_API_TOKEN` はプロセス環境だけから読みます。Gemini キーは最初にプロセス環境、次に
+OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプロセス環境とユーザー共通の credentials store から読みます。Gemini キーは最初にプロセス環境、次に
 ワークスペースの `.env` から読みます。[プロバイダ](providers.md)も参照してください。
 通常のユーザー向け動作には次の環境変数も影響します。
 

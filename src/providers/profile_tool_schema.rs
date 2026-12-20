@@ -59,7 +59,9 @@ pub(crate) fn wire_for_role(config: &Config, role: ProviderRole) -> ProfileToolS
     };
     match provider {
         Provider::LmStudio | Provider::Openai => ProfileToolSchemaWire::for_api(config.openai_api),
-        Provider::Ollama | Provider::Gemini => ProfileToolSchemaWire::Undeclared,
+        Provider::Ollama | Provider::Gemini | Provider::Anthropic => {
+            ProfileToolSchemaWire::Undeclared
+        }
     }
 }
 

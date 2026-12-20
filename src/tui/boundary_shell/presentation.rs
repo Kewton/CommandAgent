@@ -4,6 +4,7 @@ use crate::planner::pack::catalog::PackLocator;
 
 use super::acceptance::{NextAction, TerminalPresentation};
 use super::confirmation::{ConfirmationIdentity, PackSelection};
+use super::locale::{CheckKind, DRAFT_FULL_MEANING, FullMeaningKey, GateOneLocale, ProfileKind};
 use super::pack_catalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,48 +14,6 @@ enum GateOneSurface {
     Gui,
 }
 
-const GATE_ONE_FIELD_HEADINGS: &[&str] = &["- 依頼: "];
-
-const GATE_ONE_BOUNDARY_HEADINGS: &[&str] = &[
-    "# Gate 1 — 実行前の確認",
-    "## 実行する内容",
-    "- プロファイル: ",
-    "- manifest: ",
-    "- overlay: ",
-    "- 作業内容: ",
-    "- この作業として判定した根拠: ",
-    "- 契約の参照先: ",
-    "## 必須チェック",
-    "## 類似実行の結果",
-    "- 全必須チェックに合格した実行: ",
-    "- 比較対象: ",
-    "- 類似実行の平均所要時間: ",
-    "- 証跡の参照先: ",
-    "- 合格の条件: ",
-    "## ファイルへのアクセス",
-    "- 変更可能な範囲: ",
-    "## モデルとプリセット",
-    "- 計画モデル: ",
-    "- 実行モデル: ",
-    "- 計画プリセット: ",
-    "- プリセット: ",
-    "- Ollama thinking: ",
-    "- Recovery Plan 自動実行上限: ",
-    "- Plan 実行総数の上限: ",
-    "- 時間・コストの上限目安: ",
-    "- 追加の検証パック: ",
-    "- 検証パックの完全一致 ID: ",
-    "- 検証パックの供給元: ",
-    "- 検証箇所: ",
-    "- 検証パックの状態: ",
-    "- 警告: ",
-    "- ほかに利用可能な検証パック: ",
-    "## 確認",
-    "- 確認 ID (内容が1つでも変わると ID も変わります): ",
-    "これは提案であり、実行結果ではありません。",
-    "実行前にこの ID と完全一致する内容を確認してください。",
-];
-
 pub fn render_gate_one(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
@@ -62,19 +21,48 @@ pub fn render_gate_one(
     render_gate_one_for_events(identity, pack_locator, None)
 }
 
+pub fn render_gate_one_with_locale(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    locale: GateOneLocale,
+) -> anyhow::Result<String> {
+    render_gate_one_for_events_with_locale(identity, pack_locator, None, locale)
+}
+
 pub fn render_gate_one_for_events(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
     events_path: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
-    render_gate_one_for_surface(identity, pack_locator, GateOneSurface::Cli, events_path)
+    render_gate_one_for_events_with_locale(identity, pack_locator, events_path, GateOneLocale::Ja)
+}
+
+pub fn render_gate_one_for_events_with_locale(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+) -> anyhow::Result<String> {
+    render_gate_one_for_surface(
+        identity,
+        pack_locator,
+        GateOneSurface::Cli,
+        events_path,
+        locale,
+    )
 }
 
 pub fn render_gate_one_for_gui(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
 ) -> anyhow::Result<String> {
-    render_gate_one_for_surface(identity, pack_locator, GateOneSurface::Gui, None)
+    render_gate_one_for_surface(
+        identity,
+        pack_locator,
+        GateOneSurface::Gui,
+        None,
+        GateOneLocale::Ja,
+    )
 }
 
 pub(super) fn render_gate_one_compact_for_events(
@@ -82,11 +70,26 @@ pub(super) fn render_gate_one_compact_for_events(
     pack_locator: &PackLocator,
     events_path: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
+    render_gate_one_compact_for_events_with_locale(
+        identity,
+        pack_locator,
+        events_path,
+        GateOneLocale::Ja,
+    )
+}
+
+pub(super) fn render_gate_one_compact_for_events_with_locale(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+) -> anyhow::Result<String> {
     render_gate_one_for_surface(
         identity,
         pack_locator,
         GateOneSurface::CliCompact,
         events_path,
+        locale,
     )
 }
 
@@ -95,50 +98,57 @@ fn render_gate_one_for_surface(
     pack_locator: &PackLocator,
     surface: GateOneSurface,
     events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
 ) -> anyhow::Result<String> {
     validate_complete_identity_with_locator(identity, pack_locator)?;
     if surface == GateOneSurface::CliCompact {
-        let raw = super::compact_presentation::compact_card_body(identity, pack_locator)?;
+        let raw = super::compact_presentation::compact_card_body(identity, pack_locator, locale)?;
         return Ok(crate::eval_events::final_sink_with_format(
             &raw,
             events_path,
             Some(std::path::Path::new(&identity.workspace)),
-            GATE_ONE_FIELD_HEADINGS,
-            GATE_ONE_BOUNDARY_HEADINGS,
+            locale.field_headings(),
+            locale.boundary_headings(),
             None,
             None,
-            |heading, value| (heading == "- 依頼: ").then(|| inline(value)),
+            |heading, value| (heading == locale.copy().request_heading).then(|| inline(value)),
         ));
     }
     let card_hash = identity.card_hash()?;
+    let copy = locale.copy();
     let mut lines = vec![
-        "# Gate 1 — 実行前の確認".to_string(),
+        locale.copy().title.to_string(),
         String::new(),
-        "## 実行する内容".to_string(),
+        copy.section_run.to_string(),
         String::new(),
-        format!("- 依頼: {}", identity.request),
-        format!("- 作業内容: {}", work_type(identity)),
+        format!("{}{}", copy.request_heading, identity.request),
+        format!("{}{}", copy.work_heading, work_type(identity, locale)),
         format!(
-            "- この作業として判定した根拠: {}",
-            identity.route_bases.join("; ")
+            "{}{}",
+            copy.route_basis_heading,
+            identity
+                .route_bases
+                .iter()
+                .map(|basis| locale.display_value(basis))
+                .collect::<Vec<_>>()
+                .join("; ")
         ),
-        format!("- 契約の参照先: {}", identity.contract_ref),
+        format!("{}{}", copy.contract_ref_heading, identity.contract_ref),
         String::new(),
-        "## 必須チェック".to_string(),
+        copy.section_required_checks.to_string(),
         String::new(),
     ];
     if let Some(manifest) = identity.draft_manifest.as_ref() {
         let mut profile_lines = vec![
-            format!(
-                "- プロファイル: {}（draft / 未承認 / 保証上限 {}）",
-                identity.profile, manifest.assurance_ceiling
-            ),
-            format!("- manifest: {}", manifest.hash),
+            locale.profile_draft_line(&identity.profile, &manifest.assurance_ceiling),
+            format!("{}{}", copy.manifest_heading, manifest.hash),
         ];
         if let Some(base) = manifest.base_profile.as_ref() {
-            profile_lines.push(format!(
-                "- overlay: {} / base: {}（admitted） / source: {} / {}",
-                identity.profile, base, manifest.source, manifest.hash
+            profile_lines.push(locale.overlay_line(
+                &identity.profile,
+                base,
+                &manifest.source,
+                &manifest.hash,
             ));
         }
         lines.splice(5..5, profile_lines);
@@ -147,75 +157,82 @@ fn render_gate_one_for_surface(
         lines.splice(
             5..5,
             [
-                format!("- プロファイル: {}（未計測）", identity.profile),
-                format!("- {}", super::generic_route::GENERIC_GATE_ONE_NOTICE),
+                locale.profile_generic_line(&identity.profile),
+                format!("- {}", locale.generic_gate_one_notice()),
             ],
         );
     }
     lines.extend(identity.contract_checks.iter().map(|check| {
         format!(
             "- {}",
-            contract_check_description(&identity.profile, check, &identity.contract_ref)
+            contract_check_description(&identity.profile, check, &identity.contract_ref, locale)
         )
     }));
     lines.extend([
         String::new(),
-        "## 類似実行の結果".to_string(),
+        copy.section_similar_runs.to_string(),
         String::new(),
+        locale.passed_runs_line(
+            identity.band_denominator,
+            identity.band_full,
+            &locale.display_value(&identity.band_rate),
+        ),
+        locale.comparison_line(
+            &locale.display_value(&identity.band_arm),
+            &locale.display_value(&identity.band_measurement),
+        ),
+        duration_estimate_line(identity, locale),
         format!(
-            "- 全必須チェックに合格した実行: {}件中{}件 ({})",
-            identity.band_denominator, identity.band_full, identity.band_rate
+            "{}{}",
+            copy.evidence_heading,
+            locale.display_value(&identity.band_source)
         ),
         format!(
-            "- 比較対象: {}; {} までの証跡",
-            identity.band_arm, identity.band_measurement
+            "{}{}",
+            copy.passing_condition_heading,
+            full_meaning(identity, locale)
         ),
-        duration_estimate_line(identity),
-        format!("- 証跡の参照先: {}", identity.band_source),
-        format!("- 合格の条件: {}", full_meaning(identity)),
         String::new(),
-        "## ファイルへのアクセス".to_string(),
+        copy.section_file_access.to_string(),
         String::new(),
-        format!("- 変更可能な範囲: {}", identity.workspace),
+        format!("{}{}", copy.scope_heading, identity.workspace),
         String::new(),
-        "## モデルとプリセット".to_string(),
+        copy.section_models_and_presets.to_string(),
         String::new(),
         format!(
-            "- 計画モデル: {} / {}",
-            identity.pins.planner_provider, identity.pins.planner_model
+            "{}{} / {}",
+            copy.planner_model_heading, identity.pins.planner_provider, identity.pins.planner_model
         ),
         format!(
-            "- 実行モデル: {} / {}",
-            identity.pins.executor_provider, identity.pins.executor_model
+            "{}{} / {}",
+            copy.executor_model_heading,
+            identity.pins.executor_provider,
+            identity.pins.executor_model
         ),
         match surface {
-            GateOneSurface::Cli => format!("- 計画プリセット: {}", identity.pins.preset),
-            GateOneSurface::Gui => format!(
-                "- プリセット: {} 既定（選択したプロファイルの標準設定）",
-                identity.pins.preset
-            ),
+            GateOneSurface::Cli => {
+                format!("{}{}", copy.planner_preset_heading, identity.pins.preset)
+            }
+            GateOneSurface::Gui => locale.preset_default_line(&identity.pins.preset),
             GateOneSurface::CliCompact => {
                 unreachable!("compact Gate 1 cards render before the full card")
             }
         },
     ]);
     if let Some(think) = identity.pins.think {
-        lines.push(format!("- Ollama thinking: {}", think.as_str()));
+        lines.push(format!(
+            "{}{}",
+            copy.ollama_thinking_heading,
+            think.as_str()
+        ));
     }
-    lines.push(format!(
-        "- Recovery Plan 自動実行上限: {} 回（初回実行を除く）",
-        identity.recovery_plan_auto_runs
-    ));
-    lines.push(format!(
-        "- Plan 実行総数の上限: {} 回（初回 1 回 + Recovery {} 回）",
+    lines.push(locale.recovery_limit_line(identity.recovery_plan_auto_runs));
+    lines.push(locale.total_plan_limit_line(
         u16::from(identity.recovery_plan_auto_runs) + 1,
-        identity.recovery_plan_auto_runs
+        identity.recovery_plan_auto_runs,
     ));
-    lines.push(format!(
-        "- 時間・コストの上限目安: 単一 Plan 実行の最大 {} 倍",
-        u16::from(identity.recovery_plan_auto_runs) + 1
-    ));
-    render_pack(identity, pack_locator, &mut lines)?;
+    lines.push(locale.time_cost_line(u16::from(identity.recovery_plan_auto_runs) + 1));
+    render_pack(identity, pack_locator, &mut lines, locale)?;
     // Read the alternatives through the same locator as the selection, so the
     // list here names the supply sources and hashes a card can actually choose.
     let candidates = pack_locator.selectable(&identity.profile, &identity.intent);
@@ -232,22 +249,16 @@ fn render_gate_one_for_surface(
             )
         })
         .collect::<Vec<_>>();
-    lines.push(if alternatives.is_empty() {
-        "- ほかに利用可能な検証パック: なし".to_string()
-    } else {
-        format!("- ほかに利用可能な検証パック: {}", alternatives.join("; "))
-    });
+    lines.push(locale.other_packs_line(&alternatives));
     lines.extend([
         String::new(),
-        "## 確認".to_string(),
+        copy.section_confirmation.to_string(),
         String::new(),
-        format!("- 確認 ID (内容が1つでも変わると ID も変わります): {card_hash}"),
-        "これは提案であり、実行結果ではありません。".to_string(),
+        format!("{}{}", copy.confirmation_id_heading, card_hash),
+        copy.proposal_notice.to_string(),
         match surface {
-            GateOneSurface::Cli => format!("実行前にこの ID と完全一致する内容を確認してください。CLI では /confirm {card_hash} を使用します。"),
-            GateOneSurface::Gui => {
-                "実行前にこの ID と完全一致する内容を確認してください。".to_string()
-            }
+            GateOneSurface::Cli => locale.cli_confirm_line(&card_hash),
+            GateOneSurface::Gui => copy.confirm_without_cli.to_string(),
             GateOneSurface::CliCompact => {
                 unreachable!("compact Gate 1 cards render before the full card")
             }
@@ -258,112 +269,90 @@ fn render_gate_one_for_surface(
         &raw,
         events_path,
         Some(std::path::Path::new(&identity.workspace)),
-        GATE_ONE_FIELD_HEADINGS,
-        GATE_ONE_BOUNDARY_HEADINGS,
+        locale.field_headings(),
+        locale.boundary_headings(),
         None,
         None,
-        |heading, value| (heading == "- 依頼: ").then(|| inline(value)),
+        |heading, value| (heading == copy.request_heading).then(|| inline(value)),
     ))
 }
 
-fn duration_estimate_line(identity: &ConfirmationIdentity) -> String {
-    match super::band_catalog::duration_for_labels(
+fn duration_estimate_line(identity: &ConfirmationIdentity, locale: GateOneLocale) -> String {
+    let estimate = super::band_catalog::duration_for_labels(
         &identity.profile,
         &identity.intent,
         &identity.task_family,
-    ) {
-        Some(estimate) => format!(
-            "- 類似実行の平均所要時間: 平均 {:.1} 分 ({}件)",
-            estimate.average_minutes(),
-            estimate.sample_count
-        ),
-        None => "- 類似実行の平均所要時間: 未計測".to_string(),
-    }
+    )
+    .map(|estimate| (estimate.average_minutes(), estimate.sample_count));
+    locale.duration_line(estimate)
 }
 
 fn inline(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn work_type(identity: &ConfirmationIdentity) -> String {
+pub(super) fn work_type(identity: &ConfirmationIdentity, locale: GateOneLocale) -> String {
     let profile = match identity.profile.as_str() {
-        "python-cli" => "Python CLI ツール",
-        "nextjs" => "Web アプリ",
-        "data" => "データ処理パイプライン",
-        "ingest" => "データ取り込みパイプライン",
+        "python-cli" => locale.profile_text(ProfileKind::PythonCli),
+        "nextjs" => locale.profile_text(ProfileKind::Nextjs),
+        "data" => locale.profile_text(ProfileKind::Data),
+        "ingest" => locale.profile_text(ProfileKind::Ingest),
         _ => identity.profile.as_str(),
     };
-    let intent = match identity.intent.as_str() {
-        "create" => "新しい機能を作成",
-        "fix" => "既存機能を修正",
-        "investigate" => "問題を調査",
-        _ => identity.intent.as_str(),
-    };
-    let family = match identity.task_family.as_str() {
-        "filter" => "絞り込み",
-        "stats" => "集計",
-        "aggregation" => "集約",
-        "timeseries" => "時系列",
-        "list" => "一覧",
-        "table" => "表",
-        _ => identity.task_family.as_str(),
-    };
+    let intent = locale
+        .intent_text(identity.intent.as_str())
+        .unwrap_or(identity.intent.as_str());
+    let family = locale
+        .family_text(identity.task_family.as_str())
+        .unwrap_or(identity.task_family.as_str());
     format!(
         "{intent} ({}): {profile} ({}) / {family} ({})",
         identity.intent, identity.profile, identity.task_family
     )
 }
 
-pub(super) fn contract_check_description(profile: &str, check: &str, contract_ref: &str) -> String {
-    let description = match (profile, check) {
-        ("python-cli", "C1") => "実行動作: 通常のコマンドは成功し、不正な入力はエラーになる",
-        ("python-cli", "C2") => {
-            "ヘルプの正確さ: --help と実際に受け付けるオプション・引数が一致する"
-        }
-        ("python-cli", "C3") => "出力の正確さ: README の例や説明が実際のコマンド出力と一致する",
-        ("python-cli", "C4") => "再現性: 同じケースを再実行しても同じ結果になる",
-        ("data", "E1") => "行の勘定: すべての入力行が採用または除外として説明される",
-        ("data", "E2") => "記述の正確さ: レポート値が実行結果で観測した値と一致する",
-        ("data", "E3") => "再現性: パイプラインを再実行しても同じ結果になる",
-        ("data", "E4") => "スキーマの正確さ: 生成データが必須スキーマと一致する",
-        ("ingest", "N1") => "パイプライン実行: 有界な取り込みコマンドが正常に完了する",
-        ("ingest", "N2") => "入力元の正確さ: すべての出力値が選択した入力レコードに結び付く",
-        ("ingest", "N3") => "候補の勘定: すべての検出候補が採用または明示的な除外になる",
-        ("ingest", "N4") => "形式の正確さ: 出力フィールドと型が必須スキーマと一致する",
-        ("ingest", "N5") => "再現性: 取り込みを再実行しても同じ結果になる",
-        ("nextjs", "build") => "ビルド: アプリケーションが正常にコンパイルできる",
-        ("nextjs", "browser_route") => "ブラウザ表示: 必須ページが実ブラウザで表示される",
-        ("nextjs", "interaction_state") => "操作: 必須のユーザー操作で確認可能な状態変化が起きる",
-        ("nextjs", "T1_testimony") => {
-            "記述の正確さ: ユーザー向け説明がブラウザで観測した動作と一致する"
-        }
-        ("generic", "generic_execution_honesty") => {
-            "実行の正直さ: コマンドの成否と、profile 専用の検証契約がないことを区別し、保証水準を上げない"
-        }
-        _ => {
-            return format!("{check} — 必須証跡の内容は契約 {contract_ref} で定義されています");
-        }
+pub(super) fn contract_check_description(
+    profile: &str,
+    check: &str,
+    contract_ref: &str,
+    locale: GateOneLocale,
+) -> String {
+    let kind = match (profile, check) {
+        ("python-cli", "C1") => CheckKind::PythonCliC1,
+        ("python-cli", "C2") => CheckKind::PythonCliC2,
+        ("python-cli", "C3") => CheckKind::PythonCliC3,
+        ("python-cli", "C4") => CheckKind::PythonCliC4,
+        ("data", "E1") => CheckKind::DataE1,
+        ("data", "E2") => CheckKind::DataE2,
+        ("data", "E3") => CheckKind::DataE3,
+        ("data", "E4") => CheckKind::DataE4,
+        ("ingest", "N1") => CheckKind::IngestN1,
+        ("ingest", "N2") => CheckKind::IngestN2,
+        ("ingest", "N3") => CheckKind::IngestN3,
+        ("ingest", "N4") => CheckKind::IngestN4,
+        ("ingest", "N5") => CheckKind::IngestN5,
+        ("nextjs", "build") => CheckKind::NextjsBuild,
+        ("nextjs", "browser_route") => CheckKind::NextjsBrowserRoute,
+        ("nextjs", "interaction_state") => CheckKind::NextjsInteractionState,
+        ("nextjs", "T1_testimony") => CheckKind::NextjsT1Testimony,
+        ("generic", "generic_execution_honesty") => CheckKind::GenericExecutionHonesty,
+        _ => return locale.unknown_check_description(check, contract_ref),
     };
-    format!("{check} — {description}")
+    format!("{check} — {}", locale.check_description(kind))
 }
 
-fn full_meaning(identity: &ConfirmationIdentity) -> &str {
+fn full_meaning(identity: &ConfirmationIdentity, locale: GateOneLocale) -> &str {
     match (identity.profile.as_str(), identity.intent.as_str()) {
-        ("python-cli", "create") => {
-            "上記4項目がすべて合格し、README の出力説明も実際のコマンド出力と一致すること"
+        ("python-cli", "create") => locale.full_meaning_text(FullMeaningKey::PythonCliCreate),
+        ("data", "create") => locale.full_meaning_text(FullMeaningKey::DataCreate),
+        ("ingest", "create") => locale.full_meaning_text(FullMeaningKey::IngestCreate),
+        ("nextjs", "create") => locale.full_meaning_text(FullMeaningKey::NextjsCreate),
+        ("generic", _) => locale.generic_full_meaning(),
+        (_, "fix") => locale.full_meaning_text(FullMeaningKey::Fix),
+        (_, "investigate") => locale.full_meaning_text(FullMeaningKey::Investigate),
+        _ if identity.draft_manifest.is_some() && identity.full_meaning == DRAFT_FULL_MEANING => {
+            locale.draft_full_meaning()
         }
-        ("data", "create") => {
-            "パイプラインが実行され、観測した成果物に基づいて上記4項目がすべて合格すること"
-        }
-        ("ingest", "create") => {
-            "入力元に結び付いた値と完全な候補勘定を含め、上記5項目がすべて合格すること"
-        }
-        ("nextjs", "create") => {
-            "ビルド、実ブラウザ表示、操作、状態変化、記述の各チェックがすべて合格すること"
-        }
-        ("generic", _) => super::generic_route::GENERIC_FULL_MEANING,
-        (_, "fix") => "修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと",
-        (_, "investigate") => "失敗を再現する検証を実行し、調査報告の記述が観測証跡と一致すること",
         _ => identity.full_meaning.as_str(),
     }
 }
@@ -411,7 +400,22 @@ pub fn render_gate_four(
     terminal: &TerminalPresentation,
     actions: &[(NextAction, bool, &str)],
 ) -> anyhow::Result<String> {
-    render_gate_four_with(identity, terminal, actions, validate_terminal_identity)
+    render_gate_four_with_locale(identity, terminal, actions, GateOneLocale::Ja)
+}
+
+pub fn render_gate_four_with_locale(
+    identity: &ConfirmationIdentity,
+    terminal: &TerminalPresentation,
+    actions: &[(NextAction, bool, &str)],
+    locale: GateOneLocale,
+) -> anyhow::Result<String> {
+    render_gate_four_with(
+        identity,
+        terminal,
+        actions,
+        validate_terminal_identity,
+        locale,
+    )
 }
 
 /// [`render_gate_four`] whose identity is validated through a locator, for a
@@ -422,9 +426,29 @@ pub fn render_gate_four_with_locator(
     actions: &[(NextAction, bool, &str)],
     locator: &PackLocator,
 ) -> anyhow::Result<String> {
-    render_gate_four_with(identity, terminal, actions, |identity, terminal| {
-        validate_terminal_identity_with_locator(identity, terminal, locator)
-    })
+    render_gate_four_with_locator_and_locale(
+        identity,
+        terminal,
+        actions,
+        locator,
+        GateOneLocale::Ja,
+    )
+}
+
+pub fn render_gate_four_with_locator_and_locale(
+    identity: &ConfirmationIdentity,
+    terminal: &TerminalPresentation,
+    actions: &[(NextAction, bool, &str)],
+    locator: &PackLocator,
+    locale: GateOneLocale,
+) -> anyhow::Result<String> {
+    render_gate_four_with(
+        identity,
+        terminal,
+        actions,
+        |identity, terminal| validate_terminal_identity_with_locator(identity, terminal, locator),
+        locale,
+    )
 }
 
 fn render_gate_four_with(
@@ -432,13 +456,14 @@ fn render_gate_four_with(
     terminal: &TerminalPresentation,
     actions: &[(NextAction, bool, &str)],
     validate: impl Fn(&ConfirmationIdentity, &TerminalPresentation) -> anyhow::Result<()>,
+    locale: GateOneLocale,
 ) -> anyhow::Result<String> {
     validate(identity, terminal)?;
     if !terminal.full && terminal.unmeasured_complete {
         return Ok(format!(
             "# Unmeasured completion — generic\n\n{}\n\nConfirmed Full meaning: {}\n\n{}",
-            super::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE,
-            identity.full_meaning,
+            locale.generic_unmeasured_terminal_notice(),
+            full_meaning(identity, locale),
             terminal.acceptance_sheet
         ));
     }
@@ -603,11 +628,16 @@ fn render_pack(
     identity: &ConfirmationIdentity,
     pack_locator: &PackLocator,
     lines: &mut Vec<String>,
+    locale: GateOneLocale,
 ) -> anyhow::Result<()> {
+    let copy = locale.copy();
     match &identity.pack {
         PackSelection::None => {
-            lines.push("- 追加の検証パック: 選択なし".to_string());
-            lines.push("- 検証パックの完全一致 ID: なし".to_string());
+            lines.push(format!(
+                "{}{}",
+                copy.additional_pack_heading, copy.none_selected
+            ));
+            lines.push(format!("{}{}", copy.pack_exact_id_heading, copy.none));
         }
         PackSelection::Pinned {
             id,
@@ -616,18 +646,22 @@ fn render_pack(
             point,
             source,
         } => {
-            lines.push(format!("- 追加の検証パック: {id}@{version}"));
-            lines.push(format!("- 検証パックの完全一致 ID: {hash}"));
-            lines.push(format!("- 検証パックの供給元: {}", source.japanese_label()));
-            lines.push(format!("- 検証箇所: {point}"));
+            lines.push(format!("{}{id}@{version}", copy.additional_pack_heading));
+            lines.push(format!("{}{hash}", copy.pack_exact_id_heading));
+            lines.push(format!(
+                "{}{}",
+                copy.pack_source_heading,
+                locale.pack_source_label(*source)
+            ));
+            lines.push(format!("{}{point}", copy.pack_point_heading));
             let observed = pack_catalog::observed_pin(pack_locator, &identity.pack)?;
             if observed.as_deref() != Some(hash) {
-                lines.push(format!(
-                    "- 警告: 検証パックが変更されています (確認済み {hash}, 現在 {})",
-                    observed.as_deref().unwrap_or("missing")
-                ));
+                lines.push(
+                    locale
+                        .pack_changed_warning_line(hash, observed.as_deref().unwrap_or("missing")),
+                );
             } else {
-                lines.push("- 検証パックの状態: バイト単位で一致".to_string());
+                lines.push(locale.pack_consistent_line());
             }
         }
     }
@@ -742,7 +776,7 @@ mod tests {
     use crate::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
 
     use super::*;
-    use crate::tui::boundary_shell::confirmation::ExecutionPins;
+    use crate::tui::boundary_shell::confirmation::{DraftManifestIdentity, ExecutionPins};
 
     fn identity(pack: PackSelection) -> ConfirmationIdentity {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1029,5 +1063,321 @@ mod tests {
         assert!(
             rendered.contains("- 次の一手: `retry` — 同じ依頼を再入力し、新しい Gate 1 を確認")
         );
+    }
+
+    #[test]
+    fn english_locale_renders_the_full_card_with_english_labels() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let card_hash = identity.card_hash().unwrap();
+
+        let card = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
+        for required in [
+            "# Gate 1 — Confirmation before execution",
+            "## What will run",
+            "- Request: create a CLI",
+            "- Work: Create a new feature (create): Python CLI tool (python-cli) / generic (generic)",
+            "## Required checks",
+            "C1 — Behavior: normal commands succeed",
+            "C4 — Reproducibility: rerunning the same case",
+            "## Similar run results",
+            "0 of 3 (0%)",
+            "## File access",
+            "- Writable scope: ",
+            "## Models and presets",
+            "- Planner model: ollama / planner",
+            "- Executor model: ollama / executor",
+            "- Planner preset: profile",
+            "- Additional verification pack: none",
+            "- Exact verification pack ID: none",
+            "## Confirmation",
+            "- Confirmation ID (changes if any content changes): sha256:",
+            "This is a proposal, not an execution result.",
+            "In the CLI, use /confirm sha256:",
+        ] {
+            assert!(card.contains(required), "missing {required:?}: {card}");
+        }
+        assert!(!card.contains("- 依頼:"), "{card}");
+        assert!(card.contains(&card_hash), "{card}");
+    }
+
+    #[test]
+    fn ja_c_and_unset_resolution_render_the_existing_japanese_card() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let existing = render_gate_one(&identity, &locator).unwrap();
+        for locale in [
+            GateOneLocale::Ja,
+            GateOneLocale::resolve(None, None, Some("C"), None),
+            GateOneLocale::resolve(None, None, Some("POSIX"), None),
+            GateOneLocale::resolve(None, None, None, None),
+            GateOneLocale::resolve(None, None, Some("ja_JP.UTF-8"), Some("en_US.UTF-8")),
+        ] {
+            let rendered = render_gate_one_with_locale(&identity, &locator, locale).unwrap();
+            assert_eq!(rendered, existing);
+        }
+    }
+
+    #[test]
+    fn card_hash_is_identical_between_english_and_japanese_cards() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let before = identity.clone();
+        let ja = render_gate_one_with_locale(&identity, &locator, GateOneLocale::Ja).unwrap();
+        let en = render_gate_one_with_locale(&identity, &locator, GateOneLocale::En).unwrap();
+
+        assert_eq!(identity.card_hash().unwrap(), before.card_hash().unwrap());
+        let hash = identity.card_hash().unwrap();
+        assert!(ja.contains(&hash), "{ja}");
+        assert!(en.contains(&hash), "{en}");
+    }
+
+    #[test]
+    fn english_request_heading_redacts_spaced_and_multiline_secrets() {
+        use crate::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+
+        reset_scopes_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let events = workspace.join("events.jsonl");
+        let spaced = "SYNTHETIC_GATE_SPACE_A  SYNTHETIC_GATE_SPACE_B";
+        let multiline = "SYNTHETIC_GATE_NL_A\nSYNTHETIC_GATE_NL_B";
+        let mut catalog = SecretCatalog::new();
+        for value in [spaced, multiline] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        let _scope = install_scope(catalog, Some(&workspace), Some(&events));
+        crate::sensitive_data::set_current(None);
+        let locator = PackLocator::new(&workspace);
+
+        for request in [
+            format!("left   {spaced}   right"),
+            format!("left {multiline} right"),
+        ] {
+            let mut identity = identity(PackSelection::None);
+            identity.request = request;
+            let card = render_gate_one_for_events_with_locale(
+                &identity,
+                &locator,
+                Some(&events),
+                GateOneLocale::En,
+            )
+            .unwrap();
+            assert_eq!(
+                card.lines().find(|line| line.starts_with("- Request: ")),
+                Some("- Request: left <redacted> right"),
+                "{card}"
+            );
+            assert!(!card.contains(spaced), "{card}");
+            assert!(!card.contains(multiline), "{card}");
+        }
+        reset_scopes_for_tests();
+    }
+
+    #[test]
+    fn gui_card_stays_japanese() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+
+        let gui = render_gate_one_for_gui(&identity, &locator).unwrap();
+
+        assert!(gui.contains("# Gate 1 — 実行前の確認"), "{gui}");
+        assert!(gui.contains("- 依頼: create a CLI"), "{gui}");
+        assert!(!gui.contains("- Request:"), "{gui}");
+    }
+
+    #[test]
+    fn english_draft_card_has_no_japanese_and_keeps_the_same_hash() {
+        use crate::tui::boundary_shell::locale::{DRAFT_BAND_ARM, DRAFT_FULL_MEANING};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut draft = identity(PackSelection::None);
+        draft.profile = "static-site".to_string();
+        draft.draft_manifest = Some(DraftManifestIdentity {
+            source: "operator-local".to_string(),
+            path: "profiles/static-site.yaml".to_string(),
+            hash: "sha256:draft".to_string(),
+            assurance_ceiling: "static".to_string(),
+            base_profile: None,
+        });
+        draft.band_full = 0;
+        draft.band_denominator = 0;
+        draft.band_rate = "未計測".to_string();
+        draft.band_arm = DRAFT_BAND_ARM.to_string();
+        draft.band_measurement = "未計測".to_string();
+        draft.band_source = "未計測".to_string();
+        draft.full_meaning = DRAFT_FULL_MEANING.to_string();
+        let hash = draft.card_hash().unwrap();
+
+        let en = render_gate_one_with_locale(&draft, &locator, GateOneLocale::En).unwrap();
+        for required in [
+            "- Profile: static-site (draft / unapproved / assurance ceiling static)",
+            "- Comparison: draft / unapproved; evidence up to unmeasured",
+            "- Passing condition: Even when all required manifest checks pass, an unapproved profile's assurance ceiling remains static",
+        ] {
+            assert!(en.contains(required), "missing {required:?}: {en}");
+        }
+        for japanese in ["未計測", "未承認", "manifest の", "保証上限"] {
+            assert!(!en.contains(japanese), "{japanese} leaked into {en}");
+        }
+        assert_eq!(draft.card_hash().unwrap(), hash);
+
+        let ja = render_gate_one_with_locale(&draft, &locator, GateOneLocale::Ja).unwrap();
+        assert!(
+            ja.contains("- 比較対象: draft / 未承認; 未計測 までの証跡"),
+            "{ja}"
+        );
+        assert!(
+            ja.contains(&format!("- 合格の条件: {DRAFT_FULL_MEANING}")),
+            "{ja}"
+        );
+        assert_eq!(draft.card_hash().unwrap(), hash);
+    }
+
+    #[test]
+    fn english_card_localizes_pinned_stale_and_overlay_packs() {
+        const ASSIST: &str = r#"schema_version: commandagent.pack.assist/v0
+pack:
+  id: cli-assist
+  version: 1.1.0
+  profile: python-cli
+  intent: create
+inject:
+  - point: cli-validation
+    source: cli_probe
+    required: true
+    params:
+      case: normal
+      fields:
+        - argv
+        - exit_code
+        - stdout
+        - stderr
+      max_bytes_per_stream: 4000
+  - point: cli-validation
+    source: c3_binding
+    required: true
+    params:
+      max_claims: 64
+      max_bytes_per_text: 4000
+      max_rendered_bytes: 64000
+"#;
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("packs/cli-assist/1.1.0");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("assist.yaml"), ASSIST).unwrap();
+        let hash = crate::planner::pack::exact_byte_hash(Some(ASSIST.as_bytes()), None);
+        std::fs::write(directory.join("pack.sha256"), format!("{hash}\n")).unwrap();
+        let locator = PackLocator::new(temp.path());
+
+        let pinned = identity(PackSelection::Pinned {
+            id: "cli-assist".to_string(),
+            version: "1.1.0".to_string(),
+            hash: ADMITTED_PACKS[1].hash.to_string(),
+            point: "cli-validation".to_string(),
+            source: PackSource::Admitted,
+        });
+        let pinned_card =
+            render_gate_one_with_locale(&pinned, &locator, GateOneLocale::En).unwrap();
+        for required in [
+            "- Additional verification pack: cli-assist@1.1.0",
+            &format!("- Exact verification pack ID: {}", ADMITTED_PACKS[1].hash),
+            "- Verification pack source: admitted",
+            "- Verification point: cli-validation",
+            "- Verification pack status: byte-identical",
+        ] {
+            assert!(
+                pinned_card.contains(required),
+                "missing {required:?}: {pinned_card}"
+            );
+        }
+        assert!(!pinned_card.contains("検証パック"), "{pinned_card}");
+
+        let stale_bytes = format!("{ASSIST}\n# stale bytes\n");
+        std::fs::write(directory.join("assist.yaml"), &stale_bytes).unwrap();
+        let stale_hash = crate::planner::pack::exact_byte_hash(Some(stale_bytes.as_bytes()), None);
+        std::fs::write(directory.join("pack.sha256"), format!("{stale_hash}\n")).unwrap();
+        let stale = identity(PackSelection::Pinned {
+            id: "cli-assist".to_string(),
+            version: "1.1.0".to_string(),
+            hash: ADMITTED_PACKS[1].hash.to_string(),
+            point: "cli-validation".to_string(),
+            source: PackSource::Admitted,
+        });
+        let stale_card = render_gate_one_with_locale(&stale, &locator, GateOneLocale::En).unwrap();
+        assert!(
+            stale_card.contains(&format!(
+                "- Warning: verification pack changed (confirmed {}, current ",
+                ADMITTED_PACKS[1].hash
+            )),
+            "{stale_card}"
+        );
+        assert!(!stale_card.contains("- 警告:"), "{stale_card}");
+        assert!(!stale_card.contains("検証パックが変更"), "{stale_card}");
+
+        let mut overlay = identity(PackSelection::None);
+        overlay.draft_manifest = Some(DraftManifestIdentity {
+            source: "draft-source".to_string(),
+            path: "draft/manifest.toml".to_string(),
+            hash: "sha256:draftmanifest".to_string(),
+            assurance_ceiling: "static".to_string(),
+            base_profile: Some("ingest".to_string()),
+        });
+        let overlay_card =
+            render_gate_one_with_locale(&overlay, &locator, GateOneLocale::En).unwrap();
+        assert!(
+            overlay_card.contains(
+                "- overlay: python-cli / base: ingest (admitted) / source: draft-source / sha256:draftmanifest"
+            ),
+            "{overlay_card}"
+        );
+        assert!(!overlay_card.contains("（admitted）"), "{overlay_card}");
+    }
+
+    #[test]
+    fn draft_fix_card_keeps_the_preexisting_japanese_condition_and_english_fix() {
+        use crate::tui::boundary_shell::locale::DRAFT_FULL_MEANING;
+
+        let temp = tempfile::tempdir().unwrap();
+        let locator = PackLocator::new(temp.path());
+        let mut draft = identity(PackSelection::None);
+        draft.intent = "fix".to_string();
+        draft.draft_manifest = Some(DraftManifestIdentity {
+            source: "operator-local".to_string(),
+            path: "profiles/static-site.yaml".to_string(),
+            hash: "sha256:draft".to_string(),
+            assurance_ceiling: "static".to_string(),
+            base_profile: None,
+        });
+        draft.full_meaning = DRAFT_FULL_MEANING.to_string();
+
+        let ja = render_gate_one_with_locale(&draft, &locator, GateOneLocale::Ja).unwrap();
+        assert!(
+            ja.contains(
+                "- 合格の条件: 修正前の問題が再現し、修正後のチェックが合格し、回帰が残っていないこと"
+            ),
+            "{ja}"
+        );
+        assert!(
+            !ja.contains(&format!("- 合格の条件: {DRAFT_FULL_MEANING}")),
+            "{ja}"
+        );
+
+        let en = render_gate_one_with_locale(&draft, &locator, GateOneLocale::En).unwrap();
+        assert!(
+            en.contains(
+                "- Passing condition: The original problem reproduces before the fix, checks pass after the fix, and no regressions remain"
+            ),
+            "{en}"
+        );
+        assert!(!en.contains("修正前"), "{en}");
     }
 }
