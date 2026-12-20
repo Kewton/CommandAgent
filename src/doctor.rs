@@ -1164,19 +1164,8 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
             anthropic_key.as_deref(),
             config.offline,
             |key| {
-                use crate::providers::anthropic::{ANTHROPIC_BASE_URL, ANTHROPIC_VERSION};
-                let client = reqwest::blocking::Client::builder()
-                    .connect_timeout(OLLAMA_TIMEOUT)
-                    .timeout(OLLAMA_TIMEOUT)
-                    .build()
-                    .map_err(|error| error.to_string())?;
-                client
-                    .get(format!("{ANTHROPIC_BASE_URL}/v1/models"))
-                    .header("x-api-key", key)
-                    .header("anthropic-version", ANTHROPIC_VERSION)
-                    .send()
-                    .map(|response| response.status().as_u16())
-                    .map_err(|error| error.to_string())
+                use crate::providers::anthropic::ANTHROPIC_BASE_URL;
+                anthropic_reachability_probe(ANTHROPIC_BASE_URL, key)
             },
         ));
     }
@@ -1585,6 +1574,26 @@ fn openai_reachability_check_with(
             )
         }
     }
+}
+
+/// The doctor's Anthropic reachability send. It follows no redirect, so a
+/// 307/308 is a terminal status and the key's header is never replayed to
+/// another host.
+fn anthropic_reachability_probe(base_url: &str, api_key: &str) -> Result<u16, String> {
+    use crate::providers::anthropic::ANTHROPIC_VERSION;
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(OLLAMA_TIMEOUT)
+        .timeout(OLLAMA_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    client
+        .get(format!("{base_url}/v1/models"))
+        .header("x-api-key", api_key)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .send()
+        .map(|response| response.status().as_u16())
+        .map_err(|error| error.to_string())
 }
 
 /// Anthropic reachability. A `GET /v1/models` is not a POST, so the doctor's
@@ -2509,6 +2518,38 @@ mod tests {
         assert_eq!(offline.details["offline"], true);
         assert_eq!(missing.status, CheckStatus::Warn);
         assert!(missing.message.contains("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn anthropic_reachability_probe_does_not_follow_a_redirect() {
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!(
+            "http://{}/v1/models",
+            second.local_addr().expect("second address")
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).expect("request");
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("response");
+        });
+
+        let status = anthropic_reachability_probe(&base_url, "sk-ant-doctor-redirect-not-real")
+            .expect("status");
+        server.join().expect("server");
+        second.set_nonblocking(true).expect("nonblocking");
+
+        assert_eq!(status, 307);
+        assert!(
+            second.accept().is_err(),
+            "the doctor probe followed a redirect to another host"
+        );
     }
 
     #[test]

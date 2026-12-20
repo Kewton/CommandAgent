@@ -25,6 +25,19 @@ use super::{AssistantReply, ChatClient, ProviderResponseMetadata};
 pub(crate) const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// The run's HTTP client. It follows no redirect: reqwest strips `authorization`
+/// on a cross-host redirect but not a custom `x-api-key`, so a 307/308 must stay
+/// a terminal status and never carry the key to another host.
+fn build_http_client(timeout_secs: u64) -> reqwest::Result<Client> {
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 #[derive(Clone)]
 pub struct AnthropicClient {
     api_key: String,
@@ -60,7 +73,7 @@ impl AnthropicClient {
         // The OpenAI path: process environment then the credentials store, never
         // the workspace `.env`.
         let api_key = load_process_api_key("ANTHROPIC_API_KEY")?;
-        let http = super::streaming::http_client(config.chat_timeout_secs)?;
+        let http = build_http_client(config.chat_timeout_secs)?;
         Ok(Self {
             api_key,
             http,
@@ -79,7 +92,7 @@ impl AnthropicClient {
     pub(crate) fn for_test(base_url: impl Into<String>) -> Self {
         Self {
             api_key: "sk-ant-test-not-a-key".to_string(),
-            http: super::streaming::http_client(2).expect("test Anthropic client"),
+            http: build_http_client(2).expect("test Anthropic client"),
             cancel: CancelToken::default(),
             base_url: base_url.into(),
             max_predict: 64,
@@ -112,6 +125,13 @@ impl AnthropicClient {
             .get("error")
             .and_then(|error| error.get("type"))
             .and_then(Value::as_str)?;
+        // Scrub before truncating: a key longer than 64 characters, or one that
+        // crosses the cut, must not leave its prefix in the event.
+        let kind = if self.api_key.is_empty() {
+            kind.to_string()
+        } else {
+            kind.replace(&self.api_key, "<redacted>")
+        };
         let cleaned = kind
             .chars()
             .map(|character| {
@@ -123,7 +143,7 @@ impl AnthropicClient {
             })
             .take(64)
             .collect::<String>();
-        Some(cleaned.replace(&self.api_key, "<redacted>"))
+        Some(cleaned)
     }
 
     /// The internal send used by `chat` and by the unit tests, so no test calls
@@ -182,7 +202,27 @@ impl AnthropicClient {
                     .await
             })? {
                 Ok(response) if response.status().is_success() => {
-                    let text = call.run(response.text())??;
+                    let text = match call.run(response.text())? {
+                        Ok(text) => text,
+                        Err(error) => {
+                            let message = self.redacted_snippet(&error.to_string());
+                            eval_events::emit(
+                                self.eval_path(),
+                                json!({
+                                    "event": "provider_error",
+                                    "provider": "anthropic",
+                                    "model": model,
+                                    "error_kind": "network",
+                                    "message": message.clone(),
+                                }),
+                            );
+                            return Err(super::guidance::connection_error(
+                                Provider::Anthropic,
+                                &self.base_url,
+                                message,
+                            ));
+                        }
+                    };
                     match parse_response(&text) {
                         Ok((reply, metadata)) => {
                             self.response_metadata = Some(metadata);
@@ -255,6 +295,7 @@ impl AnthropicClient {
                     );
                 }
                 Err(error) if attempt == self.retries => {
+                    let message = self.redacted_snippet(&error.to_string());
                     eval_events::emit(
                         self.eval_path(),
                         json!({
@@ -264,13 +305,13 @@ impl AnthropicClient {
                             "error_kind": "network",
                             "attempt": attempt + 1,
                             "retry_exhausted": true,
-                            "message": self.redacted_snippet(&error.to_string()),
+                            "message": message.clone(),
                         }),
                     );
                     return Err(super::guidance::connection_error(
                         Provider::Anthropic,
                         &self.base_url,
-                        error,
+                        message,
                     ));
                 }
                 Err(error) => {
@@ -416,11 +457,20 @@ pub(crate) fn build_messages_request(
                 append_blocks(&mut assembled, "assistant", blocks);
             }
             "tool" => {
-                let matched = use_native_tools
-                    && message
+                // A matching id is consumed, so a duplicated tool result cannot
+                // produce a second `tool_result` with the same `tool_use_id`.
+                let matched_at = if use_native_tools {
+                    message
                         .tool_call_id
                         .as_deref()
-                        .is_some_and(|id| pending_tool_ids.iter().any(|pending| pending == id));
+                        .and_then(|id| pending_tool_ids.iter().position(|pending| pending == id))
+                } else {
+                    None
+                };
+                let matched = matched_at.is_some();
+                if let Some(position) = matched_at {
+                    pending_tool_ids.remove(position);
+                }
                 let block = if matched {
                     json!({
                         "type": "tool_result",
@@ -623,11 +673,12 @@ mod tests {
     use super::*;
     use crate::tools::registry::ToolRegistry;
 
-    /// Serve one request with a fixed status and body, and return the raw request
-    /// the client sent.
-    fn serve_once(
-        status: &'static str,
-        body: &'static str,
+    /// Serve one request with the given status line, extra headers, and body, and
+    /// return the raw request the client sent.
+    fn serve_response(
+        status_line: String,
+        headers: String,
+        body: String,
     ) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
         let address = listener.local_addr().expect("address");
@@ -659,7 +710,7 @@ mod tests {
             }
             write!(
                 stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .expect("response");
@@ -667,6 +718,21 @@ mod tests {
             String::from_utf8_lossy(&data).to_string()
         });
         (format!("http://{address}"), handle)
+    }
+
+    fn serve_once(
+        status: &'static str,
+        body: impl Into<String>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        serve_response(status.to_string(), String::new(), body.into())
+    }
+
+    fn serve_redirect(location: &str) -> (String, std::thread::JoinHandle<String>) {
+        serve_response(
+            "307 Temporary Redirect".to_string(),
+            format!("Location: {location}\r\n"),
+            String::new(),
+        )
     }
 
     /// A loopback server that counts every request it receives and answers it, so
@@ -782,6 +848,33 @@ mod tests {
         std::fs::create_dir_all(&run_tmp).unwrap();
         let writes = SandboxPolicy::with_home(&workspace, &run_tmp, root.join("home"));
         let handle = RunBudgetHandle::open_responses(LedgerOpenV2 {
+            policy: std::sync::Arc::new(policy),
+            workspace: &workspace,
+            explicit_profile: None,
+            entry: LedgerEntry::Fresh,
+            clock: FakeClock::at(1),
+            command_writes: Some(CommandWrites::of(writes)),
+        })
+        .unwrap();
+        config.field_sources.run_budget = Some(std::sync::Arc::new(handle));
+    }
+
+    /// A provider-billed (`ProviderBilled`) wallet on the run.
+    fn holding_a_provider_billed_wallet(config: &mut Config, root: &std::path::Path) {
+        use crate::structured_budget::ledger::{CommandWrites, LedgerEntry, LedgerOpen};
+        use crate::structured_budget::policy::RunBudgetPolicy;
+        use crate::structured_budget::test_support::{FakeClock, WALLET, policy_value};
+        use crate::structured_budget::transport::RunBudgetHandle;
+        use crate::tools::os_sandbox::SandboxPolicy;
+
+        let mut value = policy_value();
+        value["ledger_dir"] = json!(root.join("ledgers").to_str().unwrap());
+        let policy = RunBudgetPolicy::decode(value.to_string().as_bytes(), WALLET).unwrap();
+        let workspace = config.workspace_root.clone();
+        let run_tmp = root.join("run-tmp");
+        std::fs::create_dir_all(&run_tmp).unwrap();
+        let writes = SandboxPolicy::with_home(&workspace, &run_tmp, root.join("home"));
+        let handle = RunBudgetHandle::open(LedgerOpen {
             policy: std::sync::Arc::new(policy),
             workspace: &workspace,
             explicit_profile: None,
@@ -913,6 +1006,150 @@ classifier_model = "claude-x"
         );
         assert!(error.contains("RouteNotCountable"), "{error}");
         assert_eq!(mock.finish(), 0, "a refused run must send no request");
+    }
+
+    #[test]
+    fn provider_billed_run_budget_with_anthropic_is_refused_before_the_mock() {
+        let mock = CountingServer::start();
+        let base = tempfile::tempdir().unwrap();
+        let workspace = base.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut config = config_from(
+            &workspace,
+            &["--provider", "anthropic", "--model", "claude-x"],
+        )
+        .expect("anthropic config");
+        holding_a_provider_billed_wallet(&mut config, base.path());
+
+        let outcome = crate::providers::client_from_config_for_role(
+            &config,
+            crate::config::ProviderRole::Executor,
+        );
+        if outcome.is_ok() {
+            send_probe_to_mock(&mock);
+        }
+        let error = outcome
+            .err()
+            .expect("the wallet must refuse the client")
+            .to_string();
+        assert!(
+            error.contains("the run budget refused the client"),
+            "{error}"
+        );
+        assert!(error.contains("RouteNotCountable"), "{error}");
+        assert_eq!(mock.finish(), 0, "a refused run must send no request");
+    }
+
+    #[test]
+    fn a_missing_anthropic_model_is_refused_before_the_mock() {
+        let mock = CountingServer::start();
+        let root = tempfile::tempdir().unwrap();
+        let config = config_from(root.path(), &["--provider", "anthropic"]);
+        if config.is_ok() {
+            send_probe_to_mock(&mock);
+        }
+        let error = config.unwrap_err().to_string();
+        assert!(error.contains("no built-in default model"), "{error}");
+        assert_eq!(mock.finish(), 0, "a refused run must send no request");
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_and_does_not_carry_the_key() {
+        let second = CountingServer::start();
+        let location = format!("{}/v1/messages", second.base_url());
+        let (base_url, server) = serve_redirect(&location);
+        let mut client = AnthropicClient::for_test(base_url);
+        let error = client
+            .send(
+                "claude-test",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+
+        assert!(error.contains("HTTP 307"), "{error}");
+        assert_eq!(
+            second.finish(),
+            0,
+            "a redirect must not carry the key to the second host"
+        );
+    }
+
+    #[test]
+    fn an_error_type_cannot_leak_a_long_key_prefix() {
+        let long_key = format!("sk-ant-{}", "k".repeat(96));
+        let body = format!(r#"{{"error":{{"type":"{long_key}"}}}}"#);
+        let (base_url, server) = serve_once("401 Unauthorized", body);
+        let directory = tempfile::tempdir().unwrap();
+        let events = directory.path().join("events.jsonl");
+        let mut client = AnthropicClient::for_test(base_url);
+        client.api_key = long_key.clone();
+        client.eval_events_path = Some(events.clone());
+        let error = client
+            .send(
+                "claude-test",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+        let recorded = std::fs::read_to_string(&events).unwrap_or_default();
+        let prefix = &long_key[..32];
+
+        assert!(!recorded.contains(&long_key), "{recorded}");
+        assert!(!recorded.contains(prefix), "{recorded}");
+        assert!(recorded.contains("<redacted>"), "{recorded}");
+        assert!(!error.contains(prefix), "{error}");
+    }
+
+    #[test]
+    fn a_duplicate_tool_result_is_not_repeated() {
+        let registry = ToolRegistry::default();
+        let tools = registry.specs();
+        let body = build_messages_request(
+            "claude-test",
+            &[
+                ConversationMessage::user("inspect"),
+                ConversationMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "toolu_1".to_string(),
+                        name: "Read".to_string(),
+                        arguments: json!({"path": "a"}),
+                    }],
+                ),
+                ConversationMessage::tool_result(
+                    "Read".to_string(),
+                    Some("toolu_1".to_string()),
+                    "first",
+                ),
+                ConversationMessage::tool_result(
+                    "Read".to_string(),
+                    Some("toolu_1".to_string()),
+                    "second",
+                ),
+            ],
+            tools,
+            true,
+            64,
+        )
+        .unwrap();
+
+        let user = &body["messages"][2]["content"];
+        let blocks = user.as_array().expect("user blocks");
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| block["type"] == "tool_result")
+                .count(),
+            1
+        );
+        assert_eq!(blocks[1]["type"], "text");
     }
 
     #[test]

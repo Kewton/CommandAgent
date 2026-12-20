@@ -954,6 +954,40 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_anthropic_keeps_the_current_model() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = config_no_preset(workspace.path(), &["--provider", "ollama", "--model", "m1"]);
+
+        let switched = apply_provider(&config, "anthropic").unwrap();
+
+        assert_eq!(switched.provider, Provider::Anthropic);
+        assert_eq!(switched.model, "m1");
+    }
+
+    #[test]
+    fn switching_to_anthropic_is_refused_with_the_responses_api() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = config_no_preset(
+            workspace.path(),
+            &[
+                "--provider",
+                "ollama",
+                "--model",
+                "m1",
+                "--api",
+                "responses",
+            ],
+        );
+
+        let error = apply_provider(&config, "anthropic")
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("Responses API"), "{error}");
+        assert_eq!(config.provider, Provider::Ollama);
+    }
+
+    #[test]
     fn a_provider_switch_without_save_ignores_think_and_replay_settings() {
         let workspace = tempfile::tempdir().unwrap();
         let backend = FakeBackend::ok();
