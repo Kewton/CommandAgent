@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::eval_events;
+use crate::eval_events::provider_turn::ExecutionTelemetry;
 use crate::mode::ExecutionMode;
 use crate::planner::profile::resolve_profile_runtime;
 use crate::planner::setup_step_policy;
@@ -76,6 +77,8 @@ mod output_limit_feedback;
 mod post_edit_wrap_up;
 #[path = "profile_tool_runtime.rs"]
 mod profile_tool_runtime;
+#[path = "loop_run/provider_transient_retry.rs"]
+mod provider_transient_retry;
 mod recoverable_tool_errors;
 mod repair_start_feedback;
 mod repair_turn_observation;
@@ -87,6 +90,8 @@ mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
 mod stage_wall_clock;
+#[path = "loop_run/stagnation_advisory.rs"]
+mod stagnation_advisory;
 mod workspace_progress;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
@@ -586,6 +591,8 @@ fn run_session_planned(
     let mut kev_gate =
         super::kev_client::KevGate::from_env(&session.id, user_prompt, &config.workspace_root);
     kev_gate.set_spill_handle(spill.handle());
+    let mut stagnation_advisory = stagnation_advisory::StagnationAdvisory::default();
+    let stagnation_advisory_enabled = stagnation_advisory::enabled_from_env(kev_gate.is_enabled());
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
@@ -644,6 +651,7 @@ fn run_session_planned(
     let profile_guidance = resolve_profile_runtime(&config.profile).guidance(user_prompt);
 
     for iteration in 0..iteration_limit {
+        stagnation_advisory.begin_batch();
         step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         let short_circuit = if iteration > 0 && pending_feedback.is_none() {
             step_wall_clock.short_circuit_step(
@@ -823,54 +831,61 @@ fn run_session_planned(
         let label = format!("{} {}", client.label(), config.model);
         let call_scope = provider_call_scope_for_options(&options, pending_feedback.as_deref());
         let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
-        let mut turn_events =
-            eval_events::provider_turn::ExecutionTelemetry::new(config.eval_events_path.as_deref());
-        let chat_outcome = {
-            let mut guard = ui.before_model_call(&label);
-            let (mut watch, shared) = output_limit.watch_shared(&mut *client);
-            let request = provider_call::ProviderChatRequest {
-                scope: call_scope,
-                model: &config.model,
-                messages: &request_messages,
-                tools: &request_tools,
-                native_tools_enabled,
+        let mut transient_retry = provider_transient_retry::ProviderTransientRetry::new();
+        let (chat_outcome, mut turn_events) = loop {
+            let turn_events = ExecutionTelemetry::new(config.eval_events_path.as_deref());
+            let chat_outcome = {
+                let mut guard = ui.before_model_call(&label);
+                let (mut watch, shared) = output_limit.watch_shared(&mut *client);
+                let request = provider_call::ProviderChatRequest {
+                    scope: call_scope,
+                    model: &config.model,
+                    messages: &request_messages,
+                    tools: &request_tools,
+                    native_tools_enabled,
+                };
+                let mut outcome = if low_budget_wrap_up.enabled() {
+                    low_budget_wrap_up.chat_with_cancel_and_stream(
+                        &mut watch,
+                        shared,
+                        config,
+                        request,
+                        || ui.interrupted(),
+                        &mut |chunk| guard.push_assistant_chunk(chunk),
+                    )
+                } else {
+                    budget_closing.chat_with_cancel_and_stream(
+                        &mut watch,
+                        shared,
+                        config,
+                        request,
+                        || ui.interrupted(),
+                        &mut |chunk| guard.push_assistant_chunk(chunk),
+                    )
+                };
+                if let Err(err) = guard.finish_assistant_stream()
+                    && outcome.result.is_ok()
+                {
+                    outcome.result =
+                        Err(anyhow::anyhow!("failed to finish provider stream: {err:#}"));
+                }
+                outcome
             };
-            let mut outcome = if low_budget_wrap_up.enabled() {
-                low_budget_wrap_up.chat_with_cancel_and_stream(
-                    &mut watch,
-                    shared,
-                    config,
-                    request,
-                    || ui.interrupted(),
-                    &mut |chunk| guard.push_assistant_chunk(chunk),
-                )
-            } else {
-                budget_closing.chat_with_cancel_and_stream(
-                    &mut watch,
-                    shared,
-                    config,
-                    request,
-                    || ui.interrupted(),
-                    &mut |chunk| guard.push_assistant_chunk(chunk),
-                )
+            output_limit.settle();
+            let attempt_sink = TimeSink {
+                kind: "provider",
+                label: call_scope.as_str().to_string(),
+                duration_ms: chat_outcome.elapsed.as_millis(),
             };
-            if let Err(err) = guard.finish_assistant_stream()
-                && outcome.result.is_ok()
-            {
-                outcome.result = Err(anyhow::anyhow!("failed to finish provider stream: {err:#}"));
+            step_wall_clock.record_sink(provider_stage.as_deref(), attempt_sink.clone());
+            record_time_sink(&mut time_sinks, attempt_sink);
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+            let retry_remaining = step_wall_clock.remaining(Instant::now());
+            if !transient_retry.should_resend(&chat_outcome, config, retry_remaining, ui) {
+                break (chat_outcome, turn_events);
             }
-            outcome
         };
-        output_limit.settle();
         let provider_turn_elapsed = chat_outcome.elapsed;
-        let provider_sink = TimeSink {
-            kind: "provider",
-            label: call_scope.as_str().to_string(),
-            duration_ms: provider_turn_elapsed.as_millis(),
-        };
-        step_wall_clock.record_sink(provider_stage.as_deref(), provider_sink.clone());
-        record_time_sink(&mut time_sinks, provider_sink);
-        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         // Issue #1192: the stream deadlines (idle / total) are decided in the
         // stream_deadline leaf; the loop only wires the settlement in. With no
         // stream deadline in force `timeout_cap_secs` is the chat cap and
@@ -1822,6 +1837,7 @@ fn run_session_planned(
                 record_time_sink(&mut time_sinks, sink);
             }
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
+            let mut tool_edited = false;
             let result = match result {
                 Ok(result) => {
                     recoverable_tool_error_state.reset();
@@ -1848,6 +1864,7 @@ fn run_session_planned(
                         batch_had_execution_progress = true;
                     }
                     for path in registry.take_committed_paths() {
+                        tool_edited = true;
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
@@ -1863,6 +1880,7 @@ fn run_session_planned(
                         }
                     }
                     if matches!(call.name.as_str(), "Write" | "Edit") {
+                        tool_edited = true;
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
                         budget_observation.note_successful_write();
@@ -2149,6 +2167,7 @@ fn run_session_planned(
                 );
             }
             let result = if typed_refusal.is_none() {
+                stagnation_advisory.apply(stagnation_advisory_enabled, &call.name, tool_edited);
                 kev_gate.after_tool_result(
                     &call.name,
                     &call.arguments,
@@ -2367,6 +2386,13 @@ fn run_session_planned(
                 escalation_carryover,
                 pressure_state.read_only_streak(),
             );
+        }
+        if let Some(index) = stagnation_advisory::delivery_target_index(&session.messages)
+            && let Some(advisory) = stagnation_advisory.deliver(config.eval_events_path.as_deref())
+        {
+            let message = &mut session.messages[index];
+            message.content.push('\n');
+            message.content.push_str(&advisory);
         }
         if required_paths.is_empty()
             && options.allows_tool_only_step_completion()
