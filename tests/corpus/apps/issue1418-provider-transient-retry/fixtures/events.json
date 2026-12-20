@@ -1,0 +1,22 @@
+{
+  "case": "issue1418-provider-transient-retry",
+  "synthetic": true,
+  "events": [
+    {
+      "event": "provider_transient_retry",
+      "schema_version": "1",
+      "attempt": 1,
+      "attempt_limit": 2,
+      "error_class": "stream_after_partial_output",
+      "backoff_ms": 1000,
+      "reason": "provider stream failed after partial output: SYNTHETIC_CORPUS_STREAM_TAIL"
+    },
+    {
+      "event": "provider_transient_retry_exhausted",
+      "schema_version": "1",
+      "attempts": 3,
+      "error_class": "stream_after_partial_output",
+      "why": "attempt_limit"
+    }
+  ]
+}

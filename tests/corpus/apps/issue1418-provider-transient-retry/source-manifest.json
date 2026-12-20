@@ -1,0 +1,12 @@
+{
+  "issue": "#1418",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "owner": "src/minimal_loop/loop_run/provider_transient_retry.rs: loop-layer transient provider retry events",
+  "origin_note": "Issue #1418 regression rows derived from synthetic retry/exhausted event shapes; no real host path, secret, provider response, or recorded run is stored",
+  "derived_fixture": "src/minimal_loop/loop_run/provider_transient_retry.rs tests read fixtures/events.json",
+  "regenerate_digests": "shasum -a 256 fixtures/events.json",
+  "fixture_sha256": {
+    "events.json": "a7053ff08d777bf3a858c0847b8c6fbe8aa36b112d4a688cd82e355d24485bbe"
+  }
+}
