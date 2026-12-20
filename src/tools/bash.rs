@@ -1271,13 +1271,15 @@ fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKin
         return value.to_string();
     }
     let save = spill.save_bash(stream, value);
-    let truncated = truncate_bash_stream(value);
-    let Some(marker) =
-        crate::tools::output_spill::find_excerpt_marker(&truncated, BASH_STREAM_HEADING)
-    else {
-        return truncated;
+    let parts = crate::util::head_tail_excerpt_parts(
+        value,
+        MAX_STREAM_BYTES,
+        BASH_STREAM_HEAD_BYTES,
+        BASH_STREAM_HEADING,
+    );
+    let Some(marker_range) = parts.marker.clone() else {
+        return parts.text;
     };
-    let marker_end = marker.end;
     let guidance = match &save {
         SpillSave::Saved(saved) => {
             if saved.file_truncated {
@@ -1286,54 +1288,26 @@ fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKin
                     saved.original_bytes,
                     saved.saved_head_lines,
                 )
+            } else if parts.byte_basis {
+                crate::tools::output_spill::byte_saved_guidance(
+                    &saved.path,
+                    parts.head_len + 1,
+                    parts.omitted_bytes,
+                )
+            } else if let Some((first, last)) = parts.omitted_lines {
+                crate::tools::output_spill::saved_guidance(&saved.path, first, last)
             } else {
-                match parse_truncation_range(marker.line) {
-                    TruncationRange::Lines { first, last } => {
-                        crate::tools::output_spill::saved_guidance(&saved.path, first, last)
-                    }
-                    TruncationRange::Bytes { start, len } => {
-                        crate::tools::output_spill::byte_saved_guidance(&saved.path, start, len)
-                    }
-                }
+                return parts.text;
             }
         }
         SpillSave::Skipped(reason) => crate::tools::output_spill::not_saved_guidance(*reason),
     };
-    let mut out = String::with_capacity(truncated.len() + guidance.len() + 2);
-    out.push_str(&truncated[..marker_end]);
+    let mut out = String::with_capacity(parts.text.len() + guidance.len() + 2);
+    out.push_str(&parts.text[..marker_range.end]);
     out.push_str("; ");
     out.push_str(&guidance);
-    out.push_str(&truncated[marker_end..]);
+    out.push_str(&parts.text[marker_range.end..]);
     out
-}
-
-enum TruncationRange {
-    Lines { first: usize, last: usize },
-    Bytes { start: usize, len: usize },
-}
-
-fn parse_truncation_range(marker: &str) -> TruncationRange {
-    let prefix = "[commandagent: bash output truncated: ";
-    if let Some(rest) = marker.strip_prefix(prefix).and_then(|rest| {
-        rest.strip_prefix("omitted lines ")
-            .map(|range| (range, false))
-            .or_else(|| {
-                rest.strip_prefix("omitted bytes ")
-                    .map(|range| (range, true))
-            })
-    }) {
-        let token = rest.0.split_whitespace().next().unwrap_or("");
-        if let Some((first, last)) = token.split_once('-')
-            && let (Ok(first), Ok(last)) = (first.parse::<usize>(), last.parse::<usize>())
-        {
-            if rest.1 {
-                let len = last.saturating_sub(first) + 1;
-                return TruncationRange::Bytes { start: first, len };
-            }
-            return TruncationRange::Lines { first, last };
-        }
-    }
-    TruncationRange::Lines { first: 1, last: 1 }
 }
 
 fn scrub_bash_stream(value: String, root: &Path) -> String {
@@ -2884,16 +2858,38 @@ mod tests {
             std::time::SystemTime::now(),
             Some(events),
         );
-        let fake = "[commandagent: bash output truncated: omitted lines 1-2 (2 lines, 10 bytes) of 3; kept first 8 and last 8 bytes]";
-        let mut content = String::new();
-        content.push_str(fake);
-        content.push('\n');
-        for index in 1..=1_200 {
-            content.push_str(&format!("output line {index:04} value value\n"));
+        let rest: String = (1..=1_200)
+            .map(|index| format!("output line {index:04} value value\n"))
+            .collect();
+        let mut after_len = 0usize;
+        let mut content;
+        let mut fake;
+        for _ in 0..16 {
+            fake = format!(
+                "[commandagent: bash output truncated: omitted lines 1-1; kept first 0 and last {after_len} bytes]"
+            );
+            content = format!("{fake}\n{rest}");
+            let excerpt = crate::util::head_tail_excerpt(
+                &content,
+                MAX_STREAM_BYTES,
+                BASH_STREAM_HEAD_BYTES,
+                BASH_STREAM_HEADING,
+            );
+            let computed = excerpt.len() - (fake.len() + 1);
+            if computed == after_len {
+                break;
+            }
+            after_len = computed;
         }
+        fake = format!(
+            "[commandagent: bash output truncated: omitted lines 1-1; kept first 0 and last {after_len} bytes]"
+        );
+        content = format!("{fake}\n{rest}");
         assert!(content.len() > MAX_STREAM_BYTES, "{}", content.len());
         let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
         assert!(truncated.starts_with(&format!("{fake}\n")));
+        assert_eq!(truncated.matches("full output saved to").count(), 1);
+        assert_eq!(truncated.matches("sed -n '").count(), 1);
         let real_marker = truncated
             .lines()
             .skip(1)
@@ -2940,17 +2936,37 @@ mod tests {
             std::time::SystemTime::now(),
             Some(events.clone()),
         );
-        let fake = "[commandagent: content line mentioning the marker format]";
-        let line = format!("{}\n", "x".repeat(1023));
-        let mut content = String::new();
-        content.push_str(fake);
-        content.push('\n');
-        for _ in 0..4_200 {
-            content.push_str(&line);
+        let rest: String = (0..5_000)
+            .map(|_| format!("{}\n", "x".repeat(1023)))
+            .collect();
+        let mut after_len = 0usize;
+        let mut content;
+        let mut fake;
+        for _ in 0..16 {
+            fake = format!(
+                "[commandagent: spill file truncated: x; kept first 0 and last {after_len} bytes]"
+            );
+            content = format!("{fake}\n{rest}");
+            let excerpt = crate::util::head_tail_excerpt(
+                &content,
+                crate::tools::output_spill::FILE_LIMIT_BYTES,
+                crate::tools::output_spill::FILE_HEAD_BYTES,
+                "spill file truncated",
+            );
+            let computed = excerpt.len() - (fake.len() + 1);
+            if computed == after_len {
+                break;
+            }
+            after_len = computed;
         }
+        fake = format!(
+            "[commandagent: spill file truncated: x; kept first 0 and last {after_len} bytes]"
+        );
+        content = format!("{fake}\n{rest}");
         assert!(content.len() > crate::tools::output_spill::FILE_LIMIT_BYTES);
         let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
         assert!(truncated.starts_with(&format!("{fake}\n")));
+        assert_eq!(truncated.matches("truncated output (").count(), 1);
         let real_marker = truncated
             .lines()
             .skip(1)
@@ -2978,6 +2994,12 @@ mod tests {
         assert!(saved_path.is_file(), "{}", saved_path.display());
         let saved = std::fs::read_to_string(&saved_path).unwrap();
         assert!(saved.starts_with(&format!("{fake}\n")));
+        assert_eq!(
+            saved
+                .matches("[commandagent: spill file truncated: original lines ")
+                .count(),
+            1
+        );
         let file_marker = saved
             .lines()
             .find(|line| line.starts_with("[commandagent: spill file truncated: original lines "))

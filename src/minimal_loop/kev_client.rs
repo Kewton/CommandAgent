@@ -2008,24 +2008,30 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         let workspace = workspace.canonicalize().unwrap();
         let secret = "SYNTHETIC_KEV_SECRET_LINE_ONE\nSYNTHETIC_KEV_SECRET_LINE_TWO";
-        let mut lines = Vec::new();
-        for index in 1..=120 {
-            lines.push(format!(
+        let mut raw_lines = Vec::new();
+        for index in 1..=5 {
+            raw_lines.push(format!(
                 "tests/test_ok.py::test_pass_{index:03} PASSED in 0.01s"
             ));
         }
-        lines.push(secret.to_string());
-        lines.push("UNIQUE_AFTER_SECRET_LINE_MARKER".to_string());
-        for index in 1..=120 {
-            lines.push(format!(
+        raw_lines.push(secret.to_string());
+        raw_lines.push("UNIQUE_AFTER_SECRET_LINE_MARKER".to_string());
+        for index in 6..=115 {
+            raw_lines.push(format!(
+                "tests/test_ok.py::test_pass_{index:03} PASSED in 0.01s"
+            ));
+        }
+        raw_lines.push("Traceback (most recent call last):".to_string());
+        raw_lines.push("  File \"src/calc.py\", line 42, in divide".to_string());
+        raw_lines.push("AssertionError: expected 0 got None".to_string());
+        raw_lines.push("FAILED tests/test_calc.py::test_divide".to_string());
+        for index in 1..=149 {
+            raw_lines.push(format!(
                 "DeprecationWarning: legacy option #{index} is deprecated"
             ));
         }
-        lines.push("Traceback (most recent call last):".to_string());
-        lines.push("  File \"src/calc.py\", line 42, in divide".to_string());
-        lines.push("AssertionError: expected 0 got None".to_string());
-        lines.push("FAILED tests/test_calc.py::test_divide".to_string());
-        let raw = lines.join("\n");
+        raw_lines.push("UNIQUE_SECOND_OMITTED_MARKER".to_string());
+        let raw = raw_lines.join("\n");
         let expected = raw.replace(secret, crate::sensitive_data::REDACTED);
         assert!(!expected.contains("SYNTHETIC_KEV_SECRET"));
         assert_ne!(expected, raw);
@@ -2061,10 +2067,6 @@ mod tests {
         assert!(!compressed.contains("SYNTHETIC_KEV_SECRET"), "{compressed}");
         assert!(compressed.contains("Traceback (most recent call last):"));
         assert!(compressed.contains("FAILED tests/test_calc.py::test_divide"));
-        assert!(
-            compressed.contains("CommandKev omitted lines"),
-            "{compressed}"
-        );
 
         let blob_path = blob_path_from_guidance(&compressed);
         assert!(blob_path.is_file(), "{}", blob_path.display());
@@ -2073,62 +2075,114 @@ mod tests {
         assert!(!saved.contains("SYNTHETIC_KEV_SECRET"));
         assert!(saved.contains(crate::sensitive_data::REDACTED));
         let scrubbed_lines: Vec<&str> = expected.lines().collect();
-        let unique_line = scrubbed_lines
-            .iter()
-            .position(|line| *line == "UNIQUE_AFTER_SECRET_LINE_MARKER")
-            .expect("unique marker after secret")
-            + 1;
+        let blob_lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(scrubbed_lines, blob_lines);
         let redacted_line = scrubbed_lines
             .iter()
             .position(|line| *line == crate::sensitive_data::REDACTED)
             .expect("redacted line")
             + 1;
+        let unique_line = scrubbed_lines
+            .iter()
+            .position(|line| *line == "UNIQUE_AFTER_SECRET_LINE_MARKER")
+            .expect("unique marker after secret")
+            + 1;
+        let second_unique_line = scrubbed_lines
+            .iter()
+            .position(|line| *line == "UNIQUE_SECOND_OMITTED_MARKER")
+            .expect("second unique marker")
+            + 1;
+        assert!(unique_line > redacted_line);
+        assert!(second_unique_line > redacted_line);
+
+        let first_pointer = compressed
+            .find("CommandKev omitted lines ")
+            .expect("first omitted pointer");
+        let protected_at = compressed
+            .find("Traceback (most recent call last):")
+            .expect("protected line");
+        let last_pointer = compressed
+            .rfind("CommandKev omitted lines ")
+            .expect("second omitted pointer");
         assert!(
-            unique_line > redacted_line,
-            "{unique_line} vs {redacted_line}"
-        );
-        assert_eq!(
-            saved.lines().nth(unique_line - 1),
-            Some("UNIQUE_AFTER_SECRET_LINE_MARKER"),
-            "blob line number must match the scrubbed chunk line number"
+            first_pointer < protected_at && protected_at < last_pointer,
+            "expected omitted section, protected section, then a second omitted section: {compressed}"
         );
 
-        let mut pointer_count = 0usize;
-        let mut marker_in_pointer_range = false;
-        let mut marker_in_sed_range = false;
-        for segment in compressed.split("CommandKev omitted lines ").skip(1) {
-            let range_token = segment.split_whitespace().next().expect("omitted range");
-            let (start, end) = range_token.split_once('-').expect("range separator");
-            let start: usize = start.parse().expect("start line");
-            let end: usize = end.parse().expect("end line");
-            let after = segment
-                .split_once("sed -n '")
-                .unwrap_or_else(|| panic!("no sed range in {segment}"))
-                .1;
-            let (sed_range, rest) = after.split_once("p' ").expect("sed range end");
-            let (sed_start, sed_end) = sed_range.split_once(',').expect("sed range");
-            let sed_start: usize = sed_start.parse().unwrap();
-            let sed_end: usize = sed_end.parse().unwrap();
-            assert_eq!(sed_start, start);
-            assert_eq!(sed_end, end.min(start + 199));
-            let path_token = rest.split('`').next().expect("pointer end").trim();
-            assert_eq!(PathBuf::from(path_token), blob_path);
-            pointer_count += 1;
-            if start <= unique_line && unique_line <= end {
-                marker_in_pointer_range = true;
-                if sed_start <= unique_line && unique_line <= sed_end {
-                    marker_in_sed_range = true;
-                }
+        let mut expected_line = 1usize;
+        let mut pointer_ranges = Vec::new();
+        for line in compressed.lines() {
+            if let Some(segment) = line.strip_prefix("... [CommandKev omitted lines ") {
+                let range_token = segment.split_whitespace().next().expect("omitted range");
+                let (start, end) = range_token.split_once('-').expect("range separator");
+                let start: usize = start.parse().expect("start line");
+                let end: usize = end.parse().expect("end line");
+                assert_eq!(
+                    start, expected_line,
+                    "omitted range must start at the next blob line: {line}"
+                );
+                let after = segment
+                    .split_once("sed -n '")
+                    .unwrap_or_else(|| panic!("no sed range in {segment}"))
+                    .1;
+                let (sed_range, rest) = after.split_once("p' ").expect("sed range end");
+                let (sed_start, sed_end) = sed_range.split_once(',').expect("sed range");
+                let sed_start: usize = sed_start.parse().unwrap();
+                let sed_end: usize = sed_end.parse().unwrap();
+                assert_eq!(sed_start, start);
+                assert_eq!(sed_end, end.min(start + 199));
+                let path_token = rest.split('`').next().expect("pointer end").trim();
+                assert_eq!(PathBuf::from(path_token), blob_path);
+                pointer_ranges.push((start, end));
+                expected_line = end + 1;
+            } else {
+                assert!(
+                    expected_line <= blob_lines.len(),
+                    "kept line past the blob: {line}"
+                );
+                assert_eq!(
+                    line,
+                    blob_lines[expected_line - 1],
+                    "kept line must match blob line {expected_line}"
+                );
+                expected_line += 1;
             }
         }
-        assert!(pointer_count >= 1, "{compressed}");
-        assert!(
-            marker_in_pointer_range,
-            "post-secret line {unique_line} is outside every omitted pointer: {compressed}"
+        assert_eq!(
+            expected_line - 1,
+            blob_lines.len(),
+            "compressed lines and pointers must cover every blob line: {compressed}"
         );
         assert!(
-            marker_in_sed_range,
-            "post-secret line {unique_line} is outside the sed range: {compressed}"
+            pointer_ranges.len() >= 2,
+            "expected at least two omitted sections: {compressed}"
+        );
+        assert_eq!(
+            blob_lines[unique_line - 1],
+            "UNIQUE_AFTER_SECRET_LINE_MARKER"
+        );
+        assert_eq!(
+            blob_lines[second_unique_line - 1],
+            "UNIQUE_SECOND_OMITTED_MARKER"
+        );
+        let (second_start, second_end) = pointer_ranges
+            .iter()
+            .copied()
+            .find(|(start, _)| *start > redacted_line)
+            .expect("an omitted section after the secret");
+        assert!(
+            second_start <= second_unique_line && second_unique_line <= second_end,
+            "second omitted section {second_start}-{second_end} must cover line {second_unique_line}"
+        );
+        assert!(
+            second_start > unique_line,
+            "second omitted section must follow the first post-secret marker"
+        );
+        assert!(
+            pointer_ranges
+                .iter()
+                .any(|(start, end)| *start <= unique_line && unique_line <= *end),
+            "the first post-secret marker must fall in an omitted range: {pointer_ranges:?}"
         );
     }
 }

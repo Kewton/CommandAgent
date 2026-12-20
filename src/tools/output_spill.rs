@@ -695,59 +695,6 @@ fn valid_kev_blob_id(blob_id: &str) -> bool {
         && !blob_id.contains("..")
 }
 
-/// The marker line that `head_tail_excerpt` inserted and verified against the
-/// bytes actually kept before and after it.
-pub(crate) struct ExcerptMarker<'a> {
-    pub(crate) line: &'a str,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-}
-
-/// Finds the chunk marker line inserted by `head_tail_excerpt` for `heading`.
-/// A content line that merely starts with `[commandagent:` is ignored unless
-/// it is at a line start, has the heading's exact marker prefix, and its
-/// "kept first/last" byte counts match the real text before and after it.
-pub(crate) fn find_excerpt_marker<'a>(text: &'a str, heading: &str) -> Option<ExcerptMarker<'a>> {
-    let prefix = format!("[commandagent: {heading}: ");
-    let mut start = 0usize;
-    while start <= text.len() {
-        let line_end = text[start..]
-            .find('\n')
-            .map(|offset| start + offset)
-            .unwrap_or(text.len());
-        let line = &text[start..line_end];
-        if let Some((head_len, tail_len)) = parse_kept_first_last(line, &prefix) {
-            let after_len = if line_end < text.len() {
-                text.len() - (line_end + 1)
-            } else {
-                0
-            };
-            if after_len == tail_len && (start == head_len || start == head_len.saturating_add(1)) {
-                return Some(ExcerptMarker {
-                    line,
-                    start,
-                    end: line_end,
-                });
-            }
-        }
-        if line_end >= text.len() {
-            break;
-        }
-        start = line_end + 1;
-    }
-    None
-}
-
-fn parse_kept_first_last(line: &str, prefix: &str) -> Option<(usize, usize)> {
-    if !line.starts_with(prefix) || !line.ends_with(" bytes]") {
-        return None;
-    }
-    let rest = line.rsplit_once("; kept first ")?.1;
-    let (head_len, tail_part) = rest.split_once(" and last ")?;
-    let tail_len = tail_part.strip_suffix(" bytes]")?;
-    Some((head_len.parse().ok()?, tail_len.parse().ok()?))
-}
-
 /// Builds the bytes written for a Bash spill file, truncating above 4 MiB to
 /// first 2 MiB + one marker line + last 2 MiB. Returns `(payload, truncated,
 /// head_lines)`.
@@ -755,83 +702,26 @@ fn file_payload(content: &str) -> (String, bool, usize) {
     if content.len() <= FILE_LIMIT_BYTES {
         return (content.to_string(), false, content.lines().count());
     }
-    let excerpt = crate::util::head_tail_excerpt(
+    let parts = crate::util::head_tail_excerpt_parts(
         content,
         FILE_LIMIT_BYTES,
         FILE_HEAD_BYTES,
         "spill file truncated",
     );
-    let Some(marker) = find_excerpt_marker(&excerpt, "spill file truncated") else {
+    let (Some(marker_range), Some((first, last))) = (parts.marker, parts.omitted_lines) else {
         return (content.to_string(), false, content.lines().count());
     };
-    let marker_start = marker.start;
-    let marker_end = marker.end;
-    let head_text = &excerpt[..marker_start];
-    let tail_text = if marker_end < excerpt.len() {
-        &excerpt[marker_end + 1..]
-    } else {
-        ""
-    };
-    let Some((first, last, omitted_bytes)) = parse_excerpt_marker(marker.line) else {
-        return (content.to_string(), false, content.lines().count());
-    };
+    let omitted_bytes = parts.omitted_bytes;
     let replacement = format!(
         "[commandagent: spill file truncated: original lines {first}-{last} ({omitted_bytes} bytes) not saved]"
     );
-    let mut payload = String::with_capacity(excerpt.len() + replacement.len());
+    let head_text = &parts.text[..marker_range.start];
+    let mut payload = String::with_capacity(parts.text.len() + replacement.len());
     payload.push_str(head_text);
     payload.push_str(&replacement);
-    if marker_end < excerpt.len() {
-        payload.push('\n');
-        payload.push_str(tail_text);
-    }
+    payload.push_str(&parts.text[marker_range.end..]);
     let head_lines = head_text.lines().count();
     (payload, true, head_lines)
-}
-
-/// Reads the omitted range from a `head_tail_excerpt` marker for the
-/// `spill file truncated` heading. Line-based markers report `omitted lines
-/// X-Y (L lines, N bytes)`; byte-based markers report `omitted bytes A-B (N
-/// bytes) on line(s) X[-Y] of T`.
-fn parse_excerpt_marker(marker: &str) -> Option<(usize, usize, usize)> {
-    let prefix = "[commandagent: spill file truncated: ";
-    let rest = marker.strip_prefix(prefix)?;
-    if let Some(rest) = rest.strip_prefix("omitted lines ") {
-        let range = rest.split_whitespace().next()?;
-        let (first, last) = range.split_once('-')?;
-        let first: usize = first.parse().ok()?;
-        let last: usize = last.parse().ok()?;
-        let bytes_part = rest.split_once(", ")?.1;
-        let bytes = bytes_part
-            .split_once(" bytes")
-            .map(|(value, _)| value)
-            .unwrap_or(bytes_part);
-        let omitted_bytes: usize = bytes.trim().parse().ok()?;
-        return Some((first, last, omitted_bytes));
-    }
-    if let Some(rest) = rest.strip_prefix("omitted bytes ") {
-        let range = rest.split_whitespace().next()?;
-        let (_start, _end) = range.split_once('-')?;
-        let (head, line_text) = rest.split_once(") ")?;
-        let count_text = head.split_once('(')?.1;
-        let omitted_bytes: usize = count_text.split_whitespace().next()?.parse().ok()?;
-        let line_part = line_text.split(';').next()?;
-        let (first, last) = parse_marker_line_range(line_part)?;
-        return Some((first, last, omitted_bytes));
-    }
-    None
-}
-
-fn parse_marker_line_range(text: &str) -> Option<(usize, usize)> {
-    let rest = text
-        .strip_prefix("on lines ")
-        .or_else(|| text.strip_prefix("on line "))?;
-    let range = rest.split_whitespace().next()?;
-    if let Some((first, last)) = range.split_once('-') {
-        return Some((first.parse().ok()?, last.parse().ok()?));
-    }
-    let line: usize = range.parse().ok()?;
-    Some((line, line))
 }
 
 fn safe_session_component(session_id: &str) -> String {

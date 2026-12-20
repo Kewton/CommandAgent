@@ -5,7 +5,26 @@
 //! original line range. Failures usually sit at the end of test and CI output,
 //! so the tail matters as much as the head.
 
+use std::ops::Range;
+
 use super::floor_char_boundary;
+
+/// Structured result of [`head_tail_excerpt_parts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadTailExcerpt {
+    pub text: String,
+    /// Byte range of the marker line inside `text` (`None` when not truncated).
+    pub marker: Option<Range<usize>>,
+    /// Original bytes kept at the head and tail.
+    pub head_len: usize,
+    pub tail_len: usize,
+    /// 1-based omitted line range when the split kept whole lines or reported
+    /// a byte gap between lines.
+    pub omitted_lines: Option<(usize, usize)>,
+    pub omitted_bytes: usize,
+    /// Whether the marker came from the byte-basis split.
+    pub byte_basis: bool,
+}
 
 /// Rounds `index` up to the next UTF-8 character boundary.
 fn ceil_char_boundary(value: &str, index: usize) -> usize {
@@ -76,47 +95,99 @@ fn line_split(value: &str, head_budget: usize, tail_budget: usize) -> Option<(us
     (tail_start < value.len() && head_end < tail_start).then_some((head_end, tail_start))
 }
 
-fn assemble(value: &str, head_end: usize, tail_start: usize, marker: &str) -> String {
+fn assemble_with_marker(
+    value: &str,
+    head_end: usize,
+    tail_start: usize,
+    marker: &str,
+) -> (String, Range<usize>) {
     let mut out = String::with_capacity(head_end + marker.len() + 2 + (value.len() - tail_start));
     out.push_str(&value[..head_end]);
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
+    let marker_start = out.len();
     out.push_str(marker);
+    let marker_end = out.len();
     out.push('\n');
     out.push_str(&value[tail_start..]);
-    out
+    (out, marker_start..marker_end)
 }
 
 /// Keeps the first `head_budget` bytes and the last `max - head_budget` bytes,
-/// joined by one marker line. Bodies at or below `max` are returned unchanged.
-pub fn head_tail_excerpt(value: &str, max: usize, head_budget: usize, heading: &str) -> String {
+/// joined by one marker line, and returns the marker position and split
+/// measurements with the text. Bodies at or below `max` are returned unchanged
+/// with no marker.
+pub fn head_tail_excerpt_parts(
+    value: &str,
+    max: usize,
+    head_budget: usize,
+    heading: &str,
+) -> HeadTailExcerpt {
     if value.len() <= max {
-        return value.to_string();
+        return HeadTailExcerpt {
+            text: value.to_string(),
+            marker: None,
+            head_len: value.len(),
+            tail_len: 0,
+            omitted_lines: None,
+            omitted_bytes: 0,
+            byte_basis: false,
+        };
     }
     let head_budget = head_budget.min(max);
     let tail_budget = max - head_budget;
     if let Some((head_end, tail_start)) = line_split(value, head_budget, tail_budget) {
         let head_len = head_end;
         let tail_len = value.len() - tail_start;
+        let total_lines = value.lines().count();
+        let head_lines = value[..head_end]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        let tail_lines = value[tail_start..].lines().count();
+        let omitted_bytes = tail_start - head_end;
         let marker = line_marker(
             heading,
-            value.lines().count(),
-            value[..head_end]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count(),
-            value[tail_start..].lines().count(),
-            tail_start - head_end,
+            total_lines,
+            head_lines,
+            tail_lines,
+            omitted_bytes,
             head_len,
             tail_len,
         );
-        return assemble(value, head_end, tail_start, &marker);
+        let (text, marker_range) = assemble_with_marker(value, head_end, tail_start, &marker);
+        return HeadTailExcerpt {
+            text,
+            marker: Some(marker_range),
+            head_len,
+            tail_len,
+            omitted_lines: Some((head_lines + 1, total_lines - tail_lines)),
+            omitted_bytes,
+            byte_basis: false,
+        };
     }
     let head_end = floor_char_boundary(value, head_budget);
     let tail_start = ceil_char_boundary(value, value.len().saturating_sub(tail_budget));
+    let start_line = line_number_at(value, head_end);
+    let end_line = line_number_at(value, tail_start - 1);
     let marker = byte_marker(heading, value, head_end, tail_start);
-    assemble(value, head_end, tail_start, &marker)
+    let (text, marker_range) = assemble_with_marker(value, head_end, tail_start, &marker);
+    HeadTailExcerpt {
+        text,
+        marker: Some(marker_range),
+        head_len: head_end,
+        tail_len: value.len() - tail_start,
+        omitted_lines: Some((start_line, end_line)),
+        omitted_bytes: tail_start - head_end,
+        byte_basis: true,
+    }
+}
+
+/// Keeps the first `head_budget` bytes and the last `max - head_budget` bytes,
+/// joined by one marker line. Bodies at or below `max` are returned unchanged.
+pub fn head_tail_excerpt(value: &str, max: usize, head_budget: usize, heading: &str) -> String {
+    head_tail_excerpt_parts(value, max, head_budget, heading).text
 }
 
 #[cfg(test)]
@@ -364,5 +435,90 @@ mod tests {
         assert_eq!(excerpt.matches("HEAD\n").count(), 1, "{excerpt}");
         assert_eq!(excerpt.matches("TAIL\n").count(), 1, "{excerpt}");
         assert!(head_text.len() + tail_text.len() <= 24_000);
+    }
+
+    #[test]
+    fn parts_report_exact_structured_values_for_line_split() {
+        let value = numbered_lines(4_400);
+        let parts = head_tail_excerpt_parts(&value, 24_000, 8_000, BASH_HEADING);
+        assert_eq!(
+            parts.text,
+            head_tail_excerpt(&value, 24_000, 8_000, BASH_HEADING)
+        );
+        let marker = parts.marker.clone().expect("marker range");
+        let head_text = &parts.text[..marker.start];
+        let marker_text = &parts.text[marker.clone()];
+        let tail_text = &parts.text[marker.end + 1..];
+        assert_eq!(parts.head_len, head_text.len());
+        assert_eq!(parts.tail_len, tail_text.len());
+        assert!(parts.head_len + parts.tail_len <= 24_000);
+        let total_lines = value.lines().count();
+        let head_lines = head_text.lines().count();
+        let tail_lines = tail_text.lines().count();
+        assert_eq!(
+            parts.omitted_lines,
+            Some((head_lines + 1, total_lines - tail_lines))
+        );
+        assert_eq!(
+            parts.omitted_bytes,
+            value.len() - parts.head_len - parts.tail_len
+        );
+        assert!(!parts.byte_basis);
+        assert!(marker_text.starts_with(&format!("[commandagent: {BASH_HEADING}: omitted lines ")));
+        assert_eq!(head_text, &value[..head_text.len()]);
+        assert_eq!(tail_text, &value[value.len() - tail_text.len()..]);
+    }
+
+    #[test]
+    fn parts_report_exact_structured_values_for_byte_split() {
+        let value = "x".repeat(50_000);
+        let parts = head_tail_excerpt_parts(&value, 24_000, 8_000, BASH_HEADING);
+        assert_eq!(
+            parts.text,
+            head_tail_excerpt(&value, 24_000, 8_000, BASH_HEADING)
+        );
+        let marker = parts.marker.clone().expect("marker range");
+        let before_marker = &parts.text[..marker.start];
+        let marker_text = &parts.text[marker.clone()];
+        let tail_text = &parts.text[marker.end + 1..];
+        assert_eq!(parts.head_len, 8_000);
+        assert_eq!(parts.tail_len, 16_000);
+        assert_eq!(
+            parts.omitted_bytes,
+            value.len() - parts.head_len - parts.tail_len
+        );
+        assert_eq!(parts.omitted_lines, Some((1, 1)));
+        assert!(parts.byte_basis);
+        assert_eq!(
+            before_marker
+                .strip_suffix('\n')
+                .unwrap_or(before_marker)
+                .len(),
+            parts.head_len
+        );
+        assert_eq!(tail_text.len(), parts.tail_len);
+        assert_eq!(
+            marker_text,
+            format!(
+                "[commandagent: {BASH_HEADING}: omitted bytes 8001-34000 (26000 bytes) on line 1 of 1; kept first 8000 and last 16000 bytes]"
+            )
+        );
+        assert_eq!(
+            parts.text,
+            format!("{before_marker}{marker_text}\n{tail_text}")
+        );
+    }
+
+    #[test]
+    fn parts_have_no_marker_when_body_fits() {
+        let value = "short";
+        let parts = head_tail_excerpt_parts(value, 100, 40, BASH_HEADING);
+        assert_eq!(parts.text, value);
+        assert!(parts.marker.is_none());
+        assert_eq!(parts.omitted_lines, None);
+        assert_eq!(parts.omitted_bytes, 0);
+        assert!(!parts.byte_basis);
+        assert_eq!(parts.head_len, value.len());
+        assert_eq!(parts.tail_len, 0);
     }
 }
