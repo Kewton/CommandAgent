@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::super::post_edit_wrap_up::FailureClass;
 use super::super::stagnation_advisory::StagnationAdvisory;
 use super::*;
 use crate::providers::{AssistantReply, ChatClient};
@@ -39,6 +40,10 @@ fn plain_failure() -> String {
     "outcome: CommandFailed\nstatus: exit status: 1\nelapsed_ms: 1\nsummary: command did not succeed: cmd\nstdout:\n\nstderr:\n".to_string()
 }
 
+fn env_failure() -> String {
+    "outcome: CommandFailed\nstatus: exit status: 127\nelapsed_ms: 1\nsummary: command not found\nstdout:\n\nstderr:\nsh: pytest: command not found\n".to_string()
+}
+
 fn signature_failure(stderr: &str) -> String {
     format!(
         "outcome: CommandFailed\nstatus: exit status: 1\nelapsed_ms: 1\nsummary: failed run\nstdout:\n\nstderr:\n{stderr}\n"
@@ -67,13 +72,13 @@ fn ready_advisory() -> StagnationAdvisory {
     advisory
 }
 
-fn drive(
+fn drive_raw(
     guard: &mut RepeatFailureGuard,
     advisory: &mut StagnationAdvisory,
     command: &str,
     result: String,
     turn: usize,
-) -> (Option<&'static str>, String) {
+) -> (Option<BlockedRepeat>, String) {
     let call = bash(command);
     let blocked = guard.before(true, &call, false, turn);
     if blocked.is_some() {
@@ -81,6 +86,17 @@ fn drive(
     }
     let result = guard.after(true, &call, result, advisory);
     (blocked, result)
+}
+
+fn drive(
+    guard: &mut RepeatFailureGuard,
+    advisory: &mut StagnationAdvisory,
+    command: &str,
+    result: String,
+    turn: usize,
+) -> (Option<&'static str>, String) {
+    let (blocked, result) = drive_raw(guard, advisory, command, result, turn);
+    (blocked.map(|blocked| blocked.message), result)
 }
 
 fn events_at(path: &Path) -> Vec<Value> {
@@ -145,6 +161,100 @@ fn non_git_same_failure_notices_then_blocks() {
     assert_eq!(values[0]["strike"], 1);
     assert_eq!(values[1]["stage"], "blocked");
     assert_eq!(values[1]["strike"], 2);
+}
+
+#[test]
+fn missing_environment_failures_use_the_environment_messages_and_classification() {
+    for wording in [BLOCK_MESSAGE_ENV, NOTICE_MESSAGE_ENV] {
+        for forbidden in [
+            "host environment is missing",
+            "Fix the root cause",
+            "does not complete the run",
+        ] {
+            assert!(!wording.contains(forbidden), "{wording}");
+        }
+    }
+    assert!(BLOCK_MESSAGE_ENV.contains("Do not claim the check passed."));
+
+    let dir = tempfile::tempdir().unwrap();
+    let events = guard_events_path(dir.path());
+    let mut guard = guard_at(dir.path());
+    let mut advisory = ready_advisory();
+    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 0);
+    assert_eq!(blocked, None);
+    assert_eq!(guard.history[0].class, FailureClass::MissingEnvironment);
+    let (blocked, result) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 1);
+    assert_eq!(blocked, None);
+    assert!(result.ends_with(NOTICE_MESSAGE_ENV), "{result}");
+    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 2);
+    assert_eq!(
+        blocked,
+        Some(BlockedRepeat {
+            message: BLOCK_MESSAGE_ENV,
+            class: FailureClass::MissingEnvironment,
+        })
+    );
+    let values = events_at(&events);
+    assert_eq!(values.len(), 2, "{values:?}");
+    for value in &values {
+        assert_eq!(value["classification"], "missing_environment", "{value}");
+    }
+}
+
+#[test]
+fn notice_when_the_second_attempt_is_not_a_failure_uses_the_entry_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = guard_events_path(dir.path());
+    let mut guard = guard_at(dir.path());
+    let mut advisory = ready_advisory();
+    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 0);
+    assert_eq!(blocked, None);
+    let (blocked, result) = drive_raw(&mut guard, &mut advisory, "cmd", success_result(), 1);
+    assert_eq!(blocked, None);
+    assert!(result.ends_with(NOTICE_MESSAGE_ENV), "{result}");
+    let values = events_at(&events);
+    assert_eq!(values.len(), 1, "{values:?}");
+    assert_eq!(values[0]["classification"], "missing_environment");
+}
+
+#[test]
+fn empty_stderr_code_failure_does_not_overwrite_missing_environment() {
+    let empty_exit_127 = "outcome: CommandFailed\nstatus: exit status: 127\nelapsed_ms: 1\n\
+summary: command did not succeed: cmd\nstdout:\n\nstderr:\n";
+    assert_eq!(
+        FailureClass::from_formatted(empty_exit_127),
+        FailureClass::MissingEnvironment
+    );
+    let empty_code_failure = "outcome: CommandFailed\nstatus: exit status: 1\nelapsed_ms: 1\n\
+summary: failed run\nstdout:\n\nstderr:\n";
+    assert_eq!(
+        FailureClass::from_formatted(empty_code_failure),
+        FailureClass::CodeFailure
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut guard = guard_at(dir.path());
+    let mut advisory = ready_advisory();
+    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 0);
+    assert_eq!(blocked, None);
+    assert_eq!(guard.history[0].class, FailureClass::MissingEnvironment);
+    let (blocked, result) = drive_raw(
+        &mut guard,
+        &mut advisory,
+        "cmd",
+        empty_code_failure.to_string(),
+        1,
+    );
+    assert_eq!(blocked, None);
+    assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
+    assert_eq!(guard.history[0].class, FailureClass::MissingEnvironment);
+    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 2);
+    assert_eq!(
+        blocked,
+        Some(BlockedRepeat {
+            message: BLOCK_MESSAGE_ENV,
+            class: FailureClass::MissingEnvironment,
+        })
+    );
 }
 
 #[test]
@@ -623,12 +733,14 @@ fn corpus_fixture_matches_the_emitted_event_shapes() {
 #[derive(Clone)]
 struct Fake {
     replies: Arc<Mutex<Vec<anyhow::Result<AssistantReply>>>>,
+    requests: Arc<Mutex<Vec<Vec<ConversationMessage>>>>,
 }
 
 impl Fake {
     fn new(replies: Vec<anyhow::Result<AssistantReply>>) -> Self {
         Self {
             replies: Arc::new(Mutex::new(replies)),
+            requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -646,10 +758,11 @@ impl ChatClient for Fake {
     fn chat(
         &mut self,
         _model: &str,
-        _messages: &[ConversationMessage],
+        messages: &[ConversationMessage],
         _tools: &[ToolSpec],
         _native_tools_enabled: bool,
     ) -> anyhow::Result<AssistantReply> {
+        self.requests.lock().unwrap().push(messages.to_vec());
         let mut replies = self.replies.lock().unwrap();
         if replies.is_empty() {
             anyhow::bail!("scripted client exhausted");
@@ -724,6 +837,19 @@ fn run_loop(
     SessionSnapshot,
     anyhow::Result<super::super::RunSessionOutcome>,
 ) {
+    let (session, result, _) = run_loop_recording(cfg, replies, options);
+    (session, result)
+}
+
+fn run_loop_recording(
+    cfg: &Config,
+    replies: Vec<anyhow::Result<AssistantReply>>,
+    options: super::super::RunSessionOptions,
+) -> (
+    SessionSnapshot,
+    anyhow::Result<super::super::RunSessionOutcome>,
+    Vec<Vec<ConversationMessage>>,
+) {
     let mut fake = Fake::new(replies);
     let mut session = SessionSnapshot::new();
     let result = super::super::run_session_with_outcome_with_options(
@@ -735,7 +861,8 @@ fn run_loop(
         &NOOP_UI,
         options,
     );
-    (session, result)
+    let requests = fake.requests.lock().unwrap().clone();
+    (session, result, requests)
 }
 
 fn guard_events(events: &[Value]) -> Vec<&Value> {
@@ -952,6 +1079,78 @@ fn loop_refused_bash_before_execution_is_not_recorded() {
     let events = events_at(&events_path);
     let guard = guard_events(&events);
     assert!(guard.is_empty(), "{guard:?}");
+}
+
+#[test]
+fn loop_environment_block_keeps_the_1242_nudge_at_the_same_request() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+    let env_blocked = "[CommandAgent Guard BLOCKED] The same command failed before because a program or module it needs is not available on this host, and nothing has changed since. Execution skipped: running it again cannot succeed here. Do not repeat it; if your edit is complete, conclude and state which verification could not run. Do not claim the check passed.";
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path().to_path_buf(), 12);
+    let events_path = cfg.eval_events_path.clone().unwrap();
+    let (session, outcome, requests) = run_loop_recording(
+        &cfg,
+        vec![
+            Ok(tool_reply(vec![ToolCall::new(
+                "Write",
+                json!({"path": "notes.txt", "content": "notes\n"}),
+            )])),
+            Ok(bash_reply("exit 127")),
+            Ok(bash_reply("exit 127")),
+            Ok(bash_reply("exit 127")),
+            Ok(bash_reply("exit 127")),
+            Ok(bash_reply("exit 127")),
+            Ok(AssistantReply::text("done")),
+        ],
+        super::super::RunSessionOptions::default(),
+    );
+    assert_eq!(outcome.unwrap().final_text, "done");
+    let events = events_at(&events_path);
+    let guard = guard_events(&events);
+    assert!(
+        guard
+            .iter()
+            .any(|event| event["stage"] == "blocked"
+                && event["classification"] == "missing_environment"),
+        "{guard:?}"
+    );
+    let blocked_messages = session
+        .messages
+        .iter()
+        .filter(|message| message.content.contains(env_blocked))
+        .count();
+    assert_eq!(blocked_messages, 3, "{:?}", session.messages);
+    let wrap_ups = events
+        .iter()
+        .filter(|event| event["event"] == "post_edit_bash_wrap_up")
+        .collect::<Vec<_>>();
+    assert_eq!(wrap_ups.len(), 1, "{wrap_ups:?}");
+    assert_eq!(wrap_ups[0]["classification"], "missing_environment");
+    assert_eq!(wrap_ups[0]["bash_failures_after_last_write"], 5);
+    let nudge_count = requests
+        .iter()
+        .flatten()
+        .map(|message| {
+            message
+                .content
+                .matches("host environment is missing")
+                .count()
+        })
+        .sum::<usize>();
+    assert_eq!(nudge_count, 1, "{requests:?}");
+    assert!(
+        requests[6]
+            .iter()
+            .any(|message| message.content.contains("host environment is missing")),
+        "the nudge must reach the seventh request: {requests:?}"
+    );
+    assert!(
+        requests[..6]
+            .iter()
+            .flatten()
+            .all(|message| !message.content.contains("host environment is missing")),
+        "{requests:?}"
+    );
 }
 
 #[test]

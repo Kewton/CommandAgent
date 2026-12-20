@@ -605,6 +605,7 @@ fn without_repeat_failure_event(id: &str, lines: &mut Vec<String>) {
         "{id}: {event}"
     );
     assert_eq!(event["reason"], "same_command", "{id}");
+    assert_eq!(event["classification"], "code_failure", "{id}");
     lines.retain(|line| !is_event(line));
 }
 

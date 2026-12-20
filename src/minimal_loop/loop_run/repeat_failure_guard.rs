@@ -13,6 +13,8 @@ use crate::config::Config;
 use crate::eval_events;
 use crate::state::{ConversationMessage, SessionSnapshot, ToolCall};
 
+use super::post_edit_wrap_up::FailureClass;
+
 mod normalize;
 
 #[cfg(test)]
@@ -28,6 +30,37 @@ pub(super) const NOTICE_MESSAGE: &str = "[CommandAgent Guard Notice] The same co
 
 pub(super) const BLOCK_MESSAGE: &str = "[CommandAgent Guard BLOCKED] The same command failed before and nothing has changed since. Execution skipped to save time budget. You MUST either (1) inspect the failing output or source files or (2) apply a concrete code edit before re-running it.";
 
+pub(super) const NOTICE_MESSAGE_ENV: &str = "[CommandAgent Guard Notice] The same command failed before because a program or module it needs is not available on this host, and nothing has changed since. Running it again will not help.";
+
+pub(super) const BLOCK_MESSAGE_ENV: &str = "[CommandAgent Guard BLOCKED] The same command failed before because a program or module it needs is not available on this host, and nothing has changed since. Execution skipped: running it again cannot succeed here. Do not repeat it; if your edit is complete, conclude and state which verification could not run. Do not claim the check passed.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BlockedRepeat {
+    pub(super) message: &'static str,
+    pub(super) class: FailureClass,
+}
+
+fn notice_message(class: FailureClass) -> &'static str {
+    match class {
+        FailureClass::MissingEnvironment => NOTICE_MESSAGE_ENV,
+        FailureClass::CodeFailure => NOTICE_MESSAGE,
+    }
+}
+
+fn block_message(class: FailureClass) -> &'static str {
+    match class {
+        FailureClass::MissingEnvironment => BLOCK_MESSAGE_ENV,
+        FailureClass::CodeFailure => BLOCK_MESSAGE,
+    }
+}
+
+fn stderr_is_empty(formatted: &str) -> bool {
+    parse_output(formatted)
+        .stderr_sections
+        .iter()
+        .all(|section| section.iter().all(|line| line.trim().is_empty()))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ErrorSignature(String);
 
@@ -40,9 +73,16 @@ impl fmt::Debug for ErrorSignature {
 struct FailureEntry {
     key: normalize::CommandKey,
     signature: Option<ErrorSignature>,
+    class: FailureClass,
     snapshot: Option<BTreeMap<String, String>>,
     turn: usize,
     strike: usize,
+}
+
+struct FailureObservation {
+    signature: Option<ErrorSignature>,
+    class: Option<FailureClass>,
+    stderr_empty: bool,
 }
 
 struct PendingNotice {
@@ -121,7 +161,7 @@ impl RepeatFailureGuard {
         call: &ToolCall,
         substituted: bool,
         turn: usize,
-    ) -> Option<&'static str> {
+    ) -> Option<BlockedRepeat> {
         self.current = None;
         if !enabled || call.name != "Bash" {
             return None;
@@ -146,9 +186,13 @@ impl RepeatFailureGuard {
             } else {
                 let strike = self.history[index].strike.saturating_add(1);
                 if strike >= BLOCK_STRIKE {
+                    let class = self.history[index].class;
                     self.history[index].strike = strike;
-                    self.emit_guard("blocked", strike);
-                    return Some(BLOCK_MESSAGE);
+                    self.emit_guard("blocked", strike, class);
+                    return Some(BlockedRepeat {
+                        message: block_message(class),
+                        class,
+                    });
                 }
                 pending_notice = Some(PendingNotice { index, strike });
             }
@@ -201,24 +245,30 @@ impl RepeatFailureGuard {
             }
             return result;
         }
-        let signature = (outcome == Outcome::CommandFailed)
-            .then(|| error_signature(&result))
-            .flatten();
+        let class =
+            (outcome == Outcome::CommandFailed).then(|| FailureClass::from_formatted(&result));
+        let failure = FailureObservation {
+            signature: (outcome == Outcome::CommandFailed)
+                .then(|| error_signature(&result))
+                .flatten(),
+            class,
+            stderr_empty: outcome == Outcome::CommandFailed && stderr_is_empty(&result),
+        };
         let mut result = result;
         let mut notice_appended = false;
         if let Some(pending) = current.pending_notice.as_ref() {
-            let applied = match self.history.get_mut(pending.index) {
+            let notice_class = match self.history.get_mut(pending.index) {
                 Some(entry) => {
                     entry.strike = pending.strike;
-                    true
+                    Some(class.unwrap_or(entry.class))
                 }
-                None => false,
+                None => None,
             };
-            if applied {
+            if let Some(notice_class) = notice_class {
                 self.notice_turn = Some(current.turn);
-                self.emit_guard("notice", pending.strike);
+                self.emit_guard("notice", pending.strike, notice_class);
                 result.push('\n');
-                result.push_str(NOTICE_MESSAGE);
+                result.push_str(notice_message(notice_class));
                 notice_appended = true;
             }
         }
@@ -228,13 +278,13 @@ impl RepeatFailureGuard {
                 result
             }
             Outcome::CommandFailed => {
-                self.record_failure(current, signature, result, notice_appended, advisory)
+                self.record_failure(current, failure, result, notice_appended, advisory)
             }
             Outcome::Other => result,
         }
     }
 
-    fn emit_guard(&self, stage: &str, strike: usize) {
+    fn emit_guard(&self, stage: &str, strike: usize, class: FailureClass) {
         eval_events::emit(
             self.events_path.as_deref(),
             json!({
@@ -243,6 +293,7 @@ impl RepeatFailureGuard {
                 "strike": strike,
                 "history_len": self.history.len(),
                 "reason": "same_command",
+                "classification": class.as_str(),
             }),
         );
     }
@@ -250,7 +301,7 @@ impl RepeatFailureGuard {
     fn record_failure(
         &mut self,
         current: CurrentBash,
-        signature: Option<ErrorSignature>,
+        failure: FailureObservation,
         mut result: String,
         notice_appended: bool,
         advisory: &mut super::stagnation_advisory::StagnationAdvisory,
@@ -258,6 +309,12 @@ impl RepeatFailureGuard {
         let Some(key) = current.key else {
             return result;
         };
+        let FailureObservation {
+            signature,
+            class,
+            stderr_empty,
+        } = failure;
+        let new_class = class.unwrap_or(FailureClass::CodeFailure);
         let current_snapshot = super::workspace_progress::workspace_fingerprint(&self.root);
         if !self.history.is_empty() {
             let recorded = self.history.last().and_then(|entry| entry.snapshot.clone());
@@ -273,9 +330,15 @@ impl RepeatFailureGuard {
         }
         if let Some(index) = self.history.iter().position(|entry| entry.key == key) {
             let entry = &mut self.history[index];
+            let keep_class = entry.class == FailureClass::MissingEnvironment
+                && new_class == FailureClass::CodeFailure
+                && stderr_empty;
             entry.snapshot = current_snapshot;
             entry.turn = current.turn;
             entry.signature = signature.clone();
+            if !keep_class {
+                entry.class = new_class;
+            }
         } else {
             if self.history.len() >= MAX_HISTORY {
                 self.history.remove(0);
@@ -283,6 +346,7 @@ impl RepeatFailureGuard {
             self.history.push(FailureEntry {
                 key,
                 signature: signature.clone(),
+                class: new_class,
                 snapshot: current_snapshot,
                 turn: current.turn,
                 strike: 0,

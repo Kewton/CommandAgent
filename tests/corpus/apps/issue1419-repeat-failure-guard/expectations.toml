@@ -21,6 +21,7 @@ fixtures/events.jsonl = [
   "\"stage\":\"blocked\"",
   "\"strike\":2",
   "\"reason\":\"same_command\"",
+  "\"classification\":\"code_failure\"",
   "\"event\":\"repeat_error_advisory\"",
   "\"count\":3"
 ]

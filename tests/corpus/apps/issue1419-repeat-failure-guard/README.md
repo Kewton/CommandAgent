@@ -12,7 +12,7 @@ and drives the guard and the public minimal loop with a scripted client.
 ## Files
 
 - `fixtures/events.jsonl`: one synthetic event line per event shape, with
-  `stage`, `strike`, `history_len`, `reason`, and `count`.
+  `stage`, `strike`, `history_len`, `reason`, `classification`, and `count`.
 - `expectations.toml`: the corpus expectations read by
   `tests/corpus_regression.rs`.
 - `source-manifest.json`: the synthetic origin and fixture digest.

@@ -20,8 +20,10 @@
 //!
 //! Limits of meaning: successful `Bash` results between failures neither reset
 //! the count nor erase the classification (a new edit resets both); a `Bash`
-//! call refused before it ran is never counted because it never reaches this
-//! leaf; a run without a successful Write/Edit never triggers it.
+//! call refused by the tool or policy before it ran is never counted because it
+//! never reaches this leaf, while a `Bash` call the repeat-failure guard blocked
+//! is counted with the blocked entry's failure class; a run without a
+//! successful Write/Edit never triggers it.
 
 use std::path::Path;
 
@@ -46,7 +48,7 @@ pub(super) enum FailureClass {
 }
 
 impl FailureClass {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::MissingEnvironment => "missing_environment",
             Self::CodeFailure => "code_failure",
@@ -74,7 +76,7 @@ impl FailureClass {
     /// missing). An assertion failure that merely prints one of those words is
     /// a code failure, so the text markers are checked after the assertion
     /// guard.
-    fn from_formatted(formatted: &str) -> Self {
+    pub(super) fn from_formatted(formatted: &str) -> Self {
         if crate::tools::bash::formatted_environment_failure_kind(formatted).is_some() {
             return Self::MissingEnvironment;
         }
@@ -140,26 +142,57 @@ impl PostEditWrapUp {
         succeeded: bool,
         events_path: Option<&Path>,
     ) -> Option<&'static str> {
-        if !self.edited || succeeded || !is_executed_outcome(formatted) {
+        if succeeded || !is_executed_outcome(formatted) {
+            return None;
+        }
+        let class = FailureClass::from_formatted(formatted);
+        self.record_failure(class, events_path)
+    }
+
+    /// Issue #1419: a `Bash` call the repeat-failure guard blocked counts as
+    /// one post-edit failure, classified by the blocked entry. Any guidance is
+    /// appended to `pending_feedback` the same way the executed path appends
+    /// it.
+    pub(super) fn observe_blocked_repeat(
+        &mut self,
+        class: FailureClass,
+        events_path: Option<&Path>,
+        pending_feedback: &mut Option<String>,
+    ) {
+        let Some(guidance) = self.record_failure(class, events_path) else {
+            return;
+        };
+        let guidance = guidance_message(guidance);
+        *pending_feedback = Some(match pending_feedback.take() {
+            Some(existing) => format!("{existing}\n\n{guidance}"),
+            None => guidance,
+        });
+    }
+
+    fn record_failure(
+        &mut self,
+        class: FailureClass,
+        events_path: Option<&Path>,
+    ) -> Option<&'static str> {
+        if !self.edited {
             return None;
         }
         self.failures = self.failures.saturating_add(1);
-        self.classification = Some(FailureClass::from_formatted(formatted));
+        self.classification = Some(class);
         if self.failures < POST_EDIT_BASH_FAILURE_THRESHOLD || self.delivered {
             return None;
         }
         self.delivered = true;
         self.queued_for_next_request = true;
-        let classification = self.classification.unwrap_or(FailureClass::CodeFailure);
         eval_events::emit(
             events_path,
             json!({
                 "event": "post_edit_bash_wrap_up",
-                "classification": classification.as_str(),
+                "classification": class.as_str(),
                 "bash_failures_after_last_write": self.failures,
             }),
         );
-        Some(classification.guidance())
+        Some(class.guidance())
     }
 
     /// Issue #1265: consume whether this turn's feedback carries the nudge.
@@ -322,5 +355,53 @@ summary: assertion\nstdout:\n\nstderr:\nAssertionError: 1 != 2\n";
         // already queued for the next request does not go away.
         tracker.note_successful_write();
         assert!(tracker.take_queued_for_request());
+    }
+
+    #[test]
+    fn blocked_repeat_counts_after_an_edit_and_appends_feedback_once() {
+        let mut tracker = PostEditWrapUp::default();
+        let mut pending = None;
+        for _ in 0..POST_EDIT_BASH_FAILURE_THRESHOLD + 2 {
+            tracker.observe_blocked_repeat(FailureClass::MissingEnvironment, None, &mut pending);
+        }
+        assert!(pending.is_none());
+        assert_eq!(tracker.failures, 0);
+        tracker.note_successful_write();
+        for _ in 0..POST_EDIT_BASH_FAILURE_THRESHOLD - 1 {
+            tracker.observe_blocked_repeat(FailureClass::MissingEnvironment, None, &mut pending);
+            assert!(pending.is_none());
+        }
+        let existing = "existing feedback".to_string();
+        pending = Some(existing.clone());
+        tracker.observe_blocked_repeat(FailureClass::MissingEnvironment, None, &mut pending);
+        let message = pending
+            .take()
+            .expect("fifth blocked failure gives guidance");
+        assert!(message.starts_with(&existing), "{message}");
+        assert!(message.contains("host environment is missing"), "{message}");
+        assert!(message.contains(SHARED_NOTE), "{message}");
+        assert!(tracker.take_queued_for_request());
+        for _ in 0..3 {
+            tracker.observe_blocked_repeat(FailureClass::CodeFailure, None, &mut pending);
+        }
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn blocked_repeat_emits_the_blocked_classification_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let mut tracker = PostEditWrapUp::default();
+        tracker.note_successful_write();
+        let mut pending = None;
+        for _ in 0..POST_EDIT_BASH_FAILURE_THRESHOLD {
+            tracker.observe_blocked_repeat(FailureClass::CodeFailure, Some(&events), &mut pending);
+        }
+        let text = std::fs::read_to_string(&events).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let event: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(event["event"], "post_edit_bash_wrap_up");
+        assert_eq!(event["classification"], "code_failure");
+        assert_eq!(event["bash_failures_after_last_write"], 5);
     }
 }

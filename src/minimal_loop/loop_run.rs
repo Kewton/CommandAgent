@@ -1755,13 +1755,15 @@ fn run_session_planned(
                 }
                 split_bash_segments = decision.split_segments.clone();
             }
+            let events = config.eval_events_path.as_deref();
             let blocked = guard.before(guard_on, &call, bash_policy_substituted, iteration);
-            if let Some(blocked) = blocked {
-                repeat_failure_guard::push_blocked(session, &call, blocked);
+            if let Some(repeat_failure_guard::BlockedRepeat { message, class }) = blocked {
+                repeat_failure_guard::push_blocked(session, &call, message);
                 batch_had_recoverable_tool_error = true;
                 post_write_completion_tracker.note_recoverable_tool_error(&call.name);
                 budget_closing.note_bash_rejected(&call.name);
                 stagnation_advisory.apply(stagnation_advisory_enabled, &call.name, false);
+                post_edit_wrap_up.observe_blocked_repeat(class, events, &mut pending_feedback);
                 continue;
             }
             let kev_soft_nudge = match kev_gate.before_tool_call(
