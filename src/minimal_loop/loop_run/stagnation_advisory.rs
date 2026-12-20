@@ -2,12 +2,13 @@
 //!
 //! Kev's most frequent notices are pure count rules: 26 tool turns with no
 //! source edit, and 14 consecutive read-only turns with no source edit. This
-//! leaf counts them the same way and appends the same text (with the header
-//! changed to `[CommandAgent Advisory]`) to the tool result that crossed the
-//! threshold.
+//! leaf counts them the same way and keeps the same text (with the header
+//! changed to `[CommandAgent Advisory]`) as a candidate for the batch.
 //!
-//! The notices never stop the run and never change a stop reason, an exit code,
-//! or a gate. When Kev is enabled, or `COMMANDAGENT_STAGNATION_ADVISORY=off`
+//! The candidate is delivered by the loop after the batch, and only when the
+//! existing implement-step read-only feedback did not speak in that batch. The
+//! notices never stop the run and never change a stop reason, an exit code, or
+//! a gate. When Kev is enabled, or `COMMANDAGENT_STAGNATION_ADVISORY=off`
 //! turns them off for a comparison run, nothing is counted and nothing is
 //! emitted. The environment is read once by [`enabled_from_env`]; the decision
 //! function takes the resulting bool so a test can exercise both without
@@ -44,6 +45,17 @@ impl AdvisoryTrigger {
     }
 }
 
+/// The advisory one batch may deliver, with the counts at the turn it fired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAdvisory {
+    trigger: AdvisoryTrigger,
+    tool_turns: usize,
+    read_only_streak: usize,
+    edit_count: usize,
+    tool: String,
+    text: String,
+}
+
 /// The session's tool-turn, read-only streak, and edit counts.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct StagnationAdvisory {
@@ -52,84 +64,81 @@ pub(super) struct StagnationAdvisory {
     edit_count: usize,
     last_advisory_turn: usize,
     no_edit_cap_emitted: bool,
+    pending: Option<PendingAdvisory>,
 }
 
 impl StagnationAdvisory {
-    /// Count one returned tool result and return the advisory to append to it.
+    /// Count one returned tool result. A trigger whose cooldown has passed
+    /// becomes this batch's candidate; nothing is emitted or appended yet.
     ///
     /// `edited` is a successful `Write`/`Edit` or a path the registry
     /// committed. A read-only turn is any tool other than `Bash`, `Write`, and
     /// `Edit`; any `Bash` call and any edit reset the streak. An edit anywhere
-    /// in the session disables both advisories. `suppress` keeps the counter
-    /// up to date without emitting, so a batch whose existing read-only
-    /// stagnation feedback already spoke does not get a second notice.
-    pub(super) fn observe(
-        &mut self,
-        enabled: bool,
-        tool: &str,
-        edited: bool,
-        suppress: bool,
-        events_path: Option<&Path>,
-    ) -> Option<String> {
+    /// in the session disables both advisories and voids a candidate already
+    /// queued by an earlier call in the same batch.
+    pub(super) fn apply(&mut self, enabled: bool, tool: &str, edited: bool) {
         if !enabled {
-            return None;
+            return;
         }
         self.tool_turns = self.tool_turns.saturating_add(1);
         if edited {
             self.edit_count = self.edit_count.saturating_add(1);
             self.read_only_streak = 0;
+            self.pending = None;
         } else if tool == "Bash" {
             self.read_only_streak = 0;
         } else if !matches!(tool, "Write" | "Edit") {
             self.read_only_streak = self.read_only_streak.saturating_add(1);
         }
-        if self.edit_count > 0 {
-            return None;
+        if self.edit_count > 0 || self.pending.is_some() {
+            return;
         }
         let trigger = if !self.no_edit_cap_emitted && self.tool_turns >= NO_EDIT_TURN_CAP {
             AdvisoryTrigger::NoEditTurnCap
         } else if self.read_only_streak >= READ_ONLY_STREAK_CAP {
             AdvisoryTrigger::ReadOnlyStreak
         } else {
-            return None;
+            return;
         };
-        if suppress
-            || self.tool_turns.saturating_sub(self.last_advisory_turn) <= ADVISORY_COOLDOWN_TURNS
-        {
-            return None;
+        if self.tool_turns.saturating_sub(self.last_advisory_turn) <= ADVISORY_COOLDOWN_TURNS {
+            return;
         }
-        self.last_advisory_turn = self.tool_turns;
-        if trigger == AdvisoryTrigger::NoEditTurnCap {
+        self.pending = Some(PendingAdvisory {
+            trigger,
+            tool_turns: self.tool_turns,
+            read_only_streak: self.read_only_streak,
+            edit_count: self.edit_count,
+            tool: tool.to_string(),
+            text: text(trigger, self.tool_turns, self.read_only_streak),
+        });
+    }
+
+    /// Drop a candidate that never reached its batch's delivery point. The
+    /// cooldown does not start, so a later batch can offer it again.
+    pub(super) fn discard_pending(&mut self) {
+        self.pending = None;
+    }
+
+    /// Deliver the batch's candidate: emit the one event, start the cooldown,
+    /// and return the text to append to the batch's last tool result.
+    pub(super) fn deliver(&mut self, events_path: Option<&Path>) -> Option<String> {
+        let pending = self.pending.take()?;
+        self.last_advisory_turn = pending.tool_turns;
+        if pending.trigger == AdvisoryTrigger::NoEditTurnCap {
             self.no_edit_cap_emitted = true;
         }
         eval_events::emit(
             events_path,
             json!({
                 "event": "stagnation_advisory",
-                "trigger": trigger.as_str(),
-                "tool_turns": self.tool_turns,
-                "read_only_streak": self.read_only_streak,
-                "edit_count": self.edit_count,
-                "tool": tool,
+                "trigger": pending.trigger.as_str(),
+                "tool_turns": pending.tool_turns,
+                "read_only_streak": pending.read_only_streak,
+                "edit_count": pending.edit_count,
+                "tool": pending.tool,
             }),
         );
-        Some(text(trigger, self.tool_turns, self.read_only_streak))
-    }
-
-    /// Append any advisory to `result` with one line break in between.
-    pub(super) fn apply(
-        &mut self,
-        enabled: bool,
-        tool: &str,
-        edited: bool,
-        suppress: bool,
-        events_path: Option<&Path>,
-        result: String,
-    ) -> String {
-        match self.observe(enabled, tool, edited, suppress, events_path) {
-            Some(advisory) => format!("{result}\n{advisory}"),
-            None => result,
-        }
+        Some(pending.text)
     }
 }
 
@@ -137,18 +146,6 @@ impl StagnationAdvisory {
 /// exact `off` value disables it.
 pub(super) fn enabled_from_env() -> bool {
     !std::env::var(DISABLE_ENV).is_ok_and(|value| value.trim().eq_ignore_ascii_case("off"))
-}
-
-/// Whether a batch's existing implement-step read-only stagnation feedback
-/// owns this notice. It speaks when every tool in the batch is read-only and
-/// the batch lands on one of its 3/5/7 stages; `feedback_level` is that
-/// predicted state, so the two do not speak in the same batch.
-pub(super) fn suppress_for_read_only_feedback(
-    implement_step: bool,
-    batch_all_read_only: bool,
-    feedback_level: bool,
-) -> bool {
-    implement_step && batch_all_read_only && feedback_level
 }
 
 fn text(trigger: AdvisoryTrigger, tool_turns: usize, read_only_streak: usize) -> String {
@@ -171,11 +168,13 @@ mod tests {
     use super::*;
 
     fn read(advisory: &mut StagnationAdvisory) -> Option<String> {
-        advisory.observe(true, "Read", false, false, None)
+        advisory.apply(true, "Read", false);
+        advisory.deliver(None)
     }
 
     fn bash(advisory: &mut StagnationAdvisory) -> Option<String> {
-        advisory.observe(true, "Bash", false, false, None)
+        advisory.apply(true, "Bash", false);
+        advisory.deliver(None)
     }
 
     #[test]
@@ -251,8 +250,9 @@ mod tests {
     #[test]
     fn any_edit_disables_both_advisories() {
         let mut advisory = StagnationAdvisory::default();
+        advisory.apply(true, "Edit", true);
         assert_eq!(
-            advisory.observe(true, "Edit", true, false, None),
+            advisory.deliver(None),
             None,
             "the edit itself gives nothing"
         );
@@ -266,25 +266,43 @@ mod tests {
     fn disabled_counts_nothing_and_emits_nothing() {
         let mut advisory = StagnationAdvisory::default();
         for _ in 0..NO_EDIT_TURN_CAP + READ_ONLY_STREAK_CAP {
-            assert_eq!(advisory.observe(false, "Read", false, false, None), None);
+            advisory.apply(false, "Read", false);
+            assert_eq!(advisory.deliver(None), None);
         }
         assert_eq!(advisory, StagnationAdvisory::default());
     }
 
     #[test]
-    fn suppression_keeps_the_counts_without_emitting() {
+    fn a_candidate_that_is_discarded_never_delivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
         let mut advisory = StagnationAdvisory::default();
         for _ in 0..READ_ONLY_STREAK_CAP {
-            assert_eq!(
-                advisory.observe(true, "Read", false, true, None),
-                None,
-                "suppressed"
-            );
+            advisory.apply(true, "Read", false);
         }
-        assert_eq!(advisory.read_only_streak, READ_ONLY_STREAK_CAP);
-        assert!(!advisory.no_edit_cap_emitted);
+        advisory.discard_pending();
+        assert_eq!(advisory.deliver(Some(&events)), None);
+        assert!(
+            std::fs::read_to_string(&events).is_err(),
+            "a discarded candidate emitted an event"
+        );
         assert_eq!(advisory.last_advisory_turn, 0);
-        assert!(advisory.observe(true, "Read", false, false, None).is_some());
+
+        advisory.apply(true, "Read", false);
+        assert!(
+            advisory.deliver(None).is_some(),
+            "the next batch can offer the advisory again"
+        );
+    }
+
+    #[test]
+    fn an_edit_in_the_batch_voids_a_queued_candidate() {
+        let mut advisory = StagnationAdvisory::default();
+        for _ in 0..READ_ONLY_STREAK_CAP {
+            advisory.apply(true, "Read", false);
+        }
+        advisory.apply(true, "Edit", true);
+        assert_eq!(advisory.deliver(None), None);
     }
 
     #[test]
@@ -293,8 +311,9 @@ mod tests {
         let events = dir.path().join("events.jsonl");
         let mut advisory = StagnationAdvisory::default();
         for _ in 0..READ_ONLY_STREAK_CAP {
-            advisory.observe(true, "Grep", false, false, Some(&events));
+            advisory.apply(true, "Grep", false);
         }
+        advisory.deliver(Some(&events));
         let event = std::fs::read_to_string(events).unwrap();
         assert!(
             event.contains(r#""event":"stagnation_advisory""#),
@@ -313,18 +332,11 @@ mod tests {
         let events = dir.path().join("events.jsonl");
         let mut advisory = StagnationAdvisory::default();
         for _ in 0..NO_EDIT_TURN_CAP {
-            advisory.observe(true, "Bash", false, false, Some(&events));
+            advisory.apply(true, "Bash", false);
         }
+        advisory.deliver(Some(&events));
         let event = std::fs::read_to_string(events).unwrap();
         assert!(event.contains(r#""trigger":"no_edit_turn_cap""#), "{event}");
         assert!(event.contains(r#""tool_turns":26"#), "{event}");
-    }
-
-    #[test]
-    fn suppression_needs_an_implement_step_a_read_only_batch_and_a_stage() {
-        assert!(!suppress_for_read_only_feedback(false, true, true));
-        assert!(!suppress_for_read_only_feedback(true, false, true));
-        assert!(!suppress_for_read_only_feedback(true, true, false));
-        assert!(suppress_for_read_only_feedback(true, true, true));
     }
 }

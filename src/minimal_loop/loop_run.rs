@@ -643,6 +643,7 @@ fn run_session_planned(
     let profile_guidance = resolve_profile_runtime(&config.profile).guidance(user_prompt);
 
     for iteration in 0..iteration_limit {
+        stagnation_advisory.discard_pending();
         step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         let short_circuit = if iteration > 0 && pending_feedback.is_none() {
             step_wall_clock.short_circuit_step(
@@ -1477,15 +1478,6 @@ fn run_session_planned(
             &verify_repair_state.changed_paths_at_failure,
             &tool_calls,
         );
-        let mut predicted_pressure = pressure_inputs.clone();
-        predicted_pressure.read_only_streak = predicted_pressure.read_only_streak.saturating_add(1);
-        let suppress_stagnation_advisory = stagnation_advisory::suppress_for_read_only_feedback(
-            implement_step(&options),
-            tool_calls
-                .iter()
-                .all(|call| !matches!(call.name.as_str(), "Bash" | "Write" | "Edit")),
-            transition(predicted_pressure).feedback_level.is_some(),
-        );
         for (call_index, mut call) in tool_calls.into_iter().enumerate() {
             let mut split_bash_segments = Vec::new();
             let mut bash_policy_substituted = false;
@@ -2159,7 +2151,8 @@ fn run_session_planned(
                 );
             }
             let result = if typed_refusal.is_none() {
-                let result = kev_gate.after_tool_result(
+                stagnation_advisory.apply(stagnation_advisory_enabled, &call.name, tool_edited);
+                kev_gate.after_tool_result(
                     &call.name,
                     &call.arguments,
                     result,
@@ -2167,14 +2160,6 @@ fn run_session_planned(
                     kev_soft_nudge,
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
-                );
-                stagnation_advisory.apply(
-                    stagnation_advisory_enabled,
-                    &call.name,
-                    tool_edited,
-                    suppress_stagnation_advisory,
-                    config.eval_events_path.as_deref(),
-                    result,
                 )
             } else {
                 result
@@ -2374,6 +2359,7 @@ fn run_session_planned(
             {
                 last_blocking_reason = Some(READ_ONLY_STAGNATION_REASON.to_string());
                 pending_feedback = Some(feedback);
+                stagnation_advisory.discard_pending();
                 continue;
             }
         } else if !pressure_read_only_batch {
@@ -2385,6 +2371,12 @@ fn run_session_planned(
                 escalation_carryover,
                 pressure_state.read_only_streak(),
             );
+        }
+        if let Some(advisory) = stagnation_advisory.deliver(config.eval_events_path.as_deref())
+            && let Some(message) = session.messages.last_mut()
+        {
+            message.content.push('\n');
+            message.content.push_str(&advisory);
         }
         if required_paths.is_empty()
             && options.allows_tool_only_step_completion()

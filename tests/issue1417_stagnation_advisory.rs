@@ -10,15 +10,22 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use commandagent::config::Config;
+use commandagent::config::{
+    Action, Config, ConfigFieldSources, NarrationMode, OllamaThink, OpenAiApi, PlanPreset,
+    PromptLayout, Provider,
+};
 use commandagent::minimal_loop::loop_run::run_session_with_outcome_with_ui;
+use commandagent::planner::run_step_plan_with_ui;
+use commandagent::planner::step_plan::{PlanStep, StepPlan};
 use commandagent::provider_cli;
-use commandagent::state::SessionSnapshot;
+use commandagent::providers::{AssistantReply, ChatClient};
+use commandagent::state::{ConversationMessage, SessionSnapshot, ToolCall};
+use commandagent::tools::registry::ToolSpec;
 use commandagent::tui::NOOP_UI;
 use serde_json::{Value, json};
 
@@ -295,4 +302,194 @@ fn the_read_only_streak_appends_to_the_tool_result() {
         "the advisory is not at the end of a tool result"
     );
     assert_eq!(trace.outcome["stop_reason"], "AssistantFinal");
+}
+
+// --- The batch's existing read-only feedback owns the advisory ---
+
+#[derive(Clone)]
+struct ScriptedClient {
+    replies: Arc<Mutex<Vec<anyhow::Result<AssistantReply>>>>,
+}
+
+impl ScriptedClient {
+    fn new(replies: Vec<anyhow::Result<AssistantReply>>) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(replies)),
+        }
+    }
+}
+
+impl ChatClient for ScriptedClient {
+    fn label(&self) -> &str {
+        "issue1417-scripted"
+    }
+
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        Box::new(self.clone())
+    }
+
+    fn chat(
+        &mut self,
+        _model: &str,
+        _messages: &[ConversationMessage],
+        _tools: &[ToolSpec],
+        _native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        let mut replies = self.replies.lock().unwrap();
+        if replies.is_empty() {
+            anyhow::bail!("scripted client exhausted");
+        }
+        replies.remove(0)
+    }
+}
+
+fn tool_reply(tools: Vec<(&str, Value)>) -> anyhow::Result<AssistantReply> {
+    Ok(AssistantReply {
+        content: String::new(),
+        tool_calls: tools
+            .into_iter()
+            .map(|(name, arguments)| ToolCall::new(name, arguments))
+            .collect(),
+        prompt_tokens: None,
+        completion_tokens: None,
+    })
+}
+
+fn implement_plan() -> StepPlan {
+    StepPlan {
+        goal: "Inspect the workspace.".to_string(),
+        steps: vec![PlanStep {
+            id: "inspect".to_string(),
+            kind: "implement".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: "Inspect the workspace.".to_string(),
+            expected_paths: vec!["done.txt".to_string()],
+            verify: Vec::new(),
+        }],
+    }
+}
+
+fn implement_config(root: &Path) -> Config {
+    Config {
+        workspace_root: root.to_path_buf(),
+        state_dir: root.join("state"),
+        eval_events_path: Some(root.join("events.jsonl")),
+        completion_contract_path: None,
+        yes: true,
+        offline: false,
+        context_budget: 100_000,
+        model: "m".to_string(),
+        provider: Provider::Ollama,
+        tool_protocol: None,
+        openai_api: OpenAiApi::ChatCompletions,
+        prompt_layout: PromptLayout::Stable,
+        plan_preset: PlanPreset::None,
+        intent_override: None,
+        planner_model: "m".to_string(),
+        planner_provider: Provider::Ollama,
+        planner_think: Some(OllamaThink::False),
+        classifier_model: "m".to_string(),
+        classifier_provider: Provider::Ollama,
+        openai_compatible: None,
+        ollama_host: "http://localhost:11434".to_string(),
+        ollama_think: None,
+        lm_studio_host: "http://localhost:1234".to_string(),
+        num_predict: 100,
+        max_iterations: 8,
+        recovery_plan_auto_runs: 0,
+        chat_timeout_secs: 30,
+        chat_timeout_source: "override:test".to_string(),
+        field_sources: ConfigFieldSources::default(),
+        chat_retries: 1,
+        stream: false,
+        resume: None,
+        fresh_session: false,
+        no_footer: false,
+        narration: NarrationMode::Normal,
+        profile: "generic".to_string(),
+        profile_explicit: true,
+        profile_inference: None,
+        style: "default".to_string(),
+        action: Action::Repl,
+    }
+}
+
+fn run_implement(replies: Vec<anyhow::Result<AssistantReply>>) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    std::fs::write(root.join("seed.md"), "seed notes\n").unwrap();
+    let mut client = ScriptedClient::new(replies);
+    let _ = run_step_plan_with_ui(
+        &mut client,
+        &implement_plan(),
+        &implement_config(&root),
+        &NOOP_UI,
+    );
+    std::fs::read_to_string(root.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+fn advisories(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| event["event"] == "stagnation_advisory")
+        .collect()
+}
+
+fn read_only_feedback(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| event["event"] == "read_only_stagnation_feedback")
+        .collect()
+}
+
+#[test]
+fn existing_read_only_feedback_in_the_batch_suppresses_the_advisory() {
+    let mut tools = Vec::new();
+    for _ in 0..23 {
+        tools.push(("Bash", json!({"command": "true"})));
+    }
+    let mut replies = vec![tool_reply(tools)];
+    for _ in 0..3 {
+        replies.push(tool_reply(vec![("Read", json!({"path": "seed.md"}))]));
+    }
+    let events = run_implement(replies);
+    assert!(
+        read_only_feedback(&events)
+            .iter()
+            .any(|event| event["stage"] == "intervention"),
+        "the existing feedback did not fire: {events:?}"
+    );
+    assert!(
+        advisories(&events).is_empty(),
+        "the advisory was not suppressed: {events:?}"
+    );
+}
+
+#[test]
+fn a_read_only_batch_off_the_feedback_stages_still_gets_the_advisory() {
+    let mut tools = Vec::new();
+    for _ in 0..14 {
+        tools.push(("Read", json!({"path": "seed.md"})));
+    }
+    let events = run_implement(vec![tool_reply(tools)]);
+    let advisories = advisories(&events);
+    assert_eq!(advisories.len(), 1, "{events:?}");
+    let event = advisories[0];
+    assert_eq!(event["trigger"], "read_only_streak");
+    assert_eq!(event["tool_turns"], 14);
+    assert_eq!(event["read_only_streak"], 14);
+    assert_eq!(event["edit_count"], 0);
+    assert_eq!(event["tool"], "Read");
+    assert!(
+        read_only_feedback(&events).is_empty(),
+        "the existing feedback should not have fired: {events:?}"
+    );
 }
