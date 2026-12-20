@@ -381,7 +381,7 @@ fn issue1416_bash_not_saved_marker_covers_unsafe_io_and_limit() {
         Some(events.clone()),
     );
     let bash_dir = store.bash_dir().unwrap();
-    fs::set_permissions(&bash_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(&bash_dir, fs::Permissions::from_mode(0o400)).unwrap();
     let outcome = run_bash(big, &ws, &store);
     assert_eq!(outcome.kind, BashOutcomeKind::Success);
     let marker = marker_line(&outcome.stdout);
