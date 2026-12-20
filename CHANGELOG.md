@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.21] - 2026-12-20
+
+### Added
+
+- REPL: plain-text requests that fit no registered profile type go through a generic route when the request carries no profile or family evidence and the classifier answers that no candidate applies, or when there is no deterministic candidate. Gate 1 confirmation is still required, and the result is shown as an unmeasured completion (generic), distinct from full acceptance. An explicit non-generic profile never falls back to generic, and classifier errors, invalid answers and unregistered candidates still stop as before. (#1363)
+- Gate 1: in a TTY, `y`, `yes` or a bare `/confirm` approves the card on screen without typing its hash. An empty Enter only repeats the guidance and `n` cancels. The shorthand is refused for typed-ahead or multi-line input, in strict confirmation mode and when stdout is not a TTY; `/confirm <hash>` works as before. (#1364)
+- Gate 1: in a non-strict interactive TTY the card is a compact view of at most 15 lines (request, work kind or profile, writable workspace, planner and executor models, required-checks summary, pinned pack with any stale warning), and `/detail` prints the full card, including the complete hash, while confirmation is pending. `COMMANDAGENT_STRICT_CONFIRM=1` and non-TTY output keep the full card, the transcript keeps the full card, and secrets are redacted through the same final sink. (#1365)
+
+### Changed
+
+- REPL: `/model <id>` and `/provider <name>` also switch the planner and classifier roles that inherit from the executor (explicitly set roles are kept), and take effect only after the new client is created. `/model` without arguments shows the current values and loopback candidates. `--save` rewrites one key in the owning `config.toml` (or creates one under home) with a lock and an atomic swap; it writes nothing and prints a snippet when a related file contains `${`, and on platforms other than macOS and Linux with glibc (the `x86_64-unknown-linux-musl` build prints the snippet). Gate 1 approval now refuses a card whose recorded planner or executor provider and model no longer match the configuration. The internal "D-3c" label is removed from the Gate 1 guidance. `toml_edit` becomes a direct dependency (already in `Cargo.lock`). (#1366)
+
 ## [0.1.20] - 2026-12-20
 
 ### Added
