@@ -415,6 +415,8 @@ fn release_workflow_preserves_the_distribution_contract() {
         "x86_64-unknown-linux-musl",
         "aarch64-unknown-linux-musl",
         "runner: ubuntu-24.04-arm",
+        "endsWith(matrix.target, '-linux-musl')",
+        "CC_aarch64_unknown_linux_musl: musl-gcc",
         "cargo build --release --locked --target",
         "commandagent-${version}-${{ matrix.target }}.tar.gz",
         "shasum -a 256 -c",

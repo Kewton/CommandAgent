@@ -65,7 +65,12 @@ jobs:
           targets: ${{ matrix.target }}
       - if: endsWith(matrix.target, '-linux-musl')
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          CC_aarch64_unknown_linux_musl: musl-gcc
+      - if: matrix.target != 'aarch64-unknown-linux-musl'
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package archive and checksum
         shell: bash
         run: |

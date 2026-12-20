@@ -256,14 +256,17 @@ wsl --install -d Ubuntu
 
 ワークスペースは `/mnt/c` ではなく、ディストリビューションのファイルシステム
 （例: `~/projects`）に置きます。`/mnt/c` は Windows のドライブの mount なので、
-file 操作が Windows との境界をまたぎ、Linux のファイルシステムに比べて遅くなります。
+ファイル操作が Windows との境界をまたぎ、Linux のファイルシステムに比べて遅くなります。
 
 同じ WSL2 のディストリビューションの中で Ollama を動かすと、既定の
 `http://localhost:11434` が `--ollama-host` の既定値と一致します。Windows 側の
-Ollama を使う場合は、WSL2 から到達できるアドレスで待ち受けるように起動し
-（例: `OLLAMA_HOST=0.0.0.0:11434 ollama serve`）、`--ollama-host http://<windows-host>:11434`
-で指定します。既定の NAT ネットワークでは Windows 側のアドレスは `/etc/resolv.conf`
-の nameserver として表示されます。アドレスは WSL の起動のたびに変わることがあります。
+Ollama を使う場合は、PowerShell で WSL2 から到達できるアドレスに待ち受けるよう
+起動し（例: `$env:OLLAMA_HOST="0.0.0.0:11434"; ollama serve`）、
+`--ollama-host http://<windows-host>:11434` で指定します。`0.0.0.0` で待ち受けると
+Ollama がローカルネットワークに公開されるため、共有されたネットワークでは
+アクセスを制限するかファイアウォールの規則を追加してください。既定の NAT
+ネットワークでは Windows 側のアドレスは `/etc/resolv.conf` の nameserver として
+表示されます。アドレスは WSL の起動のたびに変わることがあります。
 
 ## 使い方
 

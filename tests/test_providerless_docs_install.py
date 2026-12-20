@@ -263,7 +263,7 @@ def linux_aarch64_install_case(arch: str) -> harness.Case:
             "for aarch64-unknown-linux-musl",
             "commandagent 0.1.0",
             "requests=2",
-            "GET /download/v0.1.0-rc.1/",
+            "GET /download/v0.1.0-rc.1/commandagent-0.1.0-rc.1-aarch64-unknown-linux-musl.tar.gz 200",
         ),
     )
     return dataclasses.replace(

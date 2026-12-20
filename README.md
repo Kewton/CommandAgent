@@ -269,11 +269,13 @@ filesystem.
 
 Running Ollama inside the same WSL2 distribution uses the default
 `http://localhost:11434` host, which matches the `--ollama-host` default. To use
-an Ollama server running on the Windows host instead, start it so it listens on
-an address reachable from WSL2 (for example `OLLAMA_HOST=0.0.0.0:11434 ollama serve`)
-and point CommandAgent at it with `--ollama-host http://<windows-host>:11434`.
-On the default NAT network, the Windows host address is the nameserver in
-`/etc/resolv.conf`; the address can change when WSL restarts.
+an Ollama server running on the Windows host instead, bind it to an address
+reachable from WSL2 in PowerShell (for example
+`$env:OLLAMA_HOST="0.0.0.0:11434"; ollama serve`) and point CommandAgent at it
+with `--ollama-host http://<windows-host>:11434`. Binding `0.0.0.0` exposes
+Ollama to the local network, so restrict access or add a firewall rule when the
+network is shared. On the default NAT network, the Windows host address is the
+nameserver in `/etc/resolv.conf`; the address can change when WSL restarts.
 
 ## Usage
 
