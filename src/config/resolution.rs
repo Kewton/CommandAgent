@@ -181,7 +181,7 @@ pub(super) fn resolve_providers(
         configured_api_key_env,
         routing,
     )?;
-    Ok(ProviderResolution {
+    let resolved = ProviderResolution {
         model,
         provider,
         openai_api,
@@ -193,7 +193,9 @@ pub(super) fn resolve_providers(
         classifier_provider,
         classifier_model,
         openai_compatible,
-    })
+    };
+    super::provider_compat::validate_resolution(&resolved)?;
+    Ok(resolved)
 }
 
 pub(super) fn load_named_preset(

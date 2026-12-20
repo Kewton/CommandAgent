@@ -1,0 +1,948 @@
+//! The built-in Anthropic (Claude) provider (Issue #1367).
+//!
+//! Sends the Messages API (`POST /v1/messages`) with a pinned `anthropic-version`
+//! and the API-required `max_tokens`. The base URL is a production constant; only
+//! `#[cfg(test)] for_test` points a client at a loopback mock, so a run can never
+//! redirect this provider.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use anyhow::bail;
+use reqwest::Client;
+use serde_json::{Value, json};
+
+use crate::config::{Config, Provider, load_process_api_key};
+use crate::eval_events;
+use crate::state::{ConversationMessage, ToolCall};
+use crate::tools::args_recovery::recover_tool_arguments;
+use crate::tools::registry::ToolSpec;
+
+use super::parsing::sanitize_schema;
+use super::streaming::{CancelToken, HttpCall};
+use super::{AssistantReply, ChatClient, ProviderResponseMetadata};
+
+pub(crate) const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Clone)]
+pub struct AnthropicClient {
+    api_key: String,
+    http: Client,
+    cancel: CancelToken,
+    base_url: String,
+    max_predict: usize,
+    retries: usize,
+    /// The run's timeout, kept so a single-shot review can rebuild its client.
+    timeout_secs: u64,
+    /// Issue #1123: set on a review's single-shot clone, so this client emits no
+    /// eval event of its own during the review.
+    evals_suppressed: bool,
+    eval_events_path: Option<PathBuf>,
+    response_metadata: Option<ProviderResponseMetadata>,
+}
+
+impl fmt::Debug for AnthropicClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicClient")
+            .field("api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .field("max_predict", &self.max_predict)
+            .field("retries", &self.retries)
+            .field("eval_events_path", &self.eval_events_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AnthropicClient {
+    pub fn from_env(config: &Config) -> anyhow::Result<Self> {
+        // The OpenAI path: process environment then the credentials store, never
+        // the workspace `.env`.
+        let api_key = load_process_api_key("ANTHROPIC_API_KEY")?;
+        let http = super::streaming::http_client(config.chat_timeout_secs)?;
+        Ok(Self {
+            api_key,
+            http,
+            cancel: CancelToken::default(),
+            base_url: ANTHROPIC_BASE_URL.to_string(),
+            max_predict: config.num_predict,
+            retries: config.chat_retries,
+            timeout_secs: config.chat_timeout_secs,
+            evals_suppressed: false,
+            eval_events_path: config.eval_events_path.clone(),
+            response_metadata: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(base_url: impl Into<String>) -> Self {
+        Self {
+            api_key: "sk-ant-test-not-a-key".to_string(),
+            http: super::streaming::http_client(2).expect("test Anthropic client"),
+            cancel: CancelToken::default(),
+            base_url: base_url.into(),
+            max_predict: 64,
+            retries: 0,
+            timeout_secs: 2,
+            evals_suppressed: false,
+            eval_events_path: None,
+            response_metadata: None,
+        }
+    }
+
+    fn eval_path(&self) -> Option<&std::path::Path> {
+        if self.evals_suppressed {
+            None
+        } else {
+            self.eval_events_path.as_deref()
+        }
+    }
+
+    fn redacted_snippet(&self, value: &str) -> String {
+        eval_events::body_snippet(&value.replace(&self.api_key, "<redacted>"))
+    }
+
+    /// The `error.type` of a provider error body, for the eval event only: control
+    /// characters removed, cut to 64 characters, and the key scrubbed. It never
+    /// reaches a user-facing message.
+    fn sanitized_error_type(&self, body: &str) -> Option<String> {
+        let parsed: Value = serde_json::from_str(body).ok()?;
+        let kind = parsed
+            .get("error")
+            .and_then(|error| error.get("type"))
+            .and_then(Value::as_str)?;
+        let cleaned = kind
+            .chars()
+            .map(|character| {
+                if character.is_control() {
+                    '?'
+                } else {
+                    character
+                }
+            })
+            .take(64)
+            .collect::<String>();
+        Some(cleaned.replace(&self.api_key, "<redacted>"))
+    }
+
+    /// The internal send used by `chat` and by the unit tests, so no test calls
+    /// the trait's `chat` directly.
+    fn send(
+        &mut self,
+        model: &str,
+        messages: &[ConversationMessage],
+        tools: &[ToolSpec],
+        native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        self.response_metadata = None;
+        let use_native_tools = native_tools_enabled && !tools.is_empty();
+        let body = match build_messages_request(
+            model,
+            messages,
+            tools,
+            use_native_tools,
+            self.max_predict,
+        ) {
+            Ok(body) => body,
+            Err(error) => {
+                eval_events::emit(
+                    self.eval_path(),
+                    json!({
+                        "event": "provider_error",
+                        "provider": "anthropic",
+                        "model": model,
+                        "error_kind": "request_mapping",
+                        "message": self.redacted_snippet(&error.to_string()),
+                    }),
+                );
+                return Err(error);
+            }
+        };
+        eval_events::emit(
+            self.eval_path(),
+            json!({
+                "event": "provider_request",
+                "provider": "anthropic",
+                "model": model,
+                "tools": if use_native_tools { tools.len() } else { 0 },
+            }),
+        );
+        let url = format!("{}/v1/messages", self.base_url);
+        let call = HttpCall::new(&self.cancel)?;
+        for attempt in 0..=self.retries {
+            match call.run(async {
+                self.http
+                    .post(&url)
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .header("content-type", "application/json")
+                    .json(&body)
+                    .send()
+                    .await
+            })? {
+                Ok(response) if response.status().is_success() => {
+                    let text = call.run(response.text())??;
+                    match parse_response(&text) {
+                        Ok((reply, metadata)) => {
+                            self.response_metadata = Some(metadata);
+                            eval_events::emit(
+                                self.eval_path(),
+                                json!({
+                                    "event": "provider_response",
+                                    "provider": "anthropic",
+                                    "model": model,
+                                    "attempt": attempt + 1,
+                                    "tool_calls": reply.tool_calls.len(),
+                                }),
+                            );
+                            return Ok(reply);
+                        }
+                        Err(error) => {
+                            eval_events::emit(
+                                self.eval_path(),
+                                json!({
+                                    "event": "provider_parse_error",
+                                    "provider": "anthropic",
+                                    "model": model,
+                                    "error_kind": "provider_parse_error",
+                                    "message": self.redacted_snippet(&error.to_string()),
+                                }),
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(response)
+                    if attempt == self.retries
+                        || !is_retryable_status(response.status().as_u16()) =>
+                {
+                    let status = response.status();
+                    let response_body = call.run(response.text())?.unwrap_or_default();
+                    eval_events::emit(
+                        self.eval_path(),
+                        json!({
+                            "event": "provider_error",
+                            "provider": "anthropic",
+                            "model": model,
+                            "status": status.as_u16(),
+                            "error_kind": "http_status",
+                            "error_type": self.sanitized_error_type(&response_body),
+                            "attempt": attempt + 1,
+                            "retry_exhausted": attempt == self.retries,
+                            "retryable": is_retryable_status(status.as_u16()),
+                        }),
+                    );
+                    return Err(super::guidance::http_status_error(
+                        Provider::Anthropic,
+                        model,
+                        status,
+                    ));
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    eval_events::emit(
+                        self.eval_path(),
+                        json!({
+                            "event": "provider_retry",
+                            "provider": "anthropic",
+                            "model": model,
+                            "status": status.as_u16(),
+                            "error_kind": "http_status",
+                            "attempt": attempt + 1,
+                            "retryable": true,
+                        }),
+                    );
+                }
+                Err(error) if attempt == self.retries => {
+                    eval_events::emit(
+                        self.eval_path(),
+                        json!({
+                            "event": "provider_error",
+                            "provider": "anthropic",
+                            "model": model,
+                            "error_kind": "network",
+                            "attempt": attempt + 1,
+                            "retry_exhausted": true,
+                            "message": self.redacted_snippet(&error.to_string()),
+                        }),
+                    );
+                    return Err(super::guidance::connection_error(
+                        Provider::Anthropic,
+                        &self.base_url,
+                        error,
+                    ));
+                }
+                Err(error) => {
+                    eval_events::emit(
+                        self.eval_path(),
+                        json!({
+                            "event": "provider_retry",
+                            "provider": "anthropic",
+                            "model": model,
+                            "error_kind": "network",
+                            "attempt": attempt + 1,
+                            "message": self.redacted_snippet(&error.to_string()),
+                        }),
+                    );
+                }
+            }
+        }
+        unreachable!("retry loop always returns or bails")
+    }
+}
+
+impl ChatClient for AnthropicClient {
+    fn label(&self) -> &str {
+        "anthropic"
+    }
+
+    fn boxed_clone(&self) -> Box<dyn ChatClient> {
+        // A clone gets its own cancel token and no carried metadata; a metadata
+        // take on one clone must never consume the parent's.
+        let mut clone = self.clone();
+        clone.cancel = CancelToken::default();
+        clone.response_metadata = None;
+        Box::new(clone)
+    }
+
+    fn single_shot(&mut self) -> anyhow::Result<()> {
+        // One send, no redirect: the review's dedicated client, its retry budget
+        // zeroed, and no eval event of the review.
+        self.http = super::streaming::single_shot_http_client(self.timeout_secs)?;
+        self.retries = 0;
+        self.evals_suppressed = true;
+        Ok(())
+    }
+
+    fn supports_native_tools(&self, _model: &str) -> bool {
+        true
+    }
+
+    fn allows_xml_fallback(&self) -> bool {
+        false
+    }
+
+    fn set_cancel_token(&mut self, token: CancelToken) {
+        self.cancel = token;
+    }
+
+    fn take_response_metadata(&mut self) -> Option<ProviderResponseMetadata> {
+        self.response_metadata.take()
+    }
+
+    fn chat(
+        &mut self,
+        model: &str,
+        messages: &[ConversationMessage],
+        tools: &[ToolSpec],
+        native_tools_enabled: bool,
+    ) -> anyhow::Result<AssistantReply> {
+        self.send(model, messages, tools, native_tools_enabled)
+    }
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+struct AssembledMessage {
+    role: &'static str,
+    blocks: Vec<Value>,
+}
+
+/// Builds a Messages API request body. With `use_native_tools` false the request
+/// carries no `tools` and no `tool_use` / `tool_result` block: tool calls and
+/// tool results become plain text, because the API rejects those blocks without
+/// a `tools` declaration.
+pub(crate) fn build_messages_request(
+    model: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolSpec],
+    use_native_tools: bool,
+    max_predict: usize,
+) -> anyhow::Result<Value> {
+    let system_text = messages
+        .iter()
+        .filter(|message| matches!(message.role.as_str(), "system" | "developer"))
+        .map(|message| message.content.as_str())
+        .filter(|content| !content.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut assembled: Vec<AssembledMessage> = Vec::new();
+    // The `tool_use` ids emitted by the immediately preceding assistant message.
+    // A `tool` message matches only against these, and any other message clears
+    // them.
+    let mut pending_tool_ids: Vec<String> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        match message.role.as_str() {
+            "system" | "developer" => {}
+            "assistant" => {
+                let mut blocks = Vec::new();
+                if !message.content.is_empty() {
+                    blocks.push(json!({"type": "text", "text": message.content}));
+                }
+                let mut emitted_tool_ids = Vec::new();
+                if use_native_tools && !message.tool_calls.is_empty() {
+                    let answered = answered_tool_ids(messages, index);
+                    for call in &message.tool_calls {
+                        if answered.iter().any(|id| id == &call.id) {
+                            blocks.push(json!({
+                                "type": "tool_use",
+                                "id": call.id,
+                                "name": call.name,
+                                "input": tool_use_input(&call.arguments),
+                            }));
+                            emitted_tool_ids.push(call.id.clone());
+                        } else {
+                            // An interrupted history leaves a `tool_use` with no
+                            // matching `tool_result`; the API rejects that, so a
+                            // plain text note replaces it.
+                            blocks.push(text_block(format!(
+                                "tool call ({}):\n{}",
+                                call.name, call.arguments
+                            )));
+                        }
+                    }
+                } else if !use_native_tools {
+                    for call in &message.tool_calls {
+                        blocks.push(text_block(format!(
+                            "tool call ({}):\n{}",
+                            call.name, call.arguments
+                        )));
+                    }
+                }
+                pending_tool_ids = emitted_tool_ids;
+                append_blocks(&mut assembled, "assistant", blocks);
+            }
+            "tool" => {
+                let matched = use_native_tools
+                    && message
+                        .tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| pending_tool_ids.iter().any(|pending| pending == id));
+                let block = if matched {
+                    json!({
+                        "type": "tool_result",
+                        "tool_use_id": message.tool_call_id,
+                        "content": message.content,
+                    })
+                } else {
+                    let name = message.name.as_deref().unwrap_or("tool");
+                    text_block(format!("tool result ({name}):\n{}", message.content))
+                };
+                append_blocks(&mut assembled, "user", vec![block]);
+            }
+            _ => {
+                if !message.content.is_empty() {
+                    append_blocks(&mut assembled, "user", vec![text_block(&message.content)]);
+                }
+                pending_tool_ids.clear();
+            }
+        }
+    }
+    if assembled.is_empty() {
+        bail!("Anthropic request has no messages to send");
+    }
+    if assembled[0].role == "assistant" {
+        assembled.insert(
+            0,
+            AssembledMessage {
+                role: "user",
+                blocks: vec![text_block("(continuing)")],
+            },
+        );
+    }
+    let messages = assembled
+        .into_iter()
+        .map(|message| json!({"role": message.role, "content": message.blocks}))
+        .collect::<Vec<_>>();
+    let mut body = json!({
+        "model": model,
+        "max_tokens": max_predict,
+        "messages": messages,
+    });
+    if !system_text.is_empty() {
+        body["system"] = Value::String(system_text);
+    }
+    if use_native_tools {
+        body["tools"] = Value::Array(
+            tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": tool.function.name,
+                        "description": tool.function.description,
+                        "input_schema": sanitize_schema(&tool.function.parameters),
+                    })
+                })
+                .collect(),
+        );
+    }
+    Ok(body)
+}
+
+fn text_block(text: impl Into<String>) -> Value {
+    json!({"type": "text", "text": text.into()})
+}
+
+fn append_blocks(
+    assembled: &mut Vec<AssembledMessage>,
+    role: &'static str,
+    mut blocks: Vec<Value>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    if role == "user" {
+        // A combined user turn lists its tool_result blocks before its text
+        // blocks; the order inside each group is kept.
+        blocks.sort_by_key(|block| !is_tool_result(block));
+    }
+    match assembled.last_mut() {
+        Some(last) if last.role == role => {
+            last.blocks.extend(blocks);
+            if role == "user" {
+                last.blocks.sort_by_key(|block| !is_tool_result(block));
+            }
+        }
+        _ => assembled.push(AssembledMessage { role, blocks }),
+    }
+}
+
+fn is_tool_result(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("tool_result")
+}
+
+/// The `tool_use` ids answered by the consecutive `tool` messages right after
+/// `index`.
+fn answered_tool_ids(messages: &[ConversationMessage], index: usize) -> Vec<String> {
+    messages
+        .iter()
+        .skip(index + 1)
+        .take_while(|message| message.role == "tool")
+        .filter_map(|message| message.tool_call_id.clone())
+        .collect()
+}
+
+/// A `ToolCall.arguments` value as a `tool_use.input` object.
+fn tool_use_input(arguments: &Value) -> Value {
+    match arguments {
+        Value::Object(_) => arguments.clone(),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(decoded @ Value::Object(_)) => decoded,
+            _ => json!({"arguments": arguments}),
+        },
+        _ => json!({"arguments": arguments}),
+    }
+}
+
+fn parse_response(body: &str) -> anyhow::Result<(AssistantReply, ProviderResponseMetadata)> {
+    let value: Value = serde_json::from_str(body)?;
+    if value.get("error").is_some() {
+        bail!("Anthropic response contained an error object");
+    }
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(blocks) = value.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        content.push_str(text);
+                    }
+                }
+                Some("tool_use") => {
+                    let name = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow::anyhow!("Anthropic tool_use missing name"))?;
+                    let id = block
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+                    let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                    let arguments = recover_tool_arguments(name, input).arguments;
+                    tool_calls.push(ToolCall {
+                        id,
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    let usage = value.get("usage");
+    let input_tokens = usage
+        .and_then(|usage| usage.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let output_tokens = usage
+        .and_then(|usage| usage.get("output_tokens"))
+        .and_then(Value::as_u64);
+    // Cache tokens are provider metadata only. `prompt_tokens` stays the plain
+    // `input_tokens`, never a cache-inflated count.
+    let cached_input_tokens = usage
+        .and_then(|usage| usage.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64);
+    let total_tokens = match (input_tokens, output_tokens) {
+        (Some(input), Some(output)) => input.checked_add(output),
+        _ => None,
+    };
+    let metadata = ProviderResponseMetadata {
+        response_id: value.get("id").and_then(Value::as_str).map(str::to_string),
+        model_id: value
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        cached_input_tokens,
+        total_tokens,
+        finish_reason: value
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        ..Default::default()
+    };
+    let reply = AssistantReply {
+        content,
+        tool_calls,
+        prompt_tokens: input_tokens,
+        completion_tokens: output_tokens,
+    };
+    Ok((reply, metadata))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+    use crate::tools::registry::ToolRegistry;
+
+    /// Serve one request with a fixed status and body, and return the raw request
+    /// the client sent.
+    fn serve_once(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut data = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).expect("request");
+                if read == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..read]);
+                let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("response");
+            stream.flush().expect("flush");
+            String::from_utf8_lossy(&data).to_string()
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[test]
+    fn text_reply_sends_the_pinned_protocol_and_max_tokens() {
+        let (base_url, server) = serve_once(
+            "200 OK",
+            r#"{"id":"msg_1","model":"claude-test","stop_reason":"end_turn","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":5,"output_tokens":2}}"#,
+        );
+        let mut client = AnthropicClient::for_test(base_url);
+        let reply = client
+            .send(
+                "claude-test",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+            )
+            .unwrap();
+        let request = server.join().unwrap();
+
+        assert_eq!(reply.content, "hello");
+        assert_eq!(reply.prompt_tokens, Some(5));
+        assert_eq!(reply.completion_tokens, Some(2));
+        let metadata = client.take_response_metadata().expect("metadata");
+        assert_eq!(metadata.response_id.as_deref(), Some("msg_1"));
+        assert_eq!(metadata.model_id.as_deref(), Some("claude-test"));
+        assert_eq!(metadata.finish_reason.as_deref(), Some("end_turn"));
+        assert_eq!(metadata.total_tokens, Some(7));
+
+        assert!(request.starts_with("POST /v1/messages "), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("x-api-key: sk-ant-test-not-a-key"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("anthropic-version: 2023-06-01"),
+            "{request}"
+        );
+        assert!(request.contains("\"max_tokens\":64"), "{request}");
+        assert!(request.contains("\"model\":\"claude-test\""), "{request}");
+    }
+
+    #[test]
+    fn tool_use_reply_becomes_a_tool_call() {
+        let (base_url, server) = serve_once(
+            "200 OK",
+            r#"{"id":"msg_2","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"path":"README.md"}}],"usage":{"input_tokens":3,"output_tokens":4}}"#,
+        );
+        let mut client = AnthropicClient::for_test(base_url);
+        let reply = client
+            .send(
+                "claude-test",
+                &[ConversationMessage::user("read")],
+                ToolRegistry::default().specs(),
+                true,
+            )
+            .unwrap();
+        let request = server.join().unwrap();
+
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].id, "toolu_1");
+        assert_eq!(reply.tool_calls[0].name, "Read");
+        assert_eq!(reply.tool_calls[0].arguments["path"], "README.md");
+        assert!(request.contains("\"tools\":"), "{request}");
+    }
+
+    #[test]
+    fn native_history_maps_tool_use_and_tool_result() {
+        let registry = ToolRegistry::default();
+        let tools = registry.specs();
+        let body = build_messages_request(
+            "claude-test",
+            &[
+                ConversationMessage::system("rules"),
+                ConversationMessage::user("inspect"),
+                ConversationMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "toolu_1".to_string(),
+                        name: "Read".to_string(),
+                        arguments: json!({"path": "README.md"}),
+                    }],
+                ),
+                ConversationMessage::tool_result(
+                    "Read".to_string(),
+                    Some("toolu_1".to_string()),
+                    "contents",
+                ),
+            ],
+            tools,
+            true,
+            128,
+        )
+        .unwrap();
+
+        assert_eq!(body["system"], "rules");
+        assert_eq!(body["messages"][1]["role"], "assistant");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(
+            body["messages"][1]["content"][0]["input"]["path"],
+            "README.md"
+        );
+        assert_eq!(body["messages"][2]["role"], "user");
+        assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "toolu_1");
+    }
+
+    #[test]
+    fn an_interrupted_tool_use_falls_back_to_text() {
+        let registry = ToolRegistry::default();
+        let tools = registry.specs();
+        let body = build_messages_request(
+            "claude-test",
+            &[
+                ConversationMessage::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "toolu_1".to_string(),
+                        name: "Read".to_string(),
+                        arguments: json!({"path": "README.md"}),
+                    }],
+                ),
+                ConversationMessage::user("continue"),
+            ],
+            tools,
+            true,
+            128,
+        )
+        .unwrap();
+
+        // The leading assistant gets a `(continuing)` user message, and the
+        // unanswered tool_use is plain text rather than a rejected block.
+        assert_eq!(body["messages"][0]["content"][0]["text"], "(continuing)");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "text");
+        assert!(
+            body["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("tool call (Read):")
+        );
+    }
+
+    #[test]
+    fn text_protocol_flattens_tools_and_tool_results() {
+        let registry = ToolRegistry::default();
+        let tools = registry.specs();
+        let body = build_messages_request(
+            "claude-test",
+            &[
+                ConversationMessage::user("inspect"),
+                ConversationMessage::assistant(
+                    "reading",
+                    vec![ToolCall {
+                        id: "toolu_1".to_string(),
+                        name: "Read".to_string(),
+                        arguments: json!({"path": "README.md"}),
+                    }],
+                ),
+                ConversationMessage::tool_result(
+                    "Read".to_string(),
+                    Some("toolu_1".to_string()),
+                    "contents",
+                ),
+            ],
+            tools,
+            false,
+            128,
+        )
+        .unwrap();
+
+        assert!(body.get("tools").is_none());
+        let assistant = &body["messages"][1]["content"];
+        assert_eq!(assistant[0]["type"], "text");
+        assert_eq!(assistant[1]["type"], "text");
+        assert!(
+            assistant[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("tool call (Read):")
+        );
+        let tool_result = &body["messages"][2]["content"][0];
+        assert_eq!(tool_result["type"], "text");
+        assert!(
+            tool_result["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("tool result (Read):")
+        );
+    }
+
+    #[test]
+    fn consecutive_same_role_messages_merge_and_empty_ones_drop() {
+        let body = build_messages_request(
+            "claude-test",
+            &[
+                ConversationMessage::system("rules"),
+                ConversationMessage::system(""),
+                ConversationMessage::assistant("", Vec::new()),
+                ConversationMessage::user("one"),
+                ConversationMessage::user("two"),
+            ],
+            &[],
+            false,
+            64,
+        )
+        .unwrap();
+
+        assert_eq!(body["system"], "rules");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][0]["content"][0]["text"], "one");
+        assert_eq!(body["messages"][0]["content"][1]["text"], "two");
+    }
+
+    #[test]
+    fn empty_history_is_refused_before_sending() {
+        let error = build_messages_request("claude-test", &[], &[], false, 64)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no messages to send"), "{error}");
+    }
+
+    #[test]
+    fn http_error_guidance_never_leaks_the_key() {
+        let (base_url, server) = serve_once(
+            "401 Unauthorized",
+            r#"{"error":{"type":"authentication_error","message":"bad key sk-ant-test-not-a-key"}}"#,
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let events = directory.path().join("events.jsonl");
+        let mut client = AnthropicClient::for_test(base_url);
+        client.eval_events_path = Some(events.clone());
+        let error = client
+            .send(
+                "claude-test",
+                &[ConversationMessage::user("hi")],
+                &[],
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        server.join().unwrap();
+        let recorded = std::fs::read_to_string(&events).unwrap_or_default();
+        let outputs = format!("{error}\n{recorded}\n{client:?}");
+
+        assert!(
+            error.contains("Anthropic request failed: HTTP 401 Unauthorized"),
+            "{error}"
+        );
+        assert!(error.contains("ANTHROPIC_API_KEY"), "{error}");
+        assert!(!outputs.contains("sk-ant-test-not-a-key"), "{outputs}");
+        assert!(outputs.contains("<redacted>"), "{outputs}");
+    }
+
+    #[test]
+    fn combined_user_blocks_put_tool_results_first() {
+        let mut assembled = Vec::new();
+        append_blocks(&mut assembled, "user", vec![text_block("note")]);
+        append_blocks(
+            &mut assembled,
+            "user",
+            vec![json!({"type": "tool_result", "tool_use_id": "t", "content": "ok"})],
+        );
+
+        assert_eq!(assembled.len(), 1);
+        assert_eq!(assembled[0].blocks[0]["type"], "tool_result");
+        assert_eq!(assembled[0].blocks[1]["type"], "text");
+    }
+
+    #[test]
+    fn tool_call_arguments_are_an_object_on_the_wire() {
+        let string_input = tool_use_input(&json!("{\"path\":\"a\"}"));
+        assert_eq!(string_input["path"], "a");
+        let scalar_input = tool_use_input(&json!(7));
+        assert_eq!(scalar_input["arguments"], 7);
+        let object_input = tool_use_input(&json!({"path": "a"}));
+        assert_eq!(object_input["path"], "a");
+    }
+}

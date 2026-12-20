@@ -410,6 +410,7 @@ impl LocalKind {
 enum RemoteKind {
     OpenAi,
     Gemini,
+    Anthropic,
 }
 
 impl RemoteKind {
@@ -417,13 +418,16 @@ impl RemoteKind {
         match self {
             Self::OpenAi => "OPENAI_API_KEY",
             Self::Gemini => "GEMINI_API_KEY",
+            Self::Anthropic => "ANTHROPIC_API_KEY",
         }
     }
 
-    fn default_model(self) -> &'static str {
+    /// Anthropic has no built-in default model, so the wizard asks for one.
+    fn default_model(self) -> Option<&'static str> {
         match self {
-            Self::OpenAi => "gpt-5.6-terra",
-            Self::Gemini => "gemini-3.5-flash",
+            Self::OpenAi => Some("gpt-5.6-terra"),
+            Self::Gemini => Some("gemini-3.5-flash"),
+            Self::Anthropic => None,
         }
     }
 
@@ -431,6 +435,7 @@ impl RemoteKind {
         match self {
             Self::OpenAi => write_config::PresetProvider::OpenAi,
             Self::Gemini => write_config::PresetProvider::Gemini,
+            Self::Anthropic => write_config::PresetProvider::Anthropic,
         }
     }
 }
@@ -472,6 +477,7 @@ fn build_choices(detection: &detect::Detection, offline: bool) -> Vec<Choice> {
     if !offline {
         choices.push(Choice::Remote(RemoteKind::OpenAi));
         choices.push(Choice::Remote(RemoteKind::Gemini));
+        choices.push(Choice::Remote(RemoteKind::Anthropic));
     }
     choices
 }
@@ -493,6 +499,7 @@ fn describe_choice(choice: &Choice) -> String {
         Choice::Remote(remote) => match remote {
             RemoteKind::OpenAi => "OpenAI (remote)".to_string(),
             RemoteKind::Gemini => "Gemini (remote)".to_string(),
+            RemoteKind::Anthropic => "Anthropic (remote)".to_string(),
         },
     }
 }
@@ -501,7 +508,7 @@ fn print_shortest_guidance(terminal: &mut dyn Terminal, offline: bool) {
     terminal.print_line("- Install Ollama and pull a model, then run `commandagent --init` again.");
     if !offline {
         terminal.print_line(
-            "- Configure an API key for OpenAI or Gemini in ~/.commandagent/credentials.env or your shell environment.",
+            "- Configure an API key for OpenAI, Gemini, or Anthropic in ~/.commandagent/credentials.env or your shell environment.",
         );
     }
     terminal.print_line("- Try the offline demo: `commandagent --ux-demo`");
@@ -565,7 +572,7 @@ fn remote_model_valid(remote: RemoteKind, model: &str) -> bool {
     }
     match remote {
         RemoteKind::OpenAi => crate::openai_model::validate_strict_id(model, "executor").is_ok(),
-        RemoteKind::Gemini => true,
+        RemoteKind::Gemini | RemoteKind::Anthropic => true,
     }
 }
 
@@ -575,12 +582,24 @@ fn prompt_remote_model(
 ) -> Result<Option<String>, WizardExit> {
     let default = remote.default_model();
     loop {
-        let line = match terminal.read_line(&format!("Model [{default}]: ")) {
+        let prompt = match default {
+            Some(default) => format!("Model [{default}]: "),
+            None => "Model: ".to_string(),
+        };
+        let line = match terminal.read_line(&prompt) {
             LineOutcome::Line(line) => line,
             LineOutcome::Eof => return Ok(None),
         };
         let text = std::str::from_utf8(&line).unwrap_or("").trim();
-        let candidate = if text.is_empty() { default } else { text };
+        let candidate = match default {
+            Some(default) if text.is_empty() => default,
+            // An Anthropic model has no default, so an empty answer is asked again.
+            None if text.is_empty() => {
+                terminal.print_line("Enter a model ID.");
+                continue;
+            }
+            _ => text,
+        };
         if remote_model_valid(remote, candidate) {
             return Ok(Some(candidate.to_string()));
         }
@@ -861,7 +880,7 @@ fn run_wizard(
             .print_line("CommandKev is reachable on loopback (informational only; not enabled).");
     }
     if !ctx.offline {
-        for name in ["OPENAI_API_KEY", "GEMINI_API_KEY"] {
+        for name in ["OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"] {
             let state = if key_is_configured(ctx, name) {
                 "configured"
             } else {

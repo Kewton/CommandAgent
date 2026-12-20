@@ -19,7 +19,7 @@ registry; see the Gate 3/4 dedicated commands section below.
 | `/confirm` | `/confirm <hash>` | Persist the reviewed Gate 1 card and immediately execute its request. A matching `sha256:` prefix needs at least eight hexadecimal digits unless strict confirmation is enabled. |
 | `/status` | `/status` | Show current execution first, followed by effective session configuration and readiness. |
 | `/model` | `/model <id>` | Set the executor model used by new Gate 1 cards in this REPL session. An OpenAI model ID is validated with the same policy as startup. |
-| `/provider` | `/provider <name>` | Set the executor provider used by new Gate 1 cards in this REPL session. Accepts only `ollama`, `lm-studio`, `openai`, and `gemini`; the generic `openai-compatible` provider is not selectable here. |
+| `/provider` | `/provider <name>` | Set the executor provider used by new Gate 1 cards in this REPL session. Accepts only `ollama`, `lm-studio`, `openai`, `gemini`, and `anthropic`; the generic `openai-compatible` provider is not selectable here. |
 | `/profile` | `/profile <name>` | Set the explicit profile used by new Gate 1 cards in this REPL session. |
 | `/clear` | `/clear` | Clear the terminal screen without discarding the most recent result. |
 | `/last` | `/last` | Render the most recent REPL result again. |
@@ -60,8 +60,8 @@ The full hash is always accepted. By default, a canonical `sha256:` prefix of
 latest pending Gate 1 card. `COMMANDAGENT_STRICT_CONFIRM=1` restores full-hash
 matching. The full frozen hash, never the prefix, is persisted and emitted.
 
-`/provider` switches only among the four built-in providers (`ollama`,
-`lm-studio`, `openai`, and `gemini`). The generic `openai-compatible` provider
+`/provider` switches only among the five built-in providers (`ollama`,
+`lm-studio`, `openai`, `gemini`, and `anthropic`). The generic `openai-compatible` provider
 —including its base URL and key variable—is configured before startup with the
 `--provider`, `--base-url`, and `--api-key-env` flags or a preset. To change it,
 adjust the configuration and restart CommandAgent rather than using `/provider`.

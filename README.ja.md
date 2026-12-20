@@ -12,7 +12,7 @@
 
 CommandAgent は信頼できるローカルワークスペース内で動作し、モデル
 プロバイダーとして Ollama、LM Studio、汎用の OpenAI 互換サーバー（OpenRouter の
-routing を含む）、Gemini、OpenAI を利用しながら、実装を検証に結び付けます。1つのプロンプトから始めることも、再利用できる YAML プランを
+routing を含む）、Gemini、OpenAI、Anthropic を利用しながら、実装を検証に結び付けます。1つのプロンプトから始めることも、再利用できる YAML プランを
 生成することも、UltraPlan で大きなゴールをフェーズに分割して途中の失敗を
 修復することもできます。
 
@@ -74,8 +74,8 @@ evidence を読みます。能力マップ／band と repository run 一覧は�
 - **タスクプロファイル** — `generic`、`nextjs`、`python-cli`、`data` の
   ガイダンスと検証契約を利用できます。
 - **マルチプロバイダー** — Ollama または LM Studio でローカル実行するか、Gemini・
-  OpenAI、または汎用の `openai-compatible` サーバー（OpenRouter の routing を含む）
-  に接続できます。
+  OpenAI・Anthropic、または汎用の `openai-compatible` サーバー（OpenRouter の routing
+  を含む）に接続できます。
 - **検証と修復** — 申告された結果を確認してエビデンスを収集し、失敗を有界な
   修復ループへ戻します。
 - **対話型 TUI** — 固定ステータスフッター、アクティビティスピナー、ストリーミング
@@ -165,7 +165,7 @@ CLI は次の順路で進めてください。各レイヤから次のレイヤ�
 | Ollama（任意） | ローカルモデルの実行 |
 | LM Studio（任意） | OpenAI 互換 API によるローカルモデルの実行 |
 | 汎用 OpenAI 互換サーバー（任意） | ローカルまたはゲートウェイの OpenAI 互換 API による実行（OpenRouter の routing を含む） |
-| `GEMINI_API_KEY` または `OPENAI_API_KEY`（任意） | Gemini または OpenAI の実行 |
+| `GEMINI_API_KEY`、`OPENAI_API_KEY`、または `ANTHROPIC_API_KEY`（任意） | Gemini、OpenAI、または Anthropic の実行 |
 | Node.js と npm（任意） | インタラクションプローブの導入と実行 |
 | Python 3（任意） | 評価ツールと Python 向けチェック |
 
@@ -229,7 +229,7 @@ commandagent --help
 config を上書きせず、非公開の拡張雛形と[業務 preset](docs/guide/ja/configuration.md#preset)
 の例を作成します。
 
-OpenAI、Gemini、LM Studio のサーバー認証、`openai-compatible` の認証情報は、
+OpenAI、Gemini、Anthropic、LM Studio のサーバー認証、`openai-compatible` の認証情報は、
 プロセス環境、続いてオプトインのユーザー共通 store `~/.commandagent/credentials.env`
 （ディレクトリ `700`、ファイル `600`、本人所有の通常ファイル、symlink 不可）の順に
 解決します。Gemini は当面アクティブなワークスペース直下の `.env` へもフォールバックしますが、
@@ -283,6 +283,10 @@ commandagent --provider gemini --model "<gemini-model>" \
 
 export OPENAI_API_KEY="<your-api-key>"
 commandagent --provider openai --model "<openai-model>" \
+  --prompt "Review the current diff."
+
+export ANTHROPIC_API_KEY="<your-api-key>"
+commandagent --provider anthropic --model "<claude-model>" \
   --prompt "Review the current diff."
 ```
 

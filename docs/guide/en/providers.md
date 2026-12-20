@@ -36,6 +36,7 @@ adoption when any of those inputs changes.
 | Generic OpenAI-compatible | `openai-compatible` | none by default; the process variable named by `--api-key-env` when authentication is enabled | server or gateway documentation | explicit `--base-url`; an optional trailing `/v1` is normalized | `--provider openai-compatible --base-url <url> --model <model-id>` |
 | OpenAI | `openai` | `OPENAI_API_KEY` | [Create an OpenAI API key](https://platform.openai.com/api-keys) | fixed `https://api.openai.com`; explicit `--api chat-completions` (default) or `--api responses` | user credentials store or process environment |
 | Gemini | `gemini` | `GEMINI_API_KEY` | [Create a Gemini API key in Google AI Studio](https://aistudio.google.com/app/apikey) | fixed Google Generative Language endpoints | user credentials store, process environment, or deprecated workspace `.env` |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | [Messages API documentation](https://docs.anthropic.com/en/api/messages) | fixed `https://api.anthropic.com`; `/v1/messages` with `anthropic-version: 2023-06-01` | user credentials store or process environment |
 
 CommandAgent does not accept `GOOGLE_API_KEY` as a substitute for
 `GEMINI_API_KEY`, even though some Google client libraries do. When planner and
@@ -44,8 +45,8 @@ explicit planner model.
 
 ## Configure credentials
 
-`OPENAI_API_KEY`, `GEMINI_API_KEY`, `LM_STUDIO_API_TOKEN`, and the variable named
-by `--api-key-env` or preset `api_key_env` resolve in this order: the process
+`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `LM_STUDIO_API_TOKEN`, and
+the variable named by `--api-key-env` or preset `api_key_env` resolve in this order: the process
 environment, then the user-wide credentials store at
 `~/.commandagent/credentials.env`, then (for Gemini only, temporarily) the
 workspace `.env` fallback. A process environment value always overrides the
@@ -164,6 +165,37 @@ retain the provider's reasoning output items and replay them with subsequent
 function outputs in the same run. Response IDs, service tier, cached input
 tokens, and reasoning-token counts are recorded in provider turn events.
 
+## Anthropic (Claude)
+
+The built-in `anthropic` provider calls the Messages API at the fixed
+`https://api.anthropic.com/v1/messages`. Every request sends the pinned
+`anthropic-version: 2023-06-01` header and the API-required `max_tokens`, taken
+from `num_predict` (default `8192`). The base URL cannot be changed by an
+environment variable or a flag, so a run cannot be redirected to another host.
+
+Native tool use maps assistant calls to `tool_use` blocks and tool results to
+`tool_result` blocks. `--tool-protocol text` sends no `tools` field and flattens
+both to plain text, because the Messages API rejects those blocks without a
+`tools` declaration. An interrupted history whose `tool_use` has no following
+`tool_result` is also flattened. System and developer messages are joined into
+the top-level `system` prompt.
+
+Anthropic has no built-in default model: when a role resolves to Anthropic
+without an explicit model, startup is refused before any request. Pass
+`--model <claude-model>`, or set `model` in the preset, for every Anthropic
+role. The provider does not combine with `--api responses`; use the default
+Chat Completions surface for OpenAI roles instead. `--think` keeps its existing
+Ollama-only check. Streaming is not implemented, so a turn uses the single
+non-streaming response.
+
+`ANTHROPIC_API_KEY` is read from the process environment and then
+`~/.commandagent/credentials.env`; the deprecated workspace `.env` fallback is
+not used for Anthropic. `commandagent --doctor` reports whether the key is
+present and where it came from, and probes `GET /v1/models` with the key and the
+pinned version; with `--offline` it reports the probe as not attempted instead
+of sending it. The key is never printed in doctor JSON, error hints, Gate 1
+cards, or Acceptance Sheets.
+
 ## LM Studio server and models
 
 Start the server from LM Studio's Developer tab or with `lms`, then select an
@@ -232,7 +264,7 @@ LM Studio uses this same transport with its existing `lm-studio`,
 backward compatible and are not automatically rewritten to the generic form.
 
 The interactive `/provider` command accepts only `ollama`, `lm-studio`,
-`openai`, and `gemini`, so it cannot select this generic provider. Configure it
+`openai`, `gemini`, and `anthropic`, so it cannot select this generic provider. Configure it
 for a role with `--provider`, `--base-url`, and `--api-key-env`, or a preset,
 and restart CommandAgent to change it. Whenever the executor, planner, or
 classifier resolves to `openai-compatible`, its base URL is required.

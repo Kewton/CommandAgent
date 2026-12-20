@@ -15,8 +15,12 @@ const WITHHELD_TEXT: &str =
 
 /// Built-in provider keys the run registers as credentials. Mirrors the shared
 /// config sources so the GUI protects the same values a run would.
-const BUILT_IN_PROVIDER_KEYS: [&str; 3] =
-    ["OPENAI_API_KEY", "GEMINI_API_KEY", "LM_STUDIO_API_TOKEN"];
+const BUILT_IN_PROVIDER_KEYS: [&str; 4] = [
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "LM_STUDIO_API_TOKEN",
+    "ANTHROPIC_API_KEY",
+];
 
 /// Project a confirmation identity for display.
 ///

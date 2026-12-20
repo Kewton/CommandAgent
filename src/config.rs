@@ -20,6 +20,7 @@ mod env_deferral;
 mod num_predict;
 pub mod openrouter_routing;
 mod preset_keys;
+pub(crate) mod provider_compat;
 mod resolution;
 pub(crate) mod save_check;
 mod secret_sources;
@@ -51,6 +52,7 @@ pub enum Provider {
     LmStudio,
     Openai,
     Gemini,
+    Anthropic,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,6 +107,7 @@ impl Provider {
             Self::LmStudio => "lm-studio",
             Self::Openai => "openai",
             Self::Gemini => "gemini",
+            Self::Anthropic => "anthropic",
         }
     }
 
@@ -114,6 +117,7 @@ impl Provider {
             Self::LmStudio => "LM Studio",
             Self::Openai => "OpenAI",
             Self::Gemini => "Gemini",
+            Self::Anthropic => "Anthropic",
         }
     }
 
@@ -223,6 +227,7 @@ impl From<ProviderArg> for Provider {
             ProviderArg::LmStudio => Self::LmStudio,
             ProviderArg::Openai => Self::Openai,
             ProviderArg::Gemini => Self::Gemini,
+            ProviderArg::Anthropic => Self::Anthropic,
         }
     }
 }
@@ -1448,9 +1453,10 @@ fn parse_provider_value(
         "lm-studio" => Ok(ProviderSelection::BuiltIn(Provider::LmStudio)),
         "openai" => Ok(ProviderSelection::BuiltIn(Provider::Openai)),
         "gemini" => Ok(ProviderSelection::BuiltIn(Provider::Gemini)),
+        "anthropic" => Ok(ProviderSelection::BuiltIn(Provider::Anthropic)),
         "openai-compatible" => Ok(ProviderSelection::OpenAiCompatible),
         _ => bail!(
-            "{}:{} {key} expects provider ollama|lm-studio|openai|openai-compatible|gemini",
+            "{}:{} {key} expects provider ollama|lm-studio|openai|openai-compatible|gemini|anthropic",
             path.display(),
             line_no
         ),

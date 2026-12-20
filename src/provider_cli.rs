@@ -175,7 +175,14 @@ mod tests {
                 rendered.contains("invalid value 'not-a-provider'"),
                 "{rendered}"
             );
-            for candidate in ["ollama", "lm-studio", "openai", "gemini", OPENAI_COMPATIBLE] {
+            for candidate in [
+                "ollama",
+                "lm-studio",
+                "openai",
+                "gemini",
+                "anthropic",
+                OPENAI_COMPATIBLE,
+            ] {
                 assert!(
                     rendered.contains(candidate),
                     "missing {candidate}: {rendered}"

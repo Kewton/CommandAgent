@@ -220,7 +220,9 @@ async fn discover_models(state: &AppState, provider: Provider) -> anyhow::Result
     let mut request = match provider {
         Provider::Ollama => client.get(format!("{}/api/tags", state.ollama_host)),
         Provider::LmStudio => client.get(format!("{}/v1/models", state.lm_studio_host)),
-        Provider::Openai | Provider::Gemini => anyhow::bail!("provider is not local"),
+        Provider::Openai | Provider::Gemini | Provider::Anthropic => {
+            anyhow::bail!("provider is not local")
+        }
     };
     if provider == Provider::LmStudio
         && let Some(token) = commandagent::startup_credentials::var_os("LM_STUDIO_API_TOKEN")
@@ -239,13 +241,15 @@ async fn discover_models(state: &AppState, provider: Provider) -> anyhow::Result
     let entries = match provider {
         Provider::Ollama => body.get("models").and_then(Value::as_array),
         Provider::LmStudio => body.get("data").and_then(Value::as_array),
-        Provider::Openai | Provider::Gemini => None,
+        Provider::Openai | Provider::Gemini | Provider::Anthropic => None,
     }
     .ok_or_else(|| anyhow::anyhow!("model list is missing"))?;
     let key = match provider {
         Provider::Ollama => "name",
         Provider::LmStudio => "id",
-        Provider::Openai | Provider::Gemini => unreachable!("local provider checked above"),
+        Provider::Openai | Provider::Gemini | Provider::Anthropic => {
+            unreachable!("local provider checked above")
+        }
     };
     Ok(entries
         .iter()
@@ -272,6 +276,7 @@ const fn host_option_name(provider: Provider) -> &'static str {
         Provider::LmStudio => "lm-studio",
         Provider::Openai => "openai",
         Provider::Gemini => "gemini",
+        Provider::Anthropic => "anthropic",
     }
 }
 
@@ -330,6 +335,9 @@ const fn provider_model_hint(provider: Provider) -> &'static str {
         }
         Provider::Gemini => {
             "サーバーの API キーで利用できる Gemini モデルの正確な ID を入力してください。"
+        }
+        Provider::Anthropic => {
+            "サーバーの API キーで利用できる Anthropic モデルの正確な ID を入力してください。"
         }
     }
 }

@@ -50,7 +50,7 @@ public set.
 | `--pack-pin` | `<DIR>` | none | Create `pack.sha256` after green conformance, keep an identical pin unchanged, and reject a stale pin. | [Conflicts](#conflicts-and-combinations) |
 | `--context-budget` | `<CONTEXT_BUDGET>` integer | `65536` | Set the approximate conversation compaction budget. | [Resolved defaults](#important-resolved-defaults) |
 | `--model` | `<MODEL>` | `qwen3.6:27b-coding-nvfp4` | Set the executor model ID. | [Providers](providers.md) |
-| `--provider` | `<PROVIDER>`: `ollama`, `lm-studio`, `openai`, `gemini`, or `openai-compatible` | `ollama` | Select the executor provider. | [Providers](providers.md) |
+| `--provider` | `<PROVIDER>`: `ollama`, `lm-studio`, `openai`, `gemini`, `anthropic`, or `openai-compatible` | `ollama` | Select the executor provider. | [Providers](providers.md) |
 | `--base-url` | `<URL>` | none | Set the base URL for the generic OpenAI-compatible provider; an optional trailing `/v1` is normalized. | [OpenAI-compatible servers](providers.md#generic-openai-compatible-servers) |
 | `--api-key-env` | `<NAME>` | none | Read an optional OpenAI-compatible bearer token from this process-environment variable. | [OpenAI-compatible servers](providers.md#generic-openai-compatible-servers) |
 | `--api` | `<chat-completions\|responses>` | `chat-completions` | Explicitly select the OpenAI-compatible API surface; model names never select it implicitly. | [Presets](configuration.md#presets) |
@@ -62,7 +62,7 @@ public set.
 | `--workflow` | `<PATH>` | none | Run a declarative workflow-circle definition. Mutually exclusive with `--intent`. | [Examples](#examples) |
 | `--origin` | `<PATH>` | none | Supply the existing failed origin run workspace for `--workflow`. | [Examples](#examples) |
 | `--planner-model` | `<PLANNER_MODEL>` | executor model when providers match | Set the planner model ID. Required when planner and executor providers differ. | [Provider roles](providers.md#provider-matrix) |
-| `--planner-provider` | `<PLANNER_PROVIDER>`: `ollama`, `lm-studio`, `openai`, `gemini`, or `openai-compatible` | executor provider | Select the planner provider. | [Provider roles](providers.md#provider-matrix) |
+| `--planner-provider` | `<PLANNER_PROVIDER>`: `ollama`, `lm-studio`, `openai`, `gemini`, `anthropic`, or `openai-compatible` | executor provider | Select the planner provider. | [Provider roles](providers.md#provider-matrix) |
 | `--prompt` | `<PROMPT>` | none | Run one minimal-loop prompt instead of entering the TUI. | [Examples](#examples) |
 | `--plan-steps` | none | off | Generate and save a step plan for the trailing goal. | [Action exclusivity](#conflicts-and-combinations) |
 | `--plan-run` | none | off | Generate and run a step plan for the trailing goal. | [Action exclusivity](#conflicts-and-combinations) |
@@ -201,8 +201,8 @@ least eight hexadecimal digits, such as `/confirm sha256:77cd5e23`. Set
 full hash. Prefixes are expanded to the frozen full hash before confirmation is
 persisted.
 
-`/provider` switches only among the four built-in providers `ollama`,
-`lm-studio`, `openai`, and `gemini`. The generic `openai-compatible` provider,
+`/provider` switches only among the five built-in providers `ollama`,
+`lm-studio`, `openai`, `gemini`, and `anthropic`. The generic `openai-compatible` provider,
 including its base URL and key variable, is configured before startup with
 `--provider`, `--base-url`, and `--api-key-env`, or a preset; change it there
 and restart CommandAgent instead of using `/provider`. When the executor

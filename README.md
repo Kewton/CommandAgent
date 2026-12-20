@@ -11,8 +11,8 @@
 minimal loop or structured plans.**
 
 CommandAgent works inside a trusted local workspace, uses Ollama, LM Studio, a
-generic OpenAI-compatible server (including OpenRouter routing), Gemini, or
-OpenAI as its model provider, and keeps implementation tied to verification.
+generic OpenAI-compatible server (including OpenRouter routing), Gemini, OpenAI,
+or Anthropic as its model provider, and keeps implementation tied to verification.
 Start with a single prompt, generate a reusable YAML plan, or let an UltraPlan
 break a larger goal into phases and repair failures along the way.
 
@@ -77,8 +77,8 @@ walkthrough; it contacts no provider and is not a provider-backed run.
 - **Task profiles** — use `generic`, `nextjs`, `python-cli`, or `data` guidance
   and verification contracts.
 - **Multiple providers** — run locally with Ollama or LM Studio, connect to
-  Gemini or OpenAI, or use a generic `openai-compatible` server (including
-  OpenRouter routing).
+  Gemini, OpenAI, or Anthropic, or use a generic `openai-compatible` server
+  (including OpenRouter routing).
 - **Verification and repair** — check claimed results, collect evidence, and
   feed failures into bounded repair loops.
 - **Interactive TUI** — get a fixed status footer, activity spinner, streaming
@@ -171,7 +171,7 @@ Other entry points:
 | Ollama (optional) | Local model execution |
 | LM Studio (optional) | Local OpenAI-compatible model execution |
 | Generic OpenAI-compatible server (optional) | Local or gateway OpenAI-compatible execution, including OpenRouter routing |
-| `GEMINI_API_KEY` or `OPENAI_API_KEY` (optional) | Gemini or OpenAI execution |
+| `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` (optional) | Gemini, OpenAI, or Anthropic execution |
 | Node.js and npm (optional) | Installing and running the interaction probe |
 | Python 3 (optional) | Evaluation tooling and Python-oriented checks |
 
@@ -236,8 +236,8 @@ create a private extension skeleton and an example
 [business preset](docs/guide/en/configuration.md#presets) without overwriting an
 existing config.
 
-For OpenAI, Gemini, LM Studio server authentication, and `openai-compatible`,
-CommandAgent resolves credentials from the process environment first, then from
+For OpenAI, Gemini, Anthropic, LM Studio server authentication, and
+`openai-compatible`, CommandAgent resolves credentials from the process environment first, then from
 the opt-in user-wide store `~/.commandagent/credentials.env` (directory `700`,
 file `600`, regular file owned by you, no symlinks). Gemini temporarily also
 falls back to `.env` at the active workspace root; that fallback is deprecated.
@@ -292,6 +292,10 @@ commandagent --provider gemini --model "<gemini-model>" \
 
 export OPENAI_API_KEY="<your-api-key>"
 commandagent --provider openai --model "<openai-model>" \
+  --prompt "Review the current diff."
+
+export ANTHROPIC_API_KEY="<your-api-key>"
+commandagent --provider anthropic --model "<claude-model>" \
   --prompt "Review the current diff."
 ```
 

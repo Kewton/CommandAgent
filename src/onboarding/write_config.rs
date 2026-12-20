@@ -22,6 +22,7 @@ pub(crate) enum PresetProvider {
     OpenAiCompatible,
     OpenAi,
     Gemini,
+    Anthropic,
 }
 
 impl PresetProvider {
@@ -32,6 +33,7 @@ impl PresetProvider {
             Self::OpenAiCompatible => "openai-compatible",
             Self::OpenAi => "openai",
             Self::Gemini => "gemini",
+            Self::Anthropic => "anthropic",
         }
     }
 }
