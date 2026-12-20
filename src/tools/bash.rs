@@ -1272,14 +1272,12 @@ fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKin
     }
     let save = spill.save_bash(stream, value);
     let truncated = truncate_bash_stream(value);
-    let Some(marker_start) = truncated.find("[commandagent:") else {
+    let Some(marker) =
+        crate::tools::output_spill::find_excerpt_marker(&truncated, BASH_STREAM_HEADING)
+    else {
         return truncated;
     };
-    let marker_end = truncated[marker_start..]
-        .find('\n')
-        .map(|offset| marker_start + offset)
-        .unwrap_or(truncated.len());
-    let marker = &truncated[marker_start..marker_end];
+    let marker_end = marker.end;
     let guidance = match &save {
         SpillSave::Saved(saved) => {
             if saved.file_truncated {
@@ -1289,7 +1287,7 @@ fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKin
                     saved.saved_head_lines,
                 )
             } else {
-                match parse_truncation_range(marker) {
+                match parse_truncation_range(marker.line) {
                     TruncationRange::Lines { first, last } => {
                         crate::tools::output_spill::saved_guidance(&saved.path, first, last)
                     }
@@ -2873,5 +2871,141 @@ mod tests {
         assert!(marker.contains("tail -c +8001 "), "{marker}");
         assert!(marker.contains(" | head -c 6000 "), "{marker}");
         assert!(marker.contains("or grep -n -o PATTERN "), "{marker}");
+    }
+
+    #[test]
+    fn issue1416_bash_marker_is_the_helper_line_not_a_leading_content_match() {
+        let temp = issue1416_bash_root("marker-24k");
+        let events = temp.path().join("events.jsonl");
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-marker",
+            false,
+            std::time::SystemTime::now(),
+            Some(events),
+        );
+        let fake = "[commandagent: bash output truncated: omitted lines 1-2 (2 lines, 10 bytes) of 3; kept first 8 and last 8 bytes]";
+        let mut content = String::new();
+        content.push_str(fake);
+        content.push('\n');
+        for index in 1..=1_200 {
+            content.push_str(&format!("output line {index:04} value value\n"));
+        }
+        assert!(content.len() > MAX_STREAM_BYTES, "{}", content.len());
+        let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
+        assert!(truncated.starts_with(&format!("{fake}\n")));
+        let real_marker = truncated
+            .lines()
+            .skip(1)
+            .find(|line| {
+                line.starts_with("[commandagent: bash output truncated: omitted lines ")
+                    && line.contains("]; full output saved to ")
+            })
+            .expect("helper marker line with spill guidance");
+        let marker_start = truncated.find(real_marker).expect("marker position");
+        let marker_end = marker_start + real_marker.len();
+        let head_text = &truncated[..marker_start];
+        let tail_text = &truncated[marker_end + 1..];
+        let total_lines = content.lines().count();
+        let first = head_text.lines().count() + 1;
+        let last = total_lines - tail_text.lines().count();
+        assert!(
+            real_marker.contains(&format!("omitted lines {first}-{last}")),
+            "{real_marker}"
+        );
+        assert!(
+            real_marker.contains(&format!("sed -n '{first},{}p'", (first + 199).min(last))),
+            "{real_marker}"
+        );
+        let path_token = real_marker
+            .split_once(" saved to ")
+            .expect("saved to")
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let saved = std::fs::read_to_string(path_token.trim_matches('\'')).unwrap();
+        assert_eq!(saved, content);
+    }
+
+    #[test]
+    fn issue1416_file_cap_ignores_leading_content_commandagent_line() {
+        let temp = issue1416_bash_root("marker-4m");
+        let events = temp.path().join("events.jsonl");
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-cap",
+            false,
+            std::time::SystemTime::now(),
+            Some(events.clone()),
+        );
+        let fake = "[commandagent: content line mentioning the marker format]";
+        let line = format!("{}\n", "x".repeat(1023));
+        let mut content = String::new();
+        content.push_str(fake);
+        content.push('\n');
+        for _ in 0..4_200 {
+            content.push_str(&line);
+        }
+        assert!(content.len() > crate::tools::output_spill::FILE_LIMIT_BYTES);
+        let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
+        assert!(truncated.starts_with(&format!("{fake}\n")));
+        let real_marker = truncated
+            .lines()
+            .skip(1)
+            .find(|line| {
+                line.starts_with("[commandagent: bash output truncated: omitted lines ")
+                    && line.contains("]; truncated output (")
+            })
+            .expect("helper marker line with truncated-file guidance");
+        assert!(
+            real_marker.contains(&format!(
+                "(first 2 MiB and last 2 MiB of {} bytes)",
+                content.len()
+            )),
+            "{real_marker}"
+        );
+        let path_token = real_marker
+            .split_once(" saved to ")
+            .expect("saved to")
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let saved_path = std::path::PathBuf::from(path_token.trim_matches('\''));
+        assert!(saved_path.is_file(), "{}", saved_path.display());
+        let saved = std::fs::read_to_string(&saved_path).unwrap();
+        assert!(saved.starts_with(&format!("{fake}\n")));
+        let file_marker = saved
+            .lines()
+            .find(|line| line.starts_with("[commandagent: spill file truncated: original lines "))
+            .expect("file marker line");
+        let marker_start = saved.find(file_marker).expect("file marker position");
+        let marker_end = marker_start + file_marker.len();
+        let head = &saved[..marker_start];
+        let tail = &saved[marker_end + 1..];
+        let total_lines = content.lines().count();
+        let first = head.lines().count() + 1;
+        let last = total_lines - tail.lines().count();
+        let omitted_bytes = content.len() - head.len() - tail.len();
+        assert_eq!(
+            file_marker,
+            format!(
+                "[commandagent: spill file truncated: original lines {first}-{last} ({omitted_bytes} bytes) not saved]"
+            )
+        );
+        assert!(
+            saved.len() <= crate::tools::output_spill::FILE_LIMIT_BYTES + file_marker.len() + 2,
+            "saved {} bytes",
+            saved.len()
+        );
+        let events_text = std::fs::read_to_string(&events).unwrap();
+        let spilled = events_text
+            .lines()
+            .find(|line| line.contains(r#""event":"bash_output_spilled""#))
+            .expect("spilled event");
+        assert!(spilled.contains(r#""file_truncated":true"#), "{spilled}");
     }
 }

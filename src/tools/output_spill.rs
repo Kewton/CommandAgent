@@ -404,6 +404,13 @@ impl SpillStore {
     /// Saves a Kev blob under `kev/`. Output larger than the per-file cap is
     /// not saved (Kev fail-open keeps line numbers aligned).
     pub fn save_kev_blob(&self, blob_id: &str, content: &str) -> Option<PathBuf> {
+        if !valid_kev_blob_id(blob_id) {
+            emit_skipped(
+                self.inner.eval_events_path.as_deref(),
+                SpillSkipReason::IoError,
+            );
+            return None;
+        }
         if content.len() > FILE_LIMIT_BYTES {
             emit_skipped(
                 self.inner.eval_events_path.as_deref(),
@@ -681,6 +688,66 @@ fn split_trailing_number(value: &str) -> Option<(String, u64)> {
     Some((value[..split].to_string(), number))
 }
 
+fn valid_kev_blob_id(blob_id: &str) -> bool {
+    !blob_id.is_empty()
+        && !blob_id.contains('/')
+        && !blob_id.contains('\0')
+        && !blob_id.contains("..")
+}
+
+/// The marker line that `head_tail_excerpt` inserted and verified against the
+/// bytes actually kept before and after it.
+pub(crate) struct ExcerptMarker<'a> {
+    pub(crate) line: &'a str,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// Finds the chunk marker line inserted by `head_tail_excerpt` for `heading`.
+/// A content line that merely starts with `[commandagent:` is ignored unless
+/// it is at a line start, has the heading's exact marker prefix, and its
+/// "kept first/last" byte counts match the real text before and after it.
+pub(crate) fn find_excerpt_marker<'a>(text: &'a str, heading: &str) -> Option<ExcerptMarker<'a>> {
+    let prefix = format!("[commandagent: {heading}: ");
+    let mut start = 0usize;
+    while start <= text.len() {
+        let line_end = text[start..]
+            .find('\n')
+            .map(|offset| start + offset)
+            .unwrap_or(text.len());
+        let line = &text[start..line_end];
+        if let Some((head_len, tail_len)) = parse_kept_first_last(line, &prefix) {
+            let after_len = if line_end < text.len() {
+                text.len() - (line_end + 1)
+            } else {
+                0
+            };
+            if after_len == tail_len && (start == head_len || start == head_len.saturating_add(1)) {
+                return Some(ExcerptMarker {
+                    line,
+                    start,
+                    end: line_end,
+                });
+            }
+        }
+        if line_end >= text.len() {
+            break;
+        }
+        start = line_end + 1;
+    }
+    None
+}
+
+fn parse_kept_first_last(line: &str, prefix: &str) -> Option<(usize, usize)> {
+    if !line.starts_with(prefix) || !line.ends_with(" bytes]") {
+        return None;
+    }
+    let rest = line.rsplit_once("; kept first ")?.1;
+    let (head_len, tail_part) = rest.split_once(" and last ")?;
+    let tail_len = tail_part.strip_suffix(" bytes]")?;
+    Some((head_len.parse().ok()?, tail_len.parse().ok()?))
+}
+
 /// Builds the bytes written for a Bash spill file, truncating above 4 MiB to
 /// first 2 MiB + one marker line + last 2 MiB. Returns `(payload, truncated,
 /// head_lines)`.
@@ -694,21 +761,18 @@ fn file_payload(content: &str) -> (String, bool, usize) {
         FILE_HEAD_BYTES,
         "spill file truncated",
     );
-    let Some(marker_start) = excerpt.find("[commandagent:") else {
+    let Some(marker) = find_excerpt_marker(&excerpt, "spill file truncated") else {
         return (content.to_string(), false, content.lines().count());
     };
-    let marker_end = excerpt[marker_start..]
-        .find('\n')
-        .map(|offset| marker_start + offset)
-        .unwrap_or(excerpt.len());
-    let marker = &excerpt[marker_start..marker_end];
+    let marker_start = marker.start;
+    let marker_end = marker.end;
     let head_text = &excerpt[..marker_start];
     let tail_text = if marker_end < excerpt.len() {
         &excerpt[marker_end + 1..]
     } else {
         ""
     };
-    let Some((first, last, omitted_bytes)) = parse_excerpt_marker(marker) else {
+    let Some((first, last, omitted_bytes)) = parse_excerpt_marker(marker.line) else {
         return (content.to_string(), false, content.lines().count());
     };
     let replacement = format!(
@@ -811,11 +875,11 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(unix)]
 mod unix_impl {
-    use std::ffi::{CStr, CString, OsStr};
+    use std::ffi::{CStr, CString, OsStr, OsString};
     use std::fs::File;
     use std::io::{self, Write as _};
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
     use std::path::PathBuf;
@@ -928,13 +992,32 @@ mod unix_impl {
         CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     }
 
+    fn normalize_root_path(path: &Path) -> Result<PathBuf, SpillSkipReason> {
+        let mut bytes = path.as_os_str().as_bytes().to_vec();
+        if bytes.is_empty() {
+            return Err(SpillSkipReason::IoError);
+        }
+        while bytes.len() > 1 && bytes.ends_with(b"/") {
+            bytes.pop();
+        }
+        let last_component = match bytes.iter().rposition(|byte| *byte == b'/') {
+            Some(index) => &bytes[index + 1..],
+            None => &bytes[..],
+        };
+        if last_component == b"." || last_component == b".." {
+            return Err(SpillSkipReason::UnsafeDir);
+        }
+        Ok(PathBuf::from(OsString::from_vec(bytes)))
+    }
+
     pub(super) fn open_store(
         root_path: &Path,
         session_name: &str,
         keep_spill: bool,
         now: SystemTime,
     ) -> Result<ActiveDirs, SpillSkipReason> {
-        let root = open_dir_path(root_path, true).map_err(|err| open_error_reason(&err))?;
+        let root_path = normalize_root_path(root_path)?;
+        let root = open_dir_path(&root_path, true).map_err(|err| open_error_reason(&err))?;
         verify_dir(&root).map_err(|_| SpillSkipReason::UnsafeDir)?;
 
         let s_name = cstring_name(OsStr::new("s")).map_err(|_| SpillSkipReason::IoError)?;
@@ -1048,8 +1131,9 @@ mod unix_impl {
     }
 
     fn read_dir_names(fd: RawFd) -> io::Result<Vec<CString>> {
-        // SAFETY: dup duplicates the open directory fd without closing it.
-        let dup_fd = unsafe { libc::dup(fd) };
+        // SAFETY: fd is an open directory fd; F_DUPFD_CLOEXEC duplicates it
+        // with close-on-exec set and leaves the original open.
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         if dup_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1061,8 +1145,8 @@ mod unix_impl {
             unsafe { libc::close(dup_fd) };
             return Err(err);
         }
-        // SAFETY: dir is a valid DIR stream owned by this function; dup shares
-        // the directory offset, so rewind before reading.
+        // SAFETY: dir is a valid DIR stream owned by this function; the
+        // duplicate shares the directory offset, so rewind before reading.
         unsafe { libc::rewinddir(dir) };
         let mut names = Vec::new();
         loop {
@@ -1582,6 +1666,72 @@ mod tests {
             second.file_name().and_then(|name| name.to_str()),
             Some("blob_03.log")
         );
+    }
+
+    #[test]
+    fn root_trailing_slash_or_dot_is_ruled_out_for_symlink_roots() {
+        let temp = unit_root();
+        let now = SystemTime::now();
+        let target = temp.path().join("target");
+        make_dir(&target, 0o700);
+        let link = temp.path().join("root-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for suffix in ["/", "/."] {
+            let root = PathBuf::from(format!("{}{}", link.display(), suffix));
+            let store = SpillStore::with_root(&root, "sid", false, now, None);
+            assert_eq!(
+                store.save_bash(StreamKind::Stdout, "x"),
+                SpillSave::Skipped(SpillSkipReason::UnsafeDir),
+                "suffix {suffix}"
+            );
+            assert!(store.bash_dir().is_none(), "suffix {suffix}");
+            drop(store);
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "suffix {suffix}");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "suffix {suffix}"
+            );
+        }
+        let real = temp.path().join("real");
+        make_dir(&real, 0o700);
+        let dotdot = PathBuf::from(format!("{}/..", real.display()));
+        let store = SpillStore::with_root(&dotdot, "sid", false, now, None);
+        assert_eq!(
+            store.save_bash(StreamKind::Stdout, "x"),
+            SpillSave::Skipped(SpillSkipReason::UnsafeDir)
+        );
+        assert!(store.bash_dir().is_none());
+        drop(store);
+        assert!(!temp.path().join("s").exists());
+    }
+
+    #[test]
+    fn kev_blob_rejects_invalid_ids_without_saving() {
+        let temp = unit_root();
+        let root = temp.path().join("root");
+        let events = temp.path().join("events.jsonl");
+        let store =
+            SpillStore::with_root(&root, "sid", false, SystemTime::now(), Some(events.clone()));
+        for blob_id in ["", "a/b", "a..b", "a\0b"] {
+            assert_eq!(store.save_kev_blob(blob_id, "data"), None, "{blob_id:?}");
+        }
+        let kev_dir = store.kev_dir().unwrap();
+        assert_eq!(fs::read_dir(&kev_dir).unwrap().count(), 0);
+        let events = event_lines(&events);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "bash_output_spill_skipped"
+                    && event["reason"] == "io_error")
+                .count(),
+            4,
+            "{events:?}"
+        );
+        let saved = store.save_kev_blob("blob_01", "data").unwrap();
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "data");
     }
 
     #[test]

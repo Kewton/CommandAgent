@@ -2000,4 +2000,135 @@ mod tests {
             assert!(event.get("reason").is_none(), "{event}");
         }
     }
+
+    #[test]
+    fn issue1416_kev_mock_compression_keeps_scrubbed_blob_line_numbers() {
+        let temp = issue1416_kev_root("mock-compress");
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let secret = "SYNTHETIC_KEV_SECRET_LINE_ONE\nSYNTHETIC_KEV_SECRET_LINE_TWO";
+        let mut lines = Vec::new();
+        for index in 1..=120 {
+            lines.push(format!(
+                "tests/test_ok.py::test_pass_{index:03} PASSED in 0.01s"
+            ));
+        }
+        lines.push(secret.to_string());
+        lines.push("UNIQUE_AFTER_SECRET_LINE_MARKER".to_string());
+        for index in 1..=120 {
+            lines.push(format!(
+                "DeprecationWarning: legacy option #{index} is deprecated"
+            ));
+        }
+        lines.push("Traceback (most recent call last):".to_string());
+        lines.push("  File \"src/calc.py\", line 42, in divide".to_string());
+        lines.push("AssertionError: expected 0 got None".to_string());
+        lines.push("FAILED tests/test_calc.py::test_divide".to_string());
+        let raw = lines.join("\n");
+        let expected = raw.replace(secret, crate::sensitive_data::REDACTED);
+        assert!(!expected.contains("SYNTHETIC_KEV_SECRET"));
+        assert_ne!(expected, raw);
+
+        let _reset = ScopeReset;
+        crate::sensitive_data::reset_scopes_for_tests();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", secret)
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, Some(&workspace), None);
+
+        let (base_url, _srv) = spawn_mock_kev_server(false, 0);
+        let cfg = KevConfig {
+            enabled: true,
+            base_url,
+            session_id: "sess-issue1416-mock".to_string(),
+            budget_tokens: 1200,
+            bypass_tokens: 200,
+            timeout_ms: 500,
+            blob_root: temp.path().join("blobs"),
+        };
+        let mut gate = KevGate::with_config(cfg, "Fix bug", &workspace);
+        let compressed = gate.after_tool_result(
+            "Read",
+            &json!({"path": "src/big.py"}),
+            raw.clone(),
+            false,
+            None,
+            &workspace,
+            None,
+        );
+        assert!(!compressed.contains("SYNTHETIC_KEV_SECRET"), "{compressed}");
+        assert!(compressed.contains("Traceback (most recent call last):"));
+        assert!(compressed.contains("FAILED tests/test_calc.py::test_divide"));
+        assert!(
+            compressed.contains("CommandKev omitted lines"),
+            "{compressed}"
+        );
+
+        let blob_path = blob_path_from_guidance(&compressed);
+        assert!(blob_path.is_file(), "{}", blob_path.display());
+        let saved = fs::read_to_string(&blob_path).expect("read blob");
+        assert_eq!(saved, expected);
+        assert!(!saved.contains("SYNTHETIC_KEV_SECRET"));
+        assert!(saved.contains(crate::sensitive_data::REDACTED));
+        let scrubbed_lines: Vec<&str> = expected.lines().collect();
+        let unique_line = scrubbed_lines
+            .iter()
+            .position(|line| *line == "UNIQUE_AFTER_SECRET_LINE_MARKER")
+            .expect("unique marker after secret")
+            + 1;
+        let redacted_line = scrubbed_lines
+            .iter()
+            .position(|line| *line == crate::sensitive_data::REDACTED)
+            .expect("redacted line")
+            + 1;
+        assert!(
+            unique_line > redacted_line,
+            "{unique_line} vs {redacted_line}"
+        );
+        assert_eq!(
+            saved.lines().nth(unique_line - 1),
+            Some("UNIQUE_AFTER_SECRET_LINE_MARKER"),
+            "blob line number must match the scrubbed chunk line number"
+        );
+
+        let mut pointer_count = 0usize;
+        let mut marker_in_pointer_range = false;
+        let mut marker_in_sed_range = false;
+        for segment in compressed.split("CommandKev omitted lines ").skip(1) {
+            let range_token = segment.split_whitespace().next().expect("omitted range");
+            let (start, end) = range_token.split_once('-').expect("range separator");
+            let start: usize = start.parse().expect("start line");
+            let end: usize = end.parse().expect("end line");
+            let after = segment
+                .split_once("sed -n '")
+                .unwrap_or_else(|| panic!("no sed range in {segment}"))
+                .1;
+            let (sed_range, rest) = after.split_once("p' ").expect("sed range end");
+            let (sed_start, sed_end) = sed_range.split_once(',').expect("sed range");
+            let sed_start: usize = sed_start.parse().unwrap();
+            let sed_end: usize = sed_end.parse().unwrap();
+            assert_eq!(sed_start, start);
+            assert_eq!(sed_end, end.min(start + 199));
+            let path_token = rest.split('`').next().expect("pointer end").trim();
+            assert_eq!(PathBuf::from(path_token), blob_path);
+            pointer_count += 1;
+            if start <= unique_line && unique_line <= end {
+                marker_in_pointer_range = true;
+                if sed_start <= unique_line && unique_line <= sed_end {
+                    marker_in_sed_range = true;
+                }
+            }
+        }
+        assert!(pointer_count >= 1, "{compressed}");
+        assert!(
+            marker_in_pointer_range,
+            "post-secret line {unique_line} is outside every omitted pointer: {compressed}"
+        );
+        assert!(
+            marker_in_sed_range,
+            "post-secret line {unique_line} is outside the sed range: {compressed}"
+        );
+    }
 }
