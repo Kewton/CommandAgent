@@ -101,9 +101,16 @@ impl NormalizedRedirect {
 
     fn is_removable(&self) -> bool {
         match self {
-            Self::Merge { .. } => true,
-            Self::File { op, target, .. } => {
-                matches!(*op, ">" | ">>") && target.value == "/dev/null"
+            Self::Merge { fd, target } => matches!(
+                (fd.as_deref(), target.as_str()),
+                (Some("2"), "1") | (Some("1"), "2") | (None, "2")
+            ),
+            Self::File { fd, op, target } => {
+                target.value == "/dev/null"
+                    && matches!(
+                        (fd.as_deref(), *op),
+                        (None, ">") | (Some("1"), ">") | (Some("2"), ">") | (None, ">>")
+                    )
             }
         }
     }
@@ -684,6 +691,22 @@ mod tests {
             "cmd > out.log 2>&1 && grep err out.log",
         );
         different("cmd 2>&1 > out.log", "cmd > out.log 2>&1");
+    }
+
+    #[test]
+    fn removable_redirects_are_limited_to_the_listed_forms() {
+        different("cmd 1>&3", "cmd");
+        different("cmd 3>&1", "cmd");
+        different("cmd 2>&3", "cmd");
+        different("cmd 3>/dev/null", "cmd");
+        different("cmd 2>>/dev/null", "cmd");
+        same("cmd 2>&1", "cmd");
+        same("cmd 1>&2", "cmd");
+        same("cmd >&2", "cmd");
+        same("cmd >/dev/null", "cmd");
+        same("cmd 1>/dev/null", "cmd");
+        same("cmd 2>/dev/null", "cmd");
+        same("cmd >>/dev/null", "cmd");
     }
 
     #[test]

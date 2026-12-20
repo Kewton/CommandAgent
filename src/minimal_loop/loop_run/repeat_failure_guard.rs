@@ -111,6 +111,7 @@ pub(super) struct RepeatFailureGuard {
     history: Vec<FailureEntry>,
     signature: Option<ErrorSignature>,
     signature_count: usize,
+    tool_turns: usize,
     current: Option<CurrentBash>,
     notice_turn: Option<usize>,
 }
@@ -143,6 +144,7 @@ impl RepeatFailureGuard {
             history: Vec::new(),
             signature: None,
             signature_count: 0,
+            tool_turns: 0,
             current: None,
             notice_turn: None,
         }
@@ -163,7 +165,11 @@ impl RepeatFailureGuard {
         turn: usize,
     ) -> Option<BlockedRepeat> {
         self.current = None;
-        if !enabled || call.name != "Bash" {
+        if !enabled {
+            return None;
+        }
+        self.tool_turns = self.tool_turns.saturating_add(1);
+        if call.name != "Bash" {
             return None;
         }
         let command = super::recovered_bash_command(&call.name, &call.arguments)?;
@@ -369,8 +375,8 @@ impl RepeatFailureGuard {
         if self.signature_count >= REPEAT_ERROR_THRESHOLD {
             let same_turn_notice = notice_appended || self.notice_turn == Some(current.turn);
             if same_turn_notice {
-                advisory.advisory_cooldown(true);
-            } else if advisory.advisory_cooldown(false) {
+                advisory.start_shared_advisory_cooldown(self.tool_turns);
+            } else if advisory.repeat_error_advisory_allowed(self.tool_turns) {
                 let count = self.signature_count;
                 eval_events::emit(
                     self.events_path.as_deref(),
@@ -379,7 +385,7 @@ impl RepeatFailureGuard {
                         "count": count,
                     }),
                 );
-                advisory.advisory_cooldown(true);
+                advisory.start_shared_advisory_cooldown(self.tool_turns);
                 result.push('\n');
                 result.push_str(&advisory_message(count));
             }

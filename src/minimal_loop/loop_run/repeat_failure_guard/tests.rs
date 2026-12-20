@@ -678,6 +678,120 @@ fn the_advisory_cooldown_is_shared_with_the_stagnation_advisory() {
 }
 
 #[test]
+fn repeat_error_advisory_fires_in_the_first_three_turns_then_cools_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = guard_events_path(dir.path());
+    let mut guard = guard_at(dir.path());
+    let mut advisory = StagnationAdvisory::default();
+    let stderr = "AssertionError: value mismatch";
+    for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
+        advisory.apply(true, "Bash", false);
+        let (_, result) = drive(
+            &mut guard,
+            &mut advisory,
+            command,
+            signature_failure(stderr),
+            index,
+        );
+        if index == 2 {
+            assert!(
+                result.contains("Same error pattern repeated 3x."),
+                "{result}"
+            );
+        } else {
+            assert!(!result.contains("Same error pattern"), "{result}");
+        }
+    }
+    assert!(!advisory.advisory_cooldown(false));
+    for (offset, command) in ["delta", "epsilon", "zeta", "eta"].into_iter().enumerate() {
+        advisory.apply(true, "Bash", false);
+        let (_, result) = drive(
+            &mut guard,
+            &mut advisory,
+            command,
+            signature_failure(stderr),
+            10 + offset,
+        );
+        assert!(!result.contains("Same error pattern"), "{result}");
+        assert!(!advisory.advisory_cooldown(false), "turn {offset}");
+    }
+    let values = events_at(&events);
+    assert_eq!(
+        values
+            .iter()
+            .filter(|value| value["event"] == "repeat_error_advisory")
+            .count(),
+        1,
+        "{values:?}"
+    );
+    advisory.apply(true, "Bash", false);
+    let (_, result) = drive(
+        &mut guard,
+        &mut advisory,
+        "theta",
+        signature_failure(stderr),
+        20,
+    );
+    assert!(result.contains("Same error pattern repeated"), "{result}");
+}
+
+#[test]
+fn repeat_error_advisory_cools_down_when_the_1417_advisory_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = guard_events_path(dir.path());
+    let mut guard = guard_at(dir.path());
+    let mut advisory = StagnationAdvisory::default();
+    let stderr = "AssertionError: value mismatch";
+    for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
+        advisory.apply(false, "Bash", false);
+        let (_, result) = drive(
+            &mut guard,
+            &mut advisory,
+            command,
+            signature_failure(stderr),
+            index,
+        );
+        if index == 2 {
+            assert!(
+                result.contains("Same error pattern repeated 3x."),
+                "{result}"
+            );
+        } else {
+            assert!(!result.contains("Same error pattern"), "{result}");
+        }
+    }
+    for (offset, command) in ["delta", "epsilon", "zeta", "eta"].into_iter().enumerate() {
+        advisory.apply(false, "Bash", false);
+        let (_, result) = drive(
+            &mut guard,
+            &mut advisory,
+            command,
+            signature_failure(stderr),
+            10 + offset,
+        );
+        assert!(!result.contains("Same error pattern"), "{result}");
+    }
+    let values = events_at(&events);
+    assert_eq!(
+        values
+            .iter()
+            .filter(|value| value["event"] == "repeat_error_advisory")
+            .count(),
+        1,
+        "{values:?}"
+    );
+    advisory.apply(false, "Bash", false);
+    let (_, result) = drive(
+        &mut guard,
+        &mut advisory,
+        "theta",
+        signature_failure(stderr),
+        20,
+    );
+    assert!(result.contains("Same error pattern repeated"), "{result}");
+}
+
+#[test]
 fn corpus_fixture_matches_the_emitted_event_shapes() {
     let manifest: Value = serde_json::from_str(CORPUS_MANIFEST).unwrap();
     let digest = Sha256::digest(CORPUS_FIXTURE.as_bytes())
@@ -1079,6 +1193,45 @@ fn loop_refused_bash_before_execution_is_not_recorded() {
     let events = events_at(&events_path);
     let guard = guard_events(&events);
     assert!(guard.is_empty(), "{guard:?}");
+}
+
+#[test]
+fn loop_repeat_error_advisory_fires_in_the_first_three_turns() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path().to_path_buf(), 12);
+    let events_path = cfg.eval_events_path.clone().unwrap();
+    let (session, outcome) = run_loop(
+        &cfg,
+        vec![
+            Ok(bash_reply("cat missing_a.txt")),
+            Ok(bash_reply("cat missing_b.txt")),
+            Ok(bash_reply("cat missing_c.txt")),
+            Ok(AssistantReply::text("done")),
+        ],
+        super::super::RunSessionOptions::default(),
+    );
+    assert_eq!(outcome.unwrap().final_text, "done");
+    let events = events_at(&events_path);
+    let advisories = events
+        .iter()
+        .filter(|event| event["event"] == "repeat_error_advisory")
+        .collect::<Vec<_>>();
+    assert_eq!(advisories.len(), 1, "{events:?}");
+    assert_eq!(advisories[0]["count"], 3);
+    let bash_messages = session
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool" && message.name.as_deref() == Some("Bash"))
+        .collect::<Vec<_>>();
+    assert_eq!(bash_messages.len(), 3);
+    assert!(
+        bash_messages[2]
+            .content
+            .contains("Same error pattern repeated 3x."),
+        "{}",
+        bash_messages[2].content
+    );
 }
 
 #[test]

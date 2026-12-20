@@ -55,6 +55,7 @@ pub(super) struct StagnationAdvisory {
     read_only_streak: usize,
     edit_count: usize,
     last_advisory_turn: usize,
+    shared_last_advisory: Option<usize>,
     no_edit_cap_emitted: bool,
     /// The last tool whose result was not a typed refusal in this batch.
     last_tool: Option<String>,
@@ -117,6 +118,7 @@ impl StagnationAdvisory {
             return None;
         }
         self.advisory_cooldown(true);
+        self.shared_last_advisory = Some(self.tool_turns);
         if trigger == AdvisoryTrigger::NoEditTurnCap {
             self.no_edit_cap_emitted = true;
         }
@@ -144,6 +146,38 @@ impl StagnationAdvisory {
             self.last_advisory_turn = self.tool_turns;
         }
         allowed
+    }
+
+    fn shared_advisory_turn(&self, fallback_turn: usize) -> usize {
+        if self.tool_turns > 0 {
+            self.tool_turns
+        } else {
+            fallback_turn
+        }
+    }
+
+    /// Issue #1419: whether the repeat-error advisory may be delivered now.
+    /// Before any advisory has been given the cooldown does not apply;
+    /// `fallback_turn` is the guard's own tool-turn count when the #1417
+    /// advisories are off and `tool_turns` stays zero.
+    pub(super) fn repeat_error_advisory_allowed(&self, fallback_turn: usize) -> bool {
+        match self.shared_last_advisory {
+            None => true,
+            Some(last) => {
+                self.shared_advisory_turn(fallback_turn)
+                    .saturating_sub(last)
+                    > ADVISORY_COOLDOWN_TURNS
+            }
+        }
+    }
+
+    /// Issue #1419: start the shared cooldown at the current turn.
+    pub(super) fn start_shared_advisory_cooldown(&mut self, fallback_turn: usize) {
+        let turn = self.shared_advisory_turn(fallback_turn);
+        self.shared_last_advisory = Some(turn);
+        if self.tool_turns > 0 {
+            self.last_advisory_turn = turn;
+        }
     }
 }
 
