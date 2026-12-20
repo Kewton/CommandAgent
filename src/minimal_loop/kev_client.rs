@@ -35,6 +35,9 @@ pub(crate) fn is_kev_enabled() -> bool {
 /// then Fail-Open falls back to this cap if Kev is unavailable).
 pub(crate) const KEV_DELEGATED_MAX_BYTES: usize = 128_000;
 const KEV_FAIL_OPEN_CAP_BYTES: usize = 24_000;
+/// Issue #1415: of the 24,000-byte fail-open cap, keep 8,000 at the head and
+/// 16,000 at the tail.
+const KEV_FAIL_OPEN_HEAD_BYTES: usize = 8_000;
 
 fn is_truthy_env(key: &str) -> bool {
     std::env::var(key)
@@ -978,12 +981,11 @@ fn fail_open_cap_result(raw_result: String) -> String {
     if raw_result.len() <= KEV_FAIL_OPEN_CAP_BYTES {
         return raw_result;
     }
-    crate::util::excerpt_with_newline_marker(
+    crate::util::head_tail_excerpt(
         &raw_result,
         KEV_FAIL_OPEN_CAP_BYTES,
-        &format!(
-            "[commandagent: output truncated at {KEV_FAIL_OPEN_CAP_BYTES} bytes (kev fail-open)]"
-        ),
+        KEV_FAIL_OPEN_HEAD_BYTES,
+        "output truncated (kev fail-open)",
     )
 }
 
@@ -1646,6 +1648,19 @@ mod tests {
             out.len()
         );
         assert!(out.contains("kev fail-open"));
+    }
+
+    #[test]
+    fn fail_open_cap_keeps_head_and_tail_with_line_marker() {
+        let big: String = (1..=4_000)
+            .map(|n| format!("fail-open line {n}\n"))
+            .collect();
+        assert!(big.len() > KEV_FAIL_OPEN_CAP_BYTES);
+        let out = fail_open_cap_result(big);
+        assert!(out.contains("kev fail-open"), "{out}");
+        assert!(out.contains("omitted lines"), "{out}");
+        assert!(out.starts_with("fail-open line 1\n"), "{out}");
+        assert!(out.ends_with("fail-open line 4000\n"), "{out}");
     }
 
     #[test]
