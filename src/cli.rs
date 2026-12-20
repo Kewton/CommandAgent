@@ -125,55 +125,30 @@ pub struct Cli {
     #[arg(
         long,
         action = ArgAction::SetTrue,
-        help_heading = "Workspace and State",
-        help = "Allow every tool and skip resume confirmation; recognized Bash writes remain workspace-confined. It never auto-kills a busy-port owner. Use only in a trusted workspace."
+        conflicts_with_all = [
+            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
+            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
+            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
+            "operator_check", "completions", "generate_man", "init_config", "validate_manifest",
+            "init_profile", "json", "summary_json", "goal"
+        ],
+        help_heading = "Actions (use one)",
+        help = "Run the interactive first-run setup wizard to detect a local provider or configure an API key, writing configuration without overwriting existing files."
     )]
-    pub yes: bool,
+    pub init: bool,
     #[arg(
         long,
-        value_name = "read|write|bash:verify",
-        value_delimiter = ',',
-        action = ArgAction::Append,
-        help_heading = "Workspace and State",
-        help = "Allow only the selected tool classes; repeat or comma-separate read, write, and bash:verify. Selected mutations are auto-approved, while omitted classes are blocked."
+        action = ArgAction::SetTrue,
+        help_heading = "Actions (use one)",
+        help = "Diagnose configuration files, provider readiness, interaction probes, and the local environment. Depending on the configured provider, reachability checks connect to that host (for example OpenAI /v1/models or Responses, Ollama, or LM Studio); a check is skipped when its API key is absent."
     )]
-    pub allow: Vec<crate::tools::allow_policy::AllowTarget>,
+    pub doctor: bool,
     #[arg(
         long,
-        add = clap_complete::ArgValueCompleter::new(crate::cli_completion::complete_preset_names),
-        help_heading = "Planning and Verification",
-        help = "Select a named `[preset.<name>]` assembled from configuration files."
+        help_heading = "Actions (use one)",
+        help = "Run one minimal-loop prompt instead of entering the TUI."
     )]
-    pub preset: Option<String>,
-    #[arg(
-        long,
-        conflicts_with = "preset",
-        help_heading = "Planning and Verification",
-        help = "Ignore `default_preset` and the preset it names for this invocation. Conflicts with `--preset`."
-    )]
-    pub no_preset: bool,
-    #[arg(
-        long,
-        value_name = "ID@VERSION",
-        help_heading = "Planning and Verification",
-        help = "Activate an exact-version pack. A conflicting preset pack is rejected before the run."
-    )]
-    pub pack: Option<String>,
-    #[arg(
-        long,
-        value_name = "SHA256",
-        requires = "pack",
-        help_heading = "Planning and Verification",
-        help = "Require the selected pack's exact-byte hash. Requires `--pack`."
-    )]
-    pub pack_hash: Option<String>,
-    #[arg(
-        long,
-        value_name = "DIR",
-        help_heading = "Planning and Verification",
-        help = "Load local packs and `profiles/<id>/manifest.toml` draft profiles. External profiles are forced to draft and pinned by exact-byte hash."
-    )]
-    pub extension_root: Option<PathBuf>,
+    pub prompt: Option<String>,
     #[arg(
         long,
         action = ArgAction::SetTrue,
@@ -227,114 +202,11 @@ pub struct Cli {
     pub pack_pin: Option<PathBuf>,
     #[arg(
         long,
-        help_heading = "Models and Providers",
-        help = "Set the approximate conversation compaction budget."
-    )]
-    pub context_budget: Option<usize>,
-    #[arg(
-        long,
-        add = clap_complete::ArgValueCompleter::new(crate::cli_completion::complete_model_ids),
-        help_heading = "Models and Providers",
-        help = "Set the executor model ID."
-    )]
-    pub model: Option<String>,
-    #[arg(
-        long,
-        value_enum,
-        help_heading = "Models and Providers",
-        help = "Select the executor provider."
-    )]
-    pub provider: Option<ProviderArg>,
-    #[arg(
-        long = "api",
-        value_enum,
-        value_name = "chat-completions|responses",
-        help_heading = "Models and Providers",
-        help = "Explicitly select the OpenAI-compatible API surface; model names never select it implicitly."
-    )]
-    pub openai_api: Option<OpenAiApiArg>,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "native|text",
-        help_heading = "Models and Providers",
-        help = "Explicitly select native function tools or the established text/XML tool protocol."
-    )]
-    pub tool_protocol: Option<ToolProtocolArg>,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "stable|legacy",
-        help_heading = "Planning and Verification",
-        help = "Choose prompt section order for A/B measurement."
-    )]
-    pub prompt_layout: Option<PromptLayoutArg>,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "en|ja",
-        help_heading = "Display",
-        help = "Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LANG > default ja."
-    )]
-    pub lang: Option<LangArg>,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "profile|none",
-        help_heading = "Planning and Verification",
-        help = "Override planner-tier UltraPlan preset selection. `data/fix` can synthesize F1–F3 steps; `nextjs/fix` remains none-equivalent."
-    )]
-    pub plan_preset: Option<PlanPresetArg>,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "create|fix|investigate",
-        help_heading = "Planning and Verification",
-        help = "Force intent instead of goal-based resolution."
-    )]
-    pub intent: Option<IntentArg>,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "off|jev",
-        help_heading = "Planning and Verification",
-        help = "Classify a direct `--prompt` request with TypeSafe jev (key from JEV_API_KEY) to add request guidance. Default off."
-    )]
-    pub request_pattern: Option<RequestPatternArg>,
-    #[arg(
-        long,
         conflicts_with = "intent",
         help_heading = "Actions (use one)",
         help = "Run a declarative workflow-circle definition. Mutually exclusive with `--intent`."
     )]
     pub workflow: Option<PathBuf>,
-    #[arg(
-        long,
-        requires = "workflow",
-        help_heading = "Planning and Verification",
-        help = "Supply the existing failed origin run workspace for `--workflow`."
-    )]
-    pub origin: Option<PathBuf>,
-    #[arg(
-        long,
-        add = clap_complete::ArgValueCompleter::new(crate::cli_completion::complete_model_ids),
-        help_heading = "Models and Providers",
-        help = "Set the planner model ID. Required when planner and executor providers differ."
-    )]
-    pub planner_model: Option<String>,
-    #[arg(
-        long,
-        value_enum,
-        help_heading = "Models and Providers",
-        help = "Select the planner provider."
-    )]
-    pub planner_provider: Option<ProviderArg>,
-    #[arg(
-        long,
-        help_heading = "Actions (use one)",
-        help = "Run one minimal-loop prompt instead of entering the TUI."
-    )]
-    pub prompt: Option<String>,
     #[arg(
         long,
         action = ArgAction::SetTrue,
@@ -410,23 +282,6 @@ pub struct Cli {
     #[arg(
         long,
         action = ArgAction::SetTrue,
-        requires = "runs",
-        help_heading = "Display",
-        help = "Show the selected run's events in chronological order. Requires `--runs <ID>`."
-    )]
-    pub events: bool,
-    #[arg(
-        long,
-        value_enum,
-        value_name = "phase|tool|provider",
-        requires = "events",
-        help_heading = "Display",
-        help = "Filter a selected run's events by phase, tool, or provider."
-    )]
-    pub filter: Option<RunEventFilterArg>,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
         help_heading = "Actions (use one)",
         help = "Run the offline presentation UX demo."
     )]
@@ -441,13 +296,6 @@ pub struct Cli {
     #[arg(
         long,
         action = ArgAction::SetTrue,
-        help_heading = "Actions (use one)",
-        help = "Diagnose configuration files, provider readiness, interaction probes, and the local environment. Depending on the configured provider, reachability checks connect to that host (for example OpenAI /v1/models or Responses, Ollama, or LM Studio); a check is skipped when its API key is absent."
-    )]
-    pub doctor: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
         conflicts_with_all = [
             "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
             "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
@@ -459,14 +307,6 @@ pub struct Cli {
         help = "Check, without a provider call and leaving nothing behind, whether a non-interactive --prompt run's admission accepts the operator root's declarations (profile tools, structured stages, run budget) for this configuration, and show their pins. The isolation probe makes and removes a temporary area under the system temporary directory, holds a loopback socket, and starts a sandboxed child. Exit 0 when every check passes, 1 when one fails."
     )]
     pub operator_check: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        requires = "json_action",
-        help_heading = "Display",
-        help = "Render --doctor, --extensions, --runs, or --operator-check output as stable machine-readable JSON."
-    )]
-    pub json: bool,
     #[arg(
         long,
         value_enum,
@@ -509,20 +349,6 @@ pub struct Cli {
     pub init_config: bool,
     #[arg(
         long,
-        action = ArgAction::SetTrue,
-        conflicts_with_all = [
-            "extensions", "packs", "pack_verify", "pack_pin", "workflow", "prompt",
-            "plan_steps", "plan_run", "run_plan", "ultra_plan", "ultra_plan_run", "run_ultra_plan",
-            "validate_plan", "setup_interaction_probe", "runs", "ux_demo", "model_probe", "doctor",
-            "operator_check", "completions", "generate_man", "init_config", "validate_manifest",
-            "init_profile", "json", "summary_json", "goal"
-        ],
-        help_heading = "Actions (use one)",
-        help = "Run the interactive first-run setup wizard to detect a local provider or configure an API key, writing configuration without overwriting existing files."
-    )]
-    pub init: bool,
-    #[arg(
-        long,
         value_name = "PATH",
         conflicts_with_all = [
             "packs", "pack_verify", "pack_pin", "workflow", "prompt", "plan_steps", "plan_run",
@@ -550,60 +376,68 @@ pub struct Cli {
     pub init_profile: Option<String>,
     #[arg(
         long,
-        help_heading = "Planning and Verification",
-        help = "Set a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`."
+        value_enum,
+        help_heading = "Quick Start",
+        help = "Select the executor provider."
     )]
-    pub profile: Option<String>,
+    pub provider: Option<ProviderArg>,
     #[arg(
         long,
-        default_value = "default",
-        help_heading = "Planning and Verification",
-        help = "Pass the plan presentation/generation style."
+        add = clap_complete::ArgValueCompleter::new(crate::cli_completion::complete_model_ids),
+        help_heading = "Quick Start",
+        help = "Set the executor model ID."
     )]
-    pub style: String,
+    pub model: Option<String>,
     #[arg(
         long,
-        help_heading = "Workspace and State",
-        help = "Load the named saved minimal-loop session for a direct `--prompt` run."
+        add = clap_complete::ArgValueCompleter::new(crate::cli_completion::complete_preset_names),
+        help_heading = "Quick Start",
+        help = "Select a named `[preset.<name>]` assembled from configuration files."
     )]
-    pub resume: Option<String>,
+    pub preset: Option<String>,
     #[arg(
         long,
-        action = ArgAction::SetTrue,
-        help_heading = "Workspace and State",
-        help = crate::tools::offline_policy::CLI_HELP
+        conflicts_with = "preset",
+        help_heading = "Quick Start",
+        help = "Ignore `default_preset` and the preset it names for this invocation. Conflicts with `--preset`."
     )]
-    pub offline: bool,
+    pub no_preset: bool,
+    #[arg(
+        long,
+        help_heading = "Models and Providers",
+        help = "Set the approximate conversation compaction budget."
+    )]
+    pub context_budget: Option<usize>,
+    #[arg(
+        long = "api",
+        value_enum,
+        value_name = "chat-completions|responses",
+        help_heading = "Models and Providers",
+        help = "Explicitly select the OpenAI-compatible API surface; model names never select it implicitly."
+    )]
+    pub openai_api: Option<OpenAiApiArg>,
     #[arg(
         long,
         value_enum,
-        value_name = "auto|required|off",
-        default_value = "auto",
-        help_heading = "Workspace and State",
-        help = "Select the OS write sandbox for Bash and verifier commands. `auto` applies it when the backend is available and otherwise continues with lexical checks only; `required` fails those commands when the backend is unavailable; `off` keeps the previous behavior."
+        value_name = "native|text",
+        help_heading = "Models and Providers",
+        help = "Explicitly select native function tools or the established text/XML tool protocol."
     )]
-    pub sandbox: crate::tools::os_sandbox::SandboxMode,
+    pub tool_protocol: Option<ToolProtocolArg>,
     #[arg(
         long,
-        action = ArgAction::SetTrue,
-        help_heading = "Display",
-        help = "Suppress presentation narration."
+        add = clap_complete::ArgValueCompleter::new(crate::cli_completion::complete_model_ids),
+        help_heading = "Models and Providers",
+        help = "Set the planner model ID. Required when planner and executor providers differ."
     )]
-    pub quiet: bool,
+    pub planner_model: Option<String>,
     #[arg(
         long,
-        action = ArgAction::SetTrue,
-        help_heading = "Display",
-        help = "Append one machine-readable terminal run summary as the final stdout line. Omitting it preserves existing stdout bytes."
+        value_enum,
+        help_heading = "Models and Providers",
+        help = "Select the planner provider."
     )]
-    pub summary_json: bool,
-    #[arg(
-        long,
-        action = ArgAction::SetTrue,
-        help_heading = "Workspace and State",
-        help = "Opt in to scrubbed provider request and response traces under the active run directory."
-    )]
-    pub trace: bool,
+    pub planner_provider: Option<ProviderArg>,
     #[arg(
         long,
         default_value = "http://localhost:11434",
@@ -645,31 +479,11 @@ pub struct Cli {
     pub max_iterations: usize,
     #[arg(
         long,
-        default_value_t = 0,
-        value_parser = clap::value_parser!(u8).range(0..=20),
-        help_heading = "Planning and Verification",
-        help = "Automatically execute at most this many validated Recovery Plans after a failed UltraPlan execution, including direct actions, matching REPL commands, and resume (0 disables; total plan executions are at most 1 + this value)."
-    )]
-    pub recovery_plan_auto_runs: u8,
-    #[arg(
-        long,
         value_parser = clap::value_parser!(u64).range(1..),
         help_heading = "Models and Providers",
         help = "Set connect and whole-request timeouts for provider calls."
     )]
     pub chat_timeout_secs: Option<u64>,
-    // Issue #1236: kept out of the public flag count (like `--completion-contract-json`)
-    // so the advertised application-flag total and its bilingual references stay
-    // unchanged. `N` means "stop the step on the Nth occurrence of the same
-    // recoverable tool error"; the default is 3.
-    #[arg(
-        long,
-        hide = true,
-        value_parser = parse_positive_usize,
-        help_heading = "Planning and Verification",
-        help = "Stop a minimal-loop step on this occurrence of the same recoverable tool error."
-    )]
-    pub recoverable_tool_error_repeat_limit: Option<usize>,
     // Issue #1192: kept out of the public flag count (like `--completion-contract-json`)
     // so the advertised application-flag total, documented in the guide index, is
     // unchanged. The flags are real and documented in the CLI reference; they are
@@ -706,12 +520,143 @@ pub struct Cli {
     pub chat_retries: usize,
     #[arg(
         long,
-        value_enum,
-        value_name = "on|off",
-        help_heading = "Display",
-        help = "Carry provider output as a stream and, where an interactive stdin and stdout TTY makes visible chunks possible, render executor and repair chunks (planner machine output stays hidden). An explicit `on` also streams the `openai-compatible` transport where nothing is rendered."
+        value_name = "ID@VERSION",
+        help_heading = "Planning and Verification",
+        help = "Activate an exact-version pack. A conflicting preset pack is rejected before the run."
     )]
-    pub stream: Option<StreamArg>,
+    pub pack: Option<String>,
+    #[arg(
+        long,
+        value_name = "SHA256",
+        requires = "pack",
+        help_heading = "Planning and Verification",
+        help = "Require the selected pack's exact-byte hash. Requires `--pack`."
+    )]
+    pub pack_hash: Option<String>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Planning and Verification",
+        help = "Load local packs and `profiles/<id>/manifest.toml` draft profiles. External profiles are forced to draft and pinned by exact-byte hash."
+    )]
+    pub extension_root: Option<PathBuf>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "stable|legacy",
+        help_heading = "Planning and Verification",
+        help = "Choose prompt section order for A/B measurement."
+    )]
+    pub prompt_layout: Option<PromptLayoutArg>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "profile|none",
+        help_heading = "Planning and Verification",
+        help = "Override planner-tier UltraPlan preset selection. `data/fix` can synthesize F1–F3 steps; `nextjs/fix` remains none-equivalent."
+    )]
+    pub plan_preset: Option<PlanPresetArg>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "create|fix|investigate",
+        help_heading = "Planning and Verification",
+        help = "Force intent instead of goal-based resolution."
+    )]
+    pub intent: Option<IntentArg>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "off|jev",
+        help_heading = "Planning and Verification",
+        help = "Classify a direct `--prompt` request with TypeSafe jev (key from JEV_API_KEY) to add request guidance. Default off."
+    )]
+    pub request_pattern: Option<RequestPatternArg>,
+    #[arg(
+        long,
+        requires = "workflow",
+        help_heading = "Planning and Verification",
+        help = "Supply the existing failed origin run workspace for `--workflow`."
+    )]
+    pub origin: Option<PathBuf>,
+    #[arg(
+        long,
+        help_heading = "Planning and Verification",
+        help = "Set a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`."
+    )]
+    pub profile: Option<String>,
+    #[arg(
+        long,
+        default_value = "default",
+        help_heading = "Planning and Verification",
+        help = "Pass the plan presentation/generation style."
+    )]
+    pub style: String,
+    #[arg(
+        long,
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u8).range(0..=20),
+        help_heading = "Planning and Verification",
+        help = "Automatically execute at most this many validated Recovery Plans after a failed UltraPlan execution, including direct actions, matching REPL commands, and resume (0 disables; total plan executions are at most 1 + this value)."
+    )]
+    pub recovery_plan_auto_runs: u8,
+    // Issue #1236: kept out of the public flag count (like `--completion-contract-json`)
+    // so the advertised application-flag total and its bilingual references stay
+    // unchanged. `N` means "stop the step on the Nth occurrence of the same
+    // recoverable tool error"; the default is 3.
+    #[arg(
+        long,
+        hide = true,
+        value_parser = parse_positive_usize,
+        help_heading = "Planning and Verification",
+        help = "Stop a minimal-loop step on this occurrence of the same recoverable tool error."
+    )]
+    pub recoverable_tool_error_repeat_limit: Option<usize>,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Workspace and State",
+        help = "Allow every tool and skip resume confirmation; recognized Bash writes remain workspace-confined. It never auto-kills a busy-port owner. Use only in a trusted workspace."
+    )]
+    pub yes: bool,
+    #[arg(
+        long,
+        value_name = "read|write|bash:verify",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help_heading = "Workspace and State",
+        help = "Allow only the selected tool classes; repeat or comma-separate read, write, and bash:verify. Selected mutations are auto-approved, while omitted classes are blocked."
+    )]
+    pub allow: Vec<crate::tools::allow_policy::AllowTarget>,
+    #[arg(
+        long,
+        help_heading = "Workspace and State",
+        help = "Load the named saved minimal-loop session for a direct `--prompt` run."
+    )]
+    pub resume: Option<String>,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Workspace and State",
+        help = crate::tools::offline_policy::CLI_HELP
+    )]
+    pub offline: bool,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "auto|required|off",
+        default_value = "auto",
+        help_heading = "Workspace and State",
+        help = "Select the OS write sandbox for Bash and verifier commands. `auto` applies it when the backend is available and otherwise continues with lexical checks only; `required` fails those commands when the backend is unavailable; `off` keeps the previous behavior."
+    )]
+    pub sandbox: crate::tools::os_sandbox::SandboxMode,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Workspace and State",
+        help = "Opt in to scrubbed provider request and response traces under the active run directory."
+    )]
+    pub trace: bool,
     #[arg(
         long,
         help_heading = "Workspace and State",
@@ -734,6 +679,61 @@ pub struct Cli {
     #[arg(
         long,
         value_enum,
+        value_name = "en|ja",
+        help_heading = "Display",
+        help = "Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LANG > default ja."
+    )]
+    pub lang: Option<LangArg>,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        requires = "runs",
+        help_heading = "Display",
+        help = "Show the selected run's events in chronological order. Requires `--runs <ID>`."
+    )]
+    pub events: bool,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "phase|tool|provider",
+        requires = "events",
+        help_heading = "Display",
+        help = "Filter a selected run's events by phase, tool, or provider."
+    )]
+    pub filter: Option<RunEventFilterArg>,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        requires = "json_action",
+        help_heading = "Display",
+        help = "Render --doctor, --extensions, --runs, or --operator-check output as stable machine-readable JSON."
+    )]
+    pub json: bool,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Display",
+        help = "Suppress presentation narration."
+    )]
+    pub quiet: bool,
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help_heading = "Display",
+        help = "Append one machine-readable terminal run summary as the final stdout line. Omitting it preserves existing stdout bytes."
+    )]
+    pub summary_json: bool,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "on|off",
+        help_heading = "Display",
+        help = "Carry provider output as a stream and, where an interactive stdin and stdout TTY makes visible chunks possible, render executor and repair chunks (planner machine output stays hidden). An explicit `on` also streams the `openai-compatible` transport where nothing is rendered."
+    )]
+    pub stream: Option<StreamArg>,
+    #[arg(
+        long,
+        value_enum,
         value_name = "on|off",
         help_heading = "Display",
         help = "Control the fixed TUI footer; off keeps scrollback breadcrumbs."
@@ -753,6 +753,7 @@ pub struct Cli {
     pub enable_kev: bool,
     #[arg(
         trailing_var_arg = true,
+        help_heading = "Goal",
         help = "Describe the goal for plan actions; multiple trailing words are joined."
     )]
     pub goal: Vec<String>,

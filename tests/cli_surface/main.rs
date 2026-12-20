@@ -4,6 +4,7 @@ mod cli_parse;
 mod doctor_cli;
 mod eval_script_contract;
 mod headless_approval;
+mod issue1368_help_sections;
 mod issue218_220_cli_errors;
 mod issue230_cli_safety;
 mod issue514_doctor_network_docs;

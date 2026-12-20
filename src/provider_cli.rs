@@ -89,6 +89,14 @@ pub fn command() -> clap::Command {
         )
 }
 
+fn parse_command() -> clap::Command {
+    let mut command = command();
+    command.build();
+    command
+        .mut_arg("help", |argument| argument.help_heading("Help"))
+        .mut_arg("version", |argument| argument.help_heading("Help"))
+}
+
 pub fn parse() -> ParsedCli {
     parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
 }
@@ -99,7 +107,7 @@ where
     T: Into<OsString> + Clone,
 {
     let arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-    let mut matches = command().try_get_matches_from(arguments)?;
+    let mut matches = parse_command().try_get_matches_from(arguments)?;
     let executor_openai_compatible = matches_provider(&matches, "provider", OPENAI_COMPATIBLE);
     let planner_openai_compatible =
         matches_provider(&matches, "planner_provider", OPENAI_COMPATIBLE);
