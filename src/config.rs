@@ -1056,11 +1056,11 @@ pub(super) fn read_top_level_key_with_paths<T>(
         if let Err(error) = text.parse::<toml::Table>() {
             bail!("{}", validation::invalid_toml_location(path, &text, &error));
         }
-        // Issue #1219: a file that supplies a key registers its other top-level
-        // keys' `${ENV}` expansions for redaction too. Validate the whole file
-        // the same way, but let the first layer that sets `target_key` decide,
-        // and do not expand files that lack it.
-        let mut entries: Vec<(usize, String, String)> = Vec::new();
+        // Issue #1219: develop parsed every top-level key of a file it opened,
+        // so each key's `${ENV}` expansion was registered for redaction even
+        // when another key was the one being read. Validate the whole file the
+        // same way, but let the first layer that sets `target_key` decide.
+        let mut found: Option<Sourced<T>> = None;
         for (index, raw_line) in text.lines().enumerate() {
             let line_no = index + 1;
             toml_comment::reject_uninterpretable(path, line_no, raw_line)?;
@@ -1071,21 +1071,16 @@ pub(super) fn read_top_level_key_with_paths<T>(
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            entries.push((line_no, key.trim().to_string(), value.trim().to_string()));
-        }
-        if !entries.iter().any(|(_, key, _)| key == target_key) {
-            continue;
-        }
-        let mut found: Option<Sourced<T>> = None;
-        for (line_no, key, value) in entries {
+            let key = key.trim();
+            let value = value.trim();
             if key == target_key {
                 found = Some(sourced(
-                    parse(path, line_no, &key, &value)?,
+                    parse(path, line_no, key, value)?,
                     config_file_source(path),
                 ));
                 continue;
             }
-            let _ = parse_top_level_key(path, line_no, &key, &value);
+            let _ = parse_top_level_key(path, line_no, key, value);
         }
         if found.is_some() {
             return Ok(found);

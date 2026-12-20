@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
 
 use crate::cli::LangArg;
 use crate::tui::boundary_shell::locale::GateOneLocale;
@@ -21,7 +23,51 @@ fn cli_locale(lang: Option<LangArg>) -> Option<GateOneLocale> {
     })
 }
 
+fn declares_lang(paths: &[PathBuf]) -> anyhow::Result<bool> {
+    for path in paths {
+        let path = path.as_path();
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        if let Err(error) = text.parse::<toml::Table>() {
+            bail!(
+                "{}",
+                super::validation::invalid_toml_location(path, &text, &error)
+            );
+        }
+        for (index, raw_line) in text.lines().enumerate() {
+            let line_no = index + 1;
+            super::toml_comment::reject_uninterpretable(path, line_no, raw_line)?;
+            let line = super::strip_toml_comment(raw_line).trim();
+            if line.starts_with('[') {
+                break;
+            }
+            if let Some((key, _)) = line.split_once('=')
+                && key.trim() == "lang"
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+fn configured_with_paths(paths: &[PathBuf]) -> anyhow::Result<Option<GateOneLocale>> {
+    if !declares_lang(paths)? {
+        return Ok(None);
+    }
+    Ok(super::read_top_level_key_with_paths(paths, "lang", parse_value)?.map(|value| value.value))
+}
+
 fn configured(root: &Path) -> anyhow::Result<Option<GateOneLocale>> {
+    if !declares_lang(&super::config_paths(root))? {
+        return Ok(None);
+    }
     Ok(super::read_top_level_key(root, "lang", parse_value)?.map(|value| value.value))
 }
 
@@ -49,8 +95,7 @@ pub(super) fn resolve_with_home(
     lang: Option<&str>,
 ) -> anyhow::Result<GateOneLocale> {
     let paths = super::default_preset::config_paths_with_home(root, home);
-    let config =
-        super::read_top_level_key_with_paths(&paths, "lang", parse_value)?.map(|value| value.value);
+    let config = configured_with_paths(&paths)?;
     Ok(GateOneLocale::resolve(
         cli_locale(cli_lang),
         config,
