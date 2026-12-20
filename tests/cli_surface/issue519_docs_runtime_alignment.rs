@@ -564,7 +564,7 @@ fn bilingual_docs_record_the_issue_519_contract() {
         "Gate 3/4 dedicated commands",
         "`/directive <instruction>`",
         "`/confirm-directive <hash>`",
-        "switches only among the four built-in providers",
+        "switches only among the five built-in providers",
     ] {
         assert!(slash_en.contains(marker), "{EN_SLASH} missing {marker:?}");
     }
@@ -594,7 +594,7 @@ fn bilingual_docs_record_the_issue_519_contract() {
         "`--doctor` is the exception",
         "`--json` applies to",
         "needs its base URL",
-        "switches only among the four built-in providers",
+        "switches only among the five built-in providers",
     ] {
         assert!(cli_en.contains(marker), "{EN_CLI} missing {marker:?}");
     }
