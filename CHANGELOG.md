@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.22] - 2026-12-20
+
+### Added
+
+- Providers: Anthropic is a built-in provider (`--provider anthropic`, `--planner-provider anthropic`, preset `provider = "anthropic"`) using native tool calling through the Messages API. The key comes from `ANTHROPIC_API_KEY` in the process environment or `~/.commandagent/credentials.env` (a workspace `.env` is not read) and is registered for secret scrubbing. There is no default model, so `--model` is required; `--think`, `--api responses` and a run budget are refused before anything is sent. HTTP redirects are not followed, and error text and eval events redact the key before truncating. `--doctor` checks the key and reachability (skipped with a warning under `--offline`), `--init` detects the key, and the REPL accepts `/provider anthropic`. Streaming is not included. As with OpenAI and Gemini, `--offline` does not block sending to the provider. (#1367)
+- Distribution: release builds add `aarch64-unknown-linux-musl`, so `install.sh` and the Homebrew formula cover Linux on ARM64, and the guide documents WSL2. (#1369)
+
+### Changed
+
+- Gate 1: the CLI confirmation card follows the language setting (`--lang en|ja` or the top-level `lang` key in `config.toml`), including the draft card for fix and investigate work. (#1146)
+- CLI help: `commandagent --help` starts with a Quick Start section (`--provider`, `--model`, `--preset`, `--no-preset`) followed by the actions, with `--init`, `--doctor` and `--prompt` first; `commandagent -h` shows only these seven basic options and points to `--help` for the rest. Flag names, defaults, conflicts, exit codes, completions and the man page descriptions are unchanged; only the order of the man page options changes. (#1368)
+
 ## [0.1.21] - 2026-12-20
 
 ### Added
