@@ -85,6 +85,7 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
             "reasoning_replay_dropped_types",
         ],
     ),
+    ("repeat_failure_guard", &["history_len"]),
     (
         "stage_deadline_exceeded",
         &[
@@ -603,6 +604,8 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "repair_start_write_guidance_queued",
     "repair_target_reclassified",
     "repair_unreachable",
+    "repeat_error_advisory",
+    "repeat_failure_guard",
     "replay_turn_unrecorded",
     "replayed",
     "reported",
@@ -648,6 +651,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "running",
     "runtime_bash_policy",
     "runtime_sha256",
+    "same_command",
     "schema_limit_exceeded",
     "schema_mismatch",
     "schema_refusal_limit",

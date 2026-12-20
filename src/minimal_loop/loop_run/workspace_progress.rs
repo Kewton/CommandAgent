@@ -207,6 +207,11 @@ impl WorkspaceProgress {
     }
 }
 
+/// Issue #1419: the current workspace fingerprint for the repeat-failure guard.
+pub(super) fn workspace_fingerprint(root: &Path) -> Option<BTreeMap<String, String>> {
+    snapshot(root)
+}
+
 /// Read the workspace status and fingerprint the entries that count as
 /// progress. Returns `None` when Git cannot give a trustworthy, bounded view.
 fn snapshot(root: &Path) -> Option<BTreeMap<String, String>> {

@@ -564,10 +564,98 @@ fn assert_no_low_budget_notice(id: &str, trace: &Trace) {
     );
 }
 
+// Issue #1419: the default-on repeat-failure guard. Keep the exact text here,
+// never import the production wording, so a drift fails this test.
+
+const REPEAT_FAILURE_EVENT: &str = "repeat_failure_guard";
+const REPEAT_FAILURE_NOTICE: &str = "[CommandAgent Guard Notice] The same command failed before and nothing has changed since (no edit, no workspace change, no successful command). Before retrying the same command, inspect root cause lines or modify code hypothesis.";
+const REPEAT_FAILURE_NOTICE_ROW: &str = "no-writes";
+const REPEAT_FAILURE_EVENT_ROWS: [&str; 2] = ["no-writes", "same-response-reset"];
+
+/// Issue #1419: verify the guard event on the two rows it fires on, assert no
+/// blocked event anywhere, and strip the event before the base comparison.
+fn without_repeat_failure_event(id: &str, lines: &mut Vec<String>) {
+    let is_event = |line: &String| {
+        serde_json::from_str::<Value>(line).unwrap()["event"] == REPEAT_FAILURE_EVENT
+    };
+    let events: Vec<Value> = lines
+        .iter()
+        .filter(|line| is_event(line))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for event in &events {
+        assert_ne!(
+            event["stage"], "blocked",
+            "{id}: unexpected #1419 blocked event {event}"
+        );
+    }
+    if !REPEAT_FAILURE_EVENT_ROWS.contains(&id) {
+        assert!(
+            events.is_empty(),
+            "{id}: unexpected #1419 guard event {events:?}"
+        );
+        return;
+    }
+    assert_eq!(events.len(), 1, "{id}: one #1419 guard event: {events:?}");
+    let event = &events[0];
+    assert_eq!(event["stage"], "notice", "{id}");
+    assert_eq!(event["strike"], 1, "{id}");
+    assert!(
+        event["history_len"].as_u64().is_some_and(|len| len >= 1),
+        "{id}: {event}"
+    );
+    assert_eq!(event["reason"], "same_command", "{id}");
+    lines.retain(|line| !is_event(line));
+}
+
+fn repeat_failure_notice_occurrences(text: &str) -> usize {
+    text.matches(REPEAT_FAILURE_NOTICE).count()
+}
+
+/// Issue #1419: the notice is appended to the last tool result of turn four and
+/// reaches the fifth request only on `no-writes`. Verify it and strip it before
+/// the base request comparison.
+fn without_repeat_failure_notice(id: &str, requests: &mut [Vec<ConversationMessage>]) {
+    let total: usize = requests
+        .iter()
+        .flatten()
+        .map(|message| repeat_failure_notice_occurrences(&message.content))
+        .sum();
+    if id != REPEAT_FAILURE_NOTICE_ROW {
+        assert_eq!(total, 0, "{id}: unexpected #1419 notice");
+        return;
+    }
+    assert_eq!(total, 1, "{id}: the #1419 notice must appear exactly once");
+    let fifth = requests
+        .get_mut(4)
+        .unwrap_or_else(|| panic!("{id}: request 5 is missing"));
+    let index = fifth
+        .iter()
+        .rposition(|message| message.role == "tool")
+        .unwrap_or_else(|| panic!("{id}: no tool message in request 5"));
+    let message = &mut fifth[index];
+    assert!(
+        message.content.ends_with(REPEAT_FAILURE_NOTICE),
+        "{id}: the #1419 notice must end the last tool message: {}",
+        message.content
+    );
+    let stripped = message.content.strip_suffix(REPEAT_FAILURE_NOTICE).unwrap();
+    let stripped = stripped.strip_suffix('\n').unwrap_or(stripped);
+    message.content = stripped.to_string();
+    let remaining: usize = requests
+        .iter()
+        .flatten()
+        .map(|message| repeat_failure_notice_occurrences(&message.content))
+        .sum();
+    assert_eq!(remaining, 0, "{id}: the notice was not fully stripped");
+}
+
 fn check_budget_row(row: &Value) -> Map<String, Value> {
     let id = row["id"].as_str().unwrap();
     let mut trace = run(row);
     strip_low_budget_notice(row, &mut trace);
+    without_repeat_failure_event(id, &mut trace.lines);
+    without_repeat_failure_notice(id, &mut trace.requests);
     assert_base_behavior(row, &trace);
     let mut object = budget_object(row, &trace);
     let expected = row["expect"]["budget_fields"].as_object().unwrap();
@@ -669,6 +757,8 @@ fn check_other_site_row(row: &Value) {
     assert_no_low_budget_notice(id, &trace);
     without_output_limit_sentence(id, &mut trace.requests);
     without_output_limit_event(id, &mut trace.lines);
+    without_repeat_failure_event(id, &mut trace.lines);
+    without_repeat_failure_notice(id, &mut trace.requests);
     assert_base_behavior(row, &trace);
     let object = budget_object(row, &trace);
     for field in BUDGET_FIELDS {

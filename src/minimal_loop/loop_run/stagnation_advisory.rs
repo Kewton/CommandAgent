@@ -113,10 +113,10 @@ impl StagnationAdvisory {
         } else {
             return None;
         };
-        if self.tool_turns.saturating_sub(self.last_advisory_turn) <= ADVISORY_COOLDOWN_TURNS {
+        if !self.advisory_cooldown(false) {
             return None;
         }
-        self.last_advisory_turn = self.tool_turns;
+        self.advisory_cooldown(true);
         if trigger == AdvisoryTrigger::NoEditTurnCap {
             self.no_edit_cap_emitted = true;
         }
@@ -132,6 +132,18 @@ impl StagnationAdvisory {
             }),
         );
         Some(text(trigger, self.tool_turns, self.read_only_streak))
+    }
+
+    /// Issue #1419: the cooldown shared with the repeat-failure guard. Returns
+    /// whether an advisory may be given now; `start` restarts the shared
+    /// cooldown at the current turn.
+    pub(super) fn advisory_cooldown(&mut self, start: bool) -> bool {
+        let allowed =
+            self.tool_turns.saturating_sub(self.last_advisory_turn) > ADVISORY_COOLDOWN_TURNS;
+        if start {
+            self.last_advisory_turn = self.tool_turns;
+        }
+        allowed
     }
 }
 

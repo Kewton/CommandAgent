@@ -1,0 +1,3 @@
+{"event":"repeat_failure_guard","stage":"notice","strike":1,"history_len":1,"reason":"same_command"}
+{"event":"repeat_failure_guard","stage":"blocked","strike":2,"history_len":1,"reason":"same_command"}
+{"event":"repeat_error_advisory","count":3}

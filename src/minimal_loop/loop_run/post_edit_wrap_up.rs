@@ -178,7 +178,7 @@ pub(super) fn guidance_message(guidance: &str) -> String {
 /// Whether a formatted `Bash` result is a real command outcome. The tool and
 /// the shell-control split both start with one of these two lines; a refusal,
 /// a policy message, or any other text does not.
-fn is_executed_outcome(formatted: &str) -> bool {
+pub(super) fn is_executed_outcome(formatted: &str) -> bool {
     matches!(
         formatted.lines().next(),
         Some(line) if line.starts_with("outcome: ") || line.starts_with("combined_outcome: ")

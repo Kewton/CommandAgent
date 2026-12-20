@@ -1,0 +1,12 @@
+{
+  "issue": "#1419",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "owner": "src/minimal_loop/loop_run/repeat_failure_guard.rs: repeat-failure guard events",
+  "origin_note": "Issue #1419 regression rows derived from the fixed guard and advisory event shapes; no real host path, secret, provider response, or recorded run is stored",
+  "derived_fixture": "src/minimal_loop/loop_run/repeat_failure_guard/tests.rs includes the fixture and drives the guard and the minimal loop",
+  "regenerate_digests": "shasum -a 256 fixtures/events.jsonl",
+  "fixture_sha256": {
+    "events.jsonl": "825c7928bba6cf645019da6866994f69de7e315e36f7f41b9b528c52dbd860b9"
+  }
+}
