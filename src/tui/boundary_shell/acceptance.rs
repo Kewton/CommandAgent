@@ -29,6 +29,7 @@ pub struct TerminalPresentation {
     pub acceptance_sheet: String,
     pub full: bool,
     pub section5: Option<String>,
+    pub unmeasured_complete: bool,
 }
 
 impl TerminalPresentation {
@@ -49,6 +50,7 @@ impl TerminalPresentation {
             acceptance_sheet,
             full,
             section5,
+            unmeasured_complete: false,
         })
     }
 }

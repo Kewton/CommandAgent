@@ -1,3 +1,5 @@
+#[path = "repl/model_switch.rs"]
+pub mod model_switch;
 #[path = "repl/pack_selection.rs"]
 pub mod pack_selection;
 
@@ -9,6 +11,12 @@ use rustyline::error::ReadlineError;
 
 use crate::config::Config;
 use crate::tools::profile_tools::pre_run::refused_before_gate_one;
+#[cfg(test)]
+use crate::tui::boundary_shell::interactive_confirm::handle_gate_one_input;
+use crate::tui::boundary_shell::interactive_confirm::{
+    GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one,
+    handle_gate_one_input_with_explicit,
+};
 use crate::tui::editor::{PromptInterruptAction, ReplEditor, normalize_multiline_input};
 use crate::tui::markdown::TerminalMarkdownRenderer;
 use crate::tui::{InteractionUi, OutputRenderer, TerminalUi};
@@ -24,6 +32,7 @@ pub(crate) fn run_with_pack_context(
 ) -> anyhow::Result<()> {
     crate::planner::structured_stages::session_policy::resolve_from_env()?;
     let stdin_is_terminal = io::stdin().is_terminal();
+    let interactive_tty = stdin_is_terminal && io::stdout().is_terminal();
     if !stdin_is_terminal {
         if !config.fresh_session
             && let Some(resume) = config.resume.as_deref()
@@ -62,17 +71,17 @@ pub(crate) fn run_with_pack_context(
     let mut last_result = None;
 
     loop {
-        let line = if let Some(line) = ui.take_queued_input() {
+        let (line, from_queue) = if let Some(line) = ui.take_queued_input() {
             eprintln!(
                 "processing queued: {}",
                 crate::tui::input_queue::preview(&line)
             );
-            line
+            (line, true)
         } else {
             let _prompt_guard = ui.pause_for_prompt();
             let pending = ui.take_pending_input().unwrap_or_default();
             match editor.readline_with_initial("commandagent> ", (&pending, "")) {
-                Ok(line) => line,
+                Ok(line) => (line, false),
                 Err(ReadlineError::Interrupted) => match editor.take_interrupt_action() {
                     PromptInterruptAction::ClearLine => continue,
                     PromptInterruptAction::WarnBeforeExit => {
@@ -85,8 +94,55 @@ pub(crate) fn run_with_pack_context(
                 Err(err) => return Err(err.into()),
             }
         };
-        let line = normalize_multiline_input(&line);
+        let raw_line = line;
+        let line = normalize_multiline_input(&raw_line);
         let line = line.trim();
+        let strict_confirmation = strict_confirmation_enabled();
+        let pending_confirm = match handle_gate_one_input_with_explicit(
+            &raw_line,
+            line.strip_prefix("/confirm ").map(str::trim),
+            awaiting_confirmation_hash(boundary_shell.state()),
+            strict_confirmation,
+            interactive_tty,
+            from_queue,
+        ) {
+            GateOneInput::EmptyRefused { message } => {
+                render_and_remember(&renderer, &mut last_result, message)?;
+                ui.reset_interrupt();
+                continue;
+            }
+            GateOneInput::Cancel => {
+                match cancel_pending_gate_one(&mut boundary_shell, &mut active_pack_directory) {
+                    Ok(()) => {
+                        render_and_remember(
+                            &renderer,
+                            &mut last_result,
+                            "Cancelled the pending Gate 1 card; returning to Collecting.",
+                        )?;
+                    }
+                    Err(error) => {
+                        render_and_remember(
+                            &renderer,
+                            &mut last_result,
+                            format!("Cancellation refused: {error}"),
+                        )?;
+                    }
+                }
+                ui.reset_interrupt();
+                continue;
+            }
+            GateOneInput::ShorthandRefused { message } => {
+                render_and_remember(
+                    &renderer,
+                    &mut last_result,
+                    format!("Confirmation refused: {message}"),
+                )?;
+                ui.reset_interrupt();
+                continue;
+            }
+            GateOneInput::Confirm { supplied_hash } => Some(supplied_hash),
+            GateOneInput::Other => None,
+        };
         if line.is_empty() {
             continue;
         }
@@ -97,29 +153,23 @@ pub(crate) fn run_with_pack_context(
         let _ = editor.add_history_entry(line);
         let words = crate::tui::slash::parse_words(line);
         match words.first().map(String::as_str) {
-            Some("/model") => {
-                let result = update_executor_model(&config, &words).map(|updated| {
-                    config = updated;
-                    ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
-                    format!(
-                        "Executor model set to `{}` for new Gate 1 cards. Existing cards remain unchanged.",
-                        config.model
-                    )
-                });
-                render_command_result(&renderer, &mut last_result, result)?;
-                ui.reset_interrupt();
-                continue;
-            }
-            Some("/provider") => {
-                let result = update_executor_provider(&config, &words).and_then(|updated| {
-                    let replacement = crate::providers::client_from_config(&updated, false)?;
-                    config = updated;
-                    execution = replacement;
-                    ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
-                    Ok(format!(
-                        "Executor provider set to `{}` for new Gate 1 cards. Existing cards remain unchanged.",
-                        config.provider.as_str()
-                    ))
+            Some("/model") | Some("/provider") => {
+                let command = words[0].as_str();
+                let result = model_switch::handle_command(
+                    &mut config,
+                    &mut execution,
+                    &mut planner,
+                    command,
+                    &words[1..],
+                    &pack_context,
+                    &model_switch::RealBackend,
+                )
+                .map(|outcome| match outcome {
+                    model_switch::Outcome::Applied(message) => {
+                        ui.publish_status(crate::tui::status::UiStatus::from_config(&config));
+                        message
+                    }
+                    model_switch::Outcome::Display(message) => message,
                 });
                 render_command_result(&renderer, &mut last_result, result)?;
                 ui.reset_interrupt();
@@ -160,6 +210,15 @@ pub(crate) fn run_with_pack_context(
                 continue;
             }
             _ => {}
+        }
+        if words.first().map(String::as_str) == Some("/detail") {
+            let detail = match require_no_arguments(&words, "/detail") {
+                Ok(()) => render_gate_one_detail(&config, boundary_shell.state(), &pack_context),
+                Err(error) => Err(error),
+            };
+            render_command_result(&renderer, &mut last_result, detail)?;
+            ui.reset_interrupt();
+            continue;
         }
         if line == "/packs" {
             let (profile, intent) = active_identity
@@ -215,6 +274,11 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             };
+            if let Some(message) = generic_pack_refusal(&identity) {
+                render_and_remember(&renderer, &mut last_result, message)?;
+                ui.reset_interrupt();
+                continue;
+            }
             let changed = begin_gate_four_pack_change(
                 &mut boundary_shell,
                 &identity,
@@ -234,11 +298,18 @@ pub(crate) fn run_with_pack_context(
                 }
             };
             let changed = changed.clone();
-            let card = render_gate_one_card(&config, &changed, &pack_context)?;
+            let full_card = render_gate_one_full_card(&config, &changed, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 pack change proposal",
-                &card,
+                &full_card,
+            )?;
+            let card = render_gate_one_card(
+                &config,
+                &changed,
+                &pack_context,
+                interactive_tty,
+                strict_confirmation,
             )?;
             render_and_remember(&renderer, &mut last_result, card)?;
             active_pack_directory = changed_directory;
@@ -316,6 +387,16 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             };
+            if let Some(message) = crate::tui::boundary_shell::generic_route::is_generic_profile(
+                &identity.profile,
+            )
+            .then_some(
+                crate::tui::boundary_shell::generic_route::GENERIC_CONFIRM_DIRECTIVE_OUT_OF_SCOPE,
+            ) {
+                render_and_remember(&renderer, &mut last_result, message)?;
+                ui.reset_interrupt();
+                continue;
+            }
             let directive =
                 match confirm_directive_for(&mut boundary_shell, &identity, directive_hash) {
                     Ok(directive) => directive,
@@ -381,11 +462,12 @@ pub(crate) fn run_with_pack_context(
                     )
                 })
             });
-            let generated = crate::tui::boundary_shell::sheet::generate(
-                &identity,
-                config.eval_events_path.as_deref(),
-                result.is_ok(),
-            )?;
+            let (generated, unmeasured_complete) =
+                crate::tui::boundary_shell::sheet::generate_with_outcome(
+                    &identity,
+                    config.eval_events_path.as_deref(),
+                    result.is_ok(),
+                )?;
             let generated = crate::tui::boundary_shell::sheet::with_directive_metadata(
                 generated,
                 &continuation,
@@ -397,10 +479,11 @@ pub(crate) fn run_with_pack_context(
                 continuation.directive_round,
                 config.eval_events_path.as_deref(),
             )?;
-            let terminal = boundary_shell.present_terminal(
+            let terminal = boundary_shell.present_terminal_with_unmeasured_complete(
                 generated.markdown,
                 generated.full,
                 generated.section5,
+                unmeasured_complete,
             )?;
             let rendered = present_and_record_terminal(
                 &config,
@@ -414,11 +497,11 @@ pub(crate) fn run_with_pack_context(
             ui.reset_interrupt();
             continue;
         }
-        if let Some(card_hash) = line.strip_prefix("/confirm ").map(str::trim) {
+        if let Some(card_hash) = pending_confirm.as_deref() {
             let resolved_hash = match resolve_confirmation_hash(
                 boundary_shell.state(),
                 card_hash,
-                strict_confirmation_enabled(),
+                strict_confirmation,
             ) {
                 Ok(hash) => hash,
                 Err(error) => {
@@ -474,21 +557,23 @@ pub(crate) fn run_with_pack_context(
                     )
                 })
             });
-            let generated = crate::tui::boundary_shell::sheet::generate(
-                &identity,
-                config.eval_events_path.as_deref(),
-                result.is_ok(),
-            )?;
+            let (generated, unmeasured_complete) =
+                crate::tui::boundary_shell::sheet::generate_with_outcome(
+                    &identity,
+                    config.eval_events_path.as_deref(),
+                    result.is_ok(),
+                )?;
             let sheet_path = crate::tui::boundary_shell::sheet::persist_for_events(
                 &config.state_dir,
                 &identity,
                 &generated,
                 config.eval_events_path.as_deref(),
             )?;
-            let terminal = boundary_shell.present_terminal(
+            let terminal = boundary_shell.present_terminal_with_unmeasured_complete(
                 generated.markdown,
                 generated.full,
                 generated.section5,
+                unmeasured_complete,
             )?;
             let rendered = present_and_record_terminal(
                 &config,
@@ -599,11 +684,18 @@ pub(crate) fn run_with_pack_context(
                     continue;
                 }
             };
-            let card = render_gate_one_card(&config, identity, &pack_context)?;
+            let full_card = render_gate_one_full_card(&config, identity, &pack_context)?;
             crate::tui::boundary_shell::transcript::append(
                 &config.state_dir,
                 "Gate 1 proposal",
-                &card,
+                &full_card,
+            )?;
+            let card = render_gate_one_card(
+                &config,
+                identity,
+                &pack_context,
+                interactive_tty,
+                strict_confirmation,
             )?;
             render_and_remember(&renderer, &mut last_result, card)?;
             // Keep the exact directory this card froze, so its confirmation
@@ -647,27 +739,47 @@ fn route_gate_one(
     {
         return Err(format!("Gate 1 request refused: {refused}"));
     }
+    let explicit_profile = config
+        .profile_explicit
+        .then(|| crate::planner::profile::ProfileId::parse(&config.profile));
     let deterministic = crate::tui::boundary_shell::route::deterministic_route(
         crate::tui::boundary_shell::route::RouteRequest {
             request: &parsed_request.request,
             workspace: &config.workspace_root,
             explicit: crate::tui::boundary_shell::route::ExplicitRouteBinding {
-                profile: config
-                    .profile_explicit
-                    .then(|| crate::planner::profile::ProfileId::parse(&config.profile)),
+                profile: explicit_profile.clone(),
                 intent: config.intent_override,
                 family: None,
             },
         },
     );
-    let proposal = crate::tui::boundary_shell::ambiguity::propose_route(
-        deterministic,
+    let mut proposal = if crate::tui::boundary_shell::generic_route::fallback_applicable(
+        &deterministic,
+        explicit_profile.as_ref(),
+    ) {
+        crate::tui::boundary_shell::generic_route::fallback_proposal(
+            &deterministic,
+            &parsed_request.request,
+            config.provider_label(crate::config::ProviderRole::Planner),
+            &config.planner_model,
+            config.intent_override,
+        )
+    } else {
+        crate::tui::boundary_shell::ambiguity::propose_route(
+            deterministic,
+            &parsed_request.request,
+            config.provider_label(crate::config::ProviderRole::Planner),
+            &config.planner_model,
+            planner,
+            config,
+            is_cancelled,
+        )
+    };
+    crate::tui::boundary_shell::generic_route::apply_classifier_fallback(
+        &mut proposal,
         &parsed_request.request,
-        config.provider_label(crate::config::ProviderRole::Planner),
-        &config.planner_model,
-        planner,
-        config,
-        is_cancelled,
+        config.intent_override,
+        explicit_profile.as_ref(),
     );
     let pack = gate_one_pack(
         pack_context,
@@ -758,9 +870,9 @@ fn confirm_gate_one(
     {
         return Err(format!("Confirmation refused: {refused}"));
     }
-    let _ = config;
     boundary_shell
         .confirm_with_validation(card_hash, |identity| {
+            revalidate_confirmed_model_and_provider(config, identity)?;
             revalidate_confirmed_pack(pack_context, identity, active_pack_directory).map_err(
                 |error| {
                     anyhow::anyhow!(
@@ -772,6 +884,37 @@ fn confirm_gate_one(
         })
         .map(|confirmed| confirmed.identity().clone())
         .map_err(|error| format!("Confirmation refused: {error}"))
+}
+
+/// The model/provider revalidation a Gate 1 confirmation makes before recording.
+/// A `/model` or `/provider` switch while the card awaited changes the live
+/// config; confirming the older card would record the old pins while executing
+/// the new settings, so it is refused instead.
+fn revalidate_confirmed_model_and_provider(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) -> anyhow::Result<()> {
+    let pins = &identity.pins;
+    let mut changed = Vec::new();
+    if pins.executor_provider != config.provider_label(crate::config::ProviderRole::Executor) {
+        changed.push("executor provider");
+    }
+    if pins.executor_model != config.model {
+        changed.push("executor model");
+    }
+    if pins.planner_provider != config.provider_label(crate::config::ProviderRole::Planner) {
+        changed.push("planner provider");
+    }
+    if pins.planner_model != config.planner_model {
+        changed.push("planner model");
+    }
+    if changed.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "model or provider changed since the Gate 1 card was shown ({}); submit the request again to review a new Gate 1 card, restore the previous model/provider, or run /cancel",
+        changed.join(", ")
+    )
 }
 
 /// The pack-level revalidation a Gate 1 confirmation makes before recording.
@@ -808,7 +951,9 @@ fn boundary_shell_for(config: &Config) -> crate::tui::boundary_shell::BoundarySh
     .with_workspace_root(config.workspace_root.clone())
 }
 
-fn render_gate_one_card(
+const DETAIL_REQUIRES_GATE_ONE: &str = "No Gate 1 card is awaiting confirmation; /detail shows the complete card only while a Gate 1 card awaits confirmation.";
+
+fn render_gate_one_full_card(
     config: &Config,
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     pack_context: &pack_selection::ReplPackContext,
@@ -818,6 +963,43 @@ fn render_gate_one_card(
         pack_context.locator(),
         config.eval_events_path.as_deref(),
     )
+}
+
+fn render_gate_one_card(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    pack_context: &pack_selection::ReplPackContext,
+    interactive_tty: bool,
+    strict_confirmation: bool,
+) -> anyhow::Result<String> {
+    if interactive_tty && !strict_confirmation {
+        return crate::tui::boundary_shell::compact_presentation::render_gate_one_compact(
+            identity,
+            pack_context.locator(),
+            config.eval_events_path.as_deref(),
+        );
+    }
+    render_gate_one_full_card(config, identity, pack_context)
+}
+
+fn render_gate_one_detail(
+    config: &Config,
+    state: &crate::tui::boundary_shell::BoundaryState,
+    pack_context: &pack_selection::ReplPackContext,
+) -> anyhow::Result<String> {
+    match state {
+        crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { identity, .. } => {
+            render_gate_one_full_card(config, identity, pack_context)
+        }
+        _ => Ok(DETAIL_REQUIRES_GATE_ONE.to_string()),
+    }
+}
+
+fn generic_pack_refusal(
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) -> Option<&'static str> {
+    crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile)
+        .then_some(crate::tui::boundary_shell::generic_route::GENERIC_PACK_UNAVAILABLE_MESSAGE)
 }
 
 /// `/directive`: proposes a directive for the run of `identity` at Gate 3 or Gate 4, or
@@ -835,6 +1017,13 @@ fn begin_directive_for<'a>(
     if let Some(refused) = identity.and_then(|identity| refused_for_held_pack(&identity.pack)) {
         return Err(format!("Directive refused: {refused}"));
     }
+    if let Some(identity) = identity
+        && crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile)
+    {
+        return Err(
+            crate::tui::boundary_shell::generic_route::GENERIC_DIRECTIVE_OUT_OF_SCOPE.to_string(),
+        );
+    }
     boundary_shell
         .begin_directive(raw, target_run_id, round)
         .map_err(|error| format!("Directive refused: {error}"))
@@ -848,6 +1037,12 @@ fn confirm_directive_for(
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
     directive_hash: &str,
 ) -> Result<crate::tui::boundary_shell::directive::PersistedDirective, String> {
+    if crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile) {
+        return Err(
+            crate::tui::boundary_shell::generic_route::GENERIC_CONFIRM_DIRECTIVE_OUT_OF_SCOPE
+                .to_string(),
+        );
+    }
     if let Some(refused) = refused_for_held_pack(&identity.pack) {
         return Err(format!("Directive confirmation refused: {refused}"));
     }
@@ -871,38 +1066,6 @@ fn resume_preflight_error(root: &Path, line: &str) -> Option<anyhow::Error> {
     }
     let target = words[1..].join(" ");
     crate::runs::prepare_resume(root, &target).err()
-}
-
-fn update_executor_model(config: &Config, words: &[String]) -> anyhow::Result<Config> {
-    let value = single_argument(words, "/model", "<id>")?;
-    if value.chars().any(char::is_whitespace) {
-        bail!("/model requires one model ID without whitespace");
-    }
-    if config.provider == crate::config::Provider::Openai {
-        crate::openai_model::validate_strict_id(value, "executor")?;
-    }
-    let mut updated = config.clone();
-    updated.model = value.to_string();
-    updated.field_sources.model = "repl".to_string();
-    Ok(updated)
-}
-
-fn update_executor_provider(config: &Config, words: &[String]) -> anyhow::Result<Config> {
-    let value = single_argument(words, "/provider", "<name>")?;
-    let provider = match value {
-        "ollama" => crate::config::Provider::Ollama,
-        "lm-studio" => crate::config::Provider::LmStudio,
-        "openai" => crate::config::Provider::Openai,
-        "gemini" => crate::config::Provider::Gemini,
-        _ => bail!("unknown provider `{value}`; expected ollama, lm-studio, openai, or gemini"),
-    };
-    if provider == crate::config::Provider::Openai {
-        crate::openai_model::validate_strict_id(&config.model, "executor")?;
-    }
-    let mut updated = config.clone();
-    updated.provider = provider;
-    updated.field_sources.provider = "repl".to_string();
-    Ok(updated)
 }
 
 fn update_profile(config: &Config, words: &[String]) -> anyhow::Result<Config> {
@@ -1220,18 +1383,23 @@ fn render_terminal(
             pack_context.locator(),
         );
     }
+    let generic_profile =
+        crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile);
     // "Available" means a card could actually choose it under the REPL's roots,
     // not merely that the admitted catalog lists one (Issue #1057).
-    let pack_change_available = pack_context
-        .locator()
-        .selectable(&identity.profile, &identity.intent)
-        .iter()
-        .any(|candidate| match &identity.pack {
-            crate::tui::boundary_shell::confirmation::PackSelection::None => true,
-            crate::tui::boundary_shell::confirmation::PackSelection::Pinned {
-                id, version, ..
-            } => candidate.id != *id || candidate.version != *version,
-        });
+    let pack_change_available = !generic_profile
+        && pack_context
+            .locator()
+            .selectable(&identity.profile, &identity.intent)
+            .iter()
+            .any(|candidate| match &identity.pack {
+                crate::tui::boundary_shell::confirmation::PackSelection::None => true,
+                crate::tui::boundary_shell::confirmation::PackSelection::Pinned {
+                    id,
+                    version,
+                    ..
+                } => candidate.id != *id || candidate.version != *version,
+            });
     crate::tui::boundary_shell::presentation::render_gate_four_with_locator(
         identity,
         terminal,
@@ -1254,7 +1422,9 @@ fn render_terminal(
             (
                 crate::tui::boundary_shell::acceptance::NextAction::PackChange,
                 pack_change_available,
-                if pack_change_available {
+                if generic_profile {
+                    "generic の profile には検証パックのカタログがない"
+                } else if pack_change_available {
                     "enter `/pack <id@version>`; returns to Gate 1"
                 } else {
                     "no alternative compatible admitted pack"
@@ -1262,8 +1432,12 @@ fn render_terminal(
             ),
             (
                 crate::tui::boundary_shell::acceptance::NextAction::HumanDirective,
-                true,
-                "enter `/directive <instruction>`; persisted confirmation is required",
+                !generic_profile,
+                if generic_profile {
+                    "generic の profile では追加指示の継続は対象外"
+                } else {
+                    "enter `/directive <instruction>`; persisted confirmation is required"
+                },
             ),
             (
                 crate::tui::boundary_shell::acceptance::NextAction::Close,
@@ -1347,7 +1521,13 @@ fn present_and_record_terminal(
             render_terminal_after_pack_change(identity, terminal, &error, &|text| text.to_string())
         }
     };
-    let gate = if terminal.full { "Gate 3" } else { "Gate 4" };
+    let gate = if terminal.full {
+        "Gate 3"
+    } else if terminal.unmeasured_complete {
+        "Unmeasured completion"
+    } else {
+        "Gate 4"
+    };
     let (transcript_template, display_template) = if terminal.full {
         (GATE3_TRANSCRIPT_FAIL_CLOSED, GATE3_DISPLAY_FAIL_CLOSED)
     } else {
@@ -1716,6 +1896,21 @@ mod tests {
         }
     }
 
+    fn pins_for(config: &Config) -> ExecutionPins {
+        ExecutionPins {
+            planner_provider: config
+                .provider_label(crate::config::ProviderRole::Planner)
+                .to_string(),
+            planner_model: config.planner_model.clone(),
+            executor_provider: config
+                .provider_label(crate::config::ProviderRole::Executor)
+                .to_string(),
+            executor_model: config.model.clone(),
+            preset: "profile".to_string(),
+            think: None,
+        }
+    }
+
     fn failed_shell(
         root: &std::path::Path,
     ) -> (
@@ -1796,26 +1991,40 @@ mod tests {
         .unwrap()
     }
 
+    struct NoProbeBackend;
+
+    impl model_switch::Backend for NoProbeBackend {
+        fn build_client(
+            &self,
+            _config: &Config,
+            _planner: bool,
+        ) -> anyhow::Result<Box<dyn crate::providers::ChatClient>> {
+            bail!("the display test builds no client")
+        }
+
+        fn probe_one(
+            &self,
+            _kind: crate::onboarding::detect::LocalProbeKind,
+            _base: &reqwest::Url,
+            _offline: bool,
+            _deadline: std::time::Duration,
+        ) -> crate::onboarding::detect::Detection {
+            crate::onboarding::detect::Detection::empty()
+        }
+    }
+
     #[test]
     fn session_switches_are_validated_and_preserve_planner_settings() {
         let config = session_config();
 
-        let model = update_executor_model(
-            &config,
-            &crate::tui::slash::parse_words("/model executor-new"),
-        )
-        .unwrap();
+        let model = model_switch::apply_model(&config, "executor-new").unwrap();
         assert_eq!(model.model, "executor-new");
         assert_eq!(model.provider, crate::config::Provider::Ollama);
         assert_eq!(model.planner_model, "planner-fixed");
         assert_eq!(model.planner_provider, crate::config::Provider::Gemini);
         assert_eq!(model.field_sources.model, "repl");
 
-        let provider = update_executor_provider(
-            &model,
-            &crate::tui::slash::parse_words("/provider lm-studio"),
-        )
-        .unwrap();
+        let provider = model_switch::apply_provider(&model, "lm-studio").unwrap();
         assert_eq!(provider.provider, crate::config::Provider::LmStudio);
         assert_eq!(provider.planner_provider, crate::config::Provider::Gemini);
         assert_eq!(provider.field_sources.provider, "repl");
@@ -1830,17 +2039,18 @@ mod tests {
         assert!(profile.profile_inference.is_none());
         assert_eq!(profile.field_sources.profile, "repl");
 
-        assert!(
-            update_executor_provider(
-                &config,
-                &crate::tui::slash::parse_words("/provider unknown")
-            )
-            .is_err()
-        );
+        assert!(model_switch::apply_provider(&config, "unknown").is_err());
         assert!(
             update_profile(&config, &crate::tui::slash::parse_words("/profile missing")).is_err()
         );
-        assert!(update_executor_model(&config, &crate::tui::slash::parse_words("/model")).is_err());
+        let display = model_switch::describe_current(&config, "/model", &NoProbeBackend);
+        assert!(display.contains("executor"), "{display}");
+        assert!(display.contains("executor-old"), "{display}");
+        assert!(display.contains("planner-fixed"), "{display}");
+        assert!(
+            display.contains("Available providers: ollama, lm-studio, openai, gemini"),
+            "{display}"
+        );
     }
 
     /// Issue #976 (3e): `/profile` under a wallet pins the profile in it once, the same one again
@@ -1942,6 +2152,238 @@ mod tests {
         assert_eq!(confirmed.card_hash(), expected);
     }
 
+    fn awaiting_card_hash(shell: &crate::tui::boundary_shell::BoundaryShell) -> String {
+        awaiting_confirmation_hash(shell.state())
+            .expect("a Gate 1 card is awaiting confirmation")
+            .to_string()
+    }
+
+    #[test]
+    fn gate_one_shorthand_confirm_persists_full_hash_record_and_matches_explicit_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let config = session_config();
+        let context = workspace_context(root.path());
+
+        let mut shorthand_shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("shorthand/confirmations"),
+            Some(root.path().join("shorthand/events.jsonl")),
+        );
+        shorthand_shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins_for(&config),
+                PackSelection::None,
+            )
+            .unwrap();
+        let expected = awaiting_card_hash(&shorthand_shell);
+        let shorthand_decision = handle_gate_one_input(
+            "y\n",
+            "y",
+            awaiting_confirmation_hash(shorthand_shell.state()),
+            false,
+            true,
+            false,
+        );
+        let GateOneInput::Confirm { supplied_hash } = shorthand_decision else {
+            panic!("shorthand was not confirmed: {shorthand_decision:?}");
+        };
+        assert_eq!(supplied_hash, expected);
+        let resolved =
+            resolve_confirmation_hash(shorthand_shell.state(), &supplied_hash, false).unwrap();
+        let shorthand_identity =
+            confirm_gate_one(&mut shorthand_shell, &config, &context, None, &resolved).unwrap();
+
+        let mut explicit_shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("explicit/confirmations"),
+            Some(root.path().join("explicit/events.jsonl")),
+        );
+        explicit_shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins_for(&config),
+                PackSelection::None,
+            )
+            .unwrap();
+        let explicit_expected = awaiting_card_hash(&explicit_shell);
+        assert_eq!(expected, explicit_expected);
+        let explicit_line = format!("/confirm {explicit_expected}");
+        let explicit_decision = handle_gate_one_input(
+            &explicit_line,
+            &explicit_line,
+            awaiting_confirmation_hash(explicit_shell.state()),
+            false,
+            true,
+            false,
+        );
+        let GateOneInput::Confirm {
+            supplied_hash: explicit_supplied,
+        } = explicit_decision
+        else {
+            panic!("explicit hash was not accepted: {explicit_decision:?}");
+        };
+        assert_eq!(explicit_supplied, explicit_expected);
+        let explicit_resolved =
+            resolve_confirmation_hash(explicit_shell.state(), &explicit_supplied, false).unwrap();
+        let explicit_identity = confirm_gate_one(
+            &mut explicit_shell,
+            &config,
+            &context,
+            None,
+            &explicit_resolved,
+        )
+        .unwrap();
+        assert_eq!(shorthand_identity, explicit_identity);
+        assert_eq!(resolved, explicit_expected);
+        assert_eq!(expected.len(), "sha256:".len() + 64, "{expected}");
+
+        let record_path = match shorthand_shell.state() {
+            crate::tui::boundary_shell::BoundaryState::Confirmed(confirmed) => {
+                assert_eq!(confirmed.card_hash(), expected);
+                confirmed.record_path().to_path_buf()
+            }
+            state => panic!("unexpected state: {state:?}"),
+        };
+        let record: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert_eq!(record["card_hash"], expected);
+        let events = std::fs::read_to_string(root.path().join("shorthand/events.jsonl")).unwrap();
+        assert!(events.contains("\"event\":\"route_confirmed\""), "{events}");
+        assert!(
+            events.contains(&format!("\"card_hash\":\"{expected}\"")),
+            "{events}"
+        );
+    }
+
+    #[test]
+    fn gate_one_cancel_discards_pending_card_and_returns_to_collecting() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("confirmations"),
+            Some(root.path().join("events.jsonl")),
+        );
+        shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        let expected = awaiting_card_hash(&shell);
+        for line in ["n", "no", "/cancel"] {
+            assert_eq!(
+                handle_gate_one_input(
+                    line,
+                    line,
+                    awaiting_confirmation_hash(shell.state()),
+                    false,
+                    true,
+                    false,
+                ),
+                GateOneInput::Cancel,
+                "{line:?}"
+            );
+        }
+        let mut active_pack_directory = Some(root.path().join("packs/frozen"));
+        cancel_pending_gate_one(&mut shell, &mut active_pack_directory).unwrap();
+        assert!(active_pack_directory.is_none());
+        assert_eq!(
+            shell.state(),
+            &crate::tui::boundary_shell::BoundaryState::Collecting
+        );
+        assert!(resolve_confirmation_hash(shell.state(), &expected, false).is_err());
+        let mut calls = 0;
+        assert!(
+            shell
+                .dispatch(|_| {
+                    calls += 1;
+                    Ok("must not run".to_string())
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 0);
+        let record_path = root
+            .path()
+            .join("confirmations")
+            .join(format!("{}.json", expected.trim_start_matches("sha256:")));
+        assert!(
+            !record_path.exists(),
+            "cancelled card persisted a confirmation record"
+        );
+    }
+
+    #[test]
+    fn gate_one_shorthand_refused_under_strict_or_non_tty_keeps_explicit_hash_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("confirmations"),
+            Some(root.path().join("events.jsonl")),
+        );
+        shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        let expected = awaiting_card_hash(&shell);
+        let digest = expected.strip_prefix("sha256:").unwrap();
+        let prefix = format!("sha256:{}", &digest[..8]);
+
+        for line in ["y", "yes", "/confirm"] {
+            match handle_gate_one_input(
+                line,
+                line,
+                awaiting_confirmation_hash(shell.state()),
+                true,
+                true,
+                false,
+            ) {
+                GateOneInput::ShorthandRefused { message } => {
+                    assert!(
+                        message.contains("full Gate 1 confirmation hash"),
+                        "{line:?}: {message}"
+                    );
+                }
+                other => panic!("{line:?}: {other:?}"),
+            }
+            match handle_gate_one_input(
+                line,
+                line,
+                awaiting_confirmation_hash(shell.state()),
+                false,
+                false,
+                false,
+            ) {
+                GateOneInput::ShorthandRefused { message } => {
+                    assert!(
+                        message.contains("explicit Gate 1 hash"),
+                        "{line:?}: {message}"
+                    );
+                }
+                other => panic!("{line:?}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            resolve_confirmation_hash(shell.state(), &expected, true).unwrap(),
+            expected
+        );
+        assert!(resolve_confirmation_hash(shell.state(), &prefix, true).is_err());
+        assert_eq!(
+            resolve_confirmation_hash(shell.state(), &prefix, false).unwrap(),
+            expected
+        );
+        let confirmed = shell.confirm(&expected).unwrap();
+        assert_eq!(confirmed.card_hash(), expected);
+    }
+
     /// The REPL pack context of a workspace-only REPL, as the tests that pin
     /// admitted packs read them.
     fn workspace_context(workspace: &std::path::Path) -> pack_selection::ReplPackContext {
@@ -2029,7 +2471,7 @@ mod tests {
                 TaskFamilyId::Filter,
             )
             .unwrap(),
-            pins(),
+            pins_for(&config),
             crate::tui::boundary_shell::pack_catalog::select(
                 "python-cli",
                 "create",
@@ -2362,6 +2804,48 @@ mod tests {
         }
     }
 
+    /// A planner that counts its calls and returns a fixed reply, for classifier answers
+    /// such as the explicit no-candidate object.
+    #[derive(Clone)]
+    struct FixedPlanner {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        reply: String,
+    }
+
+    impl FixedPlanner {
+        fn responding(reply: &str) -> Self {
+            Self {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reply: reply.to_string(),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::providers::ChatClient for FixedPlanner {
+        fn label(&self) -> &str {
+            "fixed-planner"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[crate::state::ConversationMessage],
+            _tools: &[crate::tools::registry::ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<crate::providers::AssistantReply> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::providers::AssistantReply::text(self.reply.clone()))
+        }
+    }
+
     /// `cli-assist@1.1.0` with bytes other than the admitted ones, as a repository pack of
     /// `root`, and the confirmation that holds it: the same selector, another exact-byte hash.
     fn reshaped_python_cli_pack(
@@ -2501,6 +2985,351 @@ mod tests {
         );
     }
 
+    fn general_repository() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        root
+    }
+
+    fn general_repository_config(root: &std::path::Path, extra: &[&str]) -> Config {
+        let cwd = root.to_str().unwrap();
+        let mut args = vec!["commandagent", "--cwd", cwd, "--provider", "ollama"];
+        args.extend_from_slice(extra);
+        let mut config = Config::from_cli(crate::cli::Cli::parse_from(args)).unwrap();
+        config.eval_events_path = Some(root.join("events.jsonl"));
+        config.state_dir = root.join("state");
+        config
+    }
+
+    #[test]
+    fn general_repository_ambiguous_requests_with_no_candidate_answer_get_generic() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(!config.profile_explicit);
+        let context = workspace_context(root.path());
+        for (request_text, expected_intent) in [
+            ("Add unit tests for src/main.rs", IntentId::Create),
+            ("Create a README", IntentId::Create),
+            ("Fix the panic in src/main.rs", IntentId::Fix),
+            ("Investigate why cargo test fails", IntentId::Investigate),
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = FixedPlanner::responding(r#"{"none": true}"#);
+            let (proposal, pack) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            assert_eq!(planner.calls(), 1, "{request_text}");
+            assert_eq!(
+                proposal.classifier.parse_reason,
+                crate::tui::boundary_shell::ambiguity::PARSE_REASON_CLASSIFIER_NO_CANDIDATE,
+                "{request_text}"
+            );
+            let selected = proposal.selected.expect("generic fallback route");
+            assert_eq!(selected.profile, ProfileId::Generic, "{request_text}");
+            assert_eq!(selected.intent, expected_intent, "{request_text}");
+            assert_eq!(
+                selected.contract_ref,
+                crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_CONTRACT_REF
+            );
+            assert_eq!(pack.selection, PackSelection::None);
+        }
+    }
+
+    #[test]
+    fn general_repository_ambiguous_requests_call_the_classifier_and_stop() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(!config.profile_explicit);
+        let context = workspace_context(root.path());
+        for request_text in [
+            "Add unit tests for src/main.rs",
+            "Create a README",
+            "Fix the panic in src/main.rs",
+            "Investigate why cargo test fails",
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{request_text}"
+            );
+            assert!(
+                proposal.selected.is_none(),
+                "{request_text}: {:?}",
+                proposal.selected
+            );
+            assert!(
+                proposal
+                    .classifier
+                    .parse_reason
+                    .starts_with("typed_unknown:invalid_output"),
+                "{request_text}: {}",
+                proposal.classifier.parse_reason
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_route_in_general_repository_falls_back_to_generic() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        assert!(!config.profile_explicit);
+        let context = workspace_context(root.path());
+        let request =
+            crate::tui::slash::parse_inline_request("Fix the pipe failure in this script").unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, pack) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        assert_eq!(planner.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let selected = proposal.selected.expect("generic fallback route");
+        assert_eq!(selected.profile, ProfileId::Generic);
+        assert_eq!(selected.intent, IntentId::Fix);
+        assert_eq!(
+            selected.contract_ref,
+            crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_CONTRACT_REF
+        );
+        assert_eq!(pack.selection, PackSelection::None);
+    }
+
+    #[test]
+    fn explicit_non_generic_profile_does_not_fall_back_to_generic() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &["--profile", "python-cli"]);
+        assert!(config.profile_explicit);
+        let context = workspace_context(root.path());
+        for (request_text, expected_calls) in [
+            ("Fix the panic in src/main.rs", 0_usize),
+            ("Create a CLI tool", 1_usize),
+        ] {
+            let request = crate::tui::slash::parse_inline_request(request_text).unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, _) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            assert_eq!(
+                planner.calls.load(std::sync::atomic::Ordering::SeqCst),
+                expected_calls,
+                "{request_text}"
+            );
+            assert!(
+                proposal.selected.is_none(),
+                "{request_text}: {:?}",
+                proposal.selected
+            );
+        }
+
+        let request =
+            crate::tui::slash::parse_inline_request("Add unit tests for src/main.rs").unwrap();
+        let planner = FixedPlanner::responding(r#"{"none": true}"#);
+        let (proposal, _) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        assert_eq!(planner.calls(), 1);
+        assert!(proposal.selected.is_none(), "{:?}", proposal.selected);
+    }
+
+    #[test]
+    fn generic_repl_refuses_pack_and_directive_continuations() {
+        let root = general_repository();
+        let config = general_repository_config(root.path(), &[]);
+        let context = workspace_context(root.path());
+        let request =
+            crate::tui::slash::parse_inline_request("Create a pipe failure report").unwrap();
+        let planner = CountingPlanner {
+            calls: Default::default(),
+        };
+        let (proposal, pack) =
+            route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false).unwrap();
+        let mut shell = boundary_shell_for(&config);
+        let identity = shell
+            .begin_gate_one_with_locator_and_recovery(
+                proposal,
+                &request.request,
+                &config.workspace_root,
+                pins(),
+                pack.selection.clone(),
+                crate::tui::boundary_shell::GateOneOptions {
+                    locator: Some(context.locator()),
+                    recovery_plan_auto_runs: 0,
+                },
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(
+            generic_pack_refusal(&identity),
+            Some(crate::tui::boundary_shell::generic_route::GENERIC_PACK_UNAVAILABLE_MESSAGE)
+        );
+        let mut other = identity.clone();
+        other.profile = "python-cli".to_string();
+        assert_eq!(generic_pack_refusal(&other), None);
+
+        let error =
+            begin_directive_for(&mut shell, Some(&identity), "repair", "run-001", 1).unwrap_err();
+        assert_eq!(
+            error,
+            crate::tui::boundary_shell::generic_route::GENERIC_DIRECTIVE_OUT_OF_SCOPE
+        );
+        let error = confirm_directive_for(&mut shell, &identity, "sha256:fixture").unwrap_err();
+        assert_eq!(
+            error,
+            crate::tui::boundary_shell::generic_route::GENERIC_CONFIRM_DIRECTIVE_OUT_OF_SCOPE
+        );
+    }
+
+    #[test]
+    fn generic_terminal_rendering_distinguishes_completion_from_failure() {
+        for (command_succeeded, event, expected_complete) in [
+            (
+                true,
+                serde_json::json!({
+                    "event": "tui_command_stop",
+                    "effective_profile": "generic",
+                    "status": "completed",
+                    "ok": true,
+                    "assurance_level": "static",
+                    "final_acceptance_status": "full_success",
+                }),
+                true,
+            ),
+            (
+                false,
+                serde_json::json!({
+                    "event": "tui_command_stop",
+                    "effective_profile": "generic",
+                    "status": "failed",
+                    "ok": false,
+                    "assurance_level": "failed",
+                    "final_acceptance_status": "failed",
+                    "stop_reason": "boom",
+                }),
+                false,
+            ),
+        ] {
+            let root = general_repository();
+            let config = general_repository_config(root.path(), &[]);
+            let context = workspace_context(root.path());
+            let request =
+                crate::tui::slash::parse_inline_request("Create a pipe failure report").unwrap();
+            let planner = CountingPlanner {
+                calls: Default::default(),
+            };
+            let (proposal, pack) =
+                route_gate_one(&config, &context, &request, &mut planner.clone(), &|| false)
+                    .unwrap();
+            let mut shell = boundary_shell_for(&config);
+            let identity = shell
+                .begin_gate_one_with_locator_and_recovery(
+                    proposal,
+                    &request.request,
+                    &config.workspace_root,
+                    pins(),
+                    pack.selection.clone(),
+                    crate::tui::boundary_shell::GateOneOptions {
+                        locator: Some(context.locator()),
+                        recovery_plan_auto_runs: 0,
+                    },
+                )
+                .unwrap()
+                .clone();
+            let card_hash = match shell.state() {
+                crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                    card_hash,
+                    ..
+                } => card_hash.clone(),
+                state => panic!("unexpected state: {state:?}"),
+            };
+            shell.confirm(&card_hash).unwrap();
+            shell
+                .dispatch(|_| {
+                    Ok(if command_succeeded {
+                        "done".to_string()
+                    } else {
+                        "failed".to_string()
+                    })
+                })
+                .unwrap();
+            let events = config.eval_events_path.clone().unwrap();
+            std::fs::write(&events, format!("{event}\n")).unwrap();
+            let (generated, unmeasured_complete) =
+                crate::tui::boundary_shell::sheet::generate_with_outcome(
+                    &identity,
+                    Some(&events),
+                    command_succeeded,
+                )
+                .unwrap();
+            assert_eq!(unmeasured_complete, expected_complete);
+            let sheet_path = crate::tui::boundary_shell::sheet::persist_for_events(
+                &config.state_dir,
+                &identity,
+                &generated,
+                Some(&events),
+            )
+            .unwrap();
+            let terminal = shell
+                .present_terminal_with_unmeasured_complete(
+                    generated.markdown,
+                    generated.full,
+                    generated.section5,
+                    unmeasured_complete,
+                )
+                .unwrap();
+            let rendered = render_terminal(&identity, terminal, &context).unwrap();
+            if expected_complete {
+                assert!(
+                    rendered.contains(
+                        crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE
+                    ),
+                    "{rendered}"
+                );
+                assert!(!rendered.contains("# Gate 4 — Failure"), "{rendered}");
+            } else {
+                assert!(
+                    rendered.contains("# Gate 4 — Failure and next action"),
+                    "{rendered}"
+                );
+                assert!(!rendered.contains(
+                    crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE
+                ));
+            }
+            let display = present_and_record_terminal_for_test(
+                &config,
+                &identity,
+                terminal,
+                &context,
+                &sheet_path,
+            )
+            .unwrap();
+            if expected_complete {
+                assert!(
+                    display.contains(
+                        crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_TERMINAL_NOTICE
+                    ),
+                    "{display}"
+                );
+            } else {
+                assert!(
+                    display.contains("# Gate 4 — Failure and next action"),
+                    "{display}"
+                );
+            }
+        }
+    }
+
     /// Issue #1036 B1: a Gate 4 `/pack` naming the held selector with other bytes makes no
     /// pack-change card.
     #[test]
@@ -2581,7 +3410,7 @@ mod tests {
                                 python_cli_proposal(),
                                 "Python CLI filter",
                                 shell_root.path(),
-                                pins(),
+                                pins_for(&config),
                                 other.pack.clone(),
                             )
                             .unwrap()
@@ -2638,7 +3467,7 @@ mod tests {
                 python_cli_proposal(),
                 "Python CLI filter",
                 &config.workspace_root,
-                pins(),
+                pins_for(config),
                 pack,
             )
             .unwrap()
@@ -3461,7 +4290,7 @@ mod tests {
                             python_cli_proposal(),
                             "Python CLI filter",
                             &config.workspace_root,
-                            pins(),
+                            pins_for(&config),
                             selection.clone(),
                             crate::tui::boundary_shell::GateOneOptions {
                                 locator: Some(context.locator()),
@@ -3547,7 +4376,7 @@ mod tests {
                             python_cli_proposal(),
                             "Python CLI filter",
                             &config.workspace_root,
-                            pins(),
+                            pins_for(&config),
                             fresh,
                             crate::tui::boundary_shell::GateOneOptions {
                                 locator: Some(context.locator()),
@@ -4395,7 +5224,8 @@ mod tests {
                 crate::tui::boundary_shell::confirmation::PackSelection::None,
             )
             .unwrap();
-            let card = render_gate_one_card(&config, &identity, &pack_context).unwrap();
+            let card =
+                render_gate_one_card(&config, &identity, &pack_context, false, false).unwrap();
             for fragment in leaked {
                 assert!(!card.contains(fragment), "{fragment} leaked: {card}");
             }
@@ -4420,6 +5250,450 @@ mod tests {
                 );
             }
             assert!(proposal.contains("- Directive: "), "{proposal}");
+        }
+        crate::sensitive_data::reset_scopes_for_tests();
+    }
+
+    #[derive(Clone)]
+    struct ReplFakeClient;
+
+    impl crate::providers::ChatClient for ReplFakeClient {
+        fn label(&self) -> &str {
+            "repl-fake"
+        }
+
+        fn boxed_clone(&self) -> Box<dyn crate::providers::ChatClient> {
+            Box::new(self.clone())
+        }
+
+        fn chat(
+            &mut self,
+            _model: &str,
+            _messages: &[crate::state::ConversationMessage],
+            _tools: &[crate::tools::registry::ToolSpec],
+            _native_tools_enabled: bool,
+        ) -> anyhow::Result<crate::providers::AssistantReply> {
+            anyhow::bail!("the repl test client is not called")
+        }
+    }
+
+    struct ReplFakeBackend;
+
+    impl model_switch::Backend for ReplFakeBackend {
+        fn build_client(
+            &self,
+            _config: &Config,
+            _planner: bool,
+        ) -> anyhow::Result<Box<dyn crate::providers::ChatClient>> {
+            Ok(Box::new(ReplFakeClient))
+        }
+
+        fn probe_one(
+            &self,
+            _kind: crate::onboarding::detect::LocalProbeKind,
+            _base: &reqwest::Url,
+            _offline: bool,
+            _deadline: std::time::Duration,
+        ) -> crate::onboarding::detect::Detection {
+            crate::onboarding::detect::Detection::empty()
+        }
+    }
+
+    fn run_model_switch_command(
+        config: &mut Config,
+        command: &str,
+        args: &[&str],
+    ) -> anyhow::Result<model_switch::Outcome> {
+        let mut execution: Box<dyn crate::providers::ChatClient> = Box::new(ReplFakeClient);
+        let mut planner: Box<dyn crate::providers::ChatClient> = Box::new(ReplFakeClient);
+        let context = pack_selection::ReplPackContext::new(config.workspace_root.clone(), None);
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        model_switch::handle_command(
+            config,
+            &mut execution,
+            &mut planner,
+            command,
+            &args,
+            &context,
+            &ReplFakeBackend,
+        )
+    }
+
+    fn gate_one_switching_config(root: &std::path::Path) -> Config {
+        Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--no-preset",
+            "--provider",
+            "ollama",
+            "--model",
+            "m1",
+        ]))
+        .unwrap()
+    }
+
+    fn gate_one_shell(
+        root: &std::path::Path,
+        config: &Config,
+    ) -> (crate::tui::boundary_shell::BoundaryShell, String) {
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.join("confirmations"),
+            Some(root.join("events.jsonl")),
+        );
+        shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root,
+                pins_for(config),
+                PackSelection::None,
+            )
+            .unwrap();
+        let card = awaiting_card_hash(&shell);
+        (shell, card)
+    }
+
+    fn resolve_approval(
+        shell: &crate::tui::boundary_shell::BoundaryShell,
+        card: &str,
+        shorthand: bool,
+    ) -> String {
+        let supplied = if shorthand {
+            match handle_gate_one_input(
+                "y",
+                "y",
+                awaiting_confirmation_hash(shell.state()),
+                false,
+                true,
+                false,
+            ) {
+                GateOneInput::Confirm { supplied_hash } => supplied_hash,
+                other => panic!("shorthand was not confirmed: {other:?}"),
+            }
+        } else {
+            let line = format!("/confirm {card}");
+            match handle_gate_one_input(
+                &line,
+                &line,
+                awaiting_confirmation_hash(shell.state()),
+                false,
+                true,
+                false,
+            ) {
+                GateOneInput::Confirm { supplied_hash } => supplied_hash,
+                other => panic!("explicit hash was not confirmed: {other:?}"),
+            }
+        };
+        resolve_confirmation_hash(shell.state(), &supplied, false).unwrap()
+    }
+
+    #[test]
+    fn switching_model_or_provider_while_gate_one_awaits_is_refused_for_both_approvals() {
+        for (command, args) in [("/model", vec!["m2"]), ("/provider", vec!["lm-studio"])] {
+            for shorthand in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let mut config = gate_one_switching_config(root.path());
+                let context = workspace_context(root.path());
+                let (mut shell, card) = gate_one_shell(root.path(), &config);
+                let outcome = run_model_switch_command(&mut config, command, &args).unwrap();
+                assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+                let resolved = resolve_approval(&shell, &card, shorthand);
+                let refused =
+                    confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap_err();
+                assert!(refused.starts_with("Confirmation refused: "), "{refused}");
+                assert!(refused.contains("Gate 1 card"), "{refused}");
+                assert!(refused.contains("/cancel"), "{refused}");
+                assert!(matches!(
+                    shell.state(),
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+                ));
+                assert_eq!(count_entries(&root.path().join("confirmations")), 0);
+                let events =
+                    std::fs::read_to_string(root.path().join("events.jsonl")).unwrap_or_default();
+                assert!(
+                    !events.contains("\"event\":\"route_confirmed\""),
+                    "{events}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_card_after_switching_model_or_provider_confirms() {
+        for shorthand in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = gate_one_switching_config(root.path());
+            let context = workspace_context(root.path());
+            let (old_shell, _old_card) = gate_one_shell(root.path(), &config);
+            let outcome =
+                run_model_switch_command(&mut config, "/provider", &["lm-studio"]).unwrap();
+            assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+            assert!(matches!(
+                old_shell.state(),
+                crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+            ));
+            let fresh_dir = root.path().join("fresh");
+            let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+                fresh_dir.join("confirmations"),
+                Some(fresh_dir.join("events.jsonl")),
+            );
+            shell
+                .begin_gate_one(
+                    python_cli_proposal(),
+                    "Python CLI filter",
+                    root.path(),
+                    pins_for(&config),
+                    PackSelection::None,
+                )
+                .unwrap();
+            let card = awaiting_card_hash(&shell);
+            let resolved = resolve_approval(&shell, &card, shorthand);
+            let confirmed =
+                confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap();
+            assert_eq!(confirmed.pins.executor_provider, "lm-studio");
+            assert_eq!(confirmed.pins.planner_provider, "lm-studio");
+            assert!(count_entries(&fresh_dir.join("confirmations")) > 0);
+            let events = std::fs::read_to_string(fresh_dir.join("events.jsonl")).unwrap();
+            assert!(events.contains("\"event\":\"route_confirmed\""), "{events}");
+        }
+    }
+
+    #[test]
+    fn display_only_and_refused_model_commands_keep_the_pending_card_confirmable() {
+        let cases: [(&str, Vec<&str>, bool); 4] = [
+            ("/model", vec![], true),
+            ("/provider", vec![], true),
+            ("/provider", vec!["unknown"], false),
+            ("/model", vec!["--unknown"], false),
+        ];
+        for (command, args, expect_display) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = gate_one_switching_config(root.path());
+            let context = workspace_context(root.path());
+            let (mut shell, card) = gate_one_shell(root.path(), &config);
+            let before = (
+                config.provider,
+                config.model.clone(),
+                config.planner_provider,
+                config.planner_model.clone(),
+            );
+            let outcome = run_model_switch_command(&mut config, command, &args);
+            if expect_display {
+                assert!(matches!(
+                    outcome.unwrap(),
+                    model_switch::Outcome::Display(_)
+                ));
+            } else {
+                assert!(outcome.is_err());
+            }
+            assert_eq!(
+                (
+                    config.provider,
+                    config.model.clone(),
+                    config.planner_provider,
+                    config.planner_model.clone(),
+                ),
+                before
+            );
+            let resolved = resolve_approval(&shell, &card, false);
+            let confirmed =
+                confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap();
+            assert_eq!(confirmed.pins, pins_for(&config));
+        }
+    }
+
+    #[test]
+    fn gate_one_card_is_compact_only_in_non_strict_interactive_tty() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let context = workspace_context(root.path());
+        let identity = boundary_identity(&config, PackSelection::None, context.locator());
+
+        let compact = render_gate_one_card(&config, &identity, &context, true, false).unwrap();
+        assert!(compact.lines().count() <= 15, "{compact}");
+        assert!(compact.contains("- 変更可能な範囲:"), "{compact}");
+        assert!(
+            compact.contains("- 確認: [y] 実行 / [n] キャンセル / [/detail] 詳細表示"),
+            "{compact}"
+        );
+        assert!(!compact.contains("確認 ID"), "{compact}");
+
+        for (interactive_tty, strict) in [(false, false), (true, true)] {
+            let full = render_gate_one_card(&config, &identity, &context, interactive_tty, strict)
+                .unwrap();
+            assert!(
+                full.contains("確認 ID (内容が1つでも変わると ID も変わります): sha256:"),
+                "{full}"
+            );
+            assert!(full.contains(&identity.card_hash().unwrap()), "{full}");
+        }
+    }
+
+    #[test]
+    fn detail_shows_the_full_card_only_while_gate_one_awaits_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let context = workspace_context(root.path());
+        let mut shell = crate::tui::boundary_shell::BoundaryShell::new(
+            root.path().join("confirmations"),
+            Some(root.path().join("events.jsonl")),
+        );
+
+        assert_eq!(
+            render_gate_one_detail(&config, shell.state(), &context).unwrap(),
+            DETAIL_REQUIRES_GATE_ONE
+        );
+
+        let identity = shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                root.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap()
+            .clone();
+        let before = shell.state().clone();
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+        assert_eq!(shell.state(), &before);
+        assert!(detail.contains("# Gate 1 — 実行前の確認"), "{detail}");
+        assert!(
+            detail.contains("確認 ID (内容が1つでも変わると ID も変わります): "),
+            "{detail}"
+        );
+        assert!(detail.contains(&identity.card_hash().unwrap()), "{detail}");
+        assert!(detail.contains("追加の検証パック: 選択なし"), "{detail}");
+        assert!(detail.contains("ほかに利用可能な検証パック:"), "{detail}");
+    }
+
+    #[test]
+    fn detail_renders_the_full_generic_gate_one_card() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let context = workspace_context(root.path());
+        let mut identity = boundary_identity(&config, PackSelection::None, context.locator());
+        identity.profile = "generic".to_string();
+        identity.task_family = TaskFamilyId::Unknown.as_str().to_string();
+        identity.contract_ref =
+            crate::tui::boundary_shell::generic_route::GENERIC_UNMEASURED_CONTRACT_REF.to_string();
+        identity.contract_checks = vec![
+            crate::tui::boundary_shell::generic_route::GENERIC_EXECUTION_HONESTY_CHECK.to_string(),
+        ];
+        identity.band_full = 0;
+        identity.band_denominator = 0;
+        identity.band_rate = "未計測".to_string();
+        identity.band_arm = "未計測".to_string();
+        identity.band_measurement = "未計測".to_string();
+        identity.band_source = "未計測".to_string();
+        identity.full_meaning =
+            crate::tui::boundary_shell::generic_route::GENERIC_FULL_MEANING.to_string();
+        let card_hash = identity.card_hash().unwrap();
+        let state = crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+            identity,
+            card_hash: card_hash.clone(),
+        };
+
+        let detail = render_gate_one_detail(&config, &state, &context).unwrap();
+
+        assert!(detail.contains("# Gate 1 — 実行前の確認"), "{detail}");
+        assert!(
+            detail.contains(crate::tui::boundary_shell::generic_route::GENERIC_GATE_ONE_NOTICE),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("- プロファイル: generic（未計測）"),
+            "{detail}"
+        );
+        assert!(detail.contains("generic_execution_honesty"), "{detail}");
+        assert!(detail.contains(&card_hash), "{detail}");
+        assert!(!detail.contains("（概要）"), "{detail}");
+    }
+
+    #[test]
+    fn detail_slash_is_other_input_and_refuses_arguments() {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        for line in ["/detail", "/detail extra", "/detail  extra"] {
+            assert_eq!(
+                handle_gate_one_input(line, line, Some(&hash), false, true, false,),
+                GateOneInput::Other,
+                "{line}"
+            );
+        }
+        assert!(
+            require_no_arguments(&crate::tui::slash::parse_words("/detail"), "/detail").is_ok()
+        );
+        assert_eq!(
+            require_no_arguments(&crate::tui::slash::parse_words("/detail extra"), "/detail")
+                .unwrap_err()
+                .to_string(),
+            "usage: /detail"
+        );
+    }
+
+    #[test]
+    fn compact_card_scrubs_spaced_and_multiline_secrets_without_losing_its_lines() {
+        crate::sensitive_data::reset_scopes_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let mut config = session_config();
+        config.workspace_root = root.path().to_path_buf();
+        config.state_dir = root.path().join("state");
+        config.eval_events_path = Some(root.path().join("events.jsonl"));
+        let spaced = "SYNTHETIC_GATE_SPACE_A  SYNTHETIC_GATE_SPACE_B";
+        let multiline = "SYNTHETIC_GATE_NL_A\nSYNTHETIC_GATE_NL_B";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        for value in [spaced, multiline] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        crate::sensitive_data::install_scope(catalog, None, config.eval_events_path.as_deref());
+        crate::sensitive_data::set_current(None);
+        let context = workspace_context(root.path());
+
+        for request in [
+            format!("left   {spaced}   right"),
+            format!("left {multiline} right"),
+        ] {
+            let identity = crate::tui::boundary_shell::confirmation::ConfirmationIdentity::new(
+                request.clone(),
+                &config.workspace_root,
+                &python_cli_route(),
+                crate::tui::boundary_shell::band_catalog::value_for(
+                    "python-cli",
+                    IntentId::Create,
+                    TaskFamilyId::Filter,
+                )
+                .unwrap(),
+                pins(),
+                crate::tui::boundary_shell::confirmation::PackSelection::None,
+            )
+            .unwrap();
+            let card = render_gate_one_card(&config, &identity, &context, true, false).unwrap();
+            assert!(card.lines().count() <= 15, "{card}");
+            assert!(card.contains("- 依頼: left <redacted> right"), "{card}");
+            assert!(!card.contains(spaced), "{card}");
+            assert!(!card.contains(multiline), "{card}");
+            for required in [
+                "- 変更可能な範囲:",
+                "- 計画モデル: ollama / planner",
+                "- 実行モデル: ollama / executor",
+                "- 必須チェック: C1 — 実行動作",
+                "- 追加の検証パック: 選択なし",
+                "- 確認: [y] 実行 / [n] キャンセル / [/detail] 詳細表示",
+            ] {
+                assert!(card.contains(required), "{card}");
+            }
         }
         crate::sensitive_data::reset_scopes_for_tests();
     }

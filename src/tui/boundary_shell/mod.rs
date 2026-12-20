@@ -1,11 +1,14 @@
 pub mod acceptance;
 pub mod ambiguity;
 pub mod band_catalog;
+pub mod compact_presentation;
 pub mod confirmation;
 pub mod directive;
 pub mod directive_regression;
 pub mod directive_session;
 pub mod family_catalog;
+pub mod generic_route;
+pub mod interactive_confirm;
 pub mod pack_catalog;
 pub mod presentation;
 pub mod recovery_run;
@@ -45,6 +48,7 @@ pub enum BoundaryState {
     },
     AcceptanceReady(TerminalPresentation),
     FailureReady(TerminalPresentation),
+    UnmeasuredComplete(TerminalPresentation),
     AwaitingDirectiveConfirmation {
         directive: PersistedDirective,
         card_hash: String,
@@ -73,6 +77,7 @@ pub struct BoundaryShell {
     regression_freeze_root: PathBuf,
     audit_events_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
+    active_profile: Option<String>,
 }
 
 impl BoundaryShell {
@@ -91,6 +96,7 @@ impl BoundaryShell {
             regression_freeze_root: state_root.join("boundary-regression-freezes"),
             audit_events_path,
             workspace_root: None,
+            active_profile: None,
         }
     }
 
@@ -118,17 +124,24 @@ impl BoundaryShell {
         let event = crate::eval_events::latest_tui_command_stop_event(Some(events_path))
             .context("persisted boundary session has no terminal evidence")?;
         let command_succeeded = event.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
-        let generated =
-            sheet::generate(confirmed.identity(), Some(events_path), command_succeeded)?;
-        let terminal = TerminalPresentation::new(
+        let (generated, unmeasured_complete) = sheet::generate_with_outcome(
+            confirmed.identity(),
+            Some(events_path),
+            command_succeeded,
+        )?;
+        let mut terminal = TerminalPresentation::new(
             confirmed.card_hash().to_string(),
             generated.markdown,
             generated.full,
             generated.section5,
         )?;
+        terminal.unmeasured_complete = unmeasured_complete;
         let identity = confirmed.identity().clone();
+        self.active_profile = Some(identity.profile.clone());
         self.state = if terminal.full {
             BoundaryState::AcceptanceReady(terminal)
+        } else if terminal.unmeasured_complete {
+            BoundaryState::UnmeasuredComplete(terminal)
         } else {
             BoundaryState::FailureReady(terminal)
         };
@@ -234,12 +247,14 @@ impl BoundaryShell {
             BoundaryState::Collecting
                 | BoundaryState::AwaitingConfirmation { .. }
                 | BoundaryState::NeedsGateOne(_)
+                | BoundaryState::UnmeasuredComplete(_)
         ) {
             bail!("boundary shell cannot start Gate 1 from {:?}", self.state);
         }
         let selected = proposal
             .selected
             .context("typed unknown route requires human correction before Gate 1")?;
+        let generic = generic_route::is_generic_candidate(&selected);
         let mut identity = if let Some(profile) =
             crate::planner::extension_profiles::find(selected.profile.as_str())
         {
@@ -264,6 +279,14 @@ impl BoundaryShell {
             }
         };
         identity.recovery_plan_auto_runs = options.recovery_plan_auto_runs;
+        if generic {
+            if !matches!(&identity.pack, PackSelection::None) {
+                bail!("generic unmeasured route requires no pack selection");
+            }
+            identity.contract_checks =
+                vec![generic_route::GENERIC_EXECUTION_HONESTY_CHECK.to_string()];
+        }
+        self.active_profile = Some(identity.profile.clone());
         let card_hash = identity.card_hash()?;
         crate::eval_events::emit(
             self.audit_events_path.as_deref(),
@@ -314,6 +337,13 @@ impl BoundaryShell {
         pack: PackSelection,
         locator: Option<&PackLocator>,
     ) -> anyhow::Result<&ConfirmationIdentity> {
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(generic_route::is_generic_profile)
+        {
+            bail!("{}", generic_route::GENERIC_SHELL_PACK_MESSAGE);
+        }
         if !matches!(self.state, BoundaryState::FailureReady(_)) {
             bail!("pack changes are available only at Gate 4");
         }
@@ -398,6 +428,14 @@ impl BoundaryShell {
         }
     }
 
+    pub fn cancel_pending_confirmation(&mut self) -> anyhow::Result<()> {
+        if !matches!(self.state, BoundaryState::AwaitingConfirmation { .. }) {
+            bail!("no Gate 1 proposal is awaiting confirmation");
+        }
+        self.state = BoundaryState::Collecting;
+        Ok(())
+    }
+
     pub fn dispatch(
         &mut self,
         run: impl FnOnce(&ConfirmationIdentity) -> anyhow::Result<String>,
@@ -418,23 +456,69 @@ impl BoundaryShell {
         full: bool,
         section5: Option<String>,
     ) -> anyhow::Result<&TerminalPresentation> {
+        let unmeasured_complete = self.derive_unmeasured_complete(full);
+        self.present_terminal_with_unmeasured_complete(
+            acceptance_sheet,
+            full,
+            section5,
+            unmeasured_complete,
+        )
+    }
+
+    pub fn present_terminal_with_unmeasured_complete(
+        &mut self,
+        acceptance_sheet: String,
+        full: bool,
+        section5: Option<String>,
+        unmeasured_complete: bool,
+    ) -> anyhow::Result<&TerminalPresentation> {
         let card_hash = match &self.state {
             BoundaryState::Running { card_hash }
             | BoundaryState::DirectiveRunning { card_hash, .. } => card_hash,
             _ => bail!("a terminal sheet can be presented only after confirmed dispatch"),
         };
-        let presentation =
+        let generic_profile = self
+            .active_profile
+            .as_deref()
+            .is_some_and(generic_route::is_generic_profile);
+        if full && generic_profile {
+            bail!("a generic run cannot be presented as a full acceptance");
+        }
+        let mut presentation =
             TerminalPresentation::new(card_hash.clone(), acceptance_sheet, full, section5)?;
+        presentation.unmeasured_complete = unmeasured_complete && !full && generic_profile;
         self.state = if full {
             BoundaryState::AcceptanceReady(presentation)
+        } else if presentation.unmeasured_complete {
+            BoundaryState::UnmeasuredComplete(presentation)
         } else {
             BoundaryState::FailureReady(presentation)
         };
         match &self.state {
             BoundaryState::AcceptanceReady(presentation)
-            | BoundaryState::FailureReady(presentation) => Ok(presentation),
+            | BoundaryState::FailureReady(presentation)
+            | BoundaryState::UnmeasuredComplete(presentation) => Ok(presentation),
             _ => unreachable!(),
         }
+    }
+
+    fn derive_unmeasured_complete(&self, full: bool) -> bool {
+        if full
+            || !self
+                .active_profile
+                .as_deref()
+                .is_some_and(generic_route::is_generic_profile)
+        {
+            return false;
+        }
+        let Some(events_path) = self.audit_events_path.as_deref() else {
+            return false;
+        };
+        let Some(event) = crate::eval_events::latest_tui_command_stop_event(Some(events_path))
+        else {
+            return false;
+        };
+        generic_route::unmeasured_complete(true, true, full, &event)
     }
 
     pub fn begin_directive(
@@ -443,9 +527,19 @@ impl BoundaryShell {
         target_run_id: &str,
         round: u32,
     ) -> anyhow::Result<&PersistedDirective> {
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(generic_route::is_generic_profile)
+        {
+            bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
+        }
         let (terminal, issued_gate) = match &self.state {
             BoundaryState::FailureReady(terminal) => (terminal, "gate_4"),
             BoundaryState::AcceptanceReady(terminal) => (terminal, "gate_3"),
+            BoundaryState::UnmeasuredComplete(_) => {
+                bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE)
+            }
             _ => bail!("human directives are available only at Gate 3 or Gate 4"),
         };
         let card_hash = terminal.card_hash.clone();
@@ -500,6 +594,13 @@ impl BoundaryShell {
         &mut self,
         directive_hash: &str,
     ) -> anyhow::Result<&PersistedDirective> {
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(generic_route::is_generic_profile)
+        {
+            bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
+        }
         let (terminal, issued_gate) = match &self.state {
             BoundaryState::FailureReady(terminal) => (terminal, "gate_4"),
             BoundaryState::AcceptanceReady(terminal) => (terminal, "gate_3"),
@@ -842,6 +943,51 @@ mod tests {
             repl_source.contains("execution_slash_requires_gate_one(line)"),
             "REPL execution boundary bypassed the D-3c guard"
         );
+    }
+
+    #[test]
+    fn cancel_pending_confirmation_discards_the_card_and_returns_to_collecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = BoundaryShell::new(dir.path().join("confirmations"), None);
+        shell
+            .begin_gate_one(
+                proposal(),
+                "request",
+                dir.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        assert!(matches!(
+            shell.state(),
+            BoundaryState::AwaitingConfirmation { .. }
+        ));
+        shell.cancel_pending_confirmation().unwrap();
+        assert_eq!(shell.state(), &BoundaryState::Collecting);
+        let mut calls = 0;
+        assert!(
+            shell
+                .dispatch(|_| {
+                    calls += 1;
+                    Ok("must not run".to_string())
+                })
+                .is_err()
+        );
+        assert_eq!(calls, 0);
+        assert!(shell.cancel_pending_confirmation().is_err());
+        shell
+            .begin_gate_one(
+                proposal(),
+                "request",
+                dir.path(),
+                pins(),
+                PackSelection::None,
+            )
+            .unwrap();
+        assert!(matches!(
+            shell.state(),
+            BoundaryState::AwaitingConfirmation { .. }
+        ));
     }
 
     #[test]

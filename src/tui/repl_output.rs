@@ -4,7 +4,7 @@ use crate::eval_events::CompletionProjection;
 
 pub const FIRST_RUN_HELP_LINE: &str =
     "start: plain-text request → review Gate 1 → /confirm <hash> | help: /help";
-pub const GATE_ONE_REQUIRED_GUIDANCE: &str = "D-3c Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.";
+pub const GATE_ONE_REQUIRED_GUIDANCE: &str = "Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>.";
 
 #[derive(Debug)]
 pub struct RenderedCommandError {
@@ -111,7 +111,7 @@ mod tests {
         );
         assert_eq!(
             GATE_ONE_REQUIRED_GUIDANCE,
-            "D-3c Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>."
+            "Gate 1 confirmation is required before execution. Start with a plain-text request, review the Gate 1 card, then enter /confirm <hash>."
         );
     }
 

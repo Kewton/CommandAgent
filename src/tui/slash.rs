@@ -232,14 +232,14 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         name: "/model",
         aliases: &[],
         help_usage: "/model <id>",
-        description: "set the executor model for new Gate 1 cards",
+        description: "set the executor model for new Gate 1 cards; /model without an id shows current values, and --save persists the change",
         kind: SlashCommandKind::Model,
     },
     SlashCommandSpec {
         name: "/provider",
         aliases: &[],
         help_usage: "/provider <name>",
-        description: "set the executor provider for new Gate 1 cards",
+        description: "set the executor provider for new Gate 1 cards; /provider without a name shows current providers, and --save persists the change",
         kind: SlashCommandKind::Provider,
     },
     SlashCommandSpec {
@@ -585,6 +585,14 @@ pub fn render_help() -> String {
     );
     lines.push(
         "Multi-line input: end a line with \\ or leave a double quote open; Enter continues at the ... prompt. Submit with quotes closed and no trailing \\."
+            .to_string(),
+    );
+    lines.push(
+        "Gate 1 confirmation: in an interactive TTY type y, yes, or /confirm to approve the pending card, or n, no, or /cancel to discard it; empty Enter is refused and strict or non-TTY confirmation requires the explicit hash."
+            .to_string(),
+    );
+    lines.push(
+        "Gate 1 detail: while a Gate 1 card awaits confirmation, /detail shows the complete card with the full confirmation ID; strict or non-TTY shows the full card directly."
             .to_string(),
     );
     lines.push(
