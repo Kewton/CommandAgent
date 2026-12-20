@@ -191,6 +191,86 @@ fn long_help_lists_every_public_flag_and_all_headings_without_the_short_note() {
     );
 }
 
+fn man_option_blocks(man: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = man.lines().collect();
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index] == ".TP" && index + 1 < lines.len() {
+            let header = lines[index + 1].to_string();
+            let mut body = Vec::new();
+            let mut cursor = index + 2;
+            while cursor < lines.len() && !lines[cursor].starts_with('.') {
+                body.push(lines[cursor]);
+                cursor += 1;
+            }
+            blocks.push((header, body.join(" ").trim().to_string()));
+            index = cursor;
+        } else {
+            index += 1;
+        }
+    }
+    blocks
+}
+
+fn roff_escape(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('-', r"\-")
+        .replace('\'', r"\*(Aq")
+}
+
+#[test]
+fn man_page_describes_every_option() {
+    let man = rendered_help("--generate-man");
+    let blocks = man_option_blocks(&man);
+    assert!(
+        !blocks.is_empty(),
+        "the man page has no option blocks:\n{man}"
+    );
+
+    let undescribed: Vec<&str> = blocks
+        .iter()
+        .filter(|(_, body)| body.is_empty())
+        .map(|(header, _)| header.as_str())
+        .collect();
+    assert!(
+        undescribed.is_empty(),
+        "{} man options have no description: {undescribed:?}",
+        undescribed.len()
+    );
+}
+
+#[test]
+fn man_page_keeps_detailed_flag_descriptions() {
+    const DETAILED_FLAGS: [&str; 6] = [
+        "--pack",
+        "--offline",
+        "--sandbox",
+        "--lang",
+        "--planner-provider",
+        "--base-url",
+    ];
+
+    let man = rendered_help("--generate-man");
+    let command = provider_cli::command();
+    for flag in DETAILED_FLAGS {
+        let name = flag.trim_start_matches("--");
+        let argument = command
+            .get_arguments()
+            .find(|argument| argument.get_long() == Some(name))
+            .unwrap_or_else(|| panic!("{flag} is not defined"));
+        let help = argument
+            .get_help()
+            .unwrap_or_else(|| panic!("{flag} has no help text"))
+            .to_string();
+        let description = roff_escape(&help);
+        assert!(
+            man.contains(&description),
+            "{flag} description is missing from the man page: {description}"
+        );
+    }
+}
+
 #[test]
 fn man_page_has_no_empty_extra_section_or_short_help_note() {
     let man = rendered_help("--generate-man");
