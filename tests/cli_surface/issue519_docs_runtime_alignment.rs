@@ -603,7 +603,7 @@ fn bilingual_docs_record_the_issue_519_contract() {
         "`--doctor` は例外",
         "`--json` は `--doctor`",
         "汎用プロバイダに解決される役割には base URL が必要",
-        "4 名 `ollama`、`lm-studio`、`openai`、`gemini`",
+        "5 名 `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`",
     ] {
         assert!(cli_ja.contains(marker), "{JA_CLI} missing {marker:?}");
     }
