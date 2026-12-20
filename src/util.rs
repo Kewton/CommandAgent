@@ -1,5 +1,9 @@
 use unicode_width::UnicodeWidthChar;
 
+mod head_tail_excerpt;
+
+pub use head_tail_excerpt::head_tail_excerpt;
+
 pub fn floor_char_boundary(value: &str, max: usize) -> usize {
     let mut end = max.min(value.len());
     while !value.is_char_boundary(end) {
