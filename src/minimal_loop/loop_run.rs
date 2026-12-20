@@ -87,6 +87,8 @@ mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
 mod stage_wall_clock;
+#[path = "loop_run/stagnation_advisory.rs"]
+mod stagnation_advisory;
 mod workspace_progress;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
@@ -580,6 +582,9 @@ fn run_session_planned(
     let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
     let mut kev_gate =
         super::kev_client::KevGate::from_env(&session.id, user_prompt, &config.workspace_root);
+    let mut stagnation_advisory = stagnation_advisory::StagnationAdvisory::default();
+    let stagnation_advisory_enabled =
+        stagnation_advisory::enabled_from_env() && !kev_gate.is_enabled();
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
@@ -1472,6 +1477,15 @@ fn run_session_planned(
             &verify_repair_state.changed_paths_at_failure,
             &tool_calls,
         );
+        let mut predicted_pressure = pressure_inputs.clone();
+        predicted_pressure.read_only_streak = predicted_pressure.read_only_streak.saturating_add(1);
+        let suppress_stagnation_advisory = stagnation_advisory::suppress_for_read_only_feedback(
+            implement_step(&options),
+            tool_calls
+                .iter()
+                .all(|call| !matches!(call.name.as_str(), "Bash" | "Write" | "Edit")),
+            transition(predicted_pressure).feedback_level.is_some(),
+        );
         for (call_index, mut call) in tool_calls.into_iter().enumerate() {
             let mut split_bash_segments = Vec::new();
             let mut bash_policy_substituted = false;
@@ -1815,6 +1829,7 @@ fn run_session_planned(
                 record_time_sink(&mut time_sinks, sink);
             }
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
+            let mut tool_edited = false;
             let result = match result {
                 Ok(result) => {
                     recoverable_tool_error_state.reset();
@@ -1841,6 +1856,7 @@ fn run_session_planned(
                         batch_had_execution_progress = true;
                     }
                     for path in registry.take_committed_paths() {
+                        tool_edited = true;
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
@@ -1856,6 +1872,7 @@ fn run_session_planned(
                         }
                     }
                     if matches!(call.name.as_str(), "Write" | "Edit") {
+                        tool_edited = true;
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
                         budget_observation.note_successful_write();
@@ -2142,7 +2159,7 @@ fn run_session_planned(
                 );
             }
             let result = if typed_refusal.is_none() {
-                kev_gate.after_tool_result(
+                let result = kev_gate.after_tool_result(
                     &call.name,
                     &call.arguments,
                     result,
@@ -2150,6 +2167,14 @@ fn run_session_planned(
                     kev_soft_nudge,
                     &config.workspace_root,
                     config.eval_events_path.as_deref(),
+                );
+                stagnation_advisory.apply(
+                    stagnation_advisory_enabled,
+                    &call.name,
+                    tool_edited,
+                    suppress_stagnation_advisory,
+                    config.eval_events_path.as_deref(),
+                    result,
                 )
             } else {
                 result
