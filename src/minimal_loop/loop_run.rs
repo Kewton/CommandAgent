@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::eval_events;
+use crate::eval_events::provider_turn::ExecutionTelemetry;
 use crate::mode::ExecutionMode;
 use crate::planner::profile::resolve_profile_runtime;
 use crate::planner::setup_step_policy;
@@ -561,7 +562,6 @@ fn run_session_planned(
     let mut empty_feedbacks = 0usize;
     let mut empty_fresh_retry_pending = false;
     let mut provider_turn_timeouts = 0usize;
-    let mut transient_retry = provider_transient_retry::ProviderTransientRetry::new();
     let mut changed_paths: Vec<String> = Vec::new();
     let mut tool_call_count = 0usize;
     let contract_runtime_enabled = options.contract_runtime_enabled();
@@ -820,9 +820,9 @@ fn run_session_planned(
         let label = format!("{} {}", client.label(), config.model);
         let call_scope = provider_call_scope_for_options(&options, pending_feedback.as_deref());
         let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
-        let mut turn_events =
-            eval_events::provider_turn::ExecutionTelemetry::new(config.eval_events_path.as_deref());
-        let chat_outcome = loop {
+        let mut transient_retry = provider_transient_retry::ProviderTransientRetry::new();
+        let (chat_outcome, mut turn_events) = loop {
+            let turn_events = ExecutionTelemetry::new(config.eval_events_path.as_deref());
             let chat_outcome = {
                 let mut guard = ui.before_model_call(&label);
                 let (mut watch, shared) = output_limit.watch_shared(&mut *client);
@@ -871,7 +871,7 @@ fn run_session_planned(
             step_wall_clock.stop_structured(config, &options, &time_sinks)?;
             let retry_remaining = step_wall_clock.remaining(Instant::now());
             if !transient_retry.should_resend(&chat_outcome, config, retry_remaining, ui) {
-                break chat_outcome;
+                break (chat_outcome, turn_events);
             }
         };
         let provider_turn_elapsed = chat_outcome.elapsed;
@@ -930,7 +930,6 @@ fn run_session_planned(
             Ok(reply) => {
                 pending_feedback = None;
                 malformed_native_tool_feedbacks = 0;
-                transient_retry.reset();
                 reply
             }
             Err(err)

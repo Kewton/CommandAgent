@@ -181,11 +181,6 @@ impl ProviderTransientRetry {
         Self::default()
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.retries = 0;
-        self.attempts = 0;
-    }
-
     /// Whether the loop should resend the turn after this provider call. A
     /// timeout, an explicit `--chat-retries 0`, a success, or a non-retryable
     /// error ends the turn as before.
@@ -669,9 +664,9 @@ mod tests {
         assert!(!third);
         assert!(sleeps.is_empty());
 
-        state.reset();
+        let mut fresh = ProviderTransientRetry::new();
         let (again, sleeps) = capture_sleeps(|| {
-            state.on_error(&err, Duration::from_secs(60), 30, Some(&events_path))
+            fresh.on_error(&err, Duration::from_secs(60), 30, Some(&events_path))
         });
         assert!(again);
         assert_eq!(sleeps, vec![FIRST_RETRY_BACKOFF]);
