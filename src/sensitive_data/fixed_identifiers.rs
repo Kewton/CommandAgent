@@ -541,6 +541,8 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "provider_request",
     "provider_response",
     "provider_retry",
+    "provider_transient_retry",
+    "provider_transient_retry_exhausted",
     "provider_turn_aborted_by_user",
     "provider_turn_duration",
     "provider_turn_timeout",

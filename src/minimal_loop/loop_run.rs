@@ -76,6 +76,8 @@ mod output_limit_feedback;
 mod post_edit_wrap_up;
 #[path = "profile_tool_runtime.rs"]
 mod profile_tool_runtime;
+#[path = "loop_run/provider_transient_retry.rs"]
+mod provider_transient_retry;
 mod recoverable_tool_errors;
 mod repair_start_feedback;
 mod repair_turn_observation;
@@ -559,6 +561,7 @@ fn run_session_planned(
     let mut empty_feedbacks = 0usize;
     let mut empty_fresh_retry_pending = false;
     let mut provider_turn_timeouts = 0usize;
+    let mut transient_retry = provider_transient_retry::ProviderTransientRetry::new();
     let mut changed_paths: Vec<String> = Vec::new();
     let mut tool_call_count = 0usize;
     let contract_runtime_enabled = options.contract_runtime_enabled();
@@ -819,52 +822,74 @@ fn run_session_planned(
         let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
         let mut turn_events =
             eval_events::provider_turn::ExecutionTelemetry::new(config.eval_events_path.as_deref());
-        let chat_outcome = {
-            let mut guard = ui.before_model_call(&label);
-            let (mut watch, shared) = output_limit.watch_shared(&mut *client);
-            let request = provider_call::ProviderChatRequest {
-                scope: call_scope,
-                model: &config.model,
-                messages: &request_messages,
-                tools: &request_tools,
-                native_tools_enabled,
+        let chat_outcome = loop {
+            let chat_outcome = {
+                let mut guard = ui.before_model_call(&label);
+                let (mut watch, shared) = output_limit.watch_shared(&mut *client);
+                let request = provider_call::ProviderChatRequest {
+                    scope: call_scope,
+                    model: &config.model,
+                    messages: &request_messages,
+                    tools: &request_tools,
+                    native_tools_enabled,
+                };
+                let mut outcome = if low_budget_wrap_up.enabled() {
+                    low_budget_wrap_up.chat_with_cancel_and_stream(
+                        &mut watch,
+                        shared,
+                        config,
+                        request,
+                        || ui.interrupted(),
+                        &mut |chunk| guard.push_assistant_chunk(chunk),
+                    )
+                } else {
+                    budget_closing.chat_with_cancel_and_stream(
+                        &mut watch,
+                        shared,
+                        config,
+                        request,
+                        || ui.interrupted(),
+                        &mut |chunk| guard.push_assistant_chunk(chunk),
+                    )
+                };
+                if let Err(err) = guard.finish_assistant_stream()
+                    && outcome.result.is_ok()
+                {
+                    outcome.result =
+                        Err(anyhow::anyhow!("failed to finish provider stream: {err:#}"));
+                }
+                outcome
             };
-            let mut outcome = if low_budget_wrap_up.enabled() {
-                low_budget_wrap_up.chat_with_cancel_and_stream(
-                    &mut watch,
-                    shared,
-                    config,
-                    request,
-                    || ui.interrupted(),
-                    &mut |chunk| guard.push_assistant_chunk(chunk),
-                )
-            } else {
-                budget_closing.chat_with_cancel_and_stream(
-                    &mut watch,
-                    shared,
-                    config,
-                    request,
-                    || ui.interrupted(),
-                    &mut |chunk| guard.push_assistant_chunk(chunk),
-                )
+            output_limit.settle();
+            let attempt_sink = TimeSink {
+                kind: "provider",
+                label: call_scope.as_str().to_string(),
+                duration_ms: chat_outcome.elapsed.as_millis(),
             };
-            if let Err(err) = guard.finish_assistant_stream()
-                && outcome.result.is_ok()
-            {
-                outcome.result = Err(anyhow::anyhow!("failed to finish provider stream: {err:#}"));
+            step_wall_clock.record_sink(provider_stage.as_deref(), attempt_sink.clone());
+            record_time_sink(&mut time_sinks, attempt_sink);
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+            let attempt_settlement = chat_outcome.stream_settlement;
+            let attempt_timed_out = chat_outcome
+                .turn_timed_out(attempt_settlement.timeout_cap_secs, chat_outcome.elapsed)
+                || chat_outcome.deadline_after_first_chunk;
+            if attempt_timed_out {
+                break chat_outcome;
             }
-            outcome
+            let retry = match chat_outcome.result.as_ref() {
+                Err(err) if config.chat_retries > 0 => transient_retry.on_error(
+                    err,
+                    step_wall_clock.remaining(Instant::now()),
+                    config.chat_timeout_secs,
+                    config.eval_events_path.as_deref(),
+                ),
+                _ => false,
+            };
+            if !retry {
+                break chat_outcome;
+            }
         };
-        output_limit.settle();
         let provider_turn_elapsed = chat_outcome.elapsed;
-        let provider_sink = TimeSink {
-            kind: "provider",
-            label: call_scope.as_str().to_string(),
-            duration_ms: provider_turn_elapsed.as_millis(),
-        };
-        step_wall_clock.record_sink(provider_stage.as_deref(), provider_sink.clone());
-        record_time_sink(&mut time_sinks, provider_sink);
-        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         // Issue #1192: the stream deadlines (idle / total) are decided in the
         // stream_deadline leaf; the loop only wires the settlement in. With no
         // stream deadline in force `timeout_cap_secs` is the chat cap and
@@ -920,6 +945,7 @@ fn run_session_planned(
             Ok(reply) => {
                 pending_feedback = None;
                 malformed_native_tool_feedbacks = 0;
+                transient_retry.reset();
                 reply
             }
             Err(err)
