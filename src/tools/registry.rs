@@ -53,6 +53,8 @@ pub struct ToolRegistry {
     allowlist: Option<Arc<BTreeSet<String>>>,
     /// Issue #974: tools with the `propose-artifacts` effect. Empty unless admitted.
     proposals: BTreeMap<String, Arc<super::profile_tools::effects::ProposalTool>>,
+    /// Issue #1416: the session's spill store, absent outside a session.
+    spill: Arc<Mutex<Option<super::output_spill::SpillHandle>>>,
 }
 
 /// Issue #976: a registry for one tool call of one reply. A profile tool's call is a submission
@@ -94,11 +96,27 @@ impl Default for ToolRegistry {
             repeated_reads: Arc::new(Mutex::new(RepeatedReadCache::default())),
             allowlist: None,
             proposals: BTreeMap::new(),
+            spill: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl ToolRegistry {
+    /// Issue #1416: attaches the session's spill store so the `"Bash"` branch
+    /// can save truncated streams and allow reads from the session dirs.
+    pub fn set_spill_handle(&self, handle: super::output_spill::SpillHandle) {
+        *self
+            .spill
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn spill_handle(&self) -> Option<super::output_spill::SpillHandle> {
+        self.spill
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
     pub fn with_extensions(
         extensions: impl IntoIterator<Item = super::extension::ExtensionTool>,
     ) -> anyhow::Result<Self> {
@@ -327,18 +345,51 @@ impl ToolRegistry {
                         }),
                     );
                 }
-                if let Some(rejection) =
-                    crate::tools::bash::path_confinement_rejection(&command, &context.root)
-                {
-                    emit_bash_path_confinement_rejected(context, &command, &rejection);
+                let spill = self.spill_handle();
+                let result = match &spill {
+                    Some(spill) => {
+                        let dirs = spill.store().allowed_read_dirs();
+                        if let Some(rejection) =
+                            crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
+                                &command,
+                                &context.root,
+                                &dirs,
+                            )
+                        {
+                            emit_bash_path_confinement_rejected(context, &command, &rejection);
+                        }
+                        crate::tools::bash::run_with_cancel_and_force_with_spill(
+                            &command,
+                            &context.root,
+                            context.offline,
+                            is_cancelled,
+                            is_force_cancelled,
+                            spill.store(),
+                        )
+                    }
+                    None => {
+                        if let Some(rejection) =
+                            crate::tools::bash::path_confinement_rejection(&command, &context.root)
+                        {
+                            emit_bash_path_confinement_rejected(context, &command, &rejection);
+                        }
+                        crate::tools::bash::run_with_cancel_and_force(
+                            &command,
+                            &context.root,
+                            context.offline,
+                            is_cancelled,
+                            is_force_cancelled,
+                        )
+                    }
+                };
+                if let (Ok(output), Some(spill)) = (&result, &spill) {
+                    spill.store().note_bash_reinspect(
+                        &command,
+                        output.len(),
+                        context.eval_events_path.as_deref(),
+                    );
                 }
-                crate::tools::bash::run_with_cancel_and_force(
-                    &command,
-                    &context.root,
-                    context.offline,
-                    is_cancelled,
-                    is_force_cancelled,
-                )
+                result
             }
             "Read" => {
                 let raw = required_string(arguments, "path")?;
@@ -2583,5 +2634,223 @@ mod tests {
                 &context,
             )
             .unwrap();
+    }
+
+    fn issue1416_registry_root(name: &str) -> tempfile::TempDir {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/issue1416-registry-tests")
+            .join(name);
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    fn issue1416_event_lines(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn issue1416_registry_bash_uses_spill_dirs_and_refuses_boundaries() {
+        use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind, quote_spill_path};
+
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = issue1416_registry_root("confinement");
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store_root = temp.path().join("spill");
+        let now = std::time::SystemTime::now();
+        let store = SpillStore::with_root(&store_root, "sess-registry", false, now, None);
+        let SpillSave::Saved(saved) =
+            store.save_bash(StreamKind::Stdout, "registry-bash-content\n")
+        else {
+            panic!("save");
+        };
+        let kev = store
+            .save_kev_blob("blob_01", "registry-kev-content\n")
+            .unwrap();
+        let dirs = store.allowed_read_dirs();
+        let bash_dir = store.bash_dir().unwrap();
+        let bash_file_name = saved
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let canonical_bash_file = dirs[0].join(&bash_file_name);
+        let bash_dir_quoted = quote_spill_path(&bash_dir.to_string_lossy());
+        let link = bash_dir.join("link.log");
+        std::os::unix::fs::symlink(&saved.path, &link).unwrap();
+        let relative_link = workspace.join("spill-link");
+        std::os::unix::fs::symlink(&saved.path, &relative_link).unwrap();
+        let sibling = store.session_dir().unwrap().join("bash-sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("secret.txt"), "sibling").unwrap();
+        let other = SpillStore::with_root(&store_root, "sess-other", false, now, None);
+        let SpillSave::Saved(other_saved) = other.save_bash(StreamKind::Stdout, "other\n") else {
+            panic!("save other");
+        };
+
+        let registry = ToolRegistry::default();
+        registry.set_spill_handle(store.handle());
+        let context = ToolContext {
+            root: workspace.clone(),
+            mode: ExecutionMode::Act,
+            auto_approve: true,
+            interactive_approval: false,
+            offline: false,
+            workspace_policy: WorkspacePolicy::NormalTask,
+            eval_events_path: None,
+            expected_paths: Vec::new(),
+            protected_paths: Vec::new(),
+        };
+
+        for (command, expected) in [
+            (
+                format!("cat {}", quote_spill_path(&saved.path.to_string_lossy())),
+                "registry-bash-content",
+            ),
+            (
+                format!(
+                    "cat {}",
+                    quote_spill_path(&canonical_bash_file.to_string_lossy())
+                ),
+                "registry-bash-content",
+            ),
+            (
+                format!("cat {}", quote_spill_path(&kev.to_string_lossy())),
+                "registry-kev-content",
+            ),
+        ] {
+            let output = registry
+                .execute("Bash", &json!({"command": command}), &context)
+                .unwrap_or_else(|err| panic!("{command}: {err:#}"));
+            assert!(output.contains(expected), "{command}: {output}");
+        }
+
+        for command in [
+            format!(
+                "cat {}",
+                quote_spill_path(&other_saved.path.to_string_lossy())
+            ),
+            format!(
+                "cat {}",
+                quote_spill_path(&sibling.join("secret.txt").to_string_lossy())
+            ),
+            format!("cat {bash_dir_quoted}/../bash/{bash_file_name}"),
+            format!("cat {}", quote_spill_path(&link.to_string_lossy())),
+            "cat spill-link".to_string(),
+            format!("printf x > {bash_dir_quoted}/write.log"),
+            format!("PATH={bash_dir_quoted} ls"),
+            format!("cat {bash_dir_quoted}/*.log"),
+        ] {
+            let error = registry
+                .execute("Bash", &json!({"command": command}), &context)
+                .expect_err(&command);
+            assert_eq!(
+                tool_error_kind(&error),
+                "bash_path_confinement_error",
+                "{command}: {error:#}"
+            );
+        }
+        assert!(!bash_dir.join("write.log").exists());
+    }
+
+    #[test]
+    fn issue1416_registry_emits_bash_reinspect_only_after_ok_and_bash_dir() {
+        use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind, quote_spill_path};
+
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = issue1416_registry_root("reinspect");
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let events = temp.path().join("events.jsonl");
+        let store_root = temp.path().join("spill");
+        let store = SpillStore::with_root(
+            &store_root,
+            "sess-reinspect",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let SpillSave::Saved(bash_saved) = store.save_bash(StreamKind::Stdout, "bash-content\n")
+        else {
+            panic!("save");
+        };
+        let kev = store.save_kev_blob("blob_01", "kev-content\n").unwrap();
+        let bash_dir = store.bash_dir().unwrap();
+        let bash_file_name = bash_saved
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let registry = ToolRegistry::default();
+        registry.set_spill_handle(store.handle());
+        let context = ToolContext {
+            root: workspace.clone(),
+            mode: ExecutionMode::Act,
+            auto_approve: true,
+            interactive_approval: false,
+            offline: false,
+            workspace_policy: WorkspacePolicy::NormalTask,
+            eval_events_path: Some(events.clone()),
+            expected_paths: Vec::new(),
+            protected_paths: Vec::new(),
+        };
+
+        let bash_command = format!(
+            "cat {}",
+            quote_spill_path(&bash_saved.path.to_string_lossy())
+        );
+        let result = registry
+            .execute("Bash", &json!({"command": bash_command}), &context)
+            .unwrap();
+        let emitted = issue1416_event_lines(&events);
+        let reinspects: Vec<&Value> = emitted
+            .iter()
+            .filter(|event| event["event"] == "bash_output_spill_reinspect")
+            .collect();
+        assert_eq!(reinspects.len(), 1, "{emitted:?}");
+        assert_eq!(reinspects[0]["tool"], "Bash");
+        assert_eq!(reinspects[0]["session_id"], "sess-reinspect");
+        assert_eq!(reinspects[0]["reinspect_count"], 1);
+        assert_eq!(reinspects[0]["returned_bytes"], result.len());
+
+        let kev_command = format!("cat {}", quote_spill_path(&kev.to_string_lossy()));
+        registry
+            .execute("Bash", &json!({"command": kev_command}), &context)
+            .unwrap();
+        let emitted = issue1416_event_lines(&events);
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|event| event["event"] == "bash_output_spill_reinspect")
+                .count(),
+            1,
+            "kev dir must not count as bash reinspect: {emitted:?}"
+        );
+
+        let blocked = format!(
+            "cat {}/../bash/{bash_file_name}",
+            quote_spill_path(&bash_dir.to_string_lossy())
+        );
+        let error = registry
+            .execute("Bash", &json!({"command": blocked}), &context)
+            .expect_err("parent component must be refused");
+        assert_eq!(tool_error_kind(&error), "bash_path_confinement_error");
+        let emitted = issue1416_event_lines(&events);
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|event| event["event"] == "bash_output_spill_reinspect")
+                .count(),
+            1,
+            "an Err must not emit bash_output_spill_reinspect: {emitted:?}"
+        );
     }
 }
