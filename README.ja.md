@@ -184,21 +184,21 @@ CLI は次の順路で進めてください。各レイヤから次のレイヤ�
 | macOS（Apple Silicon） | 対応 | `aarch64-apple-darwin` | Seatbelt（`sandbox-exec`） |
 | macOS（Intel） | 対応 | `x86_64-apple-darwin` | Seatbelt（`sandbox-exec`） |
 | Linux（`x86_64`） | 対応 | `x86_64-unknown-linux-gnu`、`x86_64-unknown-linux-musl` | Landlock（kernel 5.13 以降） |
-| Linux（`aarch64`） | 対応 | 未配布 | Landlock（kernel 5.13 以降） |
-| Windows | 非対応 | 未配布 | 利用不可 |
+| Linux（`aarch64`） | 対応 | `aarch64-unknown-linux-musl` | Landlock（kernel 5.13 以降） |
+| Windows | 非対応 | 未配布 | 利用不可（[WSL2](#windowswsl2) を参照） |
 
 `scripts/install.sh` が配布済みバイナリを取得できるのは macOS（Apple Silicon・
-Intel）と Linux の `x86_64` だけで、それ以外では `unsupported operating system
-or architecture` で停止します。CI がビルド・公開するのは上記のターゲットのみで、
-Linux `aarch64` はソースビルドはできてもリリース対象には含まれません。サンドボックス
-のバックエンドは実行開始時に判定し、Landlock の ABI1（kernel 5.13）未満、入れ子の
-サンドボックスで Seatbelt が使えない場合、Windows では `unavailable` と報告します。
-バックエンドごとの制約は[SECURITY.md](SECURITY.md)を参照してください。
+Intel）と Linux（`x86_64`・`aarch64`）だけで、それ以外では `unsupported operating
+system or architecture` で停止します。CI がビルド・公開するのは上記のターゲットの
+みです。サンドボックスのバックエンドは実行開始時に判定し、Landlock の ABI1
+（kernel 5.13）未満、入れ子のサンドボックスで Seatbelt が使えない場合、Windows
+では `unavailable` と報告します。バックエンドごとの制約は
+[SECURITY.md](SECURITY.md)を参照してください。
 
 ### リリース済みバイナリ
 
 Rust ツールチェーンなしで macOS（Apple Silicon・Intel）または Linux
-`x86_64` に導入できます。
+（`x86_64`・`aarch64`）に導入できます。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Kewton/CommandAgent/main/scripts/install.sh | sh
@@ -239,6 +239,37 @@ OpenAI、Gemini、LM Studio のサーバー認証、`openai-compatible` の認�
 このフォールバックは非推奨です。store を編集したら CommandAgent（REPL と GUI サーバーを含む）を
 起動し直してください。対話型の `./scripts/setup.sh` はキーをリポジトリの `.env` ではなく
 ユーザー共通 store へ書き込みます。CommandAgent はログと投影出力から認証情報の値を秘匿します。
+
+### Windows（WSL2）
+
+Windows ネイティブのバイナリは配布していません。Windows では Ubuntu の
+ディストリビューションを持つ [WSL2](https://learn.microsoft.com/windows/wsl/install) の
+中で Linux 向けバイナリを実行します。
+
+```bash
+wsl --install -d Ubuntu
+```
+
+ディストリビューションの中で `scripts/install.sh` により配布済みバイナリを導入し、
+`commandagent --doctor` でサンドボックスのバックエンドを確認します。Linux の OS
+サンドボックスのバックエンドは Landlock で、kernel 5.13 未満では `unavailable` と
+報告します（`uname -r` は WSL の kernel の版を表示します）。`--doctor` が利用不可と
+報告する場合は Landlock のある kernel（5.13 以降）の WSL2 を使ってください。
+バックエンドごとの制約は [SECURITY.md](SECURITY.md) を参照してください。
+
+ワークスペースは `/mnt/c` ではなく、ディストリビューションのファイルシステム
+（例: `~/projects`）に置きます。`/mnt/c` は Windows のドライブの mount なので、
+ファイル操作が Windows との境界をまたぎ、Linux のファイルシステムに比べて遅くなります。
+
+同じ WSL2 のディストリビューションの中で Ollama を動かすと、既定の
+`http://localhost:11434` が `--ollama-host` の既定値と一致します。Windows 側の
+Ollama を使う場合は、PowerShell で WSL2 から到達できるアドレスで待ち受けるよう
+起動し（例: `$env:OLLAMA_HOST="0.0.0.0:11434"; ollama serve`）、
+`--ollama-host http://<windows-host>:11434` で指定します。`0.0.0.0` で待ち受けると
+Ollama がローカルネットワークに公開されるため、共有されたネットワークでは
+アクセスを制限するかファイアウォールの規則を追加してください。既定の NAT
+ネットワークでは Windows 側のアドレスは `/etc/resolv.conf` の nameserver として
+表示されます。アドレスは WSL の起動のたびに変わることがあります。
 
 ## 使い方
 

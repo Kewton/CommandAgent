@@ -243,6 +243,39 @@ def derived(case_id: str, command: str, **expected) -> harness.Case:
     )
 
 
+def linux_aarch64_install_case(arch: str) -> harness.Case:
+    """Reuse BB-INS-006's loopback mock with a Linux aarch64 uname and archive."""
+    base = CASES_BY_ID["BB-INS-006"]
+    setup = tuple(
+        line.replace("echo x86_64", f"echo {arch}").replace(
+            "TARGET=x86_64-unknown-linux-musl", "TARGET=aarch64-unknown-linux-musl"
+        )
+        for line in base.setup
+    )
+    assert any(f"echo {arch} ;;" in line for line in setup), setup
+    assert "TARGET=aarch64-unknown-linux-musl" in setup, setup
+    expected = dataclasses.replace(
+        base.expected,
+        stdout_contains=(
+            "CURL_IS_CASE_SHIM",
+            "Verified SHA-256 checksum.",
+            "Installed commandagent to",
+            "for aarch64-unknown-linux-musl",
+            "commandagent 0.1.0",
+            "requests=2",
+            "GET /download/v0.1.0-rc.1/commandagent-0.1.0-rc.1-aarch64-unknown-linux-musl.tar.gz 200",
+        ),
+    )
+    return dataclasses.replace(
+        base,
+        id=f"BB-INS-AARCH64-{arch}",
+        purpose="install.sh resolves Linux aarch64 to the musl release and verifies it",
+        setup=setup,
+        expected=expected,
+        timeout_sec=120,
+    )
+
+
 def _case_params():
     for case in CASES:
         marks = []
@@ -547,6 +580,21 @@ def test_a_case_without_the_repository_root_fails_closed(
     result = harness.run_case(CASES_BY_ID["BB-INS-001"], binary, guard, case_path)
     assert not result.passed
     assert result.exit_code != 0
+
+
+@pytest.mark.parametrize("arch", ["aarch64", "arm64"])
+def test_install_sh_selects_the_linux_aarch64_release(
+    arch: str, binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    case = linux_aarch64_install_case(arch)
+    result = harness.run_case(with_repo_root(case), binary, guard, case_path)
+    assert result.guard == guard.name
+    assert not result.leaked_processes
+    assert result.passed, (
+        f"{case.id} {case.purpose}\n  "
+        + "\n  ".join(result.failures)
+        + (f"\n--- stdout\n{result.stdout[-800:]}\n--- stderr\n{result.stderr[-800:]}")
+    )
 
 
 # --------------------------------------------------------------- CI wiring
