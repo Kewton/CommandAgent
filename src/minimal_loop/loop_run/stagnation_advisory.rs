@@ -330,10 +330,32 @@ mod tests {
     }
 
     #[test]
+    fn the_no_edit_cap_outranks_a_batch_that_crosses_both_caps() {
+        let mut advisory = StagnationAdvisory::default();
+        for _ in 0..READ_ONLY_STREAK_CAP - 1 {
+            assert_eq!(read(&mut advisory), None);
+        }
+        advisory.begin_batch();
+        for _ in 0..READ_ONLY_STREAK_CAP - 1 {
+            advisory.apply(true, "Read", false);
+        }
+        let text = advisory
+            .deliver(None)
+            .expect("turn 26 gives the no-edit cap");
+        assert!(text.contains("26 tool turns"), "{text}");
+        assert!(!text.contains("consecutive read-only"), "{text}");
+    }
+
+    #[test]
     fn a_batch_with_no_non_refusal_tool_delivers_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         let mut advisory = StagnationAdvisory::default();
+        for _ in 0..READ_ONLY_STREAK_CAP {
+            advisory.apply(true, "Read", false);
+        }
+        assert_eq!(advisory.read_only_streak, READ_ONLY_STREAK_CAP);
+        assert_eq!(advisory.last_tool.as_deref(), Some("Read"));
         advisory.begin_batch();
         assert_eq!(advisory.deliver(Some(&events)), None);
         assert!(
@@ -341,6 +363,13 @@ mod tests {
             "a refusal-only batch emitted an event"
         );
         assert_eq!(advisory.last_advisory_turn, 0);
+
+        advisory.begin_batch();
+        advisory.apply(true, "Read", false);
+        assert!(
+            advisory.deliver(None).is_some(),
+            "the same counts one call later do deliver"
+        );
     }
 
     #[test]
