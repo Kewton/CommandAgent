@@ -115,7 +115,7 @@ fn resolve_with(
         && !any_openai_compatible
     {
         bail!(
-            "{COMPATIBLE_REASONING_REPLAY_KEY} (from {}) requires at least one openai-compatible role; it is not sent to lm-studio, ollama, openai, or gemini",
+            "{COMPATIBLE_REASONING_REPLAY_KEY} (from {}) requires at least one openai-compatible role; it is not sent to lm-studio, ollama, openai, gemini, or anthropic",
             declared.source
         );
     }

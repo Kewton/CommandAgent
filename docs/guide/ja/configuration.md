@@ -98,16 +98,16 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `extends` | 親 preset 名 1 個 | 親なし |
 | `pack` | exact な `"id@MAJOR.MINOR.PATCH"` selector | pack なし |
 | `model` | model ID 文字列 | `qwen3.6:27b-coding-nvfp4` |
-| `provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | `"ollama"` |
+| `provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | `"ollama"` |
 | `base_url` | credential、query、fragment を含まない HTTP(S) URL | `openai-compatible` では必須 |
 | `api_key_env` | プロセス環境変数名 | bearer 認証なし |
 | `api` | `"chat_completions"` または `"responses"` | `"chat_completions"` |
 | `tool_protocol` | `"native"` または `"text"` | プロバイダ能力の既定値 |
 | `planner_model` | model ID 文字列 | プロバイダが同じなら実行モデル。それ以外は必須 |
-| `planner_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | 実行プロバイダ |
+| `planner_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | 実行プロバイダ |
 | `planner_think` | `"true"`、`"false"`、`"low"`、`"medium"`、`"high"` | `"false"` |
 | `classifier_model` | model ID 文字列 | プロバイダが同じなら planner model。それ以外は必須 |
-| `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"` | planner provider |
+| `classifier_provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | planner provider |
 | `context_budget` | 非負のプラットフォームサイズ整数 | `65536` |
 | `chat_timeout_secs` | 非負の 64 bit 整数 | プロバイダ依存の `600` または `180` |
 | `step_wall_clock_cap_secs` | 非負の 64 bit 整数。structured stage ごとに適用 | `900`（15 分）。structured stage の無い run は step 全体で 1 つの上限 |
@@ -140,7 +140,7 @@ provider 送信の各境界で同じ exact-value scrub を適用します。`sk-
 限り、process 全体の環境変数や任意の credential ファイルを再帰的に走査することはありません。
 
 - provider key: 選択した role に関係なく、非空の `OPENAI_API_KEY`、`GEMINI_API_KEY`、
-  `LM_STUDIO_API_TOKEN`、および `openai-compatible` の `api_key_env`。
+  `ANTHROPIC_API_KEY`、`LM_STUDIO_API_TOKEN`、および `openai-compatible` の `api_key_env`。
 - workspace root 直下の `.env` と non-template の `.env.*`（`.env.example` 系は対象外）。
   収集は 64 ファイル・各 1 MiB・catalog 1024 値が上限です。読取失敗、上限超過、symlink の
   dotenv source は秘密を黙って捨てず、**設定解決を honest に拒否**します。
@@ -414,7 +414,7 @@ preset はサポートしません。値はクォートあり／なしの両方�
 
 ## 環境変数
 
-OpenAI キーと任意の `LM_STUDIO_API_TOKEN` はプロセス環境だけから読みます。Gemini キーは最初にプロセス環境、次に
+OpenAI と Anthropic のキー、および任意の `LM_STUDIO_API_TOKEN` はプロセス環境とユーザー共通の credentials store から読みます。Gemini キーは最初にプロセス環境、次に
 ワークスペースの `.env` から読みます。[プロバイダ](providers.md)も参照してください。
 通常のユーザー向け動作には次の環境変数も影響します。
 

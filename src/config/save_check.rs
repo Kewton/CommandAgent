@@ -138,7 +138,11 @@ fn safe_snippet(preset: &str, key: SettingKey, value: &str) -> Option<String> {
     let valid = match key {
         SettingKey::Model => crate::onboarding::detect::model_id_writable(value),
         SettingKey::Provider => {
-            value == "ollama" || value == "lm-studio" || value == "openai" || value == "gemini"
+            value == "ollama"
+                || value == "lm-studio"
+                || value == "openai"
+                || value == "gemini"
+                || value == "anthropic"
         }
     };
     valid.then(|| format!("[preset.{preset}]\n{} = \"{value}\"\n", key.as_str()))
@@ -416,6 +420,7 @@ fn draft_from_config(
             super::Provider::LmStudio => PresetProvider::LmStudio,
             super::Provider::Openai => PresetProvider::OpenAi,
             super::Provider::Gemini => PresetProvider::Gemini,
+            super::Provider::Anthropic => PresetProvider::Anthropic,
         };
         (provider, None)
     };
@@ -829,6 +834,7 @@ fn save_setting_non_unix(
                         super::Provider::LmStudio => write_config::PresetProvider::LmStudio,
                         super::Provider::Openai => write_config::PresetProvider::OpenAi,
                         super::Provider::Gemini => write_config::PresetProvider::Gemini,
+                        super::Provider::Anthropic => write_config::PresetProvider::Anthropic,
                     },
                     base_url: None,
                     model: config.model.clone(),

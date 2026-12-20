@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub(crate) mod compatible_effort;
 pub mod gemini;
 pub mod gemini_function_calling;
@@ -373,6 +374,7 @@ pub(crate) fn client_from_config_for_role(
         )?)),
         Provider::Openai => Ok(Box::new(openai::OpenAiClient::from_env(config)?)),
         Provider::Gemini => Ok(Box::new(gemini::GeminiClient::from_env(config)?)),
+        Provider::Anthropic => Ok(Box::new(anthropic::AnthropicClient::from_env(config)?)),
     }
 }
 

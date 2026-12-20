@@ -1794,7 +1794,7 @@ preset 'a' extends 'ghost': preset 'ghost' not found in <WS>/.commandagent/confi
             fake_env: None,
             forbid: &[],
             expect: r#"ERR
-<WS>/.commandagent/config.toml:2 preset.p.provider expects provider ollama|lm-studio|openai|openai-compatible|gemini"#,
+<WS>/.commandagent/config.toml:2 preset.p.provider expects provider ollama|lm-studio|openai|openai-compatible|gemini|anthropic"#,
         },
         Case {
             name: "invalid preset planner think value",

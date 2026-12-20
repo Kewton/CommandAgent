@@ -36,7 +36,7 @@ fn connection_hint(provider: Provider, endpoint: &str) -> String {
         Provider::LmStudio => format!(
             "Start the LM Studio server, verify `--lm-studio-host {endpoint}`, then run `commandagent --doctor`."
         ),
-        Provider::Openai | Provider::Gemini => {
+        Provider::Openai | Provider::Gemini | Provider::Anthropic => {
             format!("Check connectivity to {endpoint}, then run `commandagent --doctor`.")
         }
     }
@@ -49,6 +49,9 @@ fn status_hint(provider: Provider, model: &str, status: u16) -> String {
             Some(key) if matches!(provider, Provider::Openai | Provider::LmStudio) => {
                 format!("Set `{key}` in the process environment, then run `commandagent --doctor`.")
             }
+            Some(key) if provider == Provider::Anthropic => format!(
+                "Set `{key}` in the process environment or `~/.commandagent/credentials.env`, then run `commandagent --doctor`."
+            ),
             Some(key) => format!(
                 "Set `{key}` in the environment or workspace `.env`, then run `commandagent --doctor`."
             ),
@@ -77,6 +80,7 @@ fn api_key_name(provider: Provider) -> Option<&'static str> {
         Provider::LmStudio => Some(super::lm_studio::LM_STUDIO_API_TOKEN_ENV),
         Provider::Openai => Some("OPENAI_API_KEY"),
         Provider::Gemini => Some("GEMINI_API_KEY"),
+        Provider::Anthropic => Some("ANTHROPIC_API_KEY"),
     }
 }
 
@@ -139,6 +143,11 @@ mod tests {
                 Provider::Gemini,
                 reqwest::StatusCode::FORBIDDEN,
                 "Gemini request failed: HTTP 403 Forbidden\nHint: Set `GEMINI_API_KEY` in the environment or workspace `.env`, then run `commandagent --doctor`.",
+            ),
+            (
+                Provider::Anthropic,
+                reqwest::StatusCode::UNAUTHORIZED,
+                "Anthropic request failed: HTTP 401 Unauthorized\nHint: Set `ANTHROPIC_API_KEY` in the process environment or `~/.commandagent/credentials.env`, then run `commandagent --doctor`.",
             ),
         ] {
             assert_eq!(

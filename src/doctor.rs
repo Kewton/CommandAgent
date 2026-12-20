@@ -1138,6 +1138,37 @@ fn add_provider_checks(checks: &mut Vec<DoctorCheck>, config: &Config) {
         }
         checks.push(check);
     }
+    let anthropic_selected = config.provider == Provider::Anthropic
+        || config.planner_provider == Provider::Anthropic
+        || config.classifier_provider == Provider::Anthropic;
+    if anthropic_selected {
+        let resolved = resolved_credential("ANTHROPIC_API_KEY");
+        let anthropic_key = resolved.as_ref().map(|(value, _)| value.clone());
+        checks.push(match resolved {
+            Some((value, source)) => configured_credential_check(
+                "ANTHROPIC_API_KEY",
+                "provider.anthropic.api_key",
+                "Anthropic key",
+                value,
+                source,
+                "environment",
+            ),
+            None => process_credential_check_with(
+                "ANTHROPIC_API_KEY",
+                "provider.anthropic.api_key",
+                "Anthropic key",
+                |_| None,
+            ),
+        });
+        checks.push(anthropic_reachability_check_with(
+            anthropic_key.as_deref(),
+            config.offline,
+            |key| {
+                use crate::providers::anthropic::ANTHROPIC_BASE_URL;
+                anthropic_reachability_probe(ANTHROPIC_BASE_URL, key)
+            },
+        ));
+    }
 }
 
 /// Why no provider check is sent, when none is. A provider check is a send no run budget counts,
@@ -1536,6 +1567,102 @@ fn openai_reachability_check_with(
                 Some("verify network access to api.openai.com and rerun --doctor".to_string()),
                 json!({
                     "endpoint": OPENAI_ENDPOINT,
+                    "reachable": false,
+                    "status": null,
+                    "error": error,
+                }),
+            )
+        }
+    }
+}
+
+/// The doctor's Anthropic reachability send. It follows no redirect, so a
+/// 307/308 is a terminal status and the key's header is never replayed to
+/// another host.
+fn anthropic_reachability_probe(base_url: &str, api_key: &str) -> Result<u16, String> {
+    use crate::providers::anthropic::ANTHROPIC_VERSION;
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(OLLAMA_TIMEOUT)
+        .timeout(OLLAMA_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    client
+        .get(format!("{base_url}/v1/models"))
+        .header("x-api-key", api_key)
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .send()
+        .map(|response| response.status().as_u16())
+        .map_err(|error| error.to_string())
+}
+
+/// Anthropic reachability. A `GET /v1/models` is not a POST, so the doctor's
+/// single registered POST is unchanged. `--offline` never sends the probe.
+fn anthropic_reachability_check_with(
+    api_key: Option<&str>,
+    offline: bool,
+    probe: impl FnOnce(&str) -> Result<u16, String>,
+) -> DoctorCheck {
+    use crate::providers::anthropic::ANTHROPIC_BASE_URL;
+    let endpoint = format!("{ANTHROPIC_BASE_URL}/v1/models");
+    if offline {
+        return DoctorCheck::new(
+            "provider.anthropic.reachable",
+            "provider",
+            "Anthropic",
+            CheckStatus::Warn,
+            "reachability was not attempted because the session is offline",
+            Some("rerun --doctor without --offline to check Anthropic reachability".to_string()),
+            json!({ "endpoint": endpoint, "reachable": null, "status": null, "offline": true }),
+        );
+    }
+    let Some(api_key) = api_key else {
+        return DoctorCheck::new(
+            "provider.anthropic.reachable",
+            "provider",
+            "Anthropic",
+            CheckStatus::Warn,
+            "reachability was not attempted because ANTHROPIC_API_KEY is missing",
+            Some(
+                "set ANTHROPIC_API_KEY in the process environment or credentials.env and rerun --doctor"
+                    .to_string(),
+            ),
+            json!({ "endpoint": endpoint, "reachable": null, "status": null }),
+        );
+    };
+    match probe(api_key) {
+        Ok(status) if (200..300).contains(&status) => DoctorCheck::new(
+            "provider.anthropic.reachable",
+            "provider",
+            "Anthropic",
+            CheckStatus::Pass,
+            format!("{endpoint} reachable"),
+            None,
+            json!({ "endpoint": endpoint, "reachable": true, "status": status }),
+        ),
+        Ok(status) => DoctorCheck::new(
+            "provider.anthropic.reachable",
+            "provider",
+            "Anthropic",
+            CheckStatus::Warn,
+            format!("{endpoint} reachable but returned HTTP {status}"),
+            Some(
+                "verify Anthropic access, account permissions, and the process environment key"
+                    .to_string(),
+            ),
+            json!({ "endpoint": endpoint, "reachable": true, "status": status }),
+        ),
+        Err(error) => {
+            let error = single_line(error.replace(api_key, "<redacted>"));
+            DoctorCheck::new(
+                "provider.anthropic.reachable",
+                "provider",
+                "Anthropic",
+                CheckStatus::Warn,
+                format!("{endpoint} unreachable ({error})"),
+                Some("verify network access to api.anthropic.com and rerun --doctor".to_string()),
+                json!({
+                    "endpoint": endpoint,
                     "reachable": false,
                     "status": null,
                     "error": error,
@@ -2359,6 +2486,70 @@ mod tests {
         assert_eq!(check.status, CheckStatus::Fail);
         assert!(check.message.contains("process environment"));
         assert!(!check.message.contains(".env"));
+    }
+
+    #[test]
+    fn anthropic_reachability_passes_and_redacts_the_key() {
+        let secret = "sk-ant-doctor-secret-123456789";
+        let reachable = anthropic_reachability_check_with(Some(secret), false, |_| Ok(200));
+        let reflected = anthropic_reachability_check_with(Some(secret), false, |_| {
+            Err(format!("upstream reflected {secret}"))
+        });
+        let serialized = serde_json::to_string(&(reachable.clone(), reflected.clone())).unwrap();
+
+        assert_eq!(reachable.status, CheckStatus::Pass);
+        assert!(reachable.message.contains("/v1/models"));
+        assert_eq!(reflected.status, CheckStatus::Warn);
+        assert!(reflected.message.contains("<redacted>"));
+        assert!(!serialized.contains(secret), "{serialized}");
+    }
+
+    #[test]
+    fn anthropic_reachability_skips_offline_and_missing_keys() {
+        let offline = anthropic_reachability_check_with(Some("sk-ant-x"), true, |_| {
+            panic!("an offline doctor must not probe")
+        });
+        let missing = anthropic_reachability_check_with(None, false, |_| {
+            panic!("a missing key must not probe")
+        });
+
+        assert_eq!(offline.status, CheckStatus::Warn);
+        assert!(offline.message.contains("offline"));
+        assert_eq!(offline.details["offline"], true);
+        assert_eq!(missing.status, CheckStatus::Warn);
+        assert!(missing.message.contains("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn anthropic_reachability_probe_does_not_follow_a_redirect() {
+        let second = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!(
+            "http://{}/v1/models",
+            second.local_addr().expect("second address")
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).expect("request");
+            write!(
+                stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("response");
+        });
+
+        let status = anthropic_reachability_probe(&base_url, "sk-ant-doctor-redirect-not-real")
+            .expect("status");
+        server.join().expect("server");
+        second.set_nonblocking(true).expect("nonblocking");
+
+        assert_eq!(status, 307);
+        assert!(
+            second.accept().is_err(),
+            "the doctor probe followed a redirect to another host"
+        );
     }
 
     #[test]

@@ -249,6 +249,7 @@ const RUN_BUDGET_CLIENT_POSTS: [usize; 3] = [0, 1, 2];
 const RUN_BUDGET_UNCOUNTED_POSTS: &[&str] = &[
     "src/providers/ollama.rs 2 src/providers/mod.rs admit_route_on(",
     "src/providers/gemini.rs 2 src/providers/mod.rs admit_route_on(",
+    "src/providers/anthropic.rs 1 src/providers/mod.rs admit_route_on(",
     "src/doctor.rs 1 src/doctor.rs refuse(Unmetered::ProviderCheck)",
     "src/providers/systemone.rs 1 src/minimal_loop/request_pattern/mod.rs entry::Unmetered::RequestPattern",
     "src/minimal_loop/kev_client.rs 1 src/minimal_loop/kev_client.rs entry::Unmetered::KevSidecar",
@@ -1847,11 +1848,12 @@ fn audit_startup_credential_boundary(corpus: &AuditCorpus, rule: &ProtectionRule
 const DISCOVERY_READ_FIXED: &str =
     "commandagent::startup_credentials::var_os(\"LM_STUDIO_API_TOKEN\")";
 
-const BUILT_IN_CREDENTIALS: [&str; 4] = [
+const BUILT_IN_CREDENTIALS: [&str; 5] = [
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "LM_STUDIO_API_TOKEN",
     "JEV_API_KEY",
+    "ANTHROPIC_API_KEY",
 ];
 
 /// One way to read the environment, with whitespace already removed: called, or passed as a path.

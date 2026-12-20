@@ -173,7 +173,10 @@ fn parse_provider(value: &str) -> anyhow::Result<Provider> {
         "lm-studio" => Ok(Provider::LmStudio),
         "openai" => Ok(Provider::Openai),
         "gemini" => Ok(Provider::Gemini),
-        _ => bail!("unknown provider `{value}`; expected ollama, lm-studio, openai, or gemini"),
+        "anthropic" => Ok(Provider::Anthropic),
+        _ => bail!(
+            "unknown provider `{value}`; expected ollama, lm-studio, openai, gemini, or anthropic"
+        ),
     }
 }
 
@@ -216,6 +219,14 @@ fn transition_provider(config: &Config, value: &str) -> anyhow::Result<Transitio
         candidate.openai_compatible = None;
     }
     validate_openai_roles(&candidate)?;
+    crate::config::provider_compat::reject_anthropic_responses_api(
+        [
+            candidate.provider,
+            candidate.planner_provider,
+            candidate.classifier_provider,
+        ],
+        candidate.openai_api,
+    )?;
     Ok(Transition {
         config: candidate,
         planner_changed,
@@ -319,7 +330,7 @@ pub(crate) fn describe_current(config: &Config, command: &str, backend: &dyn Bac
             "classifier",
             &config.classifier_model,
         ),
-        "Available providers: ollama, lm-studio, openai, gemini".to_string(),
+        "Available providers: ollama, lm-studio, openai, gemini, anthropic".to_string(),
     ];
     let executor_compatible = config
         .openai_compatible
@@ -329,7 +340,7 @@ pub(crate) fn describe_current(config: &Config, command: &str, backend: &dyn Bac
         let kind = match config.provider {
             Provider::Ollama => Some(LocalProbeKind::Ollama),
             Provider::LmStudio => Some(LocalProbeKind::LmStudio),
-            Provider::Openai | Provider::Gemini => None,
+            Provider::Openai | Provider::Gemini | Provider::Anthropic => None,
         };
         if let Some(kind) = kind {
             let base = probe_base(config, kind);
@@ -904,7 +915,7 @@ mod tests {
         assert!(display.contains("m1"), "{display}");
         assert!(display.contains("model source: flag"), "{display}");
         assert!(
-            display.contains("Available providers: ollama, lm-studio, openai, gemini"),
+            display.contains("Available providers: ollama, lm-studio, openai, gemini, anthropic"),
             "{display}"
         );
         {
@@ -936,10 +947,44 @@ mod tests {
         assert!(display.contains("openai-compatible"), "{display}");
         assert!(display.contains("m1"), "{display}");
         assert!(
-            display.contains("Available providers: ollama, lm-studio, openai, gemini"),
+            display.contains("Available providers: ollama, lm-studio, openai, gemini, anthropic"),
             "{display}"
         );
         assert!(backend.probe_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn switching_to_anthropic_keeps_the_current_model() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = config_no_preset(workspace.path(), &["--provider", "ollama", "--model", "m1"]);
+
+        let switched = apply_provider(&config, "anthropic").unwrap();
+
+        assert_eq!(switched.provider, Provider::Anthropic);
+        assert_eq!(switched.model, "m1");
+    }
+
+    #[test]
+    fn switching_to_anthropic_is_refused_with_the_responses_api() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = config_no_preset(
+            workspace.path(),
+            &[
+                "--provider",
+                "ollama",
+                "--model",
+                "m1",
+                "--api",
+                "responses",
+            ],
+        );
+
+        let error = apply_provider(&config, "anthropic")
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("Responses API"), "{error}");
+        assert_eq!(config.provider, Provider::Ollama);
     }
 
     #[test]

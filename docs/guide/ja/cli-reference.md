@@ -47,7 +47,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--pack-pin` | `<DIR>` | なし | green conformance 後に `pack.sha256` を作成し、同一 pin は変更せず、古い pin は拒否します。 | [排他関係](#排他関係と組み合わせ) |
 | `--context-budget` | `<CONTEXT_BUDGET>` 整数 | `65536` | 会話を圧縮する概算コンテキスト予算を設定します。 | [重要な解決後の既定値](#重要な解決後の既定値) |
 | `--model` | `<MODEL>` | `qwen3.6:27b-coding-nvfp4` | 実行モデル ID を設定します。 | [プロバイダ](providers.md) |
-| `--provider` | `<PROVIDER>`: `ollama`、`lm-studio`、`openai`、`gemini`、`openai-compatible` | `ollama` | 実行プロバイダを選びます。 | [プロバイダ](providers.md) |
+| `--provider` | `<PROVIDER>`: `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`、`openai-compatible` | `ollama` | 実行プロバイダを選びます。 | [プロバイダ](providers.md) |
 | `--base-url` | `<URL>` | なし | 汎用 OpenAI 互換プロバイダの base URL を設定します。末尾の `/v1` は正規化されます。 | [汎用 OpenAI 互換 server](providers.md#汎用-openai-互換-server) |
 | `--api-key-env` | `<NAME>` | なし | OpenAI 互換 bearer token を読み取る、このプロセスの環境変数名を設定します。 | [汎用 OpenAI 互換 server](providers.md#汎用-openai-互換-server) |
 | `--api` | `<chat-completions\|responses>` | `chat-completions` | OpenAI互換API面を明示選択します。モデル名から暗黙選択しません。 | [preset](configuration.md#preset) |
@@ -59,7 +59,7 @@ Clap が生成する `-h`/`--help` と `-V`/`--version` は、以下のアプリ
 | `--workflow` | `<PATH>` | なし | 宣言的な workflow-circle 定義を実行します。`--intent` とは排他です。 | [例](#例) |
 | `--origin` | `<PATH>` | なし | `--workflow` に、既存の失敗した origin run のワークスペースを渡します。 | [例](#例) |
 | `--planner-model` | `<PLANNER_MODEL>` | プロバイダが同じなら実行モデル | planner モデル ID を設定します。planner と実行のプロバイダが異なる場合は必須です。 | [プロバイダの役割](providers.md#プロバイダ対応表) |
-| `--planner-provider` | `<PLANNER_PROVIDER>`: `ollama`、`lm-studio`、`openai`、`gemini`、`openai-compatible` | 実行プロバイダ | planner プロバイダを選びます。 | [プロバイダの役割](providers.md#プロバイダ対応表) |
+| `--planner-provider` | `<PLANNER_PROVIDER>`: `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`、`openai-compatible` | 実行プロバイダ | planner プロバイダを選びます。 | [プロバイダの役割](providers.md#プロバイダ対応表) |
 | `--prompt` | `<PROMPT>` | なし | TUI に入らず、minimal loop のプロンプトを 1 件実行します。 | [例](#例) |
 | `--plan-steps` | なし | オフ | 末尾のゴールに対する step plan を生成して保存します。 | [排他関係と組み合わせ](#排他関係と組み合わせ) |
 | `--plan-run` | なし | オフ | 末尾のゴールから step plan を生成して実行します。 | [排他関係と組み合わせ](#排他関係と組み合わせ) |
@@ -136,7 +136,7 @@ identity を維持します。実行時の使用法と例は、グループ化�
 `COMMANDAGENT_STRICT_CONFIRM=1` を設定すると完全 hash を必須にできます。前方一致は、
 confirmation を保存する前に固定済みの完全 hash へ展開されます。
 
-`/provider` が切り替えられるのは組み込みの 4 名 `ollama`、`lm-studio`、`openai`、`gemini`
+`/provider` が切り替えられるのは組み込みの 5 名 `ollama`、`lm-studio`、`openai`、`gemini`、`anthropic`
 だけです。汎用 `openai-compatible` は base URL やキー変数を含めて起動前に
 `--provider`、`--base-url`、`--api-key-env`、または preset で設定します。変更する場合は
 `/provider` ではなく設定を見直して CommandAgent を再起動してください。executor プロバイダが

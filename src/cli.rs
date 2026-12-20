@@ -9,6 +9,7 @@ pub enum ProviderArg {
     LmStudio,
     Openai,
     Gemini,
+    Anthropic,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
