@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.20] - 2026-12-20
+
+### Added
+
+- Onboarding: `commandagent --init`, and a bare start on a TTY with no configuration, run an interactive first-run setup. It probes local providers (Ollama, LM Studio and others) in parallel with a 1.5-second limit, reads a remote API key with hidden input into `~/.commandagent/credentials.env` (`0600`, created only when absent, an existing store is never touched) or prints the `export` steps, never rewrites an existing `config.toml` (it prints a snippet instead), creates files without overwriting and prints manual steps where that is not possible, sends nothing to non-loopback hosts under `--offline`, and only describes CommandKev. (#1359)
+- Diagnostics: `commandagent --doctor` and `--doctor --json` report `environment.os_sandbox`, whether the OS sandbox backend (macOS Seatbelt / Linux Landlock) is available, as `pass`, `warn` or `fail` according to the `--sandbox` mode, without creating files or changing the sandbox; an opt-in `provider.kev_reachability` check runs only when CommandKev is enabled, after the same run-budget refusals as the provider checks, with a 5-second cap and without echoing the URL. `schema_version` stays `"1"`. (#1362)
+
+### Changed
+
+- Configuration: `commandagent --init-config` adapts the template to the environment. When it detects a loopback Ollama or LM Studio (only the `--ollama-host` / `--lm-studio-host` endpoints; CommandInfer and vLLM environment hosts are not probed) it writes an active `default_preset = "default"` and `[preset.default]` with the provider and model; otherwise it writes a fully commented template that points to `commandagent --init`. The hard-coded default model tag is gone, an existing file is refused before probing and never overwritten (`0600`, symlinks refused), and `--offline` skips non-loopback hosts. (#1360)
+- Provider guidance: when the implicit built-in default model is missing from Ollama (HTTP 404), the error lists the models installed on the loopback server (one `/api/tags` read, 1.5-second limit, IDs sanitized and cut at 120 characters) and suggests `commandagent --init`; an explicitly chosen model or preset keeps the `ollama pull` guidance without probing, and nothing is probed under a run budget, in review (single-shot) runs, or for non-loopback hosts under `--offline`. Models are never pulled or switched automatically. (#1361)
+
 ## [0.1.19] - 2026-12-18
 
 ### Added

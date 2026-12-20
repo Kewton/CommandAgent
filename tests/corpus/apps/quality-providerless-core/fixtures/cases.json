@@ -187,7 +187,7 @@
       "expected": {
         "exit_code": 0,
         "stdout_contains": [
-          "commandagent 0.1.19"
+          "commandagent 0.1.20"
         ],
         "stderr_contains": [],
         "must_not_contain": [
@@ -773,7 +773,7 @@
       "setup": [
         "mkdir -p \"$T/other\""
       ],
-      "command": "\"$BIN\" --init-config --cwd \"$T/other\" </dev/null",
+      "command": "\"$BIN\" --init-config --cwd \"$T/other\" --ollama-host \"$OLLAMA_UNREACHABLE\" --lm-studio-host \"$OLLAMA_UNREACHABLE\" </dev/null",
       "timeout_sec": 60,
       "expected": {
         "exit_code": 0,
@@ -1932,22 +1932,25 @@
     {
       "id": "BB-CFG-026",
       "area": "config",
-      "purpose": "--init-config template parses and --preset local resolves",
+      "purpose": "--init-config template parses and default_preset resolves from a detected model",
+      "note": "Old expectation: --init-config wrote a complete [preset.local] and --preset local --doctor resolved it. New (Issue #1360): --init-config probes a mock local Ollama model and writes active default_preset = \"default\" and [preset.default]; --doctor resolves that default preset with the detected model.",
       "source": "docs/guide/ja/cli-reference.md#設定雛形",
       "setup": [],
-      "command": "\"$BIN\" --init-config </dev/null && \"$BIN\" --preset local --doctor --ollama-host \"$OLLAMA_UNREACHABLE\" </dev/null",
+      "command": "python3 -c 'import os,signal,socket,sys;signal.signal(signal.SIGTERM,lambda *_:sys.exit(0));s=socket.socket();s.bind((\"127.0.0.1\",0));s.listen(8);s.settimeout(30);print(s.getsockname()[1],flush=True);c,_=s.accept();c.recv(65536);body=b\"{\\\"models\\\":[{\\\"name\\\":\\\"mock-model:latest\\\"}]}\";c.sendall(b\"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: \"+str(len(body)).encode()+b\"\\r\\nConnection: close\\r\\n\\r\\n\"+body);c.close()' >\"$T/mock.port\" 2>\"$T/mock.err\" &\nMPID=$!\nn=0; while [ ! -s \"$T/mock.port\" ] && [ \"$n\" -lt 100 ]; do n=$((n+1)); sleep 0.05; done\nread -r PORT < \"$T/mock.port\" || true\n[ -n \"$PORT\" ] || { echo MOCK_NOT_READY; exit 1; }\n\"$BIN\" --init-config --ollama-host \"http://127.0.0.1:$PORT\" --lm-studio-host \"$OLLAMA_UNREACHABLE\" </dev/null\ninit_rc=$?\n\"$BIN\" --doctor --ollama-host \"$OLLAMA_UNREACHABLE\" --lm-studio-host \"$OLLAMA_UNREACHABLE\" </dev/null\ndoctor_rc=$?\nkill -TERM \"$MPID\" 2>/dev/null || true\nwait \"$MPID\" 2>/dev/null || true\n[ \"$init_rc\" -eq 0 ] || exit \"$init_rc\"\nexit \"$doctor_rc\"",
       "timeout_sec": 60,
       "expected": {
         "exit_code": "nonzero",
         "stdout_contains": [
           "created config template",
-          "(source=preset"
+          "(source=preset",
+          "mock-model:latest"
         ],
         "stderr_contains": [],
         "must_not_contain": [
           "panicked at",
           "✗ Configuration",
-          "✗ Preset"
+          "✗ Preset",
+          "MOCK_NOT_READY"
         ],
         "files_exist": [
           "$T/ws/.commandagent/config.toml"
@@ -1961,7 +1964,7 @@
       "purpose": "--init-config refuses to overwrite an existing file",
       "source": "docs/guide/ja/cli-reference.md#設定雛形",
       "setup": [],
-      "command": "\"$BIN\" --init-config </dev/null; \"$BIN\" --init-config </dev/null",
+      "command": "\"$BIN\" --init-config --ollama-host \"$OLLAMA_UNREACHABLE\" --lm-studio-host \"$OLLAMA_UNREACHABLE\" </dev/null; \"$BIN\" --init-config --ollama-host \"$OLLAMA_UNREACHABLE\" --lm-studio-host \"$OLLAMA_UNREACHABLE\" </dev/null",
       "timeout_sec": 60,
       "expected": {
         "exit_code": "nonzero",

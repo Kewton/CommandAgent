@@ -885,6 +885,7 @@ fn the_early_ways_out_refuse_a_key_named_as_a_control_child() {
     if !is_child() {
         return;
     }
+    let _sandbox = SandboxTestState::acquire();
     assert!(!super::selected());
     let refused = "provider.run_budget Fail \"the run budget refused the entry: KeyIsControl\"";
     let mut wrong = Vec::new();

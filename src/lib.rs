@@ -38,6 +38,7 @@ pub mod minimal_loop;
 pub mod mode;
 pub mod model_probe;
 mod node_failure;
+mod onboarding;
 mod openai_model;
 mod operator_check;
 mod pack_actions;
@@ -108,6 +109,9 @@ pub fn run_with_provider_options(
         println!("created config template at {}", path.display());
         return Ok(());
     }
+    if cli.init && onboarding::run_explicit_init(&cli, &provider_options)? {
+        return Ok(());
+    }
     if let Some(path) = cli.validate_plan.as_deref() {
         let workspace_root = cli
             .cwd
@@ -143,6 +147,9 @@ pub fn run_with_provider_options(
     }
     if cli.operator_check {
         return operator_check::run_cli(cli, provider_options);
+    }
+    if onboarding::run_bare_prompt(&cli, &provider_options)? {
+        return Ok(());
     }
     let pack_cli = cli.clone();
     let summary_json = cli.summary_json;
@@ -234,6 +241,12 @@ fn cli_argument_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 pub fn cli_error_exit_code(error: &anyhow::Error) -> i32 {
+    if let Some(exit) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<onboarding::WizardExit>())
+    {
+        return exit.code;
+    }
     if error
         .chain()
         .any(|cause| cause.is::<cli_pack::PackCliError>() || cause.is::<CliArgumentError>())
