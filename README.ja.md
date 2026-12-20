@@ -260,7 +260,7 @@ wsl --install -d Ubuntu
 
 同じ WSL2 のディストリビューションの中で Ollama を動かすと、既定の
 `http://localhost:11434` が `--ollama-host` の既定値と一致します。Windows 側の
-Ollama を使う場合は、PowerShell で WSL2 から到達できるアドレスに待ち受けるよう
+Ollama を使う場合は、PowerShell で WSL2 から到達できるアドレスで待ち受けるよう
 起動し（例: `$env:OLLAMA_HOST="0.0.0.0:11434"; ollama serve`）、
 `--ollama-host http://<windows-host>:11434` で指定します。`0.0.0.0` で待ち受けると
 Ollama がローカルネットワークに公開されるため、共有されたネットワークでは
