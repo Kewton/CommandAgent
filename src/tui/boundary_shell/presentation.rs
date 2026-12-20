@@ -4,7 +4,7 @@ use crate::planner::pack::catalog::PackLocator;
 
 use super::acceptance::{NextAction, TerminalPresentation};
 use super::confirmation::{ConfirmationIdentity, PackSelection};
-use super::locale::{CheckKind, FullMeaningKey, GateOneLocale, ProfileKind};
+use super::locale::{CheckKind, DRAFT_FULL_MEANING, FullMeaningKey, GateOneLocale, ProfileKind};
 use super::pack_catalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +342,9 @@ pub(super) fn contract_check_description(
 }
 
 fn full_meaning(identity: &ConfirmationIdentity, locale: GateOneLocale) -> &str {
+    if identity.draft_manifest.is_some() && identity.full_meaning == DRAFT_FULL_MEANING {
+        return locale.draft_full_meaning();
+    }
     match (identity.profile.as_str(), identity.intent.as_str()) {
         ("python-cli", "create") => locale.full_meaning_text(FullMeaningKey::PythonCliCreate),
         ("data", "create") => locale.full_meaning_text(FullMeaningKey::DataCreate),
@@ -773,7 +776,7 @@ mod tests {
     use crate::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
 
     use super::*;
-    use crate::tui::boundary_shell::confirmation::ExecutionPins;
+    use crate::tui::boundary_shell::confirmation::{DraftManifestIdentity, ExecutionPins};
 
     fn identity(pack: PackSelection) -> ConfirmationIdentity {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1177,17 +1180,137 @@ mod tests {
     }
 
     #[test]
-    fn gui_card_stays_japanese_even_when_the_cli_locale_is_english() {
+    fn gui_card_stays_japanese() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let identity = identity(PackSelection::None);
         let locator = PackLocator::new(root);
 
-        GateOneLocale::En.install();
         let gui = render_gate_one_for_gui(&identity, &locator).unwrap();
-        GateOneLocale::Ja.install();
 
         assert!(gui.contains("# Gate 1 — 実行前の確認"), "{gui}");
         assert!(gui.contains("- 依頼: create a CLI"), "{gui}");
         assert!(!gui.contains("- Request:"), "{gui}");
+    }
+
+    #[test]
+    fn english_draft_card_has_no_japanese_and_keeps_the_same_hash() {
+        use crate::tui::boundary_shell::locale::{DRAFT_BAND_ARM, DRAFT_FULL_MEANING};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let locator = PackLocator::new(root);
+        let mut draft = identity(PackSelection::None);
+        draft.profile = "static-site".to_string();
+        draft.draft_manifest = Some(DraftManifestIdentity {
+            source: "operator-local".to_string(),
+            path: "profiles/static-site.yaml".to_string(),
+            hash: "sha256:draft".to_string(),
+            assurance_ceiling: "static".to_string(),
+            base_profile: None,
+        });
+        draft.band_full = 0;
+        draft.band_denominator = 0;
+        draft.band_rate = "未計測".to_string();
+        draft.band_arm = DRAFT_BAND_ARM.to_string();
+        draft.band_measurement = "未計測".to_string();
+        draft.band_source = "未計測".to_string();
+        draft.full_meaning = DRAFT_FULL_MEANING.to_string();
+        let hash = draft.card_hash().unwrap();
+
+        let en = render_gate_one_with_locale(&draft, &locator, GateOneLocale::En).unwrap();
+        for required in [
+            "- Profile: static-site (draft / unapproved / assurance ceiling static)",
+            "- Comparison: draft / unapproved; evidence up to unmeasured",
+            "- Passing condition: Even when all required manifest checks pass, an unapproved profile's assurance ceiling remains static",
+        ] {
+            assert!(en.contains(required), "missing {required:?}: {en}");
+        }
+        for japanese in ["未計測", "未承認", "manifest の", "保証上限"] {
+            assert!(!en.contains(japanese), "{japanese} leaked into {en}");
+        }
+        assert_eq!(draft.card_hash().unwrap(), hash);
+
+        let ja = render_gate_one_with_locale(&draft, &locator, GateOneLocale::Ja).unwrap();
+        assert!(
+            ja.contains("- 比較対象: draft / 未承認; 未計測 までの証跡"),
+            "{ja}"
+        );
+        assert!(
+            ja.contains(&format!("- 合格の条件: {DRAFT_FULL_MEANING}")),
+            "{ja}"
+        );
+        assert_eq!(draft.card_hash().unwrap(), hash);
+    }
+
+    #[test]
+    fn english_card_localizes_pinned_stale_and_overlay_packs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pinned = identity(PackSelection::Pinned {
+            id: "cli-assist".to_string(),
+            version: "1.1.0".to_string(),
+            hash: ADMITTED_PACKS[1].hash.to_string(),
+            point: "cli-validation".to_string(),
+            source: PackSource::Admitted,
+        });
+        let pinned_card =
+            render_gate_one_with_locale(&pinned, &PackLocator::new(root), GateOneLocale::En)
+                .unwrap();
+        for required in [
+            "- Additional verification pack: cli-assist@1.1.0",
+            &format!("- Exact verification pack ID: {}", ADMITTED_PACKS[1].hash),
+            "- Verification pack source: admitted",
+            "- Verification point: cli-validation",
+            "- Verification pack status: byte-identical",
+        ] {
+            assert!(
+                pinned_card.contains(required),
+                "missing {required:?}: {pinned_card}"
+            );
+        }
+        assert!(!pinned_card.contains("検証パック"), "{pinned_card}");
+
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("packs/cli-assist/1.1.0");
+        std::fs::create_dir_all(&destination).unwrap();
+        let mut bytes = std::fs::read(root.join("packs/cli-assist/1.1.0/assist.yaml")).unwrap();
+        bytes.extend_from_slice(b"\n# stale bytes\n");
+        std::fs::write(destination.join("assist.yaml"), bytes).unwrap();
+        let stale = identity(PackSelection::Pinned {
+            id: "cli-assist".to_string(),
+            version: "1.1.0".to_string(),
+            hash: ADMITTED_PACKS[1].hash.to_string(),
+            point: "cli-validation".to_string(),
+            source: PackSource::Admitted,
+        });
+        let stale_card =
+            render_gate_one_with_locale(&stale, &PackLocator::new(temp.path()), GateOneLocale::En)
+                .unwrap();
+        assert!(
+            stale_card.contains(&format!(
+                "- Warning: verification pack changed (confirmed {}, current ",
+                ADMITTED_PACKS[1].hash
+            )),
+            "{stale_card}"
+        );
+        assert!(!stale_card.contains("- 警告:"), "{stale_card}");
+        assert!(!stale_card.contains("検証パックが変更"), "{stale_card}");
+
+        let mut overlay = identity(PackSelection::None);
+        overlay.draft_manifest = Some(DraftManifestIdentity {
+            source: "draft-source".to_string(),
+            path: "draft/manifest.toml".to_string(),
+            hash: "sha256:draftmanifest".to_string(),
+            assurance_ceiling: "static".to_string(),
+            base_profile: Some("ingest".to_string()),
+        });
+        let overlay_card =
+            render_gate_one_with_locale(&overlay, &PackLocator::new(root), GateOneLocale::En)
+                .unwrap();
+        assert!(
+            overlay_card.contains(
+                "- overlay: python-cli / base: ingest (admitted) / source: draft-source / sha256:draftmanifest"
+            ),
+            "{overlay_card}"
+        );
+        assert!(!overlay_card.contains("（admitted）"), "{overlay_card}");
     }
 }

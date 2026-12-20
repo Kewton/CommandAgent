@@ -17,7 +17,6 @@ use crate::tui::boundary_shell::interactive_confirm::{
     GateOneInput, awaiting_confirmation_hash, cancel_pending_gate_one,
     handle_gate_one_input_with_explicit,
 };
-use crate::tui::boundary_shell::locale::GateOneLocale;
 use crate::tui::editor::{PromptInterruptAction, ReplEditor, normalize_multiline_input};
 use crate::tui::markdown::TerminalMarkdownRenderer;
 use crate::tui::{InteractionUi, OutputRenderer, TerminalUi};
@@ -963,7 +962,7 @@ fn render_gate_one_full_card(
         identity,
         pack_context.locator(),
         config.eval_events_path.as_deref(),
-        GateOneLocale::current(),
+        pack_context.locale(),
     )
 }
 
@@ -979,7 +978,7 @@ fn render_gate_one_card(
             identity,
             pack_context.locator(),
             config.eval_events_path.as_deref(),
-            GateOneLocale::current(),
+            pack_context.locale(),
         );
     }
     render_gate_one_full_card(config, identity, pack_context)
@@ -1449,7 +1448,7 @@ fn render_terminal(
             ),
         ],
         pack_context.locator(),
-        GateOneLocale::current(),
+        pack_context.locale(),
     )
 }
 
@@ -1743,6 +1742,7 @@ mod tests {
     };
     use crate::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
     use crate::tui::boundary_shell::family_catalog::TaskFamilyId;
+    use crate::tui::boundary_shell::locale::GateOneLocale;
     use crate::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
     use clap::Parser;
 
@@ -5538,7 +5538,7 @@ mod tests {
     }
 
     #[test]
-    fn gate_one_card_render_follows_the_installed_locale() {
+    fn gate_one_card_render_follows_the_pack_context_locale() {
         let root = tempfile::tempdir().unwrap();
         let mut config = session_config();
         config.workspace_root = root.path().to_path_buf();
@@ -5547,10 +5547,11 @@ mod tests {
         let context = workspace_context(root.path());
         let identity = boundary_identity(&config, PackSelection::None, context.locator());
 
-        GateOneLocale::En.install();
-        let compact = render_gate_one_card(&config, &identity, &context, true, false).unwrap();
-        let full = render_gate_one_card(&config, &identity, &context, false, false).unwrap();
-        GateOneLocale::Ja.install();
+        let english_context = context.clone().with_locale(GateOneLocale::En);
+        let compact =
+            render_gate_one_card(&config, &identity, &english_context, true, false).unwrap();
+        let full =
+            render_gate_one_card(&config, &identity, &english_context, false, false).unwrap();
 
         assert!(compact.contains("- Request:"), "{compact}");
         assert!(
@@ -5561,6 +5562,10 @@ mod tests {
         assert!(full.contains("## What will run"), "{full}");
         assert!(full.contains("- Request:"), "{full}");
         assert!(!full.contains("- 依頼:"), "{full}");
+
+        let japanese = render_gate_one_card(&config, &identity, &context, false, false).unwrap();
+        assert!(japanese.contains("- 依頼:"), "{japanese}");
+        assert!(!japanese.contains("- Request:"), "{japanese}");
     }
 
     #[test]

@@ -14,10 +14,11 @@ pub enum GateOneLocale {
     Ja,
 }
 
-thread_local! {
-    static CURRENT: std::cell::Cell<GateOneLocale> =
-        const { std::cell::Cell::new(GateOneLocale::Ja) };
-}
+pub(super) const DRAFT_BAND_ARM: &str = "draft / 未承認";
+pub(super) const DRAFT_FULL_MEANING: &str =
+    "manifest の全必須チェックに合格しても、未承認プロファイルの保証上限は static";
+const UNMEASURED_VALUE: &str = "未計測";
+const UNMEASURED_ROUTE_SUFFIX: &str = "=未計測";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileKind {
@@ -322,14 +323,6 @@ impl GateOneLocale {
             .find(|value| !value.is_empty())
             .map(Self::from_locale_tag)
             .unwrap_or(Self::Ja)
-    }
-
-    pub fn install(self) {
-        CURRENT.with(|cell| cell.set(self));
-    }
-
-    pub fn current() -> Self {
-        CURRENT.with(std::cell::Cell::get)
     }
 
     pub fn copy(self) -> &'static GateOneCopy {
@@ -744,9 +737,23 @@ impl GateOneLocale {
         }
     }
 
+    pub fn draft_full_meaning(self) -> &'static str {
+        match self {
+            Self::En => {
+                "Even when all required manifest checks pass, an unapproved profile's assurance ceiling remains static"
+            }
+            Self::Ja => DRAFT_FULL_MEANING,
+        }
+    }
+
     pub fn display_value(self, value: &str) -> String {
         match self {
-            Self::En => value.replace("未計測", self.copy().unmeasured),
+            Self::En if value == UNMEASURED_VALUE => self.copy().unmeasured.to_string(),
+            Self::En if value == DRAFT_BAND_ARM => "draft / unapproved".to_string(),
+            Self::En => match value.strip_suffix(UNMEASURED_ROUTE_SUFFIX) {
+                Some(prefix) => format!("{prefix}=unmeasured"),
+                None => value.to_string(),
+            },
             Self::Ja => value.to_string(),
         }
     }
@@ -813,5 +820,45 @@ mod tests {
             Some(GateOneLocale::Ja)
         );
         assert_eq!(GateOneLocale::from_config_value("fr"), None);
+    }
+
+    #[test]
+    fn empty_lc_all_falls_back_to_lang_for_english_detection() {
+        assert_eq!(
+            GateOneLocale::resolve(None, None, Some(""), Some("en_US.UTF-8")),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, None, Some("  "), Some("en_US.UTF-8")),
+            GateOneLocale::En
+        );
+        assert_eq!(
+            GateOneLocale::resolve(None, None, Some(""), Some("ja_JP.UTF-8")),
+            GateOneLocale::Ja
+        );
+    }
+
+    #[test]
+    fn display_value_only_translates_structured_identity_values() {
+        assert_eq!(
+            GateOneLocale::En.display_value(UNMEASURED_VALUE),
+            "unmeasured"
+        );
+        assert_eq!(
+            GateOneLocale::En.display_value("generic.fallback=未計測"),
+            "generic.fallback=unmeasured"
+        );
+        assert_eq!(
+            GateOneLocale::En.display_value("note 未計測 tail"),
+            "note 未計測 tail"
+        );
+        assert_eq!(
+            GateOneLocale::En.display_value(DRAFT_BAND_ARM),
+            "draft / unapproved"
+        );
+        assert_eq!(
+            GateOneLocale::Ja.display_value(DRAFT_BAND_ARM),
+            DRAFT_BAND_ARM
+        );
     }
 }

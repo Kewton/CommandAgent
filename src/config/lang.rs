@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
@@ -23,9 +23,10 @@ fn cli_locale(lang: Option<LangArg>) -> Option<GateOneLocale> {
     })
 }
 
-fn configured(root: &Path) -> anyhow::Result<Option<GateOneLocale>> {
-    for path in super::config_paths(root) {
-        let text = match std::fs::read_to_string(&path) {
+fn declares_lang(paths: &[PathBuf]) -> anyhow::Result<bool> {
+    for path in paths {
+        let path = path.as_path();
+        let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
@@ -35,44 +36,39 @@ fn configured(root: &Path) -> anyhow::Result<Option<GateOneLocale>> {
         if let Err(error) = text.parse::<toml::Table>() {
             bail!(
                 "{}",
-                super::validation::invalid_toml_location(&path, &text, &error)
+                super::validation::invalid_toml_location(path, &text, &error)
             );
         }
-        let mut found = None;
         for (index, raw_line) in text.lines().enumerate() {
             let line_no = index + 1;
-            super::toml_comment::reject_uninterpretable(&path, line_no, raw_line)?;
+            super::toml_comment::reject_uninterpretable(path, line_no, raw_line)?;
             let line = super::strip_toml_comment(raw_line).trim();
             if line.starts_with('[') {
                 break;
             }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if key.trim() == "lang" {
-                found = Some(parse_value(&path, line_no, key.trim(), value.trim())?);
+            if let Some((key, _)) = line.split_once('=')
+                && key.trim() == "lang"
+            {
+                return Ok(true);
             }
         }
-        let Some(locale) = found else {
-            continue;
-        };
-        for (index, raw_line) in text.lines().enumerate() {
-            let line_no = index + 1;
-            let line = super::strip_toml_comment(raw_line).trim();
-            if line.starts_with('[') {
-                break;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let key = key.trim();
-            if key != "lang" {
-                let _ = super::parse_top_level_key(&path, line_no, key, value.trim());
-            }
-        }
-        return Ok(Some(locale));
     }
-    Ok(None)
+    Ok(false)
+}
+
+#[cfg(test)]
+fn configured_with_paths(paths: &[PathBuf]) -> anyhow::Result<Option<GateOneLocale>> {
+    if !declares_lang(paths)? {
+        return Ok(None);
+    }
+    Ok(super::read_top_level_key_with_paths(paths, "lang", parse_value)?.map(|value| value.value))
+}
+
+fn configured(root: &Path) -> anyhow::Result<Option<GateOneLocale>> {
+    if !declares_lang(&super::config_paths(root))? {
+        return Ok(None);
+    }
+    Ok(super::read_top_level_key(root, "lang", parse_value)?.map(|value| value.value))
 }
 
 pub(super) fn resolve_with(
@@ -90,21 +86,35 @@ pub(super) fn resolve_with(
     ))
 }
 
-pub(super) fn resolve(root: &Path, cli_lang: Option<LangArg>) -> anyhow::Result<GateOneLocale> {
+#[cfg(test)]
+pub(super) fn resolve_with_home(
+    root: &Path,
+    home: Option<&Path>,
+    cli_lang: Option<LangArg>,
+    lc_all: Option<&str>,
+    lang: Option<&str>,
+) -> anyhow::Result<GateOneLocale> {
+    let paths = super::default_preset::config_paths_with_home(root, home);
+    let config = configured_with_paths(&paths)?;
+    Ok(GateOneLocale::resolve(
+        cli_locale(cli_lang),
+        config,
+        lc_all,
+        lang,
+    ))
+}
+
+pub(crate) fn resolve(root: &Path, cli_lang: Option<LangArg>) -> anyhow::Result<GateOneLocale> {
     let lc_all = std::env::var("LC_ALL").ok();
     let lang = std::env::var("LANG").ok();
     resolve_with(root, cli_lang, lc_all.as_deref(), lang.as_deref())
-}
-
-pub(super) fn install(locale: GateOneLocale) {
-    locale.install();
 }
 
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
-    use crate::cli::Cli;
+    use crate::cli::{Cli, LangArg};
 
     use super::*;
 
@@ -149,6 +159,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_config_lang_is_refused_even_when_cli_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".commandagent");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("config.toml"), "lang = \"fr\"\n").unwrap();
+        let error = resolve_with(dir.path(), Some(LangArg::En), None, None).unwrap_err();
+        assert!(error.to_string().contains("lang en|ja"), "{error}");
+
+        let cwd = dir.path().to_str().unwrap();
+        let error = crate::config::Config::from_cli(Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            cwd,
+            "--offline",
+            "--lang",
+            "en",
+        ]))
+        .unwrap_err();
+        assert!(error.to_string().contains("lang en|ja"), "{error}");
+    }
+
+    #[test]
     fn cli_accepts_only_en_and_ja() {
         assert!(parse_cli(&["--lang", "en"]).lang.is_some());
         assert!(parse_cli(&["--lang", "ja"]).lang.is_some());
@@ -156,33 +188,38 @@ mod tests {
     }
 
     #[test]
-    fn resolved_config_installs_the_cli_or_config_locale() {
-        GateOneLocale::Ja.install();
-        let dir = tempfile::tempdir().unwrap();
-        let config_dir = dir.path().join(".commandagent");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(config_dir.join("config.toml"), "lang = \"en\"\n").unwrap();
-        let cwd = dir.path().to_str().unwrap();
+    fn separated_home_layers_prefer_the_workspace_and_fall_back_to_home() {
+        let work = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let home_config = home.path().join(".commandagent");
+        std::fs::create_dir_all(&home_config).unwrap();
+        std::fs::write(home_config.join("config.toml"), "lang = \"en\"\n").unwrap();
 
-        crate::config::Config::from_cli(Cli::parse_from([
-            "commandagent",
-            "--cwd",
-            cwd,
-            "--offline",
-            "--lang",
-            "ja",
-        ]))
-        .unwrap();
-        assert_eq!(GateOneLocale::current(), GateOneLocale::Ja);
+        assert_eq!(
+            resolve_with_home(
+                work.path(),
+                Some(home.path()),
+                None,
+                Some("ja_JP.UTF-8"),
+                Some("ja_JP.UTF-8")
+            )
+            .unwrap(),
+            GateOneLocale::En
+        );
 
-        crate::config::Config::from_cli(Cli::parse_from([
-            "commandagent",
-            "--cwd",
-            cwd,
-            "--offline",
-        ]))
-        .unwrap();
-        assert_eq!(GateOneLocale::current(), GateOneLocale::En);
-        GateOneLocale::Ja.install();
+        let work_config = work.path().join(".anvil");
+        std::fs::create_dir_all(&work_config).unwrap();
+        std::fs::write(work_config.join("config.toml"), "lang = \"ja\"\n").unwrap();
+        assert_eq!(
+            resolve_with_home(
+                work.path(),
+                Some(home.path()),
+                None,
+                Some("en_US.UTF-8"),
+                Some("en_US.UTF-8")
+            )
+            .unwrap(),
+            GateOneLocale::Ja
+        );
     }
 }

@@ -437,4 +437,49 @@ inject:
             .unwrap();
         assert!(en.contains("- Request: create a CLI"), "{en}");
     }
+
+    #[test]
+    fn english_compact_request_heading_redacts_spaced_and_multiline_secrets() {
+        use crate::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+
+        reset_scopes_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let events = workspace.join("events.jsonl");
+        let spaced = "SYNTHETIC_COMPACT_SPACE_A  SYNTHETIC_COMPACT_SPACE_B";
+        let multiline = "SYNTHETIC_COMPACT_NL_A\nSYNTHETIC_COMPACT_NL_B";
+        let mut catalog = SecretCatalog::new();
+        for value in [spaced, multiline] {
+            catalog
+                .register_credential("SYNTHETIC_API_KEY", value)
+                .unwrap();
+        }
+        let _scope = install_scope(catalog, Some(&workspace), Some(&events));
+        crate::sensitive_data::set_current(None);
+        let locator = PackLocator::new(&workspace);
+
+        for request in [
+            format!("left   {spaced}   right"),
+            format!("left {multiline} right"),
+        ] {
+            let mut identity = identity(PackSelection::None);
+            identity.request = request;
+            let card = render_gate_one_compact_with_locale(
+                &identity,
+                &locator,
+                Some(&events),
+                GateOneLocale::En,
+            )
+            .unwrap();
+            assert!(card.lines().count() <= 15, "{card}");
+            assert_eq!(
+                card.lines().find(|line| line.starts_with("- Request: ")),
+                Some("- Request: left <redacted> right"),
+                "{card}"
+            );
+            assert!(!card.contains(spaced), "{card}");
+            assert!(!card.contains(multiline), "{card}");
+        }
+        reset_scopes_for_tests();
+    }
 }
