@@ -300,7 +300,7 @@ fn sleep_for(duration: Duration) {
 #[cfg(test)]
 thread_local! {
     static TEST_SLEEPS: std::cell::RefCell<Option<Vec<Duration>>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -975,8 +975,10 @@ mod tests {
             Ok(AssistantReply::text("unused")),
         ]);
         let mut session = SessionSnapshot::new();
-        let mut options = RunSessionOptions::default();
-        options.step_wall_clock_cap = Some(Duration::from_secs(1));
+        let options = RunSessionOptions {
+            step_wall_clock_cap: Some(Duration::from_secs(1)),
+            ..Default::default()
+        };
         let (result, sleeps) = capture_sleeps(|| {
             run_session_with_outcome_with_options(
                 &mut fake,
