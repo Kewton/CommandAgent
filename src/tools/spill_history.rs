@@ -18,6 +18,7 @@ pub struct SpillStream {
     pub byte_basis: bool,
     pub save: SpillSave,
     pub tail_starts_line: bool,
+    pub dropped_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,7 @@ pub struct SpillDelivery {
     pub stderr_range: Range<usize>,
     pub streams: Vec<SpillStream>,
     pub pending_streams: Vec<UnsavedStream>,
+    pub dropped_streams: Vec<UnsavedStream>,
     pub reads_saved_output: bool,
 }
 

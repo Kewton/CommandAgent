@@ -330,7 +330,11 @@ fn changed_files(workspace: &Path) -> Vec<String> {
     else {
         return Vec::new();
     };
-    if !output.success() {
+    changed_files_from_output(&output)
+}
+
+fn changed_files_from_output(output: &crate::bounded_process::BoundedProcessOutput) -> Vec<String> {
+    if !output.success() || output.stdout_dropped_bytes > 0 {
         return Vec::new();
     }
     parse_porcelain_v1_z(&output.stdout)
@@ -1214,6 +1218,33 @@ mod tests {
         std::fs::write(root.path().join("new file.txt"), "new\n").unwrap();
 
         assert_eq!(changed_files(root.path()), ["new file.txt", "tracked.txt"]);
+    }
+
+    fn successful_bounded_output(
+        stdout: &[u8],
+        stdout_dropped_bytes: u64,
+    ) -> crate::bounded_process::BoundedProcessOutput {
+        let status = Command::new("sh").arg("-c").arg("exit 0").status().unwrap();
+        crate::bounded_process::BoundedProcessOutput {
+            kind: crate::bounded_process::BoundedProcessOutcomeKind::Exited,
+            status: Some(status),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            elapsed: Duration::ZERO,
+            stdout_dropped_bytes,
+            stderr_dropped_bytes: 0,
+            stdout_seam: None,
+            stderr_seam: None,
+        }
+    }
+
+    #[test]
+    fn changed_files_is_empty_when_stdout_dropped_bytes() {
+        let output = successful_bounded_output(b" M src/main.rs\0", 0);
+        assert_eq!(changed_files_from_output(&output), ["src/main.rs"]);
+
+        let dropped = successful_bounded_output(b" M src/main.rs\0", 1);
+        assert!(changed_files_from_output(&dropped).is_empty());
     }
 
     #[test]

@@ -1339,7 +1339,11 @@ fn compute_git_diff_hash(workspace_root: &Path) -> Option<String> {
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
     let out = crate::bounded_process::run_with_timeout(&mut cmd, Duration::from_secs(2)).ok()?;
-    if !out.success() {
+    git_diff_hash_from_output(&out)
+}
+
+fn git_diff_hash_from_output(out: &crate::bounded_process::BoundedProcessOutput) -> Option<String> {
+    if !out.success() || out.stdout_dropped_bytes > 0 {
         return None;
     }
     let mut hasher = Sha256::new();
@@ -2184,5 +2188,35 @@ mod tests {
                 .any(|(start, end)| *start <= unique_line && unique_line <= *end),
             "the first post-secret marker must fall in an omitted range: {pointer_ranges:?}"
         );
+    }
+
+    fn diff_output(
+        stdout: &[u8],
+        stdout_dropped_bytes: u64,
+    ) -> crate::bounded_process::BoundedProcessOutput {
+        let status = Command::new("sh").arg("-c").arg("exit 0").status().unwrap();
+        crate::bounded_process::BoundedProcessOutput {
+            kind: crate::bounded_process::BoundedProcessOutcomeKind::Exited,
+            status: Some(status),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            elapsed: Duration::ZERO,
+            stdout_dropped_bytes,
+            stderr_dropped_bytes: 0,
+            stdout_seam: None,
+            stderr_seam: None,
+        }
+    }
+
+    #[test]
+    fn git_diff_hash_is_none_when_stdout_dropped_bytes() {
+        let complete = diff_output(b"diff --git a/x b/x\n", 0);
+        let hash = git_diff_hash_from_output(&complete).expect("hash for complete output");
+        let mut expected = Sha256::new();
+        expected.update(b"diff --git a/x b/x\n");
+        assert_eq!(hash, format!("{:x}", expected.finalize()));
+
+        let dropped = diff_output(b"diff --git a/x b/x\n", 1);
+        assert!(git_diff_hash_from_output(&dropped).is_none());
     }
 }
