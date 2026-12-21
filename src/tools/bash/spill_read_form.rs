@@ -1,0 +1,376 @@
+//! Read-only command forms allowed for a session's saved Bash output
+//! (Issue #1416).
+
+use std::path::{Path, PathBuf};
+
+pub(super) const SPILL_READ_ONLY_REASON: &str = "saved command output is read-only: use cat, head, tail, sed -n 'A,Bp', grep or wc, optionally joined by |";
+
+#[derive(Debug, Clone)]
+struct Word {
+    text: String,
+    quoted: bool,
+}
+
+pub(super) fn targets_session_dirs(path: &str, canonical_dirs: &[PathBuf]) -> bool {
+    if canonical_dirs.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(path);
+    if !candidate.is_absolute() {
+        return false;
+    }
+    let comparable = canonical_for_compare(candidate);
+    canonical_dirs
+        .iter()
+        .any(|dir| comparable == *dir || comparable.starts_with(dir))
+}
+
+fn canonical_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = parent.canonicalize()
+    {
+        return canonical_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+pub(super) fn allows(command: &str, root: &Path) -> bool {
+    let normalized = super::strip_workspace_root_cd_prefix(command, root)
+        .map(|normalization| normalization.normalized_command)
+        .unwrap_or_else(|| command.to_string());
+    let Some(stages) = lex_pipeline(&normalized) else {
+        return false;
+    };
+    !stages.is_empty() && stages.iter().all(|stage| valid_stage(stage))
+}
+
+fn lex_pipeline(command: &str) -> Option<Vec<Vec<Word>>> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut stages: Vec<Vec<Word>> = Vec::new();
+    let mut current: Vec<Word> = Vec::new();
+    let mut word: Option<Word> = None;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        match ch {
+            '\n' | '\r' => return None,
+            '\'' => {
+                let entry = word.get_or_insert(Word {
+                    text: String::new(),
+                    quoted: false,
+                });
+                entry.quoted = true;
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    if chars[index] == '\'' {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    entry.text.push(chars[index]);
+                    index += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                let entry = word.get_or_insert(Word {
+                    text: String::new(),
+                    quoted: false,
+                });
+                entry.quoted = true;
+                index += 1;
+                let mut closed = false;
+                while index < chars.len() {
+                    let inner = chars[index];
+                    match inner {
+                        '"' => {
+                            index += 1;
+                            closed = true;
+                            break;
+                        }
+                        '$' | '`' => return None,
+                        '\\' => {
+                            index += 1;
+                            let next = chars.get(index).copied()?;
+                            if matches!(next, '$' | '`' | '"' | '\\' | '\n') {
+                                return None;
+                            }
+                            entry.text.push('\\');
+                            entry.text.push(next);
+                            index += 1;
+                        }
+                        other => {
+                            entry.text.push(other);
+                            index += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '|' => {
+                if chars.get(index + 1).copied() == Some('|') {
+                    return None;
+                }
+                if let Some(entry) = word.take() {
+                    current.push(entry);
+                }
+                if current.is_empty() {
+                    return None;
+                }
+                stages.push(std::mem::take(&mut current));
+                index += 1;
+            }
+            ';' | '&' | '<' | '>' | '$' | '`' | '(' | ')' | '{' | '}' | '#' | '~' | '*' | '?'
+            | '[' | '\\' => return None,
+            '-' if chars.get(index + 1).copied() == Some('-') => return None,
+            _ if ch.is_whitespace() => {
+                if let Some(entry) = word.take() {
+                    current.push(entry);
+                }
+                index += 1;
+            }
+            other => {
+                let entry = word.get_or_insert(Word {
+                    text: String::new(),
+                    quoted: false,
+                });
+                entry.text.push(other);
+                index += 1;
+            }
+        }
+    }
+    if let Some(entry) = word.take() {
+        current.push(entry);
+    }
+    if current.is_empty() {
+        return None;
+    }
+    stages.push(current);
+    Some(stages)
+}
+
+fn valid_stage(stage: &[Word]) -> bool {
+    let Some(command) = stage.first() else {
+        return false;
+    };
+    if command.quoted {
+        return false;
+    }
+    let args = &stage[1..];
+    match command.text.as_str() {
+        "cat" => valid_cat(args),
+        "head" => valid_head(args),
+        "tail" => valid_tail(args),
+        "sed" => valid_sed(args),
+        "grep" => valid_grep(args),
+        "wc" => valid_wc(args),
+        _ => false,
+    }
+}
+
+fn is_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_plus_count(value: &str) -> bool {
+    match value.strip_prefix('+') {
+        Some(rest) => is_digits(rest),
+        None => is_digits(value),
+    }
+}
+
+fn valid_cat(args: &[Word]) -> bool {
+    for arg in args {
+        if let Some(flags) = arg.text.strip_prefix('-')
+            && (flags.is_empty() || !flags.chars().all(|ch| matches!(ch, 'n' | 'b' | 's')))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_head(args: &[Word]) -> bool {
+    let mut index = 0usize;
+    while index < args.len() {
+        let text = args[index].text.as_str();
+        if let Some(rest) = text.strip_prefix('-') {
+            if rest.is_empty() {
+                return false;
+            }
+            if rest == "n" || rest == "c" {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return false;
+                };
+                if !is_digits(&value.text) {
+                    return false;
+                }
+            } else if let Some(value) = rest.strip_prefix('n') {
+                if !is_digits(value) {
+                    return false;
+                }
+            } else if let Some(value) = rest.strip_prefix('c') {
+                if !is_digits(value) {
+                    return false;
+                }
+            } else if !is_digits(rest) {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+fn valid_tail(args: &[Word]) -> bool {
+    let mut index = 0usize;
+    while index < args.len() {
+        let text = args[index].text.as_str();
+        if let Some(rest) = text.strip_prefix('-') {
+            if rest.is_empty() {
+                return false;
+            }
+            if rest == "n" || rest == "c" {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    return false;
+                };
+                if !is_plus_count(&value.text) {
+                    return false;
+                }
+            } else if let Some(value) = rest.strip_prefix('n') {
+                if !is_plus_count(value) {
+                    return false;
+                }
+            } else if let Some(value) = rest.strip_prefix('c') {
+                if !is_plus_count(value) {
+                    return false;
+                }
+            } else if !is_digits(rest) {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+fn valid_sed(args: &[Word]) -> bool {
+    let mut seen_n = false;
+    let mut script: Option<&str> = None;
+    for arg in args {
+        let text = arg.text.as_str();
+        if text.starts_with('-') {
+            if text != "-n" {
+                return false;
+            }
+            seen_n = true;
+        } else if script.is_none() {
+            script = Some(text);
+        }
+    }
+    let Some(script) = script else {
+        return false;
+    };
+    seen_n && valid_sed_script(script)
+}
+
+fn valid_sed_script(script: &str) -> bool {
+    script
+        .split(';')
+        .all(|part| !part.is_empty() && valid_sed_part(part))
+}
+
+fn valid_sed_part(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    let mut pos = 0usize;
+    let consume_digits = |pos: &mut usize| -> bool {
+        let start = *pos;
+        while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        *pos > start
+    };
+    let first_dollar = bytes.first() == Some(&b'$');
+    if first_dollar {
+        pos += 1;
+    } else if !consume_digits(&mut pos) {
+        return false;
+    }
+    if bytes.get(pos) == Some(&b',') {
+        if first_dollar {
+            return false;
+        }
+        pos += 1;
+        if bytes.get(pos) == Some(&b'$') {
+            pos += 1;
+        } else if !consume_digits(&mut pos) {
+            return false;
+        }
+    }
+    bytes.get(pos) == Some(&b'p') && pos + 1 == bytes.len()
+}
+
+fn valid_grep(args: &[Word]) -> bool {
+    let mut index = 0usize;
+    while index < args.len() {
+        let text = args[index].text.as_str();
+        if let Some(rest) = text.strip_prefix('-') {
+            if rest.is_empty() || rest.starts_with('-') {
+                return false;
+            }
+            for (offset, ch) in rest.char_indices() {
+                match ch {
+                    'n' | 'i' | 'o' | 'c' | 'E' | 'F' | 'v' | 'w' | 'x' | 'h' | 'H' | 'l' | 'L'
+                    | 'q' | 's' | 'a' => {}
+                    'A' | 'B' | 'C' | 'm' => {
+                        let after = &rest[offset + ch.len_utf8()..];
+                        if after.is_empty() {
+                            index += 1;
+                            let Some(value) = args.get(index) else {
+                                return false;
+                            };
+                            if !is_digits(&value.text) {
+                                return false;
+                            }
+                        } else if !is_digits(after) {
+                            return false;
+                        }
+                        break;
+                    }
+                    'e' => {
+                        let after = &rest[offset + ch.len_utf8()..];
+                        if after.is_empty() {
+                            index += 1;
+                            if args.get(index).is_none() {
+                                return false;
+                            }
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+fn valid_wc(args: &[Word]) -> bool {
+    for arg in args {
+        if arg.text.starts_with('-') && !matches!(arg.text.as_str(), "-l" | "-c" | "-w" | "-m") {
+            return false;
+        }
+    }
+    true
+}

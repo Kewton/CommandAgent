@@ -2760,6 +2760,88 @@ mod tests {
     }
 
     #[test]
+    fn issue1416_registry_refuses_mutating_form_for_own_spill_file() {
+        use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind, quote_spill_path};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let temp = issue1416_registry_root("mutateform");
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store_root = temp.path().join("spill");
+        let store = SpillStore::with_root(
+            &store_root,
+            "sess-registry-readonly",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let content = "alpha line\nbeta line\n";
+        let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, content) else {
+            panic!("save");
+        };
+        let p = quote_spill_path(&saved.path.to_string_lossy());
+        let before_nlink = std::fs::symlink_metadata(&saved.path).unwrap().nlink();
+        let registry = ToolRegistry::default();
+        registry.set_spill_handle(store.handle());
+        let context = ToolContext {
+            root: workspace.clone(),
+            mode: ExecutionMode::Act,
+            auto_approve: true,
+            interactive_approval: false,
+            offline: false,
+            workspace_policy: WorkspacePolicy::NormalTask,
+            eval_events_path: None,
+            expected_paths: Vec::new(),
+            protected_paths: Vec::new(),
+        };
+
+        for command in [
+            format!("cat {p}"),
+            format!("sed -n '1,5p' {p}"),
+            format!("tail -c +1 {p} | head -c 100"),
+        ] {
+            let output = registry
+                .execute("Bash", &json!({"command": command}), &context)
+                .unwrap_or_else(|err| panic!("{command}: {err:#}"));
+            assert!(output.contains("alpha line"), "{command}: {output}");
+        }
+
+        for (command, read_only_reason) in [
+            (format!("sed -i '' 's/x/y/' {p}"), true),
+            (format!("cat {p} | tee {p}"), false),
+            (format!("A=1 cat {p}"), true),
+            (format!("tail -f {p}"), true),
+        ] {
+            let error = registry
+                .execute("Bash", &json!({"command": command}), &context)
+                .expect_err(&command);
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("bash_path_confinement_error"),
+                "{command}: {text}"
+            );
+            if read_only_reason {
+                assert!(
+                    text.contains("saved command output is read-only: use cat, head, tail, sed -n 'A,Bp', grep or wc, optionally joined by |"),
+                    "{command}: {text}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(&saved.path).unwrap(),
+                content,
+                "{command}"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(&saved.path).unwrap().nlink(),
+                before_nlink,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn issue1416_registry_emits_bash_reinspect_only_after_ok_and_bash_dir() {
         use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind, quote_spill_path};
 

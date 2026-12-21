@@ -12,6 +12,7 @@ mod expansion_abs_path;
 pub(crate) mod path_tokens;
 mod read_guard;
 mod search_path;
+mod spill_read_form;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_STREAM_BYTES: usize = 24_000;
@@ -1080,6 +1081,11 @@ pub fn path_confinement_rejection_with_allowed_read_dirs(
     for candidate in read.candidates {
         let path = candidate.path();
         let expands = candidate.expands();
+        if spill_read_form::targets_session_dirs(path, &canonical_allowed_read_dirs)
+            && !spill_read_form::allows(command, &raw_root)
+        {
+            return Some(spill_read_only_rejection(path, &root));
+        }
         if !bash_path_allowed(path, &root, &raw_root, expands)
             && !allowed_read_candidate(path, expands, &canonical_allowed_read_dirs)
         {
@@ -1246,6 +1252,13 @@ fn path_reference_rejection(
             "bash_path_confinement_error: rejected {path_kind} path `{candidate}` outside current workspace root `{root_display}`; use workspace-relative path `{nearest_relative}`; {guidance}"
         ),
     }
+}
+
+fn spill_read_only_rejection(path: &str, root: &Path) -> BashPathConfinementRejection {
+    let mut rejection = path_reference_rejection(path, root, None);
+    rejection.reason = spill_read_form::SPILL_READ_ONLY_REASON.to_string();
+    rejection.message = format!("bash_path_confinement_error: {}", rejection.reason);
+    rejection
 }
 
 fn truncate_stream(value: &str) -> String {
