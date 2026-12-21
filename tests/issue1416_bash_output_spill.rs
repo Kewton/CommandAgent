@@ -7,6 +7,7 @@
 //! environment; every store receives an explicit temporary root.
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -583,6 +584,299 @@ fn issue1416_linux_tmp_root_keeps_existing_tmp_allowance_for_other_session() {
 }
 
 #[test]
+fn issue1416_saved_output_refuses_mutating_forms_without_touching_the_file() {
+    use std::io::Read as _;
+
+    let temp = target_tmp("readonly-reject");
+    let ws = workspace_in(&temp);
+    let whole_text = (1..=20)
+        .map(|index| format!("alpha line {index:02}\n"))
+        .collect::<String>();
+    fs::write(ws.join("a.txt"), &whole_text).unwrap();
+    let store_root = temp.path().join("spill");
+    let store = SpillStore::with_root(&store_root, "sess-readonly", false, SystemTime::now(), None);
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, &whole_text) else {
+        panic!("save bash");
+    };
+    let kev = store.save_kev_blob("blob_01", "kev-alpha line\n").unwrap();
+    let dirs = store.allowed_read_dirs();
+    let bash_dir = store.bash_dir().unwrap();
+    let p = quote_spill_path(&saved.path.to_string_lossy());
+    let bash_dir_q = quote_spill_path(&bash_dir.to_string_lossy());
+    let kev_q = quote_spill_path(&kev.to_string_lossy());
+    let before = fs::read(&saved.path).unwrap();
+    let before_meta = fs::symlink_metadata(&saved.path).unwrap();
+    let nlink = before_meta.nlink();
+
+    let mut commands = Vec::new();
+    for template in [
+        "sed -i '' 's/x/y/' {P}",
+        "sed -i.bak 's/x/y/' {P}",
+        "perl -i -pe 's/x/y/' {P}",
+        "sort a.txt -o {P}",
+        "sort -o {P} a.txt",
+        "rsync a.txt {P}",
+        "python3 w.py {P}",
+        "tar -cf {P} a.txt",
+        "git diff --no-index --output={P} /dev/null a.txt",
+        "find {P} -delete",
+        "unlink {P}",
+        "mv {P} gone.txt",
+        "ln {P} hard.txt",
+        "cp a.txt {P}",
+        "rm {P}",
+        "gzip {P}",
+        "patch {P} a.txt",
+        "ed {P}",
+        "ex -sc wq {P}",
+        "shred {P}",
+        "split a.txt {P}",
+        "uniq a.txt {P}",
+        "xattr -w a b {P}",
+        "chflags uchg {P}",
+        "sed -n '1p' {P} -i",
+        "sed -n 'w {P}' a.txt",
+        "sed -n '1w out' {P}",
+        "sed -n -e '1p' {P}",
+        "cat {P} | tee {P}",
+        "cat {P} | python3 w.py",
+        "cat {P}; rm {P}",
+        "cat {P} && rm {P}",
+        "cat {P}\nrm {P}",
+        "cat {P} > {P}",
+        "echo $(rm {P})",
+        "env sed -n '1p' {P}",
+        "/usr/bin/sed -n '1p' {P}",
+        "xargs rm < {P}",
+        "grep -f {P} a.txt",
+        "grep -r x {DIR}",
+        "tail -f {P}",
+        "sh -c 'cat {P}'",
+        "A=1 cat {P}",
+    ] {
+        commands.push(
+            template
+                .replace("{P}", &p)
+                .replace("{DIR}", bash_dir_q.as_str()),
+        );
+    }
+
+    let read_only_reason = "saved command output is read-only: use cat, head, tail, sed -n 'A,Bp', grep or wc, optionally joined by |";
+    for command in &commands {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(command, &ws, &dirs)
+            .unwrap_or_else(|| panic!("judgment must reject {command}"));
+        let outcome = run_bash(command, &ws, &store);
+        assert_eq!(
+            outcome.kind,
+            BashOutcomeKind::Blocked,
+            "{command}: {}",
+            outcome.summary
+        );
+        let same = fs::read(&saved.path).unwrap() == before;
+        assert!(same, "{command} changed content");
+        let meta = fs::symlink_metadata(&saved.path).unwrap();
+        assert_eq!(meta.nlink(), nlink, "{command} changed nlink");
+        assert!(saved.path.exists(), "{command} removed the file");
+        assert!(!ws.join("gone.txt").exists(), "{command} created gone.txt");
+        assert!(!ws.join("hard.txt").exists(), "{command} created hard.txt");
+        assert!(!ws.join("out").exists(), "{command} created out");
+        if matches!(
+            command.as_str(),
+            c if c.starts_with("sed -i")
+                || c.starts_with("gzip ")
+                || c.starts_with("tail -f ")
+                || c.starts_with("A=1 cat ")
+                || c.starts_with("/usr/bin/sed ")
+                || (c.starts_with("cat ") && c.contains("python3"))
+        ) {
+            assert!(
+                rejection.reason.starts_with(read_only_reason),
+                "{command}: {}",
+                rejection.reason
+            );
+        }
+    }
+
+    // Direct file reads still pass the read-only form check.
+    for command in [
+        format!("cat {p}"),
+        format!("sed -n '1,5p' {p}"),
+        format!("tail -c +1 {p} | head -c 100"),
+        format!("grep -n -o alpha {p}"),
+        format!("sed -n '1,200p' {kev_q}"),
+    ] {
+        assert!(
+            path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs).is_none(),
+            "{command}"
+        );
+        let outcome = run_bash(&command, &ws, &store);
+        assert_eq!(
+            outcome.kind,
+            BashOutcomeKind::Success,
+            "{command}: {}",
+            outcome.summary
+        );
+        assert!(!outcome.stdout.is_empty(), "{command}: {}", outcome.stdout);
+    }
+    let mut file = fs::File::open(&saved.path).unwrap();
+    let mut after = String::new();
+    file.read_to_string(&mut after).unwrap();
+    assert_eq!(after, whole_text);
+}
+
+#[test]
+fn issue1416_saved_output_allows_every_read_only_form_and_guidance_command() {
+    let temp = target_tmp("readonly-allow");
+    let ws = workspace_in(&temp);
+    let content = "alpha line 1\nbeta line 2\n";
+    let store_root = temp.path().join("spill");
+    let store = SpillStore::with_root(&store_root, "sess-allow", false, SystemTime::now(), None);
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, content) else {
+        panic!("save bash");
+    };
+    let kev = store.save_kev_blob("blob_01", "kev alpha line\n").unwrap();
+    let dirs = store.allowed_read_dirs();
+    let p = quote_spill_path(&saved.path.to_string_lossy());
+    let kev_q = quote_spill_path(&kev.to_string_lossy());
+    let ws_q = quote_spill_path(&ws.to_string_lossy());
+
+    let guidance_commands = [
+        format!("sed -n '1,200p' {p}"),
+        format!("grep -n PATTERN {p}"),
+        format!("tail -c +1 {p} | head -c 3000"),
+        format!("grep -n -o PATTERN {p}"),
+        format!("sed -n '1,200p' {kev_q}"),
+    ];
+    let forms = [
+        format!("cat {p}"),
+        format!("cat -n {p}"),
+        format!("cat -b {p}"),
+        format!("cat -s {p}"),
+        format!("cat -ns {p}"),
+        format!("cat -nbs {p}"),
+        format!("cat {p} -n"),
+        format!("head -n 5 {p}"),
+        format!("head -n5 {p}"),
+        format!("head -c 10 {p}"),
+        format!("head -c10 {p}"),
+        format!("head -5 {p}"),
+        format!("tail -n +5 {p}"),
+        format!("tail -n+5 {p}"),
+        format!("tail -n 5 {p}"),
+        format!("tail -c +5 {p}"),
+        format!("tail -c+5 {p}"),
+        format!("tail -c 10 {p}"),
+        format!("tail -c10 {p}"),
+        format!("tail -5 {p}"),
+        format!("sed -n '1p' {p}"),
+        format!("sed -n '1,5p' {p}"),
+        format!("sed -n '1,$p' {p}"),
+        format!("sed -n '$p' {p}"),
+        format!("sed -n '1p;2p' {p}"),
+        format!("grep -n alpha {p}"),
+        format!("grep -i alpha {p}"),
+        format!("grep -n -o alpha {p}"),
+        format!("grep -ni alpha {p}"),
+        format!("grep -A 3 alpha {p}"),
+        format!("grep -A3 alpha {p}"),
+        format!("grep -B 2 alpha {p}"),
+        format!("grep -C 1 alpha {p}"),
+        format!("grep -m 4 alpha {p}"),
+        format!("grep -m4 alpha {p}"),
+        format!("grep -e alpha {p}"),
+        format!("grep -n -e 'alpha line' {p}"),
+        format!("grep -n alpha {p} -i"),
+        format!("wc -l {p}"),
+        format!("wc -c {p}"),
+        format!("wc -w {p}"),
+        format!("wc -m {p}"),
+        format!("cat {p} | head -n 5"),
+        format!("sed -n '1,5p' {p} | grep -n alpha"),
+        format!("cat {p} | wc -l"),
+        format!("cd {ws_q} && sed -n '1,2p' {p}"),
+        format!("cd {ws_q} && cat {p} | head -n 5"),
+    ];
+
+    for command in guidance_commands.iter().chain(forms.iter()) {
+        assert!(
+            path_confinement_rejection_with_allowed_read_dirs(command, &ws, &dirs).is_none(),
+            "{command}"
+        );
+    }
+    let executed = [
+        format!("cat {p}"),
+        format!("head -n 5 {p}"),
+        format!("tail -n 5 {p}"),
+        format!("sed -n '1,5p' {p}"),
+        format!("grep -n alpha {p}"),
+        format!("wc -l {p}"),
+        format!("cat {p} | head -n 5"),
+        format!("cd {ws_q} && sed -n '1,2p' {p}"),
+    ];
+    for command in guidance_commands.iter().chain(executed.iter()) {
+        if command.contains("PATTERN") {
+            continue;
+        }
+        let outcome = run_bash(command, &ws, &store);
+        assert_eq!(
+            outcome.kind,
+            BashOutcomeKind::Success,
+            "{command}: {}",
+            outcome.summary
+        );
+    }
+    assert_eq!(fs::read_to_string(&saved.path).unwrap(), content);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn issue1416_linux_tmp_root_restricts_own_saved_output_to_read_only_forms() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ws = workspace_in(&temp);
+    let store_root = temp.path().join("spill");
+    let store = SpillStore::with_root(&store_root, "sess-own", false, SystemTime::now(), None);
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "own alpha\n") else {
+        panic!("save own");
+    };
+    let dirs = store.allowed_read_dirs();
+    let p = quote_spill_path(&saved.path.to_string_lossy());
+    let before = fs::read(&saved.path).unwrap();
+    let before_nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    for command in [
+        format!("sed -i '' 's/own/other/' {p}"),
+        format!("find {p} -delete"),
+        format!("mv {p} gone.txt"),
+    ] {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs)
+            .unwrap_or_else(|| panic!("must reject {command}"));
+        assert!(
+            rejection
+                .reason
+                .starts_with("saved command output is read-only:"),
+            "{command}: {}",
+            rejection.reason
+        );
+        let outcome = run_bash(&command, &ws, &store);
+        assert_eq!(outcome.kind, BashOutcomeKind::Blocked, "{command}");
+        assert!(fs::read(&saved.path).unwrap() == before, "{command}");
+        assert_eq!(
+            fs::symlink_metadata(&saved.path).unwrap().nlink(),
+            before_nlink,
+            "{command}"
+        );
+    }
+    for command in [format!("cat {p}"), format!("sed -n '1p' {p}")] {
+        assert!(
+            path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs).is_none(),
+            "{command}"
+        );
+        let outcome = run_bash(&command, &ws, &store);
+        assert_eq!(outcome.kind, BashOutcomeKind::Success, "{command}");
+        assert!(outcome.stdout.contains("own alpha"), "{command}");
+    }
+}
+
+#[test]
 fn issue1416_annotate_does_not_mark_display_or_canonical_spill_paths() {
     let temp = target_tmp("annotate");
     let ws = workspace_in(&temp);
@@ -695,4 +989,383 @@ fn issue1416_corpus_fixture_records_event_shapes_and_confinement_boundaries() {
             ("glob-rejected", "reject"),
         ]
     );
+}
+
+#[test]
+fn issue1416_control_and_locale_whitespace_bypass_forms_are_blocked() {
+    let temp = target_tmp("whitespace-forms");
+    let ws = workspace_in(&temp);
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-ws",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha foo--bar line\n")
+    else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let p = quote_spill_path(&saved.path.to_string_lossy());
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    let mut commands = Vec::new();
+    for separator in ['\u{000B}', '\u{000C}', '\u{00A0}', '\u{3000}'] {
+        let w = separator.to_string();
+        for template in [
+            "sed -n '1p'{W}';1s/.*/HACKED/w {P}' {P}",
+            "sed -n '1p'{W}';1s/.*/id/;1e' {P}",
+            "grep -e{W} -f /etc/hosts {P}",
+            "grep -e{W} '--file=/etc/hosts' {P}",
+            "grep -e{W} -r x {P}",
+        ] {
+            commands.push(template.replace("{W}", &w).replace("{P}", &p));
+        }
+    }
+    for command in commands {
+        assert!(
+            path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs).is_some(),
+            "{command}"
+        );
+        let outcome = run_bash(&command, &ws, &store);
+        assert_eq!(outcome.kind, BashOutcomeKind::Blocked, "{command}");
+        assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+        assert!(saved.path.exists(), "{command}");
+        assert_eq!(
+            fs::symlink_metadata(&saved.path).unwrap().nlink(),
+            nlink,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn issue1416_double_dash_is_rejected_only_at_word_start() {
+    let temp = target_tmp("double-dash");
+    let ws = workspace_in(&temp);
+    let store = SpillStore::with_root(
+        &temp.path().join("spill--dir"),
+        "sess-dash",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha foo--bar line\n")
+    else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    assert!(saved.path.to_string_lossy().contains("--"));
+    let p = quote_spill_path(&saved.path.to_string_lossy());
+    for command in [
+        format!("grep -n foo--bar {p}"),
+        format!("grep -n alpha {p}"),
+        format!("cat {p}"),
+    ] {
+        assert!(
+            path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs).is_none(),
+            "{command}"
+        );
+    }
+    let outcome = run_bash(&format!("grep -n foo--bar {p}"), &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    for command in [
+        format!("sed -- '1p' {p}"),
+        format!("grep -- alpha {p}"),
+        format!("cat -- {p}"),
+    ] {
+        assert!(
+            path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs).is_some(),
+            "{command}"
+        );
+        assert_eq!(
+            run_bash(&command, &ws, &store).kind,
+            BashOutcomeKind::Blocked,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn issue1416_nested_nonexistent_spill_paths_are_rejected_for_both_root_forms() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ws = workspace_in(&temp);
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-nested",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha\n") else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let display_bash = store.bash_dir().unwrap();
+    let canonical_bash = dirs[0].clone();
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    for base in [display_bash, canonical_bash] {
+        for suffix in ["sub/pwn.txt", "sub/deep/pwn.txt"] {
+            let path = base.join(suffix);
+            let command = format!("python3 w.py {}", quote_spill_path(&path.to_string_lossy()));
+            let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs)
+                .unwrap_or_else(|| panic!("must reject {command}"));
+            assert!(
+                rejection
+                    .reason
+                    .starts_with("saved command output is read-only:"),
+                "{command}: {}",
+                rejection.reason
+            );
+            assert_eq!(
+                run_bash(&command, &ws, &store).kind,
+                BashOutcomeKind::Blocked,
+                "{command}"
+            );
+            assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+            assert_eq!(
+                fs::symlink_metadata(&saved.path).unwrap().nlink(),
+                nlink,
+                "{command}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue1416_session_dir_itself_is_form_restricted_without_widening() {
+    let temp = target_tmp("session-parent");
+    let ws = workspace_in(&temp);
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-parent",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha\n") else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let session_dir = store.session_dir().unwrap();
+    let session_q = quote_spill_path(&session_dir.to_string_lossy());
+    let before = fs::read(&saved.path).unwrap();
+    for command in [
+        format!("find {session_q} -delete"),
+        format!("mv {session_q} gone.txt"),
+        format!("python3 w.py {session_q}"),
+    ] {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs)
+            .unwrap_or_else(|| panic!("session dir must be form restricted: {command}"));
+        assert!(
+            rejection
+                .reason
+                .starts_with("saved command output is read-only:"),
+            "{command}: {}",
+            rejection.reason
+        );
+        assert_eq!(
+            run_bash(&command, &ws, &store).kind,
+            BashOutcomeKind::Blocked,
+            "{command}"
+        );
+        assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+        assert!(session_dir.exists(), "{command}");
+    }
+    let root = temp.path().join("spill");
+    let s_command = format!(
+        "python3 w.py {}",
+        quote_spill_path(&root.join("s/pwn.txt").to_string_lossy())
+    );
+    let rejection = path_confinement_rejection_with_allowed_read_dirs(&s_command, &ws, &dirs)
+        .expect("root/s remains outside the session scope");
+    assert!(
+        !rejection
+            .reason
+            .starts_with("saved command output is read-only:"),
+        "{s_command}: {}",
+        rejection.reason
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn issue1416_linux_session_parent_mutations_are_rejected() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ws = workspace_in(&temp);
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-parent-linux",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha\n") else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let session_dir = store.session_dir().unwrap();
+    let session_q = quote_spill_path(&session_dir.to_string_lossy());
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    for command in [
+        format!("find {session_q} -delete"),
+        format!("mv {session_q} gone.txt"),
+        format!("rm -r {session_q}"),
+    ] {
+        assert!(
+            path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs).is_some(),
+            "{command}"
+        );
+        assert_eq!(
+            run_bash(&command, &ws, &store).kind,
+            BashOutcomeKind::Blocked,
+            "{command}"
+        );
+        assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+        assert_eq!(
+            fs::symlink_metadata(&saved.path).unwrap().nlink(),
+            nlink,
+            "{command}"
+        );
+        assert!(saved.path.exists(), "{command}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn issue1416_linux_missing_dir_before_dotdot_cannot_delete_saved_output() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ws = workspace_in(&temp);
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-dotdot",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha dotdot\n") else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let session = store.session_dir().unwrap();
+    let session_q = quote_spill_path(&session.to_string_lossy());
+    let file_name = saved
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let nested = quote_spill_path(
+        &session
+            .join("new/../bash")
+            .join(&file_name)
+            .to_string_lossy(),
+    );
+    let deeper = quote_spill_path(
+        &session
+            .join("new/deeper/../../bash")
+            .join(&file_name)
+            .to_string_lossy(),
+    );
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    for command in [
+        format!("mkdir {session_q}/new; rm {nested}"),
+        format!("mkdir -p {session_q}/new/deeper; rm {deeper}"),
+    ] {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs)
+            .unwrap_or_else(|| panic!("must reject {command}"));
+        assert!(
+            rejection
+                .reason
+                .starts_with("saved command output is read-only:"),
+            "{command}: {}",
+            rejection.reason
+        );
+        assert_eq!(
+            run_bash(&command, &ws, &store).kind,
+            BashOutcomeKind::Blocked,
+            "{command}"
+        );
+        assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+        assert_eq!(
+            fs::symlink_metadata(&saved.path).unwrap().nlink(),
+            nlink,
+            "{command}"
+        );
+        assert!(saved.path.exists(), "{command}");
+        assert!(!session.join("new").exists(), "{command}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn issue1416_linux_session_descendant_forms_are_blocked() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ws = workspace_in(&temp);
+    fs::write(ws.join("a.txt"), "alpha protected\n").unwrap();
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-desc-linux",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha protected\n") else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let session_display = store.session_dir().unwrap();
+    let canonical_session = dirs[0].parent().unwrap().to_path_buf();
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    for session in [&session_display, &canonical_session] {
+        let s = quote_spill_path(&session.to_string_lossy());
+        for command in [
+            format!("tar -cf {s}/pwn.tar a.txt"),
+            format!("sort -o {s}/pwn.txt a.txt"),
+            format!("python3 w.py {s}/pwn.txt"),
+            format!("mkdir {s}/new"),
+        ] {
+            let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs)
+                .unwrap_or_else(|| panic!("must reject {command}"));
+            assert!(
+                rejection
+                    .reason
+                    .starts_with("saved command output is read-only:"),
+                "{command}: {}",
+                rejection.reason
+            );
+            assert_eq!(
+                run_bash(&command, &ws, &store).kind,
+                BashOutcomeKind::Blocked,
+                "{command}"
+            );
+            assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+            assert_eq!(
+                fs::symlink_metadata(&saved.path).unwrap().nlink(),
+                nlink,
+                "{command}"
+            );
+        }
+    }
+    assert!(!session_display.join("new").exists());
+    assert!(!session_display.join("pwn.tar").exists());
+    assert!(!session_display.join("pwn.txt").exists());
+
+    let prefix_session = format!("python3 w.py {}2/x", session_display.to_string_lossy());
+    let s_parent = session_display.parent().unwrap();
+    let s_parent_command = format!("python3 w.py {}/x", s_parent.to_string_lossy());
+    for command in [prefix_session, s_parent_command] {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs);
+        assert!(
+            rejection.as_ref().is_none_or(|rejection| !rejection
+                .reason
+                .starts_with("saved command output is read-only:")),
+            "{command}: {rejection:?}"
+        );
+    }
 }
