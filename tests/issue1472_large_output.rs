@@ -1,0 +1,654 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use commandagent::bounded_process::{
+    BoundedProcessOptions, BoundedProcessOutcomeKind, BoundedProcessOutput, run_with_timeout,
+    run_with_timeout_and_options,
+};
+
+#[path = "support/hanging_fake.rs"]
+mod hanging_fake;
+
+fn shell(script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+fn payload_bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|index| b'a' + ((index as u8).wrapping_add(seed) % 26))
+        .collect()
+}
+
+fn write_payload(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn read_pid(path: &Path) -> u32 {
+    fs::read_to_string(path).unwrap().trim().parse().unwrap()
+}
+
+fn group_has_members(pgid: u32) -> bool {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pgid="])
+        .output()
+        .unwrap();
+    let group = pgid.to_string();
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .any(|token| token == group)
+}
+
+fn assert_group_gone(pgid: u32) {
+    for _ in 0..200 {
+        if !group_has_members(pgid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("process group {pgid} still has members");
+}
+
+fn limit_options(limit: usize) -> BoundedProcessOptions {
+    BoundedProcessOptions {
+        stream_limit_bytes: limit,
+        ..BoundedProcessOptions::default()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn parse_seam_line(line: &str) -> (u64, usize, usize) {
+    let rest = line
+        .strip_prefix("[commandagent: ")
+        .expect("seam marker prefix");
+    let rest = rest
+        .strip_suffix(" bytes of the output are kept]")
+        .expect("seam marker suffix");
+    let (dropped_part, keep_part) = rest
+        .split_once(" bytes dropped here; only the first ")
+        .expect("seam dropped part");
+    let (head_part, tail_part) = keep_part.split_once(" and last ").expect("seam keep part");
+    (
+        dropped_part.parse().expect("dropped number"),
+        head_part.parse().expect("head number"),
+        tail_part.parse().expect("tail number"),
+    )
+}
+
+fn parse_final_line(line: &str) -> (usize, u64, u64) {
+    let rest = line
+        .strip_prefix("[commandagent: output exceeded ")
+        .expect("final marker prefix");
+    let rest = rest
+        .strip_suffix(
+            " bytes were dropped from the middle, so line and byte counts above exclude them]",
+        )
+        .expect("final marker suffix");
+    let (limit_part, rest) = rest.split_once(" bytes; ").expect("final limit part");
+    let (dropped_part, total_part) = rest.split_once(" of ").expect("final dropped part");
+    (
+        limit_part.parse().expect("limit number"),
+        dropped_part.parse().expect("final dropped number"),
+        total_part.parse().expect("total number"),
+    )
+}
+
+fn assert_dropped_output(bytes: &[u8], original: &[u8], limit: usize) -> (usize, usize, u64) {
+    let seam_start = find_subslice(bytes, b"[commandagent: ").expect("seam marker");
+    assert!(
+        seam_start == 0 || bytes[seam_start - 1] == b'\n',
+        "seam marker must start at a line head"
+    );
+    let seam_end = seam_start
+        + bytes[seam_start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .expect("seam marker newline");
+    let seam_line = std::str::from_utf8(&bytes[seam_start..seam_end]).unwrap();
+    assert!(!seam_line.as_bytes().contains(&0), "seam marker has NUL");
+    let (dropped, head_len, tail_len) = parse_seam_line(seam_line);
+    assert!(
+        head_len + tail_len <= limit,
+        "kept {head_len}+{tail_len} bytes over limit {limit}"
+    );
+    let total = original.len() as u64;
+    assert_eq!(dropped, total - head_len as u64 - tail_len as u64);
+    assert_eq!(bytes[..head_len], original[..head_len]);
+    let tail_start = seam_end + 1;
+    assert_eq!(
+        &bytes[tail_start..tail_start + tail_len],
+        &original[original.len() - tail_len..]
+    );
+
+    let after_tail = tail_start + tail_len;
+    let final_prefix = b"[commandagent: output exceeded ";
+    let final_start =
+        after_tail + find_subslice(&bytes[after_tail..], final_prefix).expect("final marker");
+    let between = &bytes[after_tail..final_start];
+    assert!(
+        between.is_empty() || between == b"\n",
+        "unexpected bytes between tail and final marker: {between:?}"
+    );
+    assert!(
+        final_start == 0 || bytes[final_start - 1] == b'\n',
+        "final marker must start at a line head"
+    );
+    let final_line = std::str::from_utf8(&bytes[final_start..]).unwrap();
+    assert!(!final_line.as_bytes().contains(&0), "final marker has NUL");
+    let (final_limit, final_dropped, final_total) = parse_final_line(final_line);
+    assert_eq!(final_limit, limit);
+    assert_eq!(final_dropped, dropped);
+    assert_eq!(final_total, total);
+    assert_eq!(
+        find_subslice(&bytes[final_start + 1..], b"[commandagent:"),
+        None,
+        "only two markers are expected"
+    );
+    (head_len, tail_len, dropped)
+}
+
+#[test]
+fn large_stdout_output_is_captured_without_timing_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(2 * 1024 * 1024, 0);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let mut command = shell(&format!("cat {}", quote(&file)));
+
+    let output = run_with_timeout(&mut command, Duration::from_secs(10)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    assert_eq!(output.status.unwrap().code(), Some(0));
+    assert_eq!(output.stdout, payload);
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout_dropped_bytes, 0);
+    assert_eq!(output.stderr_dropped_bytes, 0);
+    assert!(output.success());
+}
+
+#[test]
+fn large_stderr_output_and_nonzero_exit_are_captured() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(2 * 1024 * 1024, 1);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let mut command = shell(&format!("cat {} >&2; exit 3", quote(&file)));
+
+    let output = run_with_timeout(&mut command, Duration::from_secs(10)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    assert_eq!(output.status.unwrap().code(), Some(3));
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, payload);
+    assert_eq!(output.stdout_dropped_bytes, 0);
+    assert_eq!(output.stderr_dropped_bytes, 0);
+    assert!(!output.success());
+}
+
+#[test]
+fn large_stdout_and_stderr_outputs_are_captured_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(2 * 1024 * 1024, 2);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let path = quote(&file);
+    let mut command = shell(&format!("(cat {path}) & (cat {path} >&2) & wait"));
+
+    let output = run_with_timeout(&mut command, Duration::from_secs(10)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    assert_eq!(output.status.unwrap().code(), Some(0));
+    assert_eq!(output.stdout, payload);
+    assert_eq!(output.stderr, payload);
+    assert_eq!(output.stdout_dropped_bytes, 0);
+    assert_eq!(output.stderr_dropped_bytes, 0);
+    assert!(output.success());
+}
+
+#[test]
+fn cancelled_child_with_large_output_returns_user_abort_and_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(200_000, 3);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let pidfile = dir.path().join("pid");
+    let marker = dir.path().join("ready");
+    let script = format!(
+        "echo $$ > {pid}; cat {file}; touch {marker}; sleep 30",
+        pid = quote(&pidfile),
+        file = quote(&file),
+        marker = quote(&marker),
+    );
+    let mut command = shell(&script);
+    let flag = marker.clone();
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(8),
+        move || flag.exists(),
+        || false,
+        BoundedProcessOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+    assert_eq!(output.stdout, payload);
+    assert_eq!(output.stdout_dropped_bytes, 0);
+    assert!(
+        output.elapsed < Duration::from_secs(4),
+        "{:?}",
+        output.elapsed
+    );
+    assert_group_gone(read_pid(&pidfile));
+}
+
+#[test]
+fn forced_cancel_stops_child_that_ignores_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(200_000, 4);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let pidfile = dir.path().join("pid");
+    let marker = dir.path().join("ready");
+    let script = format!(
+        "trap '' TERM; echo $$ > {pid}; cat {file}; touch {marker}; {spin}",
+        pid = quote(&pidfile),
+        file = quote(&file),
+        marker = quote(&marker),
+        spin = hanging_fake::spin(),
+    );
+    let mut command = shell(&script);
+    let cancel_flag = marker.clone();
+    let force_flag = marker.clone();
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(8),
+        move || cancel_flag.exists(),
+        move || force_flag.exists(),
+        BoundedProcessOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+    assert_eq!(output.stdout, payload);
+    assert!(
+        output.elapsed < Duration::from_secs(2),
+        "{:?}",
+        output.elapsed
+    );
+    assert_group_gone(read_pid(&pidfile));
+}
+
+#[test]
+fn large_output_child_times_out_with_full_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(200_000, 5);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let pidfile = dir.path().join("pid");
+    let mut command = shell(&format!(
+        "echo $$ > {pid}; cat {file}; sleep 30",
+        pid = quote(&pidfile),
+        file = quote(&file),
+    ));
+
+    let output = run_with_timeout(&mut command, Duration::from_secs(2)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+    assert_eq!(output.stdout, payload);
+    assert!(!output.success());
+    assert!(
+        output.elapsed < Duration::from_secs(5),
+        "{:?}",
+        output.elapsed
+    );
+    assert_group_gone(read_pid(&pidfile));
+}
+
+#[test]
+fn grandchild_output_after_child_exit_is_captured() {
+    let mut command = shell("(sleep 0.2; printf 'grandchild-tail') & exit 0");
+
+    let output = run_with_timeout(&mut command, Duration::from_secs(30)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    assert_eq!(output.status.unwrap().code(), Some(0));
+    assert_eq!(output.stdout, b"grandchild-tail");
+    assert!(output.success());
+}
+
+#[test]
+fn grandchild_holding_pipe_after_child_exit_times_out_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("pid");
+    let mut command = shell(&format!(
+        "echo $$ > {pid}; sleep 3 & exit 0",
+        pid = quote(&pidfile)
+    ));
+    let started = Instant::now();
+
+    let output = run_with_timeout(&mut command, Duration::from_millis(200)).unwrap();
+
+    assert_eq!(
+        output.kind,
+        BoundedProcessOutcomeKind::TimedOut,
+        "elapsed {:?}",
+        output.elapsed
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(output.status.unwrap().code(), Some(0));
+    assert!(!output.success());
+    assert_group_gone(read_pid(&pidfile));
+}
+
+#[test]
+fn cancelled_grandchild_holding_pipe_returns_user_abort_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("pid");
+    let marker = dir.path().join("ready");
+    let mut command = shell(&format!(
+        "echo $$ > {pid}; sleep 3 & touch {marker}; exit 0",
+        pid = quote(&pidfile),
+        marker = quote(&marker),
+    ));
+    let flag = marker.clone();
+    let started = Instant::now();
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(10),
+        move || flag.exists(),
+        || false,
+        BoundedProcessOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(!output.success());
+    assert_group_gone(read_pid(&pidfile));
+}
+
+#[test]
+fn grandchild_ignoring_term_is_killed_after_grace() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("pid");
+    let mut command = shell(&format!(
+        "echo $$ > {pid}; sh -c 'trap \"\" TERM; exec sleep 3' & exit 0",
+        pid = quote(&pidfile),
+    ));
+    let started = Instant::now();
+
+    let output = run_with_timeout(&mut command, Duration::from_millis(200)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(output.status.unwrap().code(), Some(0));
+    assert!(!output.success());
+    assert_group_gone(read_pid(&pidfile));
+}
+
+#[test]
+fn setsid_grandchild_does_not_block_return_and_pipe_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("escape.py");
+    let marker = dir.path().join("broken-pipe");
+    let pidfile = dir.path().join("pid");
+    fs::write(
+        &script,
+        "import os\nimport signal\nimport sys\nimport time\n\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\nos.setsid()\ntime.sleep(2.0)\ntry:\n    os.write(1, b\"late\\n\")\nexcept BrokenPipeError:\n    with open(sys.argv[1], \"w\", encoding=\"utf-8\") as handle:\n        handle.write(\"broken\")\n",
+    )
+    .unwrap();
+    let mut command = shell(&format!(
+        "echo $$ > {pid}; python3 {script} {marker} & exit 0",
+        pid = quote(&pidfile),
+        script = quote(&script),
+        marker = quote(&marker),
+    ));
+    let started = Instant::now();
+
+    let output = run_with_timeout(&mut command, Duration::from_millis(500)).unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+    assert!(
+        started.elapsed() < Duration::from_millis(1800),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(output.status.unwrap().code(), Some(0));
+    assert!(!output.success());
+    assert_group_gone(read_pid(&pidfile));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut marker_text = String::new();
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&marker) {
+            marker_text = text;
+            if marker_text == "broken" {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(marker_text, "broken");
+}
+
+#[test]
+fn child_writing_during_cancel_grace_is_captured() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = payload_bytes(100_000, 6);
+    let second = payload_bytes(100_000, 7);
+    let first_file = write_payload(dir.path(), "first.bin", &first);
+    let second_file = write_payload(dir.path(), "second.bin", &second);
+    let marker = dir.path().join("ready");
+    let script = format!(
+        "trap 'cat {second}; exit 0' TERM; cat {first}; touch {marker}; while :; do sleep 0.05; done",
+        second = quote(&second_file),
+        first = quote(&first_file),
+        marker = quote(&marker),
+    );
+    let mut command = shell(&script);
+    let flag = marker.clone();
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(5),
+        move || flag.exists(),
+        || false,
+        BoundedProcessOptions {
+            user_interrupt_grace: Duration::from_secs(2),
+            ..BoundedProcessOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+    let expected = [first, second].concat();
+    assert_eq!(output.stdout, expected);
+    assert!(
+        output.elapsed < Duration::from_secs(3),
+        "{:?}",
+        output.elapsed
+    );
+}
+
+#[test]
+fn output_at_or_below_limit_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    for length in [255usize, 256] {
+        let payload = payload_bytes(length, 8);
+        let file = write_payload(dir.path(), &format!("payload-{length}.bin"), &payload);
+        let mut command = shell(&format!("cat {}", quote(&file)));
+
+        let output = run_with_timeout_and_options(
+            &mut command,
+            Duration::from_secs(5),
+            || false,
+            || false,
+            limit_options(256),
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert_eq!(output.stdout, payload);
+        assert_eq!(output.stdout_dropped_bytes, 0);
+        assert!(find_subslice(&output.stdout, b"[commandagent:").is_none());
+    }
+}
+
+#[test]
+fn output_one_byte_over_limit_has_markers_and_matching_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(257, 9);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let mut command = shell(&format!("cat {}", quote(&file)));
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(5),
+        || false,
+        || false,
+        limit_options(256),
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    let (_, _, dropped) = assert_dropped_output(&output.stdout, &payload, 256);
+    assert_eq!(dropped, 1);
+    assert_eq!(output.stdout_dropped_bytes, 1);
+}
+
+#[test]
+fn output_much_over_limit_keeps_head_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(10_013, 10);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let mut command = shell(&format!("cat {}", quote(&file)));
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(5),
+        || false,
+        || false,
+        limit_options(512),
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    let (head_len, tail_len, dropped) = assert_dropped_output(&output.stdout, &payload, 512);
+    assert_eq!(dropped, 10_013 - head_len as u64 - tail_len as u64);
+    assert_eq!(output.stdout_dropped_bytes, dropped);
+}
+
+#[test]
+fn output_over_limit_splitting_utf8_is_kept_as_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = "あ".repeat(1_000).into_bytes();
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let mut command = shell(&format!("cat {}", quote(&file)));
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(5),
+        || false,
+        || false,
+        limit_options(100),
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    let (head_len, tail_len, dropped) = assert_dropped_output(&output.stdout, &payload, 100);
+    assert_eq!(dropped, 3_000 - head_len as u64 - tail_len as u64);
+    assert_eq!(output.stdout_dropped_bytes, dropped);
+}
+
+#[test]
+fn stderr_over_limit_reports_stderr_dropped_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = payload_bytes(1_001, 11);
+    let file = write_payload(dir.path(), "payload.bin", &payload);
+    let mut command = shell(&format!("cat {} >&2", quote(&file)));
+
+    let output = run_with_timeout_and_options(
+        &mut command,
+        Duration::from_secs(5),
+        || false,
+        || false,
+        limit_options(256),
+    )
+    .unwrap();
+
+    assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout_dropped_bytes, 0);
+    let (head_len, tail_len, dropped) = assert_dropped_output(&output.stderr, &payload, 256);
+    assert_eq!(dropped, 1_001 - head_len as u64 - tail_len as u64);
+    assert_eq!(output.stderr_dropped_bytes, dropped);
+}
+
+#[test]
+fn success_is_false_when_kind_is_not_exited() {
+    let success_status = Command::new("sh").arg("-c").arg("exit 0").status().unwrap();
+    let failure_status = Command::new("sh").arg("-c").arg("exit 1").status().unwrap();
+    let exited_success = BoundedProcessOutput {
+        kind: BoundedProcessOutcomeKind::Exited,
+        status: Some(success_status),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        elapsed: Duration::ZERO,
+        stdout_dropped_bytes: 0,
+        stderr_dropped_bytes: 0,
+    };
+    assert!(exited_success.success());
+    let exited_failure = BoundedProcessOutput {
+        kind: BoundedProcessOutcomeKind::Exited,
+        status: Some(failure_status),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        elapsed: Duration::ZERO,
+        stdout_dropped_bytes: 0,
+        stderr_dropped_bytes: 0,
+    };
+    assert!(!exited_failure.success());
+
+    for kind in [
+        BoundedProcessOutcomeKind::TimedOut,
+        BoundedProcessOutcomeKind::Cancelled,
+        BoundedProcessOutcomeKind::CommandAbortedByUser,
+    ] {
+        let output = BoundedProcessOutput {
+            kind,
+            status: Some(success_status),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            elapsed: Duration::ZERO,
+            stdout_dropped_bytes: 0,
+            stderr_dropped_bytes: 0,
+        };
+        assert!(!output.success(), "{kind:?}");
+    }
+}
