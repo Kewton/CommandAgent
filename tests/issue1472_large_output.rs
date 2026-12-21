@@ -1997,3 +1997,186 @@ fn bash_small_output_with_and_without_spill_is_byte_identical() {
         "small output must not emit spill events"
     );
 }
+
+#[test]
+fn bash_255_lines_before_fragment_keeps_n_255_and_clears_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let secret1 = long_secret_1472();
+    let secret2 = "SECRET_PART_REST_1472".to_string();
+    let mut payload = Vec::with_capacity(8_392_704);
+    for index in 0..254 {
+        let line = format!("L{index:06} {secret1}\n");
+        assert_eq!(line.len(), 16_384);
+        payload.extend_from_slice(line.as_bytes());
+    }
+    let padding = 32_757 - ("L00254 ".len() + secret1.len() + 1);
+    let last_line = format!("L00254 {}{}\n", secret1, "p".repeat(padding));
+    assert_eq!(last_line.len(), 32_757);
+    payload.extend_from_slice(last_line.as_bytes());
+    payload.extend_from_slice(b"SECRET_PART");
+    assert_eq!(payload.len(), 4 * 1024 * 1024);
+    payload.extend_from_slice(&vec![b'm'; 4_096]);
+    payload.extend_from_slice(&fixed_line_payload(65_536));
+    assert_eq!(payload.len(), 8_392_704);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-n255",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_LONG", &secret1)
+            .unwrap();
+        catalog
+            .register_credential("SYNTHETIC_PART", &secret2)
+            .unwrap();
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_with_spill("cat payload.bin", &ws, &store)
+    };
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker = format!(
+        "[commandagent: bash output truncated: the middle was omitted; capture dropped 4096 bytes]; truncated output (first 2 MiB and last 2 MiB of 8392704 bytes) saved to {quoted}; original lines 1-255 keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+    );
+    assert_eq!(bash_marker_line(&outcome.stdout), expected_marker);
+    assert!(!outcome.stdout.contains("original lines 1-256"));
+    assert!(!outcome.stdout.contains("SECRET_PART"));
+
+    let saved = fs::read(&paths[0]).unwrap();
+    let saved_text = String::from_utf8_lossy(&saved);
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 4096 bytes]"
+    );
+    assert!(!saved_text.contains("SECRET_PART"));
+    assert!(!saved_text.contains(&secret1));
+    assert_eq!(
+        saved_text.lines().next(),
+        Some(format!("L000000 {REDACTED}").as_str())
+    );
+    assert!(
+        saved_text
+            .lines()
+            .nth(254)
+            .is_some_and(|line| line.starts_with(&format!("L00254 {REDACTED}")))
+    );
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(&store, "Bash", Some("call-n255".to_string()), formatted);
+    let history = message.content;
+    assert!(history.contains("truncated stdout saved to "));
+    assert!(!history.contains("full stdout saved to "));
+    assert!(!history.contains(" are omitted above"));
+    assert!(history.contains("original lines 1-255 keep their numbers"));
+    assert!(!history.contains("original lines 1-256"));
+    assert!(!history.contains("SECRET_PART"));
+    assert!(!history.contains(&secret1));
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(8_392_704));
+}
+
+#[test]
+fn bash_stderr_seam_secret_is_absent_from_saved_result_history_and_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let secret = "STDERR_SEAM_1472_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_END";
+    assert!(secret.len() > 36);
+    let payload = seam_crossing_output(secret, 16, 20, b"error ");
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-stderr-seam",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_STDERR_SEAM", secret)
+            .unwrap();
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_with_spill("cat payload.bin >&2; exit 1", &ws, &store)
+    };
+    assert_eq!(outcome.kind, BashOutcomeKind::CommandFailed);
+    assert!(outcome.summary.contains("error"));
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].ends_with("001-stderr.log"));
+    let saved_text = fs::read_to_string(&paths[0]).unwrap();
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-stderr-seam".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    let head_fragment = &secret[..20];
+    let tail_fragment = &secret[36..];
+    for (label, text) in [
+        ("stderr", outcome.stderr.as_str()),
+        ("stdout", outcome.stdout.as_str()),
+        ("summary", outcome.summary.as_str()),
+        ("saved file", saved_text.as_str()),
+        ("history", history.as_str()),
+    ] {
+        assert!(
+            !text.contains(head_fragment),
+            "stderr head seam fragment must not appear in {label}"
+        );
+        assert!(
+            !text.contains(tail_fragment),
+            "stderr tail seam fragment must not appear in {label}"
+        );
+        assert!(
+            !text.contains(secret),
+            "whole secret must not appear in {label}"
+        );
+    }
+    assert!(outcome.stderr.contains(
+        "[commandagent: bash output truncated: the middle was omitted; capture dropped 16 bytes]"
+    ));
+    assert!(outcome.stderr.contains("of 8388624 bytes"));
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 16 bytes]"
+    );
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["stream"], "stderr");
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(8_388_624));
+}

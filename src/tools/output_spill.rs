@@ -498,12 +498,10 @@ impl SpillStore {
         };
         match result {
             Ok(saved) => {
-                let event_bytes =
-                    usize::try_from(saved.captured_total_bytes).unwrap_or(saved.original_bytes);
                 emit_spilled(
                     self.inner.eval_events_path.as_deref(),
                     stream,
-                    event_bytes,
+                    saved.captured_total_bytes,
                     saved.original_lines,
                     saved.file_truncated,
                     saved.session_total_bytes,
@@ -656,7 +654,7 @@ impl Drop for SpillInner {
 fn emit_spilled(
     path: Option<&Path>,
     stream: StreamKind,
-    bytes: usize,
+    bytes: u64,
     lines: usize,
     file_truncated: bool,
     session_total_bytes: u64,
@@ -2182,7 +2180,6 @@ mod tests {
         assert!(!marker.contains("original lines"), "{marker}");
         assert!(!marker.contains("full"), "{marker}");
         assert!(!marker.contains("kept first"), "{marker}");
-        assert!(!marker.contains("full"), "{marker}");
         assert_eq!(head, &content[..head.len()]);
         assert_eq!(tail, &content[content.len() - tail.len()..]);
     }
