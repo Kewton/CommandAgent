@@ -1235,9 +1235,7 @@ fn assert_unseen_lines_covered(stored: &str, value: &str, guidance: &str) {
     let unseen: Vec<usize> = original
         .iter()
         .enumerate()
-        .filter_map(|(index, line)| {
-            (!stored_lines.iter().any(|stored_line| *stored_line == *line)).then_some(index + 1)
-        })
+        .filter_map(|(index, line)| (!stored_lines.contains(line)).then_some(index + 1))
         .collect();
     assert!(!unseen.is_empty(), "no omitted line: {guidance}\n{stored}");
     for index in &unseen {
