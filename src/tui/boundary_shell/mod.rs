@@ -11,6 +11,7 @@ pub mod generic_route;
 pub mod interactive_confirm;
 pub mod locale;
 pub mod pack_catalog;
+pub mod pin_check;
 pub mod presentation;
 pub mod recovery_run;
 pub mod route;
@@ -671,6 +672,14 @@ impl BoundaryShell {
         &mut self,
         directive_hash: &str,
     ) -> anyhow::Result<&ConfirmedDirective> {
+        self.confirm_directive_with_validation(directive_hash, |_| Ok(()))
+    }
+
+    pub fn confirm_directive_with_validation(
+        &mut self,
+        directive_hash: &str,
+        revalidate: impl FnOnce(&PersistedDirective) -> anyhow::Result<()>,
+    ) -> anyhow::Result<&ConfirmedDirective> {
         let BoundaryState::AwaitingDirectiveConfirmation {
             directive,
             card_hash,
@@ -681,6 +690,7 @@ impl BoundaryShell {
         if directive.hash() != directive_hash {
             bail!("directive identity changed; render the Gate 4 directive again");
         }
+        revalidate(directive)?;
         let card_hash = card_hash.clone();
         let confirmed = directive::confirm(&self.directive_confirmation_root, directive)?;
         crate::eval_events::emit(
