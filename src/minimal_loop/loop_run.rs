@@ -1793,6 +1793,9 @@ fn run_session_planned(
                 super::kev_client::KevGuardDecision::Allow => None,
                 super::kev_client::KevGuardDecision::SoftNudge(notice) => Some(notice),
                 super::kev_client::KevGuardDecision::HardBlock(block_msg) => {
+                    batch_had_recoverable_tool_error = true;
+                    post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                    budget_closing.note_bash_rejected(&call.name);
                     session.messages.push(ConversationMessage::tool_result(
                         call.name,
                         Some(call.id),
