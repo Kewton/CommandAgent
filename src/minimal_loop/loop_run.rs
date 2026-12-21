@@ -84,6 +84,7 @@ mod repair_start_feedback;
 mod repair_turn_observation;
 mod requested_artifacts;
 pub(crate) use requested_artifacts::extract_requested_artifact_paths;
+mod repeat_failure_guard;
 #[path = "loop_run/runtime_bash_effects.rs"]
 mod runtime_bash_effects;
 mod runtime_bash_policy_telemetry;
@@ -593,6 +594,8 @@ fn run_session_planned(
     kev_gate.set_spill_handle(spill.handle());
     let mut stagnation_advisory = stagnation_advisory::StagnationAdvisory::default();
     let stagnation_advisory_enabled = stagnation_advisory::enabled_from_env(kev_gate.is_enabled());
+    let mut guard = repeat_failure_guard::RepeatFailureGuard::start(config);
+    let guard_on = repeat_failure_guard::enabled_from_env(kev_gate.is_enabled());
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
@@ -1769,6 +1772,17 @@ fn run_session_planned(
                 }
                 split_bash_segments = decision.split_segments.clone();
             }
+            let events = config.eval_events_path.as_deref();
+            let blocked = guard.before(guard_on, &call, bash_policy_substituted, iteration);
+            if let Some(repeat_failure_guard::BlockedRepeat { message, class }) = blocked {
+                repeat_failure_guard::push_blocked(session, &call, message);
+                batch_had_recoverable_tool_error = true;
+                post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                budget_closing.note_bash_rejected(&call.name);
+                stagnation_advisory.apply(stagnation_advisory_enabled, &call.name, false);
+                post_edit_wrap_up.observe_blocked_repeat(class, events, &mut pending_feedback);
+                continue;
+            }
             let kev_soft_nudge = match kev_gate.before_tool_call(
                 &call.name,
                 &call.arguments,
@@ -1866,6 +1880,7 @@ fn run_session_planned(
                     for path in registry.take_committed_paths() {
                         tool_edited = true;
                         write_or_edit_seen = true;
+                        guard.reset();
                         workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
                         kev_gate.note_successful_edit(
@@ -1887,6 +1902,7 @@ fn run_session_planned(
                         // Issue #1242: a new edit starts a fresh post-edit Bash
                         // failure count, so the wrap-up nudge can be given again.
                         post_edit_wrap_up.note_successful_write();
+                        guard.reset();
                         kev_gate.note_successful_edit(&changed_paths, &config.workspace_root);
                         obligation_review.note_successful_edit();
                         budget_closing.note_write_success(&call.name, &call.arguments);
@@ -2168,6 +2184,7 @@ fn run_session_planned(
             }
             let result = if typed_refusal.is_none() {
                 stagnation_advisory.apply(stagnation_advisory_enabled, &call.name, tool_edited);
+                let result = guard.after(guard_on, &call, result, &mut stagnation_advisory);
                 kev_gate.after_tool_result(
                     &call.name,
                     &call.arguments,

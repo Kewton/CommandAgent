@@ -1,0 +1,27 @@
+case_id = "issue1419-repeat-failure-guard"
+source = "Issue #1419: the additive repeat_failure_guard and repeat_error_advisory events; src/minimal_loop/loop_run/repeat_failure_guard/tests.rs drives the guard and the minimal loop."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"event\":\"repeat_failure_guard\"",
+  "\"stage\":\"notice\"",
+  "\"strike\":1",
+  "\"stage\":\"blocked\"",
+  "\"strike\":2",
+  "\"reason\":\"same_command\"",
+  "\"classification\":\"code_failure\"",
+  "\"event\":\"repeat_error_advisory\"",
+  "\"count\":3"
+]
