@@ -307,7 +307,7 @@ fn cancelled_child_with_large_output_returns_user_abort_and_output() {
     let pidfile = dir.path().join("pid");
     let marker = dir.path().join("ready");
     let script = format!(
-        "echo $$ > {pid}; cat {file}; touch {marker}; sleep 30",
+        "echo $$ > {pid}; cat {file}; touch {marker}; exec sleep 30",
         pid = quote(&pidfile),
         file = quote(&file),
         marker = quote(&marker),
@@ -399,7 +399,7 @@ fn large_output_child_times_out_with_full_output() {
     let file = write_payload(dir.path(), "payload.bin", &payload);
     let ready = dir.path().join("ready");
     let mut command = shell(&format!(
-        "cat {file}; touch {ready}; sleep 30",
+        "cat {file}; touch {ready}; exec sleep 30",
         file = quote(&file),
         ready = quote(&ready),
     ));
