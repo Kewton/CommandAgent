@@ -1404,6 +1404,8 @@ SyntaxError: invalid syntax
             elapsed: Duration::ZERO,
             stdout_dropped_bytes,
             stderr_dropped_bytes,
+            stdout_seam: None,
+            stderr_seam: None,
         }
     }
 

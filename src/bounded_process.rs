@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, OnceLock};
@@ -61,6 +62,15 @@ pub enum BoundedProcessOutcomeKind {
     CommandAbortedByUser,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedProcessSeam {
+    pub line: Range<usize>,
+    pub head_content_end: usize,
+    pub tail_content_start: usize,
+    pub tail_content_end: usize,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug)]
 pub struct BoundedProcessOutput {
     pub kind: BoundedProcessOutcomeKind,
@@ -70,6 +80,8 @@ pub struct BoundedProcessOutput {
     pub elapsed: Duration,
     pub stdout_dropped_bytes: u64,
     pub stderr_dropped_bytes: u64,
+    pub stdout_seam: Option<BoundedProcessSeam>,
+    pub stderr_seam: Option<BoundedProcessSeam>,
 }
 
 impl BoundedProcessOutput {

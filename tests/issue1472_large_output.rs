@@ -9,11 +9,16 @@ use commandagent::bounded_process::{
     run_with_timeout_and_options, spawn_child, terminate_process_group_by_pid, wait_with_timeout,
     wait_with_timeout_and_options,
 };
-use commandagent::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
-use commandagent::tools::bash::{
-    BashOutcomeKind, format_outcome, run_structured_cancel_and_force_with_spill,
+use commandagent::sensitive_data::{
+    REDACTED, SecretCatalog, install_scope, reset_scopes_for_tests,
 };
-use commandagent::tools::output_spill::{FILE_HEAD_BYTES, FILE_LIMIT_BYTES, SpillStore};
+use commandagent::tools::bash::{
+    BashOutcomeKind, format_outcome, run_structured_cancel_and_force,
+    run_structured_cancel_and_force_with_spill,
+};
+use commandagent::tools::output_spill::{
+    FILE_HEAD_BYTES, FILE_LIMIT_BYTES, SpillStore, quote_spill_path,
+};
 use commandagent::tools::spill_history::tool_message;
 
 #[path = "support/hanging_fake.rs"]
@@ -767,6 +772,8 @@ fn success_is_false_when_kind_is_not_exited() {
         elapsed: Duration::ZERO,
         stdout_dropped_bytes: 0,
         stderr_dropped_bytes: 0,
+        stdout_seam: None,
+        stderr_seam: None,
     };
     assert!(exited_success.success());
     let exited_failure = BoundedProcessOutput {
@@ -777,6 +784,8 @@ fn success_is_false_when_kind_is_not_exited() {
         elapsed: Duration::ZERO,
         stdout_dropped_bytes: 0,
         stderr_dropped_bytes: 0,
+        stdout_seam: None,
+        stderr_seam: None,
     };
     assert!(!exited_failure.success());
 
@@ -793,6 +802,8 @@ fn success_is_false_when_kind_is_not_exited() {
             elapsed: Duration::ZERO,
             stdout_dropped_bytes: 0,
             stderr_dropped_bytes: 0,
+            stdout_seam: None,
+            stderr_seam: None,
         };
         assert!(!output.success(), "{kind:?}");
     }
@@ -819,6 +830,77 @@ fn run_bash_with_spill(
         store,
     )
     .unwrap()
+}
+
+fn run_bash_without_spill(command: &str, ws: &Path) -> commandagent::tools::bash::BashOutcome {
+    run_structured_cancel_and_force(
+        command,
+        ws,
+        false,
+        Duration::from_secs(30),
+        || false,
+        || false,
+    )
+    .unwrap()
+}
+
+fn fixed_line_payload(line_count: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(line_count * 64);
+    for index in 0..line_count {
+        let line = format!("{index:06} {}\n", "x".repeat(56));
+        debug_assert_eq!(line.len(), 64);
+        bytes.extend_from_slice(line.as_bytes());
+    }
+    bytes
+}
+
+fn long_secret_1472() -> String {
+    format!("SEC1_1472_{}", "Q".repeat(16_375 - 10))
+}
+
+fn seam_crossing_output(
+    secret: &str,
+    head_tail_gap: usize,
+    before_head_end: usize,
+    line_prefix: &[u8],
+) -> Vec<u8> {
+    let head_len = 4 * 1024 * 1024;
+    let total = 8 * 1024 * 1024 + head_tail_gap;
+    let mut payload = vec![b'a'; total];
+    let secret_start = head_len - before_head_end;
+    let line_start = secret_start - line_prefix.len();
+    payload[line_start..secret_start].copy_from_slice(line_prefix);
+    if line_start > 0 {
+        payload[line_start - 1] = b'\n';
+    }
+    payload[secret_start..secret_start + secret.len()].copy_from_slice(secret.as_bytes());
+    for byte in &mut payload[secret_start + secret.len()..] {
+        *byte = b'b';
+    }
+    payload
+}
+
+fn marker_line(text: &str) -> &str {
+    let start = text.find("[commandagent:").expect("marker line");
+    let end = text[start..]
+        .find('\n')
+        .map(|offset| start + offset)
+        .unwrap_or(text.len());
+    &text[start..end]
+}
+
+fn bash_marker_line(text: &str) -> &str {
+    text.lines()
+        .find(|line| line.starts_with("[commandagent: bash output truncated"))
+        .expect("bash marker line")
+}
+
+fn event_lines(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn spill_file_paths(store: &SpillStore) -> Vec<PathBuf> {
@@ -933,12 +1015,13 @@ fn bash_9mib_output_with_dropped_bytes_uses_dropped_wording_and_stays_savable() 
     let ws = spill_workspace(dir.path());
     let payload = payload_bytes(9 * 1024 * 1024, 14);
     fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
     let store = SpillStore::with_root(
         &dir.path().join("spill"),
         "sess-1472-9m",
         false,
         SystemTime::now(),
-        None,
+        Some(events.clone()),
     );
 
     let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
@@ -947,26 +1030,26 @@ fn bash_9mib_output_with_dropped_bytes_uses_dropped_wording_and_stays_savable() 
     assert!(
         outcome
             .stdout
-            .contains("[commandagent: bash output truncated: omitted "),
-        "{}",
-        outcome.stdout
+            .contains("[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]"),
+        "dropped marker must name only the capture dropped bytes"
+    );
+    assert!(
+        !outcome.stdout.contains("kept first"),
+        "dropped marker must not state kept lengths"
     );
     assert!(
         !outcome.stdout.contains("omitted lines "),
-        "{}",
-        outcome.stdout
+        "dropped marker must not state original line numbers"
     );
     assert!(
         outcome
             .stdout
             .contains("truncated output (first 2 MiB and last 2 MiB of 9437184 bytes) saved to "),
-        "{}",
-        outcome.stdout
+        "guidance must state the capture total"
     );
     assert!(
         !outcome.stdout.contains("full output saved to"),
-        "{}",
-        outcome.stdout
+        "dropped output must not be called full"
     );
 
     let paths = spill_file_paths(&store);
@@ -978,16 +1061,29 @@ fn bash_9mib_output_with_dropped_bytes_uses_dropped_wording_and_stays_savable() 
         .lines()
         .find(|line| line.starts_with("[commandagent: spill file truncated"))
         .expect("file marker");
-    assert!(!file_marker.contains("original lines"), "{file_marker}");
-    assert!(!file_marker.contains("full"), "{file_marker}");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 1048576 bytes]"
+    );
+    assert!(!file_marker.contains("original lines"));
+    assert!(!file_marker.contains("full"));
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["stream"], "stdout");
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(9_437_184));
 
     let formatted = format_outcome(&outcome);
     let message = tool_message(&store, "Bash", Some("call-9mib".to_string()), formatted);
     let history = message.content;
-    assert!(history.len() <= 4_000, "{history}");
-    assert!(history.contains("truncated stdout saved to "), "{history}");
-    assert!(!history.contains("full stdout saved to "), "{history}");
-    assert!(!history.contains(" are omitted above"), "{history}");
+    assert!(history.len() <= 4_000);
+    assert!(history.contains("truncated stdout saved to "));
+    assert!(!history.contains("full stdout saved to "));
+    assert!(!history.contains(" are omitted above"));
 
     let second = payload_bytes(30_000, 15);
     fs::write(ws.join("second.bin"), &second).unwrap();
@@ -1058,4 +1154,846 @@ fn bash_dropped_output_whose_scrubbed_content_fits_file_limit_is_refused_and_nex
     assert_eq!(spill_file_paths(&store).len(), 1);
     assert!(next.stdout.contains("saved to "), "{}", next.stdout);
     assert!(!next.stdout.contains("not saved"), "{}", next.stdout);
+}
+
+#[test]
+fn bash_multiline_1_5mib_keeps_line_marker_and_full_saved_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = fixed_line_payload(24_576);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-1m5-lines",
+        false,
+        SystemTime::now(),
+        None,
+    );
+
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker = format!(
+        "[commandagent: bash output truncated: omitted lines 126-24326 (24201 lines, 1548864 bytes) of 24576; kept first 8000 and last 16000 bytes]; full output saved to {quoted}; read the omitted lines with sed -n '126,325p' {quoted} or grep -n PATTERN {quoted} (at most 200 lines per call)"
+    );
+    assert_eq!(bash_marker_line(&outcome.stdout), expected_marker);
+    assert_eq!(fs::read(&paths[0]).unwrap(), payload);
+}
+
+#[test]
+fn bash_multiline_5mib_saved_file_and_history_match_fixed_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = fixed_line_payload(81_920);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-5m-lines",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker = format!(
+        "[commandagent: bash output truncated: omitted lines 126-81670 (81545 lines, 5218880 bytes) of 81920; kept first 8000 and last 16000 bytes]; truncated output (first 2 MiB and last 2 MiB of 5242880 bytes) saved to {quoted}; original lines 1-32768 keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+    );
+    assert_eq!(marker_line(&outcome.stdout), expected_marker);
+
+    let saved = fs::read(&paths[0]).unwrap();
+    let tail_len = FILE_LIMIT_BYTES - FILE_HEAD_BYTES;
+    let saved_text = String::from_utf8_lossy(&saved);
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: original lines 32769-49152 (1048576 bytes) not saved]"
+    );
+    let marker_start = saved_text.find(file_marker).expect("marker start");
+    let marker_end = marker_start + file_marker.len();
+    assert_eq!(&saved[..marker_start], &payload[..FILE_HEAD_BYTES]);
+    assert_eq!(
+        &saved[marker_end + 1..],
+        &payload[payload.len() - tail_len..]
+    );
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-5mib-lines".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    assert!(history.len() <= 4_000);
+    assert!(history.contains("truncated stdout saved to "));
+    assert!(!history.contains("full stdout saved to "));
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(5_242_880));
+    assert_eq!(spilled[0]["lines"].as_u64(), Some(81_920));
+    assert_eq!(spilled[0]["file_truncated"], true);
+}
+
+#[test]
+fn bash_multiline_9mib_dropped_output_keeps_saved_head_and_dropped_wording() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = fixed_line_payload(147_456);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-9m-lines",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker = format!(
+        "[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]; truncated output (first 2 MiB and last 2 MiB of 9437184 bytes) saved to {quoted}; original lines 1-32768 keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+    );
+    assert_eq!(marker_line(&outcome.stdout), expected_marker);
+
+    let saved = fs::read(&paths[0]).unwrap();
+    assert!(saved.starts_with(&payload[..FILE_HEAD_BYTES]));
+    let saved_text = String::from_utf8_lossy(&saved);
+    assert!(
+        !saved_text.contains("\n070000 "),
+        "dropped middle bytes must not appear in the saved file"
+    );
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 1048576 bytes]"
+    );
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-9mib-lines".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    assert!(history.len() <= 4_000);
+    assert!(history.contains("truncated stdout saved to "));
+    assert!(!history.contains("full stdout saved to "));
+    assert!(!history.contains(" are omitted above"));
+    assert!(history.contains("original lines 1-32768 keep their numbers"));
+    assert!(history.contains("sed -n '1,200p'"));
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(9_437_184));
+}
+
+#[test]
+fn bash_stderr_only_dropped_output_keeps_stdout_normal() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = payload_bytes(9 * 1024 * 1024, 17);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-stderr-drop",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = run_bash_with_spill("printf 'stdout-ok\\n'; cat payload.bin >&2", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert_eq!(outcome.stdout, "stdout-ok\n");
+    assert!(
+        outcome
+            .stderr
+            .contains("[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]")
+    );
+    assert!(
+        outcome
+            .stderr
+            .contains("truncated output (first 2 MiB and last 2 MiB of 9437184 bytes) saved to ")
+    );
+    assert!(!outcome.stderr.contains("full output saved to"));
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].ends_with("001-stderr.log"));
+    let saved_text = fs::read_to_string(&paths[0]).unwrap();
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 1048576 bytes]"
+    );
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["stream"], "stderr");
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(9_437_184));
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-stderr-drop".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    assert!(history.contains("truncated stderr saved to "));
+    assert!(!history.contains("full stderr saved to "));
+}
+
+#[test]
+fn bash_one_dropped_stream_leaves_the_other_stream_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = payload_bytes(9 * 1024 * 1024, 18);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-one-stream",
+        false,
+        SystemTime::now(),
+        None,
+    );
+
+    let outcome = run_bash_with_spill("cat payload.bin; printf 'stderr-ok\\n' >&2", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert_eq!(outcome.stderr, "stderr-ok\n");
+    assert!(
+        outcome
+            .stdout
+            .contains("[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]")
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("truncated output (first 2 MiB and last 2 MiB of 9437184 bytes) saved to ")
+    );
+    assert_eq!(spill_file_paths(&store).len(), 1);
+    assert!(spill_file_paths(&store)[0].ends_with("001-stdout.log"));
+}
+
+#[test]
+fn bash_long_secret_head_shrink_clamps_original_lines_and_hides_seam_fragment() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let secret1 = long_secret_1472();
+    let secret2 = "TAIL61472_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_END".to_string();
+    let split = 20;
+    let mut payload = Vec::new();
+    for index in 0..256 {
+        let line = format!("L{index:06} {secret1}\n");
+        assert_eq!(line.len(), 16_384);
+        payload.extend_from_slice(line.as_bytes());
+    }
+    let mut middle = vec![b'm'; 4_096];
+    middle[4_096 - split..].copy_from_slice(&secret2.as_bytes()[..split]);
+    payload.extend_from_slice(&middle);
+    let mut tail = Vec::with_capacity(4 * 1024 * 1024);
+    tail.extend_from_slice(&secret2.as_bytes()[split..]);
+    tail.push(b'\n');
+    let mut index = 0usize;
+    while tail.len() + 64 <= 4 * 1024 * 1024 {
+        let line = format!("T{index:06} {}\n", "p".repeat(55));
+        assert_eq!(line.len(), 64);
+        tail.extend_from_slice(line.as_bytes());
+        index += 1;
+    }
+    tail.resize(4 * 1024 * 1024, b't');
+    payload.extend_from_slice(&tail);
+    assert_eq!(payload.len(), 8_392_704);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-long-secret",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_ONE", &secret1)
+            .unwrap();
+        catalog
+            .register_credential("SYNTHETIC_TWO", &secret2)
+            .unwrap();
+        assert_eq!(catalog.len(), 2);
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_with_spill("cat payload.bin", &ws, &store)
+    };
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker = format!(
+        "[commandagent: bash output truncated: the middle was omitted; capture dropped 4096 bytes]; truncated output (first 2 MiB and last 2 MiB of 8392704 bytes) saved to {quoted}; original lines 1-256 keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+    );
+    assert_eq!(bash_marker_line(&outcome.stdout), expected_marker);
+
+    let saved = fs::read(&paths[0]).unwrap();
+    let saved_text = String::from_utf8_lossy(&saved);
+    let tail_fragment = &secret2[split..];
+    assert!(
+        !outcome.stdout.contains(tail_fragment),
+        "tail seam fragment must not appear in tool output"
+    );
+    assert!(
+        !outcome.stderr.contains(tail_fragment),
+        "tail seam fragment must not appear in stderr"
+    );
+    assert!(
+        !outcome.summary.contains(tail_fragment),
+        "tail seam fragment must not appear in summary"
+    );
+    assert!(
+        !saved_text.contains(tail_fragment),
+        "tail seam fragment must not appear in saved file"
+    );
+    assert!(
+        !outcome.stdout.contains(&secret1) && !saved_text.contains(&secret1),
+        "registered head secret must be redacted"
+    );
+    for (index, line) in saved_text.lines().take(256).enumerate() {
+        let expected = format!("L{index:06} {REDACTED}");
+        assert_eq!(line, expected, "saved line {} mismatch", index + 1);
+    }
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 4096 bytes]"
+    );
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-long-secret".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    assert!(history.contains("truncated stdout saved to "));
+    assert!(!history.contains("full stdout saved to "));
+    assert!(!history.contains(" are omitted above"));
+    assert!(history.contains("original lines 1-256 keep their numbers"));
+    assert!(history.contains("sed -n '1,200p'"));
+    assert!(!history.contains(tail_fragment));
+    assert!(!history.contains(&secret1));
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(8_392_704));
+}
+
+#[test]
+fn bash_tail_side_shrink_places_seam_in_saved_tail_without_wrong_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let secret = long_secret_1472();
+    let mut payload = fixed_line_payload(65_536);
+    payload.extend_from_slice(&vec![b'm'; 4_096]);
+    let mut tail = Vec::with_capacity(4 * 1024 * 1024);
+    for index in 0..256 {
+        let line = format!("T{index:06} {secret}\n");
+        assert_eq!(line.len(), 16_384);
+        tail.extend_from_slice(line.as_bytes());
+    }
+    payload.extend_from_slice(&tail);
+    assert_eq!(payload.len(), 8_392_704);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-tail-shrink",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_TAIL", &secret)
+            .unwrap();
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_with_spill("cat payload.bin", &ws, &store)
+    };
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker = format!(
+        "[commandagent: bash output truncated: the middle was omitted; capture dropped 4096 bytes]; truncated output (first 2 MiB and last 2 MiB of 8392704 bytes) saved to {quoted}; original lines 1-32768 keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+    );
+    assert_eq!(marker_line(&outcome.stdout), expected_marker);
+
+    let saved = fs::read(&paths[0]).unwrap();
+    assert!(saved.starts_with(&payload[..FILE_HEAD_BYTES]));
+    let saved_text = String::from_utf8_lossy(&saved);
+    assert!(
+        saved_text.contains(
+            "[commandagent: 4096 bytes dropped here; only the first 4194304 and last 4194304 bytes of the output are kept]"
+        ),
+        "tail-side shrink keeps the seam inside the saved file"
+    );
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 4096 bytes]"
+    );
+    assert!(!saved_text.contains(&secret));
+    assert!(!outcome.stdout.contains(&secret));
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-tail-shrink".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    assert!(history.contains("truncated stdout saved to "));
+    assert!(!history.contains("full stdout saved to "));
+    assert!(!history.contains(" are omitted above"));
+    assert!(history.contains("original lines 1-32768 keep their numbers"));
+    assert!(history.contains("sed -n '1,200p'"));
+    assert!(!history.contains(&secret));
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(8_392_704));
+}
+
+#[test]
+fn bash_seam_crossing_secret_is_absent_from_saved_result_history_and_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let secret = "SEAMFOUR_1472_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_END";
+    assert!(secret.len() > 36);
+    let payload = seam_crossing_output(secret, 16, 20, b"error ");
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-four-places",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_SEAM", secret)
+            .unwrap();
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_with_spill("cat payload.bin; exit 1", &ws, &store)
+    };
+    assert_eq!(outcome.kind, BashOutcomeKind::CommandFailed);
+    assert!(outcome.summary.contains("error"));
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let saved = fs::read(&paths[0]).unwrap();
+    let saved_text = String::from_utf8_lossy(&saved);
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-four-places".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    let head_fragment = &secret[..20];
+    let tail_fragment = &secret[36..];
+    for (label, text) in [
+        ("tool stdout", outcome.stdout.as_str()),
+        ("tool stderr", outcome.stderr.as_str()),
+        ("summary", outcome.summary.as_str()),
+        ("saved file", saved_text.as_ref()),
+        ("history", history.as_str()),
+    ] {
+        assert!(
+            !text.contains(head_fragment),
+            "head seam fragment must not appear in {label}"
+        );
+        assert!(
+            !text.contains(tail_fragment),
+            "tail seam fragment must not appear in {label}"
+        );
+        assert!(
+            !text.contains(secret),
+            "whole secret must not appear in {label}"
+        );
+    }
+    assert!(outcome.stdout.contains(
+        "[commandagent: bash output truncated: the middle was omitted; capture dropped 16 bytes]"
+    ));
+    assert!(outcome.stdout.contains("of 8388624 bytes"));
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 16 bytes]"
+    );
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(8_388_624));
+}
+
+#[test]
+fn bash_secret_match_does_not_change_marker_guidance_or_event_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let secret = "COMPARE_1472_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_END";
+    assert!(secret.len() > 36);
+    let payload = seam_crossing_output(secret, 16, 20, b"");
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events_a = dir.path().join("events-a.jsonl");
+    let events_b = dir.path().join("events-b.jsonl");
+    let store_a = SpillStore::with_root(
+        &dir.path().join("spill-a"),
+        "sess-1472-cmp-a",
+        false,
+        SystemTime::now(),
+        Some(events_a.clone()),
+    );
+    let store_b = SpillStore::with_root(
+        &dir.path().join("spill-b"),
+        "sess-1472-cmp-b",
+        false,
+        SystemTime::now(),
+        Some(events_b.clone()),
+    );
+
+    let without_match = run_bash_with_spill("cat payload.bin", &ws, &store_a);
+    let with_match = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_CMP", secret)
+            .unwrap();
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_with_spill("cat payload.bin", &ws, &store_b)
+    };
+
+    let base = |outcome: &commandagent::tools::bash::BashOutcome| {
+        let marker = marker_line(&outcome.stdout);
+        let end = marker.find(']').expect("marker end");
+        marker[..=end].to_string()
+    };
+    assert_eq!(base(&without_match), base(&with_match));
+    let total_phrase = "(first 2 MiB and last 2 MiB of 8388624 bytes)";
+    assert!(marker_line(&without_match.stdout).contains(total_phrase));
+    assert!(marker_line(&with_match.stdout).contains(total_phrase));
+
+    let saved_marker = |store: &SpillStore| {
+        let paths = spill_file_paths(store);
+        let text = fs::read_to_string(&paths[0]).unwrap();
+        text.lines()
+            .find(|line| line.starts_with("[commandagent: spill file truncated"))
+            .expect("file marker")
+            .to_string()
+    };
+    assert_eq!(saved_marker(&store_a), saved_marker(&store_b));
+    assert_eq!(
+        saved_marker(&store_a),
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 16 bytes]"
+    );
+
+    for events_path in [events_a, events_b] {
+        let events = event_lines(&events_path);
+        let spilled: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "bash_output_spilled")
+            .collect();
+        assert_eq!(spilled.len(), 1);
+        assert_eq!(spilled[0]["bytes"].as_u64(), Some(8_388_624));
+    }
+}
+
+#[test]
+fn bash_fake_seam_line_makes_head_line_cap_zero_without_wrong_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let total = 9 * 1024 * 1024;
+    let dropped = total - 8 * 1024 * 1024;
+    let fake = format!(
+        "[commandagent: {dropped} bytes dropped here; only the first 4194304 and last 4194304 bytes of the output are kept]"
+    );
+    let mut payload = Vec::with_capacity(total);
+    payload.extend_from_slice(fake.as_bytes());
+    payload.push(b'\n');
+    payload.resize(total, b'z');
+    let tail_fake = total - fake.len() - 1;
+    payload[tail_fake] = b'\n';
+    payload[tail_fake + 1..].copy_from_slice(fake.as_bytes());
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-fake-line",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker = format!(
+        "[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]; truncated output (first 2 MiB and last 2 MiB of 9437184 bytes) saved to {quoted}; the gap is marked in the file; use grep -n PATTERN {quoted}"
+    );
+    assert_eq!(bash_marker_line(&outcome.stdout), expected_marker);
+    assert!(!outcome.stdout.contains("original lines"));
+    assert!(!outcome.stdout.contains("1-0"));
+
+    let saved_text = fs::read_to_string(&paths[0]).unwrap();
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert_eq!(
+        file_marker,
+        "[commandagent: spill file truncated: the middle was omitted; capture dropped 1048576 bytes]"
+    );
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-fake-line".to_string()),
+        formatted,
+    );
+    let history = message.content;
+    assert!(!history.contains("original lines"));
+    assert!(!history.contains("sed -n"));
+    assert!(!history.contains("1-0"));
+    assert!(history.contains("grep -n PATTERN"));
+
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(9_437_184));
+}
+
+#[test]
+fn bash_no_drop_line_form_matches_fixed_text_with_and_without_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = fixed_line_payload(400);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let marker = "[commandagent: bash output truncated: omitted lines 126-150 (25 lines, 1600 bytes) of 400; kept first 8000 and last 16000 bytes]";
+
+    let outcome_no_spill = run_bash_without_spill("cat payload.bin", &ws);
+    assert_eq!(outcome_no_spill.kind, BashOutcomeKind::Success);
+    let mut expected_no_spill = Vec::new();
+    expected_no_spill.extend_from_slice(&payload[..8_000]);
+    expected_no_spill.extend_from_slice(marker.as_bytes());
+    expected_no_spill.push(b'\n');
+    expected_no_spill.extend_from_slice(&payload[payload.len() - 16_000..]);
+    assert!(
+        outcome_no_spill.stdout.as_bytes() == expected_no_spill.as_slice(),
+        "line-form output without spill must keep the fixed text"
+    );
+
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-line-form",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker_line = format!(
+        "{marker}; full output saved to {quoted}; read the omitted lines with sed -n '126,150p' {quoted} or grep -n PATTERN {quoted} (at most 200 lines per call)"
+    );
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&payload[..8_000]);
+    expected.extend_from_slice(expected_marker_line.as_bytes());
+    expected.push(b'\n');
+    expected.extend_from_slice(&payload[payload.len() - 16_000..]);
+    assert!(
+        outcome.stdout.as_bytes() == expected.as_slice(),
+        "line-form output with spill must keep the fixed text"
+    );
+    assert_eq!(fs::read(&paths[0]).unwrap(), payload);
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(25_600));
+    assert_eq!(spilled[0]["lines"].as_u64(), Some(400));
+    assert_eq!(spilled[0]["file_truncated"], false);
+}
+
+#[test]
+fn bash_no_drop_byte_form_matches_fixed_text_with_and_without_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = vec![b'x'; 30_000];
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let marker = "[commandagent: bash output truncated: omitted bytes 8001-14000 (6000 bytes) on line 1 of 1; kept first 8000 and last 16000 bytes]";
+
+    let outcome_no_spill = run_bash_without_spill("cat payload.bin", &ws);
+    assert_eq!(outcome_no_spill.kind, BashOutcomeKind::Success);
+    let mut expected_no_spill = b"x".repeat(8_000);
+    expected_no_spill.push(b'\n');
+    expected_no_spill.extend_from_slice(marker.as_bytes());
+    expected_no_spill.push(b'\n');
+    expected_no_spill.extend_from_slice(&b"x".repeat(16_000));
+    assert!(
+        outcome_no_spill.stdout.as_bytes() == expected_no_spill.as_slice(),
+        "byte-form output without spill must keep the fixed text"
+    );
+
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-byte-form",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let quoted = quote_spill_path(&paths[0].to_string_lossy());
+    let expected_marker_line = format!(
+        "{marker}; full output saved to {quoted}; read the omitted bytes with tail -c +8001 {quoted} | head -c 6000 or grep -n -o PATTERN {quoted}"
+    );
+    let mut expected = b"x".repeat(8_000);
+    expected.push(b'\n');
+    expected.extend_from_slice(expected_marker_line.as_bytes());
+    expected.push(b'\n');
+    expected.extend_from_slice(&b"x".repeat(16_000));
+    assert!(
+        outcome.stdout.as_bytes() == expected.as_slice(),
+        "byte-form output with spill must keep the fixed text"
+    );
+    assert_eq!(fs::read(&paths[0]).unwrap(), payload);
+    let events = event_lines(&events);
+    let spilled: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"] == "bash_output_spilled")
+        .collect();
+    assert_eq!(spilled.len(), 1);
+    assert_eq!(spilled[0]["bytes"].as_u64(), Some(30_000));
+    assert_eq!(spilled[0]["file_truncated"], false);
+}
+
+#[test]
+fn bash_small_output_with_and_without_spill_is_byte_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = fixed_line_payload(375);
+    assert_eq!(payload.len(), 24_000);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+
+    let outcome_no_spill = run_bash_without_spill("cat payload.bin", &ws);
+    assert_eq!(outcome_no_spill.kind, BashOutcomeKind::Success);
+    assert!(
+        outcome_no_spill.stdout.as_bytes() == payload.as_slice(),
+        "at-limit output without spill must stay identical"
+    );
+
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-small",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert!(
+        outcome.stdout.as_bytes() == payload.as_slice(),
+        "at-limit output with spill must stay identical"
+    );
+    assert!(spill_file_paths(&store).is_empty());
+    assert!(
+        !events.exists() || event_lines(&events).is_empty(),
+        "small output must not emit spill events"
+    );
 }

@@ -461,6 +461,8 @@ mod tests {
             elapsed: Duration::ZERO,
             stdout_dropped_bytes,
             stderr_dropped_bytes: 0,
+            stdout_seam: None,
+            stderr_seam: None,
         }
     }
 

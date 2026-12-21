@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
-use super::{BoundedProcessOutcomeKind, BoundedProcessOutput};
+use super::{BoundedProcessOutcomeKind, BoundedProcessOutput, BoundedProcessSeam};
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(unix)]
@@ -75,25 +75,30 @@ impl StreamBuffer {
         }
     }
 
-    fn finish(self) -> (Vec<u8>, u64) {
+    fn finish(self) -> (Vec<u8>, u64, Option<BoundedProcessSeam>) {
         if self.total <= self.limit as u64 {
             let mut out = Vec::with_capacity(self.head.len() + self.tail.len());
             out.extend_from_slice(&self.head);
             out.extend(self.tail);
-            return (out, 0);
+            return (out, 0, None);
         }
         let dropped = self.total - self.limit as u64;
         let mut out = Vec::with_capacity(self.limit + 256);
         out.extend_from_slice(&self.head);
+        let head_content_end = out.len();
         if !out.is_empty() && !out.ends_with(b"\n") {
             out.push(b'\n');
         }
-        let seam = format!(
+        let seam_line = format!(
             "[commandagent: {dropped} bytes dropped here; only the first {} and last {} bytes of the output are kept]",
             self.head_limit, self.tail_limit
         );
-        out.extend_from_slice(seam.as_bytes());
+        let seam_start = out.len();
+        out.extend_from_slice(seam_line.as_bytes());
+        let seam_end = out.len();
         out.push(b'\n');
+        let tail_content_start = out.len();
+        let tail_content_end = tail_content_start + self.tail.len();
         out.extend(self.tail);
         if !out.is_empty() && !out.ends_with(b"\n") {
             out.push(b'\n');
@@ -103,7 +108,14 @@ impl StreamBuffer {
             self.limit, self.total
         );
         out.extend_from_slice(final_line.as_bytes());
-        (out, dropped)
+        let seam = BoundedProcessSeam {
+            line: seam_start..seam_end,
+            head_content_end,
+            tail_content_start,
+            tail_content_end,
+            total_bytes: self.total,
+        };
+        (out, dropped, Some(seam))
     }
 }
 
@@ -319,9 +331,9 @@ impl Capture {
         elapsed: Duration,
     ) -> BoundedProcessOutput {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (stdout, stdout_dropped) =
+        let (stdout, stdout_dropped, stdout_seam) =
             std::mem::replace(&mut state.stdout, StreamBuffer::new(0)).finish();
-        let (stderr, stderr_dropped) =
+        let (stderr, stderr_dropped, stderr_seam) =
             std::mem::replace(&mut state.stderr, StreamBuffer::new(0)).finish();
         BoundedProcessOutput {
             kind,
@@ -331,6 +343,8 @@ impl Capture {
             elapsed,
             stdout_dropped_bytes: stdout_dropped,
             stderr_dropped_bytes: stderr_dropped,
+            stdout_seam,
+            stderr_seam,
         }
     }
 }

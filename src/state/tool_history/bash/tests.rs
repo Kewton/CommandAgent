@@ -752,6 +752,8 @@ fn saved_file(
         saved_head_lines,
         spill_index: 1,
         dropped_bytes: 0,
+        captured_total_bytes: original_bytes as u64,
+        original_head_lines: Some(saved_head_lines),
     })
 }
 
@@ -771,6 +773,26 @@ fn saved_file_with_dropped(
         saved_head_lines,
         spill_index: 1,
         dropped_bytes,
+        captured_total_bytes: original_bytes as u64,
+        original_head_lines: Some(saved_head_lines),
+    })
+}
+
+fn saved_file_with_dropped_head_lines(
+    path: &str,
+    head_lines: Option<usize>,
+    dropped_bytes: u64,
+) -> SpillSave {
+    SpillSave::Saved(crate::tools::output_spill::SavedSpill {
+        path: std::path::PathBuf::from(path),
+        file_truncated: true,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        saved_head_lines: 400,
+        spill_index: 1,
+        dropped_bytes,
+        captured_total_bytes: 9_437_184,
+        original_head_lines: head_lines,
     })
 }
 
@@ -1239,6 +1261,67 @@ fn issue1472_dropped_line_guidance_avoids_full_and_original_line_numbers() {
         guidance.contains("original lines 1-312 keep their numbers"),
         "{guidance}"
     );
+}
+
+#[test]
+fn issue1472_dropped_guidance_clamps_sed_range_to_safe_head_lines() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 1001, 1150);
+    let marker = "[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        byte_basis: false,
+        save: saved_file_with_dropped_head_lines(STRUCT_STDOUT, Some(5), 1_048_576),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped guidance");
+    assert!(guidance.contains("sed -n '1,5p'"), "{guidance}");
+    assert!(!guidance.contains("sed -n '1,200p'"), "{guidance}");
+    assert!(
+        guidance.contains("original lines 1-5 keep their numbers"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_guidance_without_safe_head_lines_uses_grep_only() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 1001, 1150);
+    let marker = "[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        byte_basis: false,
+        save: saved_file_with_dropped_head_lines(STRUCT_STDOUT, None, 1_048_576),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped guidance");
+    assert!(!guidance.contains("sed -n"), "{guidance}");
+    assert!(guidance.contains("grep -n PATTERN"), "{guidance}");
+    assert!(!guidance.contains("original lines"), "{guidance}");
 }
 
 #[test]

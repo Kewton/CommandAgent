@@ -50,18 +50,15 @@ fn line_saved(input: &LineGuidance<'_>, saved: &crate::tools::output_spill::Save
             );
         }
         let quoted = quoted_path(&saved.path.to_string_lossy());
-        let read = if saved.file_truncated {
-            format!(
-                "sed -n '1,{}p' {quoted} or grep -n PATTERN {quoted}",
-                200.min(head_lines.max(1))
-            )
-        } else {
-            format!("sed -n '1,200p' {quoted} or grep -n PATTERN {quoted}")
-        };
-        let note = if saved.file_truncated {
-            format!("; original lines 1-{head_lines} keep their numbers")
-        } else {
-            String::new()
+        let (read, note) = match saved.original_head_lines {
+            Some(lines) if lines > 0 => (
+                format!(
+                    "sed -n '1,{}p' {quoted} or grep -n PATTERN {quoted}",
+                    200.min(lines)
+                ),
+                format!("; original lines 1-{lines} keep their numbers"),
+            ),
+            _ => (format!("grep -n PATTERN {quoted}"), String::new()),
         };
         return format!(
             "[commandagent: truncated {stream} saved to {quoted}; part of it is omitted above; read it with {read}{note}; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
@@ -161,10 +158,9 @@ fn byte_saved(input: &ByteGuidance<'_>, saved: &crate::tools::output_spill::Save
             );
         }
         let quoted = quoted_path(&saved.path.to_string_lossy());
-        let note = if saved.file_truncated {
-            format!("; original lines 1-{head_lines} keep their numbers")
-        } else {
-            String::new()
+        let note = match saved.original_head_lines {
+            Some(lines) if lines > 0 => format!("; original lines 1-{lines} keep their numbers"),
+            _ => String::new(),
         };
         return format!(
             "[commandagent: truncated {stream_name} saved to {quoted}; part of it is omitted above; read it with tail -c +1 {quoted} | head -c 3000 or grep -n -o PATTERN {quoted}{note}; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
