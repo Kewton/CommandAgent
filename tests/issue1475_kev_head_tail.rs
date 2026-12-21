@@ -136,6 +136,11 @@ fn kev_enabled_secrets_redacted_before_head_tail_cut() {
 }
 
 #[test]
+fn kev_enabled_secrets_cross_original_cuts_before_redaction() {
+    assert_scenario_ok("secrets_original_cuts");
+}
+
+#[test]
 fn kev_disabled_and_read_limit_behaviour_is_unchanged() {
     assert_scenario_ok("disabled_baseline");
     assert_scenario_ok("read_limit");
@@ -155,6 +160,7 @@ fn child_scenario() {
         "stream_truncation" => scenario_stream_truncation(),
         "blob_sed" => scenario_blob_sed(),
         "secrets_cuts" => scenario_secrets_cuts(),
+        "secrets_original_cuts" => scenario_secrets_original_cuts(),
         "disabled_baseline" => scenario_disabled_baseline(),
         "read_limit" => scenario_read_limit(),
         "dropped_stream" => scenario_dropped_stream(),
@@ -513,6 +519,42 @@ fn mock_kev_response(path: &str, body: &str) -> String {
     .to_string()
 }
 
+fn run_kev_context_gate(
+    ws: &Path,
+    store: &SpillStore,
+    blob_root: PathBuf,
+    session_id: &str,
+    command: &str,
+    formatted: String,
+    bash_failed: bool,
+) -> String {
+    let mock = MockKev::spawn();
+    let cfg = KevConfig {
+        enabled: true,
+        base_url: mock.base_url.clone(),
+        session_id: session_id.to_string(),
+        budget_tokens: 1200,
+        bypass_tokens: 200,
+        timeout_ms: 2_000,
+        blob_root,
+    };
+    let mut gate = KevGate::with_config(cfg, "Fix bug", ws);
+    assert!(
+        gate.is_enabled(),
+        "Kev gate must be enabled with mock server"
+    );
+    gate.set_spill_handle(store.handle());
+    gate.after_tool_result(
+        "Bash",
+        &json!({"command": command}),
+        formatted,
+        bash_failed,
+        None,
+        ws,
+        None,
+    )
+}
+
 fn scenario_blob_sed() {
     set_cli_kev_enabled(true);
     let temp = tempfile::tempdir().unwrap();
@@ -553,30 +595,14 @@ fn scenario_blob_sed() {
         );
     }
     let formatted = format_outcome(&outcome);
-    let mock = MockKev::spawn();
-    let cfg = KevConfig {
-        enabled: true,
-        base_url: mock.base_url.clone(),
-        session_id: "sess-1475-blob".to_string(),
-        budget_tokens: 1200,
-        bypass_tokens: 200,
-        timeout_ms: 500,
-        blob_root: temp.path().join("blobs"),
-    };
-    let mut gate = KevGate::with_config(cfg, "Fix failing test", &ws);
-    assert!(
-        gate.is_enabled(),
-        "Kev gate must be enabled with mock server"
-    );
-    gate.set_spill_handle(store.handle());
-    let compressed = gate.after_tool_result(
-        "Bash",
-        &json!({"command": "cat payload.txt"}),
+    let compressed = run_kev_context_gate(
+        &ws,
+        &store,
+        temp.path().join("blobs"),
+        "sess-1475-blob",
+        "cat payload.txt",
         formatted.clone(),
         true,
-        None,
-        &ws,
-        None,
     );
 
     let pointers = parse_omitted_pointers(&compressed);
@@ -727,27 +753,14 @@ fn scenario_secrets_cuts() {
         None,
     );
     let formatted = format_outcome(&outcome);
-    let mock = MockKev::spawn();
-    let cfg = KevConfig {
-        enabled: true,
-        base_url: mock.base_url.clone(),
-        session_id: "sess-1475-secrets".to_string(),
-        budget_tokens: 1200,
-        bypass_tokens: 200,
-        timeout_ms: 500,
-        blob_root: temp.path().join("blobs"),
-    };
-    let mut gate = KevGate::with_config(cfg, "Fix bug", &ws);
-    assert!(gate.is_enabled());
-    gate.set_spill_handle(store.handle());
-    let compressed = gate.after_tool_result(
-        "Bash",
-        &json!({"command": "cat payload.txt"}),
+    let compressed = run_kev_context_gate(
+        &ws,
+        &store,
+        temp.path().join("blobs"),
+        "sess-1475-secrets",
+        "cat payload.txt",
         formatted,
         false,
-        None,
-        &ws,
-        None,
     );
     assert!(!compressed.contains(secret));
     assert!(!compressed.contains("ISSUE1475_SECRET_VALUE"));
@@ -757,6 +770,123 @@ fn scenario_secrets_cuts() {
     let saved = fs::read_to_string(&blob_path).expect("read blob");
     assert!(!saved.contains(secret));
     assert!(!saved.contains("ISSUE1475_SECRET_VALUE"));
+    assert!(saved.contains(&marker));
+}
+
+fn scenario_secrets_original_cuts() {
+    set_cli_kev_enabled(true);
+    reset_scopes_for_tests();
+    let _reset = ScopeReset;
+    let temp = tempfile::tempdir().unwrap();
+    let ws = workspace_in(&temp);
+    let secret = "ISSUE1475_ORIGINAL_CUT_SECRET_0123456789_ABCDEFGH";
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("ISSUE1475_ORIGINAL_CUT_API_KEY", secret)
+        .expect("register original-cut secret");
+    let marker = catalog.marker().to_string();
+    install_scope(catalog, Some(&ws), None);
+
+    let total = 160_000usize;
+    let secret_len = secret.len();
+    let original_head_cut = KEV_HEAD;
+    let original_tail_cut = total - (KEV_LIMIT - KEV_HEAD);
+    let secret_start_head = original_head_cut - 12;
+    let secret_start_tail = original_tail_cut - 12;
+    assert!(secret_len > 13, "{secret_len}");
+    assert!(
+        secret_start_head < original_head_cut && original_head_cut < secret_start_head + secret_len,
+        "the first secret must straddle the original head cut"
+    );
+    assert!(
+        secret_start_tail < original_tail_cut && original_tail_cut < secret_start_tail + secret_len,
+        "the second secret must straddle the original tail cut"
+    );
+
+    let mut bytes = vec![b'a'; total];
+    let mut pos = 45_000usize;
+    while pos < total {
+        let near_cut = (pos >= original_head_cut - 1_000 && pos <= original_head_cut + 1_000)
+            || (pos >= original_tail_cut - 1_000 && pos <= original_tail_cut + 1_000);
+        let inside_secret = [secret_start_head, secret_start_tail]
+            .iter()
+            .any(|start| (*start..*start + secret_len).contains(&pos));
+        if !near_cut && !inside_secret {
+            bytes[pos] = b'\n';
+        }
+        pos += 500;
+    }
+    bytes[secret_start_head..secret_start_head + secret_len].copy_from_slice(secret.as_bytes());
+    bytes[secret_start_tail..secret_start_tail + secret_len].copy_from_slice(secret.as_bytes());
+    let original = String::from_utf8(bytes).expect("ASCII original payload");
+    assert_eq!(original.len(), total);
+    assert_eq!(original.matches(secret).count(), 2);
+    assert!(!original[..original_head_cut].contains('\n'));
+    assert!(!original[original_head_cut - 1_000..original_head_cut + 1_000].contains('\n'));
+    assert!(!original[original_tail_cut - 1_000..original_tail_cut + 1_000].contains('\n'));
+
+    let head_fragment = &secret[..original_head_cut - secret_start_head];
+    let tail_fragment = &secret[original_tail_cut - secret_start_tail..];
+    assert!(!head_fragment.is_empty() && head_fragment.len() < secret_len);
+    assert!(!tail_fragment.is_empty() && tail_fragment.len() < secret_len);
+    assert_ne!(head_fragment, tail_fragment);
+
+    let wrong_order =
+        head_tail_excerpt(&original, KEV_LIMIT, KEV_HEAD, HEADING).replace(secret, &marker);
+    assert!(
+        wrong_order.contains(head_fragment),
+        "cutting before redaction keeps the head-side secret fragment"
+    );
+    assert!(
+        wrong_order.contains(tail_fragment),
+        "cutting before redaction keeps the tail-side secret fragment"
+    );
+
+    fs::write(ws.join("payload.txt"), &original).unwrap();
+    let outcome = run_bash("cat payload.txt", &ws);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    let redacted = original.replace(secret, &marker);
+    assert_eq!(
+        original.len() - redacted.len(),
+        2 * (secret_len - marker.len())
+    );
+    assert_eq!(
+        outcome.stdout,
+        head_tail_excerpt(&redacted, KEV_LIMIT, KEV_HEAD, HEADING)
+    );
+
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-1475-original-cuts",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let formatted = format_outcome(&outcome);
+    let compressed = run_kev_context_gate(
+        &ws,
+        &store,
+        temp.path().join("blobs"),
+        "sess-1475-original-cuts",
+        "cat payload.txt",
+        formatted,
+        false,
+    );
+    let pointers = parse_omitted_pointers(&compressed);
+    assert!(!pointers.is_empty(), "blob guidance missing:\n{compressed}");
+    let blob_path = pointers[0].path.clone();
+    let saved = fs::read_to_string(&blob_path).expect("read blob");
+    for forbidden in [secret, head_fragment, tail_fragment] {
+        assert!(
+            !outcome.stdout.contains(forbidden),
+            "Bash output leaked {forbidden}"
+        );
+        assert!(
+            !compressed.contains(forbidden),
+            "Kev output leaked {forbidden}"
+        );
+        assert!(!saved.contains(forbidden), "Kev blob leaked {forbidden}");
+    }
     assert!(saved.contains(&marker));
 }
 
@@ -885,6 +1015,11 @@ fn scenario_dropped_stream() {
         fs::read(saved_blob).expect("read saved blob").len(),
         formatted.len()
     );
+    let formatted_last_line = formatted
+        .lines()
+        .last()
+        .expect("formatted output has a final line")
+        .to_string();
 
     let cfg = KevConfig {
         enabled: true,
@@ -915,5 +1050,9 @@ fn scenario_dropped_stream() {
         capped.contains("kev fail-open"),
         "{}",
         &capped[..capped.len().min(200)]
+    );
+    assert!(
+        capped.ends_with(&formatted_last_line),
+        "Kev fail-open cap must keep the last stderr line: {formatted_last_line}"
     );
 }
