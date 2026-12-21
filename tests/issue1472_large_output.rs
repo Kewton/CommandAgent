@@ -2180,3 +2180,38 @@ fn bash_stderr_seam_secret_is_absent_from_saved_result_history_and_summary() {
     assert_eq!(spilled[0]["stream"], "stderr");
     assert_eq!(spilled[0]["bytes"].as_u64(), Some(8_388_624));
 }
+
+#[test]
+fn bash_small_output_scrubs_multiline_values_before_line_processing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let outside_value = "MULTI_OUT_ONE_1472 /outside/dir\nMULTI_OUT_TWO_1472 plain";
+    let private_value = "MULTI_PRIV_ONE_1472 .commandagent/private\nMULTI_PRIV_TWO_1472 plain";
+    let payload = format!("start\n{outside_value}\n{private_value}\nend\n");
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let outcome = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_MULTI_OUT", outside_value)
+            .unwrap();
+        catalog
+            .register_credential("SYNTHETIC_MULTI_PRIV", private_value)
+            .unwrap();
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_without_spill("cat payload.bin", &ws)
+    };
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    for line in outside_value.split('\n').chain(private_value.split('\n')) {
+        assert!(
+            !outcome.stdout.contains(line),
+            "multiline value line must not appear in output"
+        );
+    }
+    assert!(!outcome.stdout.contains("/outside/dir"));
+    assert!(!outcome.stdout.contains("outside workspace"));
+    assert!(!outcome.stdout.contains(".commandagent"));
+    assert!(outcome.stdout.contains("<redacted>"));
+    assert!(outcome.stdout.contains("start"));
+    assert!(outcome.stdout.contains("end"));
+}
