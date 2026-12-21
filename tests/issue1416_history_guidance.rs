@@ -615,3 +615,230 @@ fn issue1416_loop_runtime_policy_refuses_mutating_form_for_saved_output() {
     assert!(content.contains("history-out-0001"), "{content}");
     assert!(!content.contains("changed-out"), "{content}");
 }
+
+fn run_with_responder<F>(responder: F) -> (Vec<Value>, Vec<Value>)
+where
+    F: Fn(usize, &Value) -> String + Send + 'static,
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let server = Server::spawn(responder);
+    let config = config_for(root, server.address);
+    let mut client = client_from_config(&config, false).expect("client");
+    let outcome = run_session_with_outcome_with_ui(
+        client.as_mut(),
+        &mut SessionSnapshot::new(),
+        PROMPT,
+        &[],
+        &config,
+        &NOOP_UI,
+    )
+    .expect("loop result");
+    assert_eq!(outcome.stop_reason, RunStopReason::AssistantFinal);
+    let requests = server.finish();
+    let events = std::fs::read_to_string(root.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("event JSON"))
+        .collect();
+    (requests, events)
+}
+
+fn multi_bash_reply(calls: &[(&str, &str)]) -> String {
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .map(|(command, id)| {
+            json!({
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": "Bash",
+                    "arguments": json!({"command": command}).to_string(),
+                },
+            })
+        })
+        .collect();
+    json!({
+        "id": "chatcmpl-1416",
+        "object": "chat.completion",
+        "model": MODEL,
+        "created": 1_790_000_000,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "", "tool_calls": tool_calls},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 20_000, "completion_tokens": 5},
+    })
+    .to_string()
+}
+
+fn read_after_failure(initial: &str, stream: &'static str) -> (Vec<Value>, Vec<Value>) {
+    let initial = initial.to_string();
+    run_with_responder(move |index, request| match index {
+        0 => bash_reply(&initial, "call-fail-0"),
+        1 => {
+            let content = last_tool_content(request).expect("tool result message");
+            let line = guidance_line(&content, stream)
+                .unwrap_or_else(|| panic!("no {stream} guidance in {content}"));
+            bash_reply(&command_from_guidance(line), "call-fail-read")
+        }
+        _ => text_reply("done"),
+    })
+}
+
+fn assert_failure_read(requests: &[Value], stream: &str, prefix: &str, suffix: &str, count: usize) {
+    assert!(requests.len() >= 3, "{requests:?}");
+    let first = last_tool_content(&requests[1]).expect("first failure result");
+    assert!(first.len() <= 4_000, "{} bytes", first.len());
+    let line =
+        guidance_line(&first, stream).unwrap_or_else(|| panic!("no {stream} guidance in {first}"));
+    let (first_omitted, last_omitted, total, _, _) = parse_line_range(line);
+    assert_eq!(total, count, "{line}");
+    let read_back = last_tool_content(&requests[2]).expect("read result");
+    assert!(read_back.len() <= 4_000, "{} bytes", read_back.len());
+    let target = Scenario::line_text(prefix, suffix, first_omitted);
+    assert!(read_back.contains(&target), "{read_back}");
+    assert!(
+        !first.lines().any(|stored| stored == target),
+        "omitted line visible in first message: {first}"
+    );
+    if first_omitted > 1 {
+        assert!(
+            first.contains(&Scenario::line_text(prefix, suffix, first_omitted - 1)),
+            "{first}"
+        );
+    }
+    if last_omitted < total {
+        assert!(
+            first.contains(&Scenario::line_text(prefix, suffix, last_omitted + 1)),
+            "{first}"
+        );
+    }
+}
+
+#[test]
+fn issue1416_loop_failure_guidance_covers_stderr_stdout_and_multiline_summary() {
+    let stderr_command = r#"awk 'BEGIN { for (i = 1; i <= 1500; i++) printf "fail-err-%04d payload-payload\n", i; exit 1 }' >&2"#;
+    let (requests, _) = read_after_failure(stderr_command, "stderr");
+    assert_failure_read(&requests, "stderr", "fail-err-", " payload-payload", 1_500);
+
+    let stdout_command = r#"awk 'BEGIN { for (i = 1; i <= 1500; i++) printf "fail-out-%04d payload-payload\n", i; exit 1 }'"#;
+    let (requests, _) = read_after_failure(stdout_command, "stdout");
+    assert_failure_read(&requests, "stdout", "fail-out-", " payload-payload", 1_500);
+
+    let summary_command = r#"awk 'BEGIN { for (i = 1; i <= 1500; i++) printf "fail-sum-%04d error payload-payload\n", i; exit 1 }'"#;
+    let (requests, _) = read_after_failure(summary_command, "stdout");
+    assert_failure_read(
+        &requests,
+        "stdout",
+        "fail-sum-",
+        " error payload-payload",
+        1_500,
+    );
+    let first = last_tool_content(&requests[1]).expect("failure result");
+    assert!(first.contains("outcome: CommandFailed"), "{first}");
+    assert!(first.contains("summary: fail-sum-0001"), "{first}");
+}
+
+#[test]
+fn issue1416_loop_failure_with_both_streams_reads_both_back() {
+    let initial = r#"awk 'BEGIN { for (i = 1; i <= 1000; i++) printf "fail-both-out-%04d payloadxx\n", i }'; awk 'BEGIN { for (i = 1; i <= 1000; i++) printf "fail-both-err-%04d payloadxx\n", i }' >&2; exit 1"#.to_string();
+    let queued = Arc::new(Mutex::new(Vec::<String>::new()));
+    let queued_in_server = Arc::clone(&queued);
+    let (requests, _) = run_with_responder(move |index, request| match index {
+        0 => bash_reply(&initial, "call-fail-both-0"),
+        1 => {
+            let content = last_tool_content(request).expect("tool result message");
+            let stdout_line = guidance_line(&content, "stdout").expect("stdout failure guidance");
+            let stderr_line = guidance_line(&content, "stderr").expect("stderr failure guidance");
+            let commands = vec![
+                command_from_guidance(stdout_line),
+                command_from_guidance(stderr_line),
+            ];
+            *queued_in_server.lock().expect("queued") = commands.clone();
+            bash_reply(&commands[0], "call-fail-both-stdout")
+        }
+        2 => {
+            let commands = queued_in_server.lock().expect("queued").clone();
+            bash_reply(&commands[1], "call-fail-both-stderr")
+        }
+        _ => text_reply("done"),
+    });
+    assert!(requests.len() >= 4, "{requests:?}");
+    let first = last_tool_content(&requests[1]).expect("first failure result");
+    assert!(first.len() <= 4_000, "{} bytes", first.len());
+    let stdout_line = guidance_line(&first, "stdout").expect("stdout guidance");
+    let stderr_line = guidance_line(&first, "stderr").expect("stderr guidance");
+    let (stdout_first, _, stdout_total, _, _) = parse_line_range(stdout_line);
+    let (stderr_first, _, stderr_total, _, _) = parse_line_range(stderr_line);
+    assert_eq!(stdout_total, 1_000);
+    assert_eq!(stderr_total, 1_000);
+    let stdout_read = last_tool_content(&requests[2]).expect("stdout read result");
+    let stderr_read = last_tool_content(&requests[3]).expect("stderr read result");
+    assert!(
+        stdout_read.contains(&Scenario::line_text(
+            "fail-both-out-",
+            " payloadxx",
+            stdout_first
+        )),
+        "{stdout_read}"
+    );
+    assert!(
+        stderr_read.contains(&Scenario::line_text(
+            "fail-both-err-",
+            " payloadxx",
+            stderr_first
+        )),
+        "{stderr_read}"
+    );
+    assert!(
+        !first.contains(&Scenario::line_text(
+            "fail-both-out-",
+            " payloadxx",
+            stdout_first
+        )),
+        "{first}"
+    );
+    assert!(
+        !first.contains(&Scenario::line_text(
+            "fail-both-err-",
+            " payloadxx",
+            stderr_first
+        )),
+        "{first}"
+    );
+}
+
+#[test]
+fn issue1416_loop_two_bash_calls_in_one_response_keep_their_own_spill_paths() {
+    let first = r#"awk 'BEGIN { for (i = 1; i <= 1500; i++) printf "call-one-%04d payload-payload\n", i }'"#;
+    let second = r#"awk 'BEGIN { for (i = 1; i <= 1500; i++) printf "call-two-%04d payload-payload\n", i }'"#;
+    let (requests, _) = run_with_responder(move |index, _request| match index {
+        0 => multi_bash_reply(&[(first, "call-bash-1"), (second, "call-bash-2")]),
+        _ => text_reply("done"),
+    });
+    assert!(requests.len() >= 2, "{requests:?}");
+    let messages: Vec<String> = requests[1]["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            message["content"]
+                .as_str()
+                .expect("tool content")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("call-one-0001"), "{}", messages[0]);
+    assert!(!messages[0].contains("call-two-0001"), "{}", messages[0]);
+    assert!(messages[1].contains("call-two-0001"), "{}", messages[1]);
+    assert!(!messages[1].contains("call-one-0001"), "{}", messages[1]);
+    let guidance_one = guidance_line(&messages[0], "stdout").expect("first guidance");
+    let guidance_two = guidance_line(&messages[1], "stdout").expect("second guidance");
+    assert!(guidance_one.contains("001-stdout.log"), "{guidance_one}");
+    assert!(guidance_two.contains("002-stdout.log"), "{guidance_two}");
+    assert_ne!(guidance_one, guidance_two);
+}

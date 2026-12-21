@@ -23,6 +23,7 @@ pub mod registry;
 mod repeated_read;
 pub mod sensitive_path;
 pub(crate) mod shell_lexical;
+pub mod spill_history;
 pub(crate) mod symlink_walk_guard;
 pub mod tracked_paths;
 pub mod workspace_policy;

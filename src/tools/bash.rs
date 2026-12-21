@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -6,6 +7,7 @@ use anyhow::{Context, bail};
 
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
 use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind};
+use crate::tools::spill_history::{SpillDelivery, SpillStream};
 
 pub(crate) mod argument_roles;
 mod expansion_abs_path;
@@ -275,6 +277,9 @@ where
     G: Fn() -> bool,
 {
     let started = Instant::now();
+    if let Some(spill) = spill {
+        spill.clear_history_delivery();
+    }
     if let Some(rejection) = super::placeholder_path::rejection(command, root) {
         super::placeholder_path::record_rejection(root, command).map_err(|_| {
             anyhow::anyhow!("bash_path_confinement_error: placeholder path detected; private evidence recording failed; command remains blocked; retry with workspace-relative paths")
@@ -369,7 +374,9 @@ where
         annotate_outside_workspace_output_with_allowed_dirs(&stderr, root, &annotation_dirs);
     let stdout = scrub_bash_stream(stdout, root);
     let stderr = scrub_bash_stream(stderr, root);
-    match output.kind {
+    let (stdout_final, stdout_layout) = finalize_stream(&stdout, spill, StreamKind::Stdout);
+    let (stderr_final, stderr_layout) = finalize_stream(&stderr, spill, StreamKind::Stderr);
+    let outcome = match output.kind {
         BoundedProcessOutcomeKind::Exited => {
             let status = output
                 .status
@@ -379,14 +386,14 @@ where
             } else {
                 BashOutcomeKind::CommandFailed
             };
-            Ok(BashOutcome {
+            BashOutcome {
                 kind,
                 status: Some(status.to_string()),
-                stdout: finalize_stream(&stdout, spill, StreamKind::Stdout),
-                stderr: finalize_stream(&stderr, spill, StreamKind::Stderr),
+                stdout: stdout_final,
+                stderr: stderr_final,
                 elapsed_ms: output.elapsed.as_millis(),
                 summary: build_summary(&command, kind, &stdout, &stderr),
-            })
+            }
         }
         BoundedProcessOutcomeKind::Cancelled | BoundedProcessOutcomeKind::CommandAbortedByUser => {
             let summary = if output.kind == BoundedProcessOutcomeKind::CommandAbortedByUser {
@@ -394,27 +401,36 @@ where
             } else {
                 "command cancelled"
             };
-            Ok(BashOutcome {
+            BashOutcome {
                 kind: BashOutcomeKind::Cancelled,
                 status: None,
-                stdout: finalize_stream(&stdout, spill, StreamKind::Stdout),
-                stderr: finalize_stream(&stderr, spill, StreamKind::Stderr),
+                stdout: stdout_final,
+                stderr: stderr_final,
                 elapsed_ms: output.elapsed.as_millis(),
                 summary: summary.to_string(),
-            })
+            }
         }
-        BoundedProcessOutcomeKind::TimedOut => Ok(BashOutcome {
+        BoundedProcessOutcomeKind::TimedOut => BashOutcome {
             kind: BashOutcomeKind::Timeout,
             status: None,
-            stdout: finalize_stream(&stdout, spill, StreamKind::Stdout),
-            stderr: finalize_stream(&stderr, spill, StreamKind::Stderr),
+            stdout: stdout_final,
+            stderr: stderr_final,
             elapsed_ms: output.elapsed.as_millis(),
             summary: format!(
                 "command_timeout: command timed out after {} ms",
                 timeout.as_millis()
             ),
-        }),
+        },
+    };
+    if let Some(spill) = spill
+        && matches!(
+            outcome.kind,
+            BashOutcomeKind::Success | BashOutcomeKind::CommandFailed | BashOutcomeKind::Timeout
+        )
+    {
+        record_stream_delivery(spill, &outcome, stdout_layout, stderr_layout);
     }
+    Ok(outcome)
 }
 
 pub fn format_outcome(outcome: &BashOutcome) -> String {
@@ -435,15 +451,21 @@ fn format_outcome_without_command(outcome: &BashOutcome) -> String {
     format_outcome_with_summary(outcome, summary)
 }
 
-fn format_outcome_with_summary(outcome: &BashOutcome, summary: &str) -> String {
+fn outcome_metadata(outcome: &BashOutcome, summary: &str) -> String {
     format!(
-        "outcome: {:?}\nstatus: {}\nelapsed_ms: {}\nsummary: {}\nstdout:\n{}\nstderr:\n{}",
+        "outcome: {:?}\nstatus: {}\nelapsed_ms: {}\nsummary: {}\n",
         outcome.kind,
         outcome.status.as_deref().unwrap_or("none"),
         outcome.elapsed_ms,
         summary,
-        outcome.stdout,
-        outcome.stderr
+    )
+}
+
+fn format_outcome_with_summary(outcome: &BashOutcome, summary: &str) -> String {
+    let metadata = outcome_metadata(outcome, summary);
+    format!(
+        "{metadata}stdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
     )
 }
 
@@ -1269,19 +1291,65 @@ fn truncate_stream(value: &str) -> String {
     }
 }
 
-fn finalize_stream(value: &str, spill: Option<&SpillStore>, stream: StreamKind) -> String {
-    match spill {
-        Some(spill) => truncate_stream_with_spill(value, spill, stream),
-        None => truncate_stream(value),
+struct StreamLayout {
+    head_range: Range<usize>,
+    marker_range: Range<usize>,
+    tail_range: Range<usize>,
+    original_bytes: usize,
+    original_lines: usize,
+    byte_basis: bool,
+    tail_starts_line: bool,
+    save: SpillSave,
+}
+
+impl StreamLayout {
+    fn into_spill(
+        self,
+        stream: StreamKind,
+        stream_range: Range<usize>,
+        offset: usize,
+    ) -> SpillStream {
+        SpillStream {
+            stream,
+            stream_range,
+            head_range: offset + self.head_range.start..offset + self.head_range.end,
+            marker_range: offset + self.marker_range.start..offset + self.marker_range.end,
+            tail_range: offset + self.tail_range.start..offset + self.tail_range.end,
+            original_bytes: self.original_bytes,
+            original_lines: self.original_lines,
+            byte_basis: self.byte_basis,
+            save: self.save,
+            tail_starts_line: self.tail_starts_line,
+        }
     }
 }
 
+fn finalize_stream(
+    value: &str,
+    spill: Option<&SpillStore>,
+    stream: StreamKind,
+) -> (String, Option<StreamLayout>) {
+    match spill {
+        Some(spill) => truncate_stream_with_spill_layout(value, spill, stream),
+        None => (truncate_stream(value), None),
+    }
+}
+
+#[cfg(test)]
 fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKind) -> String {
+    truncate_stream_with_spill_layout(value, spill, stream).0
+}
+
+fn truncate_stream_with_spill_layout(
+    value: &str,
+    spill: &SpillStore,
+    stream: StreamKind,
+) -> (String, Option<StreamLayout>) {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        return truncate_kev_delegated_stream(value);
+        return (truncate_kev_delegated_stream(value), None);
     }
     if value.len() <= MAX_STREAM_BYTES {
-        return value.to_string();
+        return (value.to_string(), None);
     }
     let save = spill.save_bash(stream, value);
     let parts = crate::util::head_tail_excerpt_parts(
@@ -1291,7 +1359,7 @@ fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKin
         BASH_STREAM_HEADING,
     );
     let Some(marker_range) = parts.marker.clone() else {
-        return parts.text;
+        return (parts.text, None);
     };
     let guidance = match &save {
         SpillSave::Saved(saved) => {
@@ -1310,17 +1378,82 @@ fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKin
             } else if let Some((first, last)) = parts.omitted_lines {
                 crate::tools::output_spill::saved_guidance(&saved.path, first, last)
             } else {
-                return parts.text;
+                return (parts.text, None);
             }
         }
         SpillSave::Skipped(reason) => crate::tools::output_spill::not_saved_guidance(*reason),
     };
-    let mut out = String::with_capacity(parts.text.len() + guidance.len() + 2);
-    out.push_str(&parts.text[..marker_range.end]);
-    out.push_str("; ");
-    out.push_str(&guidance);
-    out.push_str(&parts.text[marker_range.end..]);
-    out
+    let inserted = format!("; {guidance}");
+    let Some(before) = parts.text.get(..marker_range.end) else {
+        return (parts.text, None);
+    };
+    let Some(after) = parts.text.get(marker_range.end..) else {
+        return (parts.text, None);
+    };
+    let mut out = String::with_capacity(parts.text.len() + inserted.len());
+    out.push_str(before);
+    out.push_str(&inserted);
+    out.push_str(after);
+    let tail_start = marker_range
+        .end
+        .saturating_add(1)
+        .saturating_add(inserted.len());
+    let Some(tail_end) = tail_start.checked_add(parts.tail_len) else {
+        return (out, None);
+    };
+    if tail_end != out.len() || parts.head_len > out.len() {
+        return (out, None);
+    }
+    let original_tail_start = value.len().saturating_sub(parts.tail_len);
+    let tail_starts_line = original_tail_start == 0
+        || value.as_bytes().get(original_tail_start.saturating_sub(1)) == Some(&b'\n');
+    let layout = StreamLayout {
+        head_range: 0..parts.head_len,
+        marker_range: marker_range.start..marker_range.end.saturating_add(inserted.len()),
+        tail_range: tail_start..tail_end,
+        original_bytes: value.len(),
+        original_lines: value.lines().count(),
+        byte_basis: parts.byte_basis,
+        tail_starts_line,
+        save,
+    };
+    (out, Some(layout))
+}
+
+fn record_stream_delivery(
+    spill: &SpillStore,
+    outcome: &BashOutcome,
+    stdout_layout: Option<StreamLayout>,
+    stderr_layout: Option<StreamLayout>,
+) {
+    if stdout_layout.is_none() && stderr_layout.is_none() {
+        return;
+    }
+    let metadata = outcome_metadata(outcome, &outcome.summary);
+    let formatted = format!(
+        "{metadata}stdout:\n{}\nstderr:\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    let stdout_offset = metadata.len() + "stdout:\n".len();
+    let stdout_range = stdout_offset..stdout_offset + outcome.stdout.len();
+    let stderr_offset = stdout_range.end + "\nstderr:\n".len();
+    let stderr_range = stderr_offset..stderr_offset + outcome.stderr.len();
+    let mut streams = Vec::new();
+    if let Some(layout) = stdout_layout {
+        streams.push(layout.into_spill(StreamKind::Stdout, stdout_range.clone(), stdout_offset));
+    }
+    if let Some(layout) = stderr_layout {
+        streams.push(layout.into_spill(StreamKind::Stderr, stderr_range.clone(), stderr_offset));
+    }
+    if streams.is_empty() {
+        return;
+    }
+    spill.set_history_delivery(SpillDelivery {
+        formatted,
+        stdout_range,
+        stderr_range,
+        streams,
+    });
 }
 
 fn scrub_bash_stream(value: String, root: &Path) -> String {
@@ -3046,7 +3179,10 @@ mod tests {
 
     #[test]
     fn issue1416_writer_spill_output_is_read_by_history_guidance_round_trip() {
+        let _sandbox = SandboxTestState::acquire();
         let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
         let store = SpillStore::with_root(
             &temp.path().join("spill"),
             "sess-writer",
@@ -3054,20 +3190,26 @@ mod tests {
             std::time::SystemTime::now(),
             None,
         );
-        let content: String = (1..=2_000)
-            .map(|index| format!("writer-line-{index:04} payload\n"))
-            .collect();
-        assert!(content.len() > MAX_STREAM_BYTES);
-        let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
-        let formatted = format_outcome(&BashOutcome {
-            kind: BashOutcomeKind::Success,
-            status: Some("exit status: 0".to_string()),
-            stdout: truncated,
-            stderr: String::new(),
-            elapsed_ms: 1,
-            summary: "command succeeded".to_string(),
-        });
-        let history = crate::state::tool_history::history_content(Some("Bash"), &formatted);
+        let command = "awk 'BEGIN { for (i = 1; i <= 1200; i++) printf \"writer-line-%04d payload payload payload\\n\", i }'";
+        let outcome = run_structured_cancel_and_force_with_spill(
+            command,
+            &workspace,
+            false,
+            Duration::from_secs(30),
+            || false,
+            || false,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, BashOutcomeKind::Success);
+        let formatted = format_outcome(&outcome);
+        let message = crate::tools::spill_history::tool_message(
+            &store,
+            "Bash",
+            Some("call-writer".to_string()),
+            formatted,
+        );
+        let history = message.content;
         assert!(history.len() <= 4_000, "history is {} bytes", history.len());
         assert!(
             history.contains("[commandagent: full stdout saved to "),
@@ -3089,5 +3231,113 @@ mod tests {
             crate::state::tool_history::history_content(Some("Bash"), &history),
             history
         );
+    }
+
+    #[test]
+    fn issue1416_spill_delivery_is_cleared_per_bash_call_and_timeout_guided() {
+        let _sandbox = SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-pretense",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let run = |command: &str, timeout: Duration| {
+            run_structured_cancel_and_force_with_spill(
+                command,
+                &workspace,
+                false,
+                timeout,
+                || false,
+                || false,
+                &store,
+            )
+            .unwrap()
+        };
+        let big = "awk 'BEGIN { for (i = 1; i <= 1200; i++) printf \"big-line-%04d payload payload\\n\", i }'";
+        let _ = run(big, Duration::from_secs(30));
+        assert!(store.take_history_delivery().is_some());
+        assert_eq!(
+            run("rm -rf /", Duration::from_secs(30)).kind,
+            BashOutcomeKind::Blocked
+        );
+        assert!(store.take_history_delivery().is_none());
+        assert_eq!(
+            run("printf 'small\\n'", Duration::from_secs(30)).kind,
+            BashOutcomeKind::Success
+        );
+        assert!(store.take_history_delivery().is_none());
+
+        let _ = run(big, Duration::from_secs(30));
+        let read_message = crate::tools::spill_history::tool_message(
+            &store,
+            "Read",
+            Some("read-id".to_string()),
+            "read result".to_string(),
+        );
+        assert_eq!(read_message.content, "read result");
+        assert!(store.take_history_delivery().is_none());
+
+        let _ = run(big, Duration::from_secs(30));
+        let unmatched = crate::tools::spill_history::tool_message(
+            &store,
+            "Bash",
+            Some("bash-id".to_string()),
+            "unrelated result".to_string(),
+        );
+        assert_eq!(unmatched.content, "unrelated result");
+        assert!(store.take_history_delivery().is_none());
+
+        let outcome = run(big, Duration::from_secs(30));
+        let formatted = format_outcome(&outcome);
+        let duplicated = format!("{formatted}{formatted}");
+        let duplicate_message = crate::tools::spill_history::tool_message(
+            &store,
+            "Bash",
+            Some("bash-dup".to_string()),
+            duplicated,
+        );
+        assert!(
+            !duplicate_message
+                .content
+                .lines()
+                .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+            "{}",
+            duplicate_message.content
+        );
+        assert!(store.take_history_delivery().is_none());
+
+        let timeout_command = "awk 'BEGIN { for (i = 1; i <= 1200; i++) printf \"timeout-line-%04d payload payload\\n\", i; fflush() }'; sleep 2";
+        let outcome = run(timeout_command, Duration::from_millis(400));
+        assert_eq!(outcome.kind, BashOutcomeKind::Timeout);
+        assert!(outcome.stdout.contains("bash output truncated"));
+        let formatted = format_outcome(&outcome);
+        let result = format!(
+            "Tool call `Bash` was rejected with a recoverable validation error: command_timeout: {timeout_command}\n{formatted}. Retry with the same tool or another available tool using a valid JSON object that matches the tool schema."
+        );
+        let message = crate::tools::spill_history::tool_message(
+            &store,
+            "Bash",
+            Some("bash-timeout".to_string()),
+            result,
+        );
+        assert!(
+            message.content.len() <= 4_000,
+            "{} bytes",
+            message.content.len()
+        );
+        assert!(
+            message
+                .content
+                .contains("[commandagent: full stdout saved to "),
+            "{}",
+            message.content
+        );
+        assert!(message.content.contains("; lines "), "{}", message.content);
+        assert!(store.take_history_delivery().is_none());
     }
 }

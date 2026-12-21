@@ -11,13 +11,17 @@
 //! is not consulted by any status, verification or evidence decision; those
 //! read the raw tool result before it reaches the history.
 
+use std::ops::Range;
+
 use crate::sensitive_data::{active_marker, scrub_active};
+use crate::tools::output_spill::{SpillSave, StreamKind};
+use crate::tools::spill_history::{SpillDelivery, SpillStream};
 
 mod saved_output;
 
 use saved_output::{
-    GuidanceEntry, HistoryView, ParsedMarker, Stream, parse_markers, render_guidance_line,
-    select_entries,
+    ByteGuidance, HISTORY_GUIDANCE_MAX_BYTES, LineGuidance, max_byte_guidance_len,
+    max_line_guidance_len, render_byte_guidance, render_line_guidance,
 };
 
 /// Upper bound, in UTF-8 bytes, of a stored `Bash` result including the
@@ -46,46 +50,32 @@ const HOME_PREFIXES: [&str; 2] = ["/Users/", "/home/"];
 /// a whole and the budget re-checked. Applying this to its own output returns
 /// the same text.
 pub(crate) fn bash_history_content(content: &str) -> String {
+    bash_history_content_inner(content, None)
+}
+
+pub(crate) fn bash_history_content_with_delivery(
+    content: &str,
+    formatted_start: usize,
+    delivery: &SpillDelivery,
+) -> String {
+    bash_history_content_inner(content, Some((formatted_start, delivery)))
+}
+
+fn bash_history_content_inner(content: &str, delivery: Option<(usize, &SpillDelivery)>) -> String {
     let scrubbed = scrub_preserving_layout(content);
     if scrubbed.len() <= BASH_HISTORY_MAX_BYTES {
         return scrubbed;
     }
     let notice = scrub_preserving_layout(BASH_TRUNCATION_NOTICE);
     let sections = formatted_sections(&scrubbed);
-    let markers = parse_markers(content);
-    let (entries, reservation) = if markers.is_empty() {
-        (Vec::new(), 0)
-    } else {
-        select_entries(markers, &scrub_preserving_layout)
-    };
-    let orig_sections = formatted_sections(content);
-    let (stdout_len_changed, stderr_len_changed) = match (&orig_sections, &sections) {
-        (Some(orig), Some(scrubbed_sections)) => (
-            orig.stdout.len() != scrubbed_sections.stdout.len(),
-            orig.stderr.len() != scrubbed_sections.stderr.len(),
-        ),
-        _ => (true, true),
-    };
+    let plan = delivery.and_then(|(formatted_start, delivery)| {
+        prepare_delivery(content, formatted_start, delivery, &scrubbed)
+    });
     let mut budget = BASH_HISTORY_MAX_BYTES;
     loop {
         let cut = match &sections {
-            Some(sections) => cut_sections(
-                sections,
-                &notice,
-                budget,
-                reservation,
-                &entries,
-                stdout_len_changed,
-                stderr_len_changed,
-            ),
-            None => cut_whole(
-                &scrubbed,
-                content.len(),
-                &notice,
-                budget,
-                reservation,
-                &entries,
-            ),
+            Some(sections) => cut_sections(sections, &scrubbed, &notice, budget, plan.as_ref()),
+            None => cut_whole(&scrubbed, &notice, budget, plan.as_ref()),
         };
         let candidate = scrub_preserving_layout(&cut);
         if candidate.len() <= BASH_HISTORY_MAX_BYTES {
@@ -196,10 +186,388 @@ fn formatted_sections(text: &str) -> Option<Sections<'_>> {
 
 struct CutStream<'a> {
     text: String,
-    source: &'a str,
     head: &'a str,
     tail: &'a str,
     cut: bool,
+}
+
+struct MappedStream {
+    head: Range<usize>,
+    tail: Range<usize>,
+}
+
+struct PreparedStream<'a> {
+    info: &'a SpillStream,
+    path_redacted: bool,
+    mapped: Option<MappedStream>,
+    original_head: &'a str,
+    max_len: usize,
+}
+
+struct DeliveryPlan<'a> {
+    streams: Vec<PreparedStream<'a>>,
+    reservation: usize,
+}
+
+struct ScrubMap {
+    boundaries: Vec<usize>,
+    positions: Vec<usize>,
+}
+
+impl ScrubMap {
+    fn map(&self, position: usize) -> Option<usize> {
+        let index = self.boundaries.binary_search(&position).ok()?;
+        self.positions.get(index).copied()
+    }
+
+    fn map_range(
+        &self,
+        formatted_start: usize,
+        range: &Range<usize>,
+        scrubbed: &str,
+    ) -> Option<Range<usize>> {
+        let start = self.map(formatted_start.checked_add(range.start)?)?;
+        let end = self.map(formatted_start.checked_add(range.end)?)?;
+        if start > end {
+            return None;
+        }
+        scrubbed.get(start..end)?;
+        Some(start..end)
+    }
+
+    fn map_stream(
+        &self,
+        formatted_start: usize,
+        info: &SpillStream,
+        scrubbed: &str,
+    ) -> Option<MappedStream> {
+        Some(MappedStream {
+            head: self.map_range(formatted_start, &info.head_range, scrubbed)?,
+            tail: self.map_range(formatted_start, &info.tail_range, scrubbed)?,
+        })
+    }
+}
+
+fn newline_count(text: &str) -> usize {
+    text.bytes().filter(|byte| *byte == b'\n').count()
+}
+
+fn build_scrub_map(
+    content: &str,
+    formatted_start: usize,
+    delivery: &SpillDelivery,
+    whole_scrubbed: &str,
+) -> Option<ScrubMap> {
+    let formatted_end = formatted_start.checked_add(delivery.formatted.len())?;
+    if content.get(formatted_start..formatted_end)? != delivery.formatted {
+        return None;
+    }
+    let mut boundaries = vec![0usize, content.len(), formatted_start, formatted_end];
+    let add_formatted = |range: &Range<usize>, boundaries: &mut Vec<usize>| -> Option<()> {
+        if range.start > range.end || range.end > delivery.formatted.len() {
+            return None;
+        }
+        boundaries.push(formatted_start.checked_add(range.start)?);
+        boundaries.push(formatted_start.checked_add(range.end)?);
+        Some(())
+    };
+    add_formatted(&delivery.stdout_range, &mut boundaries)?;
+    add_formatted(&delivery.stderr_range, &mut boundaries)?;
+    let stdout_start = formatted_start.checked_add(delivery.stdout_range.start)?;
+    let stderr_start = formatted_start.checked_add(delivery.stderr_range.start)?;
+    let stdout_heading_start = stdout_start.checked_sub(STDOUT_HEADING.len())?;
+    let stderr_separator_start = stderr_start.checked_sub(STDERR_SEPARATOR.len())?;
+    boundaries.push(stdout_heading_start);
+    boundaries.push(stderr_separator_start);
+    for info in &delivery.streams {
+        for range in [
+            &info.stream_range,
+            &info.head_range,
+            &info.marker_range,
+            &info.tail_range,
+        ] {
+            add_formatted(range, &mut boundaries)?;
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    if boundaries.last().copied()? > content.len() {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(boundaries.len());
+    let mut concatenated = String::with_capacity(whole_scrubbed.len());
+    for pair in boundaries.windows(2) {
+        let piece = content.get(pair[0]..pair[1])?;
+        let scrubbed_piece = scrub_preserving_layout(piece);
+        if newline_count(piece) != newline_count(&scrubbed_piece) {
+            return None;
+        }
+        positions.push(concatenated.len());
+        concatenated.push_str(&scrubbed_piece);
+    }
+    positions.push(concatenated.len());
+    if concatenated != whole_scrubbed {
+        return None;
+    }
+    Some(ScrubMap {
+        boundaries,
+        positions,
+    })
+}
+
+fn prepare_delivery<'a>(
+    content: &str,
+    formatted_start: usize,
+    delivery: &'a SpillDelivery,
+    whole_scrubbed: &str,
+) -> Option<DeliveryPlan<'a>> {
+    if delivery.streams.is_empty() {
+        return None;
+    }
+    let map = build_scrub_map(content, formatted_start, delivery, whole_scrubbed);
+    let mut streams = Vec::new();
+    for info in &delivery.streams {
+        let original_head = delivery.formatted.get(info.head_range.clone());
+        let mapped = if original_head.is_some() {
+            map.as_ref()
+                .and_then(|map| map.map_stream(formatted_start, info, whole_scrubbed))
+        } else {
+            None
+        };
+        let path_redacted = match &info.save {
+            SpillSave::Saved(saved) => {
+                let path = saved.path.to_string_lossy();
+                scrub_preserving_layout(path.as_ref()) != path.as_ref()
+            }
+            SpillSave::Skipped(_) => false,
+        };
+        let mapping_valid = mapped.is_some();
+        let max_len = if info.byte_basis {
+            max_byte_guidance_len(
+                info.stream,
+                &info.save,
+                path_redacted,
+                mapping_valid,
+                info.original_bytes,
+                info.original_lines,
+            )
+        } else {
+            max_line_guidance_len(
+                info.stream,
+                &info.save,
+                path_redacted,
+                mapping_valid,
+                info.original_bytes,
+                info.original_lines,
+            )
+        };
+        streams.push(PreparedStream {
+            info,
+            path_redacted,
+            mapped,
+            original_head: original_head.unwrap_or(""),
+            max_len,
+        });
+    }
+    let mut kept = Vec::new();
+    let mut total = 0usize;
+    for stream in streams.into_iter().rev() {
+        let cost = stream.max_len + 1;
+        if cost > HISTORY_GUIDANCE_MAX_BYTES || total + cost > HISTORY_GUIDANCE_MAX_BYTES {
+            break;
+        }
+        total += cost;
+        kept.push(stream);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    kept.reverse();
+    Some(DeliveryPlan {
+        streams: kept,
+        reservation: total,
+    })
+}
+
+fn intersect(left: &Range<usize>, right: &Range<usize>) -> Range<usize> {
+    let start = left.start.max(right.start);
+    let end = left.end.min(right.end);
+    if start < end { start..end } else { 0..0 }
+}
+
+fn complete_tail_lines(tail: &str, tail_starts_line: bool) -> usize {
+    if tail.is_empty() {
+        return 0;
+    }
+    if tail_starts_line {
+        return tail.lines().count();
+    }
+    let Some(first_newline) = tail.find('\n') else {
+        return 0;
+    };
+    tail[first_newline + 1..].lines().count()
+}
+
+fn byte_numbers(
+    prepared: &PreparedStream<'_>,
+    scrubbed: &str,
+    mapped: &MappedStream,
+    visible_head: &Range<usize>,
+    head_text: &str,
+    tail_text: &str,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    let info = prepared.info;
+    let total_bytes = info.original_bytes;
+    let start_byte = head_text.len().saturating_add(1);
+    let end_byte = total_bytes.saturating_sub(tail_text.len()).max(start_byte);
+    let command_start = if head_text.is_empty() {
+        1
+    } else {
+        let scrubbed_head = scrubbed.get(mapped.head.clone())?;
+        let original_lines: Vec<&str> = prepared.original_head.split('\n').collect();
+        let scrubbed_lines: Vec<&str> = scrubbed_head.split('\n').collect();
+        if original_lines.len() != scrubbed_lines.len() {
+            return None;
+        }
+        let line_index = newline_count(head_text);
+        let mut changed = false;
+        for index in 0..=line_index {
+            if original_lines.get(index)?.len() != scrubbed_lines.get(index)?.len() {
+                changed = true;
+            }
+        }
+        if changed {
+            let mut line_start = 0usize;
+            for index in 0..line_index {
+                line_start = line_start.saturating_add(original_lines.get(index)?.len() + 1);
+            }
+            line_start.saturating_add(1)
+        } else {
+            start_byte
+        }
+    };
+    let omitted = end_byte
+        .saturating_sub(command_start.saturating_sub(1))
+        .max(1);
+    let command_len = omitted.min(3_000);
+    let _ = visible_head;
+    Some((
+        start_byte,
+        end_byte,
+        total_bytes,
+        command_start,
+        command_len,
+    ))
+}
+
+fn render_prepared(
+    prepared: &PreparedStream<'_>,
+    scrubbed: &str,
+    retained_head: Range<usize>,
+    retained_tail: Range<usize>,
+) -> String {
+    if let Some(mapped) = &prepared.mapped {
+        let visible_head = intersect(&mapped.head, &retained_head);
+        let visible_tail = intersect(&mapped.tail, &retained_tail);
+        if let (Some(head_text), Some(tail_text)) = (
+            scrubbed.get(visible_head.clone()),
+            scrubbed.get(visible_tail.clone()),
+        ) {
+            let tail_starts_line = if tail_text.is_empty() {
+                false
+            } else if visible_tail.start == mapped.tail.start {
+                prepared.info.tail_starts_line
+            } else {
+                visible_tail
+                    .start
+                    .checked_sub(1)
+                    .and_then(|index| scrubbed.as_bytes().get(index))
+                    == Some(&b'\n')
+            };
+            if prepared.info.byte_basis {
+                if let Some((start_byte, end_byte, total_bytes, command_start, command_len)) =
+                    byte_numbers(
+                        prepared,
+                        scrubbed,
+                        mapped,
+                        &visible_head,
+                        head_text,
+                        tail_text,
+                    )
+                {
+                    return render_byte_guidance(&ByteGuidance {
+                        stream: prepared.info.stream,
+                        save: &prepared.info.save,
+                        path_redacted: prepared.path_redacted,
+                        mapping_valid: true,
+                        start_byte,
+                        end_byte,
+                        total_bytes,
+                        command_start,
+                        command_len,
+                    });
+                }
+            } else {
+                let head_ends_at_newline = !head_text.is_empty()
+                    && visible_head.end < mapped.head.end
+                    && scrubbed.as_bytes().get(visible_head.end) == Some(&b'\n');
+                let first = 1 + newline_count(head_text) + usize::from(head_ends_at_newline);
+                let last = prepared
+                    .info
+                    .original_lines
+                    .saturating_sub(complete_tail_lines(tail_text, tail_starts_line));
+                let total = prepared.info.original_lines;
+                let total_bytes = prepared.info.original_bytes;
+                let average = (total_bytes / total.max(1)).max(1);
+                let count = (3_000 / average).clamp(1, 200);
+                let sed_end = first.saturating_add(count - 1).min(last);
+                let sed_end_option = match &prepared.info.save {
+                    SpillSave::Saved(saved) if saved.file_truncated => {
+                        if first > saved.saved_head_lines {
+                            None
+                        } else {
+                            Some(sed_end.min(saved.saved_head_lines))
+                        }
+                    }
+                    _ => Some(sed_end),
+                };
+                return render_line_guidance(&LineGuidance {
+                    stream: prepared.info.stream,
+                    save: &prepared.info.save,
+                    path_redacted: prepared.path_redacted,
+                    mapping_valid: true,
+                    first,
+                    last,
+                    total,
+                    sed_end: sed_end_option,
+                });
+            }
+        }
+    }
+    if prepared.info.byte_basis {
+        render_byte_guidance(&ByteGuidance {
+            stream: prepared.info.stream,
+            save: &prepared.info.save,
+            path_redacted: prepared.path_redacted,
+            mapping_valid: false,
+            start_byte: 0,
+            end_byte: 0,
+            total_bytes: 0,
+            command_start: 1,
+            command_len: 3_000,
+        })
+    } else {
+        render_line_guidance(&LineGuidance {
+            stream: prepared.info.stream,
+            save: &prepared.info.save,
+            path_redacted: prepared.path_redacted,
+            mapping_valid: false,
+            first: 0,
+            last: 0,
+            total: 0,
+            sed_end: None,
+        })
+    }
 }
 
 /// Metadata (bounded), then each stream as head and tail, then the notice.
@@ -207,13 +575,12 @@ struct CutStream<'a> {
 /// remainder to the other.
 fn cut_sections(
     sections: &Sections<'_>,
+    scrubbed: &str,
     notice: &str,
     budget: usize,
-    reservation: usize,
-    entries: &[GuidanceEntry],
-    stdout_len_changed: bool,
-    stderr_len_changed: bool,
+    plan: Option<&DeliveryPlan<'_>>,
 ) -> String {
+    let reservation = plan.map_or(0, |plan| plan.reservation);
     let metadata_cap = METADATA_MAX_BYTES.saturating_sub(notice.len() + 1);
     let metadata = cut_head(sections.metadata, metadata_cap);
     let fixed = metadata.len()
@@ -236,27 +603,27 @@ fn cut_sections(
     };
     let stdout_cut = cut_stream(sections.stdout, stdout_share, "stdout");
     let stderr_cut = cut_stream(sections.stderr, stderr_share, "stderr");
-    let mut stdout_search = 0usize;
-    let mut stderr_search = 0usize;
+    let stdout_offset = sections.metadata.len() + 1 + STDOUT_HEADING.len();
+    let stderr_offset = stdout_offset + sections.stdout.len() + STDERR_SEPARATOR.len();
     let mut guidance_lines = Vec::new();
-    for entry in entries {
-        let (cut, length_changed, search_from) = match entry.marker.stream {
-            Stream::Stdout => (&stdout_cut, stdout_len_changed, stdout_search),
-            Stream::Stderr => (&stderr_cut, stderr_len_changed, stderr_search),
-        };
-        if !cut.cut {
-            continue;
+    if let Some(plan) = plan {
+        for prepared in &plan.streams {
+            let (cut, offset, section_len) = match prepared.info.stream {
+                StreamKind::Stdout => (&stdout_cut, stdout_offset, sections.stdout.len()),
+                StreamKind::Stderr => (&stderr_cut, stderr_offset, sections.stderr.len()),
+            };
+            if !cut.cut {
+                continue;
+            }
+            let retained_head = offset..offset + cut.head.len();
+            let retained_tail = offset + section_len - cut.tail.len()..offset + section_len;
+            guidance_lines.push(render_prepared(
+                prepared,
+                scrubbed,
+                retained_head,
+                retained_tail,
+            ));
         }
-        let (view, next_from) = section_view(&entry.marker, cut, length_changed, search_from);
-        match entry.marker.stream {
-            Stream::Stdout => stdout_search = next_from,
-            Stream::Stderr => stderr_search = next_from,
-        }
-        guidance_lines.push(render_guidance_line(
-            &entry.marker,
-            &view,
-            entry.path_redacted,
-        ));
     }
     let mut out = String::with_capacity(budget);
     out.push_str(metadata);
@@ -274,138 +641,24 @@ fn cut_sections(
     out
 }
 
-fn fallback_view(length_changed: bool) -> HistoryView<'static> {
-    HistoryView {
-        head: "",
-        tail: "",
-        head_ends_at_newline: false,
-        tail_starts_line: false,
-        length_changed,
-    }
-}
-
-fn section_view<'a>(
-    marker: &ParsedMarker,
-    cut: &CutStream<'a>,
-    length_changed: bool,
-    search_from: usize,
-) -> (HistoryView<'a>, usize) {
-    let fallback = fallback_view(true);
-    let Some(pos) = find_base_marker_line(cut.source, &marker.base_marker, search_from) else {
-        return (fallback, search_from);
-    };
-    let next_from = pos + marker.base_marker.len();
-    let head_len = marker.numbers.head_len;
-    let position_ok = pos == head_len
-        || (head_len > 0
-            && pos == head_len + 1
-            && cut.source.as_bytes().get(head_len) == Some(&b'\n')
-            && !cut.source[..head_len].ends_with('\n'));
-    if !position_ok {
-        return (fallback, next_from);
-    }
-    let Some(line_end_rel) = cut.source[pos..].find('\n') else {
-        return (fallback, next_from);
-    };
-    let line_end = pos + line_end_rel;
-    let Some(view) = build_history_view(
-        marker,
-        cut.source,
-        0,
-        line_end,
-        cut.head,
-        cut.tail,
-        length_changed,
-    ) else {
-        return (fallback, next_from);
-    };
-    (view, next_from)
-}
-
-fn build_history_view<'a>(
-    marker: &ParsedMarker,
-    text: &'a str,
-    heading_end: usize,
-    line_end: usize,
-    head: &'a str,
-    tail: &'a str,
-    length_changed: bool,
-) -> Option<HistoryView<'a>> {
-    let head_len = marker.numbers.head_len;
-    let stream_head_end = heading_end.checked_add(head_len)?;
-    if stream_head_end > text.len() {
-        return None;
-    }
-    let tail_start = line_end.checked_add(1)?;
-    let tail_end = tail_start.checked_add(marker.numbers.tail_len)?;
-    if tail_end > text.len() {
-        return None;
-    }
-    let visible_head = if head.len() > heading_end {
-        let end = head.len().min(stream_head_end);
-        if end > heading_end {
-            &text[heading_end..end]
-        } else {
-            ""
-        }
-    } else {
-        ""
-    };
-    let retained_tail_start = text.len().saturating_sub(tail.len());
-    let (visible_tail, tail_start_pos) = if retained_tail_start < tail_end {
-        let start = retained_tail_start.max(tail_start);
-        (&text[start..tail_end], Some(start))
-    } else {
-        ("", None)
-    };
-    let tail_starts_line = match tail_start_pos {
-        None => false,
-        Some(start) if start == tail_start => {
-            tool_tail_starts_line(marker, &text[tail_start..tail_end])
-        }
-        Some(start) => start > 0 && text.as_bytes()[start - 1] == b'\n',
-    };
-    let visible_head_end = heading_end + visible_head.len();
-    let head_ends_at_newline = !visible_head.is_empty()
-        && visible_head.len() < head_len
-        && text.as_bytes().get(visible_head_end) == Some(&b'\n');
-    Some(HistoryView {
-        head: visible_head,
-        tail: visible_tail,
-        head_ends_at_newline,
-        tail_starts_line,
-        length_changed,
-    })
-}
-
 /// Head and tail of a text whose shape is not recognised, then the notice.
-fn cut_whole(
-    text: &str,
-    content_len: usize,
-    notice: &str,
-    budget: usize,
-    reservation: usize,
-    entries: &[GuidanceEntry],
-) -> String {
+fn cut_whole(text: &str, notice: &str, budget: usize, plan: Option<&DeliveryPlan<'_>>) -> String {
+    let reservation = plan.map_or(0, |plan| plan.reservation);
     let available = budget.saturating_sub(notice.len() + 1 + reservation);
     let cut = cut_stream(text, available, "output");
     let mut guidance_lines = Vec::new();
-    if cut.cut {
-        let mut search_from = 0usize;
-        for entry in entries {
-            let (view, next_from) = whole_view(
-                &entry.marker,
+    if let Some(plan) = plan {
+        let retained_head = 0..cut.head.len();
+        let retained_tail = text.len() - cut.tail.len()..text.len();
+        for prepared in &plan.streams {
+            if !cut.cut {
+                continue;
+            }
+            guidance_lines.push(render_prepared(
+                prepared,
                 text,
-                content_len,
-                cut.head,
-                cut.tail,
-                search_from,
-            );
-            search_from = next_from;
-            guidance_lines.push(render_guidance_line(
-                &entry.marker,
-                &view,
-                entry.path_redacted,
+                retained_head.clone(),
+                retained_tail.clone(),
             ));
         }
     }
@@ -420,67 +673,6 @@ fn cut_whole(
     out
 }
 
-fn whole_view<'a>(
-    marker: &ParsedMarker,
-    text: &'a str,
-    content_len: usize,
-    head: &'a str,
-    tail: &'a str,
-    search_from: usize,
-) -> (HistoryView<'a>, usize) {
-    let fallback = fallback_view(true);
-    let Some(pos) = find_base_marker_line(text, &marker.base_marker, search_from) else {
-        return (fallback, search_from);
-    };
-    let next_from = pos + marker.base_marker.len();
-    let Some(line_end_rel) = text[pos..].find('\n') else {
-        return (fallback, next_from);
-    };
-    let line_end = pos + line_end_rel;
-    let Some((heading_end, _stream)) =
-        saved_output::heading_position(text, pos, marker.numbers.head_len)
-    else {
-        return (fallback, next_from);
-    };
-    let view = build_history_view(
-        marker,
-        text,
-        heading_end,
-        line_end,
-        head,
-        tail,
-        content_len != text.len(),
-    )
-    .unwrap_or(fallback);
-    (view, next_from)
-}
-
-fn find_base_marker_line(text: &str, base: &str, from: usize) -> Option<usize> {
-    let mut search_from = from;
-    while search_from < text.len() {
-        let relative = text[search_from..].find(base)?;
-        let pos = search_from + relative;
-        if pos == 0 || text.as_bytes()[pos - 1] == b'\n' {
-            return Some(pos);
-        }
-        search_from = pos + 1;
-    }
-    None
-}
-
-fn tool_tail_starts_line(marker: &ParsedMarker, tail_text: &str) -> bool {
-    if !marker.numbers.byte_basis {
-        true
-    } else {
-        let tail_lines = tail_text.lines().count();
-        tail_lines
-            == marker
-                .numbers
-                .total_lines
-                .saturating_sub(marker.numbers.byte_end_line)
-    }
-}
-
 /// `text` whole when it fits in `share` bytes; otherwise its first third and
 /// last two thirds around an omission line. The tail gets every byte the head
 /// leaves, so the final lines are kept first.
@@ -488,7 +680,6 @@ fn cut_stream<'a>(text: &'a str, share: usize, label: &str) -> CutStream<'a> {
     if text.len() <= share {
         return CutStream {
             text: text.to_string(),
-            source: text,
             head: "",
             tail: "",
             cut: false,
@@ -499,7 +690,6 @@ fn cut_stream<'a>(text: &'a str, share: usize, label: &str) -> CutStream<'a> {
         let tail = cut_tail(text, share);
         return CutStream {
             text: tail.to_string(),
-            source: text,
             head: "",
             tail,
             cut: true,
@@ -511,7 +701,6 @@ fn cut_stream<'a>(text: &'a str, share: usize, label: &str) -> CutStream<'a> {
     let omitted = text.len() - head.len() - tail.len();
     CutStream {
         text: format!("{head}\n{}\n{tail}", omission_line(omitted, label)),
-        source: text,
         head,
         tail,
         cut: true,
