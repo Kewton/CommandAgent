@@ -500,4 +500,26 @@ mod tests {
         assert_eq!(fs::read_link(&path).unwrap(), target);
         assert!(!target.exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_placed_before_write_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("missing-target.toml");
+        let path = directory.path().join(".commandagent/config.toml");
+        let cli = parse_cli(directory.path());
+        let probe_calls = AtomicUsize::new(0);
+        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(&target, &path).unwrap();
+            Detection::empty()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert!(!target.exists());
+    }
 }
