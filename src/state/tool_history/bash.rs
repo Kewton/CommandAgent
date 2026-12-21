@@ -12,9 +12,10 @@
 //! read the raw tool result before it reaches the history.
 
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use crate::sensitive_data::{active_marker, scrub_active};
-use crate::tools::output_spill::{SpillSave, StreamKind};
+use crate::tools::output_spill::{SavedSpill, SpillSave, SpillSkipReason, StreamKind};
 use crate::tools::spill_history::{SpillDelivery, SpillStream};
 
 mod saved_output;
@@ -50,27 +51,40 @@ const HOME_PREFIXES: [&str; 2] = ["/Users/", "/home/"];
 /// a whole and the budget re-checked. Applying this to its own output returns
 /// the same text.
 pub(crate) fn bash_history_content(content: &str) -> String {
-    bash_history_content_inner(content, None)
+    let mut unused_save =
+        |_stream: StreamKind, _content: &str| SpillSave::Skipped(SpillSkipReason::SpillLimit);
+    bash_history_content_inner(content, None, &mut unused_save, None)
 }
 
 pub(crate) fn bash_history_content_with_delivery(
     content: &str,
     formatted_start: usize,
     delivery: &SpillDelivery,
+    save: &mut dyn FnMut(StreamKind, &str) -> SpillSave,
+    bash_dir: Option<&Path>,
 ) -> String {
-    bash_history_content_inner(content, Some((formatted_start, delivery)))
+    bash_history_content_inner(content, Some((formatted_start, delivery)), save, bash_dir)
 }
 
-fn bash_history_content_inner(content: &str, delivery: Option<(usize, &SpillDelivery)>) -> String {
+fn bash_history_content_inner(
+    content: &str,
+    delivery: Option<(usize, &SpillDelivery)>,
+    save: &mut dyn FnMut(StreamKind, &str) -> SpillSave,
+    bash_dir: Option<&Path>,
+) -> String {
     let scrubbed = scrub_preserving_layout(content);
     if scrubbed.len() <= BASH_HISTORY_MAX_BYTES {
         return scrubbed;
     }
     let notice = scrub_preserving_layout(BASH_TRUNCATION_NOTICE);
     let sections = formatted_sections(&scrubbed);
-    let plan = delivery.and_then(|(formatted_start, delivery)| {
-        prepare_delivery(content, formatted_start, delivery, &scrubbed)
+    let mut plan = delivery.and_then(|(formatted_start, delivery)| {
+        prepare_delivery(content, formatted_start, delivery, &scrubbed, bash_dir)
     });
+    if let Some(plan) = plan.as_mut() {
+        select_pending_streams(plan, sections.as_ref(), &scrubbed, &notice);
+        save_selected_pending(plan, save);
+    }
     let mut budget = BASH_HISTORY_MAX_BYTES;
     loop {
         let cut = match &sections {
@@ -201,11 +215,25 @@ struct PreparedStream<'a> {
     path_redacted: bool,
     mapped: Option<MappedStream>,
     original_head: &'a str,
+    original_stream: Option<&'a str>,
     max_len: usize,
+}
+
+struct PreparedPending<'a> {
+    stream: StreamKind,
+    original: &'a str,
+    original_bytes: usize,
+    original_lines: usize,
+    mapped: Option<Range<usize>>,
+    max_len: usize,
+    selected: bool,
+    rejected: bool,
+    save: Option<SpillSave>,
 }
 
 struct DeliveryPlan<'a> {
     streams: Vec<PreparedStream<'a>>,
+    pending: Vec<PreparedPending<'a>>,
     reservation: usize,
 }
 
@@ -273,6 +301,9 @@ fn build_scrub_map(
     };
     add_formatted(&delivery.stdout_range, &mut boundaries)?;
     add_formatted(&delivery.stderr_range, &mut boundaries)?;
+    for pending in &delivery.pending_streams {
+        add_formatted(&pending.stream_range, &mut boundaries)?;
+    }
     let stdout_start = formatted_start.checked_add(delivery.stdout_range.start)?;
     let stderr_start = formatted_start.checked_add(delivery.stderr_range.start)?;
     let stdout_heading_start = stdout_start.checked_sub(STDOUT_HEADING.len())?;
@@ -315,19 +346,91 @@ fn build_scrub_map(
     })
 }
 
+fn preview_history_spill_path(bash_dir: Option<&Path>, stream: StreamKind) -> PathBuf {
+    let name = format!("{:06}-{}.log", 999_999u64, stream.as_str());
+    match bash_dir {
+        Some(dir) => dir.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+fn max_history_guidance_len(
+    stream: StreamKind,
+    bash_dir: Option<&Path>,
+    original_bytes: usize,
+    original_lines: usize,
+) -> usize {
+    let path = preview_history_spill_path(bash_dir, stream);
+    let path_text = path.to_string_lossy();
+    let path_redacted = scrub_preserving_layout(path_text.as_ref()) != path_text.as_ref();
+    let saved = SpillSave::Saved(SavedSpill {
+        path,
+        file_truncated: false,
+        original_bytes,
+        original_lines,
+        saved_head_lines: 0,
+        spill_index: 999_999,
+    });
+    let mut max_len = max_line_guidance_len(
+        stream,
+        &saved,
+        path_redacted,
+        true,
+        original_bytes,
+        original_lines,
+    )
+    .max(max_byte_guidance_len(
+        stream,
+        &saved,
+        path_redacted,
+        true,
+        original_bytes,
+        original_lines,
+    ));
+    for reason in [
+        SpillSkipReason::UnsafeDir,
+        SpillSkipReason::SpillLimit,
+        SpillSkipReason::IoError,
+        SpillSkipReason::UnsupportedPlatform,
+        SpillSkipReason::CleanupUnsafe,
+    ] {
+        let skipped = SpillSave::Skipped(reason);
+        max_len = max_len
+            .max(max_line_guidance_len(
+                stream,
+                &skipped,
+                false,
+                true,
+                original_bytes,
+                original_lines,
+            ))
+            .max(max_byte_guidance_len(
+                stream,
+                &skipped,
+                false,
+                true,
+                original_bytes,
+                original_lines,
+            ));
+    }
+    max_len
+}
+
 fn prepare_delivery<'a>(
     content: &str,
     formatted_start: usize,
     delivery: &'a SpillDelivery,
     whole_scrubbed: &str,
+    bash_dir: Option<&Path>,
 ) -> Option<DeliveryPlan<'a>> {
-    if delivery.streams.is_empty() {
+    if delivery.streams.is_empty() && delivery.pending_streams.is_empty() {
         return None;
     }
     let map = build_scrub_map(content, formatted_start, delivery, whole_scrubbed);
     let mut streams = Vec::new();
     for info in &delivery.streams {
         let original_head = delivery.formatted.get(info.head_range.clone());
+        let original_stream = delivery.formatted.get(info.stream_range.clone());
         let mapped = if original_head.is_some() {
             map.as_ref()
                 .and_then(|map| map.map_stream(formatted_start, info, whole_scrubbed))
@@ -366,6 +469,7 @@ fn prepare_delivery<'a>(
             path_redacted,
             mapped,
             original_head: original_head.unwrap_or(""),
+            original_stream,
             max_len,
         });
     }
@@ -379,12 +483,51 @@ fn prepare_delivery<'a>(
         total += cost;
         kept.push(stream);
     }
-    if kept.is_empty() {
+    kept.reverse();
+    let mut pending = Vec::new();
+    for pending_stream in &delivery.pending_streams {
+        if delivery.reads_saved_output {
+            continue;
+        }
+        let Some(original) = delivery.formatted.get(pending_stream.stream_range.clone()) else {
+            continue;
+        };
+        if original.is_empty() {
+            continue;
+        }
+        let mapped = map.as_ref().and_then(|map| {
+            map.map_range(
+                formatted_start,
+                &pending_stream.stream_range,
+                whole_scrubbed,
+            )
+        });
+        let original_bytes = original.len();
+        let original_lines = original.lines().count();
+        let max_len = max_history_guidance_len(
+            pending_stream.stream,
+            bash_dir,
+            original_bytes,
+            original_lines,
+        );
+        pending.push(PreparedPending {
+            stream: pending_stream.stream,
+            original,
+            original_bytes,
+            original_lines,
+            mapped,
+            max_len,
+            selected: false,
+            rejected: false,
+            save: None,
+        });
+    }
+    if kept.is_empty() && pending.is_empty() {
         return None;
     }
-    kept.reverse();
     Some(DeliveryPlan {
         streams: kept,
+        pending,
         reservation: total,
     })
 }
@@ -409,20 +552,17 @@ fn complete_tail_lines(tail: &str, tail_starts_line: bool) -> usize {
 }
 
 fn byte_numbers(
-    prepared: &PreparedStream<'_>,
+    original: &str,
     scrubbed: &str,
-    mapped: &MappedStream,
     head_text: &str,
     tail_text: &str,
+    total_bytes: usize,
 ) -> Option<(usize, usize, usize, usize, usize)> {
-    let info = prepared.info;
-    let total_bytes = info.original_bytes;
     let start_byte = if head_text.is_empty() {
         1
     } else {
-        let scrubbed_head = scrubbed.get(mapped.head.clone())?;
-        let original_lines: Vec<&str> = prepared.original_head.split('\n').collect();
-        let scrubbed_lines: Vec<&str> = scrubbed_head.split('\n').collect();
+        let original_lines: Vec<&str> = original.split('\n').collect();
+        let scrubbed_lines: Vec<&str> = scrubbed.split('\n').collect();
         if original_lines.len() != scrubbed_lines.len() {
             return None;
         }
@@ -481,15 +621,19 @@ fn render_prepared(
                     == Some(&b'\n')
             };
             if prepared.info.byte_basis {
-                let tail_length_unchanged = prepared
-                    .info
-                    .tail_range
-                    .end
-                    .saturating_sub(prepared.info.tail_range.start)
-                    == mapped.tail.end.saturating_sub(mapped.tail.start);
-                if tail_length_unchanged
+                let tail_matches_original = prepared
+                    .original_stream
+                    .is_some_and(|original| original.ends_with(tail_text));
+                if tail_matches_original
+                    && let Some(scrubbed_head) = scrubbed.get(mapped.head.clone())
                     && let Some((start_byte, end_byte, total_bytes, command_start, command_len)) =
-                        byte_numbers(prepared, scrubbed, mapped, head_text, tail_text)
+                        byte_numbers(
+                            prepared.original_head,
+                            scrubbed_head,
+                            head_text,
+                            tail_text,
+                            prepared.info.original_bytes,
+                        )
                 {
                     return render_byte_guidance(&ByteGuidance {
                         stream: prepared.info.stream,
@@ -566,19 +710,77 @@ fn render_prepared(
     }
 }
 
-/// Metadata (bounded), then each stream as head and tail, then the notice.
-/// The streams share the rest equally; a stream that needs less leaves the
-/// remainder to the other.
-fn cut_sections(
-    sections: &Sections<'_>,
-    scrubbed: &str,
+struct Retention {
+    head: Range<usize>,
+    tail: Range<usize>,
+    cut_any: bool,
+}
+
+impl Retention {
+    fn from_section(start: usize, len: usize, cut: &CutStream<'_>) -> Self {
+        if !cut.cut {
+            let all = start..start + len;
+            return Self {
+                head: all.clone(),
+                tail: all,
+                cut_any: false,
+            };
+        }
+        Self {
+            head: start..start + cut.head.len(),
+            tail: start + len - cut.tail.len()..start + len,
+            cut_any: true,
+        }
+    }
+
+    fn from_whole(text_len: usize, cut: &CutStream<'_>) -> Self {
+        if !cut.cut {
+            return Self {
+                head: 0..text_len,
+                tail: 0..text_len,
+                cut_any: false,
+            };
+        }
+        Self {
+            head: 0..cut.head.len(),
+            tail: text_len - cut.tail.len()..text_len,
+            cut_any: true,
+        }
+    }
+}
+
+fn range_contains(outer: &Range<usize>, inner: &Range<usize>) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
+}
+
+fn pending_omitted(pending: &PreparedPending<'_>, retention: &Retention, scrubbed: &str) -> bool {
+    match &pending.mapped {
+        Some(range) => {
+            !range_contains(&retention.head, range) && !range_contains(&retention.tail, range)
+        }
+        None => {
+            if !retention.cut_any {
+                return false;
+            }
+            let stream_scrubbed = scrub_preserving_layout(pending.original);
+            let contained = |range: &Range<usize>| {
+                scrubbed
+                    .get(range.clone())
+                    .is_some_and(|text| text.contains(&stream_scrubbed))
+            };
+            !(contained(&retention.head) || contained(&retention.tail))
+        }
+    }
+}
+
+fn sections_cuts<'a>(
+    sections: &'a Sections<'_>,
     notice: &str,
     budget: usize,
-    plan: Option<&DeliveryPlan<'_>>,
-) -> String {
-    let reservation = plan.map_or(0, |plan| plan.reservation);
+    reservation: usize,
+) -> (String, CutStream<'a>, CutStream<'a>) {
     let metadata_cap = METADATA_MAX_BYTES.saturating_sub(notice.len() + 1);
-    let metadata = cut_head(sections.metadata, metadata_cap);
+    let metadata = cut_head(sections.metadata, metadata_cap).to_string();
     let fixed = metadata.len()
         + 1
         + STDOUT_HEADING.len()
@@ -599,6 +801,264 @@ fn cut_sections(
     };
     let stdout_cut = cut_stream(sections.stdout, stdout_share, "stdout");
     let stderr_cut = cut_stream(sections.stderr, stderr_share, "stderr");
+    (metadata, stdout_cut, stderr_cut)
+}
+
+fn whole_cut<'a>(text: &'a str, notice: &str, budget: usize, reservation: usize) -> CutStream<'a> {
+    let available = budget.saturating_sub(notice.len() + 1 + reservation);
+    cut_stream(text, available, "output")
+}
+
+fn sections_retention(
+    sections: &Sections<'_>,
+    notice: &str,
+    budget: usize,
+    reservation: usize,
+) -> (Retention, Retention) {
+    let (_metadata, stdout_cut, stderr_cut) = sections_cuts(sections, notice, budget, reservation);
+    let stdout_offset = sections.metadata.len() + 1 + STDOUT_HEADING.len();
+    let stderr_offset = stdout_offset + sections.stdout.len() + STDERR_SEPARATOR.len();
+    (
+        Retention::from_section(stdout_offset, sections.stdout.len(), &stdout_cut),
+        Retention::from_section(stderr_offset, sections.stderr.len(), &stderr_cut),
+    )
+}
+
+fn select_pending_streams(
+    plan: &mut DeliveryPlan<'_>,
+    sections: Option<&Sections<'_>>,
+    scrubbed: &str,
+    notice: &str,
+) {
+    if plan.pending.is_empty() {
+        return;
+    }
+    loop {
+        let mut added = false;
+        let reservation = plan.reservation;
+        let section_retentions = sections.map(|sections| {
+            sections_retention(sections, notice, BASH_HISTORY_MAX_BYTES, reservation)
+        });
+        let whole_retention_value = if sections.is_none() {
+            let cut = whole_cut(scrubbed, notice, BASH_HISTORY_MAX_BYTES, reservation);
+            Some(Retention::from_whole(scrubbed.len(), &cut))
+        } else {
+            None
+        };
+        let mut new_reservation = reservation;
+        for pending in &mut plan.pending {
+            if pending.selected || pending.rejected {
+                continue;
+            }
+            let retention = match (&section_retentions, &whole_retention_value) {
+                (Some((stdout, stderr)), _) => match pending.stream {
+                    StreamKind::Stdout => stdout,
+                    StreamKind::Stderr => stderr,
+                },
+                (None, Some(whole)) => whole,
+                _ => continue,
+            };
+            if !pending_omitted(pending, retention, scrubbed) {
+                continue;
+            }
+            let cost = pending.max_len + 1;
+            if new_reservation.saturating_add(cost) > HISTORY_GUIDANCE_MAX_BYTES {
+                pending.rejected = true;
+                continue;
+            }
+            pending.selected = true;
+            new_reservation += cost;
+            added = true;
+        }
+        plan.reservation = new_reservation;
+        if !added {
+            break;
+        }
+    }
+}
+
+fn save_selected_pending(
+    plan: &mut DeliveryPlan<'_>,
+    save: &mut dyn FnMut(StreamKind, &str) -> SpillSave,
+) {
+    for pending in &mut plan.pending {
+        if !pending.selected || pending.save.is_some() {
+            continue;
+        }
+        pending.save = Some(save(pending.stream, pending.original));
+    }
+}
+
+fn pending_byte_basis_fallback(original: &str) -> bool {
+    if !original.contains('\n') {
+        return true;
+    }
+    original
+        .split('\n')
+        .next()
+        .is_some_and(|line| line.len() > 3_000)
+}
+
+fn render_pending_fallback(
+    pending: &PreparedPending<'_>,
+    save: &SpillSave,
+    path_redacted: bool,
+) -> String {
+    if pending_byte_basis_fallback(pending.original) {
+        render_byte_guidance(&ByteGuidance {
+            stream: pending.stream,
+            save,
+            path_redacted,
+            mapping_valid: false,
+            start_byte: 0,
+            end_byte: 0,
+            total_bytes: 0,
+            command_start: 1,
+            command_len: 3_000,
+        })
+    } else {
+        render_line_guidance(&LineGuidance {
+            stream: pending.stream,
+            save,
+            path_redacted,
+            mapping_valid: false,
+            first: 0,
+            last: 0,
+            total: 0,
+            sed_end: None,
+        })
+    }
+}
+
+fn render_pending(
+    pending: &PreparedPending<'_>,
+    scrubbed: &str,
+    retained_head: Range<usize>,
+    retained_tail: Range<usize>,
+) -> String {
+    let Some(save) = &pending.save else {
+        return String::new();
+    };
+    let path_redacted = match save {
+        SpillSave::Saved(saved) => {
+            let path = saved.path.to_string_lossy();
+            scrub_preserving_layout(path.as_ref()) != path.as_ref()
+        }
+        SpillSave::Skipped(_) => false,
+    };
+    let rendered = if let Some(mapped) = &pending.mapped {
+        let visible_head = intersect(mapped, &retained_head);
+        let visible_tail = intersect(mapped, &retained_tail);
+        if let (Some(head_text), Some(tail_text)) = (
+            scrubbed.get(visible_head.clone()),
+            scrubbed.get(visible_tail.clone()),
+        ) {
+            let tail_starts_line = if tail_text.is_empty() {
+                false
+            } else if visible_tail.start == mapped.start {
+                true
+            } else {
+                visible_tail
+                    .start
+                    .checked_sub(1)
+                    .and_then(|index| scrubbed.as_bytes().get(index))
+                    == Some(&b'\n')
+            };
+            let head_ends_at_newline = !head_text.is_empty()
+                && visible_head.end < mapped.end
+                && scrubbed.as_bytes().get(visible_head.end) == Some(&b'\n');
+            let first = 1 + newline_count(head_text) + usize::from(head_ends_at_newline);
+            let total = pending.original_lines;
+            let last = total.saturating_sub(complete_tail_lines(tail_text, tail_starts_line));
+            if first >= 1 && first <= last && last <= total {
+                let first_line_len = pending
+                    .original
+                    .split('\n')
+                    .nth(first.saturating_sub(1))
+                    .map(str::len);
+                let byte_basis = !pending.original.contains('\n')
+                    || first_line_len.is_some_and(|len| len > 3_000);
+                if byte_basis {
+                    let tail_matches = pending.original.ends_with(tail_text);
+                    if tail_matches
+                        && let Some(scrubbed_stream) = scrubbed.get(mapped.clone())
+                        && let Some((start_byte, end_byte, total_bytes, command_start, command_len)) =
+                            byte_numbers(
+                                pending.original,
+                                scrubbed_stream,
+                                head_text,
+                                tail_text,
+                                pending.original_bytes,
+                            )
+                    {
+                        render_byte_guidance(&ByteGuidance {
+                            stream: pending.stream,
+                            save,
+                            path_redacted,
+                            mapping_valid: true,
+                            start_byte,
+                            end_byte,
+                            total_bytes,
+                            command_start,
+                            command_len,
+                        })
+                    } else {
+                        render_pending_fallback(pending, save, path_redacted)
+                    }
+                } else {
+                    let total_bytes = pending.original_bytes;
+                    let average = (total_bytes / total.max(1)).max(1);
+                    let count = (3_000 / average).clamp(1, 200);
+                    let sed_end = first.saturating_add(count - 1).min(last);
+                    let sed_end_option = match save {
+                        SpillSave::Saved(saved) if saved.file_truncated => {
+                            if first > saved.saved_head_lines {
+                                None
+                            } else {
+                                Some(sed_end.min(saved.saved_head_lines))
+                            }
+                        }
+                        _ => Some(sed_end),
+                    };
+                    render_line_guidance(&LineGuidance {
+                        stream: pending.stream,
+                        save,
+                        path_redacted,
+                        mapping_valid: true,
+                        first,
+                        last,
+                        total,
+                        sed_end: sed_end_option,
+                    })
+                }
+            } else {
+                render_pending_fallback(pending, save, path_redacted)
+            }
+        } else {
+            render_pending_fallback(pending, save, path_redacted)
+        }
+    } else {
+        render_pending_fallback(pending, save, path_redacted)
+    };
+    if rendered.len() > pending.max_len {
+        String::new()
+    } else {
+        rendered
+    }
+}
+
+/// Metadata (bounded), then each stream as head and tail, then the notice.
+/// The streams share the rest equally; a stream that needs less leaves the
+/// remainder to the other.
+fn cut_sections(
+    sections: &Sections<'_>,
+    scrubbed: &str,
+    notice: &str,
+    budget: usize,
+    plan: Option<&DeliveryPlan<'_>>,
+) -> String {
+    let reservation = plan.map_or(0, |plan| plan.reservation);
+    let (metadata, stdout_cut, stderr_cut) = sections_cuts(sections, notice, budget, reservation);
     let stdout_offset = sections.metadata.len() + 1 + STDOUT_HEADING.len();
     let stderr_offset = stdout_offset + sections.stdout.len() + STDERR_SEPARATOR.len();
     let mut guidance_lines = Vec::new();
@@ -620,9 +1080,34 @@ fn cut_sections(
                 retained_tail,
             ));
         }
+        for pending in &plan.pending {
+            if !pending.selected {
+                continue;
+            }
+            let retention = match pending.stream {
+                StreamKind::Stdout => {
+                    Retention::from_section(stdout_offset, sections.stdout.len(), &stdout_cut)
+                }
+                StreamKind::Stderr => {
+                    Retention::from_section(stderr_offset, sections.stderr.len(), &stderr_cut)
+                }
+            };
+            if !pending_omitted(pending, &retention, scrubbed) {
+                continue;
+            }
+            let line = render_pending(
+                pending,
+                scrubbed,
+                retention.head.clone(),
+                retention.tail.clone(),
+            );
+            if !line.is_empty() {
+                guidance_lines.push(line);
+            }
+        }
     }
     let mut out = String::with_capacity(budget);
-    out.push_str(metadata);
+    out.push_str(&metadata);
     out.push('\n');
     out.push_str(STDOUT_HEADING);
     out.push_str(&stdout_cut.text);
@@ -640,10 +1125,10 @@ fn cut_sections(
 /// Head and tail of a text whose shape is not recognised, then the notice.
 fn cut_whole(text: &str, notice: &str, budget: usize, plan: Option<&DeliveryPlan<'_>>) -> String {
     let reservation = plan.map_or(0, |plan| plan.reservation);
-    let available = budget.saturating_sub(notice.len() + 1 + reservation);
-    let cut = cut_stream(text, available, "output");
+    let cut = whole_cut(text, notice, budget, reservation);
     let mut guidance_lines = Vec::new();
     if let Some(plan) = plan {
+        let retention = Retention::from_whole(text.len(), &cut);
         let retained_head = 0..cut.head.len();
         let retained_tail = text.len() - cut.tail.len()..text.len();
         for prepared in &plan.streams {
@@ -656,6 +1141,23 @@ fn cut_whole(text: &str, notice: &str, budget: usize, plan: Option<&DeliveryPlan
                 retained_head.clone(),
                 retained_tail.clone(),
             ));
+        }
+        for pending in &plan.pending {
+            if !pending.selected {
+                continue;
+            }
+            if !pending_omitted(pending, &retention, text) {
+                continue;
+            }
+            let line = render_pending(
+                pending,
+                text,
+                retention.head.clone(),
+                retention.tail.clone(),
+            );
+            if !line.is_empty() {
+                guidance_lines.push(line);
+            }
         }
     }
     let mut out = String::with_capacity(budget);

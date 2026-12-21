@@ -5,7 +5,7 @@ use super::{
 use crate::sensitive_data::{SecretCatalog, install_scope, set_current};
 use crate::tools::bash::{BashOutcome, BashOutcomeKind, format_outcome};
 use crate::tools::output_spill::{SpillSave, SpillSkipReason, StreamKind};
-use crate::tools::spill_history::{SpillDelivery, SpillStream};
+use crate::tools::spill_history::{SpillDelivery, SpillStream, UnsavedStream};
 use std::ops::Range;
 
 /// Clears the thread-local redaction scope even when an assertion fails.
@@ -798,8 +798,20 @@ fn deliver(
         stdout_range,
         stderr_range,
         streams,
+        pending_streams: Vec::new(),
+        reads_saved_output: false,
     };
     (formatted, delivery)
+}
+
+fn history_with_delivery(
+    content: &str,
+    formatted_start: usize,
+    delivery: &SpillDelivery,
+) -> String {
+    let mut save =
+        |_stream: StreamKind, _content: &str| SpillSave::Skipped(SpillSkipReason::SpillLimit);
+    super::bash_history_content_with_delivery(content, formatted_start, delivery, &mut save, None)
 }
 
 fn line_stream(
@@ -838,7 +850,7 @@ fn issue1416_structural_line_guidance_matches_history_cut() {
         tail_starts_line: true,
     };
     let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     assert!(stored.ends_with(BASH_TRUNCATION_NOTICE));
     let guidance = stored
@@ -871,10 +883,7 @@ fn issue1416_structural_line_guidance_matches_history_cut() {
         !stored.contains(&format!("tail-{:04} payload", last)),
         "{stored}"
     );
-    assert_eq!(
-        super::bash_history_content_with_delivery(&stored, 0, &delivery),
-        stored
-    );
+    assert_eq!(history_with_delivery(&stored, 0, &delivery), stored);
     let again = bash_history_content(&stored);
     assert_eq!(again, stored);
 }
@@ -898,7 +907,7 @@ fn issue1416_structural_guidance_falls_back_when_newlines_change() {
         tail_starts_line: true,
     };
     let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     let guidance = stored
         .lines()
@@ -936,7 +945,7 @@ fn issue1416_structural_byte_guidance_uses_saved_line_start_when_length_changes(
         tail_starts_line: false,
     };
     let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     let guidance = stored
         .lines()
@@ -970,7 +979,7 @@ fn issue1416_structural_truncated_guidance_uses_truncated_word() {
         tail_starts_line: true,
     };
     let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     let guidance = stored
         .lines()
@@ -1030,7 +1039,7 @@ fn issue1416_structural_stderr_not_saved_guidance_is_rendered() {
         delivery.stderr_range.end - delivery.stderr_range.start,
         stream.len()
     );
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     let guidance = stored
         .lines()
@@ -1064,7 +1073,7 @@ fn issue1416_structural_redacted_path_omits_sed_and_user_name() {
         tail_starts_line: true,
     };
     let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     let guidance = stored
         .lines()
@@ -1110,7 +1119,7 @@ fn issue1416_structural_guidance_cap_drops_front_stream_and_single_oversize_line
         tail_starts_line: true,
     };
     let (formatted, delivery) = deliver(&stdout, &stderr, Some(stdout_spec), Some(stderr_spec));
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     assert!(
         stored
@@ -1139,7 +1148,7 @@ fn issue1416_structural_guidance_cap_drops_front_stream_and_single_oversize_line
         tail_starts_line: true,
     };
     let (formatted, delivery) = deliver(&single, "", Some(spec), None);
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     assert!(
         !stored
@@ -1168,7 +1177,7 @@ fn issue1416_structural_truncated_file_over_head_lines_uses_grep_only() {
         tail_starts_line: true,
     };
     let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
-    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
     assert_bounded(&stored);
     let guidance = stored
         .lines()
@@ -1176,4 +1185,339 @@ fn issue1416_structural_truncated_file_over_head_lines_uses_grep_only() {
         .expect("truncated guidance");
     assert!(!guidance.contains("sed -n"), "{guidance}");
     assert!(guidance.contains("grep -n PATTERN"), "{guidance}");
+}
+
+const SMALL_SAVE_DIR: &str = "/tmp/commandagent-501/s/sess-0123abcd/bash";
+
+fn deliver_pending(
+    kind: BashOutcomeKind,
+    status: &str,
+    summary: &str,
+    stdout: &str,
+    stderr: &str,
+    pending: &[StreamKind],
+) -> (String, SpillDelivery) {
+    let formatted = format_outcome(&BashOutcome {
+        kind,
+        status: Some(status.to_string()),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        elapsed_ms: 7,
+        summary: summary.to_string(),
+    });
+    let stdout_offset = formatted.find("stdout:\n").expect("stdout heading") + "stdout:\n".len();
+    let stderr_offset =
+        formatted.find("\nstderr:\n").expect("stderr heading") + "\nstderr:\n".len();
+    let stdout_range = stdout_offset..stdout_offset + stdout.len();
+    let stderr_range = stderr_offset..stderr_offset + stderr.len();
+    let mut pending_streams = Vec::new();
+    for stream in pending {
+        let range = match stream {
+            StreamKind::Stdout => stdout_range.clone(),
+            StreamKind::Stderr => stderr_range.clone(),
+        };
+        pending_streams.push(UnsavedStream {
+            stream: *stream,
+            stream_range: range,
+        });
+    }
+    let delivery = SpillDelivery {
+        formatted: formatted.clone(),
+        stdout_range,
+        stderr_range,
+        streams: Vec::new(),
+        pending_streams,
+        reads_saved_output: false,
+    };
+    (formatted, delivery)
+}
+
+fn history_with_pending_save(
+    content: &str,
+    delivery: &SpillDelivery,
+    recorded: &std::rc::Rc<std::cell::RefCell<Vec<(StreamKind, String)>>>,
+) -> String {
+    let recorded = std::rc::Rc::clone(recorded);
+    let mut save = move |stream: StreamKind, content: &str| -> SpillSave {
+        recorded.borrow_mut().push((stream, content.to_string()));
+        let name = match stream {
+            StreamKind::Stdout => "001-stdout.log",
+            StreamKind::Stderr => "002-stderr.log",
+        };
+        SpillSave::Saved(crate::tools::output_spill::SavedSpill {
+            path: std::path::PathBuf::from(format!("{SMALL_SAVE_DIR}/{name}")),
+            file_truncated: false,
+            original_bytes: content.len(),
+            original_lines: content.lines().count(),
+            saved_head_lines: 0,
+            spill_index: 1,
+        })
+    };
+    super::bash_history_content_with_delivery(
+        content,
+        0,
+        delivery,
+        &mut save,
+        Some(std::path::Path::new(SMALL_SAVE_DIR)),
+    )
+}
+
+#[test]
+fn issue1473_pending_small_stream_line_guidance_saves_once() {
+    let stdout = numbered("small", 1, 120);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        "",
+        &[StreamKind::Stdout],
+    );
+    assert!(formatted.len() > BASH_HISTORY_MAX_BYTES);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].0, StreamKind::Stdout);
+    assert_eq!(saves[0].1, stdout);
+    drop(saves);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .unwrap_or_else(|| panic!("no guidance in {stored}"));
+    assert!(guidance.contains(SMALL_SAVE_DIR), "{guidance}");
+    assert!(guidance.contains("; lines "), "{guidance}");
+    assert!(guidance.contains("read them with sed -n '"), "{guidance}");
+    assert!(guidance.contains("or grep -n PATTERN "), "{guidance}");
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1473_pending_small_stream_byte_guidance_and_tail_cancel_fallback() {
+    let marker = "UNIQUE-UNIT-BYTE-MARKER";
+    let single = format!(
+        "{}{}{}",
+        "a".repeat(1_600),
+        marker,
+        "b".repeat(8_000 - 1_600 - marker.len())
+    );
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &single,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert_eq!(recorded.borrow().len(), 1);
+    assert_eq!(recorded.borrow()[0].1, single);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .unwrap_or_else(|| panic!("no byte guidance in {stored}"));
+    assert!(guidance.contains("; bytes "), "{guidance}");
+    assert!(guidance.contains("read them with tail -c +"), "{guidance}");
+    assert!(guidance.contains(" | head -c "), "{guidance}");
+    assert_eq!(bash_history_content(&stored), stored);
+
+    let tail_cancel = format!(
+        "{} sk- sk-xxxxxxxxxxxxxx",
+        "a".repeat(8_000 - " sk- sk-xxxxxxxxxxxxxx".len())
+    );
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &tail_cancel,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert_eq!(recorded.borrow().len(), 1);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .unwrap_or_else(|| panic!("no fallback guidance in {stored}"));
+    assert!(
+        guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(!guidance.contains("; bytes "), "{guidance}");
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1473_pending_small_stream_cut_whole_multiline_summary_saves() {
+    let stdout = numbered("multi", 1, 120);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::CommandFailed,
+        "exit status: 1",
+        "error one\nerror two",
+        &stdout,
+        "",
+        &[StreamKind::Stdout],
+    );
+    assert_eq!(formatted_sections(&formatted), None);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].0, StreamKind::Stdout);
+    assert_eq!(saves[0].1, stdout);
+    drop(saves);
+    assert!(
+        stored
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{stored}"
+    );
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1473_pending_reads_saved_output_flag_skips_small_save_and_unomitted_stream_is_not_saved() {
+    let stdout = numbered("flag", 1, 120);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        "",
+        &[StreamKind::Stdout],
+    );
+    delivery.reads_saved_output = true;
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(recorded.borrow().is_empty(), "{:?}", recorded.borrow());
+    assert!(
+        !stored
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{stored}"
+    );
+
+    let small = numbered("small", 1, 4);
+    let big = numbered("big", 1, 220);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &small,
+        &big,
+        &[StreamKind::Stdout, StreamKind::Stderr],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{saves:?}");
+    assert_eq!(saves[0].0, StreamKind::Stderr);
+    assert_eq!(saves[0].1, big);
+}
+
+#[test]
+fn issue1473_pending_shrink_loop_saves_each_stream_once() {
+    let length = 8_000usize;
+    let provisional = "a".repeat(length);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &provisional,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let notice = super::scrub_preserving_layout(BASH_TRUNCATION_NOTICE);
+    let scrubbed = super::scrub_preserving_layout(&formatted);
+    let sections = formatted_sections(&scrubbed).expect("sections");
+    let mut plan = super::prepare_delivery(
+        &formatted,
+        0,
+        &delivery,
+        &scrubbed,
+        Some(std::path::Path::new(SMALL_SAVE_DIR)),
+    )
+    .expect("plan");
+    super::select_pending_streams(&mut plan, Some(&sections), &scrubbed, &notice);
+    let (_metadata, stdout_cut, _stderr_cut) =
+        super::sections_cuts(&sections, &notice, BASH_HISTORY_MAX_BYTES, plan.reservation);
+    assert!(stdout_cut.cut);
+    let tail_rel = sections.stdout.len() - stdout_cut.tail.len();
+    assert!(tail_rel > 4, "tail starts at {tail_rel}");
+    let token_pos = tail_rel - 3;
+    let mut stdout = String::with_capacity(length);
+    stdout.push_str(&"a".repeat(token_pos));
+    stdout.push_str("zzzsk-");
+    stdout.push(' ');
+    let used = token_pos + 7;
+    stdout.push_str(&"b".repeat(length - used));
+    assert_eq!(stdout.len(), length);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let scrubbed = super::scrub_preserving_layout(&formatted);
+    let sections = formatted_sections(&scrubbed).expect("sections");
+    let (_metadata, stdout_cut, _stderr_cut) =
+        super::sections_cuts(&sections, &notice, BASH_HISTORY_MAX_BYTES, plan.reservation);
+    assert!(
+        stdout_cut.tail.starts_with("sk-"),
+        "tail must start at sk-: {:?}",
+        &stdout_cut.tail[..stdout_cut.tail.len().min(12)]
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{saves:?}");
+    assert_eq!(saves[0].0, StreamKind::Stdout);
+    assert_eq!(saves[0].1, stdout);
+    drop(saves);
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1473_structural_byte_guidance_tail_content_cancel_falls_back() {
+    let head = "a".repeat(7_978);
+    let marker = "[commandagent: marker]";
+    let tail = format!("{} sk- sk-xxxxxxxxxxxxxx", "b".repeat(16_000));
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let original_bytes = stream.len();
+    let original_lines = stream.lines().count();
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes,
+        original_lines,
+        byte_basis: true,
+        save: saved_file(STRUCT_STDOUT, false, original_bytes, original_lines, 0),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .unwrap_or_else(|| panic!("no guidance in {stored}"));
+    assert!(
+        guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(!guidance.contains("; bytes "), "{guidance}");
+    assert_eq!(bash_history_content(&stored), stored);
 }
