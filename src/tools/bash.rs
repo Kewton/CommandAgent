@@ -24,6 +24,9 @@ const MAX_STREAM_BYTES: usize = 24_000;
 /// 16,000 at the tail; failures usually sit at the end of the output.
 const BASH_STREAM_HEAD_BYTES: usize = 8_000;
 const BASH_STREAM_HEADING: &str = "bash output truncated";
+/// Issue #1475: of the 128,000-byte Kev delegation cap, keep 42,000 at the
+/// head and the rest at the tail (the #1415 one-third/two-thirds split).
+const KEV_DELEGATED_HEAD_BYTES: usize = 42_000;
 /// The fixed text that replaces the caller's command in an error message.
 /// Issue #557 keeps the error kind and prefix but never echoes the command.
 const OMITTED_COMMAND: &str = "command text omitted";
@@ -1397,7 +1400,7 @@ fn spill_read_only_rejection(path: &str, root: &Path) -> BashPathConfinementReje
 #[cfg(test)]
 fn truncate_stream(value: &str) -> String {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        truncate_kev_delegated_stream(value)
+        truncate_kev_delegated_stream(value, 0)
     } else {
         truncate_bash_stream(value)
     }
@@ -1461,7 +1464,7 @@ fn finalize_stream(
 
 fn truncate_stream_for_output(value: &str, dropped_bytes: u64) -> String {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        return truncate_kev_delegated_stream(value);
+        return truncate_kev_delegated_stream(value, dropped_bytes);
     }
     if dropped_bytes == 0 {
         return truncate_bash_stream(value);
@@ -1523,7 +1526,7 @@ fn truncate_stream_with_spill_layout(
     seam_line: Option<&str>,
 ) -> (String, Option<StreamLayout>) {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        return (truncate_kev_delegated_stream(value), None);
+        return (truncate_kev_delegated_stream(value, dropped_bytes), None);
     }
     if value.len() <= MAX_STREAM_BYTES {
         return (value.to_string(), None);
@@ -1751,15 +1754,25 @@ fn truncate_bash_stream(value: &str) -> String {
     )
 }
 
-/// Kev-enabled Bash keeps the pre-#1415 head-only cap. Whether it also moves to
-/// the head + tail helper is decided after the Issue #1420 evaluation.
-fn truncate_kev_delegated_stream(value: &str) -> String {
+/// Kev-enabled Bash delegates at most `KEV_DELEGATED_MAX_BYTES` of the
+/// head and tail to CommandKev (Issue #1475), keeping failures at the end.
+fn truncate_kev_delegated_stream(value: &str, dropped_bytes: u64) -> String {
     let limit = crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES;
-    crate::util::excerpt_with_newline_marker(
+    let parts = crate::util::head_tail_excerpt_parts(
         value,
         limit,
-        &format!("[commandagent: bash output truncated at {limit} bytes]"),
-    )
+        KEV_DELEGATED_HEAD_BYTES,
+        BASH_STREAM_HEADING,
+    );
+    if dropped_bytes == 0 {
+        return parts.text;
+    }
+    let Some(marker_range) = parts.marker.clone() else {
+        return parts.text;
+    };
+    let marker =
+        crate::tools::output_spill::dropped_stream_marker(BASH_STREAM_HEADING, dropped_bytes);
+    replace_excerpt_marker(&parts, marker_range, &marker).0
 }
 
 pub fn annotate_outside_workspace_output(value: &str, root: &Path) -> String {
@@ -2527,20 +2540,51 @@ mod tests {
     }
 
     #[test]
-    fn bash_kev_delegated_truncation_keeps_head_only() {
+    fn bash_kev_delegated_truncation_keeps_head_and_tail_with_line_marker() {
         let value: String = (0..12_000).map(|n| format!("line-{n:05}\n")).collect();
         assert!(
             value.len() > crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES,
             "{}",
             value.len()
         );
-        let truncated = truncate_kev_delegated_stream(&value);
+        let truncated = truncate_kev_delegated_stream(&value, 0);
         assert!(truncated.starts_with("line-00000\n"), "{truncated}");
-        assert!(
-            truncated.ends_with("bash output truncated at 128000 bytes]"),
+        assert!(truncated.ends_with("line-11999\n"), "{truncated}");
+        assert_eq!(
+            truncated
+                .lines()
+                .filter(|line| line.starts_with("[commandagent: bash output truncated"))
+                .count(),
+            1,
             "{truncated}"
         );
-        assert!(!truncated.contains("line-11999"), "{truncated}");
+        let (head, marker, tail) = split_excerpt_for_kev_test(&truncated);
+        let total_lines = value.lines().count();
+        let head_lines = head.lines().count();
+        let tail_lines = tail.lines().count();
+        let first = head_lines + 1;
+        let last = total_lines - tail_lines;
+        let omitted_lines = last - first + 1;
+        let omitted_bytes = value.len() - head.len() - tail.len();
+        assert_eq!(
+            marker,
+            format!(
+                "[commandagent: bash output truncated: omitted lines {first}-{last} ({omitted_lines} lines, {omitted_bytes} bytes) of {total_lines}; kept first {} and last {} bytes]",
+                head.len(),
+                tail.len()
+            )
+        );
+        assert!(
+            head.len() + tail.len() <= crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES,
+            "kept {} bytes",
+            head.len() + tail.len()
+        );
+    }
+
+    fn split_excerpt_for_kev_test(excerpt: &str) -> (&str, &str, &str) {
+        let start = excerpt.find("[commandagent:").expect("marker line");
+        let end = start + excerpt[start..].find('\n').expect("marker newline");
+        (&excerpt[..start], &excerpt[start..end], &excerpt[end + 1..])
     }
 
     #[test]
@@ -3767,7 +3811,7 @@ mod tests {
 
         let (prepared, _) = prepare_stream(&mut raw, Some(&seam), dir.path(), Some(&context), &[]);
         let kev_input = prepared.clone();
-        let kev_output = truncate_kev_delegated_stream(&prepared);
+        let kev_output = truncate_kev_delegated_stream(&prepared, 0);
 
         for (label, text) in [
             ("prepared Kev input", kev_input.as_str()),
