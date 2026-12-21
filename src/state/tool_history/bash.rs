@@ -240,6 +240,7 @@ struct PreparedPending<'a> {
     max_len: usize,
     selected: bool,
     rejected: bool,
+    dropped: bool,
     save: Option<SpillSave>,
 }
 
@@ -316,6 +317,9 @@ fn build_scrub_map(
     for pending in &delivery.pending_streams {
         add_formatted(&pending.stream_range, &mut boundaries)?;
     }
+    for dropped in &delivery.dropped_streams {
+        add_formatted(&dropped.stream_range, &mut boundaries)?;
+    }
     let stdout_start = formatted_start.checked_add(delivery.stdout_range.start)?;
     let stderr_start = formatted_start.checked_add(delivery.stderr_range.start)?;
     let stdout_heading_start = stdout_start.checked_sub(STDOUT_HEADING.len())?;
@@ -371,7 +375,29 @@ fn max_history_guidance_len(
     bash_dir: Option<&Path>,
     original_bytes: usize,
     original_lines: usize,
+    dropped: bool,
 ) -> usize {
+    if dropped {
+        let skipped = SpillSave::Skipped(SpillSkipReason::SpillLimit);
+        return max_line_guidance_len(
+            stream,
+            &skipped,
+            false,
+            false,
+            original_bytes,
+            original_lines,
+            1,
+        )
+        .max(max_byte_guidance_len(
+            stream,
+            &skipped,
+            false,
+            false,
+            original_bytes,
+            original_lines,
+            1,
+        ));
+    }
     let path = preview_history_spill_path(bash_dir, stream);
     let path_text = path.to_string_lossy();
     let path_redacted = scrub_preserving_layout(path_text.as_ref()) != path_text.as_ref();
@@ -442,7 +468,10 @@ fn prepare_delivery<'a>(
     whole_scrubbed: &str,
     bash_dir: Option<&Path>,
 ) -> Option<DeliveryPlan<'a>> {
-    if delivery.streams.is_empty() && delivery.pending_streams.is_empty() {
+    if delivery.streams.is_empty()
+        && delivery.pending_streams.is_empty()
+        && delivery.dropped_streams.is_empty()
+    {
         return None;
     }
     let map = build_scrub_map(content, formatted_start, delivery, whole_scrubbed);
@@ -530,6 +559,7 @@ fn prepare_delivery<'a>(
             bash_dir,
             original_bytes,
             original_lines,
+            false,
         );
         pending.push(PreparedPending {
             stream: pending_stream.stream,
@@ -540,6 +570,43 @@ fn prepare_delivery<'a>(
             max_len,
             selected: false,
             rejected: false,
+            dropped: false,
+            save: None,
+        });
+    }
+    for dropped_stream in &delivery.dropped_streams {
+        let Some(original) = delivery.formatted.get(dropped_stream.stream_range.clone()) else {
+            continue;
+        };
+        if original.is_empty() {
+            continue;
+        }
+        let mapped = map.as_ref().and_then(|map| {
+            map.map_range(
+                formatted_start,
+                &dropped_stream.stream_range,
+                whole_scrubbed,
+            )
+        });
+        let original_bytes = original.len();
+        let original_lines = original.lines().count();
+        let max_len = max_history_guidance_len(
+            dropped_stream.stream,
+            bash_dir,
+            original_bytes,
+            original_lines,
+            true,
+        );
+        pending.push(PreparedPending {
+            stream: dropped_stream.stream,
+            original,
+            original_bytes,
+            original_lines,
+            mapped,
+            max_len,
+            selected: false,
+            rejected: false,
+            dropped: true,
             save: None,
         });
     }
@@ -909,7 +976,11 @@ fn save_selected_pending(
         if !pending.selected || pending.save.is_some() {
             continue;
         }
-        pending.save = Some(save(pending.stream, pending.original));
+        pending.save = Some(if pending.dropped {
+            SpillSave::Skipped(SpillSkipReason::SpillLimit)
+        } else {
+            save(pending.stream, pending.original)
+        });
     }
 }
 
@@ -928,6 +999,7 @@ fn render_pending_fallback(
     save: &SpillSave,
     path_redacted: bool,
 ) -> String {
+    let dropped_bytes = u64::from(pending.dropped);
     if pending_byte_basis_fallback(pending.original) {
         render_byte_guidance(&ByteGuidance {
             stream: pending.stream,
@@ -939,7 +1011,7 @@ fn render_pending_fallback(
             total_bytes: 0,
             command_start: 1,
             command_len: 3_000,
-            dropped_bytes: 0,
+            dropped_bytes,
         })
     } else {
         render_line_guidance(&LineGuidance {
@@ -951,7 +1023,7 @@ fn render_pending_fallback(
             last: 0,
             total: 0,
             sed_end: None,
-            dropped_bytes: 0,
+            dropped_bytes,
         })
     }
 }
@@ -1026,7 +1098,7 @@ fn render_pending(
                             total_bytes,
                             command_start,
                             command_len,
-                            dropped_bytes: 0,
+                            dropped_bytes: u64::from(pending.dropped),
                         })
                     } else {
                         render_pending_fallback(pending, save, path_redacted)
@@ -1055,7 +1127,7 @@ fn render_pending(
                         last,
                         total,
                         sed_end: sed_end_option,
-                        dropped_bytes: 0,
+                        dropped_bytes: u64::from(pending.dropped),
                     })
                 }
             } else {

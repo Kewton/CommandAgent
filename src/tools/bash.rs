@@ -465,7 +465,12 @@ where
             &outcome,
             stdout_layout,
             stderr_layout,
-            (stdout_original_len, stderr_original_len),
+            (
+                stdout_original_len,
+                stderr_original_len,
+                output.stdout_dropped_bytes,
+                output.stderr_dropped_bytes,
+            ),
             &command,
             root,
         );
@@ -1630,11 +1635,12 @@ fn record_stream_delivery(
     outcome: &BashOutcome,
     stdout_layout: Option<StreamLayout>,
     stderr_layout: Option<StreamLayout>,
-    original_lengths: (usize, usize),
+    stream_sizes: (usize, usize, u64, u64),
     command: &str,
     root: &Path,
 ) {
-    let (stdout_original_len, stderr_original_len) = original_lengths;
+    let (stdout_original_len, stderr_original_len, stdout_dropped_bytes, stderr_dropped_bytes) =
+        stream_sizes;
     if crate::minimal_loop::kev_client::is_kev_enabled() {
         return;
     }
@@ -1653,8 +1659,17 @@ fn record_stream_delivery(
     let stderr_range = stderr_offset..stderr_offset + outcome.stderr.len();
     let mut streams = Vec::new();
     let mut pending_streams = Vec::new();
+    let mut dropped_streams = Vec::new();
     if let Some(layout) = stdout_layout {
         streams.push(layout.into_spill(StreamKind::Stdout, stdout_range.clone(), stdout_offset));
+    } else if stdout_dropped_bytes > 0
+        && stdout_original_len > 0
+        && stdout_original_len <= MAX_STREAM_BYTES
+    {
+        dropped_streams.push(UnsavedStream {
+            stream: StreamKind::Stdout,
+            stream_range: stdout_range.clone(),
+        });
     } else if stdout_original_len > 0 && stdout_original_len <= MAX_STREAM_BYTES {
         pending_streams.push(UnsavedStream {
             stream: StreamKind::Stdout,
@@ -1663,13 +1678,21 @@ fn record_stream_delivery(
     }
     if let Some(layout) = stderr_layout {
         streams.push(layout.into_spill(StreamKind::Stderr, stderr_range.clone(), stderr_offset));
+    } else if stderr_dropped_bytes > 0
+        && stderr_original_len > 0
+        && stderr_original_len <= MAX_STREAM_BYTES
+    {
+        dropped_streams.push(UnsavedStream {
+            stream: StreamKind::Stderr,
+            stream_range: stderr_range.clone(),
+        });
     } else if stderr_original_len > 0 && stderr_original_len <= MAX_STREAM_BYTES {
         pending_streams.push(UnsavedStream {
             stream: StreamKind::Stderr,
             stream_range: stderr_range.clone(),
         });
     }
-    if streams.is_empty() && pending_streams.is_empty() {
+    if streams.is_empty() && pending_streams.is_empty() && dropped_streams.is_empty() {
         return;
     }
     let reads_saved_output = command_reads_session_spill(command, root, &spill.allowed_read_dirs());
@@ -1679,6 +1702,7 @@ fn record_stream_delivery(
         stderr_range,
         streams,
         pending_streams,
+        dropped_streams,
         reads_saved_output,
     });
 }
@@ -3796,7 +3820,7 @@ mod tests {
             &at_4000,
             None,
             None,
-            (at_4000.stdout.len(), 0),
+            (at_4000.stdout.len(), 0, 0, 0),
             "printf ok",
             &workspace,
         );
@@ -3809,7 +3833,7 @@ mod tests {
             &at_4001,
             None,
             None,
-            (at_4001.stdout.len(), 0),
+            (at_4001.stdout.len(), 0, 0, 0),
             "printf ok",
             &workspace,
         );
@@ -3838,7 +3862,7 @@ mod tests {
             &oversize,
             None,
             None,
-            (MAX_STREAM_BYTES + 1, 0),
+            (MAX_STREAM_BYTES + 1, 0, 0, 0),
             "printf x",
             &workspace,
         );

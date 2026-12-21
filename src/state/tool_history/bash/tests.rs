@@ -846,6 +846,7 @@ fn deliver(
         stderr_range,
         streams,
         pending_streams: Vec::new(),
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -1274,6 +1275,7 @@ fn deliver_pending(
         stderr_range,
         streams: Vec::new(),
         pending_streams,
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -1811,6 +1813,7 @@ fn issue1473_b3_budget_reselection_saves_newly_cut_stderr_shape_a() {
         Some(std::path::Path::new(SMALL_SAVE_DIR)),
         stdout_len,
         1,
+        false,
     ) + 1;
     let (half, stderr_len) = fixed_sections_len(&formatted, &notice, reservation);
     let (stdout, _tail_rel) = stdout_with_tail_token(stdout_len, half);
@@ -2021,6 +2024,7 @@ fn deliver_property(
         stderr_range,
         streams,
         pending_streams,
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
