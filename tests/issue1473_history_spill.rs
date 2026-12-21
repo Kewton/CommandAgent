@@ -680,6 +680,11 @@ fn issue1473_loop_small_history_spill_covers_sizes_and_shapes() {
                         first >= 1 && first <= last && last <= total,
                         "{name}: {first}-{last} of {total}"
                     );
+                    let last_line = lines[last - 1];
+                    assert!(
+                        !first_message.contains(last_line),
+                        "{name}: omitted line {last} is visible: {last_line}"
+                    );
                     if first <= total {
                         let first_line = lines[first - 1];
                         assert!(
@@ -690,6 +695,14 @@ fn issue1473_loop_small_history_spill_covers_sizes_and_shapes() {
                             next_message.contains(first_line),
                             "{name}: reading {} must return line {first}: {next_message}",
                             read.stream
+                        );
+                    }
+                    if last < total {
+                        let after_last = lines[last];
+                        assert!(
+                            first_message.contains(after_last),
+                            "{name}: line {} after the omitted range is not visible: {first_message}",
+                            last + 1
                         );
                     }
                 }
@@ -1025,10 +1038,10 @@ fn issue1473_timeout_cancel_and_split_do_not_carry_delivery() {
     write_fixture(&ws, "big.txt", &big);
 
     let timeout = run_bash_cmd(
-        "cat big.txt; sleep 2",
+        "cat big.txt; sleep 20",
         &ws,
         &store,
-        Duration::from_millis(600),
+        Duration::from_secs(10),
     );
     assert_eq!(timeout.kind, BashOutcomeKind::Timeout);
     let timeout_message = history_message(&timeout, &store, "call-timeout");
@@ -1053,6 +1066,44 @@ fn issue1473_timeout_cancel_and_split_do_not_carry_delivery() {
     assert!(
         !small_message.contains("[commandagent: full stdout saved to"),
         "{small_message}"
+    );
+
+    let pending_timeout = run_bash_cmd(
+        "cat big.txt; sleep 20",
+        &ws,
+        &store,
+        Duration::from_secs(10),
+    );
+    assert_eq!(pending_timeout.kind, BashOutcomeKind::Timeout);
+    let pending_timeout_formatted = format_outcome(&pending_timeout);
+    let before_small = bash_file_count(&store);
+    let small_after_pending = run_bash_cmd(
+        "printf 'small-while-timeout-pending\\n'",
+        &ws,
+        &store,
+        Duration::from_secs(60),
+    );
+    assert_eq!(small_after_pending.kind, BashOutcomeKind::Success);
+    let pending_timeout_message = tool_message(
+        &store,
+        "Bash",
+        Some("call-timeout-pending".to_string()),
+        pending_timeout_formatted,
+    )
+    .content;
+    assert!(
+        pending_timeout_message.len() <= 4_000,
+        "{} bytes",
+        pending_timeout_message.len()
+    );
+    assert!(
+        !pending_timeout_message.contains("[commandagent: full stdout saved to"),
+        "{pending_timeout_message}"
+    );
+    assert_eq!(
+        bash_file_count(&store),
+        before_small,
+        "{pending_timeout_message}"
     );
 
     let big_outcome = run_bash_cmd("cat big.txt", &ws, &store, Duration::from_secs(60));
@@ -1176,24 +1227,20 @@ fn issue1473_small_history_spill_scrubs_bounds_ranges_and_secret_files() {
     let saved = fs::read_to_string(&path).expect("read saved");
     assert_eq!(saved, outcome.stdout);
     assert!(!saved.contains(secret));
-    if line.contains("; lines ") {
-        let (first, last, total) = parse_line_range(line);
-        let saved_lines: Vec<&str> = saved.lines().collect();
-        assert_eq!(total, saved_lines.len(), "{line}");
-        assert!(first >= 1 && first <= last && last <= total, "{line}");
-        assert!(
-            !message.contains(saved_lines[first - 1]),
-            "first omitted line visible: {line}"
-        );
-        assert!(
-            !message.contains(saved_lines[last - 1]),
-            "last omitted line visible: {line}"
-        );
-    } else if line.contains("; bytes ") {
-        let (start, end, total) = parse_byte_range(line);
-        assert_eq!(total, saved.len(), "{line}");
-        assert!(start >= 1 && start <= end && end <= total, "{line}");
-    }
+    assert!(line.contains("; lines "), "{line}");
+    assert!(!line.contains("; bytes "), "{line}");
+    let (first, last, total) = parse_line_range(line);
+    let saved_lines: Vec<&str> = saved.lines().collect();
+    assert_eq!(total, saved_lines.len(), "{line}");
+    assert!(first >= 1 && first <= last && last <= total, "{line}");
+    assert!(
+        !message.contains(saved_lines[first - 1]),
+        "first omitted line visible: {line}"
+    );
+    assert!(
+        !message.contains(saved_lines[last - 1]),
+        "last omitted line visible: {line}"
+    );
 
     // Scrub changes the number of newlines: ranges are not guessed.
     let (_temp, ws, store) = workspace_store("sess-newline-1473");
@@ -1360,10 +1407,6 @@ fn issue1473_long_saved_path_stays_within_history_budget() {
     assert_eq!(outcome.kind, BashOutcomeKind::Success);
     let message = history_message(&outcome, &store, "call-extreme-path");
     assert!(message.len() <= 4_000, "{} bytes", message.len());
-    if let Some(line) = saved_guidance(&message, "stdout") {
-        let path = saved_path_from_guidance(line);
-        assert!(path.is_file(), "{}", path.display());
-    } else {
-        assert_eq!(bash_file_count(&store), 0, "{message}");
-    }
+    assert!(saved_guidance(&message, "stdout").is_none(), "{message}");
+    assert_eq!(bash_file_count(&store), 0, "{message}");
 }
