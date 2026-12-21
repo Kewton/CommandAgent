@@ -3391,35 +3391,64 @@ mod tests {
     }
 
     #[test]
-    fn issue1416_two_timeout_strategy_feedback_leaves_no_pending_delivery() {
-        let _sandbox = SandboxTestState::acquire();
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("ws");
-        std::fs::create_dir_all(&workspace).unwrap();
-        let store = SpillStore::with_root(
-            &temp.path().join("spill"),
-            "sess-timeout-clear",
-            false,
-            std::time::SystemTime::now(),
-            None,
-        );
-        let command = "awk 'BEGIN { for (i = 1; i <= 1200; i++) printf \"timeout-line-%04d payload payload\\n\", i; fflush() }'; sleep 2";
-        for _ in 0..2 {
+    fn issue1416_timed_out_delivery_is_not_carried_into_next_bash() {
+        fn run_case(suffix: &str, run_small_after: bool) -> bool {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().join("ws");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let store = SpillStore::with_root(
+                &temp.path().join("spill"),
+                suffix,
+                false,
+                std::time::SystemTime::now(),
+                None,
+            );
+            let command = "awk 'BEGIN { for (i = 1; i <= 1200; i++) printf \"timeout-line-%04d payload payload\\n\", i; fflush() }'; sleep 60";
             let outcome = run_structured_cancel_and_force_with_spill(
                 command,
                 &workspace,
                 false,
-                Duration::from_millis(400),
+                Duration::from_secs(10),
                 || false,
                 || false,
                 &store,
             )
             .unwrap();
             assert_eq!(outcome.kind, BashOutcomeKind::Timeout);
-            assert!(store.take_history_delivery().is_some());
-            store.clear_history_delivery();
-            assert!(store.take_history_delivery().is_none());
+            if run_small_after {
+                let small = run_structured_cancel_and_force_with_spill(
+                    "printf small",
+                    &workspace,
+                    false,
+                    Duration::from_secs(30),
+                    || false,
+                    || false,
+                    &store,
+                )
+                .unwrap();
+                assert_eq!(small.kind, BashOutcomeKind::Success);
+                store.take_history_delivery().is_none()
+            } else {
+                store.take_history_delivery().is_some()
+            }
         }
-        assert!(store.take_history_delivery().is_none());
+        let _sandbox = SandboxTestState::acquire();
+        let generation = crate::tools::os_sandbox::current_test_sandbox_generation();
+        let pending = std::thread::spawn(move || {
+            crate::tools::os_sandbox::adopt_test_sandbox_generation(generation);
+            run_case("sess-timeout-pending", false)
+        });
+        let carried = std::thread::spawn(move || {
+            crate::tools::os_sandbox::adopt_test_sandbox_generation(generation);
+            run_case("sess-timeout-carried", true)
+        });
+        assert!(
+            pending.join().expect("pending thread"),
+            "timeout must leave a pending history delivery"
+        );
+        assert!(
+            carried.join().expect("carried thread"),
+            "small Bash must clear the previous timeout delivery"
+        );
     }
 }
