@@ -179,11 +179,20 @@ fn run_child(
     let blobs = parent.join(format!("blobs-{scenario}"));
     let work = parent.join(format!("work-{scenario}"));
     for path in [&home, &blobs, &work] {
-        let _ = std::fs::remove_dir_all(path);
+        if path.exists() {
+            let base = path.file_name().expect("child dir name").to_string_lossy();
+            let mut index = 0usize;
+            let displaced = loop {
+                let candidate = parent.join(format!(".{base}.previous-{index}"));
+                if !candidate.exists() {
+                    break candidate;
+                }
+                index += 1;
+            };
+            std::fs::rename(path, displaced).expect("rename previous child directory");
+        }
+        std::fs::create_dir_all(path).unwrap();
     }
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&blobs).unwrap();
-    std::fs::create_dir_all(&work).unwrap();
     let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
 
     let mut command = Command::new(std::env::current_exe().expect("test binary"));
@@ -461,6 +470,55 @@ fn disabled_and_non_blocking_kev_leave_requests_and_events_unchanged() {
     );
 }
 
+#[test]
+fn estimated_token_counts_are_normalized_without_dropping_other_fields() {
+    let baseline = json!({
+        "estimated_prompt_tokens_sent": 583,
+        "estimated_stable_prefix_chars": 0,
+        "prompt_messages": 3,
+    });
+    let different_token_counts = json!({
+        "estimated_prompt_tokens_sent": 584,
+        "estimated_stable_prefix_chars": 640,
+        "prompt_messages": 3,
+    });
+    assert_eq!(
+        normalize_value(&baseline),
+        normalize_value(&different_token_counts)
+    );
+
+    let missing_key = json!({
+        "estimated_prompt_tokens_sent": 583,
+        "prompt_messages": 3,
+    });
+    assert_ne!(normalize_value(&baseline), normalize_value(&missing_key));
+
+    let different_neighbor = json!({
+        "estimated_prompt_tokens_sent": 583,
+        "estimated_stable_prefix_chars": 0,
+        "prompt_messages": 4,
+    });
+    assert_ne!(
+        normalize_value(&baseline),
+        normalize_value(&different_neighbor)
+    );
+
+    let non_number = json!({
+        "estimated_prompt_tokens_sent": "583",
+        "estimated_stable_prefix_chars": 0,
+        "prompt_messages": 3,
+    });
+    let other_non_number = json!({
+        "estimated_prompt_tokens_sent": "584",
+        "estimated_stable_prefix_chars": 0,
+        "prompt_messages": 3,
+    });
+    assert_ne!(
+        normalize_value(&non_number),
+        normalize_value(&other_non_number)
+    );
+}
+
 // ---------------------------------------------------------------- child side
 
 #[derive(Clone)]
@@ -636,7 +694,18 @@ fn normalize_value(value: &Value) -> Value {
                             | "client_latency_ms"
                     )
                 })
-                .map(|(key, value)| (key.clone(), normalize_value(value)))
+                .map(|(key, value)| {
+                    let normalized = if matches!(
+                        key.as_str(),
+                        "estimated_prompt_tokens_sent" | "estimated_stable_prefix_chars"
+                    ) && value.is_number()
+                    {
+                        Value::String("<N>".to_string())
+                    } else {
+                        normalize_value(value)
+                    };
+                    (key.clone(), normalized)
+                })
                 .collect(),
         ),
         Value::Array(items) => Value::Array(items.iter().map(normalize_value).collect()),
