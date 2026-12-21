@@ -685,7 +685,7 @@ pub(super) fn render_guidance_line(
                 let _ = path;
                 let _ = head_lines;
                 format!(
-                    "[commandagent: full {stream} saved, but its path is redacted here; bytes {start_byte}-{end_byte} of {total_bytes} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                    "[commandagent: truncated {stream} saved, but its path is redacted here; bytes {start_byte}-{end_byte} of {total_bytes} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                 )
             }
             GuidanceKind::TruncatedFile {
@@ -693,7 +693,7 @@ pub(super) fn render_guidance_line(
             } => {
                 let quoted = crate::tools::output_spill::quote_spill_path(path);
                 format!(
-                    "[commandagent: full {stream} saved to {quoted}; bytes {start_byte}-{end_byte} of {total_bytes} are omitted above; read them with tail -c +{command_start} {quoted} | head -c {command_len} or grep -n -o PATTERN {quoted}; original lines 1-{head_lines} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                    "[commandagent: truncated {stream} saved to {quoted}; bytes {start_byte}-{end_byte} of {total_bytes} are omitted above; read them with tail -c +{command_start} {quoted} | head -c {command_len} or grep -n -o PATTERN {quoted}; original lines 1-{head_lines} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                 )
             }
             GuidanceKind::SavedBytes { path, .. } if path_redacted => {
@@ -734,7 +734,7 @@ pub(super) fn render_guidance_line(
             GuidanceKind::TruncatedFile { path, .. } if path_redacted => {
                 let _ = path;
                 format!(
-                    "[commandagent: full {stream} saved, but its path is redacted here; lines {first}-{last} of {total} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                    "[commandagent: truncated {stream} saved, but its path is redacted here; lines {first}-{last} of {total} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                 )
             }
             GuidanceKind::TruncatedFile {
@@ -748,7 +748,7 @@ pub(super) fn render_guidance_line(
                     None => format!("grep -n PATTERN {quoted}"),
                 };
                 format!(
-                    "[commandagent: full {stream} saved to {quoted}; lines {first}-{last} of {total} are omitted above; read them with {read}; original lines 1-{head_lines} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                    "[commandagent: truncated {stream} saved to {quoted}; lines {first}-{last} of {total} are omitted above; read them with {read}; original lines 1-{head_lines} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                 )
             }
             GuidanceKind::SavedLines { path, .. } if path_redacted => {
@@ -835,25 +835,25 @@ pub(super) fn max_guidance_len(marker: &ParsedMarker, path_redacted: bool) -> us
             if marker.numbers.byte_basis {
                 if path_redacted {
                     format!(
-                        "[commandagent: full {stream} saved, but its path is redacted here; bytes {wide}-{wide} of {wide} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                        "[commandagent: truncated {stream} saved, but its path is redacted here; bytes {wide}-{wide} of {wide} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                     )
                     .len()
                 } else {
                     let quoted = crate::tools::output_spill::quote_spill_path(path);
                     format!(
-                        "[commandagent: full {stream} saved to {quoted}; bytes {wide}-{wide} of {wide} are omitted above; read them with tail -c +{wide} {quoted} | head -c {wide} or grep -n -o PATTERN {quoted}; original lines 1-{wide} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                        "[commandagent: truncated {stream} saved to {quoted}; bytes {wide}-{wide} of {wide} are omitted above; read them with tail -c +{wide} {quoted} | head -c {wide} or grep -n -o PATTERN {quoted}; original lines 1-{wide} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                     )
                     .len()
                 }
             } else if path_redacted {
                 format!(
-                    "[commandagent: full {stream} saved, but its path is redacted here; lines {wide}-{wide} of {wide} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                    "[commandagent: truncated {stream} saved, but its path is redacted here; lines {wide}-{wide} of {wide} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                 )
                 .len()
             } else {
                 let quoted = crate::tools::output_spill::quote_spill_path(path);
                 format!(
-                    "[commandagent: full {stream} saved to {quoted}; lines {wide}-{wide} of {wide} are omitted above; read them with sed -n '{wide},{wide}p' {quoted} or grep -n PATTERN {quoted}; original lines 1-{wide} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                    "[commandagent: truncated {stream} saved to {quoted}; lines {wide}-{wide} of {wide} are omitted above; read them with sed -n '{wide},{wide}p' {quoted} or grep -n PATTERN {quoted}; original lines 1-{wide} keep their numbers; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
                 )
                 .len()
             }

@@ -236,16 +236,22 @@ fn cut_sections(
     };
     let stdout_cut = cut_stream(sections.stdout, stdout_share, "stdout");
     let stderr_cut = cut_stream(sections.stderr, stderr_share, "stderr");
+    let mut stdout_search = 0usize;
+    let mut stderr_search = 0usize;
     let mut guidance_lines = Vec::new();
     for entry in entries {
-        let (cut, length_changed) = match entry.marker.stream {
-            Stream::Stdout => (&stdout_cut, stdout_len_changed),
-            Stream::Stderr => (&stderr_cut, stderr_len_changed),
+        let (cut, length_changed, search_from) = match entry.marker.stream {
+            Stream::Stdout => (&stdout_cut, stdout_len_changed, stdout_search),
+            Stream::Stderr => (&stderr_cut, stderr_len_changed, stderr_search),
         };
         if !cut.cut {
             continue;
         }
-        let view = formatted_view(cut, length_changed);
+        let (view, next_from) = section_view(&entry.marker, cut, length_changed, search_from);
+        match entry.marker.stream {
+            Stream::Stdout => stdout_search = next_from,
+            Stream::Stderr => stderr_search = next_from,
+        }
         guidance_lines.push(render_guidance_line(
             &entry.marker,
             &view,
@@ -268,32 +274,108 @@ fn cut_sections(
     out
 }
 
-fn formatted_view<'a>(cut: &CutStream<'a>, length_changed: bool) -> HistoryView<'a> {
-    if !cut.cut {
-        return HistoryView {
-            head: "",
-            tail: "",
-            head_ends_at_newline: false,
-            tail_starts_line: false,
-            length_changed,
-        };
-    }
+fn fallback_view(length_changed: bool) -> HistoryView<'static> {
     HistoryView {
-        head: cut.head,
-        tail: cut.tail,
-        head_ends_at_newline: !cut.head.is_empty()
-            && cut.source.as_bytes().get(cut.head.len()) == Some(&b'\n'),
-        tail_starts_line: tail_starts_line_in(cut.source, cut.tail),
+        head: "",
+        tail: "",
+        head_ends_at_newline: false,
+        tail_starts_line: false,
         length_changed,
     }
 }
 
-fn tail_starts_line_in(source: &str, tail: &str) -> bool {
-    if tail.is_empty() {
-        return false;
+fn section_view<'a>(
+    marker: &ParsedMarker,
+    cut: &CutStream<'a>,
+    length_changed: bool,
+    search_from: usize,
+) -> (HistoryView<'a>, usize) {
+    let fallback = fallback_view(true);
+    let Some(pos) = find_base_marker_line(cut.source, &marker.base_marker, search_from) else {
+        return (fallback, search_from);
+    };
+    let next_from = pos + marker.base_marker.len();
+    let head_len = marker.numbers.head_len;
+    let position_ok = pos == head_len
+        || (head_len > 0
+            && pos == head_len + 1
+            && cut.source.as_bytes().get(head_len) == Some(&b'\n')
+            && !cut.source[..head_len].ends_with('\n'));
+    if !position_ok {
+        return (fallback, next_from);
     }
-    let start = source.len().saturating_sub(tail.len());
-    start == 0 || source.as_bytes()[start - 1] == b'\n'
+    let Some(line_end_rel) = cut.source[pos..].find('\n') else {
+        return (fallback, next_from);
+    };
+    let line_end = pos + line_end_rel;
+    let Some(view) = build_history_view(
+        marker,
+        cut.source,
+        0,
+        line_end,
+        cut.head,
+        cut.tail,
+        length_changed,
+    ) else {
+        return (fallback, next_from);
+    };
+    (view, next_from)
+}
+
+fn build_history_view<'a>(
+    marker: &ParsedMarker,
+    text: &'a str,
+    heading_end: usize,
+    line_end: usize,
+    head: &'a str,
+    tail: &'a str,
+    length_changed: bool,
+) -> Option<HistoryView<'a>> {
+    let head_len = marker.numbers.head_len;
+    let stream_head_end = heading_end.checked_add(head_len)?;
+    if stream_head_end > text.len() {
+        return None;
+    }
+    let tail_start = line_end.checked_add(1)?;
+    let tail_end = tail_start.checked_add(marker.numbers.tail_len)?;
+    if tail_end > text.len() {
+        return None;
+    }
+    let visible_head = if head.len() > heading_end {
+        let end = head.len().min(stream_head_end);
+        if end > heading_end {
+            &text[heading_end..end]
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+    let retained_tail_start = text.len().saturating_sub(tail.len());
+    let (visible_tail, tail_start_pos) = if retained_tail_start < tail_end {
+        let start = retained_tail_start.max(tail_start);
+        (&text[start..tail_end], Some(start))
+    } else {
+        ("", None)
+    };
+    let tail_starts_line = match tail_start_pos {
+        None => false,
+        Some(start) if start == tail_start => {
+            tool_tail_starts_line(marker, &text[tail_start..tail_end])
+        }
+        Some(start) => start > 0 && text.as_bytes()[start - 1] == b'\n',
+    };
+    let visible_head_end = heading_end + visible_head.len();
+    let head_ends_at_newline = !visible_head.is_empty()
+        && visible_head.len() < head_len
+        && text.as_bytes().get(visible_head_end) == Some(&b'\n');
+    Some(HistoryView {
+        head: visible_head,
+        tail: visible_tail,
+        head_ends_at_newline,
+        tail_starts_line,
+        length_changed,
+    })
 }
 
 /// Head and tail of a text whose shape is not recognised, then the notice.
@@ -346,13 +428,7 @@ fn whole_view<'a>(
     tail: &'a str,
     search_from: usize,
 ) -> (HistoryView<'a>, usize) {
-    let fallback = HistoryView {
-        head: "",
-        tail: "",
-        head_ends_at_newline: false,
-        tail_starts_line: false,
-        length_changed: true,
-    };
+    let fallback = fallback_view(true);
     let Some(pos) = find_base_marker_line(text, &marker.base_marker, search_from) else {
         return (fallback, search_from);
     };
@@ -366,53 +442,17 @@ fn whole_view<'a>(
     else {
         return (fallback, next_from);
     };
-    let tail_start = line_end + 1;
-    let Some(tail_end) = tail_start.checked_add(marker.numbers.tail_len) else {
-        return (fallback, next_from);
-    };
-    if tail_end > text.len() {
-        return (fallback, next_from);
-    }
-    let stream_head_end = heading_end
-        .saturating_add(marker.numbers.head_len)
-        .min(tail_end);
-    let visible_head = if head.len() > heading_end {
-        let end = head.len().min(stream_head_end);
-        if end > heading_end {
-            &text[heading_end..end]
-        } else {
-            ""
-        }
-    } else {
-        ""
-    };
-    let retained_tail_start = text.len().saturating_sub(tail.len());
-    let (visible_tail, tail_start_pos) = if retained_tail_start < tail_end {
-        let start = retained_tail_start.max(tail_start);
-        (&text[start..tail_end], Some(start))
-    } else {
-        ("", None)
-    };
-    let tail_starts_line = match tail_start_pos {
-        None => false,
-        Some(start) if start == tail_start => {
-            tool_tail_starts_line(marker, &text[tail_start..tail_end])
-        }
-        Some(start) => start > 0 && text.as_bytes()[start - 1] == b'\n',
-    };
-    let head_ends_at_newline = !visible_head.is_empty()
-        && text.as_bytes().get(heading_end + visible_head.len()) == Some(&b'\n');
-    let length_changed = content_len != text.len();
-    (
-        HistoryView {
-            head: visible_head,
-            tail: visible_tail,
-            head_ends_at_newline,
-            tail_starts_line,
-            length_changed,
-        },
-        next_from,
+    let view = build_history_view(
+        marker,
+        text,
+        heading_end,
+        line_end,
+        head,
+        tail,
+        content_len != text.len(),
     )
+    .unwrap_or(fallback);
+    (view, next_from)
 }
 
 fn find_base_marker_line(text: &str, base: &str, from: usize) -> Option<usize> {
