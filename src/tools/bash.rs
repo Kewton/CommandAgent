@@ -1,10 +1,11 @@
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
+use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind};
 
 pub(crate) mod argument_roles;
 mod expansion_abs_path;
@@ -109,6 +110,42 @@ where
     Ok(format_outcome(&outcome))
 }
 
+pub fn run_with_cancel_and_force_with_spill<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    spill: &SpillStore,
+) -> anyhow::Result<String>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
+    let outcome = run_structured_cancel_and_force_with_spill(
+        command,
+        root,
+        offline,
+        DEFAULT_TIMEOUT,
+        is_cancelled,
+        is_force_cancelled,
+        spill,
+    )?;
+    if outcome.kind == BashOutcomeKind::Blocked {
+        return Err(blocked_outcome_error(&outcome));
+    }
+    if outcome.kind == BashOutcomeKind::Timeout {
+        bail!("command_timeout: {command}\n{}", format_outcome(&outcome));
+    }
+    if outcome.kind == BashOutcomeKind::Cancelled {
+        bail!(
+            "command_aborted_by_user: interrupted by user: {command}\n{}",
+            format_outcome(&outcome)
+        );
+    }
+    Ok(format_outcome(&outcome))
+}
+
 fn run_with_timeout(
     command: &str,
     root: &Path,
@@ -180,6 +217,62 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
+    run_structured_cancel_and_force_inner(
+        command,
+        root,
+        offline,
+        timeout,
+        is_cancelled,
+        is_force_cancelled,
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the spill-aware structured runner carries the timeout, cancellation closures, and spill store"
+)]
+pub fn run_structured_cancel_and_force_with_spill<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    timeout: Duration,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    spill: &SpillStore,
+) -> anyhow::Result<BashOutcome>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
+    run_structured_cancel_and_force_inner(
+        command,
+        root,
+        offline,
+        timeout,
+        is_cancelled,
+        is_force_cancelled,
+        Some(spill),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the structured runner carries the timeout, cancellation closures, and optional spill store"
+)]
+fn run_structured_cancel_and_force_inner<F, G>(
+    command: &str,
+    root: &Path,
+    offline: bool,
+    timeout: Duration,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    spill: Option<&SpillStore>,
+) -> anyhow::Result<BashOutcome>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
     let started = Instant::now();
     if let Some(rejection) = super::placeholder_path::rejection(command, root) {
         super::placeholder_path::record_rejection(root, command).map_err(|_| {
@@ -222,7 +315,15 @@ where
             summary: reason,
         });
     }
-    if let Some(rejection) = path_confinement_rejection(&command, root) {
+    let confinement = match spill {
+        Some(spill) => path_confinement_rejection_with_allowed_read_dirs(
+            &command,
+            root,
+            &spill.allowed_read_dirs(),
+        ),
+        None => path_confinement_rejection(&command, root),
+    };
+    if let Some(rejection) = confinement {
         return Ok(BashOutcome {
             kind: BashOutcomeKind::Blocked,
             status: None,
@@ -260,8 +361,13 @@ where
 
     let stdout = redact_engine_private_output(&String::from_utf8_lossy(&output.stdout), root);
     let stderr = redact_engine_private_output(&String::from_utf8_lossy(&output.stderr), root);
-    let stdout = annotate_outside_workspace_output(&stdout, root);
-    let stderr = annotate_outside_workspace_output(&stderr, root);
+    let annotation_dirs = spill.map(SpillStore::annotation_dirs).unwrap_or_default();
+    let stdout =
+        annotate_outside_workspace_output_with_allowed_dirs(&stdout, root, &annotation_dirs);
+    let stderr =
+        annotate_outside_workspace_output_with_allowed_dirs(&stderr, root, &annotation_dirs);
+    let stdout = scrub_bash_stream(stdout, root);
+    let stderr = scrub_bash_stream(stderr, root);
     match output.kind {
         BoundedProcessOutcomeKind::Exited => {
             let status = output
@@ -275,8 +381,8 @@ where
             Ok(BashOutcome {
                 kind,
                 status: Some(status.to_string()),
-                stdout: truncate_stream(&stdout),
-                stderr: truncate_stream(&stderr),
+                stdout: finalize_stream(&stdout, spill, StreamKind::Stdout),
+                stderr: finalize_stream(&stderr, spill, StreamKind::Stderr),
                 elapsed_ms: output.elapsed.as_millis(),
                 summary: build_summary(&command, kind, &stdout, &stderr),
             })
@@ -290,8 +396,8 @@ where
             Ok(BashOutcome {
                 kind: BashOutcomeKind::Cancelled,
                 status: None,
-                stdout: truncate_stream(&stdout),
-                stderr: truncate_stream(&stderr),
+                stdout: finalize_stream(&stdout, spill, StreamKind::Stdout),
+                stderr: finalize_stream(&stderr, spill, StreamKind::Stderr),
                 elapsed_ms: output.elapsed.as_millis(),
                 summary: summary.to_string(),
             })
@@ -299,8 +405,8 @@ where
         BoundedProcessOutcomeKind::TimedOut => Ok(BashOutcome {
             kind: BashOutcomeKind::Timeout,
             status: None,
-            stdout: truncate_stream(&stdout),
-            stderr: truncate_stream(&stderr),
+            stdout: finalize_stream(&stdout, spill, StreamKind::Stdout),
+            stderr: finalize_stream(&stderr, spill, StreamKind::Stderr),
             elapsed_ms: output.elapsed.as_millis(),
             summary: format!(
                 "command_timeout: command timed out after {} ms",
@@ -870,9 +976,21 @@ pub fn path_confinement_rejection(
     command: &str,
     root: &Path,
 ) -> Option<BashPathConfinementRejection> {
+    path_confinement_rejection_with_allowed_read_dirs(command, root, &[])
+}
+
+pub fn path_confinement_rejection_with_allowed_read_dirs(
+    command: &str,
+    root: &Path,
+    allowed_read_dirs: &[PathBuf],
+) -> Option<BashPathConfinementRejection> {
     if let Some(rejection) = super::placeholder_path::rejection(command, root) {
         return Some(rejection);
     }
+    let canonical_allowed_read_dirs: Vec<PathBuf> = allowed_read_dirs
+        .iter()
+        .map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+        .collect();
     let raw_root = root.to_path_buf();
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     if let Some(rejection) = super::bash_write_guard::confinement_rejection(command, &root) {
@@ -962,7 +1080,9 @@ pub fn path_confinement_rejection(
     for candidate in read.candidates {
         let path = candidate.path();
         let expands = candidate.expands();
-        if !bash_path_allowed(path, &root, &raw_root, expands) {
+        if !bash_path_allowed(path, &root, &raw_root, expands)
+            && !allowed_read_candidate(path, expands, &canonical_allowed_read_dirs)
+        {
             return Some(path_reference_rejection(path, &root, None));
         }
         if path.starts_with('/') {
@@ -1136,6 +1256,70 @@ fn truncate_stream(value: &str) -> String {
     }
 }
 
+fn finalize_stream(value: &str, spill: Option<&SpillStore>, stream: StreamKind) -> String {
+    match spill {
+        Some(spill) => truncate_stream_with_spill(value, spill, stream),
+        None => truncate_stream(value),
+    }
+}
+
+fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKind) -> String {
+    if crate::minimal_loop::kev_client::is_kev_enabled() {
+        return truncate_kev_delegated_stream(value);
+    }
+    if value.len() <= MAX_STREAM_BYTES {
+        return value.to_string();
+    }
+    let save = spill.save_bash(stream, value);
+    let parts = crate::util::head_tail_excerpt_parts(
+        value,
+        MAX_STREAM_BYTES,
+        BASH_STREAM_HEAD_BYTES,
+        BASH_STREAM_HEADING,
+    );
+    let Some(marker_range) = parts.marker.clone() else {
+        return parts.text;
+    };
+    let guidance = match &save {
+        SpillSave::Saved(saved) => {
+            if saved.file_truncated {
+                crate::tools::output_spill::truncated_file_guidance(
+                    &saved.path,
+                    saved.original_bytes,
+                    saved.saved_head_lines,
+                )
+            } else if parts.byte_basis {
+                crate::tools::output_spill::byte_saved_guidance(
+                    &saved.path,
+                    parts.head_len + 1,
+                    parts.omitted_bytes,
+                )
+            } else if let Some((first, last)) = parts.omitted_lines {
+                crate::tools::output_spill::saved_guidance(&saved.path, first, last)
+            } else {
+                return parts.text;
+            }
+        }
+        SpillSave::Skipped(reason) => crate::tools::output_spill::not_saved_guidance(*reason),
+    };
+    let mut out = String::with_capacity(parts.text.len() + guidance.len() + 2);
+    out.push_str(&parts.text[..marker_range.end]);
+    out.push_str("; ");
+    out.push_str(&guidance);
+    out.push_str(&parts.text[marker_range.end..]);
+    out
+}
+
+fn scrub_bash_stream(value: String, root: &Path) -> String {
+    if value.is_empty() {
+        return value;
+    }
+    match crate::sensitive_data::active_for(Some(root)) {
+        Some(context) => context.scrub_text(&value),
+        None => value,
+    }
+}
+
 fn truncate_bash_stream(value: &str) -> String {
     crate::util::head_tail_excerpt(
         value,
@@ -1156,7 +1340,15 @@ fn truncate_kev_delegated_stream(value: &str) -> String {
     )
 }
 
-fn annotate_outside_workspace_output(value: &str, root: &Path) -> String {
+pub fn annotate_outside_workspace_output(value: &str, root: &Path) -> String {
+    annotate_outside_workspace_output_with_allowed_dirs(value, root, &[])
+}
+
+pub fn annotate_outside_workspace_output_with_allowed_dirs(
+    value: &str,
+    root: &Path,
+    allowed_dirs: &[PathBuf],
+) -> String {
     if value.is_empty() {
         return String::new();
     }
@@ -1167,7 +1359,7 @@ fn annotate_outside_workspace_output(value: &str, root: &Path) -> String {
             .strip_suffix('\n')
             .map(|line| (line, "\n"))
             .unwrap_or((segment, ""));
-        if line_references_outside_workspace(line, &root)
+        if line_references_outside_workspace_with_allowed_dirs(line, &root, allowed_dirs)
             && !line.contains(OUTSIDE_WORKSPACE_MARKER)
         {
             annotated.push_str(line);
@@ -1188,11 +1380,23 @@ fn redact_engine_private_output(value: &str, root: &Path) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn line_references_outside_workspace(line: &str, root: &Path) -> bool {
-    if line_references_punctuated_system_prefix(line) {
+    line_references_outside_workspace_with_allowed_dirs(line, root, &[])
+}
+
+fn line_references_outside_workspace_with_allowed_dirs(
+    line: &str,
+    root: &Path,
+    allowed_dirs: &[PathBuf],
+) -> bool {
+    if line_references_punctuated_system_prefix(line, allowed_dirs) {
         return true;
     }
     for candidate in absolute_path_candidates(line) {
+        if candidate_is_allowed_spill_path(candidate, allowed_dirs) {
+            continue;
+        }
         let path = Path::new(candidate);
         let comparable = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if path.is_absolute()
@@ -1206,8 +1410,22 @@ fn line_references_outside_workspace(line: &str, root: &Path) -> bool {
     false
 }
 
-fn line_references_punctuated_system_prefix(line: &str) -> bool {
+fn candidate_is_allowed_spill_path(candidate: &str, allowed_dirs: &[PathBuf]) -> bool {
+    if allowed_dirs.is_empty() {
+        return false;
+    }
+    let path = Path::new(candidate);
+    let comparable = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    allowed_dirs
+        .iter()
+        .any(|dir| path.starts_with(dir) || comparable.starts_with(dir))
+}
+
+fn line_references_punctuated_system_prefix(line: &str, allowed_dirs: &[PathBuf]) -> bool {
     absolute_path_candidates(line).any(|candidate| {
+        if candidate_is_allowed_spill_path(candidate, allowed_dirs) {
+            return false;
+        }
         for (offset, ch) in candidate.char_indices() {
             if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '+' | '/' | '@')) {
                 let prefix = &candidate[..offset];
@@ -1416,6 +1634,34 @@ fn bash_path_allowed(
     comparable.starts_with(canonical_root)
         || comparable.starts_with(raw_root)
         || is_system_prefix_allowed(&comparable)
+}
+
+/// Issue #1416: a read candidate refused by [`bash_path_allowed`] may still be
+/// read when it is an existing non-symlink strict descendant of one of the
+/// session's canonical spill directories and carries no parent component or
+/// expansion.
+fn allowed_read_candidate(path: &str, expands: bool, allowed_read_dirs: &[PathBuf]) -> bool {
+    if allowed_read_dirs.is_empty() {
+        return false;
+    }
+    let candidate = Path::new(path);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        || (expands && path_tokens::contains_glob_or_brace(path))
+    {
+        return false;
+    }
+    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(canonical) = candidate.canonicalize() else {
+        return false;
+    };
+    allowed_read_dirs
+        .iter()
+        .any(|dir| canonical.starts_with(dir) && canonical != *dir)
 }
 
 /// Confine one read-path spelling. A word the shell expands goes through the
@@ -2504,5 +2750,284 @@ mod tests {
         assert!(normalization.normalized.contains("-name .git"));
         assert!(normalization.normalized.contains("grep -H -- 'TODO'"));
         assert!(normalization.normalized.contains("head -200"));
+    }
+
+    fn issue1416_bash_root(name: &str) -> tempfile::TempDir {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/issue1416-bash-tests")
+            .join(name);
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    #[test]
+    fn issue1416_truncated_file_guidance_names_path_original_bytes_and_head_lines() {
+        let temp = issue1416_bash_root("file-cap");
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-bash",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let line = format!("{}\n", "x".repeat(1023));
+        let mut content = String::new();
+        for _ in 0..4_200 {
+            content.push_str(&line);
+        }
+        assert!(content.len() > crate::tools::output_spill::FILE_LIMIT_BYTES);
+        let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
+        let marker_start = truncated.find("[commandagent:").expect("marker");
+        let marker_end = marker_start
+            + truncated[marker_start..]
+                .find('\n')
+                .expect("marker newline");
+        let marker = &truncated[marker_start..marker_end];
+        assert!(
+            marker.contains(&format!(
+                "; truncated output (first 2 MiB and last 2 MiB of {} bytes) saved to ",
+                content.len()
+            )),
+            "{marker}"
+        );
+        assert!(marker.contains("; original lines 1-"), "{marker}");
+        assert!(
+            marker.contains(
+                " keep their numbers, the gap is marked in the file; use grep -n PATTERN "
+            ),
+            "{marker}"
+        );
+        let path_token = marker
+            .split_once(" saved to ")
+            .expect("saved to")
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let saved_path = std::path::PathBuf::from(path_token.trim_matches('\''));
+        assert!(saved_path.is_file(), "{}", saved_path.display());
+        let saved = std::fs::read_to_string(&saved_path).unwrap();
+        let file_marker_start = saved.find("[commandagent:").expect("file marker");
+        let file_marker_end = file_marker_start
+            + saved[file_marker_start..]
+                .find('\n')
+                .expect("file marker newline");
+        let file_marker = &saved[file_marker_start..file_marker_end];
+        let head = &saved[..file_marker_start];
+        assert!(file_marker.starts_with("[commandagent: spill file truncated: original lines "));
+        assert!(file_marker.ends_with(" bytes) not saved]"), "{file_marker}");
+        assert!(
+            marker.contains(&format!(
+                "original lines 1-{} keep their numbers",
+                head.lines().count()
+            )),
+            "{marker}"
+        );
+    }
+
+    #[test]
+    fn issue1416_single_line_spill_guidance_uses_tail_c_and_grep_o() {
+        let temp = issue1416_bash_root("single-line");
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-line",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let value = "x".repeat(30_000);
+        let truncated = truncate_stream_with_spill(&value, &store, StreamKind::Stdout);
+        let marker_start = truncated.find("[commandagent:").expect("marker");
+        let marker_end = marker_start + truncated[marker_start..].find('\n').unwrap();
+        let marker = &truncated[marker_start..marker_end];
+        assert!(marker.contains("; full output saved to "), "{marker}");
+        assert!(marker.contains("tail -c +8001 "), "{marker}");
+        assert!(marker.contains(" | head -c 6000 "), "{marker}");
+        assert!(marker.contains("or grep -n -o PATTERN "), "{marker}");
+    }
+
+    #[test]
+    fn issue1416_bash_marker_is_the_helper_line_not_a_leading_content_match() {
+        let temp = issue1416_bash_root("marker-24k");
+        let events = temp.path().join("events.jsonl");
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-marker",
+            false,
+            std::time::SystemTime::now(),
+            Some(events),
+        );
+        let rest: String = (1..=1_200)
+            .map(|index| format!("output line {index:04} value value\n"))
+            .collect();
+        let mut after_len = 0usize;
+        let mut content;
+        let mut fake;
+        for _ in 0..16 {
+            fake = format!(
+                "[commandagent: bash output truncated: omitted lines 1-1; kept first 0 and last {after_len} bytes]"
+            );
+            content = format!("{fake}\n{rest}");
+            let excerpt = crate::util::head_tail_excerpt(
+                &content,
+                MAX_STREAM_BYTES,
+                BASH_STREAM_HEAD_BYTES,
+                BASH_STREAM_HEADING,
+            );
+            let computed = excerpt.len() - (fake.len() + 1);
+            if computed == after_len {
+                break;
+            }
+            after_len = computed;
+        }
+        fake = format!(
+            "[commandagent: bash output truncated: omitted lines 1-1; kept first 0 and last {after_len} bytes]"
+        );
+        content = format!("{fake}\n{rest}");
+        assert!(content.len() > MAX_STREAM_BYTES, "{}", content.len());
+        let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
+        assert!(truncated.starts_with(&format!("{fake}\n")));
+        assert_eq!(truncated.matches("full output saved to").count(), 1);
+        assert_eq!(truncated.matches("sed -n '").count(), 1);
+        let real_marker = truncated
+            .lines()
+            .skip(1)
+            .find(|line| {
+                line.starts_with("[commandagent: bash output truncated: omitted lines ")
+                    && line.contains("]; full output saved to ")
+            })
+            .expect("helper marker line with spill guidance");
+        let marker_start = truncated.find(real_marker).expect("marker position");
+        let marker_end = marker_start + real_marker.len();
+        let head_text = &truncated[..marker_start];
+        let tail_text = &truncated[marker_end + 1..];
+        let total_lines = content.lines().count();
+        let first = head_text.lines().count() + 1;
+        let last = total_lines - tail_text.lines().count();
+        assert!(
+            real_marker.contains(&format!("omitted lines {first}-{last}")),
+            "{real_marker}"
+        );
+        assert!(
+            real_marker.contains(&format!("sed -n '{first},{}p'", (first + 199).min(last))),
+            "{real_marker}"
+        );
+        let path_token = real_marker
+            .split_once(" saved to ")
+            .expect("saved to")
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let saved = std::fs::read_to_string(path_token.trim_matches('\'')).unwrap();
+        assert_eq!(saved, content);
+    }
+
+    #[test]
+    fn issue1416_file_cap_ignores_leading_content_commandagent_line() {
+        let temp = issue1416_bash_root("marker-4m");
+        let events = temp.path().join("events.jsonl");
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-cap",
+            false,
+            std::time::SystemTime::now(),
+            Some(events.clone()),
+        );
+        let rest: String = (0..5_000)
+            .map(|_| format!("{}\n", "x".repeat(1023)))
+            .collect();
+        let mut after_len = 0usize;
+        let mut content;
+        let mut fake;
+        for _ in 0..16 {
+            fake = format!(
+                "[commandagent: spill file truncated: x; kept first 0 and last {after_len} bytes]"
+            );
+            content = format!("{fake}\n{rest}");
+            let excerpt = crate::util::head_tail_excerpt(
+                &content,
+                crate::tools::output_spill::FILE_LIMIT_BYTES,
+                crate::tools::output_spill::FILE_HEAD_BYTES,
+                "spill file truncated",
+            );
+            let computed = excerpt.len() - (fake.len() + 1);
+            if computed == after_len {
+                break;
+            }
+            after_len = computed;
+        }
+        fake = format!(
+            "[commandagent: spill file truncated: x; kept first 0 and last {after_len} bytes]"
+        );
+        content = format!("{fake}\n{rest}");
+        assert!(content.len() > crate::tools::output_spill::FILE_LIMIT_BYTES);
+        let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
+        assert!(truncated.starts_with(&format!("{fake}\n")));
+        assert_eq!(truncated.matches("truncated output (").count(), 1);
+        let real_marker = truncated
+            .lines()
+            .skip(1)
+            .find(|line| {
+                line.starts_with("[commandagent: bash output truncated: omitted lines ")
+                    && line.contains("]; truncated output (")
+            })
+            .expect("helper marker line with truncated-file guidance");
+        assert!(
+            real_marker.contains(&format!(
+                "(first 2 MiB and last 2 MiB of {} bytes)",
+                content.len()
+            )),
+            "{real_marker}"
+        );
+        let path_token = real_marker
+            .split_once(" saved to ")
+            .expect("saved to")
+            .1
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        let saved_path = std::path::PathBuf::from(path_token.trim_matches('\''));
+        assert!(saved_path.is_file(), "{}", saved_path.display());
+        let saved = std::fs::read_to_string(&saved_path).unwrap();
+        assert!(saved.starts_with(&format!("{fake}\n")));
+        assert_eq!(
+            saved
+                .matches("[commandagent: spill file truncated: original lines ")
+                .count(),
+            1
+        );
+        let file_marker = saved
+            .lines()
+            .find(|line| line.starts_with("[commandagent: spill file truncated: original lines "))
+            .expect("file marker line");
+        let marker_start = saved.find(file_marker).expect("file marker position");
+        let marker_end = marker_start + file_marker.len();
+        let head = &saved[..marker_start];
+        let tail = &saved[marker_end + 1..];
+        let total_lines = content.lines().count();
+        let first = head.lines().count() + 1;
+        let last = total_lines - tail.lines().count();
+        let omitted_bytes = content.len() - head.len() - tail.len();
+        assert_eq!(
+            file_marker,
+            format!(
+                "[commandagent: spill file truncated: original lines {first}-{last} ({omitted_bytes} bytes) not saved]"
+            )
+        );
+        assert!(
+            saved.len() <= crate::tools::output_spill::FILE_LIMIT_BYTES + file_marker.len() + 2,
+            "saved {} bytes",
+            saved.len()
+        );
+        let events_text = std::fs::read_to_string(&events).unwrap();
+        let spilled = events_text
+            .lines()
+            .find(|line| line.contains(r#""event":"bash_output_spilled""#))
+            .expect("spilled event");
+        assert!(spilled.contains(r#""file_truncated":true"#), "{spilled}");
     }
 }

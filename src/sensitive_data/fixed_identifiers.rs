@@ -52,6 +52,14 @@ pub const FIXED_SCHEMA_CONTAINERS: &[&str] = &["evidence_envelope"];
 /// scrub for any other JSON.
 pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
     (
+        "bash_output_spill_reinspect",
+        &["reinspect_count", "returned_bytes"],
+    ),
+    (
+        "bash_output_spilled",
+        &["file_truncated", "session_total_bytes", "spill_index"],
+    ),
+    (
         "compaction_applied",
         &[
             "compacted_blocks",
@@ -68,6 +76,7 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
         "compaction_over_budget",
         &["budget_chars", "context_budget", "remaining_chars"],
     ),
+    ("kev_blob_reinspect", &["reinspect_count"]),
     (
         "provider_request",
         &[
@@ -211,6 +220,9 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "attempt",
     "attempts",
     "bash_failures_after_last_write",
+    "bash_output_spill_reinspect",
+    "bash_output_spill_skipped",
+    "bash_output_spilled",
     "bash_path_confinement_rejected",
     "bash_results_after_last_write",
     "bash_results_after_prompt",
