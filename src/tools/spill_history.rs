@@ -18,6 +18,7 @@ pub struct SpillStream {
     pub byte_basis: bool,
     pub save: SpillSave,
     pub tail_starts_line: bool,
+    pub dropped_bytes: u64,
 }
 
 #[derive(Debug, Clone)]

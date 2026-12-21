@@ -18,6 +18,7 @@ pub(super) struct LineGuidance<'a> {
     pub last: usize,
     pub total: usize,
     pub sed_end: Option<usize>,
+    pub dropped_bytes: u64,
 }
 
 pub(super) struct ByteGuidance<'a> {
@@ -30,6 +31,7 @@ pub(super) struct ByteGuidance<'a> {
     pub total_bytes: usize,
     pub command_start: usize,
     pub command_len: usize,
+    pub dropped_bytes: u64,
 }
 
 fn quoted_path(path: &str) -> String {
@@ -39,6 +41,32 @@ fn quoted_path(path: &str) -> String {
 fn line_saved(input: &LineGuidance<'_>, saved: &crate::tools::output_spill::SavedSpill) -> String {
     let stream = input.stream.as_str();
     let path_redacted = input.path_redacted;
+    let head_lines = saved.saved_head_lines;
+    let dropped = input.dropped_bytes > 0 || saved.dropped_bytes > 0;
+    if dropped {
+        if path_redacted {
+            return format!(
+                "[commandagent: truncated {stream} saved, but its path is redacted here; part of it is omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+            );
+        }
+        let quoted = quoted_path(&saved.path.to_string_lossy());
+        let read = if saved.file_truncated {
+            format!(
+                "sed -n '1,{}p' {quoted} or grep -n PATTERN {quoted}",
+                200.min(head_lines.max(1))
+            )
+        } else {
+            format!("sed -n '1,200p' {quoted} or grep -n PATTERN {quoted}")
+        };
+        let note = if saved.file_truncated {
+            format!("; original lines 1-{head_lines} keep their numbers")
+        } else {
+            String::new()
+        };
+        return format!(
+            "[commandagent: truncated {stream} saved to {quoted}; part of it is omitted above; read it with {read}{note}; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+        );
+    }
     let mapping_valid = input.mapping_valid;
     let first = input.first;
     let last = input.last;
@@ -49,7 +77,6 @@ fn line_saved(input: &LineGuidance<'_>, saved: &crate::tools::output_spill::Save
     } else {
         "full"
     };
-    let head_lines = saved.saved_head_lines;
     if path_redacted {
         if mapping_valid {
             format!(
@@ -103,7 +130,11 @@ pub(super) fn render_line_guidance(input: &LineGuidance<'_>) -> String {
         SpillSave::Skipped(reason) => {
             let stream = input.stream.as_str();
             let reason = reason.as_str();
-            if input.mapping_valid {
+            if input.dropped_bytes > 0 {
+                format!(
+                    "[commandagent: truncated {stream} output not saved: {reason}; part of it is omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                )
+            } else if input.mapping_valid {
                 format!(
                     "[commandagent: full {stream} output not saved: {reason}; lines {}-{} of {} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]",
                     input.first, input.last, input.total
@@ -121,6 +152,24 @@ pub(super) fn render_line_guidance(input: &LineGuidance<'_>) -> String {
 fn byte_saved(input: &ByteGuidance<'_>, saved: &crate::tools::output_spill::SavedSpill) -> String {
     let stream_name = input.stream.as_str();
     let path_redacted = input.path_redacted;
+    let head_lines = saved.saved_head_lines;
+    let dropped = input.dropped_bytes > 0 || saved.dropped_bytes > 0;
+    if dropped {
+        if path_redacted {
+            return format!(
+                "[commandagent: truncated {stream_name} saved, but its path is redacted here; part of it is omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+            );
+        }
+        let quoted = quoted_path(&saved.path.to_string_lossy());
+        let note = if saved.file_truncated {
+            format!("; original lines 1-{head_lines} keep their numbers")
+        } else {
+            String::new()
+        };
+        return format!(
+            "[commandagent: truncated {stream_name} saved to {quoted}; part of it is omitted above; read it with tail -c +1 {quoted} | head -c 3000 or grep -n -o PATTERN {quoted}{note}; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+        );
+    }
     let mapping_valid = input.mapping_valid;
     let start_byte = input.start_byte;
     let end_byte = input.end_byte;
@@ -132,7 +181,6 @@ fn byte_saved(input: &ByteGuidance<'_>, saved: &crate::tools::output_spill::Save
     } else {
         "full"
     };
-    let head_lines = saved.saved_head_lines;
     if path_redacted {
         if mapping_valid {
             format!(
@@ -172,7 +220,11 @@ pub(super) fn render_byte_guidance(input: &ByteGuidance<'_>) -> String {
         SpillSave::Skipped(reason) => {
             let stream = input.stream.as_str();
             let reason = reason.as_str();
-            if input.mapping_valid {
+            if input.dropped_bytes > 0 {
+                format!(
+                    "[commandagent: truncated {stream} output not saved: {reason}; part of it is omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
+                )
+            } else if input.mapping_valid {
                 format!(
                     "[commandagent: full {stream} output not saved: {reason}; bytes {}-{} of {} are omitted above; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]",
                     input.start_byte, input.end_byte, input.total_bytes
@@ -207,6 +259,7 @@ pub(super) fn max_line_guidance_len(
     mapping_valid: bool,
     original_bytes: usize,
     original_lines: usize,
+    dropped_bytes: u64,
 ) -> usize {
     let wide = wide_value(original_bytes, original_lines);
     let input = LineGuidance {
@@ -218,6 +271,7 @@ pub(super) fn max_line_guidance_len(
         last: wide,
         total: wide,
         sed_end: Some(wide),
+        dropped_bytes,
     };
     render_line_guidance(&input).len()
 }
@@ -229,6 +283,7 @@ pub(super) fn max_byte_guidance_len(
     mapping_valid: bool,
     original_bytes: usize,
     original_lines: usize,
+    dropped_bytes: u64,
 ) -> usize {
     let wide = wide_value(original_bytes, original_lines);
     let input = ByteGuidance {
@@ -241,6 +296,7 @@ pub(super) fn max_byte_guidance_len(
         total_bytes: wide,
         command_start: wide,
         command_len: wide,
+        dropped_bytes,
     };
     render_byte_guidance(&input).len()
 }

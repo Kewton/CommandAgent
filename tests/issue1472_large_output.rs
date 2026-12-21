@@ -1,13 +1,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use commandagent::bounded_process::{
     BoundedProcessOptions, BoundedProcessOutcomeKind, BoundedProcessOutput, run_with_timeout,
     run_with_timeout_and_options, spawn_child, terminate_process_group_by_pid, wait_with_timeout,
     wait_with_timeout_and_options,
 };
+use commandagent::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+use commandagent::tools::bash::{
+    BashOutcomeKind, format_outcome, run_structured_cancel_and_force_with_spill,
+};
+use commandagent::tools::output_spill::{FILE_HEAD_BYTES, FILE_LIMIT_BYTES, SpillStore};
+use commandagent::tools::spill_history::tool_message;
 
 #[path = "support/hanging_fake.rs"]
 mod hanging_fake;
@@ -727,4 +733,266 @@ fn success_is_false_when_kind_is_not_exited() {
         };
         assert!(!output.success(), "{kind:?}");
     }
+}
+
+fn spill_workspace(dir: &Path) -> PathBuf {
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    ws.canonicalize().unwrap()
+}
+
+fn run_bash_with_spill(
+    command: &str,
+    ws: &Path,
+    store: &SpillStore,
+) -> commandagent::tools::bash::BashOutcome {
+    run_structured_cancel_and_force_with_spill(
+        command,
+        ws,
+        false,
+        Duration::from_secs(30),
+        || false,
+        || false,
+        store,
+    )
+    .unwrap()
+}
+
+fn spill_file_paths(store: &SpillStore) -> Vec<PathBuf> {
+    let dir = store.bash_dir().expect("bash spill dir");
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+struct ScopeReset;
+
+impl Drop for ScopeReset {
+    fn drop(&mut self) {
+        reset_scopes_for_tests();
+    }
+}
+
+#[test]
+fn bash_1_5mib_output_completes_within_30s() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = payload_bytes(1_572_864, 12);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-1m5",
+        false,
+        SystemTime::now(),
+        None,
+    );
+
+    let started = Instant::now();
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    let elapsed = started.elapsed();
+    eprintln!("issue1472 1.5MiB bash elapsed: {elapsed:?}");
+
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    assert!(
+        outcome
+            .stdout
+            .as_bytes()
+            .ends_with(&payload[payload.len() - 16_000..])
+    );
+}
+
+#[test]
+fn bash_5mib_output_saves_head_and_tail_file_and_history_says_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = payload_bytes(5 * 1024 * 1024, 13);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-5m",
+        false,
+        SystemTime::now(),
+        None,
+    );
+
+    let started = Instant::now();
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+    let elapsed = started.elapsed();
+    eprintln!("issue1472 5MiB bash elapsed: {elapsed:?}");
+
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    assert!(
+        outcome
+            .stdout
+            .as_bytes()
+            .ends_with(&payload[payload.len() - 16_000..])
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("truncated output (first 2 MiB and last 2 MiB of 5242880 bytes) saved to "),
+        "{}",
+        outcome.stdout
+    );
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let saved = fs::read(&paths[0]).unwrap();
+    let tail_len = FILE_LIMIT_BYTES - FILE_HEAD_BYTES;
+    assert!(saved.starts_with(&payload[..FILE_HEAD_BYTES]));
+    assert!(saved.ends_with(&payload[payload.len() - tail_len..]));
+    let saved_text = String::from_utf8_lossy(&saved);
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert!(
+        file_marker.starts_with("[commandagent: spill file truncated: original lines "),
+        "{file_marker}"
+    );
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(&store, "Bash", Some("call-5mib".to_string()), formatted);
+    let history = message.content;
+    assert!(history.len() <= 4_000, "{history}");
+    assert!(history.contains("truncated stdout saved to "), "{history}");
+    assert!(!history.contains("full stdout saved to "), "{history}");
+}
+
+#[test]
+fn bash_9mib_output_with_dropped_bytes_uses_dropped_wording_and_stays_savable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let payload = payload_bytes(9 * 1024 * 1024, 14);
+    fs::write(ws.join("payload.bin"), &payload).unwrap();
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-9m",
+        false,
+        SystemTime::now(),
+        None,
+    );
+
+    let outcome = run_bash_with_spill("cat payload.bin", &ws, &store);
+
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert!(
+        outcome
+            .stdout
+            .contains("[commandagent: bash output truncated: omitted "),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("omitted lines "),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("truncated output (first 2 MiB and last 2 MiB of 9437184 bytes) saved to "),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("full output saved to"),
+        "{}",
+        outcome.stdout
+    );
+
+    let paths = spill_file_paths(&store);
+    assert_eq!(paths.len(), 1);
+    let saved = fs::read(&paths[0]).unwrap();
+    assert!(saved.starts_with(&payload[..FILE_HEAD_BYTES]));
+    let saved_text = String::from_utf8_lossy(&saved);
+    let file_marker = saved_text
+        .lines()
+        .find(|line| line.starts_with("[commandagent: spill file truncated"))
+        .expect("file marker");
+    assert!(!file_marker.contains("original lines"), "{file_marker}");
+    assert!(!file_marker.contains("full"), "{file_marker}");
+
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(&store, "Bash", Some("call-9mib".to_string()), formatted);
+    let history = message.content;
+    assert!(history.len() <= 4_000, "{history}");
+    assert!(history.contains("truncated stdout saved to "), "{history}");
+    assert!(!history.contains("full stdout saved to "), "{history}");
+    assert!(!history.contains(" are omitted above"), "{history}");
+
+    let second = payload_bytes(30_000, 15);
+    fs::write(ws.join("second.bin"), &second).unwrap();
+    let next = run_bash_with_spill("cat second.bin", &ws, &store);
+    assert_eq!(next.kind, BashOutcomeKind::Success);
+    assert_eq!(spill_file_paths(&store).len(), 2);
+}
+
+#[test]
+fn bash_dropped_output_whose_scrubbed_content_fits_file_limit_is_refused_and_next_spill_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = spill_workspace(dir.path());
+    let secret = "S".repeat(1024);
+    let mut payload = String::new();
+    for _ in 0..9_216 {
+        payload.push_str(&secret);
+        payload.push('\n');
+    }
+    assert!(payload.len() > 8 * 1024 * 1024);
+    fs::write(ws.join("secret.bin"), &payload).unwrap();
+    let events = dir.path().join("events.jsonl");
+    let store = SpillStore::with_root(
+        &dir.path().join("spill"),
+        "sess-1472-refuse",
+        false,
+        SystemTime::now(),
+        Some(events.clone()),
+    );
+
+    let outcome = {
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_1472_SECRET", &secret)
+            .unwrap();
+        install_scope(catalog, Some(&ws), None);
+        let _reset = ScopeReset;
+        run_bash_with_spill("cat secret.bin", &ws, &store)
+    };
+
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert!(
+        outcome
+            .stdout
+            .contains("truncated output not saved: spill_limit"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("full output not saved"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(spill_file_paths(&store).is_empty());
+    let events_text = fs::read_to_string(&events).unwrap_or_default();
+    assert!(
+        events_text.contains("\"event\":\"bash_output_spill_skipped\""),
+        "{events_text}"
+    );
+    assert!(
+        events_text.contains("\"reason\":\"spill_limit\""),
+        "{events_text}"
+    );
+
+    let next_payload = payload_bytes(30_000, 16);
+    fs::write(ws.join("next.bin"), &next_payload).unwrap();
+    let next = run_bash_with_spill("cat next.bin", &ws, &store);
+    assert_eq!(next.kind, BashOutcomeKind::Success);
+    assert_eq!(spill_file_paths(&store).len(), 1);
+    assert!(next.stdout.contains("saved to "), "{}", next.stdout);
+    assert!(!next.stdout.contains("not saved"), "{}", next.stdout);
 }

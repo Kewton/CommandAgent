@@ -377,8 +377,18 @@ where
         annotate_outside_workspace_output_with_allowed_dirs(&stderr, root, &annotation_dirs);
     let stdout = scrub_bash_stream(stdout, root);
     let stderr = scrub_bash_stream(stderr, root);
-    let (stdout_final, stdout_layout) = finalize_stream(&stdout, spill, StreamKind::Stdout);
-    let (stderr_final, stderr_layout) = finalize_stream(&stderr, spill, StreamKind::Stderr);
+    let (stdout_final, stdout_layout) = finalize_stream(
+        &stdout,
+        spill,
+        StreamKind::Stdout,
+        output.stdout_dropped_bytes,
+    );
+    let (stderr_final, stderr_layout) = finalize_stream(
+        &stderr,
+        spill,
+        StreamKind::Stderr,
+        output.stderr_dropped_bytes,
+    );
     let outcome = match output.kind {
         BoundedProcessOutcomeKind::Exited => {
             let status = output
@@ -1349,6 +1359,7 @@ struct StreamLayout {
     byte_basis: bool,
     tail_starts_line: bool,
     save: SpillSave,
+    dropped_bytes: u64,
 }
 
 impl StreamLayout {
@@ -1369,6 +1380,7 @@ impl StreamLayout {
             byte_basis: self.byte_basis,
             save: self.save,
             tail_starts_line: self.tail_starts_line,
+            dropped_bytes: self.dropped_bytes,
         }
     }
 }
@@ -1377,22 +1389,31 @@ fn finalize_stream(
     value: &str,
     spill: Option<&SpillStore>,
     stream: StreamKind,
+    dropped_bytes: u64,
 ) -> (String, Option<StreamLayout>) {
     match spill {
-        Some(spill) => truncate_stream_with_spill_layout(value, spill, stream),
+        Some(spill) => truncate_stream_with_spill_layout(value, spill, stream, dropped_bytes),
         None => (truncate_stream(value), None),
     }
 }
 
 #[cfg(test)]
 fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKind) -> String {
-    truncate_stream_with_spill_layout(value, spill, stream).0
+    truncate_stream_with_spill_layout(value, spill, stream, 0).0
+}
+
+fn dropped_original_bytes(dropped_bytes: u64) -> Option<usize> {
+    let kept = crate::bounded_process::DEFAULT_STREAM_LIMIT_BYTES;
+    usize::try_from(dropped_bytes)
+        .ok()
+        .and_then(|dropped| kept.checked_add(dropped))
 }
 
 fn truncate_stream_with_spill_layout(
     value: &str,
     spill: &SpillStore,
     stream: StreamKind,
+    dropped_bytes: u64,
 ) -> (String, Option<StreamLayout>) {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
         return (truncate_kev_delegated_stream(value), None);
@@ -1400,46 +1421,76 @@ fn truncate_stream_with_spill_layout(
     if value.len() <= MAX_STREAM_BYTES {
         return (value.to_string(), None);
     }
-    let save = spill.save_bash(stream, value);
+    let save = spill.save_bash_with_dropped(stream, value, dropped_bytes);
     let parts = crate::util::head_tail_excerpt_parts(
         value,
         MAX_STREAM_BYTES,
         BASH_STREAM_HEAD_BYTES,
         BASH_STREAM_HEADING,
     );
-    let Some(marker_range) = parts.marker.clone() else {
+    let Some(original_marker_range) = parts.marker.clone() else {
         return (parts.text, None);
+    };
+    let (working_text, marker_range) = if dropped_bytes > 0 {
+        let marker = format!(
+            "[commandagent: bash output truncated: omitted {} bytes between the kept first {} and last {} bytes]",
+            parts.omitted_bytes, parts.head_len, parts.tail_len
+        );
+        let head = &parts.text[..original_marker_range.start];
+        let tail = &parts.text[original_marker_range.end..];
+        let mut text = String::with_capacity(parts.text.len() + marker.len());
+        text.push_str(head);
+        let start = text.len();
+        text.push_str(&marker);
+        let end = text.len();
+        text.push_str(tail);
+        (text, start..end)
+    } else {
+        (parts.text.clone(), original_marker_range)
     };
     let guidance = match &save {
         SpillSave::Saved(saved) => {
             if saved.file_truncated {
-                crate::tools::output_spill::truncated_file_guidance(
+                crate::tools::output_spill::truncated_file_guidance_for_stream(
                     &saved.path,
-                    saved.original_bytes,
+                    if dropped_bytes > 0 {
+                        dropped_original_bytes(dropped_bytes)
+                    } else {
+                        Some(saved.original_bytes)
+                    },
                     saved.saved_head_lines,
+                    dropped_bytes,
                 )
             } else if parts.byte_basis {
-                crate::tools::output_spill::byte_saved_guidance(
+                crate::tools::output_spill::byte_saved_guidance_for_stream(
                     &saved.path,
                     parts.head_len + 1,
                     parts.omitted_bytes,
+                    dropped_bytes,
                 )
             } else if let Some((first, last)) = parts.omitted_lines {
-                crate::tools::output_spill::saved_guidance(&saved.path, first, last)
+                crate::tools::output_spill::saved_guidance_for_stream(
+                    &saved.path,
+                    first,
+                    last,
+                    dropped_bytes,
+                )
             } else {
-                return (parts.text, None);
+                return (working_text, None);
             }
         }
-        SpillSave::Skipped(reason) => crate::tools::output_spill::not_saved_guidance(*reason),
+        SpillSave::Skipped(reason) => {
+            crate::tools::output_spill::not_saved_guidance_for_stream(*reason, dropped_bytes)
+        }
     };
     let inserted = format!("; {guidance}");
-    let Some(before) = parts.text.get(..marker_range.end) else {
-        return (parts.text, None);
+    let Some(before) = working_text.get(..marker_range.end) else {
+        return (working_text, None);
     };
-    let Some(after) = parts.text.get(marker_range.end..) else {
-        return (parts.text, None);
+    let Some(after) = working_text.get(marker_range.end..) else {
+        return (working_text, None);
     };
-    let mut out = String::with_capacity(parts.text.len() + inserted.len());
+    let mut out = String::with_capacity(working_text.len() + inserted.len());
     out.push_str(before);
     out.push_str(&inserted);
     out.push_str(after);
@@ -1465,6 +1516,7 @@ fn truncate_stream_with_spill_layout(
         byte_basis: parts.byte_basis,
         tail_starts_line,
         save,
+        dropped_bytes,
     };
     (out, Some(layout))
 }

@@ -350,6 +350,7 @@ fn prepare_delivery<'a>(
                 mapping_valid,
                 info.original_bytes,
                 info.original_lines,
+                info.dropped_bytes,
             )
         } else {
             max_line_guidance_len(
@@ -359,6 +360,7 @@ fn prepare_delivery<'a>(
                 mapping_valid,
                 info.original_bytes,
                 info.original_lines,
+                info.dropped_bytes,
             )
         };
         streams.push(PreparedStream {
@@ -501,6 +503,7 @@ fn render_prepared(
                         total_bytes,
                         command_start,
                         command_len,
+                        dropped_bytes: prepared.info.dropped_bytes,
                     });
                 }
             } else {
@@ -536,6 +539,7 @@ fn render_prepared(
                     last,
                     total,
                     sed_end: sed_end_option,
+                    dropped_bytes: prepared.info.dropped_bytes,
                 });
             }
         }
@@ -551,6 +555,7 @@ fn render_prepared(
             total_bytes: 0,
             command_start: 1,
             command_len: 3_000,
+            dropped_bytes: prepared.info.dropped_bytes,
         })
     } else {
         render_line_guidance(&LineGuidance {
@@ -562,6 +567,7 @@ fn render_prepared(
             last: 0,
             total: 0,
             sed_end: None,
+            dropped_bytes: prepared.info.dropped_bytes,
         })
     }
 }

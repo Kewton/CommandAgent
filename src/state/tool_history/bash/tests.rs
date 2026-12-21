@@ -751,6 +751,26 @@ fn saved_file(
         original_lines,
         saved_head_lines,
         spill_index: 1,
+        dropped_bytes: 0,
+    })
+}
+
+fn saved_file_with_dropped(
+    path: &str,
+    file_truncated: bool,
+    original_bytes: usize,
+    original_lines: usize,
+    saved_head_lines: usize,
+    dropped_bytes: u64,
+) -> SpillSave {
+    SpillSave::Saved(crate::tools::output_spill::SavedSpill {
+        path: std::path::PathBuf::from(path),
+        file_truncated,
+        original_bytes,
+        original_lines,
+        saved_head_lines,
+        spill_index: 1,
+        dropped_bytes,
     })
 }
 
@@ -779,6 +799,10 @@ fn deliver(
         (stderr_spec, stderr_range.clone(), stderr_offset),
     ] {
         if let Some(spec) = spec {
+            let dropped_bytes = match &spec.save {
+                SpillSave::Saved(saved) => saved.dropped_bytes,
+                SpillSave::Skipped(_) => 0,
+            };
             streams.push(SpillStream {
                 stream: spec.stream,
                 stream_range: range,
@@ -790,6 +814,7 @@ fn deliver(
                 byte_basis: spec.byte_basis,
                 save: spec.save,
                 tail_starts_line: spec.tail_starts_line,
+                dropped_bytes,
             });
         }
     }
@@ -1176,4 +1201,75 @@ fn issue1416_structural_truncated_file_over_head_lines_uses_grep_only() {
         .expect("truncated guidance");
     assert!(!guidance.contains("sed -n"), "{guidance}");
     assert!(guidance.contains("grep -n PATTERN"), "{guidance}");
+}
+
+#[test]
+fn issue1472_dropped_line_guidance_avoids_full_and_original_line_numbers() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 1001, 1150);
+    let marker = "[commandagent: bash output truncated: omitted 26000 bytes between the kept first 8000 and last 16000 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        byte_basis: false,
+        save: saved_file_with_dropped(STRUCT_STDOUT, true, 9_000_000, 200_000, 312, 1_048_576),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped guidance");
+    assert!(!guidance.contains("full"), "{guidance}");
+    assert!(!guidance.contains("are omitted above"), "{guidance}");
+    assert!(!guidance.contains("of 200000"), "{guidance}");
+    assert!(
+        guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("sed -n '1,200p'"), "{guidance}");
+    assert!(
+        guidance.contains("original lines 1-312 keep their numbers"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_byte_guidance_avoids_full_and_original_byte_totals() {
+    let head = "a".repeat(8_000);
+    let tail = "b".repeat(16_000);
+    let marker = "[commandagent: marker]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 1,
+        byte_basis: true,
+        save: saved_file_with_dropped(STRUCT_STDOUT, true, 9_000_000, 1, 0, 1_048_576),
+        tail_starts_line: false,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped byte guidance");
+    assert!(!guidance.contains("full"), "{guidance}");
+    assert!(!guidance.contains("of 9000000"), "{guidance}");
+    assert!(
+        guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("tail -c +1"), "{guidance}");
 }
