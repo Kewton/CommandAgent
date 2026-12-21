@@ -3,13 +3,15 @@
 //! Issue #1416: structured spill delivery through the history layer.
 
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use commandagent::tools::bash::{
-    BashOutcomeKind, format_outcome, run_structured_cancel_and_force_with_spill,
+    BashOutcomeKind, format_outcome, path_confinement_rejection_with_allowed_read_dirs,
+    run_structured_cancel_and_force_with_spill,
 };
-use commandagent::tools::output_spill::SpillStore;
+use commandagent::tools::output_spill::{SpillSave, SpillStore, StreamKind};
 use commandagent::tools::spill_history::tool_message;
 
 fn run_bash(
@@ -216,4 +218,183 @@ fn issue1416_byte_guidance_omits_ranges_when_tail_length_changes() {
     );
     assert!(guidance.contains("read it with tail -c +1 "), "{guidance}");
     assert!(!guidance.contains("; bytes "), "{guidance}");
+}
+
+const SPILL_READ_ONLY_PREFIX: &str = "saved command output is read-only:";
+
+fn confinement_dirs(store: &SpillStore) -> Vec<PathBuf> {
+    let mut dirs = store.allowed_read_dirs();
+    for dir in store.annotation_dirs() {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+fn protected_spill(store: &SpillStore) -> (PathBuf, Vec<u8>, u64) {
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha protected\n") else {
+        panic!("save");
+    };
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    (saved.path, before, nlink)
+}
+
+fn assert_blocked_spill_command(
+    command: &str,
+    ws: &Path,
+    store: &SpillStore,
+    dirs: &[PathBuf],
+    saved: &Path,
+    before: &[u8],
+    nlink: u64,
+) {
+    let rejection = path_confinement_rejection_with_allowed_read_dirs(command, ws, dirs)
+        .unwrap_or_else(|| panic!("judgment must reject {command}"));
+    assert!(
+        rejection.reason.starts_with(SPILL_READ_ONLY_PREFIX),
+        "{command}: {}",
+        rejection.reason
+    );
+    let outcome = run_bash(command, ws, store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Blocked, "{command}");
+    assert_eq!(fs::read(saved).unwrap(), before, "{command}");
+    assert_eq!(
+        fs::symlink_metadata(saved).unwrap().nlink(),
+        nlink,
+        "{command}"
+    );
+    assert!(saved.exists(), "{command}");
+}
+
+#[test]
+fn issue1416_tight_spill_path_forms_are_blocked_for_both_representations() {
+    let (_temp, ws, store) = workspace_store("sess-tight");
+    fs::write(ws.join("a.txt"), "alpha protected\n").unwrap();
+    let (saved, before, nlink) = protected_spill(&store);
+    let dirs = confinement_dirs(&store);
+    let display_p = saved.to_string_lossy().to_string();
+    let canonical_file = store.allowed_read_dirs()[0].join(saved.file_name().unwrap());
+    let canonical_p = canonical_file.to_string_lossy().to_string();
+    let mut commands = Vec::new();
+    for path in [&display_p, &canonical_p] {
+        for template in [
+            "sort -o{P} a.txt",
+            "tar -cf{P} a.txt",
+            "sort --output={P} a.txt",
+            "dd if=a.txt of={P}",
+            "X={P} python3 w.py",
+            "python3 w.py a={P}",
+            "python3 w.py a:{P}",
+            "python3 w.py k=a:{P}",
+        ] {
+            commands.push(template.replace("{P}", path));
+        }
+    }
+    for command in commands {
+        assert_blocked_spill_command(&command, &ws, &store, &dirs, &saved, &before, nlink);
+    }
+}
+
+#[test]
+fn issue1416_quoted_backslash_and_slash_split_spill_paths_are_blocked() {
+    let (_temp, ws, store) = workspace_store("sess-split");
+    fs::write(ws.join("a.txt"), "alpha protected\n").unwrap();
+    let (saved, before, nlink) = protected_spill(&store);
+    let dirs = confinement_dirs(&store);
+    let display_p = saved.to_string_lossy().to_string();
+    let canonical_file = store.allowed_read_dirs()[0].join(saved.file_name().unwrap());
+    let canonical_p = canonical_file.to_string_lossy().to_string();
+    let mut commands = Vec::new();
+    for path in [&display_p, &canonical_p] {
+        let mid = path
+            .char_indices()
+            .nth(path.chars().count() / 2)
+            .map(|(index, _)| index)
+            .unwrap_or(1);
+        let (first, second) = path.split_at(mid);
+        commands.push(format!("sort -o\"{first}\"'{second}' a.txt"));
+        commands.push(format!("sort -o{first}\\{second} a.txt"));
+        commands.push(format!("sort -o/{path} a.txt"));
+        commands.push(format!("sort -o/./{} a.txt", path.trim_start_matches('/')));
+        commands.push(format!("sort -o{first}\\\n{second} a.txt"));
+    }
+    for command in commands {
+        assert_blocked_spill_command(&command, &ws, &store, &dirs, &saved, &before, nlink);
+    }
+}
+
+#[test]
+fn issue1416_echo_heredoc_and_session_descendants_are_blocked() {
+    let (_temp, ws, store) = workspace_store("sess-session-desc");
+    fs::write(ws.join("a.txt"), "alpha protected\n").unwrap();
+    let (saved, before, nlink) = protected_spill(&store);
+    let dirs = confinement_dirs(&store);
+    let display_p = saved.to_string_lossy().to_string();
+    let canonical_file = store.allowed_read_dirs()[0].join(saved.file_name().unwrap());
+    let canonical_p = canonical_file.to_string_lossy().to_string();
+    let display_s = store.session_dir().unwrap().to_string_lossy().to_string();
+    let canonical_s = store.allowed_read_dirs()[0]
+        .parent()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let mut commands = Vec::new();
+    for path in [&display_p, &canonical_p] {
+        commands.push(format!("echo {path} | python3 w.py"));
+        commands.push(format!("python3 - <<'EOF'\nvalue={path}\nEOF"));
+    }
+    for session in [&display_s, &canonical_s] {
+        commands.push(format!("tar -cf {session}/pwn.tar a.txt"));
+        commands.push(format!("sort -o {session}/pwn.txt a.txt"));
+        commands.push(format!("python3 w.py {session}/pwn.txt"));
+        commands.push(format!("mkdir {session}/new"));
+    }
+    for command in &commands {
+        assert_blocked_spill_command(command, &ws, &store, &dirs, &saved, &before, nlink);
+    }
+    let session_dir = store.session_dir().unwrap();
+    assert!(!session_dir.join("new").exists());
+    assert!(!session_dir.join("pwn.tar").exists());
+    assert!(!session_dir.join("pwn.txt").exists());
+}
+
+#[test]
+fn issue1416_allowed_forms_and_nearby_directories_keep_existing_judgment() {
+    let (_temp, ws, store) = workspace_store("sess-allowed");
+    fs::write(ws.join("a.txt"), "alpha protected\n").unwrap();
+    let (saved, before, nlink) = protected_spill(&store);
+    let dirs = confinement_dirs(&store);
+    let p = saved.to_string_lossy().to_string();
+    let grep_command = format!("grep -e{p} {p}");
+    assert!(
+        path_confinement_rejection_with_allowed_read_dirs(&grep_command, &ws, &dirs).is_none(),
+        "{grep_command}"
+    );
+    let outcome = run_bash(&grep_command, &ws, &store);
+    assert_ne!(outcome.kind, BashOutcomeKind::Blocked, "{grep_command}");
+    assert_eq!(fs::read(&saved).unwrap(), before);
+    assert_eq!(fs::symlink_metadata(&saved).unwrap().nlink(), nlink);
+
+    let session_display = store.session_dir().unwrap();
+    let other_session_prefix = format!("{}2/x", session_display.to_string_lossy());
+    let s_dir = session_display.parent().unwrap();
+    let s_command = format!("python3 w.py {}/x", s_dir.to_string_lossy());
+    for command in [
+        format!("python3 w.py {other_session_prefix}"),
+        s_command.clone(),
+    ] {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs);
+        assert!(
+            rejection
+                .as_ref()
+                .is_none_or(|rejection| !rejection.reason.starts_with(SPILL_READ_ONLY_PREFIX)),
+            "{command}: {rejection:?}"
+        );
+    }
+    assert!(path_confinement_rejection_with_allowed_read_dirs("cat a.txt", &ws, &dirs).is_none());
+    let outcome = run_bash("cat a.txt", &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert!(outcome.stdout.contains("alpha protected"));
 }

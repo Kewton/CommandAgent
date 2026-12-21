@@ -322,11 +322,14 @@ where
         });
     }
     let confinement = match spill {
-        Some(spill) => path_confinement_rejection_with_allowed_read_dirs(
-            &command,
-            root,
-            &spill.allowed_read_dirs(),
-        ),
+        Some(spill) => {
+            let allowed_read_dirs = spill.allowed_read_dirs();
+            let mut session_dirs = spill_session_dirs_from_dirs(&spill.annotation_dirs());
+            for session in spill_session_dirs_from_dirs(&allowed_read_dirs) {
+                push_unique_path(&mut session_dirs, session);
+            }
+            path_confinement_rejection_inner(&command, root, &allowed_read_dirs, &session_dirs)
+        }
         None => path_confinement_rejection(&command, root),
     };
     if let Some(rejection) = confinement {
@@ -1007,6 +1010,52 @@ pub fn path_confinement_rejection_with_allowed_read_dirs(
     root: &Path,
     allowed_read_dirs: &[PathBuf],
 ) -> Option<BashPathConfinementRejection> {
+    let session_dirs = spill_session_dirs_from_dirs(allowed_read_dirs);
+    path_confinement_rejection_inner(command, root, allowed_read_dirs, &session_dirs)
+}
+
+fn spill_session_dirs_from_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut sessions: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let leaf = dir.file_name().and_then(|name| name.to_str());
+        if !matches!(leaf, Some("bash") | Some("kev")) {
+            continue;
+        }
+        if let Some(parent) = dir.parent() {
+            push_unique_path(&mut sessions, parent.to_path_buf());
+        }
+        if let Ok(canonical) = dir.canonicalize()
+            && let Some(session) = canonical.parent()
+        {
+            push_unique_path(&mut sessions, session.to_path_buf());
+        }
+    }
+    sessions
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.contains(&path) {
+        paths.push(path);
+    }
+}
+
+fn path_confinement_rejection_inner(
+    command: &str,
+    root: &Path,
+    allowed_read_dirs: &[PathBuf],
+    session_dirs: &[PathBuf],
+) -> Option<BashPathConfinementRejection> {
+    if !session_dirs.is_empty()
+        && spill_read_form::command_mentions_session_dir(command, session_dirs)
+        && !spill_read_form::allows(command, root)
+    {
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let rejected = session_dirs
+            .first()
+            .map(|session| session.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Some(spill_read_only_rejection(&rejected, &canonical_root));
+    }
     if let Some(rejection) = super::placeholder_path::rejection(command, root) {
         return Some(rejection);
     }
@@ -3338,6 +3387,39 @@ mod tests {
             message.content
         );
         assert!(message.content.contains("; lines "), "{}", message.content);
+        assert!(store.take_history_delivery().is_none());
+    }
+
+    #[test]
+    fn issue1416_two_timeout_strategy_feedback_leaves_no_pending_delivery() {
+        let _sandbox = SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-timeout-clear",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let command = "awk 'BEGIN { for (i = 1; i <= 1200; i++) printf \"timeout-line-%04d payload payload\\n\", i; fflush() }'; sleep 2";
+        for _ in 0..2 {
+            let outcome = run_structured_cancel_and_force_with_spill(
+                command,
+                &workspace,
+                false,
+                Duration::from_millis(400),
+                || false,
+                || false,
+                &store,
+            )
+            .unwrap();
+            assert_eq!(outcome.kind, BashOutcomeKind::Timeout);
+            assert!(store.take_history_delivery().is_some());
+            store.clear_history_delivery();
+            assert!(store.take_history_delivery().is_none());
+        }
         assert!(store.take_history_delivery().is_none());
     }
 }

@@ -1300,3 +1300,72 @@ fn issue1416_linux_missing_dir_before_dotdot_cannot_delete_saved_output() {
         assert!(!session.join("new").exists(), "{command}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn issue1416_linux_session_descendant_forms_are_blocked() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ws = workspace_in(&temp);
+    fs::write(ws.join("a.txt"), "alpha protected\n").unwrap();
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-desc-linux",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha protected\n") else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let session_display = store.session_dir().unwrap();
+    let canonical_session = dirs[0].parent().unwrap().to_path_buf();
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    for session in [&session_display, &canonical_session] {
+        let s = quote_spill_path(&session.to_string_lossy());
+        for command in [
+            format!("tar -cf {s}/pwn.tar a.txt"),
+            format!("sort -o {s}/pwn.txt a.txt"),
+            format!("python3 w.py {s}/pwn.txt"),
+            format!("mkdir {s}/new"),
+        ] {
+            let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs)
+                .unwrap_or_else(|| panic!("must reject {command}"));
+            assert!(
+                rejection
+                    .reason
+                    .starts_with("saved command output is read-only:"),
+                "{command}: {}",
+                rejection.reason
+            );
+            assert_eq!(
+                run_bash(&command, &ws, &store).kind,
+                BashOutcomeKind::Blocked,
+                "{command}"
+            );
+            assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+            assert_eq!(
+                fs::symlink_metadata(&saved.path).unwrap().nlink(),
+                nlink,
+                "{command}"
+            );
+        }
+    }
+    assert!(!session_display.join("new").exists());
+    assert!(!session_display.join("pwn.tar").exists());
+    assert!(!session_display.join("pwn.txt").exists());
+
+    let prefix_session = format!("python3 w.py {}2/x", session_display.to_string_lossy());
+    let s_parent = session_display.parent().unwrap();
+    let s_parent_command = format!("python3 w.py {}/x", s_parent.to_string_lossy());
+    for command in [prefix_session, s_parent_command] {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs);
+        assert!(
+            rejection.as_ref().is_none_or(|rejection| !rejection
+                .reason
+                .starts_with("saved command output is read-only:")),
+            "{command}: {rejection:?}"
+        );
+    }
+}

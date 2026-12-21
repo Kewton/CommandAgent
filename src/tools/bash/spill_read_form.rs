@@ -15,16 +15,39 @@ pub(super) fn targets_session_dirs(path: &str, canonical_dirs: &[PathBuf]) -> bo
     if canonical_dirs.is_empty() {
         return false;
     }
-    let candidate = Path::new(path);
-    if !candidate.is_absolute() {
-        return false;
+    for candidate in compare_candidates(path) {
+        let comparable = canonical_for_compare(Path::new(candidate));
+        if canonical_dirs.iter().any(|dir| {
+            comparable == *dir
+                || comparable.starts_with(dir)
+                || dir
+                    .parent()
+                    .is_some_and(|session| comparable.starts_with(session))
+        }) {
+            return true;
+        }
     }
-    let comparable = canonical_for_compare(candidate);
-    canonical_dirs.iter().any(|dir| {
-        comparable == *dir
-            || comparable.starts_with(dir)
-            || dir.parent().is_some_and(|session| comparable == session)
-    })
+    false
+}
+
+fn compare_candidates(path: &str) -> Vec<&str> {
+    let mut candidates = Vec::new();
+    if Path::new(path).is_absolute() {
+        candidates.push(path);
+        return candidates;
+    }
+    if let Some(first) = path.find('/') {
+        candidates.push(&path[first..]);
+    }
+    for (index, choice) in path.char_indices() {
+        if matches!(choice, '=' | ':' | ',') {
+            let next = index + choice.len_utf8();
+            if path.as_bytes().get(next) == Some(&b'/') {
+                candidates.push(&path[next..]);
+            }
+        }
+    }
+    candidates
 }
 
 fn canonical_for_compare(path: &Path) -> PathBuf {
@@ -55,6 +78,91 @@ fn canonical_for_compare(path: &Path) -> PathBuf {
         base.push(component);
     }
     base
+}
+
+pub(super) fn command_mentions_session_dir(command: &str, session_dirs: &[PathBuf]) -> bool {
+    if session_dirs.is_empty() {
+        return false;
+    }
+    let cleaned = clean_spill_text(command);
+    session_dirs.iter().any(|session| {
+        let needle = clean_spill_text(&session.to_string_lossy());
+        contains_path_token(&cleaned, &needle)
+    })
+}
+
+fn clean_spill_text(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut removed = String::with_capacity(value.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                if chars.get(index + 1) == Some(&'\n') {
+                    index += 2;
+                } else if chars.get(index + 1) == Some(&'\r') && chars.get(index + 2) == Some(&'\n')
+                {
+                    index += 3;
+                } else {
+                    index += 1;
+                }
+            }
+            '\'' | '"' => index += 1,
+            other => {
+                removed.push(other);
+                index += 1;
+            }
+        }
+    }
+    normalize_spill_slashes(&removed)
+}
+
+fn normalize_spill_slashes(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::with_capacity(value.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '/' {
+            index += 1;
+            loop {
+                while index < chars.len() && chars[index] == '/' {
+                    index += 1;
+                }
+                if chars.get(index) == Some(&'.') && chars.get(index + 1) == Some(&'/') {
+                    index += 2;
+                    continue;
+                }
+                break;
+            }
+            out.push('/');
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn contains_path_token(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut search_from = 0usize;
+    loop {
+        let Some(relative) = text.get(search_from..).and_then(|rest| rest.find(needle)) else {
+            return false;
+        };
+        let start = search_from + relative;
+        let end = start + needle.len();
+        let continues = text
+            .get(end..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+        if !continues {
+            return true;
+        }
+        search_from = end;
+    }
 }
 
 pub(super) fn allows(command: &str, root: &Path) -> bool {
@@ -451,6 +559,16 @@ mod tests {
             &dirs
         ));
 
+        let session_descendant = session.join("new");
+        assert!(targets_session_dirs(
+            &session_descendant.to_string_lossy(),
+            &dirs
+        ));
+        let prefix_other = temp.path().join("s/sess2/x");
+        assert!(!targets_session_dirs(
+            &prefix_other.to_string_lossy(),
+            &dirs
+        ));
         let s_parent = temp.path().join("s/new/..");
         assert!(!targets_session_dirs(&s_parent.to_string_lossy(), &dirs));
         let other = temp.path().join("s/other/bash/001-stdout.log");

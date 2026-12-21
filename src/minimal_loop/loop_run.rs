@@ -2066,6 +2066,7 @@ fn run_session_planned(
                             bail!("command_timeout_loop: {sink}");
                         }
                         if repeats == COMMAND_TIMEOUT_STRATEGY_FEEDBACK_AT {
+                            spill.clear_history_delivery();
                             continue_with_timeout_feedback(
                                 session,
                                 call,
