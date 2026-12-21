@@ -22,11 +22,19 @@ pub struct SpillStream {
 }
 
 #[derive(Debug, Clone)]
+pub struct UnsavedStream {
+    pub stream: StreamKind,
+    pub stream_range: Range<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SpillDelivery {
     pub formatted: String,
     pub stdout_range: Range<usize>,
     pub stderr_range: Range<usize>,
     pub streams: Vec<SpillStream>,
+    pub pending_streams: Vec<UnsavedStream>,
+    pub reads_saved_output: bool,
 }
 
 fn single_occurrence(haystack: &str, needle: &str) -> Option<usize> {
@@ -54,10 +62,14 @@ pub fn tool_message(
     let Some(formatted_start) = single_occurrence(&result, &delivery.formatted) else {
         return ConversationMessage::tool_result(name, id, result);
     };
+    let bash_dir = spill.bash_dir();
+    let mut save = |stream: StreamKind, content: &str| spill.save_history_stream(stream, content);
     let bounded = crate::state::tool_history::bash_history_content_with_delivery(
         &result,
         formatted_start,
         &delivery,
+        &mut save,
+        bash_dir.as_deref(),
     );
     ConversationMessage::tool_result(name, id, bounded)
 }

@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 
 use crate::bounded_process::{self, BoundedProcessOutcomeKind};
 use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind};
-use crate::tools::spill_history::{SpillDelivery, SpillStream};
+use crate::tools::spill_history::{SpillDelivery, SpillStream, UnsavedStream};
 
 pub(crate) mod argument_roles;
 mod expansion_abs_path;
@@ -388,6 +388,8 @@ where
         active_scope.as_ref(),
         &annotation_dirs,
     );
+    let stdout_original_len = stdout.len();
+    let stderr_original_len = stderr.len();
     let stdout_captured_total = stdout_seam.as_ref().map(|seam| seam.total_bytes);
     let stderr_captured_total = stderr_seam.as_ref().map(|seam| seam.total_bytes);
     let (stdout_final, stdout_layout) = finalize_stream(
@@ -458,7 +460,15 @@ where
             BashOutcomeKind::Success | BashOutcomeKind::CommandFailed | BashOutcomeKind::Timeout
         )
     {
-        record_stream_delivery(spill, &outcome, stdout_layout, stderr_layout);
+        record_stream_delivery(
+            spill,
+            &outcome,
+            stdout_layout,
+            stderr_layout,
+            (stdout_original_len, stderr_original_len),
+            &command,
+            root,
+        );
     }
     Ok(outcome)
 }
@@ -1066,6 +1076,26 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+fn command_without_workspace_cd(command: &str, root: &Path) -> String {
+    strip_workspace_root_cd_prefix(command, root)
+        .map(|normalization| normalization.normalized_command)
+        .unwrap_or_else(|| command.to_string())
+}
+
+fn command_reads_session_spill(
+    command: &str,
+    root: &Path,
+    canonical_allowed_read_dirs: &[PathBuf],
+) -> bool {
+    let normalized = command_without_workspace_cd(command, root);
+    let read = read_guard::inspect(&normalized);
+    read.candidates
+        .iter()
+        .map(|candidate| candidate.path())
+        .any(|path| spill_read_form::targets_session_dirs(path, canonical_allowed_read_dirs))
+        && spill_read_form::allows(command, root)
+}
+
 fn path_confinement_rejection_inner(
     command: &str,
     root: &Path,
@@ -1600,8 +1630,12 @@ fn record_stream_delivery(
     outcome: &BashOutcome,
     stdout_layout: Option<StreamLayout>,
     stderr_layout: Option<StreamLayout>,
+    original_lengths: (usize, usize),
+    command: &str,
+    root: &Path,
 ) {
-    if stdout_layout.is_none() && stderr_layout.is_none() {
+    let (stdout_original_len, stderr_original_len) = original_lengths;
+    if crate::minimal_loop::kev_client::is_kev_enabled() {
         return;
     }
     let metadata = outcome_metadata(outcome, &outcome.summary);
@@ -1609,25 +1643,43 @@ fn record_stream_delivery(
         "{metadata}stdout:\n{}\nstderr:\n{}",
         outcome.stdout, outcome.stderr
     );
+    let has_layout = stdout_layout.is_some() || stderr_layout.is_some();
+    if !has_layout && formatted.len() <= crate::state::tool_history::BASH_HISTORY_MAX_BYTES {
+        return;
+    }
     let stdout_offset = metadata.len() + "stdout:\n".len();
     let stdout_range = stdout_offset..stdout_offset + outcome.stdout.len();
     let stderr_offset = stdout_range.end + "\nstderr:\n".len();
     let stderr_range = stderr_offset..stderr_offset + outcome.stderr.len();
     let mut streams = Vec::new();
+    let mut pending_streams = Vec::new();
     if let Some(layout) = stdout_layout {
         streams.push(layout.into_spill(StreamKind::Stdout, stdout_range.clone(), stdout_offset));
+    } else if stdout_original_len > 0 && stdout_original_len <= MAX_STREAM_BYTES {
+        pending_streams.push(UnsavedStream {
+            stream: StreamKind::Stdout,
+            stream_range: stdout_range.clone(),
+        });
     }
     if let Some(layout) = stderr_layout {
         streams.push(layout.into_spill(StreamKind::Stderr, stderr_range.clone(), stderr_offset));
+    } else if stderr_original_len > 0 && stderr_original_len <= MAX_STREAM_BYTES {
+        pending_streams.push(UnsavedStream {
+            stream: StreamKind::Stderr,
+            stream_range: stderr_range.clone(),
+        });
     }
-    if streams.is_empty() {
+    if streams.is_empty() && pending_streams.is_empty() {
         return;
     }
+    let reads_saved_output = command_reads_session_spill(command, root, &spill.allowed_read_dirs());
     spill.set_history_delivery(SpillDelivery {
         formatted,
         stdout_range,
         stderr_range,
         streams,
+        pending_streams,
+        reads_saved_output,
     });
 }
 
@@ -3705,5 +3757,219 @@ mod tests {
                 "whole secret must not reach {label}"
             );
         }
+    }
+
+    #[test]
+    fn issue1473_record_delivery_handoff_threshold_is_exactly_4000_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-1473-threshold",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let outcome_of_len = |extra: usize| {
+            let mut outcome = BashOutcome {
+                kind: BashOutcomeKind::Success,
+                status: Some("exit status: 0".to_string()),
+                stdout: String::new(),
+                stderr: String::new(),
+                elapsed_ms: 0,
+                summary: "command succeeded".to_string(),
+            };
+            let base = format_outcome(&outcome).len();
+            let fill = 4_000 + extra - base;
+            outcome.stdout = "a\n".repeat(fill / 2);
+            if fill % 2 == 1 {
+                outcome.stdout.push('a');
+            }
+            outcome
+        };
+        let at_4000 = outcome_of_len(0);
+        assert_eq!(format_outcome(&at_4000).len(), 4_000);
+        record_stream_delivery(
+            &store,
+            &at_4000,
+            None,
+            None,
+            (at_4000.stdout.len(), 0),
+            "printf ok",
+            &workspace,
+        );
+        assert!(store.take_history_delivery().is_none());
+
+        let at_4001 = outcome_of_len(1);
+        assert_eq!(format_outcome(&at_4001).len(), 4_001);
+        record_stream_delivery(
+            &store,
+            &at_4001,
+            None,
+            None,
+            (at_4001.stdout.len(), 0),
+            "printf ok",
+            &workspace,
+        );
+        let delivery = store.take_history_delivery().expect("handoff at 4001");
+        assert_eq!(delivery.formatted.len(), 4_001);
+        assert!(delivery.streams.is_empty());
+        assert_eq!(delivery.pending_streams.len(), 1);
+        assert_eq!(delivery.pending_streams[0].stream, StreamKind::Stdout);
+        assert_eq!(
+            delivery.pending_streams[0].stream_range,
+            delivery.stdout_range
+        );
+        assert!(!delivery.reads_saved_output);
+
+        let mut oversize = BashOutcome {
+            kind: BashOutcomeKind::Success,
+            status: Some("exit status: 0".to_string()),
+            stdout: "b".repeat(4_010),
+            stderr: String::new(),
+            elapsed_ms: 0,
+            summary: "command succeeded".to_string(),
+        };
+        oversize.stdout.push('b');
+        record_stream_delivery(
+            &store,
+            &oversize,
+            None,
+            None,
+            (MAX_STREAM_BYTES + 1, 0),
+            "printf x",
+            &workspace,
+        );
+        assert!(
+            store.take_history_delivery().is_none(),
+            "a large stream without its #1416 layout is not small"
+        );
+    }
+
+    #[test]
+    fn issue1473_command_reads_session_spill_uses_stripped_command_and_read_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-1473-read-detect",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let SpillSave::Saved(saved) = store.save_history_stream(StreamKind::Stdout, "alpha line\n")
+        else {
+            panic!("save history stream");
+        };
+        let dirs = store.allowed_read_dirs();
+        let display = saved.path.to_string_lossy().to_string();
+        let canonical = saved
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| saved.path.clone())
+            .to_string_lossy()
+            .to_string();
+        for path in [&display, &canonical] {
+            for command in [
+                format!("cat {path}"),
+                format!("sed -n '1p' {path}"),
+                format!("grep -n PATTERN {path}"),
+                format!("tail -c +1 {path} | head -c 10"),
+                format!("cd {} && sed -n '1p' {path}", workspace.display()),
+            ] {
+                assert!(
+                    command_reads_session_spill(&command, &workspace, &dirs),
+                    "{command}"
+                );
+            }
+        }
+        for command in [
+            format!("grep -n {display} src"),
+            "cat unrelated.txt".to_string(),
+            "printf small".to_string(),
+        ] {
+            assert!(
+                !command_reads_session_spill(&command, &workspace, &dirs),
+                "{command}"
+            );
+        }
+    }
+
+    const KEV_CHILD_FLAG: &str = "ISSUE1473_KEV_CHILD";
+
+    #[test]
+    fn issue1473_kev_child_pending_streams_not_handed_off() {
+        if std::env::var_os(KEV_CHILD_FLAG).is_none() {
+            return;
+        }
+        crate::minimal_loop::kev_client::set_cli_kev_enabled(true);
+        let _sandbox = SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-kev-child",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let command = "awk 'BEGIN { for (i = 1; i <= 200; i++) printf \"kev-child-%04d payload payload payload\\n\", i }'";
+        let outcome = run_structured_cancel_and_force_with_spill(
+            command,
+            &workspace,
+            false,
+            Duration::from_secs(60),
+            || false,
+            || false,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, BashOutcomeKind::Success);
+        assert!(
+            outcome.stdout.len() > 4_000,
+            "{} bytes",
+            outcome.stdout.len()
+        );
+        assert!(
+            store.take_history_delivery().is_none(),
+            "Kev enabled must not hand off pending_streams"
+        );
+        let bash_dir = store.bash_dir().expect("bash dir");
+        assert_eq!(
+            std::fs::read_dir(&bash_dir).unwrap().count(),
+            0,
+            "Kev enabled must not save a Bash stream file"
+        );
+        println!("ISSUE1473_KEV_CHILD_OK");
+    }
+
+    #[test]
+    fn issue1473_kev_enabled_does_not_hand_off_pending_streams() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::bash::tests::issue1473_kev_child_pending_streams_not_handed_off",
+                "--nocapture",
+            ])
+            .env(KEV_CHILD_FLAG, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("ISSUE1473_KEV_CHILD_OK"),
+            "stdout:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }

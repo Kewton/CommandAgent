@@ -20,6 +20,9 @@ pub const FILE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
 pub const FILE_HEAD_BYTES: usize = 2 * 1024 * 1024;
 pub const SESSION_TOTAL_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 pub const SESSION_FILE_LIMIT: usize = 256;
+/// Small history-layer saves stop at 192 files so the remaining 64 stay
+/// available for over-24,000-byte streams and Kev blobs.
+pub const HISTORY_FILE_LIMIT: usize = 192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
@@ -253,6 +256,7 @@ struct SpillInner {
 struct Limits {
     total_bytes: u64,
     file_count: usize,
+    history_file_count: usize,
     exhausted: bool,
     bash_next_index: u64,
 }
@@ -475,11 +479,13 @@ impl SpillStore {
                     StoreState::Active(active) => save_bash_active(
                         &self.inner,
                         active,
-                        stream,
-                        content,
-                        dropped_bytes,
-                        captured_total_bytes,
-                        seam_line_cap_lines,
+                        BashSaveInput {
+                            stream,
+                            content,
+                            dropped_bytes,
+                            captured_total_bytes,
+                            seam_line_cap_lines,
+                        },
                     ),
                     StoreState::Unavailable(reason) => Err(*reason),
                 }
@@ -496,34 +502,32 @@ impl SpillStore {
                 Err(SpillSkipReason::UnsupportedPlatform)
             }
         };
-        match result {
-            Ok(saved) => {
-                emit_spilled(
-                    self.inner.eval_events_path.as_deref(),
-                    stream,
-                    saved.captured_total_bytes,
-                    saved.original_lines,
-                    saved.file_truncated,
-                    saved.session_total_bytes,
-                    saved.spill_index,
-                );
-                SpillSave::Saved(SavedSpill {
-                    path: saved.path,
-                    file_truncated: saved.file_truncated,
-                    original_bytes: saved.original_bytes,
-                    original_lines: saved.original_lines,
-                    saved_head_lines: saved.saved_head_lines,
-                    spill_index: saved.spill_index,
-                    dropped_bytes: saved.dropped_bytes,
-                    captured_total_bytes: saved.captured_total_bytes,
-                    original_head_lines: saved.original_head_lines,
-                })
+        finish_bash_save(&self.inner, stream, result)
+    }
+
+    /// Saves one small history-layer Bash stream under the same file name,
+    /// permissions, limits and event as [`SpillStore::save_bash`]. A 193rd
+    /// small save is refused with `SpillLimit` without marking the session
+    /// exhausted, so the remaining slots stay for large streams and Kev blobs.
+    pub fn save_history_stream(&self, stream: StreamKind, content: &str) -> SpillSave {
+        let result = {
+            #[cfg(unix)]
+            {
+                let mut state = lock(&self.inner.state);
+                match &mut *state {
+                    StoreState::Active(active) => {
+                        save_history_active(&self.inner, active, stream, content)
+                    }
+                    StoreState::Unavailable(reason) => Err(*reason),
+                }
             }
-            Err(reason) => {
-                emit_skipped(self.inner.eval_events_path.as_deref(), reason);
-                SpillSave::Skipped(reason)
+            #[cfg(not(unix))]
+            {
+                let _ = (stream, content);
+                Err(SpillSkipReason::UnsupportedPlatform)
             }
-        }
+        };
+        finish_bash_save(&self.inner, stream, result)
     }
 
     /// Saves a Kev blob under `kev/`. Output larger than the per-file cap is
@@ -697,16 +701,94 @@ struct PendingSaved {
     original_head_lines: Option<usize>,
 }
 
+fn finish_bash_save(
+    inner: &SpillInner,
+    stream: StreamKind,
+    result: Result<PendingSaved, SpillSkipReason>,
+) -> SpillSave {
+    match result {
+        Ok(saved) => {
+            emit_spilled(
+                inner.eval_events_path.as_deref(),
+                stream,
+                saved.captured_total_bytes,
+                saved.original_lines,
+                saved.file_truncated,
+                saved.session_total_bytes,
+                saved.spill_index,
+            );
+            SpillSave::Saved(SavedSpill {
+                path: saved.path,
+                file_truncated: saved.file_truncated,
+                original_bytes: saved.original_bytes,
+                original_lines: saved.original_lines,
+                saved_head_lines: saved.saved_head_lines,
+                spill_index: saved.spill_index,
+                dropped_bytes: saved.dropped_bytes,
+                captured_total_bytes: saved.captured_total_bytes,
+                original_head_lines: saved.original_head_lines,
+            })
+        }
+        Err(reason) => {
+            emit_skipped(inner.eval_events_path.as_deref(), reason);
+            SpillSave::Skipped(reason)
+        }
+    }
+}
+
+#[cfg(unix)]
+struct BashSaveInput<'a> {
+    stream: StreamKind,
+    content: &'a str,
+    dropped_bytes: u64,
+    captured_total_bytes: u64,
+    seam_line_cap_lines: Option<usize>,
+}
+
 #[cfg(unix)]
 fn save_bash_active(
     inner: &SpillInner,
     active: &ActiveDirs,
+    input: BashSaveInput<'_>,
+) -> Result<PendingSaved, SpillSkipReason> {
+    save_bash_active_inner(inner, active, input, false)
+}
+
+#[cfg(unix)]
+fn save_history_active(
+    inner: &SpillInner,
+    active: &ActiveDirs,
     stream: StreamKind,
     content: &str,
-    dropped_bytes: u64,
-    captured_total_bytes: u64,
-    seam_line_cap_lines: Option<usize>,
 ) -> Result<PendingSaved, SpillSkipReason> {
+    save_bash_active_inner(
+        inner,
+        active,
+        BashSaveInput {
+            stream,
+            content,
+            dropped_bytes: 0,
+            captured_total_bytes: content.len() as u64,
+            seam_line_cap_lines: None,
+        },
+        true,
+    )
+}
+
+#[cfg(unix)]
+fn save_bash_active_inner(
+    inner: &SpillInner,
+    active: &ActiveDirs,
+    input: BashSaveInput<'_>,
+    history: bool,
+) -> Result<PendingSaved, SpillSkipReason> {
+    let BashSaveInput {
+        stream,
+        content,
+        dropped_bytes,
+        captured_total_bytes,
+        seam_line_cap_lines,
+    } = input;
     if dropped_bytes > 0 && content.len() <= FILE_LIMIT_BYTES {
         return Err(SpillSkipReason::SpillLimit);
     }
@@ -721,6 +803,9 @@ fn save_bash_active(
     };
     let write_len = payload.len() as u64;
     let mut limits = lock(&inner.limits);
+    if history && limits.history_file_count >= HISTORY_FILE_LIMIT {
+        return Err(SpillSkipReason::SpillLimit);
+    }
     if !reserve_limit(&mut limits, write_len) {
         return Err(SpillSkipReason::SpillLimit);
     }
@@ -741,6 +826,9 @@ fn save_bash_active(
     }
     limits.bash_next_index = index.saturating_add(1);
     commit_limit(&mut limits, write_len);
+    if history {
+        limits.history_file_count = limits.history_file_count.saturating_add(1);
+    }
     let total = limits.total_bytes;
     drop(limits);
     Ok(PendingSaved {
@@ -2182,5 +2270,60 @@ mod tests {
         assert!(!marker.contains("kept first"), "{marker}");
         assert_eq!(head, &content[..head.len()]);
         assert_eq!(tail, &content[content.len() - tail.len()..]);
+    }
+
+    #[test]
+    fn issue1473_history_save_limit_stops_at_192_without_exhausting_and_keeps_events() {
+        let temp = unit_root();
+        let root = temp.path().join("root");
+        let events = temp.path().join("events.jsonl");
+        let store =
+            SpillStore::with_root(&root, "sid", false, SystemTime::now(), Some(events.clone()));
+        for index in 0..HISTORY_FILE_LIMIT {
+            let save = store.save_history_stream(StreamKind::Stdout, &format!("small-{index}\n"));
+            let SpillSave::Saved(saved) = save else {
+                panic!("history save {index}: {save:?}");
+            };
+            assert!(!saved.file_truncated);
+            assert_eq!(mode_of(&saved.path), 0o600);
+            assert!(saved.path.starts_with(store.bash_dir().unwrap()));
+            assert_eq!(saved.spill_index, index as u64 + 1);
+            assert_eq!(saved.original_bytes, format!("small-{index}\n").len());
+            assert_eq!(saved.original_lines, 1);
+        }
+        assert_eq!(
+            fs::read_dir(store.bash_dir().unwrap()).unwrap().count(),
+            HISTORY_FILE_LIMIT
+        );
+        let over = store.save_history_stream(StreamKind::Stderr, "over\n");
+        assert_eq!(over, SpillSave::Skipped(SpillSkipReason::SpillLimit));
+        let big = "x".repeat(25_000);
+        let SpillSave::Saved(saved_big) = store.save_bash(StreamKind::Stdout, &big) else {
+            panic!("big stream must still be saved");
+        };
+        assert_eq!(saved_big.spill_index, HISTORY_FILE_LIMIT as u64 + 1);
+        assert_eq!(saved_big.original_bytes, 25_000);
+        let kev = store
+            .save_kev_blob("blob_1473", "kev-data\n")
+            .expect("kev blob must still be saved");
+        assert!(kev.starts_with(store.kev_dir().unwrap()));
+        assert_eq!(
+            fs::read_dir(store.bash_dir().unwrap()).unwrap().count(),
+            HISTORY_FILE_LIMIT + 1
+        );
+        let events = event_lines(&events);
+        let spilled: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "bash_output_spilled")
+            .collect();
+        assert_eq!(spilled.len(), HISTORY_FILE_LIMIT + 1, "{events:?}");
+        assert!(spilled.iter().any(|event| {
+            event["spill_index"] == HISTORY_FILE_LIMIT as u64 + 1
+                && event["bytes"] == 25_000
+                && event["stream"] == "stdout"
+        }));
+        assert!(events.iter().any(|event| {
+            event["event"] == "bash_output_spill_skipped" && event["reason"] == "spill_limit"
+        }));
     }
 }
