@@ -1410,3 +1410,22 @@ fn issue1473_long_saved_path_stays_within_history_budget() {
     assert!(saved_guidance(&message, "stdout").is_none(), "{message}");
     assert_eq!(bash_file_count(&store), 0, "{message}");
 }
+
+#[test]
+fn issue1473_hard_block_refusal_without_delivery_saves_nothing_and_adds_no_guidance() {
+    let (_temp, _ws, store) = workspace_store("sess-hard-block-1473");
+    let block = "[System-1 Guard BLOCKED (consecutive repeat_failure p=0.90, drift p=0.05, no file edits since last failure): Execution skipped to save time budget. You MUST either (1) inspect omitted context/source files or (2) apply a concrete code edit before re-running tests.]";
+    let before = bash_file_count(&store);
+    let message = tool_message(
+        &store,
+        "Bash",
+        Some("call-hard-block".to_string()),
+        block.to_string(),
+    )
+    .content;
+    assert_eq!(message, block);
+    assert!(!message.contains("[commandagent: full "), "{message}");
+    assert!(!message.contains(".log"), "{message}");
+    assert_eq!(bash_file_count(&store), before);
+    assert_eq!(bash_file_count(&store), 0);
+}

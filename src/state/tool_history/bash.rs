@@ -82,7 +82,13 @@ fn bash_history_content_inner(
         prepare_delivery(content, formatted_start, delivery, &scrubbed, bash_dir)
     });
     if let Some(plan) = plan.as_mut() {
-        select_pending_streams(plan, sections.as_ref(), &scrubbed, &notice);
+        select_pending_streams(
+            plan,
+            sections.as_ref(),
+            &scrubbed,
+            &notice,
+            BASH_HISTORY_MAX_BYTES,
+        );
         save_selected_pending(plan, save);
     }
     let mut budget = BASH_HISTORY_MAX_BYTES;
@@ -102,6 +108,12 @@ fn bash_history_content_inner(
             return notice;
         }
         budget -= excess;
+        if let Some(plan) = plan.as_mut() {
+            // Re-select at the smaller budget; each stream is selected at most
+            // once and the budget only decreases, so this loop ends.
+            select_pending_streams(plan, sections.as_ref(), &scrubbed, &notice, budget);
+            save_selected_pending(plan, save);
+        }
     }
 }
 
@@ -553,8 +565,8 @@ fn complete_tail_lines(tail: &str, tail_starts_line: bool) -> usize {
 
 fn byte_numbers(
     original: &str,
-    scrubbed: &str,
     head_text: &str,
+    head_ends_at_newline: bool,
     tail_text: &str,
     total_bytes: usize,
 ) -> Option<(usize, usize, usize, usize, usize)> {
@@ -562,25 +574,25 @@ fn byte_numbers(
         1
     } else {
         let original_lines: Vec<&str> = original.split('\n').collect();
-        let scrubbed_lines: Vec<&str> = scrubbed.split('\n').collect();
-        if original_lines.len() != scrubbed_lines.len() {
-            return None;
-        }
         let line_index = newline_count(head_text);
-        let mut changed = false;
-        for index in 0..=line_index {
-            if original_lines.get(index)?.len() != scrubbed_lines.get(index)?.len() {
-                changed = true;
-            }
-        }
-        if changed {
-            let mut line_start = 0usize;
-            for index in 0..line_index {
-                line_start = line_start.saturating_add(original_lines.get(index)?.len() + 1);
-            }
-            line_start.saturating_add(1)
+        let line_start = original_lines
+            .iter()
+            .take(line_index)
+            .try_fold(0usize, |offset, line| offset.checked_add(line.len() + 1))?;
+        if head_ends_at_newline {
+            let next_line_start =
+                line_start.checked_add(original_lines.get(line_index)?.len() + 1)?;
+            next_line_start.saturating_add(1)
         } else {
-            head_text.len().saturating_add(1)
+            let original_line = original_lines.get(line_index)?;
+            let visible_last_line = head_text
+                .rsplit_once('\n')
+                .map_or(head_text, |(_, last)| last);
+            if original_line.starts_with(visible_last_line) {
+                line_start.checked_add(visible_last_line.len() + 1)?
+            } else {
+                line_start.saturating_add(1)
+            }
         }
     };
     let command_start = start_byte;
@@ -620,17 +632,19 @@ fn render_prepared(
                     .and_then(|index| scrubbed.as_bytes().get(index))
                     == Some(&b'\n')
             };
+            let head_ends_at_newline = !head_text.is_empty()
+                && visible_head.end < mapped.head.end
+                && scrubbed.as_bytes().get(visible_head.end) == Some(&b'\n');
             if prepared.info.byte_basis {
                 let tail_matches_original = prepared
                     .original_stream
                     .is_some_and(|original| original.ends_with(tail_text));
                 if tail_matches_original
-                    && let Some(scrubbed_head) = scrubbed.get(mapped.head.clone())
                     && let Some((start_byte, end_byte, total_bytes, command_start, command_len)) =
                         byte_numbers(
                             prepared.original_head,
-                            scrubbed_head,
                             head_text,
+                            head_ends_at_newline,
                             tail_text,
                             prepared.info.original_bytes,
                         )
@@ -648,9 +662,6 @@ fn render_prepared(
                     });
                 }
             } else {
-                let head_ends_at_newline = !head_text.is_empty()
-                    && visible_head.end < mapped.head.end
-                    && scrubbed.as_bytes().get(visible_head.end) == Some(&b'\n');
                 let first = 1 + newline_count(head_text) + usize::from(head_ends_at_newline);
                 let last = prepared
                     .info
@@ -829,6 +840,7 @@ fn select_pending_streams(
     sections: Option<&Sections<'_>>,
     scrubbed: &str,
     notice: &str,
+    budget: usize,
 ) {
     if plan.pending.is_empty() {
         return;
@@ -836,17 +848,16 @@ fn select_pending_streams(
     loop {
         let mut added = false;
         let reservation = plan.reservation;
-        let section_retentions = sections.map(|sections| {
-            sections_retention(sections, notice, BASH_HISTORY_MAX_BYTES, reservation)
-        });
+        let section_retentions =
+            sections.map(|sections| sections_retention(sections, notice, budget, reservation));
         let whole_retention_value = if sections.is_none() {
-            let cut = whole_cut(scrubbed, notice, BASH_HISTORY_MAX_BYTES, reservation);
+            let cut = whole_cut(scrubbed, notice, budget, reservation);
             Some(Retention::from_whole(scrubbed.len(), &cut))
         } else {
             None
         };
         let mut new_reservation = reservation;
-        for pending in &mut plan.pending {
+        for pending in plan.pending.iter_mut().rev() {
             if pending.selected || pending.rejected {
                 continue;
             }
@@ -981,12 +992,11 @@ fn render_pending(
                 if byte_basis {
                     let tail_matches = pending.original.ends_with(tail_text);
                     if tail_matches
-                        && let Some(scrubbed_stream) = scrubbed.get(mapped.clone())
                         && let Some((start_byte, end_byte, total_bytes, command_start, command_len)) =
                             byte_numbers(
                                 pending.original,
-                                scrubbed_stream,
                                 head_text,
+                                head_ends_at_newline,
                                 tail_text,
                                 pending.original_bytes,
                             )

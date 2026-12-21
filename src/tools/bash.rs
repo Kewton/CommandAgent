@@ -3643,4 +3643,78 @@ mod tests {
             );
         }
     }
+
+    const KEV_CHILD_FLAG: &str = "ISSUE1473_KEV_CHILD";
+
+    #[test]
+    fn issue1473_kev_child_pending_streams_not_handed_off() {
+        if std::env::var_os(KEV_CHILD_FLAG).is_none() {
+            return;
+        }
+        crate::minimal_loop::kev_client::set_cli_kev_enabled(true);
+        let _sandbox = SandboxTestState::acquire();
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-kev-child",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let command = "awk 'BEGIN { for (i = 1; i <= 200; i++) printf \"kev-child-%04d payload payload payload\\n\", i }'";
+        let outcome = run_structured_cancel_and_force_with_spill(
+            command,
+            &workspace,
+            false,
+            Duration::from_secs(60),
+            || false,
+            || false,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, BashOutcomeKind::Success);
+        assert!(
+            outcome.stdout.len() > 4_000,
+            "{} bytes",
+            outcome.stdout.len()
+        );
+        assert!(
+            store.take_history_delivery().is_none(),
+            "Kev enabled must not hand off pending_streams"
+        );
+        let bash_dir = store.bash_dir().expect("bash dir");
+        assert_eq!(
+            std::fs::read_dir(&bash_dir).unwrap().count(),
+            0,
+            "Kev enabled must not save a Bash stream file"
+        );
+        println!("ISSUE1473_KEV_CHILD_OK");
+    }
+
+    #[test]
+    fn issue1473_kev_enabled_does_not_hand_off_pending_streams() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::bash::tests::issue1473_kev_child_pending_streams_not_handed_off",
+                "--nocapture",
+            ])
+            .env(KEV_CHILD_FLAG, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("ISSUE1473_KEV_CHILD_OK"),
+            "stdout:\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }

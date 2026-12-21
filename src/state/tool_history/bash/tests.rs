@@ -1446,7 +1446,13 @@ fn issue1473_pending_shrink_loop_saves_each_stream_once() {
         Some(std::path::Path::new(SMALL_SAVE_DIR)),
     )
     .expect("plan");
-    super::select_pending_streams(&mut plan, Some(&sections), &scrubbed, &notice);
+    super::select_pending_streams(
+        &mut plan,
+        Some(&sections),
+        &scrubbed,
+        &notice,
+        BASH_HISTORY_MAX_BYTES,
+    );
     let (_metadata, stdout_cut, _stderr_cut) =
         super::sections_cuts(&sections, &notice, BASH_HISTORY_MAX_BYTES, plan.reservation);
     assert!(stdout_cut.cut);
@@ -1520,4 +1526,1078 @@ fn issue1473_structural_byte_guidance_tail_content_cancel_falls_back() {
     );
     assert!(!guidance.contains("; bytes "), "{guidance}");
     assert_eq!(bash_history_content(&stored), stored);
+}
+
+fn history_with_save_dir(
+    content: &str,
+    delivery: &SpillDelivery,
+    recorded: &std::rc::Rc<std::cell::RefCell<Vec<(StreamKind, String)>>>,
+    dir: &str,
+    index: u64,
+) -> String {
+    let recorded = std::rc::Rc::clone(recorded);
+    let dir_owned = dir.to_string();
+    let mut save = move |stream: StreamKind, content: &str| -> SpillSave {
+        recorded.borrow_mut().push((stream, content.to_string()));
+        let name = format!("{index:06}-{}.log", stream.as_str());
+        SpillSave::Saved(crate::tools::output_spill::SavedSpill {
+            path: std::path::PathBuf::from(format!("{dir_owned}/{name}")),
+            file_truncated: false,
+            original_bytes: content.len(),
+            original_lines: content.lines().count(),
+            saved_head_lines: 0,
+            spill_index: index,
+        })
+    };
+    super::bash_history_content_with_delivery(
+        content,
+        0,
+        delivery,
+        &mut save,
+        Some(std::path::Path::new(dir)),
+    )
+}
+
+fn deliver_mixed(
+    stdout: &str,
+    stderr: &str,
+    stdout_spec: Option<StreamSpec>,
+    stderr_spec: Option<StreamSpec>,
+    pending: &[StreamKind],
+) -> (String, SpillDelivery) {
+    let (formatted, mut delivery) = deliver(stdout, stderr, stdout_spec, stderr_spec);
+    for stream in pending {
+        let range = match stream {
+            StreamKind::Stdout => delivery.stdout_range.clone(),
+            StreamKind::Stderr => delivery.stderr_range.clone(),
+        };
+        delivery.pending_streams.push(UnsavedStream {
+            stream: *stream,
+            stream_range: range,
+        });
+    }
+    (formatted, delivery)
+}
+
+fn saved_guidance_line(stored: &str, stream: StreamKind) -> &str {
+    let prefix = format!("[commandagent: full {} saved to ", stream.as_str());
+    stored
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no {stream:?} guidance in {stored}"))
+}
+
+fn stdout_with_tail_token(len: usize, share: usize) -> (String, usize) {
+    let provisional = "a".repeat(len);
+    let cut = super::cut_stream(&provisional, share, "stdout");
+    let tail_rel = len - cut.tail.len();
+    let token_pos = tail_rel.checked_sub(3).expect("tail leaves room for token");
+    let used = token_pos + 7;
+    assert!(used <= len, "token fits: {token_pos} + 7 <= {len}");
+    let mut stdout = String::with_capacity(len);
+    stdout.push_str(&"a".repeat(token_pos));
+    stdout.push_str("zzzsk-");
+    stdout.push(' ');
+    stdout.push_str(&"b".repeat(len - used));
+    assert_eq!(stdout.len(), len);
+    (stdout, tail_rel)
+}
+
+fn fixed_sections_len(formatted: &str, notice: &str, reservation: usize) -> (usize, usize) {
+    let scrubbed = super::scrub_preserving_layout(formatted);
+    let sections = formatted_sections(&scrubbed).expect("sections");
+    let cap = super::METADATA_MAX_BYTES.saturating_sub(notice.len() + 1);
+    let metadata_len = super::cut_head(sections.metadata, cap).len();
+    let fixed = metadata_len
+        + 1
+        + super::STDOUT_HEADING.len()
+        + super::STDERR_SEPARATOR.len()
+        + 1
+        + notice.len()
+        + reservation;
+    let available = BASH_HISTORY_MAX_BYTES.saturating_sub(fixed);
+    (available / 2, available - available / 2)
+}
+
+#[test]
+fn issue1473_b1_byte_start_uses_content_for_pending_and_structural_streams() {
+    let mut content = String::from("sk- sk-a ");
+    content.push_str(&"a".repeat(1_997));
+    content.push(' ');
+    content.push_str("sk-12345678901234567890");
+    content.push(' ');
+    while content.len() < 8_000 {
+        content.push('b');
+    }
+    assert_eq!(content.len(), 8_000);
+    assert!(!content.contains('\n'));
+
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &content,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].1, content);
+    drop(saves);
+    let guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    assert!(guidance.contains("; bytes 1-"), "{guidance}");
+    assert!(
+        guidance.contains("read them with tail -c +1 "),
+        "{guidance}"
+    );
+
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range: 0..content.len(),
+        marker_range: content.len()..content.len(),
+        tail_range: content.len()..content.len(),
+        original_bytes: content.len(),
+        original_lines: 1,
+        byte_basis: true,
+        save: saved_file(STRUCT_STDOUT, false, content.len(), 1, 0),
+        tail_starts_line: false,
+    };
+    let (formatted, delivery) = deliver(&content, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    assert!(guidance.contains("; bytes 1-"), "{guidance}");
+    assert!(
+        guidance.contains("read them with tail -c +1 "),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1473_b2_byte_start_is_next_line_head_when_head_ends_at_newline() {
+    let plain = format!("{}\n{}", "a".repeat(800), "b".repeat(8_000));
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &plain,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    assert!(guidance.contains("; bytes 802-"), "{guidance}");
+    assert!(
+        guidance.contains("read them with tail -c +802 "),
+        "{guidance}"
+    );
+
+    let user_path = format!("/Users/alice/{}\n{}", "a".repeat(787), "b".repeat(8_000));
+    assert_eq!(user_path.len(), 8_801);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &user_path,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    assert!(guidance.contains("; bytes 802-"), "{guidance}");
+    assert!(
+        guidance.contains("read them with tail -c +802 "),
+        "{guidance}"
+    );
+
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range: 0..plain.len(),
+        marker_range: plain.len()..plain.len(),
+        tail_range: plain.len()..plain.len(),
+        original_bytes: plain.len(),
+        original_lines: 2,
+        byte_basis: true,
+        save: saved_file(STRUCT_STDOUT, false, plain.len(), 2, 0),
+        tail_starts_line: false,
+    };
+    let (formatted, delivery) = deliver(&plain, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    assert!(guidance.contains("; bytes 802-"), "{guidance}");
+    assert!(
+        guidance.contains("read them with tail -c +802 "),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1473_b3_budget_reselection_saves_newly_cut_stderr_shape_a() {
+    let notice = super::scrub_preserving_layout(BASH_TRUNCATION_NOTICE);
+    let stdout_len = 8_000usize;
+    let provisional = "a".repeat(stdout_len);
+    let placeholder = "c".repeat(10);
+    let (formatted, _) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &provisional,
+        &placeholder,
+        &[StreamKind::Stdout, StreamKind::Stderr],
+    );
+    let reservation = super::max_history_guidance_len(
+        StreamKind::Stdout,
+        Some(std::path::Path::new(SMALL_SAVE_DIR)),
+        stdout_len,
+        1,
+    ) + 1;
+    let (half, stderr_len) = fixed_sections_len(&formatted, &notice, reservation);
+    let (stdout, _tail_rel) = stdout_with_tail_token(stdout_len, half);
+    let stderr = "c".repeat(stderr_len);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stdout, StreamKind::Stderr],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_save_dir(&formatted, &delivery, &recorded, SMALL_SAVE_DIR, 999_999);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 2, "{saves:?}");
+    for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+        let stream_saves: Vec<&String> = saves
+            .iter()
+            .filter(|(saved_stream, _)| *saved_stream == stream)
+            .map(|(_, content)| content)
+            .collect();
+        assert_eq!(stream_saves.len(), 1, "{stream:?}: {saves:?}");
+        let expected = if stream == StreamKind::Stdout {
+            &stdout
+        } else {
+            &stderr
+        };
+        assert_eq!(stream_saves[0], expected);
+    }
+    drop(saves);
+    let stdout_guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    let stderr_guidance = saved_guidance_line(&stored, StreamKind::Stderr);
+    assert!(
+        stdout_guidance.contains("999999-stdout.log"),
+        "{stdout_guidance}"
+    );
+    assert!(
+        stderr_guidance.contains("999999-stderr.log"),
+        "{stderr_guidance}"
+    );
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1473_b3_budget_reselection_saves_newly_cut_stderr_shape_b() {
+    let notice = super::scrub_preserving_layout(BASH_TRUNCATION_NOTICE);
+    let stdout_len = 24_001usize;
+    let provisional = "a".repeat(stdout_len);
+    let placeholder = "c".repeat(10);
+    let (formatted, _) = deliver_pending(
+        BashOutcomeKind::CommandFailed,
+        "exit status: 1",
+        "command failed",
+        &provisional,
+        &placeholder,
+        &[StreamKind::Stderr],
+    );
+    let saved_path = format!("{SMALL_SAVE_DIR}/999999-stdout.log");
+    let save = saved_file(&saved_path, false, stdout_len, 1, 0);
+    let reservation =
+        super::max_byte_guidance_len(StreamKind::Stdout, &save, false, true, stdout_len, 1) + 1;
+    let (half, stderr_len) = fixed_sections_len(&formatted, &notice, reservation);
+    let (stdout, _tail_rel) = stdout_with_tail_token(stdout_len, half);
+    let stderr = "c".repeat(stderr_len);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range: 0..stdout_len,
+        marker_range: stdout_len..stdout_len,
+        tail_range: stdout_len..stdout_len,
+        original_bytes: stdout_len,
+        original_lines: 1,
+        byte_basis: true,
+        save,
+        tail_starts_line: false,
+    };
+    let (formatted, delivery) =
+        deliver_mixed(&stdout, &stderr, Some(spec), None, &[StreamKind::Stderr]);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_save_dir(&formatted, &delivery, &recorded, SMALL_SAVE_DIR, 999_999);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{saves:?}");
+    assert_eq!(saves[0].0, StreamKind::Stderr);
+    assert_eq!(saves[0].1, stderr);
+    drop(saves);
+    let stdout_guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    let stderr_guidance = saved_guidance_line(&stored, StreamKind::Stderr);
+    assert!(
+        stdout_guidance.contains("999999-stdout.log"),
+        "{stdout_guidance}"
+    );
+    assert!(
+        stderr_guidance.contains("999999-stderr.log"),
+        "{stderr_guidance}"
+    );
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1473_n3_guidance_cap_prefers_stderr_over_stdout() {
+    let stdout = numbered("cap-out", 1, 220);
+    let stderr = numbered("cap-err", 1, 220);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stdout, StreamKind::Stderr],
+    );
+    let dir = format!("/tmp/commandagent-501/s/{}/bash", "p".repeat(220));
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_save_dir(&formatted, &delivery, &recorded, &dir, 999_999);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{saves:?}");
+    assert_eq!(saves[0].0, StreamKind::Stderr);
+    assert_eq!(saves[0].1, stderr);
+    drop(saves);
+    let guidance: Vec<&str> = stored
+        .lines()
+        .filter(|line| {
+            line.starts_with("[commandagent: full ")
+                || line.starts_with("[commandagent: truncated ")
+        })
+        .collect();
+    assert_eq!(guidance.len(), 1, "{guidance:?}\n{stored}");
+    assert!(
+        guidance[0].starts_with("[commandagent: full stderr saved to "),
+        "{}",
+        guidance[0]
+    );
+    assert!(
+        !stored
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{stored}"
+    );
+}
+
+fn deliver_property(
+    stdout: &str,
+    stderr: &str,
+    stdout_spec: Option<StreamSpec>,
+    stderr_spec: Option<StreamSpec>,
+    pending: &[StreamKind],
+    multiline_summary: bool,
+) -> (String, SpillDelivery) {
+    let summary = if multiline_summary {
+        "command failed\nerror two"
+    } else {
+        "command failed"
+    };
+    let formatted = format_outcome(&BashOutcome {
+        kind: BashOutcomeKind::CommandFailed,
+        status: Some("exit status: 1".to_string()),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        elapsed_ms: 7,
+        summary: summary.to_string(),
+    });
+    let stdout_offset = formatted.find("stdout:\n").expect("stdout heading") + "stdout:\n".len();
+    let stderr_offset =
+        formatted.find("\nstderr:\n").expect("stderr heading") + "\nstderr:\n".len();
+    let stdout_range = stdout_offset..stdout_offset + stdout.len();
+    let stderr_range = stderr_offset..stderr_offset + stderr.len();
+    let mut streams = Vec::new();
+    for (spec, range, offset) in [
+        (stdout_spec, stdout_range.clone(), stdout_offset),
+        (stderr_spec, stderr_range.clone(), stderr_offset),
+    ] {
+        if let Some(spec) = spec {
+            streams.push(SpillStream {
+                stream: spec.stream,
+                stream_range: range,
+                head_range: offset + spec.head_range.start..offset + spec.head_range.end,
+                marker_range: offset + spec.marker_range.start..offset + spec.marker_range.end,
+                tail_range: offset + spec.tail_range.start..offset + spec.tail_range.end,
+                original_bytes: spec.original_bytes,
+                original_lines: spec.original_lines,
+                byte_basis: spec.byte_basis,
+                save: spec.save,
+                tail_starts_line: spec.tail_starts_line,
+            });
+        }
+    }
+    let mut pending_streams = Vec::new();
+    for stream in pending {
+        let range = match stream {
+            StreamKind::Stdout => stdout_range.clone(),
+            StreamKind::Stderr => stderr_range.clone(),
+        };
+        pending_streams.push(UnsavedStream {
+            stream: *stream,
+            stream_range: range,
+        });
+    }
+    let delivery = SpillDelivery {
+        formatted: formatted.clone(),
+        stdout_range,
+        stderr_range,
+        streams,
+        pending_streams,
+        reads_saved_output: false,
+    };
+    (formatted, delivery)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PropShape {
+    ShortLines,
+    SingleLineNoNewline,
+    LongFirstLine,
+    NewlineFirstLine,
+    Around3000,
+    Multibyte,
+    Crlf,
+}
+
+const PROP_SHAPES: [PropShape; 7] = [
+    PropShape::ShortLines,
+    PropShape::SingleLineNoNewline,
+    PropShape::LongFirstLine,
+    PropShape::NewlineFirstLine,
+    PropShape::Around3000,
+    PropShape::Multibyte,
+    PropShape::Crlf,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PropScrub {
+    None,
+    Head,
+    Omitted,
+    Tail,
+    HeadOmittedCancel,
+    OmittedTailCancel,
+    PreviousLine,
+}
+
+const PROP_SCRUBS: [PropScrub; 7] = [
+    PropScrub::None,
+    PropScrub::Head,
+    PropScrub::Omitted,
+    PropScrub::Tail,
+    PropScrub::HeadOmittedCancel,
+    PropScrub::OmittedTailCancel,
+    PropScrub::PreviousLine,
+];
+
+const PROP_LENGTHS: [usize; 6] = [4_100, 8_000, 23_950, 24_000, 24_001, 40_000];
+
+struct MarkerBuilder {
+    prefix: u8,
+    offsets: Vec<usize>,
+    since_marker: usize,
+    at_line_start: bool,
+}
+
+impl MarkerBuilder {
+    fn new(prefix: u8) -> Self {
+        Self {
+            prefix,
+            offsets: Vec::new(),
+            since_marker: 0,
+            at_line_start: true,
+        }
+    }
+
+    fn emit(&mut self, buf: &mut String) {
+        let id = self.offsets.len();
+        assert!(id <= 99_999, "marker id {id}");
+        self.offsets.push(buf.len());
+        buf.push(self.prefix as char);
+        buf.push_str(&format!("{id:05} "));
+        self.since_marker = 0;
+        self.at_line_start = false;
+    }
+
+    fn fill(&mut self, buf: &mut String, mut bytes: usize, unicode: bool) {
+        while bytes > 0 {
+            if (self.at_line_start || self.since_marker >= 128) && bytes >= 7 {
+                self.emit(buf);
+                bytes -= 7;
+                continue;
+            }
+            if unicode {
+                if bytes >= 64 {
+                    buf.push_str(&"😀".repeat(8));
+                    buf.push_str(&"x".repeat(32));
+                    bytes -= 64;
+                    self.since_marker += 64;
+                    self.at_line_start = false;
+                } else if bytes >= 4 {
+                    buf.push('😀');
+                    bytes -= 4;
+                    self.since_marker += 4;
+                    self.at_line_start = false;
+                } else if bytes >= 3 {
+                    buf.push('あ');
+                    bytes -= 3;
+                    self.since_marker += 3;
+                    self.at_line_start = false;
+                } else {
+                    buf.push('x');
+                    bytes -= 1;
+                    self.since_marker += 1;
+                    self.at_line_start = false;
+                }
+            } else {
+                buf.push('x');
+                bytes -= 1;
+                self.since_marker += 1;
+                self.at_line_start = false;
+            }
+        }
+    }
+
+    fn newline(&mut self, buf: &mut String, sep: &str) {
+        buf.push_str(sep);
+        self.since_marker = 0;
+        self.at_line_start = true;
+    }
+}
+
+fn build_prop_lines(
+    out: &mut String,
+    total: usize,
+    body_len: usize,
+    sep: &str,
+    trailing: bool,
+    unicode: bool,
+    markers: &mut MarkerBuilder,
+) {
+    let sep_len = sep.len();
+    let mut remaining = total;
+    while remaining > body_len + sep_len {
+        markers.fill(out, body_len, unicode);
+        markers.newline(out, sep);
+        remaining -= body_len + sep_len;
+    }
+    if trailing && remaining >= sep_len {
+        markers.fill(out, remaining - sep_len, unicode);
+        markers.newline(out, sep);
+    } else {
+        markers.fill(out, remaining, unicode);
+    }
+}
+
+fn build_prop_shape(
+    length: usize,
+    shape: PropShape,
+    trailing: bool,
+    variant: usize,
+    markers: &mut MarkerBuilder,
+) -> String {
+    let mut out = String::with_capacity(length);
+    match shape {
+        PropShape::ShortLines => {
+            build_prop_lines(&mut out, length, 64, "\n", trailing, false, markers);
+        }
+        PropShape::Crlf => {
+            build_prop_lines(&mut out, length, 60, "\r\n", trailing, false, markers);
+        }
+        PropShape::SingleLineNoNewline => markers.fill(&mut out, length, false),
+        PropShape::LongFirstLine => {
+            let second_body = 100usize;
+            let first_body = if trailing {
+                length - 2 - second_body
+            } else {
+                length - 1 - second_body
+            };
+            markers.fill(&mut out, first_body, false);
+            markers.newline(&mut out, "\n");
+            markers.fill(&mut out, second_body, false);
+            if trailing {
+                markers.newline(&mut out, "\n");
+            }
+        }
+        PropShape::NewlineFirstLine => {
+            markers.fill(&mut out, 800, false);
+            markers.newline(&mut out, "\n");
+            let rest = length - 800 - 1;
+            if trailing {
+                markers.fill(&mut out, rest - 1, false);
+                markers.newline(&mut out, "\n");
+            } else {
+                markers.fill(&mut out, rest, false);
+            }
+        }
+        PropShape::Around3000 => {
+            let first_body = 2_999 + (variant % 3);
+            markers.fill(&mut out, first_body, false);
+            markers.newline(&mut out, "\n");
+            let rest = length - first_body - 1;
+            build_prop_lines(&mut out, rest, 64, "\n", trailing, false, markers);
+        }
+        PropShape::Multibyte => {
+            build_prop_lines(&mut out, length, 150, "\n", trailing, true, markers);
+        }
+    }
+    assert_eq!(out.len(), length, "{shape:?}");
+    out
+}
+
+fn overlay_token(
+    content: &mut String,
+    markers: &[usize],
+    used: &mut Vec<(usize, usize)>,
+    hint: usize,
+    token: &str,
+) {
+    let replacement = format!(" {token} ");
+    let len = replacement.len();
+    assert!(content.len() >= len);
+    let max_start = content.len() - len;
+    let overlaps = |start: usize, used: &[(usize, usize)]| {
+        let end = start + len;
+        markers
+            .iter()
+            .any(|&offset| start < offset + 7 && offset < end)
+            || used.iter().any(|&(s, e)| start < e && s < end)
+    };
+    let mut found = None;
+    let mut radius = 0usize;
+    while radius <= content.len() + 256 {
+        let check = |start: usize, found: &mut Option<usize>| {
+            if found.is_some() || start > max_start {
+                return;
+            }
+            if !content.is_char_boundary(start) || !content.is_char_boundary(start + len) {
+                return;
+            }
+            let bytes = &content.as_bytes()[start..start + len];
+            if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+                return;
+            }
+            if overlaps(start, used) {
+                return;
+            }
+            *found = Some(start);
+        };
+        check(hint.saturating_sub(radius), &mut found);
+        check(hint.saturating_add(radius), &mut found);
+        if found.is_some() {
+            break;
+        }
+        radius += 1;
+    }
+    let start = found.unwrap_or_else(|| panic!("no slot for {token:?} near {hint}"));
+    content.replace_range(start..start + len, &replacement);
+    used.push((start, start + len));
+}
+
+fn apply_prop_scrub(content: &mut String, markers: &[usize], scrub: PropScrub) {
+    let len = content.len();
+    let mut used = Vec::new();
+    match scrub {
+        PropScrub::None => {}
+        PropScrub::Head => {
+            overlay_token(content, markers, &mut used, 80, "/Users/a/");
+            overlay_token(content, markers, &mut used, 120, "sk-a");
+        }
+        PropScrub::Omitted => {
+            overlay_token(
+                content,
+                markers,
+                &mut used,
+                1_300,
+                "sk-12345678901234567890",
+            );
+        }
+        PropScrub::Tail => {
+            overlay_token(content, markers, &mut used, len - 180, "sk-");
+        }
+        PropScrub::HeadOmittedCancel => {
+            overlay_token(content, markers, &mut used, 80, "sk- sk-a ");
+            overlay_token(
+                content,
+                markers,
+                &mut used,
+                1_300,
+                "sk-12345678901234567890",
+            );
+        }
+        PropScrub::OmittedTailCancel => {
+            overlay_token(
+                content,
+                markers,
+                &mut used,
+                1_300,
+                "sk-12345678901234567890",
+            );
+            overlay_token(content, markers, &mut used, len - 180, "sk- sk-a ");
+        }
+        PropScrub::PreviousLine => {
+            overlay_token(content, markers, &mut used, 60, "sk- sk-a ");
+        }
+    }
+}
+
+fn marker_occurrences(message: &str, prefix: u8, offsets: &[usize]) -> Vec<Option<usize>> {
+    let mut occurrences = vec![None; offsets.len()];
+    let bytes = message.as_bytes();
+    if bytes.len() < 7 {
+        return occurrences;
+    }
+    for start in 0..=bytes.len() - 7 {
+        if bytes[start] != prefix || bytes[start + 6] != b' ' {
+            continue;
+        }
+        let mut id = 0usize;
+        let mut ok = true;
+        for &digit in &bytes[start + 1..start + 6] {
+            if !digit.is_ascii_digit() {
+                ok = false;
+                break;
+            }
+            id = id * 10 + usize::from(digit - b'0');
+        }
+        if ok && id < offsets.len() && occurrences[id].is_none() {
+            occurrences[id] = Some(start);
+        }
+    }
+    occurrences
+}
+
+fn prop_visible_extent(message: &str, saved: &str, markers: &MarkerBuilder) -> (usize, usize) {
+    let occurrences = marker_occurrences(message, markers.prefix, &markers.offsets);
+    let first_missing = occurrences.iter().position(Option::is_none);
+    let last_missing = occurrences.iter().rposition(Option::is_none);
+    if first_missing.is_none() {
+        return (saved.len(), 0);
+    }
+    let head_end = match first_missing.expect("missing marker") {
+        0 => 0,
+        index => {
+            let marker_index = index - 1;
+            let message_index = occurrences[marker_index].expect("head marker");
+            let mut original = markers.offsets[marker_index] + 7;
+            let mut message_pos = message_index + 7;
+            let saved_bytes = saved.as_bytes();
+            let message_bytes = message.as_bytes();
+            while original < saved_bytes.len()
+                && message_pos < message_bytes.len()
+                && saved_bytes[original] == message_bytes[message_pos]
+            {
+                original += 1;
+                message_pos += 1;
+            }
+            original
+        }
+    };
+    let tail_start = match last_missing.expect("missing marker") {
+        index if index + 1 >= markers.offsets.len() => saved.len(),
+        index => {
+            let marker_index = index + 1;
+            let message_index = occurrences[marker_index].expect("tail marker");
+            let mut original = markers.offsets[marker_index];
+            let mut message_pos = message_index;
+            let saved_bytes = saved.as_bytes();
+            let message_bytes = message.as_bytes();
+            while original > 0
+                && message_pos > 0
+                && saved_bytes[original - 1] == message_bytes[message_pos - 1]
+            {
+                original -= 1;
+                message_pos -= 1;
+            }
+            original
+        }
+    };
+    (head_end, tail_start)
+}
+
+fn parse_prop_line_range(guidance: &str) -> Option<(usize, usize, usize)> {
+    let after = guidance.split_once("; lines ")?.1;
+    let (range, rest) = after.split_once(" of ")?;
+    let (first, last) = range.split_once('-')?;
+    let total = rest.split_whitespace().next()?;
+    Some((first.parse().ok()?, last.parse().ok()?, total.parse().ok()?))
+}
+
+fn parse_prop_byte_range(guidance: &str) -> Option<(usize, usize, usize)> {
+    let after = guidance.split_once("; bytes ")?.1;
+    let (range, rest) = after.split_once(" of ")?;
+    let (start, end) = range.split_once('-')?;
+    let total = rest.split_whitespace().next()?;
+    Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
+}
+
+fn prop_line_spans(saved: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for segment in saved.split_inclusive('\n') {
+        let end = start + segment.len();
+        spans.push((start, end));
+        start = end;
+    }
+    spans
+}
+
+fn prop_covers(
+    saved_len: usize,
+    head_end: usize,
+    range: (usize, usize),
+    tail_start: usize,
+) -> bool {
+    let mut intervals = vec![
+        (0usize, head_end.min(saved_len)),
+        (range.0.min(saved_len), range.1.min(saved_len)),
+        (tail_start.min(saved_len), saved_len),
+    ];
+    intervals.retain(|(start, end)| start < end);
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut covered = 0usize;
+    for (start, end) in intervals {
+        if start > covered {
+            return false;
+        }
+        covered = covered.max(end);
+    }
+    covered >= saved_len
+}
+
+#[test]
+fn issue1473_property_visible_head_guidance_range_and_tail_cover_saved_output() {
+    let mut total_cases = 0usize;
+    let mut numbered = 0usize;
+    let mut fallback = 0usize;
+    let mut line_kind = 0usize;
+    let mut byte_kind = 0usize;
+    let mut length_seen = [false; 6];
+    let mut shape_seen = [false; 7];
+    let mut scrub_seen = [false; 7];
+    let mut stream_seen = [false; 3];
+    let mut cut_whole_seen = [false; 2];
+    let mut trailing_seen = [false; 2];
+    let mut combo_seen = [[false; 7]; 7];
+
+    for round in 0..3usize {
+        for (shape_index, shape) in PROP_SHAPES.iter().enumerate() {
+            for (scrub_index, scrub) in PROP_SCRUBS.iter().enumerate() {
+                let case_index = round * 49 + shape_index * 7 + scrub_index;
+                let length = PROP_LENGTHS[(round + shape_index + scrub_index) % PROP_LENGTHS.len()];
+                let stream_mode = case_index % 3;
+                let cut_whole = ((case_index / 3) % 2) == 0;
+                let trailing = (case_index % 2) == 0;
+                let variant = round;
+                total_cases += 1;
+                length_seen[PROP_LENGTHS
+                    .iter()
+                    .position(|value| *value == length)
+                    .expect("length variant")] = true;
+                shape_seen[shape_index] = true;
+                scrub_seen[scrub_index] = true;
+                stream_seen[stream_mode] = true;
+                cut_whole_seen[usize::from(cut_whole)] = true;
+                combo_seen[shape_index][scrub_index] = true;
+                if *shape != PropShape::SingleLineNoNewline {
+                    trailing_seen[usize::from(trailing)] = true;
+                }
+                let active: Vec<StreamKind> = match stream_mode {
+                    0 => vec![StreamKind::Stdout],
+                    1 => vec![StreamKind::Stderr],
+                    _ => vec![StreamKind::Stdout, StreamKind::Stderr],
+                };
+                let mut built = Vec::new();
+                for stream in active {
+                    let prefix = match stream {
+                        StreamKind::Stdout => b'u',
+                        StreamKind::Stderr => b'v',
+                    };
+                    let mut markers = MarkerBuilder::new(prefix);
+                    let mut saved =
+                        build_prop_shape(length, *shape, trailing, variant, &mut markers);
+                    apply_prop_scrub(&mut saved, &markers.offsets, *scrub);
+                    built.push((stream, saved, markers));
+                }
+                let mut stdout_display = String::new();
+                let mut stderr_display = String::new();
+                let mut stdout_spec = None;
+                let mut stderr_spec = None;
+                let mut pending = Vec::new();
+                for (stream, saved, _markers) in &built {
+                    if length > 24_000 {
+                        let parts = crate::util::head_tail_excerpt_parts(
+                            saved,
+                            24_000,
+                            8_000,
+                            "bash output truncated",
+                        );
+                        let marker = parts.marker.clone().expect("truncated marker");
+                        let display = parts.text.clone();
+                        let tail_range = display.len() - parts.tail_len..display.len();
+                        let original_tail_start = saved.len() - parts.tail_len;
+                        let tail_starts_line = original_tail_start == 0
+                            || saved.as_bytes().get(original_tail_start - 1) == Some(&b'\n');
+                        let save_path = format!("{SMALL_SAVE_DIR}/999999-{}.log", stream.as_str());
+                        let spec = StreamSpec {
+                            stream: *stream,
+                            head_range: 0..parts.head_len,
+                            marker_range: marker,
+                            tail_range,
+                            original_bytes: saved.len(),
+                            original_lines: saved.lines().count(),
+                            byte_basis: parts.byte_basis,
+                            save: saved_file(
+                                &save_path,
+                                false,
+                                saved.len(),
+                                saved.lines().count(),
+                                0,
+                            ),
+                            tail_starts_line,
+                        };
+                        match stream {
+                            StreamKind::Stdout => {
+                                stdout_display = display;
+                                stdout_spec = Some(spec);
+                            }
+                            StreamKind::Stderr => {
+                                stderr_display = display;
+                                stderr_spec = Some(spec);
+                            }
+                        }
+                    } else {
+                        match stream {
+                            StreamKind::Stdout => stdout_display = saved.clone(),
+                            StreamKind::Stderr => stderr_display = saved.clone(),
+                        }
+                        pending.push(*stream);
+                    }
+                }
+                let (formatted, delivery) = deliver_property(
+                    &stdout_display,
+                    &stderr_display,
+                    stdout_spec,
+                    stderr_spec,
+                    &pending,
+                    cut_whole,
+                );
+                let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let stored = history_with_save_dir(
+                    &formatted,
+                    &delivery,
+                    &recorded,
+                    SMALL_SAVE_DIR,
+                    999_999,
+                );
+                assert!(stored.len() <= BASH_HISTORY_MAX_BYTES, "{stored}");
+                for (stream, saved, markers) in &built {
+                    let prefix = format!("[commandagent: full {} saved to ", stream.as_str());
+                    let guidance = stored
+                        .lines()
+                        .find(|line| line.starts_with(&prefix))
+                        .unwrap_or_else(|| {
+                            panic!("case {case_index}: no {stream:?} guidance in {stored}")
+                        });
+                    if guidance.contains("part of it is omitted above") {
+                        fallback += 1;
+                        assert_ne!(
+                            *scrub,
+                            PropScrub::None,
+                            "case {case_index} {shape:?} no-scrub fell back: {guidance}"
+                        );
+                        continue;
+                    }
+                    numbered += 1;
+                    let range = if let Some((first, last, total)) = parse_prop_line_range(guidance)
+                    {
+                        line_kind += 1;
+                        let spans = prop_line_spans(saved);
+                        assert_eq!(total, spans.len(), "case {case_index}: {guidance}");
+                        assert!(
+                            first >= 1 && first <= last && last <= total,
+                            "case {case_index}: {guidance}"
+                        );
+                        (spans[first - 1].0, spans[last - 1].1)
+                    } else if let Some((start, end, total)) = parse_prop_byte_range(guidance) {
+                        byte_kind += 1;
+                        assert_eq!(total, saved.len(), "case {case_index}: {guidance}");
+                        assert!(
+                            start >= 1 && start <= end && end <= total,
+                            "case {case_index}: {guidance}"
+                        );
+                        (start - 1, end)
+                    } else {
+                        panic!("case {case_index}: unclassified guidance: {guidance}");
+                    };
+                    let (head_end, tail_start) = prop_visible_extent(&stored, saved, markers);
+                    assert!(
+                        prop_covers(saved.len(), head_end, range, tail_start),
+                        "case {case_index} {shape:?} {scrub:?} {stream:?} {cut_whole} len={length} \
+                         saved={} head_end={head_end} range={range:?} tail_start={tail_start} \
+                         guidance={guidance}",
+                        saved.len()
+                    );
+                }
+            }
+        }
+    }
+
+    assert_eq!(total_cases, 147);
+    assert!(
+        numbered > 0,
+        "no numbered guidance groups: fallback={fallback}"
+    );
+    assert!(line_kind > 0, "no line-form groups");
+    assert!(byte_kind > 0, "no byte-form groups");
+    assert!(length_seen.iter().all(|seen| *seen));
+    assert!(shape_seen.iter().all(|seen| *seen));
+    assert!(scrub_seen.iter().all(|seen| *seen));
+    assert!(stream_seen.iter().all(|seen| *seen));
+    assert!(cut_whole_seen.iter().all(|seen| *seen));
+    assert!(trailing_seen.iter().all(|seen| *seen));
+    assert!(combo_seen.iter().flatten().all(|seen| *seen));
+}
+
+#[test]
+fn issue1473_format_outcome_has_no_saved_path_while_history_guidance_does() {
+    let stdout = numbered("stop-out", 1, 220);
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::CommandFailed,
+        "exit status: 1",
+        "command failed",
+        &stdout,
+        "",
+        &[StreamKind::Stdout],
+    );
+    assert!(!formatted.contains(SMALL_SAVE_DIR), "{formatted}");
+    assert!(!formatted.contains(".log"), "{formatted}");
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_save_dir(&formatted, &delivery, &recorded, SMALL_SAVE_DIR, 999_999);
+    assert_eq!(recorded.borrow().len(), 1, "{:?}", recorded.borrow());
+    let guidance = saved_guidance_line(&stored, StreamKind::Stdout);
+    assert!(
+        guidance.contains(&format!("{SMALL_SAVE_DIR}/999999-stdout.log")),
+        "{guidance}"
+    );
 }
