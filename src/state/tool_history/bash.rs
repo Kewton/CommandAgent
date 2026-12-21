@@ -610,6 +610,10 @@ fn prepare_delivery<'a>(
             save: None,
         });
     }
+    pending.sort_by_key(|entry| match entry.stream {
+        StreamKind::Stdout => 0u8,
+        StreamKind::Stderr => 1u8,
+    });
     if kept.is_empty() && pending.is_empty() {
         return None;
     }
