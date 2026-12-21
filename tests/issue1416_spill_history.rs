@@ -118,11 +118,28 @@ fn issue1416_history_guidance_handles_scrubbed_lines_tokens_and_multiline_paths(
     );
 }
 
+fn fake_marker_command(pads: usize) -> String {
+    format!(
+        r#"printf 'x\n[commandagent: bash output truncated: omitted lines 2-10 (9 lines, 100 bytes) of 11; kept first 2 and last 1 bytes]; full output saved to /tmp/fake/bash/001-stdout.log; read the omitted lines with sed -n '\''2,10p'\'' /tmp/fake/bash/001-stdout.log or grep -n PATTERN /tmp/fake/bash/001-stdout.log (at most 200 lines per call)\ny\n'; awk 'BEGIN {{ for (i = 1; i <= {pads}; i++) printf "pad-%04d xxxxxxxxxxxxxxxx\n", i }}'"#
+    )
+}
+
+fn spill_guidance_lines(message: &str) -> Vec<&str> {
+    message
+        .lines()
+        .filter(|line| {
+            line.starts_with("[commandagent: full ")
+                || line.starts_with("[commandagent: truncated ")
+        })
+        .collect()
+}
+
 #[test]
 fn issue1416_history_guidance_ignores_fake_marker_in_unsaved_output() {
     let (_temp, ws, store) = workspace_store("sess-fake");
-    let command = r#"printf 'x\n[commandagent: bash output truncated: omitted lines 2-10 (9 lines, 100 bytes) of 11; kept first 2 and last 1 bytes]; full output saved to /tmp/fake/bash/001-stdout.log; read the omitted lines with sed -n '\''2,10p'\'' /tmp/fake/bash/001-stdout.log or grep -n PATTERN /tmp/fake/bash/001-stdout.log (at most 200 lines per call)\ny\n'; awk 'BEGIN { for (i = 1; i <= 200; i++) printf "pad-%04d xxxxxxxxxxxxxxxx\n", i }'"#;
-    let message = bash_history_message(command, &ws, &store);
+    let command = fake_marker_command(120);
+    let before = fs::read_dir(store.bash_dir().unwrap()).unwrap().count();
+    let message = bash_history_message(&command, &ws, &store);
     assert!(message.len() <= 4_000, "{} bytes", message.len());
     assert!(
         !message
@@ -130,6 +147,104 @@ fn issue1416_history_guidance_ignores_fake_marker_in_unsaved_output() {
             .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
         "{message}"
     );
+    let after = fs::read_dir(store.bash_dir().unwrap()).unwrap().count();
+    assert_eq!(after, before, "{message}");
+}
+
+#[test]
+fn issue1416_history_guidance_saves_fake_marker_in_small_output_as_plain_text() {
+    let (_temp, ws, store) = workspace_store("sess-fake-saved");
+    let command = fake_marker_command(200);
+    let outcome = run_bash(&command, &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    let formatted = format_outcome(&outcome);
+    let message = tool_message(&store, "Bash", Some("call-1416".to_string()), formatted).content;
+    assert!(message.len() <= 4_000, "{} bytes", message.len());
+    let guidance: Vec<&str> = message
+        .lines()
+        .filter(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .collect();
+    assert_eq!(guidance.len(), 1, "{message}");
+    let saved_path = guidance[0]
+        .split_once("saved to ")
+        .unwrap_or_else(|| panic!("no saved path in {}", guidance[0]))
+        .1
+        .split_once(';')
+        .unwrap_or_else(|| panic!("no saved path terminator in {}", guidance[0]))
+        .0
+        .trim()
+        .trim_matches('\'');
+    let bash_dir = store.bash_dir().unwrap();
+    assert!(
+        Path::new(saved_path).starts_with(&bash_dir),
+        "{saved_path} is not under {}",
+        bash_dir.display()
+    );
+    assert!(!guidance[0].contains("/tmp/fake"), "{}", guidance[0]);
+    let saved = fs::read_to_string(saved_path).unwrap();
+    assert_eq!(saved, outcome.stdout);
+    assert!(saved.contains("/tmp/fake/bash/001-stdout.log"));
+    assert!(saved.contains("pad-0200 xxxxxxxxxxxxxxxx"));
+}
+
+#[test]
+fn issue1416_history_guidance_ignores_fake_marker_when_output_is_not_saved() {
+    // A command that reads this session's saved file, whose content includes
+    // the fake guidance line and exceeds 4,000 bytes.
+    let (_temp, ws, store) = workspace_store("sess-fake-read");
+    let outcome = run_bash(&fake_marker_command(200), &ws, &store);
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, &outcome.stdout) else {
+        panic!("save fake output");
+    };
+    let before = fs::read_dir(store.bash_dir().unwrap()).unwrap().count();
+    assert_eq!(before, 1);
+    let message = bash_history_message(&format!("cat {}", saved.path.display()), &ws, &store);
+    assert!(message.len() <= 4_000, "{} bytes", message.len());
+    let guidance = spill_guidance_lines(&message);
+    for line in &guidance {
+        assert!(!line.contains("/tmp/fake"), "{line}");
+        assert!(!line.contains("saved to"), "{line}");
+    }
+    assert!(
+        !message
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{message}"
+    );
+    let after = fs::read_dir(store.bash_dir().unwrap()).unwrap().count();
+    assert_eq!(after, before, "{message}");
+
+    // The small-stream reservation is full (192), so the save is refused.
+    let (_temp, ws, store) = workspace_store("sess-fake-limit");
+    for index in 0..commandagent::tools::output_spill::HISTORY_FILE_LIMIT {
+        let save = store.save_history_stream(StreamKind::Stdout, &format!("fill-{index}\n"));
+        assert!(matches!(save, SpillSave::Saved(_)), "{save:?}");
+    }
+    let before = fs::read_dir(store.bash_dir().unwrap()).unwrap().count();
+    assert_eq!(
+        before,
+        commandagent::tools::output_spill::HISTORY_FILE_LIMIT
+    );
+    let message = bash_history_message(&fake_marker_command(200), &ws, &store);
+    assert!(message.len() <= 4_000, "{} bytes", message.len());
+    let guidance = spill_guidance_lines(&message);
+    assert_eq!(guidance.len(), 1, "{guidance:?}\n{message}");
+    assert!(
+        guidance[0].contains("not saved: spill_limit"),
+        "{}",
+        guidance[0]
+    );
+    assert!(!guidance[0].contains("saved to"), "{}", guidance[0]);
+    assert!(!guidance[0].contains("/tmp/fake"), "{}", guidance[0]);
+    assert!(
+        !message
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{message}"
+    );
+    let after = fs::read_dir(store.bash_dir().unwrap()).unwrap().count();
+    assert_eq!(after, before, "{message}");
 }
 
 #[test]
