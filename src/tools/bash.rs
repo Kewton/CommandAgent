@@ -3030,4 +3030,51 @@ mod tests {
             .expect("spilled event");
         assert!(spilled.contains(r#""file_truncated":true"#), "{spilled}");
     }
+
+    #[test]
+    fn issue1416_writer_spill_output_is_read_by_history_guidance_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SpillStore::with_root(
+            &temp.path().join("spill"),
+            "sess-writer",
+            false,
+            std::time::SystemTime::now(),
+            None,
+        );
+        let content: String = (1..=2_000)
+            .map(|index| format!("writer-line-{index:04} payload\n"))
+            .collect();
+        assert!(content.len() > MAX_STREAM_BYTES);
+        let truncated = truncate_stream_with_spill(&content, &store, StreamKind::Stdout);
+        let formatted = format_outcome(&BashOutcome {
+            kind: BashOutcomeKind::Success,
+            status: Some("exit status: 0".to_string()),
+            stdout: truncated,
+            stderr: String::new(),
+            elapsed_ms: 1,
+            summary: "command succeeded".to_string(),
+        });
+        let history = crate::state::tool_history::history_content(Some("Bash"), &formatted);
+        assert!(history.len() <= 4_000, "history is {} bytes", history.len());
+        assert!(
+            history.contains("[commandagent: full stdout saved to "),
+            "{history}"
+        );
+        assert!(history.contains("; lines "), "{history}");
+        assert!(history.contains("read them with sed -n '"), "{history}");
+        assert!(history.contains("or grep -n PATTERN "), "{history}");
+        let path = history
+            .split_once("saved to ")
+            .expect("saved path")
+            .1
+            .split_once(';')
+            .expect("path terminator")
+            .0
+            .trim();
+        assert!(std::path::Path::new(path).is_file(), "{path}");
+        assert_eq!(
+            crate::state::tool_history::history_content(Some("Bash"), &history),
+            history
+        );
+    }
 }

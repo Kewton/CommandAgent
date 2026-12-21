@@ -4,6 +4,12 @@ use super::{
 };
 use crate::sensitive_data::{SecretCatalog, install_scope, set_current};
 use crate::tools::bash::{BashOutcome, BashOutcomeKind, format_outcome};
+use crate::tools::output_spill::{
+    SpillSkipReason, byte_saved_guidance, not_saved_guidance, saved_guidance,
+    truncated_file_guidance,
+};
+use crate::util::head_tail_excerpt_parts;
+use std::path::Path;
 
 /// Clears the thread-local redaction scope even when an assertion fails.
 struct ScopeGuard;
@@ -718,4 +724,434 @@ fn a_tail_inside_an_api_key_token_or_home_path_never_shows_it() {
             assert_eq!(bash_history_content(&stored), stored, "{context}");
         }
     }
+}
+
+const TOOL_MAX_STREAM_BYTES: usize = 24_000;
+const TOOL_HEAD_BYTES: usize = 8_000;
+const TOOL_HEADING: &str = "bash output truncated";
+const SPILL_STDOUT: &str = "/tmp/commandagent-501/s/sess-0123abcd/bash/001-stdout.log";
+const SPILL_STDERR: &str = "/tmp/commandagent-501/s/sess-0123abcd/bash/002-stderr.log";
+
+fn append_tool_guidance(mut parts: crate::util::HeadTailExcerpt, guidance: &str) -> String {
+    let marker = parts.marker.clone().expect("truncated parts");
+    parts.text.insert_str(marker.end, &format!("; {guidance}"));
+    parts.text
+}
+
+fn tool_line_stream(value: &str, path: &str) -> String {
+    let parts =
+        head_tail_excerpt_parts(value, TOOL_MAX_STREAM_BYTES, TOOL_HEAD_BYTES, TOOL_HEADING);
+    let (first, last) = parts.omitted_lines.expect("line-basis split");
+    let guidance = saved_guidance(Path::new(path), first, last);
+    append_tool_guidance(parts, &guidance)
+}
+
+fn tool_byte_stream(value: &str, path: &str) -> String {
+    let parts =
+        head_tail_excerpt_parts(value, TOOL_MAX_STREAM_BYTES, TOOL_HEAD_BYTES, TOOL_HEADING);
+    assert!(parts.byte_basis, "expected byte-basis split");
+    let guidance = byte_saved_guidance(Path::new(path), parts.head_len + 1, parts.omitted_bytes);
+    append_tool_guidance(parts, &guidance)
+}
+
+fn tool_not_saved_stream(value: &str, reason: SpillSkipReason) -> String {
+    let parts =
+        head_tail_excerpt_parts(value, TOOL_MAX_STREAM_BYTES, TOOL_HEAD_BYTES, TOOL_HEADING);
+    let guidance = not_saved_guidance(reason);
+    append_tool_guidance(parts, &guidance)
+}
+
+fn tool_truncated_file_stream(value: &str, path: &str, head_lines: usize) -> String {
+    let parts =
+        head_tail_excerpt_parts(value, TOOL_MAX_STREAM_BYTES, TOOL_HEAD_BYTES, TOOL_HEADING);
+    let guidance = truncated_file_guidance(Path::new(path), value.len(), head_lines);
+    append_tool_guidance(parts, &guidance)
+}
+
+fn formatted_with_summary(summary: &str, stdout: &str, stderr: &str) -> String {
+    format_outcome(&BashOutcome {
+        kind: BashOutcomeKind::Success,
+        status: Some("exit status: 0".to_string()),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        elapsed_ms: 42,
+        summary: summary.to_string(),
+    })
+}
+
+fn long_lines(prefix: &str, count: usize) -> String {
+    (1..=count)
+        .map(|n| format!("{prefix} {n:05} payload payload payload payload\n"))
+        .collect()
+}
+
+fn history_guidance_lines(stored: &str) -> Vec<&str> {
+    stored
+        .lines()
+        .filter(|line| line.starts_with("[commandagent: full "))
+        .collect()
+}
+
+fn marker_line(stream: &str) -> &str {
+    stream
+        .lines()
+        .find(|line| line.starts_with("[commandagent: bash output truncated: omitted "))
+        .expect("tool marker line")
+}
+
+fn parse_lines_guidance(line: &str) -> (usize, usize, usize, usize, usize) {
+    let range = line
+        .split_once("; lines ")
+        .expect("lines phrase")
+        .1
+        .split_once(" of ")
+        .expect("of phrase");
+    let (first, last) = range.0.split_once('-').expect("range separator");
+    let total = range
+        .1
+        .split_whitespace()
+        .next()
+        .expect("total")
+        .parse()
+        .expect("total number");
+    let sed = line
+        .split_once("sed -n '")
+        .expect("sed range")
+        .1
+        .split_once("p'")
+        .expect("sed end")
+        .0;
+    let (sed_first, sed_end) = sed.split_once(',').expect("sed comma");
+    (
+        first.parse().unwrap(),
+        last.parse().unwrap(),
+        total,
+        sed_first.parse().unwrap(),
+        sed_end.parse().unwrap(),
+    )
+}
+
+fn parse_lines_without_tool_guidance(line: &str) -> (usize, usize, usize) {
+    let range = line
+        .split_once("; lines ")
+        .expect("lines phrase")
+        .1
+        .split_once(" of ")
+        .expect("of phrase");
+    let (first, last) = range.0.split_once('-').expect("range separator");
+    let total = range
+        .1
+        .split_whitespace()
+        .next()
+        .expect("total")
+        .parse()
+        .unwrap();
+    (first.parse().unwrap(), last.parse().unwrap(), total)
+}
+
+#[test]
+fn issue1416_history_line_guidance_recomputes_range_and_keeps_budget() {
+    let value = long_lines("line", 4_000);
+    let stream = tool_line_stream(&value, SPILL_STDOUT);
+    let input = formatted_with_summary("ok", &stream, "");
+    let stored = bash_history_content(&input);
+    assert_bounded(&stored);
+    assert!(stored.ends_with(BASH_TRUNCATION_NOTICE));
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 1, "{stored}");
+    let guidance = lines[0];
+    assert!(
+        guidance.starts_with(&format!(
+            "[commandagent: full stdout saved to {SPILL_STDOUT}; lines "
+        )),
+        "{guidance}"
+    );
+    let (first, last, total, sed_first, sed_end) = parse_lines_guidance(guidance);
+    assert_eq!(total, 4_000, "{guidance}");
+    assert_eq!(sed_first, first);
+    assert!(sed_end >= first && sed_end <= last, "{guidance}");
+    assert!(sed_end - first < 200, "{guidance}");
+    assert!(first > 1 && last < total, "{guidance} {stored}");
+    let line_text = |n: usize| format!("line {n:05} payload payload payload payload");
+    assert!(stored.contains(&format!("{}\n", line_text(1))));
+    assert!(stored.contains(&format!("{}\n", line_text(total))));
+    assert!(stored.contains(&format!("{}\n", line_text(first - 1))));
+    assert!(stored.contains(&format!("{}\n", line_text(last + 1))));
+    let stdout_start = stored.find("stdout:\n").expect("stdout heading") + "stdout:\n".len();
+    let omission_line = stored
+        .find("[commandagent: ")
+        .expect("history omission line");
+    assert!(stored[omission_line..].contains("bytes of stdout omitted in history]"));
+    let visible_prefix = &stored[stdout_start..omission_line];
+    let visible_lines = visible_prefix.lines().count();
+    assert!(
+        first == visible_lines || first == visible_lines + 1,
+        "first {first}, visible lines {visible_lines}: {stored}"
+    );
+    assert!(!stored.contains(&line_text(first)), "{stored}");
+    assert!(!stored.contains(&format!("{}\n", line_text(last))));
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1416_history_byte_guidance_uses_tail_c_and_grep_o() {
+    let value = "y".repeat(40_000);
+    let stream = tool_byte_stream(&value, SPILL_STDOUT);
+    let input = formatted_with_summary("ok", &stream, "");
+    let stored = bash_history_content(&input);
+    assert_bounded(&stored);
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 1, "{stored}");
+    let guidance = lines[0];
+    assert!(
+        guidance.starts_with(&format!(
+            "[commandagent: full stdout saved to {SPILL_STDOUT}; bytes "
+        )),
+        "{guidance}"
+    );
+    let omitted = guidance
+        .split_once("; bytes ")
+        .unwrap()
+        .1
+        .split_once(" are omitted above")
+        .unwrap()
+        .0;
+    let (range, total) = omitted.split_once(" of ").expect("byte total");
+    let (start, end) = range.split_once('-').expect("byte range");
+    let (_start, end, total) = (
+        start.parse::<usize>().unwrap(),
+        end.parse::<usize>().unwrap(),
+        total.parse::<usize>().unwrap(),
+    );
+    assert_eq!(total, 40_000, "{guidance}");
+    assert!(end > 0 && end <= total, "{guidance}");
+    assert!(guidance.contains("read them with tail -c +"), "{guidance}");
+    assert!(guidance.contains(" | head -c "), "{guidance}");
+    assert!(guidance.contains("or grep -n -o PATTERN "), "{guidance}");
+    let tail_start = guidance
+        .split_once("tail -c +")
+        .unwrap()
+        .1
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(tail_start > 1 && tail_start < 4_000, "{guidance}");
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1416_history_keeps_stdout_and_stderr_guidance_one_line_each() {
+    let stdout_value = long_lines("out", 1_000);
+    let stderr_value = long_lines("err", 1_000);
+    let stdout_stream = tool_line_stream(&stdout_value, SPILL_STDOUT);
+    let stderr_stream = tool_line_stream(&stderr_value, SPILL_STDERR);
+    let input = formatted_with_summary("ok", &stdout_stream, &stderr_stream);
+    let stored = bash_history_content(&input);
+    assert_bounded(&stored);
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 2, "{stored}");
+    assert!(lines[0].contains("full stdout saved to "), "{}", lines[0]);
+    assert!(lines[1].contains("full stderr saved to "), "{}", lines[1]);
+    assert!(stored.ends_with(&format!("{}\n{}", lines[1], BASH_TRUNCATION_NOTICE)));
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1416_history_unsplit_shapes_use_the_same_range_function() {
+    for (label, build) in [
+        (
+            "multi-line summary",
+            Box::new(|stream: String| {
+                format!(
+                    "outcome: CommandFailed\nstatus: exit status: 1\nelapsed_ms: 5\nsummary: first error line\nsecond error line\nstdout:\n{stream}\nstderr:\n"
+                )
+            }) as Box<dyn Fn(String) -> String>,
+        ),
+        (
+            "split run combined",
+            Box::new(|stream: String| {
+                format!(
+                    "combined_outcome: CommandFailed\nfailing_segment: 2 `make test`\nsegment 1 command: step1\noutcome: Success\nstatus: exit status: 0\nelapsed_ms: 1\nsummary: ok\nstdout:\n{stream}\nstderr:\n\n\nsegment 2 command: step2\noutcome: Success\nstatus: exit status: 0\nelapsed_ms: 1\nsummary: ok\nstdout:\nshort tail line\nstderr:\n"
+                )
+            }),
+        ),
+    ] {
+        let value = long_lines("line", 4_000);
+        let stream = tool_line_stream(&value, SPILL_STDOUT);
+        let input = build(stream);
+        let stored = bash_history_content(&input);
+        assert_bounded(&stored);
+        let lines = history_guidance_lines(&stored);
+        assert_eq!(lines.len(), 1, "{label}: {stored}");
+        let guidance = lines[0];
+        let (first, last, total) = parse_lines_without_tool_guidance(guidance);
+        assert_eq!(total, 4_000, "{label}: {guidance}");
+        assert!(
+            first >= 1 && last <= total && first <= last,
+            "{label}: {guidance}"
+        );
+        assert_eq!(bash_history_content(&stored), stored, "{label}");
+    }
+}
+
+#[test]
+fn issue1416_history_ignores_fake_markers_without_changing_output() {
+    let value = long_lines("line", 4_000);
+    let stream = tool_line_stream(&value, SPILL_STDOUT);
+    let line = marker_line(&stream);
+    let kept_first = line
+        .split_once("kept first ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let wrong_h = stream.replacen(
+        &format!("kept first {kept_first}"),
+        &format!("kept first {}", kept_first.parse::<usize>().unwrap() - 1),
+        1,
+    );
+    assert_eq!(wrong_h.len(), stream.len());
+    let kept_last = line
+        .split_once("and last ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let wrong_l = stream.replacen(
+        &format!("and last {kept_last}"),
+        &format!("and last {}", kept_last.parse::<usize>().unwrap() - 100),
+        1,
+    );
+    assert_eq!(wrong_l.len(), stream.len());
+    let wrong_path = stream.replacen(SPILL_STDOUT, SPILL_STDERR, 1);
+    assert_eq!(wrong_path.len(), stream.len());
+    let marker_text = line.to_string();
+    let baseline_stream = stream.replacen(&marker_text, &"z".repeat(marker_text.len()), 1);
+    let baseline = bash_history_content(&formatted_with_summary("ok", &baseline_stream, ""));
+    for (label, fake) in [
+        ("H mismatch", wrong_h),
+        ("L mismatch", wrong_l),
+        ("path mismatch", wrong_path),
+    ] {
+        let stored = bash_history_content(&formatted_with_summary("ok", &fake, ""));
+        assert_bounded(&stored);
+        assert_eq!(stored, baseline, "{label}");
+        assert!(
+            history_guidance_lines(&stored).is_empty(),
+            "{label}: {stored}"
+        );
+    }
+}
+
+#[test]
+fn issue1416_history_truncated_file_guidance_conditionally_shows_sed() {
+    let value = long_lines("line", 800);
+    let with_sed_stream = tool_truncated_file_stream(&value, SPILL_STDOUT, 300);
+    let stored = bash_history_content(&formatted_with_summary("ok", &with_sed_stream, ""));
+    assert_bounded(&stored);
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 1, "{stored}");
+    let guidance = lines[0];
+    assert!(guidance.contains("sed -n '"), "{guidance}");
+    assert!(guidance.contains("or grep -n PATTERN "), "{guidance}");
+    assert!(
+        guidance.contains("original lines 1-300 keep their numbers"),
+        "{guidance}"
+    );
+    let (_, _, total, sed_first, sed_end) = parse_lines_guidance(guidance);
+    assert_eq!(total, 800, "{guidance}");
+    assert!(sed_end <= 300 && sed_first <= sed_end, "{guidance}");
+
+    let no_sed_stream = tool_truncated_file_stream(&value, SPILL_STDOUT, 5);
+    let stored = bash_history_content(&formatted_with_summary("ok", &no_sed_stream, ""));
+    assert_bounded(&stored);
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 1, "{stored}");
+    let guidance = lines[0];
+    assert!(!guidance.contains("sed -n"), "{guidance}");
+    assert!(
+        guidance.contains("read them with grep -n PATTERN "),
+        "{guidance}"
+    );
+    assert!(
+        guidance.contains("original lines 1-5 keep their numbers"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1416_history_not_saved_guidance_names_stream_and_reason() {
+    let value = long_lines("line", 4_000);
+    let stream = tool_not_saved_stream(&value, SpillSkipReason::UnsafeDir);
+    let stored = bash_history_content(&formatted_with_summary("ok", &stream, ""));
+    assert_bounded(&stored);
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 1, "{stored}");
+    assert!(
+        lines[0].starts_with("[commandagent: full stdout output not saved: unsafe_dir; lines "),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1416_history_redacts_commands_when_the_saved_path_is_scrubbed() {
+    let value = long_lines("line", 4_000);
+    let user_path = "/Users/alice/s/sess-0123abcd/bash/001-stdout.log";
+    let stream = tool_line_stream(&value, user_path);
+    let stored = bash_history_content(&formatted_with_summary("ok", &stream, ""));
+    assert_bounded(&stored);
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 1, "{stored}");
+    let guidance = lines[0];
+    assert!(
+        guidance
+            .starts_with("[commandagent: full stdout saved, but its path is redacted here; lines "),
+        "{guidance}"
+    );
+    assert!(!guidance.contains("sed -n"), "{guidance}");
+    assert!(!guidance.contains("alice"), "{guidance}");
+    assert!(!stored.contains("/Users/alice"), "{stored}");
+    assert!(!stored.contains("/Users/<user>"), "{stored}");
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1416_history_drops_the_front_guidance_when_the_cap_is_exceeded() {
+    let long_dir = "a".repeat(180);
+    let stdout_path = format!("/tmp/{long_dir}/bash/001-stdout.log");
+    let stderr_path = format!("/tmp/{long_dir}/bash/002-stderr.log");
+    let stdout_stream = tool_line_stream(&long_lines("out", 1_000), &stdout_path);
+    let stderr_stream = tool_line_stream(&long_lines("err", 1_000), &stderr_path);
+    let stored = bash_history_content(&formatted_with_summary(
+        "ok",
+        &stdout_stream,
+        &stderr_stream,
+    ));
+    assert_bounded(&stored);
+    let lines = history_guidance_lines(&stored);
+    assert_eq!(lines.len(), 1, "{stored}");
+    assert!(lines[0].contains("full stderr saved to "), "{}", lines[0]);
+    let value = long_lines("line", 4_000);
+    let huge_path = format!("/tmp/{}/bash/001-stdout.log", "a".repeat(600));
+    let huge_stream = tool_line_stream(&value, &huge_path);
+    let stored = bash_history_content(&formatted_with_summary("ok", &huge_stream, ""));
+    assert_bounded(&stored);
+    assert!(history_guidance_lines(&stored).is_empty(), "{stored}");
+}
+
+#[test]
+fn issue1416_history_without_a_marker_matches_the_existing_behavior() {
+    let value = long_lines("line", 4_000);
+    let input = formatted_with_summary("ok", &value, "");
+    let stored = bash_history_content(&input);
+    assert_bounded(&stored);
+    assert!(stored.ends_with(BASH_TRUNCATION_NOTICE));
+    assert!(history_guidance_lines(&stored).is_empty(), "{stored}");
+    assert_eq!(bash_history_content(&stored), stored);
 }
