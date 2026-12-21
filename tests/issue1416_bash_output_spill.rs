@@ -1233,3 +1233,70 @@ fn issue1416_linux_session_parent_mutations_are_rejected() {
         assert!(saved.path.exists(), "{command}");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn issue1416_linux_missing_dir_before_dotdot_cannot_delete_saved_output() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ws = workspace_in(&temp);
+    let store = SpillStore::with_root(
+        &temp.path().join("spill"),
+        "sess-dotdot",
+        false,
+        SystemTime::now(),
+        None,
+    );
+    let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "alpha dotdot\n") else {
+        panic!("save");
+    };
+    let dirs = store.allowed_read_dirs();
+    let session = store.session_dir().unwrap();
+    let session_q = quote_spill_path(&session.to_string_lossy());
+    let file_name = saved
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let nested = quote_spill_path(
+        &session
+            .join("new/../bash")
+            .join(&file_name)
+            .to_string_lossy(),
+    );
+    let deeper = quote_spill_path(
+        &session
+            .join("new/deeper/../../bash")
+            .join(&file_name)
+            .to_string_lossy(),
+    );
+    let before = fs::read(&saved.path).unwrap();
+    let nlink = fs::symlink_metadata(&saved.path).unwrap().nlink();
+    for command in [
+        format!("mkdir {session_q}/new; rm {nested}"),
+        format!("mkdir -p {session_q}/new/deeper; rm {deeper}"),
+    ] {
+        let rejection = path_confinement_rejection_with_allowed_read_dirs(&command, &ws, &dirs)
+            .unwrap_or_else(|| panic!("must reject {command}"));
+        assert!(
+            rejection
+                .reason
+                .starts_with("saved command output is read-only:"),
+            "{command}: {}",
+            rejection.reason
+        );
+        assert_eq!(
+            run_bash(&command, &ws, &store).kind,
+            BashOutcomeKind::Blocked,
+            "{command}"
+        );
+        assert_eq!(fs::read(&saved.path).unwrap(), before, "{command}");
+        assert_eq!(
+            fs::symlink_metadata(&saved.path).unwrap().nlink(),
+            nlink,
+            "{command}"
+        );
+        assert!(saved.path.exists(), "{command}");
+        assert!(!session.join("new").exists(), "{command}");
+    }
+}

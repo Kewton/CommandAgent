@@ -1,7 +1,7 @@
 //! Read-only command forms allowed for a session's saved Bash output
 //! (Issue #1416).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub(super) const SPILL_READ_ONLY_REASON: &str = "saved command output is read-only: use cat, head, tail, sed -n 'A,Bp', grep or wc, optionally joined by |";
 
@@ -28,27 +28,33 @@ pub(super) fn targets_session_dirs(path: &str, canonical_dirs: &[PathBuf]) -> bo
 }
 
 fn canonical_for_compare(path: &Path) -> PathBuf {
-    let mut missing = Vec::new();
-    let mut current = path.to_path_buf();
-    loop {
-        if let Ok(mut canonical) = current.canonicalize() {
-            for component in missing.iter().rev() {
-                canonical.push(component);
+    let mut base = PathBuf::new();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => base.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing.pop().is_none() {
+                    base.pop();
+                }
             }
-            return canonical;
+            Component::Normal(name) => {
+                if missing.is_empty() {
+                    let candidate = base.join(name);
+                    if let Ok(canonical) = candidate.canonicalize() {
+                        base = canonical;
+                        continue;
+                    }
+                }
+                missing.push(name.to_os_string());
+            }
         }
-        let Some(name) = current.file_name() else {
-            return path.to_path_buf();
-        };
-        missing.push(name.to_os_string());
-        let Some(parent) = current.parent() else {
-            return path.to_path_buf();
-        };
-        if parent == current {
-            return path.to_path_buf();
-        }
-        current = parent.to_path_buf();
     }
+    for component in missing {
+        base.push(component);
+    }
+    base
 }
 
 pub(super) fn allows(command: &str, root: &Path) -> bool {
@@ -399,4 +405,55 @@ fn valid_wc(args: &[Word]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonical_for_compare, targets_session_dirs};
+    use std::fs;
+
+    #[test]
+    fn issue1416_dotdot_after_missing_dir_compares_under_saved_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("s/sess");
+        let bash = session.join("bash");
+        fs::create_dir_all(&bash).unwrap();
+        fs::write(bash.join("001-stdout.log"), "alpha").unwrap();
+        let canonical_bash = bash.canonicalize().unwrap();
+        let canonical_session = session.canonicalize().unwrap();
+        let dirs = vec![canonical_bash.clone()];
+
+        let nested = session.join("new/../bash/001-stdout.log");
+        assert_eq!(
+            canonical_for_compare(&nested),
+            canonical_bash.join("001-stdout.log")
+        );
+        assert!(targets_session_dirs(&nested.to_string_lossy(), &dirs));
+
+        let deeper = session.join("new/deeper/../../bash/002-stdout.log");
+        assert_eq!(
+            canonical_for_compare(&deeper),
+            canonical_bash.join("002-stdout.log")
+        );
+        assert!(targets_session_dirs(&deeper.to_string_lossy(), &dirs));
+
+        let missing_file = session.join("new/../bash/missing.log");
+        assert_eq!(
+            canonical_for_compare(&missing_file),
+            canonical_bash.join("missing.log")
+        );
+        assert!(targets_session_dirs(&missing_file.to_string_lossy(), &dirs));
+
+        let session_itself = session.join("new/..");
+        assert_eq!(canonical_for_compare(&session_itself), canonical_session);
+        assert!(targets_session_dirs(
+            &session_itself.to_string_lossy(),
+            &dirs
+        ));
+
+        let s_parent = temp.path().join("s/new/..");
+        assert!(!targets_session_dirs(&s_parent.to_string_lossy(), &dirs));
+        let other = temp.path().join("s/other/bash/001-stdout.log");
+        assert!(!targets_session_dirs(&other.to_string_lossy(), &dirs));
+    }
 }

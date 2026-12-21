@@ -412,15 +412,12 @@ fn byte_numbers(
     prepared: &PreparedStream<'_>,
     scrubbed: &str,
     mapped: &MappedStream,
-    visible_head: &Range<usize>,
     head_text: &str,
     tail_text: &str,
 ) -> Option<(usize, usize, usize, usize, usize)> {
     let info = prepared.info;
     let total_bytes = info.original_bytes;
-    let start_byte = head_text.len().saturating_add(1);
-    let end_byte = total_bytes.saturating_sub(tail_text.len()).max(start_byte);
-    let command_start = if head_text.is_empty() {
+    let start_byte = if head_text.is_empty() {
         1
     } else {
         let scrubbed_head = scrubbed.get(mapped.head.clone())?;
@@ -443,14 +440,13 @@ fn byte_numbers(
             }
             line_start.saturating_add(1)
         } else {
-            start_byte
+            head_text.len().saturating_add(1)
         }
     };
-    let omitted = end_byte
-        .saturating_sub(command_start.saturating_sub(1))
-        .max(1);
+    let command_start = start_byte;
+    let end_byte = total_bytes.saturating_sub(tail_text.len()).max(start_byte);
+    let omitted = end_byte.saturating_sub(start_byte).saturating_add(1).max(1);
     let command_len = omitted.min(3_000);
-    let _ = visible_head;
     Some((
         start_byte,
         end_byte,
@@ -485,15 +481,15 @@ fn render_prepared(
                     == Some(&b'\n')
             };
             if prepared.info.byte_basis {
-                if let Some((start_byte, end_byte, total_bytes, command_start, command_len)) =
-                    byte_numbers(
-                        prepared,
-                        scrubbed,
-                        mapped,
-                        &visible_head,
-                        head_text,
-                        tail_text,
-                    )
+                let tail_length_unchanged = prepared
+                    .info
+                    .tail_range
+                    .end
+                    .saturating_sub(prepared.info.tail_range.start)
+                    == mapped.tail.end.saturating_sub(mapped.tail.start);
+                if tail_length_unchanged
+                    && let Some((start_byte, end_byte, total_bytes, command_start, command_len)) =
+                        byte_numbers(prepared, scrubbed, mapped, head_text, tail_text)
                 {
                     return render_byte_guidance(&ByteGuidance {
                         stream: prepared.info.stream,

@@ -152,3 +152,68 @@ fn issue1416_history_guidance_ignores_fake_markers_after_real_saved_output() {
     );
     assert!(!guidance[0].contains("/tmp/fake"), "{}", guidance[0]);
 }
+
+#[test]
+fn issue1416_byte_guidance_aligns_start_byte_when_head_line_length_changes() {
+    let (_temp, ws, store) = workspace_store("sess-byte-head");
+    let command = r#"awk 'BEGIN { printf "%cUsers%calice%cx", 47, 47, 47; for (i = 1; i <= 29986; i++) printf "a" }'"#;
+    let message = bash_history_message(command, &ws, &store);
+    assert!(message.len() <= 4_000, "{} bytes", message.len());
+    let guidance = message
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .unwrap_or_else(|| panic!("no byte guidance in {message}"));
+    let after_start = guidance
+        .split_once("; bytes 1-")
+        .unwrap_or_else(|| panic!("no start byte in {guidance}"))
+        .1;
+    let (end_token, total_token) = after_start
+        .split_once(" of ")
+        .unwrap_or_else(|| panic!("no total byte in {guidance}"));
+    let end_byte: usize = end_token.parse().unwrap();
+    let total_bytes: usize = total_token
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(end_byte > 0 && end_byte < total_bytes, "{guidance}");
+    assert!(total_bytes >= 30_000, "{guidance}");
+    let saved_path = guidance
+        .split_once("saved to ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .trim_matches('\'');
+    let saved_len = fs::metadata(saved_path).unwrap().len() as usize;
+    assert_eq!(total_bytes, saved_len, "{guidance}");
+    assert!(
+        guidance.contains("read them with tail -c +1 "),
+        "{guidance}"
+    );
+    assert!(
+        !guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1416_byte_guidance_omits_ranges_when_tail_length_changes() {
+    let (_temp, ws, store) = workspace_store("sess-byte-tail");
+    let command = r#"awk 'BEGIN { for (i = 1; i <= 29990; i++) printf "a"; printf "%cUsers%ca%cx", 47, 47, 47 }'"#;
+    let message = bash_history_message(command, &ws, &store);
+    assert!(message.len() <= 4_000, "{} bytes", message.len());
+    let guidance = message
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .unwrap_or_else(|| panic!("no byte fallback guidance in {message}"));
+    assert!(
+        guidance.contains("; part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("read it with tail -c +1 "), "{guidance}");
+    assert!(!guidance.contains("; bytes "), "{guidance}");
+}
