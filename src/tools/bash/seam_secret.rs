@@ -26,10 +26,12 @@ pub(crate) fn trim_stream_seam_fragments(
 /// A registered value crossing a dropped boundary can leave a proper prefix at
 /// the head end and a proper suffix at the tail start; neither is a whole
 /// value, so the later scrub cannot replace them. Drop those fragments on the
-/// raw bytes before redaction. The decision is structural and one-shot: the
-/// longest match on each side is removed at most once, never retried, and
-/// capture's dropped count and total stay unchanged so nothing can derive the
-/// matched length from the numbers.
+/// raw bytes before redaction. Whole registered values are kept: the cut starts
+/// at the longest fragment and moves toward the seam whenever a whole registered
+/// value crosses it, so the kept whole values are scrubbed later and only the
+/// uncovered remainder is dropped. The decision is structural and one-shot,
+/// separator newlines are rebuilt from the kept sides, and capture's dropped
+/// count and total stay unchanged so nothing can derive the matched length.
 fn trim_fragments(raw: &mut Vec<u8>, seam: &BoundedProcessSeam, values: &[String]) {
     if values.is_empty() {
         return;
@@ -57,22 +59,55 @@ fn trim_fragments(raw: &mut Vec<u8>, seam: &BoundedProcessSeam, values: &[String
         return;
     }
 
-    let finder = SpanFinder::new(values);
+    let automaton = AhoCorasick::builder()
+        .match_kind(MatchKind::Standard)
+        .build(values)
+        .ok();
+    let max_proper = max_len.saturating_sub(1);
     let head_cut = if head_fragment > 0 {
         let fragment_start = head_end - head_fragment;
-        let window_start = head_end.saturating_sub(2 * max_len);
-        let spans = finder
-            .spans(&raw[window_start..head_end])
-            .into_iter()
-            .map(|(start, end)| (window_start + start, window_start + end));
-        cut_for_head(fragment_start, head_end, spans)
+        let window_start = fragment_start.saturating_sub(max_proper);
+        let window = &raw[window_start..head_end];
+        let mut ends = vec![0usize; window.len() + 1];
+        scan_occurrences(window, values, automaton.as_ref(), |start, end| {
+            if end > ends[start] {
+                ends[start] = end;
+            }
+        });
+        let mut cut = fragment_start - window_start;
+        for (start, end) in ends.iter().enumerate() {
+            if start >= cut {
+                break;
+            }
+            if *end > cut {
+                cut = *end;
+            }
+        }
+        window_start.saturating_add(cut).min(head_end)
     } else {
         head_end
     };
     let tail_cut = if tail_fragment > 0 {
-        let window_end = tail_end.min(tail_start + 2 * max_len);
-        let spans = finder.spans(&raw[tail_start..window_end]);
-        cut_for_tail(tail_fragment, spans.into_iter())
+        let available = tail_end - tail_start;
+        let window_len = tail_fragment.saturating_add(max_proper).min(available);
+        let window = &raw[tail_start..tail_start + window_len];
+        let mut starts = vec![usize::MAX; window.len() + 1];
+        scan_occurrences(window, values, automaton.as_ref(), |start, end| {
+            if start < starts[end] {
+                starts[end] = start;
+            }
+        });
+        let mut cut = tail_fragment;
+        for end in (0..starts.len()).rev() {
+            if end <= cut {
+                break;
+            }
+            let start = starts[end];
+            if start < cut {
+                cut = start;
+            }
+        }
+        cut
     } else {
         0
     };
@@ -106,76 +141,21 @@ fn trim_fragments(raw: &mut Vec<u8>, seam: &BoundedProcessSeam, values: &[String
     *raw = out;
 }
 
-/// Keeps whole registered values that cross the initial cut and moves the cut
-/// toward the seam. The kept whole values are always scrubbed later; the
-/// remaining dropped part of the fragment is covered by whole-value
-/// occurrences, and the cut only moves toward the seam so the loop always
-/// finishes. No iteration cap is allowed: stopping early would leak.
-fn cut_for_head(
-    fragment_start: usize,
-    head_end: usize,
-    spans: impl Iterator<Item = (usize, usize)>,
-) -> usize {
-    let mut spans: Vec<(usize, usize)> = spans.collect();
-    spans.sort_unstable_by_key(|span| span.0);
-    let mut cut = fragment_start;
-    for (start, end) in spans {
-        if start >= cut {
-            break;
+/// Streams overlapping occurrences into a caller-owned array without
+/// collecting or sorting matches. A failed automaton build falls back to the
+/// same byte-by-byte scan and records into the same array.
+fn scan_occurrences(
+    window: &[u8],
+    values: &[String],
+    automaton: Option<&AhoCorasick>,
+    mut record: impl FnMut(usize, usize),
+) {
+    if let Some(automaton) = automaton {
+        for found in automaton.find_overlapping_iter(window) {
+            record(found.start(), found.end());
         }
-        if end > cut {
-            cut = end;
-        }
+        return;
     }
-    cut.min(head_end)
-}
-
-/// Symmetric tail cut: moves toward the seam (smaller position), keeping whole
-/// registered values that cross the cut.
-fn cut_for_tail(fragment_len: usize, spans: impl Iterator<Item = (usize, usize)>) -> usize {
-    let mut spans: Vec<(usize, usize)> = spans.collect();
-    spans.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| right.0.cmp(&left.0)));
-    let mut cut = fragment_len;
-    for (start, end) in spans {
-        if end <= cut {
-            break;
-        }
-        if start < cut {
-            cut = start;
-        }
-    }
-    cut
-}
-
-enum SpanFinder<'a> {
-    Automaton(AhoCorasick),
-    Naive(&'a [String]),
-}
-
-impl<'a> SpanFinder<'a> {
-    fn new(values: &'a [String]) -> Self {
-        match AhoCorasick::builder()
-            .match_kind(MatchKind::Standard)
-            .build(values)
-        {
-            Ok(automaton) => Self::Automaton(automaton),
-            Err(_) => Self::Naive(values),
-        }
-    }
-
-    fn spans(&self, window: &[u8]) -> Vec<(usize, usize)> {
-        match self {
-            Self::Automaton(automaton) => automaton
-                .find_overlapping_iter(window)
-                .map(|found| (found.start(), found.end()))
-                .collect(),
-            Self::Naive(values) => naive_spans(window, values),
-        }
-    }
-}
-
-fn naive_spans(window: &[u8], values: &[String]) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
     for value in values {
         let needle = value.as_bytes();
         if needle.is_empty() || needle.len() > window.len() {
@@ -183,11 +163,10 @@ fn naive_spans(window: &[u8], values: &[String]) -> Vec<(usize, usize)> {
         }
         for start in 0..=window.len() - needle.len() {
             if &window[start..start + needle.len()] == needle {
-                spans.push((start, start + needle.len()));
+                record(start, start + needle.len());
             }
         }
     }
-    spans
 }
 
 fn longest_head_fragment(head: &[u8], values: &[String]) -> usize {
@@ -459,9 +438,16 @@ mod tests {
     #[test]
     fn keeps_values_with_long_overlapping_occurrence_chains_on_both_sides() {
         let values = vec!["AAAAAAAAAA".to_string(), "AAAAAAAA".to_string()];
-        let finder = SpanFinder::new(&values);
-        let spans = finder.spans(&vec![b'A'; 300]);
-        assert!(spans.len() > 64);
+        let automaton = AhoCorasick::builder()
+            .match_kind(MatchKind::Standard)
+            .build(&values)
+            .ok();
+        let window = vec![b'A'; 300];
+        let mut matches = 0usize;
+        scan_occurrences(&window, &values, automaton.as_ref(), |_, _| {
+            matches += 1;
+        });
+        assert!(matches > 64);
 
         let head = [b"X".as_slice(), &vec![b'A'; 300]].concat();
         let (_, scrubbed) = trimmed_and_scrubbed(&head, b"Y", &values, 5);
@@ -657,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_values_drop_the_longest_match_only_once() {
+    fn whole_overlapping_values_at_the_edges_stay_for_the_scrub() {
         let values = vec!["aaaaaaaaaa".to_string(), "aaaaaaaa".to_string()];
         let (original, seam) = fixture(b"XYZaaaaaaaaaaaa", b"aaaaaaaaaaaa", 5);
         let mut raw = original.clone();
@@ -1109,5 +1095,30 @@ mod tests {
             }
         }
         assert!(cases >= 300, "expected hundreds of property cases");
+    }
+
+    #[test]
+    fn many_same_char_values_and_long_unrelated_value_stay_bounded_and_cut_right() {
+        let mut values: Vec<String> = (1..=300).map(|len| "a".repeat(len)).collect();
+        values.push("Z".repeat(65_536));
+        let head = format!("X{}{}", "a".repeat(3_000), "Z".repeat(10));
+        let tail = format!("{}Y", "a".repeat(3_000));
+        let (original, seam) = fixture(head.as_bytes(), tail.as_bytes(), 5);
+        let started = Instant::now();
+        let mut raw = original.clone();
+        trim_fragments(&mut raw, &seam, &values);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "many overlapping matches must finish within seconds"
+        );
+        let expected = format!(
+            "X{}\n[commandagent: 5 bytes dropped here; only the first 4 and last 4 bytes of the output are kept]\n{}\n[commandagent: final line]",
+            "a".repeat(3_000),
+            tail
+        );
+        assert!(
+            raw == expected.as_bytes(),
+            "the cut must keep covered same-char values and drop only the trailing fragment"
+        );
     }
 }

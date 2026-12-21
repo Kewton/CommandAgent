@@ -34,6 +34,7 @@ pub struct SpillDelivery {
     pub stderr_range: Range<usize>,
     pub streams: Vec<SpillStream>,
     pub pending_streams: Vec<UnsavedStream>,
+    pub dropped_streams: Vec<UnsavedStream>,
     pub reads_saved_output: bool,
 }
 

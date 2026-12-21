@@ -846,6 +846,7 @@ fn deliver(
         stderr_range,
         streams,
         pending_streams: Vec::new(),
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -1274,6 +1275,7 @@ fn deliver_pending(
         stderr_range,
         streams: Vec::new(),
         pending_streams,
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -1811,6 +1813,7 @@ fn issue1473_b3_budget_reselection_saves_newly_cut_stderr_shape_a() {
         Some(std::path::Path::new(SMALL_SAVE_DIR)),
         stdout_len,
         1,
+        false,
     ) + 1;
     let (half, stderr_len) = fixed_sections_len(&formatted, &notice, reservation);
     let (stdout, _tail_rel) = stdout_with_tail_token(stdout_len, half);
@@ -2021,6 +2024,7 @@ fn deliver_property(
         stderr_range,
         streams,
         pending_streams,
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -2790,4 +2794,194 @@ fn issue1472_dropped_byte_guidance_avoids_full_and_original_byte_totals() {
         "{guidance}"
     );
     assert!(guidance.contains("tail -c +1"), "{guidance}");
+}
+
+fn push_dropped_stream(delivery: &mut SpillDelivery, stream: StreamKind) {
+    let stream_range = match stream {
+        StreamKind::Stdout => delivery.stdout_range.clone(),
+        StreamKind::Stderr => delivery.stderr_range.clone(),
+    };
+    delivery.dropped_streams.push(UnsavedStream {
+        stream,
+        stream_range,
+    });
+}
+
+fn dropped_guidance_line(stored: &str, stream: StreamKind) -> &str {
+    let prefix = format!(
+        "[commandagent: truncated {} output not saved: ",
+        stream.as_str()
+    );
+    let line = stored
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no dropped guidance for {stream:?} in {stored}"));
+    assert!(!line.contains("full"), "{line}");
+    assert!(!line.contains("; lines "), "{line}");
+    assert!(!line.contains("; bytes "), "{line}");
+    assert!(!line.contains("original lines"), "{line}");
+    assert!(!line.contains("sed -n"), "{line}");
+    assert!(!line.contains("tail -c"), "{line}");
+    line
+}
+
+#[test]
+fn issue1472_pending_order_keeps_stderr_saved_with_long_path() {
+    let stdout = numbered("drop-out", 1, 200);
+    let stderr = numbered("keep-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stderr],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    let long_dir = format!("/tmp/commandagent-501/s/{}/bash", "p".repeat(380));
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_save_dir(&formatted, &delivery, &recorded, &long_dir, 1);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{stored}");
+    assert_eq!(saves[0].0, StreamKind::Stderr);
+    drop(saves);
+    let saved = saved_guidance_line(&stored, StreamKind::Stderr);
+    assert!(saved.contains(&long_dir), "{saved}");
+    assert!(
+        !stored.contains("[commandagent: truncated stdout output not saved:"),
+        "{stored}"
+    );
+    assert!(!stored.contains("full stdout"), "{stored}");
+}
+
+#[test]
+fn issue1472_pending_order_places_stdout_before_stderr_in_guidance() {
+    let stdout = numbered("drop-out", 1, 200);
+    let stderr = numbered("keep-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stderr],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(
+        recorded
+            .borrow()
+            .iter()
+            .any(|(stream, _)| *stream == StreamKind::Stderr)
+    );
+    assert!(
+        !recorded
+            .borrow()
+            .iter()
+            .any(|(stream, _)| *stream == StreamKind::Stdout)
+    );
+    let dropped = dropped_guidance_line(&stored, StreamKind::Stdout);
+    let saved = saved_guidance_line(&stored, StreamKind::Stderr);
+    assert!(
+        stored.find(dropped).expect("dropped line") < stored.find(saved).expect("saved line"),
+        "{stored}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_stderr_leaves_stdout_saved_without_numbers() {
+    let stdout = numbered("keep-out", 1, 200);
+    let stderr = numbered("drop-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stdout],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stderr);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{stored}");
+    assert_eq!(saves[0].0, StreamKind::Stdout);
+    drop(saves);
+    saved_guidance_line(&stored, StreamKind::Stdout);
+    let dropped = dropped_guidance_line(&stored, StreamKind::Stderr);
+    assert!(dropped.contains("not saved"), "{dropped}");
+}
+
+#[test]
+fn issue1472_both_dropped_streams_render_in_stdout_then_stderr_order() {
+    let stdout = numbered("drop-out", 1, 200);
+    let stderr = numbered("drop-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    push_dropped_stream(&mut delivery, StreamKind::Stderr);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(recorded.borrow().is_empty());
+    let stdout_line = dropped_guidance_line(&stored, StreamKind::Stdout);
+    let stderr_line = dropped_guidance_line(&stored, StreamKind::Stderr);
+    assert!(
+        stored.find(stdout_line).expect("stdout line")
+            < stored.find(stderr_line).expect("stderr line"),
+        "{stored}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_stream_shrunk_below_4000_bytes_has_no_save_or_wrong_guidance() {
+    let stdout = numbered("short-drop", 1, 50);
+    assert!(stdout.len() <= 4_000, "{} bytes", stdout.len());
+    let stderr = "ok\n".to_string();
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    assert!(formatted.len() <= 4_000, "{} bytes", formatted.len());
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(recorded.borrow().is_empty());
+    assert_eq!(stored, formatted);
+    assert!(!stored.contains("not saved"), "{stored}");
+    assert!(!stored.contains("saved to "), "{stored}");
+
+    let stdout = numbered("mid-drop", 1, 100);
+    assert!(stdout.len() <= 4_000, "{} bytes", stdout.len());
+    let stderr = numbered("other-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stderr],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    assert!(formatted.len() > 4_000, "{} bytes", formatted.len());
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let dropped = dropped_guidance_line(&stored, StreamKind::Stdout);
+    assert!(dropped.contains("not saved"), "{dropped}");
 }

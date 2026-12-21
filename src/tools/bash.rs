@@ -468,7 +468,12 @@ where
             &outcome,
             stdout_layout,
             stderr_layout,
-            (stdout_original_len, stderr_original_len),
+            (
+                stdout_original_len,
+                stderr_original_len,
+                output.stdout_dropped_bytes,
+                output.stderr_dropped_bytes,
+            ),
             &command,
             root,
         );
@@ -1633,11 +1638,12 @@ fn record_stream_delivery(
     outcome: &BashOutcome,
     stdout_layout: Option<StreamLayout>,
     stderr_layout: Option<StreamLayout>,
-    original_lengths: (usize, usize),
+    stream_sizes: (usize, usize, u64, u64),
     command: &str,
     root: &Path,
 ) {
-    let (stdout_original_len, stderr_original_len) = original_lengths;
+    let (stdout_original_len, stderr_original_len, stdout_dropped_bytes, stderr_dropped_bytes) =
+        stream_sizes;
     if crate::minimal_loop::kev_client::is_kev_enabled() {
         return;
     }
@@ -1656,8 +1662,17 @@ fn record_stream_delivery(
     let stderr_range = stderr_offset..stderr_offset + outcome.stderr.len();
     let mut streams = Vec::new();
     let mut pending_streams = Vec::new();
+    let mut dropped_streams = Vec::new();
     if let Some(layout) = stdout_layout {
         streams.push(layout.into_spill(StreamKind::Stdout, stdout_range.clone(), stdout_offset));
+    } else if stdout_dropped_bytes > 0
+        && stdout_original_len > 0
+        && stdout_original_len <= MAX_STREAM_BYTES
+    {
+        dropped_streams.push(UnsavedStream {
+            stream: StreamKind::Stdout,
+            stream_range: stdout_range.clone(),
+        });
     } else if stdout_original_len > 0 && stdout_original_len <= MAX_STREAM_BYTES {
         pending_streams.push(UnsavedStream {
             stream: StreamKind::Stdout,
@@ -1666,13 +1681,21 @@ fn record_stream_delivery(
     }
     if let Some(layout) = stderr_layout {
         streams.push(layout.into_spill(StreamKind::Stderr, stderr_range.clone(), stderr_offset));
+    } else if stderr_dropped_bytes > 0
+        && stderr_original_len > 0
+        && stderr_original_len <= MAX_STREAM_BYTES
+    {
+        dropped_streams.push(UnsavedStream {
+            stream: StreamKind::Stderr,
+            stream_range: stderr_range.clone(),
+        });
     } else if stderr_original_len > 0 && stderr_original_len <= MAX_STREAM_BYTES {
         pending_streams.push(UnsavedStream {
             stream: StreamKind::Stderr,
             stream_range: stderr_range.clone(),
         });
     }
-    if streams.is_empty() && pending_streams.is_empty() {
+    if streams.is_empty() && pending_streams.is_empty() && dropped_streams.is_empty() {
         return;
     }
     let reads_saved_output = command_reads_session_spill(command, root, &spill.allowed_read_dirs());
@@ -1682,6 +1705,7 @@ fn record_stream_delivery(
         stderr_range,
         streams,
         pending_streams,
+        dropped_streams,
         reads_saved_output,
     });
 }
@@ -1698,7 +1722,12 @@ fn prepare_stream(
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
     });
     seam_secret::trim_stream_seam_fragments(raw, seam, scope);
-    let text = redact_engine_private_output(&String::from_utf8_lossy(raw), root);
+    let lossy = String::from_utf8_lossy(raw);
+    let text = match scope {
+        Some(context) => context.scrub_multiline_text(&lossy),
+        None => lossy.into_owned(),
+    };
+    let text = redact_engine_private_output(&text, root);
     let text = annotate_outside_workspace_output_with_allowed_dirs(&text, root, annotation_dirs);
     (scrub_stream_with_scope(text, scope), seam_line)
 }
@@ -3840,7 +3869,7 @@ mod tests {
             &at_4000,
             None,
             None,
-            (at_4000.stdout.len(), 0),
+            (at_4000.stdout.len(), 0, 0, 0),
             "printf ok",
             &workspace,
         );
@@ -3853,7 +3882,7 @@ mod tests {
             &at_4001,
             None,
             None,
-            (at_4001.stdout.len(), 0),
+            (at_4001.stdout.len(), 0, 0, 0),
             "printf ok",
             &workspace,
         );
@@ -3882,7 +3911,7 @@ mod tests {
             &oversize,
             None,
             None,
-            (MAX_STREAM_BYTES + 1, 0),
+            (MAX_STREAM_BYTES + 1, 0, 0, 0),
             "printf x",
             &workspace,
         );
@@ -4015,5 +4044,214 @@ mod tests {
             "stdout:\n{}",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+
+    fn prepare_stream_fixture(
+        head: &str,
+        tail: &str,
+        dropped: u64,
+    ) -> (Vec<u8>, bounded_process::BoundedProcessSeam) {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(head.as_bytes());
+        let head_content_end = raw.len();
+        if !raw.is_empty() && !raw.ends_with(b"\n") {
+            raw.push(b'\n');
+        }
+        let line_start = raw.len();
+        let seam_line = format!(
+            "[commandagent: {dropped} bytes dropped here; only the first 4 and last 4 bytes of the output are kept]"
+        );
+        raw.extend_from_slice(seam_line.as_bytes());
+        let line_end = raw.len();
+        raw.push(b'\n');
+        let tail_content_start = raw.len();
+        raw.extend_from_slice(tail.as_bytes());
+        let tail_content_end = raw.len();
+        if !raw.is_empty() && !raw.ends_with(b"\n") {
+            raw.push(b'\n');
+        }
+        raw.extend_from_slice(b"[commandagent: final line]");
+        let seam = bounded_process::BoundedProcessSeam {
+            line: line_start..line_end,
+            head_content_end,
+            tail_content_start,
+            tail_content_end,
+            total_bytes: (head.len() + tail.len()) as u64 + dropped,
+        };
+        (raw, seam)
+    }
+
+    fn prepare_stream_old_pipeline(
+        raw: &[u8],
+        root: &Path,
+        scope: Option<&crate::sensitive_data::RedactionContext>,
+    ) -> String {
+        let text = redact_engine_private_output(&String::from_utf8_lossy(raw), root);
+        let text = annotate_outside_workspace_output_with_allowed_dirs(&text, root, &[]);
+        scrub_stream_with_scope(text, scope)
+    }
+
+    #[test]
+    fn multiline_registered_values_are_scrubbed_before_redaction_and_annotation() {
+        let root = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "outside line1",
+                "ALPHA_LINE_ONE_1472 /outside/dir\nBETA_LINE_TWO_1472 plain",
+                true,
+                false,
+            ),
+            (
+                "outside line2",
+                "ALPHA_LINE_ONE_1472 plain\nBETA_LINE_TWO_1472 /outside/dir",
+                true,
+                false,
+            ),
+            (
+                "private line1",
+                "ALPHA_LINE_ONE_1472 .commandagent/private\nBETA_LINE_TWO_1472 plain",
+                false,
+                true,
+            ),
+            (
+                "private line2",
+                "ALPHA_LINE_1472 plain\nBETA_LINE_TWO_1472 .commandagent/private",
+                false,
+                true,
+            ),
+            (
+                "crlf line2",
+                "ALPHA_CRLF_ONE_1472\r\nBETA_CRLF_TWO_1472 /outside/dir",
+                true,
+                false,
+            ),
+        ];
+        for (label, value, has_outside, has_private) in cases {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog
+                .register_credential("SYNTHETIC_MULTILINE", value)
+                .unwrap();
+            let context = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+            for seam_mode in [false, true] {
+                let (mut raw, seam) = if seam_mode {
+                    let (raw, seam) =
+                        prepare_stream_fixture(&format!("start\n{value}\nsuffix\n"), "tail\n", 7);
+                    (raw, Some(seam))
+                } else {
+                    (format!("start\n{value}\nend\n").into_bytes(), None)
+                };
+                let (prepared, _) =
+                    prepare_stream(&mut raw, seam.as_ref(), root.path(), Some(&context), &[]);
+                for line in value.split('\n') {
+                    let line = line.trim_end_matches('\r');
+                    if !line.is_empty() {
+                        assert!(
+                            !prepared.contains(line),
+                            "{label} seam={seam_mode} leaked a value line: {prepared}"
+                        );
+                    }
+                }
+                assert!(prepared.contains("<redacted>"), "{label} seam={seam_mode}");
+                if has_outside {
+                    assert!(
+                        !prepared.contains("/outside/dir"),
+                        "{label} seam={seam_mode}"
+                    );
+                    assert!(
+                        !prepared.contains(OUTSIDE_WORKSPACE_MARKER),
+                        "{label} seam={seam_mode}: {prepared}"
+                    );
+                }
+                if has_private {
+                    assert!(
+                        !prepared.contains(".commandagent"),
+                        "{label} seam={seam_mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_line_and_unmatched_streams_keep_the_old_pipeline_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical = root.path().canonicalize().unwrap();
+        let root_display = canonical.to_string_lossy().to_string();
+        let run = |label: &str, values: &[String], text: &str| -> String {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            for (index, value) in values.iter().enumerate() {
+                catalog
+                    .register_credential(&format!("SYNTHETIC_{index}"), value)
+                    .unwrap();
+            }
+            let context = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+            let mut raw = text.as_bytes().to_vec();
+            let expected = prepare_stream_old_pipeline(&raw, root.path(), Some(&context));
+            let (actual, _) = prepare_stream(&mut raw, None, root.path(), Some(&context), &[]);
+            assert_eq!(actual, expected, "{label}");
+            actual
+        };
+
+        let unmatched = run(
+            "no registered value",
+            &["UNUSED_SECRET_1472".to_string()],
+            "line /outside/dir\nplain\n",
+        );
+        assert!(unmatched.contains(OUTSIDE_WORKSPACE_MARKER));
+        assert!(!unmatched.contains("<redacted>"));
+
+        let path_part = run(
+            "path part",
+            &["workspace/sub".to_string()],
+            "cat workspace/sub/file.txt\n",
+        );
+        assert!(path_part.contains("<redacted>/file.txt"), "{path_part}");
+
+        let outside = "/outside/dir";
+        let outside_path = run(
+            "outside path",
+            &[outside.to_string()],
+            &format!("line {outside} tail\n"),
+        );
+        assert!(
+            outside_path.contains(OUTSIDE_WORKSPACE_MARKER),
+            "{outside_path}"
+        );
+        assert!(outside_path.contains("<redacted>"), "{outside_path}");
+
+        let workspace_root = run(
+            "workspace root",
+            std::slice::from_ref(&root_display),
+            &format!("root {root_display} and {root_display}/file.txt\n"),
+        );
+        assert!(
+            !workspace_root.contains(OUTSIDE_WORKSPACE_MARKER),
+            "{workspace_root}"
+        );
+        assert!(workspace_root.contains("<redacted>"), "{workspace_root}");
+        assert!(workspace_root.contains("/file.txt"), "{workspace_root}");
+
+        let private = run(
+            "private path",
+            &[".commandagent/private".to_string()],
+            "line .commandagent/private tail\nother line\n",
+        );
+        assert!(!private.contains(".commandagent"), "{private}");
+        assert!(private.contains("other line"), "{private}");
+    }
+
+    #[test]
+    fn carriage_return_only_values_are_annotated_and_fully_scrubbed() {
+        let root = tempfile::tempdir().unwrap();
+        let value = "ALPHA\rBETA_1472";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register_credential("SYNTHETIC_CR", value).unwrap();
+        let context = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+        let mut raw = format!("line {value} /outside/dir\nend\n").into_bytes();
+        let (prepared, _) = prepare_stream(&mut raw, None, root.path(), Some(&context), &[]);
+        assert!(!prepared.contains(value), "{prepared}");
+        assert!(prepared.contains("<redacted>"), "{prepared}");
+        assert!(prepared.contains(OUTSIDE_WORKSPACE_MARKER), "{prepared}");
+        assert!(prepared.contains("end"), "{prepared}");
     }
 }

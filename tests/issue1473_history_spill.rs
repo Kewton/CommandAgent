@@ -1429,3 +1429,81 @@ fn issue1473_hard_block_refusal_without_delivery_saves_nothing_and_adds_no_guida
     assert_eq!(bash_file_count(&store), before);
     assert_eq!(bash_file_count(&store), 0);
 }
+
+#[test]
+fn issue1472_dropped_stream_shrunk_to_small_is_not_saved_as_pending() {
+    let _lock = SCOPE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _reset = ScopeReset;
+    reset_scopes_for_tests();
+    let (_temp, ws, store) = workspace_store("sess-dropped-small-1472");
+    let secret = format!("SEC1472_{}", "Q".repeat(16_000 - 8));
+    assert_eq!(secret.len(), 16_000);
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("SYNTHETIC_1472_DROPPED", &secret)
+        .unwrap();
+    install_scope(catalog, Some(&ws), None);
+    let mut stdout = String::new();
+    for index in 0..600 {
+        stdout.push_str(&format!("out-{index:05} {secret}\n"));
+    }
+    assert!(stdout.len() > 8 * 1024 * 1024);
+    write_fixture(&ws, "out.txt", &stdout);
+    let (stderr, _) = make_lines(5_000, "small-err");
+    write_fixture(&ws, "err.txt", &stderr);
+
+    let outcome = run_bash_cmd(
+        "cat out.txt; cat err.txt >&2",
+        &ws,
+        &store,
+        Duration::from_secs(60),
+    );
+    assert_eq!(outcome.kind, BashOutcomeKind::Success);
+    assert!(!outcome.stdout.contains(&secret));
+    assert!(
+        outcome.stdout.len() > 4_000 && outcome.stdout.len() <= 24_000,
+        "{} bytes",
+        outcome.stdout.len()
+    );
+    let message = history_message(&outcome, &store, "call-dropped-small-1472");
+    assert!(message.len() <= 4_000, "{} bytes", message.len());
+
+    assert_eq!(
+        bash_file_count(&store),
+        1,
+        "only the other normal small stream must be saved"
+    );
+    let dropped_guidance = message
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout output not saved: "))
+        .unwrap_or_else(|| panic!("missing dropped stream guidance in {message}"));
+    assert!(!dropped_guidance.contains("full"), "{dropped_guidance}");
+    assert!(!dropped_guidance.contains("lines "), "{dropped_guidance}");
+    assert!(!dropped_guidance.contains("; bytes "), "{dropped_guidance}");
+    assert!(
+        !dropped_guidance.contains("original lines"),
+        "{dropped_guidance}"
+    );
+    assert!(!dropped_guidance.contains("sed -n"), "{dropped_guidance}");
+    assert!(!message.contains("full stdout"), "{message}");
+    assert!(!message.contains("-stdout.log"), "{message}");
+
+    let stderr_guidance = saved_guidance(&message, "stderr")
+        .unwrap_or_else(|| panic!("missing normal stderr guidance in {message}"));
+    assert!(
+        stderr_guidance.contains("full stderr saved to "),
+        "{stderr_guidance}"
+    );
+    let saved = saved_path_from_guidance(stderr_guidance);
+    assert!(
+        saved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with("-stderr.log")),
+        "{}",
+        saved.display()
+    );
+    assert_eq!(fs::read_to_string(&saved).unwrap(), outcome.stderr);
+}
