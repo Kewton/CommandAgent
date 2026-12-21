@@ -1,0 +1,89 @@
+{
+  "case": "issue1416-bash-output-spill",
+  "synthetic": true,
+  "event_shapes": [
+    {
+      "event": "bash_output_spilled",
+      "fields": [
+        "stream",
+        "bytes",
+        "lines",
+        "file_truncated",
+        "session_total_bytes",
+        "spill_index"
+      ],
+      "no_path_field": true
+    },
+    {
+      "event": "bash_output_spill_skipped",
+      "fields": ["reason"],
+      "reasons": [
+        "unsafe_dir",
+        "spill_limit",
+        "io_error",
+        "unsupported_platform",
+        "cleanup_unsafe"
+      ]
+    },
+    {
+      "event": "bash_output_spill_reinspect",
+      "fields": ["reinspect_count", "returned_bytes"]
+    },
+    {
+      "event": "kev_blob_reinspect",
+      "fields": ["reinspect_count"]
+    }
+  ],
+  "confinement_boundaries": [
+    {
+      "id": "own-session-bash-allowed",
+      "command": "cat <session>/bash/001-stdout.log",
+      "expect": "allow"
+    },
+    {
+      "id": "own-session-kev-allowed",
+      "command": "cat <session>/kev/blob_01.log",
+      "expect": "allow"
+    },
+    {
+      "id": "other-session-rejected",
+      "command": "cat <other-session>/bash/001-stdout.log",
+      "expect": "reject"
+    },
+    {
+      "id": "sibling-name-rejected",
+      "command": "cat <session>/bash-sibling/secret.txt",
+      "expect": "reject"
+    },
+    {
+      "id": "parent-component-rejected",
+      "command": "cat <session>/bash/../bash/001-stdout.log",
+      "expect": "reject"
+    },
+    {
+      "id": "leaf-symlink-rejected",
+      "command": "cat <session>/bash/link.log",
+      "expect": "reject"
+    },
+    {
+      "id": "relative-candidate-rejected",
+      "command": "cat spill-link",
+      "expect": "reject"
+    },
+    {
+      "id": "write-rejected",
+      "command": "printf x > <session>/bash/write.log",
+      "expect": "reject"
+    },
+    {
+      "id": "path-entry-rejected",
+      "command": "PATH=<session>/bash ls",
+      "expect": "reject"
+    },
+    {
+      "id": "glob-rejected",
+      "command": "cat <session>/bash/*.log",
+      "expect": "reject"
+    }
+  ]
+}

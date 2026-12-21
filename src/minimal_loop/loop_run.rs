@@ -348,6 +348,7 @@ fn runtime_bash_policy_decision(
     tool_name: &str,
     arguments: &Value,
     root: &Path,
+    spill: &crate::tools::output_spill::SpillStore,
 ) -> Option<RuntimeBashPolicyDecision> {
     if tool_name != "Bash" {
         return None;
@@ -355,10 +356,11 @@ fn runtime_bash_policy_decision(
     let recovered = recover_tool_arguments(tool_name, arguments.clone());
     let command = recovered.arguments.get("command").and_then(Value::as_str)?;
     let step_kind = options.step_kind.unwrap_or(RunSessionStepKind::Unknown);
-    Some(runtime_bash_workspace_policy::apply(
+    Some(runtime_bash_workspace_policy::apply_with_allowed_read_dirs(
         RuntimeBashPolicyDecision::for_step(step_kind, command, root),
         command,
         root,
+        &spill.allowed_read_dirs(),
     ))
 }
 
@@ -494,8 +496,11 @@ fn run_session_planned(
     // scope during config resolution; direct minimal-loop callers get it here.
     // A source refusal is propagated so the run refuses honestly.
     crate::config::install_run_secret_scope(config)?;
+    let keep_spill = std::env::var("COMMANDAGENT_KEEP_SPILL").is_ok_and(|v| v == "1");
+    let spill = crate::tools::output_spill::SpillStore::open(&session.id, keep_spill, config);
     let (registry, _schema_tools, admission) =
         profile_tool_runtime::session_registry(config, &*client, &options)?;
+    registry.set_spill_handle(spill.handle());
     let mut native_tools_enabled = super::tool_protocol::native_tools_enabled(
         config.tool_protocol,
         client.supports_native_tools(&config.model),
@@ -585,6 +590,7 @@ fn run_session_planned(
     let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
     let mut kev_gate =
         super::kev_client::KevGate::from_env(&session.id, user_prompt, &config.workspace_root);
+    kev_gate.set_spill_handle(spill.handle());
     let mut stagnation_advisory = stagnation_advisory::StagnationAdvisory::default();
     let stagnation_advisory_enabled = stagnation_advisory::enabled_from_env(kev_gate.is_enabled());
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
@@ -1622,6 +1628,7 @@ fn run_session_planned(
                     &call.name,
                     &call.arguments,
                     &config.workspace_root,
+                    &spill,
                 ),
             ) {
                 runtime_bash_policy_telemetry::emit_policy(
