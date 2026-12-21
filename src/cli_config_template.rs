@@ -160,6 +160,8 @@ fn first_writable(models: &[detect::ProbedModel]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use clap::Parser;
@@ -441,5 +443,61 @@ mod tests {
         assert!(error.contains("refusing to overwrite"), "{error}");
         assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_to_string(&path).unwrap(), "existing = true\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_config_has_0600_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let cli = parse_cli(directory.path());
+
+        let path = create_with_detection(&cli, Detection::empty()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_is_refused_before_probing() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.toml");
+        fs::write(&target, "target = true\n").unwrap();
+        let path = directory.path().join(".commandagent/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&target, &path).unwrap();
+        let cli = parse_cli(directory.path());
+        let probe_calls = AtomicUsize::new(0);
+        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            Detection::empty()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target = true\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_symlink_config_is_refused_before_probing() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("missing-target.toml");
+        let path = directory.path().join(".commandagent/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&target, &path).unwrap();
+        let cli = parse_cli(directory.path());
+        let probe_calls = AtomicUsize::new(0);
+        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            Detection::empty()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert!(!target.exists());
     }
 }
