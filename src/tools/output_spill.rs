@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use super::spill_history::SpillDelivery;
+
 #[cfg(unix)]
 use unix_impl::ActiveDirs;
 
@@ -162,6 +164,7 @@ impl std::fmt::Debug for SpillStore {
 struct SpillInner {
     state: std::sync::Mutex<StoreState>,
     limits: std::sync::Mutex<Limits>,
+    history_delivery: std::sync::Mutex<Option<SpillDelivery>>,
     session_id: String,
     keep_spill: bool,
     eval_events_path: Option<PathBuf>,
@@ -238,6 +241,7 @@ impl SpillStore {
             inner: Arc::new(SpillInner {
                 state: std::sync::Mutex::new(state),
                 limits: std::sync::Mutex::new(Limits::default()),
+                history_delivery: std::sync::Mutex::new(None),
                 session_id: session_id.to_string(),
                 keep_spill,
                 eval_events_path,
@@ -269,6 +273,18 @@ impl SpillStore {
         SpillHandle {
             store: self.clone(),
         }
+    }
+
+    pub fn clear_history_delivery(&self) {
+        *lock(&self.inner.history_delivery) = None;
+    }
+
+    pub(crate) fn set_history_delivery(&self, delivery: SpillDelivery) {
+        *lock(&self.inner.history_delivery) = Some(delivery);
+    }
+
+    pub(crate) fn take_history_delivery(&self) -> Option<SpillDelivery> {
+        lock(&self.inner.history_delivery).take()
     }
 
     /// The canonical session spill directories passed to Bash confinement.

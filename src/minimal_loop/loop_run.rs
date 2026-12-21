@@ -25,6 +25,7 @@ use crate::tools::path_guard::{normalize_workspace_path, resolve_existing};
 use crate::tools::registry::{
     ToolContext, missing_arg_name, recoverable_tool_error, tool_error_kind,
 };
+use crate::tools::spill_history;
 use crate::tui::status::UiStatus;
 use crate::tui::{InteractionUi, NOOP_UI};
 
@@ -2065,6 +2066,7 @@ fn run_session_planned(
                             bail!("command_timeout_loop: {sink}");
                         }
                         if repeats == COMMAND_TIMEOUT_STRATEGY_FEEDBACK_AT {
+                            spill.clear_history_delivery();
                             continue_with_timeout_feedback(
                                 session,
                                 call,
@@ -2204,7 +2206,7 @@ fn run_session_planned(
                 Some(refusal) => {
                     ConversationMessage::tool_refusal(call.name, Some(call.id), result, refusal)
                 }
-                None => ConversationMessage::tool_result(call.name, Some(call.id), result),
+                None => spill_history::tool_message(&spill, &call.name, Some(call.id), result),
             };
             session.messages.push(message);
             if let Some(feedback) = write_required_off_target_warning {

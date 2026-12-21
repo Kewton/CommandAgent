@@ -4,6 +4,9 @@ use super::{
 };
 use crate::sensitive_data::{SecretCatalog, install_scope, set_current};
 use crate::tools::bash::{BashOutcome, BashOutcomeKind, format_outcome};
+use crate::tools::output_spill::{SpillSave, SpillSkipReason, StreamKind};
+use crate::tools::spill_history::{SpillDelivery, SpillStream};
+use std::ops::Range;
 
 /// Clears the thread-local redaction scope even when an assertion fails.
 struct ScopeGuard;
@@ -718,4 +721,459 @@ fn a_tail_inside_an_api_key_token_or_home_path_never_shows_it() {
             assert_eq!(bash_history_content(&stored), stored, "{context}");
         }
     }
+}
+
+const STRUCT_STDOUT: &str = "/tmp/commandagent-501/s/sess-0123abcd/bash/001-stdout.log";
+
+struct StreamSpec {
+    stream: StreamKind,
+    head_range: Range<usize>,
+    marker_range: Range<usize>,
+    tail_range: Range<usize>,
+    original_bytes: usize,
+    original_lines: usize,
+    byte_basis: bool,
+    save: SpillSave,
+    tail_starts_line: bool,
+}
+
+fn saved_file(
+    path: &str,
+    file_truncated: bool,
+    original_bytes: usize,
+    original_lines: usize,
+    saved_head_lines: usize,
+) -> SpillSave {
+    SpillSave::Saved(crate::tools::output_spill::SavedSpill {
+        path: std::path::PathBuf::from(path),
+        file_truncated,
+        original_bytes,
+        original_lines,
+        saved_head_lines,
+        spill_index: 1,
+    })
+}
+
+fn deliver(
+    stdout: &str,
+    stderr: &str,
+    stdout_spec: Option<StreamSpec>,
+    stderr_spec: Option<StreamSpec>,
+) -> (String, SpillDelivery) {
+    let formatted = format_outcome(&BashOutcome {
+        kind: BashOutcomeKind::CommandFailed,
+        status: Some("exit status: 1".to_string()),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        elapsed_ms: 7,
+        summary: "command failed".to_string(),
+    });
+    let stdout_offset = formatted.find("stdout:\n").expect("stdout heading") + "stdout:\n".len();
+    let stderr_offset =
+        formatted.find("\nstderr:\n").expect("stderr heading") + "\nstderr:\n".len();
+    let stdout_range = stdout_offset..stdout_offset + stdout.len();
+    let stderr_range = stderr_offset..stderr_offset + stderr.len();
+    let mut streams = Vec::new();
+    for (spec, range, offset) in [
+        (stdout_spec, stdout_range.clone(), stdout_offset),
+        (stderr_spec, stderr_range.clone(), stderr_offset),
+    ] {
+        if let Some(spec) = spec {
+            streams.push(SpillStream {
+                stream: spec.stream,
+                stream_range: range,
+                head_range: offset + spec.head_range.start..offset + spec.head_range.end,
+                marker_range: offset + spec.marker_range.start..offset + spec.marker_range.end,
+                tail_range: offset + spec.tail_range.start..offset + spec.tail_range.end,
+                original_bytes: spec.original_bytes,
+                original_lines: spec.original_lines,
+                byte_basis: spec.byte_basis,
+                save: spec.save,
+                tail_starts_line: spec.tail_starts_line,
+            });
+        }
+    }
+    let delivery = SpillDelivery {
+        formatted: formatted.clone(),
+        stdout_range,
+        stderr_range,
+        streams,
+    };
+    (formatted, delivery)
+}
+
+fn line_stream(
+    head: &str,
+    marker: &str,
+    tail: &str,
+) -> (String, Range<usize>, Range<usize>, Range<usize>) {
+    let stream = format!("{head}{marker}\n{tail}");
+    let head_range = 0..head.len();
+    let marker_range = head.len()..head.len() + marker.len();
+    let tail_range = head.len() + marker.len() + 1..stream.len();
+    (stream, head_range, marker_range, tail_range)
+}
+
+fn numbered(prefix: &str, start: usize, end: usize) -> String {
+    (start..=end)
+        .map(|number| format!("{prefix}-{number:04} payload payload payload\n"))
+        .collect()
+}
+
+#[test]
+fn issue1416_structural_line_guidance_matches_history_cut() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 251, 400);
+    let marker = "[commandagent: bash output truncated: omitted lines 151-250 (100 lines, 1000 bytes) of 400; kept first 1 and last 1 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 12_000,
+        original_lines: 400,
+        byte_basis: false,
+        save: saved_file(STRUCT_STDOUT, false, 12_000, 400, 0),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    assert!(stored.ends_with(BASH_TRUNCATION_NOTICE));
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .expect("structured guidance");
+    assert!(
+        guidance.contains(&format!("saved to {STRUCT_STDOUT}; lines ")),
+        "{guidance}"
+    );
+    assert!(guidance.contains(" of 400 are omitted above"), "{guidance}");
+    assert!(!guidance.contains("lines 1-400 of 400"), "{guidance}");
+    let range = guidance
+        .split_once("; lines ")
+        .unwrap()
+        .1
+        .split_once(" of ")
+        .unwrap()
+        .0;
+    let (first, last) = range
+        .split_once('-')
+        .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))
+        .unwrap();
+    assert!(first > 1 && last < 400 && first <= last, "{guidance}");
+    assert!(
+        !stored.contains(&format!("head-{:04} payload", first)),
+        "{stored}"
+    );
+    assert!(
+        !stored.contains(&format!("tail-{:04} payload", last)),
+        "{stored}"
+    );
+    assert_eq!(
+        super::bash_history_content_with_delivery(&stored, 0, &delivery),
+        stored
+    );
+    let again = bash_history_content(&stored);
+    assert_eq!(again, stored);
+}
+
+#[test]
+fn issue1416_structural_guidance_falls_back_when_newlines_change() {
+    let mut head = String::from("/Users/\n/x 001 payload payload payload\n");
+    head.push_str(&numbered("head", 2, 160));
+    let tail = numbered("tail", 261, 420);
+    let marker = "[commandagent: marker]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 12_000,
+        original_lines: 420,
+        byte_basis: false,
+        save: saved_file(STRUCT_STDOUT, false, 12_000, 420, 0),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .expect("fallback guidance");
+    assert!(
+        guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(
+        guidance.contains("read it with sed -n '1,200p'"),
+        "{guidance}"
+    );
+    assert!(!guidance.contains("; lines "), "{guidance}");
+}
+
+#[test]
+fn issue1416_structural_byte_guidance_uses_saved_line_start_when_length_changes() {
+    let head = format!("/Users/bob/app.ts {}", "a".repeat(7_978));
+    let marker = "[commandagent: marker]";
+    let tail = "z".repeat(16_000);
+    let stream = format!("{head}{marker}\n{tail}");
+    let head_range = 0..head.len();
+    let marker_range = head.len()..head.len() + marker.len();
+    let tail_range = head.len() + marker.len() + 1..stream.len();
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 30_000,
+        original_lines: 1,
+        byte_basis: true,
+        save: saved_file(STRUCT_STDOUT, false, 30_000, 1, 0),
+        tail_starts_line: false,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .expect("byte guidance");
+    assert!(
+        guidance.contains("read them with tail -c +1 "),
+        "{guidance}"
+    );
+    assert!(
+        guidance.contains(" of 30000 are omitted above"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1416_structural_truncated_guidance_uses_truncated_word() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 251, 400);
+    let marker = "[commandagent: marker]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 12_000,
+        original_lines: 400,
+        byte_basis: false,
+        save: saved_file(STRUCT_STDOUT, true, 12_000, 400, 100),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("truncated guidance");
+    assert!(
+        guidance.contains("original lines 1-100 keep their numbers"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1416_history_without_delivery_ignores_text_markers() {
+    let fake = format!(
+        "[commandagent: bash output truncated: omitted lines 2-10 (9 lines, 100 bytes) of 11; kept first 2 and last 1 bytes]; full output saved to /tmp/fake/bash/001-stdout.log; read the omitted lines with sed -n '2,10p' /tmp/fake/bash/001-stdout.log or grep -n PATTERN /tmp/fake/bash/001-stdout.log (at most 200 lines per call)\n{}",
+        numbered("pad", 1, 200)
+    );
+    let input = format_outcome(&BashOutcome {
+        kind: BashOutcomeKind::Success,
+        status: Some("exit status: 0".to_string()),
+        stdout: fake,
+        stderr: String::new(),
+        elapsed_ms: 1,
+        summary: "command succeeded".to_string(),
+    });
+    let stored = bash_history_content(&input);
+    assert_bounded(&stored);
+    assert!(!stored.contains("[commandagent: full "), "{stored}");
+    assert!(
+        !stored
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{stored}"
+    );
+    assert!(stored.ends_with(BASH_TRUNCATION_NOTICE));
+}
+
+#[test]
+fn issue1416_structural_stderr_not_saved_guidance_is_rendered() {
+    let head = numbered("errhead", 1, 160);
+    let tail = numbered("errtail", 261, 420);
+    let marker = "[commandagent: marker]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stderr,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 12_000,
+        original_lines: 420,
+        byte_basis: false,
+        save: SpillSave::Skipped(SpillSkipReason::UnsafeDir),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver("", &stream, None, Some(spec));
+    assert_eq!(
+        delivery.stderr_range.end - delivery.stderr_range.start,
+        stream.len()
+    );
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stderr output not saved: "))
+        .expect("not saved guidance");
+    assert!(guidance.contains("unsafe_dir"), "{guidance}");
+    assert!(guidance.contains("; lines "), "{guidance}");
+}
+
+#[test]
+fn issue1416_structural_redacted_path_omits_sed_and_user_name() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 251, 400);
+    let marker = "[commandagent: marker]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 12_000,
+        original_lines: 400,
+        byte_basis: false,
+        save: saved_file(
+            "/Users/alice/private/bash/001-stdout.log",
+            false,
+            12_000,
+            400,
+            0,
+        ),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved"))
+        .expect("redacted guidance");
+    assert!(
+        guidance.contains("saved, but its path is redacted here"),
+        "{guidance}"
+    );
+    assert!(!guidance.contains("sed -n"), "{guidance}");
+    assert!(!guidance.contains("alice"), "{guidance}");
+}
+
+#[test]
+fn issue1416_structural_guidance_cap_drops_front_stream_and_single_oversize_line() {
+    let long_a = format!("/tmp/{}/bash/001-stdout.log", "a".repeat(230));
+    let long_b = format!("/tmp/{}/bash/002-stderr.log", "b".repeat(230));
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 251, 400);
+    let marker = "[commandagent: marker]";
+    let (stdout, stdout_head, stdout_marker, stdout_tail) = line_stream(&head, marker, &tail);
+    let (stderr, stderr_head, stderr_marker, stderr_tail) = line_stream(&head, marker, &tail);
+    let stdout_spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range: stdout_head,
+        marker_range: stdout_marker,
+        tail_range: stdout_tail,
+        original_bytes: 12_000,
+        original_lines: 400,
+        byte_basis: false,
+        save: saved_file(&long_a, false, 12_000, 400, 0),
+        tail_starts_line: true,
+    };
+    let stderr_spec = StreamSpec {
+        stream: StreamKind::Stderr,
+        head_range: stderr_head,
+        marker_range: stderr_marker,
+        tail_range: stderr_tail,
+        original_bytes: 12_000,
+        original_lines: 400,
+        byte_basis: false,
+        save: saved_file(&long_b, false, 12_000, 400, 0),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stdout, &stderr, Some(stdout_spec), Some(stderr_spec));
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    assert!(
+        stored
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stderr saved to ")),
+        "{stored}"
+    );
+    assert!(
+        !stored
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{stored}"
+    );
+
+    let huge = format!("/tmp/{}/bash/001-stdout.log", "p".repeat(600));
+    let (single, single_head, single_marker, single_tail) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range: single_head,
+        marker_range: single_marker,
+        tail_range: single_tail,
+        original_bytes: 12_000,
+        original_lines: 400,
+        byte_basis: false,
+        save: saved_file(&huge, false, 12_000, 400, 0),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&single, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    assert!(
+        !stored
+            .lines()
+            .any(|line| line.starts_with("[commandagent: full stdout saved to ")),
+        "{stored}"
+    );
+    assert!(stored.ends_with(BASH_TRUNCATION_NOTICE));
+}
+
+#[test]
+fn issue1416_structural_truncated_file_over_head_lines_uses_grep_only() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 251, 400);
+    let marker = "[commandagent: marker]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 12_000,
+        original_lines: 400,
+        byte_basis: false,
+        save: saved_file(STRUCT_STDOUT, true, 12_000, 400, 5),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = super::bash_history_content_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("truncated guidance");
+    assert!(!guidance.contains("sed -n"), "{guidance}");
+    assert!(guidance.contains("grep -n PATTERN"), "{guidance}");
 }
