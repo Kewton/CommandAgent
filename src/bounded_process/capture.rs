@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicUsize;
 use super::{BoundedProcessOutcomeKind, BoundedProcessOutput};
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const POLL_TIMEOUT_MS: i32 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +57,20 @@ impl StreamBuffer {
             remaining = &remaining[take..];
         }
         if self.tail_limit > 0 && !remaining.is_empty() {
-            self.tail.extend(remaining);
-            let overflow = self.tail.len().saturating_sub(self.tail_limit);
-            if overflow > 0 {
-                self.tail.drain(..overflow);
+            if remaining.len() >= self.tail_limit {
+                self.tail.clear();
+                self.tail
+                    .extend(&remaining[remaining.len() - self.tail_limit..]);
+            } else {
+                let overflow = self
+                    .tail
+                    .len()
+                    .saturating_add(remaining.len())
+                    .saturating_sub(self.tail_limit);
+                if overflow > 0 {
+                    self.tail.drain(..overflow);
+                }
+                self.tail.extend(remaining);
             }
         }
     }
@@ -229,12 +240,16 @@ impl Capture {
         !state.all_finished()
     }
 
-    pub(crate) fn wait_for_progress(&self, timeout: Duration) {
+    pub(crate) fn progress(&self) -> u64 {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.progress
+    }
+
+    pub(crate) fn wait_for_progress(&self, expected_progress: u64, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let start = state.progress;
         loop {
-            if state.progress != start {
+            if state.progress != expected_progress {
                 return;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -247,7 +262,7 @@ impl Capture {
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             state = guard;
-            if state.progress != start || wait.timed_out() {
+            if state.progress != expected_progress || wait.timed_out() {
                 return;
             }
         }
@@ -524,5 +539,85 @@ pub(crate) mod fault_injection {
 
     pub(super) fn current_live_counter() -> Option<Arc<AtomicUsize>> {
         LIVE_COUNTER.with(|value| value.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_old(buffer: &mut StreamBuffer, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        buffer.total += bytes.len() as u64;
+        let mut remaining = bytes;
+        let head_room = buffer.head_limit.saturating_sub(buffer.head.len());
+        if head_room > 0 {
+            let take = head_room.min(remaining.len());
+            buffer.head.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+        }
+        if buffer.tail_limit > 0 && !remaining.is_empty() {
+            buffer.tail.extend(remaining);
+            let overflow = buffer.tail.len().saturating_sub(buffer.tail_limit);
+            if overflow > 0 {
+                buffer.tail.drain(..overflow);
+            }
+        }
+    }
+
+    fn byte_source(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    #[test]
+    fn push_matches_previous_bytes_for_zero_one_and_odd_limits() {
+        for limit in [0usize, 1, 2, 3, 7, 16, 17, 33] {
+            for chunk in [1usize, 2, 3, 5, 11, 17, 64, 257] {
+                let source = byte_source(400);
+                let mut new = StreamBuffer::new(limit);
+                let mut old = StreamBuffer::new(limit);
+                for piece in source.chunks(chunk) {
+                    new.push(piece);
+                    push_old(&mut old, piece);
+                }
+                assert_eq!(new.head, old.head, "limit {limit} chunk {chunk}");
+                assert_eq!(new.tail, old.tail, "limit {limit} chunk {chunk}");
+                assert_eq!(new.total, old.total, "limit {limit} chunk {chunk}");
+                assert_eq!(new.finish(), old.finish(), "limit {limit} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn push_keeps_tail_capacity_after_the_tail_is_full() {
+        for limit in [0usize, 1, 7, 17, 100] {
+            let mut buffer = StreamBuffer::new(limit);
+            if buffer.tail_limit == 0 {
+                buffer.push(&[1, 2, 3]);
+                assert!(buffer.tail.is_empty());
+                assert_eq!(buffer.tail.capacity(), 0);
+                continue;
+            }
+            buffer.push(&vec![1u8; limit]);
+            assert_eq!(buffer.tail.len(), buffer.tail_limit);
+            let capacity = buffer.tail.capacity();
+            for index in 0..200 {
+                buffer.push(&[(index % 251) as u8]);
+                assert_eq!(
+                    buffer.tail.capacity(),
+                    capacity,
+                    "limit {limit} grew tail capacity on push {index}"
+                );
+            }
+            buffer.push(&vec![9u8; buffer.tail_limit * 3 + 5]);
+            assert_eq!(buffer.tail.len(), buffer.tail_limit);
+            assert_eq!(
+                buffer.tail.capacity(),
+                capacity,
+                "limit {limit} grew tail capacity on a large chunk"
+            );
+        }
     }
 }

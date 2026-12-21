@@ -466,7 +466,9 @@ where
     if let Err(error) = capture.start(&mut child) {
         return finish_abnormal(&mut child, &mut capture, &mut reaped, error);
     }
+    let timeout_force_cancelled = || false;
     loop {
+        let progress = capture.progress();
         if let Some(error) = capture.read_error() {
             return finish_abnormal(&mut child, &mut capture, &mut reaped, error);
         }
@@ -522,12 +524,12 @@ where
                     drain_timeout: options.eof_drain_timeout,
                     started,
                 },
-                &is_force_cancelled,
+                &timeout_force_cancelled,
                 grace_clock,
             );
         }
         if capture.has_active_reader() {
-            capture.wait_for_progress(DEFAULT_POLL_INTERVAL);
+            capture.wait_for_progress(progress, DEFAULT_POLL_INTERVAL);
         } else {
             thread::sleep(DEFAULT_POLL_INTERVAL);
         }
@@ -1838,14 +1840,21 @@ mod tests {
         fault_injection::reset();
         let counter = Arc::new(AtomicUsize::new(0));
         fault_injection::set_live_counter(Arc::clone(&counter));
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg("python3 -c 'import os,time; os.setsid(); time.sleep(1.2)' & exit 0")
+            .arg(format!(
+                "python3 -c 'import os,time,sys; os.setsid(); open(sys.argv[1], \"a\").close(); time.sleep(1.2)' {ready_path} & exit 0"
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = spawn_child(&mut command).unwrap();
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "setsid grandchild ready signal");
+        wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
         let output = wait_with_timeout_and_options(
             child,
             Duration::from_millis(200),
@@ -1867,14 +1876,22 @@ mod tests {
         fault_injection::reset();
         let counter = Arc::new(AtomicUsize::new(0));
         fault_injection::set_live_counter(Arc::clone(&counter));
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!(
+            "sh -c \"trap '' TERM; touch {ready_path}; exec sleep 3\" & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+        );
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg("sh -c 'trap \"\" TERM; exec sleep 3' & exit 0")
+            .arg(script)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = spawn_child(&mut command).unwrap();
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring grandchild ready signal");
+        wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
         let output = wait_with_timeout_and_options(
             child,
             Duration::from_millis(200),
@@ -1890,5 +1907,87 @@ mod tests {
             "the killed-grandchild path left a reader thread"
         );
         fault_injection::reset();
+    }
+
+    struct RecordingGraceClock(std::cell::Cell<Duration>);
+
+    impl GraceClock for RecordingGraceClock {
+        type Mark = Duration;
+
+        fn mark(&self) -> Self::Mark {
+            self.0.get()
+        }
+
+        fn elapsed(&self, mark: Self::Mark) -> Duration {
+            self.0.get().saturating_sub(mark)
+        }
+
+        fn wait(&self, duration: Duration) {
+            self.0.set(self.0.get() + duration);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_stop_ignores_force_cancel_and_honors_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!("trap '' TERM; touch {ready_path}; {}", hanging_fake::spin());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring child ready signal");
+        let clock = RecordingGraceClock(std::cell::Cell::new(Duration::ZERO));
+
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::ZERO,
+            || false,
+            || true,
+            Duration::from_millis(100),
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+        assert_eq!(clock.0.get(), Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_cancel_stop_still_honors_force_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!("trap '' TERM; touch {ready_path}; {}", hanging_fake::spin());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring child ready signal");
+        let clock = RecordingGraceClock(std::cell::Cell::new(Duration::ZERO));
+
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::from_secs(30),
+            || true,
+            || true,
+            Duration::from_millis(100),
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+        assert_eq!(clock.0.get(), Duration::ZERO);
     }
 }

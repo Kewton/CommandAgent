@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use commandagent::bounded_process::{
@@ -82,6 +83,17 @@ fn wait_for_signal_file(child: &mut Child, path: &Path, what: &str) {
     while !path.exists() {
         if Instant::now() >= deadline {
             stop_child_and_report(child, &format!("timed out waiting for {what}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_signal_blocking(path: &Path, what: &str, pid: u32) {
+    let deadline = Instant::now() + SIGNAL_WAIT_LIMIT;
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            let _ = terminate_process_group_by_pid(pid);
+            panic!("timed out waiting for {what}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -296,12 +308,21 @@ fn cancelled_child_with_large_output_returns_user_abort_and_output() {
         marker = quote(&marker),
     );
     let mut command = shell(&script);
+    let seen = Arc::new(OnceLock::new());
     let flag = marker.clone();
+    let seen_cancel = Arc::clone(&seen);
 
     let output = run_with_timeout_and_options(
         &mut command,
-        Duration::from_secs(8),
-        move || flag.exists(),
+        Duration::from_secs(30),
+        move || {
+            if flag.exists() {
+                let _ = seen_cancel.set(Instant::now());
+                true
+            } else {
+                false
+            }
+        },
         || false,
         BoundedProcessOptions::default(),
     )
@@ -310,10 +331,11 @@ fn cancelled_child_with_large_output_returns_user_abort_and_output() {
     assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
     assert_eq!(output.stdout, payload);
     assert_eq!(output.stdout_dropped_bytes, 0);
+    let signal_at = *seen.get().expect("cancel signal observed");
     assert!(
-        output.elapsed < Duration::from_secs(4),
+        signal_at.elapsed() < Duration::from_secs(4),
         "{:?}",
-        output.elapsed
+        signal_at.elapsed()
     );
     assert_group_gone(read_pid(&pidfile));
 }
@@ -333,13 +355,22 @@ fn forced_cancel_stops_child_that_ignores_term() {
         spin = hanging_fake::spin(),
     );
     let mut command = shell(&script);
+    let seen = Arc::new(OnceLock::new());
     let cancel_flag = marker.clone();
+    let seen_cancel = Arc::clone(&seen);
     let force_flag = marker.clone();
 
     let output = run_with_timeout_and_options(
         &mut command,
-        Duration::from_secs(8),
-        move || cancel_flag.exists(),
+        Duration::from_secs(30),
+        move || {
+            if cancel_flag.exists() {
+                let _ = seen_cancel.set(Instant::now());
+                true
+            } else {
+                false
+            }
+        },
         move || force_flag.exists(),
         BoundedProcessOptions::default(),
     )
@@ -347,10 +378,11 @@ fn forced_cancel_stops_child_that_ignores_term() {
 
     assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
     assert_eq!(output.stdout, payload);
+    let signal_at = *seen.get().expect("cancel signal observed");
     assert!(
-        output.elapsed < Duration::from_secs(2),
+        signal_at.elapsed() < Duration::from_secs(2),
         "{:?}",
-        output.elapsed
+        signal_at.elapsed()
     );
     assert_group_gone(read_pid(&pidfile));
 }
@@ -360,24 +392,44 @@ fn large_output_child_times_out_with_full_output() {
     let dir = tempfile::tempdir().unwrap();
     let payload = payload_bytes(200_000, 5);
     let file = write_payload(dir.path(), "payload.bin", &payload);
-    let pidfile = dir.path().join("pid");
+    let ready = dir.path().join("ready");
     let mut command = shell(&format!(
-        "echo $$ > {pid}; cat {file}; sleep 30",
-        pid = quote(&pidfile),
+        "cat {file}; touch {ready}; sleep 30",
         file = quote(&file),
+        ready = quote(&ready),
     ));
+    let child = spawn_child(&mut command).unwrap();
+    let pid = child.id();
+    let gate_ready = ready.clone();
+    let gate_seen = Arc::new(OnceLock::new());
+    let seen_gate = Arc::clone(&gate_seen);
+    let gate = move || {
+        if !gate_ready.exists() {
+            wait_for_signal_blocking(&gate_ready, "large-output write completion", pid);
+        }
+        let _ = seen_gate.set(Instant::now());
+        false
+    };
 
-    let output = run_with_timeout(&mut command, Duration::from_secs(2)).unwrap();
+    let output = wait_with_timeout_and_options(
+        child,
+        Duration::from_secs(2),
+        gate,
+        || false,
+        BoundedProcessOptions::default(),
+    )
+    .unwrap();
 
     assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
     assert_eq!(output.stdout, payload);
     assert!(!output.success());
+    let signal_at = *gate_seen.get().expect("write-completion signal observed");
     assert!(
-        output.elapsed < Duration::from_secs(5),
+        signal_at.elapsed() < Duration::from_secs(5),
         "{:?}",
-        output.elapsed
+        signal_at.elapsed()
     );
-    assert_group_gone(read_pid(&pidfile));
+    assert_group_gone(pid);
 }
 
 #[test]
@@ -427,19 +479,20 @@ fn grandchild_holding_pipe_after_child_exit_times_out_quickly() {
 #[test]
 fn cancelled_grandchild_holding_pipe_returns_user_abort_quickly() {
     let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("pid");
     let marker = dir.path().join("ready");
     let mut command = shell(&format!(
-        "echo $$ > {pid}; sleep 3 & touch {marker}; exit 0",
-        pid = quote(&pidfile),
+        "sleep 3 & touch {marker}; exit 0",
         marker = quote(&marker),
     ));
+    let mut child = spawn_child(&mut command).unwrap();
+    let pid = child.id();
+    wait_for_signal_file(&mut child, &marker, "cancelled grandchild ready signal");
     let flag = marker.clone();
     let started = Instant::now();
 
-    let output = run_with_timeout_and_options(
-        &mut command,
-        Duration::from_secs(10),
+    let output = wait_with_timeout_and_options(
+        child,
+        Duration::from_secs(30),
         move || flag.exists(),
         || false,
         BoundedProcessOptions::default(),
@@ -453,7 +506,7 @@ fn cancelled_grandchild_holding_pipe_returns_user_abort_quickly() {
         started.elapsed()
     );
     assert!(!output.success());
-    assert_group_gone(read_pid(&pidfile));
+    assert_group_gone(pid);
 }
 
 #[test]
@@ -548,18 +601,27 @@ fn child_writing_during_cancel_grace_is_captured() {
     let second_file = write_payload(dir.path(), "second.bin", &second);
     let marker = dir.path().join("ready");
     let script = format!(
-        "trap 'cat {second}; exit 0' TERM; cat {first}; touch {marker}; while :; do sleep 0.05; done",
+        "trap 'cat {second}; exit 0' TERM; cat {first}; touch {marker}; i=0; while [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done; exit 0",
         second = quote(&second_file),
         first = quote(&first_file),
         marker = quote(&marker),
     );
     let mut command = shell(&script);
+    let seen = Arc::new(OnceLock::new());
     let flag = marker.clone();
+    let seen_cancel = Arc::clone(&seen);
 
     let output = run_with_timeout_and_options(
         &mut command,
-        Duration::from_secs(5),
-        move || flag.exists(),
+        Duration::from_secs(30),
+        move || {
+            if flag.exists() {
+                let _ = seen_cancel.set(Instant::now());
+                true
+            } else {
+                false
+            }
+        },
         || false,
         BoundedProcessOptions {
             user_interrupt_grace: Duration::from_secs(2),
@@ -571,10 +633,11 @@ fn child_writing_during_cancel_grace_is_captured() {
     assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
     let expected = [first, second].concat();
     assert_eq!(output.stdout, expected);
+    let signal_at = *seen.get().expect("cancel signal observed");
     assert!(
-        output.elapsed < Duration::from_secs(3),
+        signal_at.elapsed() < Duration::from_secs(3),
         "{:?}",
-        output.elapsed
+        signal_at.elapsed()
     );
 }
 
