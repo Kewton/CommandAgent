@@ -177,8 +177,21 @@ fn run_git(root: &Path, arguments: &[&str]) -> Result<GitOutput, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let output = bounded_process::run_with_timeout(&mut command, GIT_TIMEOUT)
         .map_err(|error| format!("failed to launch git: {error}"))?;
+    git_output_from_inspection(arguments, output)
+}
+
+fn git_output_from_inspection(
+    arguments: &[&str],
+    output: bounded_process::BoundedProcessOutput,
+) -> Result<GitOutput, String> {
     if output.kind != BoundedProcessOutcomeKind::Exited {
         return Err(format!("git inspection ended with {:?}", output.kind));
+    }
+    if output.stdout_dropped_bytes > 0 {
+        return Err(format!(
+            "git {:?} output exceeded the capture limit",
+            arguments
+        ));
     }
     Ok(GitOutput {
         success: output.success(),
@@ -433,5 +446,32 @@ mod tests {
         };
         assert!(status.dirty, "a real user change must still report");
         assert_eq!(status.untracked, ["user-note.txt"]);
+    }
+
+    fn inspection_output(
+        stdout: &[u8],
+        stdout_dropped_bytes: u64,
+    ) -> bounded_process::BoundedProcessOutput {
+        let status = Command::new("sh").arg("-c").arg("exit 0").status().unwrap();
+        bounded_process::BoundedProcessOutput {
+            kind: BoundedProcessOutcomeKind::Exited,
+            status: Some(status),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            elapsed: Duration::ZERO,
+            stdout_dropped_bytes,
+            stderr_dropped_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn git_output_is_error_when_stdout_dropped_bytes() {
+        let complete = inspection_output(b"true\n", 0);
+        let output = git_output_from_inspection(&["status"], complete).unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, "true\n");
+
+        let dropped = inspection_output(b"true\n", 1);
+        assert!(git_output_from_inspection(&["status"], dropped).is_err());
     }
 }
