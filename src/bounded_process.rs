@@ -1652,18 +1652,66 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn quote_test_path(path: &std::path::Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn wait_for_signal_file(child: &mut Child, path: &std::path::Path, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !path.exists() {
+            if Instant::now() >= deadline {
+                let _ = terminate_process_group_by_pid(child.id());
+                let _ = child.wait();
+                panic!("timed out waiting for {what}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_child_exit_without_reaping(child: &mut Child, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match child_exited_without_reaping(child) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = terminate_process_group_by_pid(child.id());
+                    let _ = child.wait();
+                    panic!("waitid failed while waiting for {what}: {error}");
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = terminate_process_group_by_pid(child.id());
+                let _ = child.wait();
+                panic!("timed out waiting for {what}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn child_stays_zombie_until_after_final_signal_and_is_reaped_last() {
         event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!(
+            "sh -c \"trap '' TERM; touch {ready_path}; exec sleep 3\" & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+        );
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg("sh -c 'trap \"\" TERM; exec sleep 3' & exit 0")
+            .arg(script)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let child = spawn_child(&mut command).unwrap();
+        let mut child = spawn_child(&mut command).unwrap();
         let pid = child.id();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring grandchild ready signal");
+        wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
 
         let output = wait_with_timeout_cancel_force_grace_and_clock(
             child,

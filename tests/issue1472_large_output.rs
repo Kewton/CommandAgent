@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use commandagent::bounded_process::{
     BoundedProcessOptions, BoundedProcessOutcomeKind, BoundedProcessOutput, run_with_timeout,
-    run_with_timeout_and_options,
+    run_with_timeout_and_options, spawn_child, terminate_process_group_by_pid, wait_with_timeout,
+    wait_with_timeout_and_options,
 };
 
 #[path = "support/hanging_fake.rs"]
@@ -60,6 +61,61 @@ fn assert_group_gone(pgid: u32) {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("process group {pgid} still has members");
+}
+
+const SIGNAL_WAIT_LIMIT: Duration = Duration::from_secs(20);
+
+fn stop_child_and_report(child: &mut Child, message: &str) -> ! {
+    let _ = terminate_process_group_by_pid(child.id());
+    let _ = child.wait();
+    panic!("{message}");
+}
+
+fn wait_for_signal_file(child: &mut Child, path: &Path, what: &str) {
+    let deadline = Instant::now() + SIGNAL_WAIT_LIMIT;
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            stop_child_and_report(child, &format!("timed out waiting for {what}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_child_exit_without_reaping(child: &mut Child, what: &str) {
+    let deadline = Instant::now() + SIGNAL_WAIT_LIMIT;
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is a writable siginfo_t for this child's pid; WNOWAIT
+        // observes the exit without reaping the child.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id() as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: `waitid` returned 0 and initialized `info`.
+            let info = unsafe { info.assume_init() };
+            if info.si_signo == libc::SIGCHLD {
+                return;
+            }
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                stop_child_and_report(
+                    child,
+                    &format!("waitid failed while waiting for {what}: {error}"),
+                );
+            }
+            continue;
+        }
+        if Instant::now() >= deadline {
+            stop_child_and_report(child, &format!("timed out waiting for {what}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn limit_options(limit: usize) -> BoundedProcessOptions {
@@ -333,14 +389,18 @@ fn grandchild_output_after_child_exit_is_captured() {
 #[test]
 fn grandchild_holding_pipe_after_child_exit_times_out_quickly() {
     let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("pid");
+    let ready = dir.path().join("ready");
     let mut command = shell(&format!(
-        "echo $$ > {pid}; sleep 3 & exit 0",
-        pid = quote(&pidfile)
+        "sleep 3 & touch {ready}; exit 0",
+        ready = quote(&ready)
     ));
+    let mut child = spawn_child(&mut command).unwrap();
+    let pid = child.id();
+    wait_for_signal_file(&mut child, &ready, "grandchild-holding-pipe ready signal");
+    wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
     let started = Instant::now();
 
-    let output = run_with_timeout(&mut command, Duration::from_millis(200)).unwrap();
+    let output = wait_with_timeout(child, Duration::from_millis(200)).unwrap();
 
     assert_eq!(
         output.kind,
@@ -355,7 +415,7 @@ fn grandchild_holding_pipe_after_child_exit_times_out_quickly() {
     );
     assert_eq!(output.status.unwrap().code(), Some(0));
     assert!(!output.success());
-    assert_group_gone(read_pid(&pidfile));
+    assert_group_gone(pid);
 }
 
 #[test]
@@ -393,14 +453,17 @@ fn cancelled_grandchild_holding_pipe_returns_user_abort_quickly() {
 #[test]
 fn grandchild_ignoring_term_is_killed_after_grace() {
     let dir = tempfile::tempdir().unwrap();
-    let pidfile = dir.path().join("pid");
-    let mut command = shell(&format!(
-        "echo $$ > {pid}; sh -c 'trap \"\" TERM; exec sleep 3' & exit 0",
-        pid = quote(&pidfile),
-    ));
+    let ready = dir.path().join("ready");
+    let ready_path = quote(&ready);
+    let script = format!("sh -c \"trap '' TERM; touch {ready_path}; exec sleep 3\" & exit 0");
+    let mut command = shell(&script);
+    let mut child = spawn_child(&mut command).unwrap();
+    let pid = child.id();
+    wait_for_signal_file(&mut child, &ready, "term-ignoring grandchild ready signal");
+    wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
     let started = Instant::now();
 
-    let output = run_with_timeout(&mut command, Duration::from_millis(200)).unwrap();
+    let output = wait_with_timeout(child, Duration::from_millis(200)).unwrap();
 
     assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
     assert!(
@@ -410,7 +473,7 @@ fn grandchild_ignoring_term_is_killed_after_grace() {
     );
     assert_eq!(output.status.unwrap().code(), Some(0));
     assert!(!output.success());
-    assert_group_gone(read_pid(&pidfile));
+    assert_group_gone(pid);
 }
 
 #[test]
@@ -418,31 +481,44 @@ fn setsid_grandchild_does_not_block_return_and_pipe_closes() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("escape.py");
     let marker = dir.path().join("broken-pipe");
-    let pidfile = dir.path().join("pid");
+    let ready = dir.path().join("ready");
+    let go = dir.path().join("go");
     fs::write(
         &script,
-        "import os\nimport signal\nimport sys\nimport time\n\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\nos.setsid()\ntime.sleep(2.0)\ntry:\n    os.write(1, b\"late\\n\")\nexcept BrokenPipeError:\n    with open(sys.argv[1], \"w\", encoding=\"utf-8\") as handle:\n        handle.write(\"broken\")\n",
+        "import os\nimport signal\nimport sys\nimport time\n\nsignal.signal(signal.SIGPIPE, signal.SIG_IGN)\nos.setsid()\nopen(sys.argv[2], \"a\").close()\ndeadline = time.monotonic() + 30.0\nwhile not os.path.exists(sys.argv[3]):\n    if time.monotonic() >= deadline:\n        sys.exit(0)\n    time.sleep(0.02)\ntry:\n    os.write(1, b\"late\\n\")\nexcept BrokenPipeError:\n    with open(sys.argv[1], \"w\", encoding=\"utf-8\") as handle:\n        handle.write(\"broken\")\n",
     )
     .unwrap();
     let mut command = shell(&format!(
-        "echo $$ > {pid}; python3 {script} {marker} & exit 0",
-        pid = quote(&pidfile),
+        "python3 {script} {marker} {ready} {go} & exit 0",
         script = quote(&script),
         marker = quote(&marker),
+        ready = quote(&ready),
+        go = quote(&go),
     ));
+    let mut child = spawn_child(&mut command).unwrap();
+    let pid = child.id();
+    wait_for_signal_file(&mut child, &ready, "setsid grandchild ready signal");
     let started = Instant::now();
 
-    let output = run_with_timeout(&mut command, Duration::from_millis(500)).unwrap();
+    let output = wait_with_timeout_and_options(
+        child,
+        Duration::from_millis(500),
+        || false,
+        || false,
+        BoundedProcessOptions::default(),
+    )
+    .unwrap();
 
     assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
     assert!(
-        started.elapsed() < Duration::from_millis(1800),
+        started.elapsed() < Duration::from_secs(5),
         "took {:?}",
         started.elapsed()
     );
     assert_eq!(output.status.unwrap().code(), Some(0));
     assert!(!output.success());
-    assert_group_gone(read_pid(&pidfile));
+    assert_group_gone(pid);
+    fs::write(&go, b"").unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut marker_text = String::new();
     while Instant::now() < deadline {
