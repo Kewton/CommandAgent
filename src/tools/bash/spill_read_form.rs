@@ -20,21 +20,35 @@ pub(super) fn targets_session_dirs(path: &str, canonical_dirs: &[PathBuf]) -> bo
         return false;
     }
     let comparable = canonical_for_compare(candidate);
-    canonical_dirs
-        .iter()
-        .any(|dir| comparable == *dir || comparable.starts_with(dir))
+    canonical_dirs.iter().any(|dir| {
+        comparable == *dir
+            || comparable.starts_with(dir)
+            || dir.parent().is_some_and(|session| comparable == session)
+    })
 }
 
 fn canonical_for_compare(path: &Path) -> PathBuf {
-    if let Ok(canonical) = path.canonicalize() {
-        return canonical;
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(mut canonical) = current.canonicalize() {
+            for component in missing.iter().rev() {
+                canonical.push(component);
+            }
+            return canonical;
+        }
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return path.to_path_buf();
+        };
+        if parent == current {
+            return path.to_path_buf();
+        }
+        current = parent.to_path_buf();
     }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canonical_parent) = parent.canonicalize()
-    {
-        return canonical_parent.join(name);
-    }
-    path.to_path_buf()
 }
 
 pub(super) fn allows(command: &str, root: &Path) -> bool {
@@ -66,12 +80,16 @@ fn lex_pipeline(command: &str) -> Option<Vec<Vec<Word>>> {
                 index += 1;
                 let mut closed = false;
                 while index < chars.len() {
-                    if chars[index] == '\'' {
+                    let inner = chars[index];
+                    if inner == '\'' {
                         index += 1;
                         closed = true;
                         break;
                     }
-                    entry.text.push(chars[index]);
+                    if inner.is_control() {
+                        return None;
+                    }
+                    entry.text.push(inner);
                     index += 1;
                 }
                 if !closed {
@@ -98,7 +116,7 @@ fn lex_pipeline(command: &str) -> Option<Vec<Vec<Word>>> {
                         '\\' => {
                             index += 1;
                             let next = chars.get(index).copied()?;
-                            if matches!(next, '$' | '`' | '"' | '\\' | '\n') {
+                            if next.is_control() || matches!(next, '$' | '`' | '"' | '\\') {
                                 return None;
                             }
                             entry.text.push('\\');
@@ -106,6 +124,9 @@ fn lex_pipeline(command: &str) -> Option<Vec<Vec<Word>>> {
                             index += 1;
                         }
                         other => {
+                            if other.is_control() {
+                                return None;
+                            }
                             entry.text.push(other);
                             index += 1;
                         }
@@ -130,14 +151,19 @@ fn lex_pipeline(command: &str) -> Option<Vec<Vec<Word>>> {
             }
             ';' | '&' | '<' | '>' | '$' | '`' | '(' | ')' | '{' | '}' | '#' | '~' | '*' | '?'
             | '[' | '\\' => return None,
-            '-' if chars.get(index + 1).copied() == Some('-') => return None,
-            _ if ch.is_whitespace() => {
+            _ if matches!(ch, ' ' | '\t') => {
                 if let Some(entry) = word.take() {
                     current.push(entry);
                 }
                 index += 1;
             }
             other => {
+                if ch == '-' && word.is_none() && chars.get(index + 1).copied() == Some('-') {
+                    return None;
+                }
+                if ch.is_control() || ch.is_whitespace() {
+                    return None;
+                }
                 let entry = word.get_or_insert(Word {
                     text: String::new(),
                     quoted: false,
