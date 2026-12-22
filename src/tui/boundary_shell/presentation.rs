@@ -1518,4 +1518,33 @@ inject:
             "{rendered}"
         );
     }
+
+    /// Issue #1455 fix4b: a mid-line note containing the locale's request
+    /// heading text keeps its bytes.
+    /// 注記の行頭の形は守らない：注記はいつも固定の文 `Note: …` で始まり、差し込む値は `display_value` が改行と制御文字を含む名前を置き換えるので、注記の中に新しい行頭はできない。
+    #[test]
+    fn gate_one_note_mid_line_request_heading_stays_byte_identical() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let heading = locale.copy().request_heading;
+            let card =
+                render_gate_one_for_events_with_locale(&identity, &locator, Some(&events), locale)
+                    .unwrap();
+            let note = format!("Note: middle {heading}first  second");
+            let with_note = render_gate_one_for_events_with_locale_and_note(
+                &identity,
+                &locator,
+                Some(&events),
+                locale,
+                Some(&note),
+            )
+            .unwrap();
+            assert_eq!(with_note, format!("{card}\n\n{note}"), "{locale:?}: {note}");
+        }
+    }
 }

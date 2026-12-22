@@ -5984,6 +5984,155 @@ mod tests {
         assert!(detail.contains("planner model"), "{detail}");
     }
 
+    /// Issue #1455 fix4b: a request heading and double spaces in the executor
+    /// model name keep the `/detail` note line identical to the note source.
+    /// 注記の行頭の形は守らない：注記はいつも固定の文 `Note: …` で始まり、差し込む値は `display_value` が改行と制御文字を含む名前を置き換えるので、注記の中に新しい行頭はできない。
+    #[test]
+    fn detail_pin_note_model_name_with_request_heading_stays_plain() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let identity = match shell.state() {
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                identity, ..
+            } => identity.clone(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let context = workspace_context(&workspace).with_locale(locale);
+            let heading = locale.copy().request_heading;
+            config.model = format!("model {heading}first  second");
+            let expected_note = gate_one_detail_pin_note(&config, &identity).unwrap();
+            let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+            assert!(
+                detail.ends_with(&format!("\n\n{expected_note}")),
+                "{locale:?}: {detail}"
+            );
+            assert_eq!(
+                detail.lines().find(|line| line.starts_with("Note: ")),
+                Some(expected_note.as_str()),
+                "{locale:?}: {detail}"
+            );
+        }
+    }
+
+    /// Issue #1455 fix4b: a newline plus request heading text in an executor or
+    /// planner model name cannot create a new heading line in the `/detail` note.
+    /// 注記の行頭の形は守らない：注記はいつも固定の文 `Note: …` で始まり、差し込む値は `display_value` が改行と制御文字を含む名前を置き換えるので、注記の中に新しい行頭はできない。
+    #[test]
+    fn detail_pin_note_newlines_in_model_names_cannot_make_a_heading_line() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut base = gate_one_switching_config(&workspace);
+        base.eval_events_path = Some(workspace.join("events.jsonl"));
+        let (shell, _card) = gate_one_shell(&workspace, &base);
+        let identity = match shell.state() {
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                identity, ..
+            } => identity.clone(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let context = workspace_context(&workspace).with_locale(locale);
+            let heading = locale.copy().request_heading;
+            for newline in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+                for planner in [false, true] {
+                    let mut config = base.clone();
+                    let value = format!("value{newline}{heading}tail");
+                    if planner {
+                        config.planner_model = value;
+                    } else {
+                        config.model = value;
+                    }
+                    let expected_note = gate_one_detail_pin_note(&config, &identity).unwrap();
+                    assert!(
+                        !expected_note
+                            .chars()
+                            .any(|ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')),
+                        "{locale:?} planner={planner} {newline:?}: {expected_note:?}"
+                    );
+                    assert!(
+                        expected_note.contains("<name not shown: control characters>"),
+                        "{locale:?} planner={planner} {newline:?}: {expected_note:?}"
+                    );
+                    let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+                    assert!(
+                        detail.ends_with(&format!("\n\n{expected_note}")),
+                        "{locale:?} planner={planner} {newline:?}: {detail}"
+                    );
+                    let note = detail.rsplit("\n\n").next().unwrap();
+                    assert!(!note.contains('\n'), "{note:?}");
+                    assert!(!note.starts_with(heading), "{note:?}");
+                    assert_eq!(
+                        detail
+                            .lines()
+                            .filter(|line| line.starts_with(heading))
+                            .count(),
+                        1,
+                        "{locale:?} planner={planner} {newline:?}: {detail}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Issue #1455 fix4b: every provider display label has no line break or
+    /// control character and passes through `display_value` unchanged.
+    #[test]
+    fn provider_display_labels_pass_display_value_unchanged() {
+        use crate::config::{Provider, ProviderRole};
+
+        let display_value = crate::tui::boundary_shell::pin_check::display_value;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = pin_config(&workspace, "ollama", "m1", "m1");
+        let providers = [
+            Provider::Ollama,
+            Provider::LmStudio,
+            Provider::Openai,
+            Provider::Gemini,
+            Provider::Anthropic,
+        ];
+        for provider in providers {
+            let expected = match provider {
+                Provider::Ollama => "ollama",
+                Provider::LmStudio => "lm-studio",
+                Provider::Openai => "openai",
+                Provider::Gemini => "gemini",
+                Provider::Anthropic => "anthropic",
+            };
+            config.provider = provider;
+            config.planner_provider = provider;
+            for role in [ProviderRole::Executor, ProviderRole::Planner] {
+                let label = config.provider_label(role);
+                assert_eq!(label, expected, "{provider:?} {role:?}");
+                assert!(!label.chars().any(char::is_control), "{label:?}");
+                assert!(
+                    !label
+                        .chars()
+                        .any(|ch| matches!(ch, '\u{2028}' | '\u{2029}')),
+                    "{label:?}"
+                );
+                assert_eq!(display_value(label), label, "{label:?}");
+            }
+        }
+        let compat = compatible_pin_config(&workspace, "m1", "m1");
+        let label = compat.provider_label(ProviderRole::Executor);
+        assert_eq!(label, "openai-compatible");
+        assert!(!label.chars().any(char::is_control), "{label:?}");
+        assert!(
+            !label
+                .chars()
+                .any(|ch| matches!(ch, '\u{2028}' | '\u{2029}')),
+            "{label:?}"
+        );
+        assert_eq!(display_value(label), label, "{label:?}");
+    }
+
     #[test]
     fn compact_card_scrubs_spaced_and_multiline_secrets_without_losing_its_lines() {
         crate::sensitive_data::reset_scopes_for_tests();
