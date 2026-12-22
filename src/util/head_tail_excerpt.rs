@@ -8,6 +8,7 @@
 use std::ops::Range;
 
 use super::floor_char_boundary;
+use crate::sensitive_data::active_marker;
 
 /// Structured result of [`head_tail_excerpt_parts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,19 +48,33 @@ fn line_number_at(value: &str, index: usize) -> usize {
 
 fn line_marker(
     heading: &str,
-    total_lines: usize,
-    head_lines: usize,
-    tail_lines: usize,
-    omitted_bytes: usize,
+    value: &str,
+    head_end: usize,
+    tail_start: usize,
     head_len: usize,
     tail_len: usize,
+    partial: &[(usize, usize, usize, usize)],
 ) -> String {
-    let first = head_lines + 1;
-    let last = total_lines - tail_lines;
-    let omitted_lines = last - first + 1;
-    format!(
-        "[commandagent: {heading}: omitted lines {first}-{last} ({omitted_lines} lines, {omitted_bytes} bytes) of {total_lines}; kept first {head_len} and last {tail_len} bytes]"
-    )
+    let total_lines = value.lines().count();
+    let first = line_number_at(value, head_end);
+    let last = line_number_at(value, tail_start.saturating_sub(1));
+    let omitted_lines = last.saturating_sub(first) + 1;
+    let omitted_bytes = tail_start - head_end;
+    let mut marker = format!(
+        "[commandagent: {heading}: omitted lines {first}-{last} ({omitted_lines} lines, {omitted_bytes} bytes) of {total_lines}"
+    );
+    for &(line, first_bytes, last_bytes, line_bytes) in partial {
+        let omitted = line_bytes
+            .saturating_sub(first_bytes)
+            .saturating_sub(last_bytes);
+        marker.push_str(&format!(
+            "; line {line}: kept first {first_bytes} and last {last_bytes} bytes, omitted {omitted} bytes"
+        ));
+    }
+    marker.push_str(&format!(
+        "; kept first {head_len} and last {tail_len} bytes]"
+    ));
+    marker
 }
 
 fn byte_marker(heading: &str, value: &str, head_end: usize, tail_start: usize) -> String {
@@ -81,18 +96,156 @@ fn byte_marker(heading: &str, value: &str, head_end: usize, tail_start: usize) -
     )
 }
 
-/// Splits on line boundaries: the head ends after the last newline within
-/// `head_budget`, the tail begins after the first newline in the last
-/// `tail_budget` bytes. Returns `None` when either side would be empty.
-fn line_split(value: &str, head_budget: usize, tail_budget: usize) -> Option<(usize, usize)> {
-    let head_end = value[..floor_char_boundary(value, head_budget)].rfind('\n')? + 1;
-    let boundary = ceil_char_boundary(value, value.len() - tail_budget);
-    let tail_start = if boundary > 0 && value.as_bytes()[boundary - 1] == b'\n' {
+/// The byte range of a redaction marker that `position` falls strictly inside.
+fn marker_span_containing(value: &str, marker: &str, position: usize) -> Option<Range<usize>> {
+    if marker.is_empty() || position == 0 || position >= value.len() {
+        return None;
+    }
+    for (start, _) in value.match_indices(marker) {
+        if start >= position {
+            break;
+        }
+        let end = start + marker.len();
+        if position < end {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+fn avoid_head_marker_crlf(value: &str, marker: &str, mut end: usize) -> usize {
+    loop {
+        let before = end;
+        if let Some(span) = marker_span_containing(value, marker, end) {
+            end = span.start;
+        }
+        if end > 0
+            && value.as_bytes()[end - 1] == b'\r'
+            && (end == value.len() || value.as_bytes()[end] == b'\n')
+        {
+            end -= 1;
+        }
+        if end == before {
+            break;
+        }
+    }
+    end
+}
+
+fn avoid_tail_marker_crlf(value: &str, marker: &str, mut start: usize) -> usize {
+    loop {
+        let before = start;
+        if let Some(span) = marker_span_containing(value, marker, start) {
+            start = span.end;
+        }
+        if start > 0
+            && start < value.len()
+            && value.as_bytes()[start - 1] == b'\r'
+            && value.as_bytes()[start] == b'\n'
+        {
+            start += 1;
+        }
+        if start == before {
+            break;
+        }
+    }
+    start.min(value.len())
+}
+
+struct LineSplit {
+    head_end: usize,
+    tail_start: usize,
+    partial: Vec<(usize, usize, usize, usize)>,
+}
+
+/// Splits on line boundaries, keeping part of an oversized boundary line at
+/// the head and tail. Returns `None` when the line-aligned split is not
+/// available and the byte-basis split applies instead.
+fn line_split_with_partial(
+    value: &str,
+    head_budget: usize,
+    tail_budget: usize,
+    marker: &str,
+) -> Option<LineSplit> {
+    let head_limit = floor_char_boundary(value, head_budget);
+    let head_base = value[..head_limit].rfind('\n')? + 1;
+    let boundary = ceil_char_boundary(value, value.len().saturating_sub(tail_budget));
+    let tail_base = if boundary > 0 && value.as_bytes()[boundary - 1] == b'\n' {
         boundary
     } else {
         boundary + value[boundary..].find('\n')? + 1
     };
-    (tail_start < value.len() && head_end < tail_start).then_some((head_end, tail_start))
+    if !(tail_base < value.len() && head_base < tail_base) {
+        return None;
+    }
+    let head_line_end = value[head_base..]
+        .find('\n')
+        .map(|offset| head_base + offset)
+        .unwrap_or(value.len());
+    let head_line_len = head_line_end - head_base;
+    let mut head_end = head_base;
+    let mut head_partial = false;
+    if head_limit > head_base && head_line_len > head_budget {
+        let adjusted = avoid_head_marker_crlf(value, marker, head_limit);
+        if adjusted > head_base {
+            head_end = adjusted;
+            head_partial = true;
+        }
+    }
+    let line_end = tail_base - 1;
+    let line_start = value[..line_end]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let tail_line_len = line_end - line_start;
+    let mut tail_start = tail_base;
+    let mut tail_partial = false;
+    if tail_line_len > tail_budget && boundary < line_end {
+        let adjusted = avoid_tail_marker_crlf(value, marker, boundary);
+        if adjusted < line_end {
+            tail_start = adjusted;
+            tail_partial = true;
+        }
+    }
+    let mut partial = Vec::new();
+    let head_line_number = if head_partial {
+        line_number_at(value, head_end)
+    } else {
+        0
+    };
+    let tail_line_number = if tail_partial {
+        line_number_at(value, tail_start)
+    } else {
+        0
+    };
+    if head_partial && tail_partial && head_line_number == tail_line_number {
+        let first_bytes = head_end - head_base;
+        let last_bytes = line_end - tail_start;
+        partial.push((head_line_number, first_bytes, last_bytes, head_line_len));
+    } else {
+        if head_partial {
+            let first_bytes = head_end - head_base;
+            partial.push((head_line_number, first_bytes, 0, head_line_len));
+        }
+        if tail_partial {
+            let tail_line_start = value[..tail_start]
+                .rfind('\n')
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            let tail_line_end = value[tail_start..]
+                .find('\n')
+                .map(|offset| tail_start + offset)
+                .unwrap_or(value.len());
+            let last_bytes = tail_line_end - tail_start;
+            let line_bytes = tail_line_end - tail_line_start;
+            partial.push((tail_line_number, 0, last_bytes, line_bytes));
+        }
+    }
+    Some(LineSplit {
+        head_end,
+        tail_start,
+        partial,
+    })
 }
 
 fn assemble_with_marker(
@@ -114,6 +267,105 @@ fn assemble_with_marker(
     (out, marker_start..marker_end)
 }
 
+impl HeadTailExcerpt {
+    /// Like [`head_tail_excerpt_parts`], using `marker` to avoid cutting
+    /// inside a redaction marker.
+    pub fn parts_with_marker(
+        value: &str,
+        max: usize,
+        head_budget: usize,
+        heading: &str,
+        marker: &str,
+    ) -> HeadTailExcerpt {
+        if value.len() <= max {
+            return HeadTailExcerpt {
+                text: value.to_string(),
+                marker: None,
+                head_len: value.len(),
+                tail_len: 0,
+                omitted_lines: None,
+                omitted_bytes: 0,
+                byte_basis: false,
+            };
+        }
+        let head_budget = head_budget.min(max);
+        let tail_budget = max - head_budget;
+        if let Some(split) = line_split_with_partial(value, head_budget, tail_budget, marker) {
+            let head_end = split.head_end;
+            let tail_start = split.tail_start;
+            let head_len = head_end;
+            let tail_len = value.len() - tail_start;
+            let omitted_bytes = tail_start - head_end;
+            let first = line_number_at(value, head_end);
+            let last = line_number_at(value, tail_start.saturating_sub(1));
+            let marker_text = line_marker(
+                heading,
+                value,
+                head_end,
+                tail_start,
+                head_len,
+                tail_len,
+                &split.partial,
+            );
+            let (text, marker_range) =
+                assemble_with_marker(value, head_end, tail_start, &marker_text);
+            return HeadTailExcerpt {
+                text,
+                marker: Some(marker_range),
+                head_len,
+                tail_len,
+                omitted_lines: Some((first, last)),
+                omitted_bytes,
+                byte_basis: false,
+            };
+        }
+        let original_head_end = floor_char_boundary(value, head_budget);
+        let original_tail_start =
+            ceil_char_boundary(value, value.len().saturating_sub(tail_budget));
+        let head_end = {
+            let adjusted = avoid_head_marker_crlf(value, "", original_head_end);
+            if adjusted == 0 && original_head_end > 0 {
+                original_head_end
+            } else {
+                adjusted
+            }
+        };
+        let tail_start = {
+            let adjusted = avoid_tail_marker_crlf(value, "", original_tail_start);
+            if adjusted >= value.len() && original_tail_start < value.len() {
+                original_tail_start
+            } else {
+                adjusted
+            }
+        };
+        let start_line = line_number_at(value, head_end);
+        let end_line = line_number_at(value, tail_start - 1);
+        let marker_text = byte_marker(heading, value, head_end, tail_start);
+        let (text, marker_range) = assemble_with_marker(value, head_end, tail_start, &marker_text);
+        HeadTailExcerpt {
+            text,
+            marker: Some(marker_range),
+            head_len: head_end,
+            tail_len: value.len() - tail_start,
+            omitted_lines: Some((start_line, end_line)),
+            omitted_bytes: tail_start - head_end,
+            byte_basis: true,
+        }
+    }
+
+    /// Like [`head_tail_excerpt`], using `marker` to avoid cutting inside a
+    /// redaction marker.
+    pub fn text_with_marker(
+        value: &str,
+        max: usize,
+        head_budget: usize,
+        heading: &str,
+        marker: &str,
+    ) -> String {
+        HeadTailExcerpt::parts_with_marker(value, max, head_budget, heading, marker).text
+    }
+}
+
 /// Keeps the first `head_budget` bytes and the last `max - head_budget` bytes,
 /// joined by one marker line, and returns the marker position and split
 /// measurements with the text. Bodies at or below `max` are returned unchanged
@@ -124,70 +376,13 @@ pub fn head_tail_excerpt_parts(
     head_budget: usize,
     heading: &str,
 ) -> HeadTailExcerpt {
-    if value.len() <= max {
-        return HeadTailExcerpt {
-            text: value.to_string(),
-            marker: None,
-            head_len: value.len(),
-            tail_len: 0,
-            omitted_lines: None,
-            omitted_bytes: 0,
-            byte_basis: false,
-        };
-    }
-    let head_budget = head_budget.min(max);
-    let tail_budget = max - head_budget;
-    if let Some((head_end, tail_start)) = line_split(value, head_budget, tail_budget) {
-        let head_len = head_end;
-        let tail_len = value.len() - tail_start;
-        let total_lines = value.lines().count();
-        let head_lines = value[..head_end]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
-        let tail_lines = value[tail_start..].lines().count();
-        let omitted_bytes = tail_start - head_end;
-        let marker = line_marker(
-            heading,
-            total_lines,
-            head_lines,
-            tail_lines,
-            omitted_bytes,
-            head_len,
-            tail_len,
-        );
-        let (text, marker_range) = assemble_with_marker(value, head_end, tail_start, &marker);
-        return HeadTailExcerpt {
-            text,
-            marker: Some(marker_range),
-            head_len,
-            tail_len,
-            omitted_lines: Some((head_lines + 1, total_lines - tail_lines)),
-            omitted_bytes,
-            byte_basis: false,
-        };
-    }
-    let head_end = floor_char_boundary(value, head_budget);
-    let tail_start = ceil_char_boundary(value, value.len().saturating_sub(tail_budget));
-    let start_line = line_number_at(value, head_end);
-    let end_line = line_number_at(value, tail_start - 1);
-    let marker = byte_marker(heading, value, head_end, tail_start);
-    let (text, marker_range) = assemble_with_marker(value, head_end, tail_start, &marker);
-    HeadTailExcerpt {
-        text,
-        marker: Some(marker_range),
-        head_len: head_end,
-        tail_len: value.len() - tail_start,
-        omitted_lines: Some((start_line, end_line)),
-        omitted_bytes: tail_start - head_end,
-        byte_basis: true,
-    }
+    HeadTailExcerpt::parts_with_marker(value, max, head_budget, heading, &active_marker())
 }
 
 /// Keeps the first `head_budget` bytes and the last `max - head_budget` bytes,
 /// joined by one marker line. Bodies at or below `max` are returned unchanged.
 pub fn head_tail_excerpt(value: &str, max: usize, head_budget: usize, heading: &str) -> String {
-    head_tail_excerpt_parts(value, max, head_budget, heading).text
+    HeadTailExcerpt::text_with_marker(value, max, head_budget, heading, &active_marker())
 }
 
 #[cfg(test)]

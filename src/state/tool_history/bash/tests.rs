@@ -2985,3 +2985,128 @@ fn issue1472_dropped_stream_shrunk_below_4000_bytes_has_no_save_or_wrong_guidanc
     let dropped = dropped_guidance_line(&stored, StreamKind::Stdout);
     assert!(dropped.contains("not saved"), "{dropped}");
 }
+
+#[test]
+fn issue1483_history_keeps_part_of_a_long_line_kev_off_8000() {
+    let stdout = format!(
+        "{}\n{}\n{}",
+        "A".repeat(700),
+        "B".repeat(8_000),
+        "C".repeat(1_500)
+    );
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(
+        stored.contains(&"B".repeat(100)),
+        "part of the 8000-byte line must remain: {stored}"
+    );
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1483_history_keeps_part_of_a_long_line_kev_off_60000() {
+    let stdout = format!(
+        "{}\n{}\n{}",
+        "A".repeat(700),
+        "B".repeat(60_000),
+        "C".repeat(1_500)
+    );
+    let (formatted, delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        "",
+        &[StreamKind::Stdout],
+    );
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(
+        stored.contains(&"B".repeat(100)),
+        "part of the 60000-byte line must remain: {stored}"
+    );
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1483_history_keeps_part_of_a_long_line_kev_on_60000() {
+    let stdout = format!(
+        "{}\n{}\n{}",
+        "A".repeat(700),
+        "B".repeat(60_000),
+        "C".repeat(1_550)
+    );
+    let input = formatted(BashOutcomeKind::Success, "exit status: 0", &stdout, "");
+    let stored = bash_history_content(&input);
+    assert_bounded(&stored);
+    assert!(
+        stored.contains(&"B".repeat(100)),
+        "part of the 60000-byte line must remain: {stored}"
+    );
+    assert!(stored.ends_with(BASH_TRUNCATION_NOTICE));
+    assert_eq!(bash_history_content(&stored), stored);
+}
+
+#[test]
+fn issue1483_history_cut_avoids_splitting_marker_and_crlf() {
+    let text = format!(
+        "{}\n{}{}{}\n{}",
+        "A".repeat(700),
+        "B".repeat(309),
+        "<redacted>",
+        "C".repeat(2_000),
+        "D".repeat(10)
+    );
+    let head = super::cut_head(&text, 1_015);
+    assert_eq!(head.len(), 1_010, "{head}");
+    assert!(head.ends_with('B'), "{head}");
+    assert!(!head.contains('<'), "{head}");
+
+    let text = format!(
+        "{}{}{}\n{}",
+        "L".repeat(1_695),
+        "<redacted>",
+        "L".repeat(295),
+        "C".repeat(700)
+    );
+    let tail = super::cut_tail(&text, 1_000);
+    assert_eq!(tail.len(), text.len() - 1_705, "{tail}");
+    assert!(tail.starts_with('L'), "{tail}");
+    assert!(!tail.starts_with('<'), "{tail}");
+
+    let text = format!("{}\r\n{}", "a".repeat(50), "b".repeat(500));
+    let head = super::cut_head(&text, 51);
+    assert_eq!(head, "a".repeat(50));
+    assert!(!head.ends_with('\r'), "{head:?}");
+
+    let text = format!("{}abc", "<redacted>");
+    let head = super::cut_head(&text, 5);
+    assert_eq!(head, "<reda", "degenerate fallback keeps the current cut");
+}
+
+#[test]
+fn issue1483_history_cut_uses_active_marker_for_avoidance() {
+    let _scope = ScopeGuard::install(&["redacted"]);
+    assert_eq!(crate::sensitive_data::active_marker(), "[hidden]");
+    let text = format!(
+        "{}\n{}{}{}\n{}",
+        "A".repeat(700),
+        "B".repeat(309),
+        "[hidden]",
+        "C".repeat(2_000),
+        "D".repeat(10)
+    );
+    let head = super::cut_head(&text, 1_015);
+    assert_eq!(head.len(), 1_010, "{head}");
+    assert!(!head.contains('['), "{head}");
+}

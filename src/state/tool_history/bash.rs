@@ -1312,6 +1312,61 @@ fn omission_line(bytes: usize, label: &str) -> String {
     format!("[commandagent: {bytes} bytes of {label} omitted in history]")
 }
 
+fn marker_span_containing(text: &str, marker: &str, position: usize) -> Option<Range<usize>> {
+    if marker.is_empty() || position == 0 || position >= text.len() {
+        return None;
+    }
+    for (start, _) in text.match_indices(marker) {
+        if start >= position {
+            break;
+        }
+        let end = start + marker.len();
+        if position < end {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+fn avoid_head_cut(text: &str, marker: &str, mut end: usize) -> usize {
+    loop {
+        let before = end;
+        if let Some(span) = marker_span_containing(text, marker, end) {
+            end = span.start;
+        }
+        if end > 0
+            && text.as_bytes()[end - 1] == b'\r'
+            && (end == text.len() || text.as_bytes()[end] == b'\n')
+        {
+            end -= 1;
+        }
+        if end == before {
+            break;
+        }
+    }
+    end
+}
+
+fn avoid_tail_cut(text: &str, marker: &str, mut start: usize) -> usize {
+    loop {
+        let before = start;
+        if let Some(span) = marker_span_containing(text, marker, start) {
+            start = span.end;
+        }
+        if start > 0
+            && start < text.len()
+            && text.as_bytes()[start - 1] == b'\r'
+            && text.as_bytes()[start] == b'\n'
+        {
+            start += 1;
+        }
+        if start == before {
+            break;
+        }
+    }
+    start.min(text.len())
+}
+
 /// The longest prefix of `text` within `budget` bytes that ends on a char
 /// boundary, preferring the end of a whole line when one is near the end.
 fn cut_head(text: &str, budget: usize) -> &str {
@@ -1319,14 +1374,36 @@ fn cut_head(text: &str, budget: usize) -> &str {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let head = &text[..end];
     if end == text.len() {
-        return head;
+        return &text[..end];
     }
-    let mut head = match head.rfind('\n') {
-        Some(newline) if newline >= end / 2 => &head[..newline],
-        _ => head,
+    let newline = text[..end].rfind('\n');
+    let old_candidate = match newline {
+        Some(newline) if newline >= end / 2 => newline,
+        _ => end,
     };
+    let mut candidate = old_candidate;
+    let mut partial_candidate = false;
+    if let Some(newline) = newline
+        && newline >= end / 2
+    {
+        let next_start = newline + 1;
+        if next_start < end
+            && let Some(next_offset) = text[next_start..].find('\n')
+            && next_offset > budget
+        {
+            candidate = end;
+            partial_candidate = true;
+        }
+    }
+    let marker = active_marker();
+    let mut chosen = avoid_head_cut(text, &marker, candidate);
+    if partial_candidate && chosen <= old_candidate + 1 {
+        chosen = old_candidate;
+    } else if chosen == 0 && candidate > 0 {
+        chosen = candidate;
+    }
+    let mut head = &text[..chosen];
     // A cut inside `/Users/<name>` would let the second scrub look for the
     // name's closing `/` past the cut, across the omission line and stream
     // headings, and replace all of it. Cut before such a path instead.
@@ -1355,14 +1432,40 @@ fn cut_tail(text: &str, budget: usize) -> &str {
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    let tail = &text[start..];
     if start == 0 {
-        return tail;
+        return text;
     }
-    match tail.find('\n') {
-        Some(newline) if newline < tail.len() / 2 => &tail[newline + 1..],
-        _ => tail,
+    let tail = &text[start..];
+    let newline = tail.find('\n');
+    let old_start = match newline {
+        Some(newline) if newline < tail.len() / 2 => start + newline + 1,
+        _ => start,
+    };
+    let mut candidate = old_start;
+    let mut partial_candidate = false;
+    if let Some(newline) = newline
+        && newline < tail.len() / 2
+        && old_start > start
+    {
+        let abs_newline = start + newline;
+        let line_start = text[..abs_newline]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let line_len = abs_newline - line_start;
+        if line_len > budget {
+            candidate = start;
+            partial_candidate = true;
+        }
     }
+    let marker = active_marker();
+    let mut chosen = avoid_tail_cut(text, &marker, candidate);
+    if partial_candidate && chosen >= old_start {
+        chosen = old_start;
+    } else if chosen >= text.len() && candidate < text.len() {
+        chosen = candidate;
+    }
+    &text[chosen..]
 }
 
 #[cfg(test)]
