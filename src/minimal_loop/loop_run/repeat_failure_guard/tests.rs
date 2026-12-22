@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::super::post_edit_wrap_up::FailureClass;
-use super::super::stagnation_advisory::StagnationAdvisory;
 use super::*;
 use crate::providers::{AssistantReply, ChatClient};
 use crate::state::ToolCall;
@@ -64,17 +63,8 @@ fn guard_at(root: &Path) -> RepeatFailureGuard {
     RepeatFailureGuard::with_paths(root, Some(&events))
 }
 
-fn ready_advisory() -> StagnationAdvisory {
-    let mut advisory = StagnationAdvisory::default();
-    for _ in 0..8 {
-        advisory.apply(true, "Read", false);
-    }
-    advisory
-}
-
 fn drive_raw(
     guard: &mut RepeatFailureGuard,
-    advisory: &mut StagnationAdvisory,
     command: &str,
     result: String,
     turn: usize,
@@ -84,18 +74,17 @@ fn drive_raw(
     if blocked.is_some() {
         return (blocked, String::new());
     }
-    let result = guard.after(true, &call, result, advisory);
+    let result = guard.after(true, &call, result);
     (blocked, result)
 }
 
 fn drive(
     guard: &mut RepeatFailureGuard,
-    advisory: &mut StagnationAdvisory,
     command: &str,
     result: String,
     turn: usize,
 ) -> (Option<&'static str>, String) {
-    let (blocked, result) = drive_raw(guard, advisory, command, result, turn);
+    let (blocked, result) = drive_raw(guard, command, result, turn);
     (blocked.map(|blocked| blocked.message), result)
 }
 
@@ -146,14 +135,13 @@ fn non_git_same_failure_notices_then_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let events = guard_events_path(dir.path());
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
-    let (blocked, result) = drive(&mut guard, &mut advisory, "false", plain_failure(), 0);
+    let (blocked, result) = drive(&mut guard, "false", plain_failure(), 0);
     assert_eq!(blocked, None);
     assert!(!result.contains(NOTICE_MESSAGE));
-    let (blocked, result) = drive(&mut guard, &mut advisory, "false", plain_failure(), 1);
+    let (blocked, result) = drive(&mut guard, "false", plain_failure(), 1);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
-    let (blocked, _) = drive(&mut guard, &mut advisory, "false", plain_failure(), 2);
+    let (blocked, _) = drive(&mut guard, "false", plain_failure(), 2);
     assert_eq!(blocked, Some(BLOCK_MESSAGE));
     let values = events_at(&events);
     assert_eq!(values.len(), 2, "{values:?}");
@@ -179,14 +167,13 @@ fn missing_environment_failures_use_the_environment_messages_and_classification(
     let dir = tempfile::tempdir().unwrap();
     let events = guard_events_path(dir.path());
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 0);
+    let (blocked, _) = drive_raw(&mut guard, "cmd", env_failure(), 0);
     assert_eq!(blocked, None);
     assert_eq!(guard.history[0].class, FailureClass::MissingEnvironment);
-    let (blocked, result) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 1);
+    let (blocked, result) = drive_raw(&mut guard, "cmd", env_failure(), 1);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE_ENV), "{result}");
-    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 2);
+    let (blocked, _) = drive_raw(&mut guard, "cmd", env_failure(), 2);
     assert_eq!(
         blocked,
         Some(BlockedRepeat {
@@ -206,10 +193,9 @@ fn notice_when_the_second_attempt_is_not_a_failure_uses_the_entry_class() {
     let dir = tempfile::tempdir().unwrap();
     let events = guard_events_path(dir.path());
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 0);
+    let (blocked, _) = drive_raw(&mut guard, "cmd", env_failure(), 0);
     assert_eq!(blocked, None);
-    let (blocked, result) = drive_raw(&mut guard, &mut advisory, "cmd", success_result(), 1);
+    let (blocked, result) = drive_raw(&mut guard, "cmd", success_result(), 1);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE_ENV), "{result}");
     let values = events_at(&events);
@@ -233,21 +219,14 @@ summary: failed run\nstdout:\n\nstderr:\n";
     );
     let dir = tempfile::tempdir().unwrap();
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 0);
+    let (blocked, _) = drive_raw(&mut guard, "cmd", env_failure(), 0);
     assert_eq!(blocked, None);
     assert_eq!(guard.history[0].class, FailureClass::MissingEnvironment);
-    let (blocked, result) = drive_raw(
-        &mut guard,
-        &mut advisory,
-        "cmd",
-        empty_code_failure.to_string(),
-        1,
-    );
+    let (blocked, result) = drive_raw(&mut guard, "cmd", empty_code_failure.to_string(), 1);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
     assert_eq!(guard.history[0].class, FailureClass::MissingEnvironment);
-    let (blocked, _) = drive_raw(&mut guard, &mut advisory, "cmd", env_failure(), 2);
+    let (blocked, _) = drive_raw(&mut guard, "cmd", env_failure(), 2);
     assert_eq!(
         blocked,
         Some(BlockedRepeat {
@@ -263,15 +242,14 @@ fn git_snapshot_change_resets_history() {
     let root = dir.path().canonicalize().unwrap();
     init_repo(&root);
     let mut guard = guard_at(&root);
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 0);
     assert_eq!(blocked, None);
     assert_eq!(guard.history.len(), 1);
     std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 1);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 1);
     assert_eq!(blocked, None);
     assert_eq!(guard.history.len(), 1);
-    let (blocked, result) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 2);
+    let (blocked, result) = drive(&mut guard, "cmd", plain_failure(), 2);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
 }
@@ -282,14 +260,13 @@ fn losing_the_snapshot_resets_history() {
     let root = dir.path().canonicalize().unwrap();
     init_repo(&root);
     let mut guard = guard_at(&root);
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 0);
     assert_eq!(blocked, None);
     std::fs::rename(root.join(".git"), root.join(".git-moved")).unwrap();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 1);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 1);
     assert_eq!(blocked, None);
     assert_eq!(guard.history.len(), 1);
-    let (_, result) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 2);
+    let (_, result) = drive(&mut guard, "cmd", plain_failure(), 2);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
 }
 
@@ -298,14 +275,13 @@ fn gaining_a_snapshot_resets_history() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let mut guard = guard_at(&root);
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 0);
     assert_eq!(blocked, None);
     git(&root, &["init", "-q"]);
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 1);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 1);
     assert_eq!(blocked, None);
     assert_eq!(guard.history.len(), 1);
-    let (_, result) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 2);
+    let (_, result) = drive(&mut guard, "cmd", plain_failure(), 2);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
 }
 
@@ -318,17 +294,15 @@ fn null_sink_failures_block_in_git_and_non_git_workspaces() {
             init_repo(&root);
         }
         let mut guard = guard_at(&root);
-        let mut advisory = ready_advisory();
         let command = "pytest 2>/dev/null";
         for turn in 0..2 {
-            let (blocked, result) =
-                drive(&mut guard, &mut advisory, command, plain_failure(), turn);
+            let (blocked, result) = drive(&mut guard, command, plain_failure(), turn);
             assert_eq!(blocked, None);
             if turn == 1 {
                 assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
             }
         }
-        let (blocked, _) = drive(&mut guard, &mut advisory, command, plain_failure(), 2);
+        let (blocked, _) = drive(&mut guard, command, plain_failure(), 2);
         assert_eq!(blocked, Some(BLOCK_MESSAGE), "git={git_workspace}");
     }
 }
@@ -337,10 +311,9 @@ fn null_sink_failures_block_in_git_and_non_git_workspaces() {
 fn in_place_edit_failure_resets_in_non_git_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
     let command = "sed -i s/a/b/ f && pytest";
     for turn in 0..4 {
-        let (blocked, result) = drive(&mut guard, &mut advisory, command, plain_failure(), turn);
+        let (blocked, result) = drive(&mut guard, command, plain_failure(), turn);
         assert_eq!(blocked, None, "turn {turn}");
         if turn > 0 {
             assert!(result.ends_with(NOTICE_MESSAGE), "turn {turn}: {result}");
@@ -356,13 +329,12 @@ fn redirected_output_still_blocks_after_three_identical_failures_in_git() {
     let root = dir.path().canonicalize().unwrap();
     init_repo(&root);
     let mut guard = guard_at(&root);
-    let mut advisory = ready_advisory();
     let command = "pytest > out.log";
-    let (blocked, _) = drive(&mut guard, &mut advisory, command, plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, command, plain_failure(), 0);
     assert_eq!(blocked, None);
-    let (_, result) = drive(&mut guard, &mut advisory, command, plain_failure(), 1);
+    let (_, result) = drive(&mut guard, command, plain_failure(), 1);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
-    let (blocked, _) = drive(&mut guard, &mut advisory, command, plain_failure(), 2);
+    let (blocked, _) = drive(&mut guard, command, plain_failure(), 2);
     assert_eq!(blocked, Some(BLOCK_MESSAGE));
 }
 
@@ -370,14 +342,13 @@ fn redirected_output_still_blocks_after_three_identical_failures_in_git() {
 fn old_strikes_do_not_carry_over_to_another_key() {
     let dir = tempfile::tempdir().unwrap();
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "a", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "a", plain_failure(), 0);
     assert_eq!(blocked, None);
-    let (_, result) = drive(&mut guard, &mut advisory, "a", plain_failure(), 1);
+    let (_, result) = drive(&mut guard, "a", plain_failure(), 1);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
-    let (blocked, _) = drive(&mut guard, &mut advisory, "b", plain_failure(), 2);
+    let (blocked, _) = drive(&mut guard, "b", plain_failure(), 2);
     assert_eq!(blocked, None);
-    let (blocked, result) = drive(&mut guard, &mut advisory, "b", plain_failure(), 3);
+    let (blocked, result) = drive(&mut guard, "b", plain_failure(), 3);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
 }
@@ -388,18 +359,17 @@ fn a_failing_file_change_resets_the_latest_entry() {
     let root = dir.path().canonicalize().unwrap();
     init_repo(&root);
     let mut guard = guard_at(&root);
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "a", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "a", plain_failure(), 0);
     assert_eq!(blocked, None);
-    let (_, result) = drive(&mut guard, &mut advisory, "a", plain_failure(), 1);
+    let (_, result) = drive(&mut guard, "a", plain_failure(), 1);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
     let call = bash("b");
     assert_eq!(guard.before(true, &call, false, 2), None);
     std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
-    guard.after(true, &call, plain_failure(), &mut advisory);
+    guard.after(true, &call, plain_failure());
     assert_eq!(guard.history.len(), 1);
     assert_eq!(guard.history[0].strike, 0);
-    let (blocked, result) = drive(&mut guard, &mut advisory, "b", plain_failure(), 3);
+    let (blocked, result) = drive(&mut guard, "b", plain_failure(), 3);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
 }
@@ -410,20 +380,19 @@ fn a_matched_entry_compares_its_own_snapshot_on_retry() {
     let root = dir.path().canonicalize().unwrap();
     init_repo(&root);
     let mut guard = guard_at(&root);
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "a", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "a", plain_failure(), 0);
     assert_eq!(blocked, None);
-    let (blocked, _) = drive(&mut guard, &mut advisory, "b", plain_failure(), 1);
+    let (blocked, _) = drive(&mut guard, "b", plain_failure(), 1);
     assert_eq!(blocked, None);
     assert_eq!(guard.history.len(), 2);
     std::fs::write(root.join("tracked.txt"), "changed\n").unwrap();
     let call = bash("a");
     assert_eq!(guard.before(true, &call, false, 2), None);
     assert!(guard.history.is_empty());
-    guard.after(true, &call, plain_failure(), &mut advisory);
+    guard.after(true, &call, plain_failure());
     assert_eq!(guard.history.len(), 1);
     assert_eq!(guard.history[0].strike, 0);
-    let (blocked, result) = drive(&mut guard, &mut advisory, "a", plain_failure(), 3);
+    let (blocked, result) = drive(&mut guard, "a", plain_failure(), 3);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
 }
@@ -432,23 +401,22 @@ fn a_matched_entry_compares_its_own_snapshot_on_retry() {
 fn read_only_and_other_non_bash_tools_decrement_strikes_and_keep_history() {
     let dir = tempfile::tempdir().unwrap();
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "a", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "a", plain_failure(), 0);
     assert_eq!(blocked, None);
     for (index, call) in [read_call(), grep_call(), glob_call()]
         .into_iter()
         .enumerate()
     {
-        let (_, result) = drive(&mut guard, &mut advisory, "a", plain_failure(), 10 + index);
+        let (_, result) = drive(&mut guard, "a", plain_failure(), 10 + index);
         assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
         assert_eq!(guard.history[0].strike, 1);
         assert_eq!(guard.before(true, &call, false, index), None);
-        let unchanged = guard.after(true, &call, success_result(), &mut advisory);
+        let unchanged = guard.after(true, &call, success_result());
         assert_eq!(unchanged, success_result());
         assert_eq!(guard.history.len(), 1);
         assert_eq!(guard.history[0].strike, 0, "{index}");
     }
-    let (blocked, _) = drive(&mut guard, &mut advisory, "a", plain_failure(), 20);
+    let (blocked, _) = drive(&mut guard, "a", plain_failure(), 20);
     assert_eq!(blocked, None);
 }
 
@@ -464,10 +432,9 @@ fn disabled_and_kev_enabled_do_nothing() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
     let call = bash("false");
     assert_eq!(guard.before(false, &call, false, 0), None);
-    let result = guard.after(false, &call, plain_failure(), &mut advisory);
+    let result = guard.after(false, &call, plain_failure());
     assert!(!result.contains(NOTICE_MESSAGE));
     assert!(guard.history.is_empty());
     assert!(!guard_events_path(dir.path()).exists());
@@ -531,16 +498,9 @@ fn three_different_commands_with_the_same_signature_give_one_advisory() {
     let dir = tempfile::tempdir().unwrap();
     let events = guard_events_path(dir.path());
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
     let stderr = "AssertionError: value mismatch";
     for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        let (blocked, result) = drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            index,
-        );
+        let (blocked, result) = drive(&mut guard, command, signature_failure(stderr), index);
         assert_eq!(blocked, None);
         if index < 2 {
             assert!(!result.contains("Same error pattern"), "{result}");
@@ -569,36 +529,17 @@ fn same_turn_guard_notice_suppresses_the_error_advisory_and_starts_cooldown() {
     let dir = tempfile::tempdir().unwrap();
     let events = guard_events_path(dir.path());
     let mut guard = guard_at(dir.path());
-    let mut advisory = ready_advisory();
     let stderr = "AssertionError: value mismatch";
-    let (blocked, _) = drive(
-        &mut guard,
-        &mut advisory,
-        "alpha",
-        signature_failure(stderr),
-        0,
-    );
+    let (blocked, _) = drive(&mut guard, "alpha", signature_failure(stderr), 0);
     assert_eq!(blocked, None);
-    let (blocked, _) = drive(
-        &mut guard,
-        &mut advisory,
-        "beta",
-        signature_failure(stderr),
-        1,
-    );
+    let (blocked, _) = drive(&mut guard, "beta", signature_failure(stderr), 1);
     assert_eq!(blocked, None);
-    let (blocked, result) = drive(
-        &mut guard,
-        &mut advisory,
-        "alpha",
-        signature_failure(stderr),
-        2,
-    );
+    let (blocked, result) = drive(&mut guard, "alpha", signature_failure(stderr), 2);
     assert_eq!(blocked, None);
     assert!(result.ends_with(NOTICE_MESSAGE), "{result}");
     assert!(!result.contains("Same error pattern"), "{result}");
     assert_eq!(guard.signature_count, 3);
-    assert!(!advisory.advisory_cooldown(false));
+    assert_eq!(guard.last_repeat_error_advisory, Some(3));
     let values = events_at(&events);
     assert!(
         values
@@ -615,84 +556,13 @@ fn same_turn_guard_notice_suppresses_the_error_advisory_and_starts_cooldown() {
 }
 
 #[test]
-fn the_advisory_cooldown_is_shared_with_the_stagnation_advisory() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut advisory = StagnationAdvisory::default();
-    for _ in 0..14 {
-        advisory.apply(true, "Read", false);
-    }
-    assert!(advisory.deliver(None).is_some());
-    let mut guard = guard_at(dir.path());
-    let stderr = "AssertionError: value mismatch";
-    for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        let (_, result) = drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            index,
-        );
-        assert!(!result.contains("Same error pattern"), "{result}");
-    }
-    for _ in 0..5 {
-        advisory.apply(true, "Bash", false);
-    }
-    let (_, result) = drive(
-        &mut guard,
-        &mut advisory,
-        "delta",
-        signature_failure(stderr),
-        9,
-    );
-    assert!(
-        result.contains("Same error pattern repeated 4x."),
-        "{result}"
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut advisory = StagnationAdvisory::default();
-    for _ in 0..14 {
-        advisory.apply(true, "Read", false);
-    }
-    let mut guard = guard_at(dir.path());
-    for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        let (_, result) = drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            index,
-        );
-        if index == 2 {
-            assert!(
-                result.contains("Same error pattern repeated 3x."),
-                "{result}"
-            );
-        }
-    }
-    assert!(advisory.deliver(None).is_none());
-    for _ in 0..5 {
-        advisory.apply(true, "Read", false);
-    }
-    assert!(advisory.deliver(None).is_some());
-}
-
-#[test]
 fn repeat_error_advisory_fires_in_the_first_three_turns_then_cools_down() {
     let dir = tempfile::tempdir().unwrap();
     let events = guard_events_path(dir.path());
     let mut guard = guard_at(dir.path());
-    let mut advisory = StagnationAdvisory::default();
     let stderr = "AssertionError: value mismatch";
     for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        advisory.apply(true, "Bash", false);
-        let (_, result) = drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            index,
-        );
+        let (_, result) = drive(&mut guard, command, signature_failure(stderr), index);
         if index == 2 {
             assert!(
                 result.contains("Same error pattern repeated 3x."),
@@ -702,18 +572,11 @@ fn repeat_error_advisory_fires_in_the_first_three_turns_then_cools_down() {
             assert!(!result.contains("Same error pattern"), "{result}");
         }
     }
-    assert!(!advisory.advisory_cooldown(false));
+    assert_eq!(guard.last_repeat_error_advisory, Some(3));
     for (offset, command) in ["delta", "epsilon", "zeta", "eta"].into_iter().enumerate() {
-        advisory.apply(true, "Bash", false);
-        let (_, result) = drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            10 + offset,
-        );
+        let (_, result) = drive(&mut guard, command, signature_failure(stderr), 10 + offset);
         assert!(!result.contains("Same error pattern"), "{result}");
-        assert!(!advisory.advisory_cooldown(false), "turn {offset}");
+        assert_eq!(guard.last_repeat_error_advisory, Some(3), "turn {offset}");
     }
     let values = events_at(&events);
     assert_eq!(
@@ -724,33 +587,18 @@ fn repeat_error_advisory_fires_in_the_first_three_turns_then_cools_down() {
         1,
         "{values:?}"
     );
-    advisory.apply(true, "Bash", false);
-    let (_, result) = drive(
-        &mut guard,
-        &mut advisory,
-        "theta",
-        signature_failure(stderr),
-        20,
-    );
+    let (_, result) = drive(&mut guard, "theta", signature_failure(stderr), 20);
     assert!(result.contains("Same error pattern repeated"), "{result}");
 }
 
 #[test]
-fn repeat_error_advisory_cools_down_when_the_1417_advisory_is_off() {
+fn repeat_error_advisory_cools_down_without_the_1417_advisory() {
     let dir = tempfile::tempdir().unwrap();
     let events = guard_events_path(dir.path());
     let mut guard = guard_at(dir.path());
-    let mut advisory = StagnationAdvisory::default();
     let stderr = "AssertionError: value mismatch";
     for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        advisory.apply(false, "Bash", false);
-        let (_, result) = drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            index,
-        );
+        let (_, result) = drive(&mut guard, command, signature_failure(stderr), index);
         if index == 2 {
             assert!(
                 result.contains("Same error pattern repeated 3x."),
@@ -761,14 +609,7 @@ fn repeat_error_advisory_cools_down_when_the_1417_advisory_is_off() {
         }
     }
     for (offset, command) in ["delta", "epsilon", "zeta", "eta"].into_iter().enumerate() {
-        advisory.apply(false, "Bash", false);
-        let (_, result) = drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            10 + offset,
-        );
+        let (_, result) = drive(&mut guard, command, signature_failure(stderr), 10 + offset);
         assert!(!result.contains("Same error pattern"), "{result}");
     }
     let values = events_at(&events);
@@ -780,14 +621,7 @@ fn repeat_error_advisory_cools_down_when_the_1417_advisory_is_off() {
         1,
         "{values:?}"
     );
-    advisory.apply(false, "Bash", false);
-    let (_, result) = drive(
-        &mut guard,
-        &mut advisory,
-        "theta",
-        signature_failure(stderr),
-        20,
-    );
+    let (_, result) = drive(&mut guard, "theta", signature_failure(stderr), 20);
     assert!(result.contains("Same error pattern repeated"), "{result}");
 }
 
@@ -806,25 +640,17 @@ fn corpus_fixture_matches_the_emitted_event_shapes() {
     let dir = tempfile::tempdir().unwrap();
     let events = dir.path().join("events.jsonl");
     let mut guard = RepeatFailureGuard::with_paths(dir.path(), Some(&events));
-    let mut advisory = ready_advisory();
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 0);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 0);
     assert_eq!(blocked, None);
-    let (_, result) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 1);
+    let (_, result) = drive(&mut guard, "cmd", plain_failure(), 1);
     assert!(result.ends_with(NOTICE_MESSAGE));
-    let (blocked, _) = drive(&mut guard, &mut advisory, "cmd", plain_failure(), 2);
+    let (blocked, _) = drive(&mut guard, "cmd", plain_failure(), 2);
     assert_eq!(blocked, Some(BLOCK_MESSAGE));
 
-    let mut advisory = ready_advisory();
     let mut guard = RepeatFailureGuard::with_paths(dir.path(), Some(&events));
     let stderr = "AssertionError: value mismatch";
     for (index, command) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
-        drive(
-            &mut guard,
-            &mut advisory,
-            command,
-            signature_failure(stderr),
-            index,
-        );
+        drive(&mut guard, command, signature_failure(stderr), index);
     }
     let emitted = events_at(&events);
     let expected = CORPUS_FIXTURE

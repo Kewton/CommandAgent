@@ -751,6 +751,48 @@ fn saved_file(
         original_lines,
         saved_head_lines,
         spill_index: 1,
+        dropped_bytes: 0,
+        captured_total_bytes: original_bytes as u64,
+        original_head_lines: Some(saved_head_lines),
+    })
+}
+
+fn saved_file_with_dropped(
+    path: &str,
+    file_truncated: bool,
+    original_bytes: usize,
+    original_lines: usize,
+    saved_head_lines: usize,
+    dropped_bytes: u64,
+) -> SpillSave {
+    SpillSave::Saved(crate::tools::output_spill::SavedSpill {
+        path: std::path::PathBuf::from(path),
+        file_truncated,
+        original_bytes,
+        original_lines,
+        saved_head_lines,
+        spill_index: 1,
+        dropped_bytes,
+        captured_total_bytes: original_bytes as u64,
+        original_head_lines: Some(saved_head_lines),
+    })
+}
+
+fn saved_file_with_dropped_head_lines(
+    path: &str,
+    head_lines: Option<usize>,
+    dropped_bytes: u64,
+) -> SpillSave {
+    SpillSave::Saved(crate::tools::output_spill::SavedSpill {
+        path: std::path::PathBuf::from(path),
+        file_truncated: true,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        saved_head_lines: 400,
+        spill_index: 1,
+        dropped_bytes,
+        captured_total_bytes: 9_437_184,
+        original_head_lines: head_lines,
     })
 }
 
@@ -779,6 +821,10 @@ fn deliver(
         (stderr_spec, stderr_range.clone(), stderr_offset),
     ] {
         if let Some(spec) = spec {
+            let dropped_bytes = match &spec.save {
+                SpillSave::Saved(saved) => saved.dropped_bytes,
+                SpillSave::Skipped(_) => 0,
+            };
             streams.push(SpillStream {
                 stream: spec.stream,
                 stream_range: range,
@@ -790,6 +836,7 @@ fn deliver(
                 byte_basis: spec.byte_basis,
                 save: spec.save,
                 tail_starts_line: spec.tail_starts_line,
+                dropped_bytes,
             });
         }
     }
@@ -799,6 +846,7 @@ fn deliver(
         stderr_range,
         streams,
         pending_streams: Vec::new(),
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -1227,6 +1275,7 @@ fn deliver_pending(
         stderr_range,
         streams: Vec::new(),
         pending_streams,
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -1251,6 +1300,9 @@ fn history_with_pending_save(
             original_lines: content.lines().count(),
             saved_head_lines: 0,
             spill_index: 1,
+            dropped_bytes: 0,
+            captured_total_bytes: content.len() as u64,
+            original_head_lines: Some(content.lines().count()),
         })
     };
     super::bash_history_content_with_delivery(
@@ -1547,6 +1599,9 @@ fn history_with_save_dir(
             original_lines: content.lines().count(),
             saved_head_lines: 0,
             spill_index: index,
+            dropped_bytes: 0,
+            captured_total_bytes: content.len() as u64,
+            original_head_lines: Some(content.lines().count()),
         })
     };
     super::bash_history_content_with_delivery(
@@ -1758,6 +1813,7 @@ fn issue1473_b3_budget_reselection_saves_newly_cut_stderr_shape_a() {
         Some(std::path::Path::new(SMALL_SAVE_DIR)),
         stdout_len,
         1,
+        false,
     ) + 1;
     let (half, stderr_len) = fixed_sections_len(&formatted, &notice, reservation);
     let (stdout, _tail_rel) = stdout_with_tail_token(stdout_len, half);
@@ -1820,7 +1876,7 @@ fn issue1473_b3_budget_reselection_saves_newly_cut_stderr_shape_b() {
     let saved_path = format!("{SMALL_SAVE_DIR}/999999-stdout.log");
     let save = saved_file(&saved_path, false, stdout_len, 1, 0);
     let reservation =
-        super::max_byte_guidance_len(StreamKind::Stdout, &save, false, true, stdout_len, 1) + 1;
+        super::max_byte_guidance_len(StreamKind::Stdout, &save, false, true, stdout_len, 1, 0) + 1;
     let (half, stderr_len) = fixed_sections_len(&formatted, &notice, reservation);
     let (stdout, _tail_rel) = stdout_with_tail_token(stdout_len, half);
     let stderr = "c".repeat(stderr_len);
@@ -1932,6 +1988,10 @@ fn deliver_property(
         (stderr_spec, stderr_range.clone(), stderr_offset),
     ] {
         if let Some(spec) = spec {
+            let dropped_bytes = match &spec.save {
+                SpillSave::Saved(saved) => saved.dropped_bytes,
+                SpillSave::Skipped(_) => 0,
+            };
             streams.push(SpillStream {
                 stream: spec.stream,
                 stream_range: range,
@@ -1943,6 +2003,7 @@ fn deliver_property(
                 byte_basis: spec.byte_basis,
                 save: spec.save,
                 tail_starts_line: spec.tail_starts_line,
+                dropped_bytes,
             });
         }
     }
@@ -1963,6 +2024,7 @@ fn deliver_property(
         stderr_range,
         streams,
         pending_streams,
+        dropped_streams: Vec::new(),
         reads_saved_output: false,
     };
     (formatted, delivery)
@@ -2600,4 +2662,326 @@ fn issue1473_format_outcome_has_no_saved_path_while_history_guidance_does() {
         guidance.contains(&format!("{SMALL_SAVE_DIR}/999999-stdout.log")),
         "{guidance}"
     );
+}
+
+#[test]
+fn issue1472_dropped_line_guidance_avoids_full_and_original_line_numbers() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 1001, 1150);
+    let marker = "[commandagent: bash output truncated: omitted 26000 bytes between the kept first 8000 and last 16000 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        byte_basis: false,
+        save: saved_file_with_dropped(STRUCT_STDOUT, true, 9_000_000, 200_000, 312, 1_048_576),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped guidance");
+    assert!(!guidance.contains("full"), "{guidance}");
+    assert!(!guidance.contains("are omitted above"), "{guidance}");
+    assert!(!guidance.contains("of 200000"), "{guidance}");
+    assert!(
+        guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("sed -n '1,200p'"), "{guidance}");
+    assert!(
+        guidance.contains("original lines 1-312 keep their numbers"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_guidance_clamps_sed_range_to_safe_head_lines() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 1001, 1150);
+    let marker = "[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        byte_basis: false,
+        save: saved_file_with_dropped_head_lines(STRUCT_STDOUT, Some(5), 1_048_576),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped guidance");
+    assert!(guidance.contains("sed -n '1,5p'"), "{guidance}");
+    assert!(!guidance.contains("sed -n '1,200p'"), "{guidance}");
+    assert!(
+        guidance.contains("original lines 1-5 keep their numbers"),
+        "{guidance}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_guidance_without_safe_head_lines_uses_grep_only() {
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 1001, 1150);
+    let marker = "[commandagent: bash output truncated: the middle was omitted; capture dropped 1048576 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 200_000,
+        byte_basis: false,
+        save: saved_file_with_dropped_head_lines(STRUCT_STDOUT, None, 1_048_576),
+        tail_starts_line: true,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped guidance");
+    assert!(!guidance.contains("sed -n"), "{guidance}");
+    assert!(guidance.contains("grep -n PATTERN"), "{guidance}");
+    assert!(!guidance.contains("original lines"), "{guidance}");
+}
+
+#[test]
+fn issue1472_dropped_byte_guidance_avoids_full_and_original_byte_totals() {
+    let head = "a".repeat(8_000);
+    let tail = "b".repeat(16_000);
+    let marker = "[commandagent: marker]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range,
+        marker_range,
+        tail_range,
+        original_bytes: 9_000_000,
+        original_lines: 1,
+        byte_basis: true,
+        save: saved_file_with_dropped(STRUCT_STDOUT, true, 9_000_000, 1, 0, 1_048_576),
+        tail_starts_line: false,
+    };
+    let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    let guidance = stored
+        .lines()
+        .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+        .expect("dropped byte guidance");
+    assert!(!guidance.contains("full"), "{guidance}");
+    assert!(!guidance.contains("of 9000000"), "{guidance}");
+    assert!(
+        guidance.contains("part of it is omitted above"),
+        "{guidance}"
+    );
+    assert!(guidance.contains("tail -c +1"), "{guidance}");
+}
+
+fn push_dropped_stream(delivery: &mut SpillDelivery, stream: StreamKind) {
+    let stream_range = match stream {
+        StreamKind::Stdout => delivery.stdout_range.clone(),
+        StreamKind::Stderr => delivery.stderr_range.clone(),
+    };
+    delivery.dropped_streams.push(UnsavedStream {
+        stream,
+        stream_range,
+    });
+}
+
+fn dropped_guidance_line(stored: &str, stream: StreamKind) -> &str {
+    let prefix = format!(
+        "[commandagent: truncated {} output not saved: ",
+        stream.as_str()
+    );
+    let line = stored
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no dropped guidance for {stream:?} in {stored}"));
+    assert!(!line.contains("full"), "{line}");
+    assert!(!line.contains("; lines "), "{line}");
+    assert!(!line.contains("; bytes "), "{line}");
+    assert!(!line.contains("original lines"), "{line}");
+    assert!(!line.contains("sed -n"), "{line}");
+    assert!(!line.contains("tail -c"), "{line}");
+    line
+}
+
+#[test]
+fn issue1472_pending_order_keeps_stderr_saved_with_long_path() {
+    let stdout = numbered("drop-out", 1, 200);
+    let stderr = numbered("keep-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stderr],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    let long_dir = format!("/tmp/commandagent-501/s/{}/bash", "p".repeat(380));
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_save_dir(&formatted, &delivery, &recorded, &long_dir, 1);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{stored}");
+    assert_eq!(saves[0].0, StreamKind::Stderr);
+    drop(saves);
+    let saved = saved_guidance_line(&stored, StreamKind::Stderr);
+    assert!(saved.contains(&long_dir), "{saved}");
+    assert!(
+        !stored.contains("[commandagent: truncated stdout output not saved:"),
+        "{stored}"
+    );
+    assert!(!stored.contains("full stdout"), "{stored}");
+}
+
+#[test]
+fn issue1472_pending_order_places_stdout_before_stderr_in_guidance() {
+    let stdout = numbered("drop-out", 1, 200);
+    let stderr = numbered("keep-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stderr],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(
+        recorded
+            .borrow()
+            .iter()
+            .any(|(stream, _)| *stream == StreamKind::Stderr)
+    );
+    assert!(
+        !recorded
+            .borrow()
+            .iter()
+            .any(|(stream, _)| *stream == StreamKind::Stdout)
+    );
+    let dropped = dropped_guidance_line(&stored, StreamKind::Stdout);
+    let saved = saved_guidance_line(&stored, StreamKind::Stderr);
+    assert!(
+        stored.find(dropped).expect("dropped line") < stored.find(saved).expect("saved line"),
+        "{stored}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_stderr_leaves_stdout_saved_without_numbers() {
+    let stdout = numbered("keep-out", 1, 200);
+    let stderr = numbered("drop-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stdout],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stderr);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let saves = recorded.borrow();
+    assert_eq!(saves.len(), 1, "{stored}");
+    assert_eq!(saves[0].0, StreamKind::Stdout);
+    drop(saves);
+    saved_guidance_line(&stored, StreamKind::Stdout);
+    let dropped = dropped_guidance_line(&stored, StreamKind::Stderr);
+    assert!(dropped.contains("not saved"), "{dropped}");
+}
+
+#[test]
+fn issue1472_both_dropped_streams_render_in_stdout_then_stderr_order() {
+    let stdout = numbered("drop-out", 1, 200);
+    let stderr = numbered("drop-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    push_dropped_stream(&mut delivery, StreamKind::Stderr);
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(recorded.borrow().is_empty());
+    let stdout_line = dropped_guidance_line(&stored, StreamKind::Stdout);
+    let stderr_line = dropped_guidance_line(&stored, StreamKind::Stderr);
+    assert!(
+        stored.find(stdout_line).expect("stdout line")
+            < stored.find(stderr_line).expect("stderr line"),
+        "{stored}"
+    );
+}
+
+#[test]
+fn issue1472_dropped_stream_shrunk_below_4000_bytes_has_no_save_or_wrong_guidance() {
+    let stdout = numbered("short-drop", 1, 50);
+    assert!(stdout.len() <= 4_000, "{} bytes", stdout.len());
+    let stderr = "ok\n".to_string();
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    assert!(formatted.len() <= 4_000, "{} bytes", formatted.len());
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    assert!(recorded.borrow().is_empty());
+    assert_eq!(stored, formatted);
+    assert!(!stored.contains("not saved"), "{stored}");
+    assert!(!stored.contains("saved to "), "{stored}");
+
+    let stdout = numbered("mid-drop", 1, 100);
+    assert!(stdout.len() <= 4_000, "{} bytes", stdout.len());
+    let stderr = numbered("other-err", 1, 200);
+    let (formatted, mut delivery) = deliver_pending(
+        BashOutcomeKind::Success,
+        "exit status: 0",
+        "command succeeded",
+        &stdout,
+        &stderr,
+        &[StreamKind::Stderr],
+    );
+    push_dropped_stream(&mut delivery, StreamKind::Stdout);
+    assert!(formatted.len() > 4_000, "{} bytes", formatted.len());
+    let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let stored = history_with_pending_save(&formatted, &delivery, &recorded);
+    assert_bounded(&stored);
+    let dropped = dropped_guidance_line(&stored, StreamKind::Stdout);
+    assert!(dropped.contains("not saved"), "{dropped}");
 }
