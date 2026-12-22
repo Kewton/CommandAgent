@@ -1404,6 +1404,8 @@ fn preset_toml_rejects_invalid_values() {
 
 const CHILD_ENV: &str = "ONBOARDING_TEST_CHILD";
 const WORKSPACE_ENV: &str = "ONBOARDING_TEST_WORKSPACE";
+const OLLAMA_HOST_CHILD_ENV: &str = "ONBOARDING_TEST_OLLAMA_HOST_CHILD";
+const EXPECTED_OLLAMA_HOST_ENV: &str = "ONBOARDING_TEST_EXPECTED_OLLAMA_HOST";
 
 fn run_child_test(test: &str, env: &[(&str, &str)]) -> String {
     let (_, module) = module_path!().split_once("::").expect("module path");
@@ -1432,6 +1434,19 @@ fn preset_parser_child() {
     let cli = Cli::parse_from(["commandagent", "--cwd", workspace.to_str().expect("utf8")]);
     let config = crate::config::Config::from_cli(cli).expect("strict config parser accepts preset");
     assert!(!config.model.is_empty());
+}
+
+#[test]
+fn ollama_host_preset_child() {
+    if std::env::var_os(OLLAMA_HOST_CHILD_ENV).is_none() {
+        return;
+    }
+    let workspace = PathBuf::from(std::env::var_os(WORKSPACE_ENV).expect("workspace env"));
+    let expected = std::env::var(EXPECTED_OLLAMA_HOST_ENV).expect("expected ollama host");
+    let cli = Cli::parse_from(["commandagent", "--cwd", workspace.to_str().expect("utf8")]);
+    let config = crate::config::Config::from_cli(cli).expect("strict config parser accepts preset");
+    assert_eq!(config.provider, crate::config::Provider::Ollama);
+    assert_eq!(config.ollama_host, expected);
 }
 
 #[test]
@@ -1783,10 +1798,104 @@ fn explicit_init_local_ollama_writes_private_config_and_continues_to_repl() {
     assert!(text.contains("default_preset = \"default\""));
     assert!(text.contains("provider = \"ollama\""));
     assert!(text.contains("model = \"qwen3:latest\""));
+    assert!(!text.contains("ollama_host"), "{text}");
     let metadata = std::fs::metadata(&path).expect("config metadata");
     assert_eq!(metadata.mode() & 0o777, 0o600);
     assert_eq!(metadata.nlink(), 1);
     assert!(terminal.combined().contains("Ollama"));
+}
+
+#[test]
+fn explicit_init_custom_ollama_host_writes_preset_and_resolves() {
+    let home = tempfile::tempdir().expect("home");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let (cli, provider_options) = parse_cli(&[]);
+    let env = MapEnv::new(&[]);
+    let mut detection = ollama_detection("qwen3:latest");
+    detection.ollama_base = Some("http://127.0.0.1:18011".to_string());
+    let config = WizardConfig::new(home.path(), workspace.path(), &env).detection(detection);
+    let mut terminal = ScriptedTerminal::tty().with_lines(&[""]);
+    let probe_calls = AtomicUsize::new(0);
+    let exit = run_explicit_ctx(
+        &config,
+        &mut terminal,
+        &cli,
+        &provider_options,
+        &probe_calls,
+    )
+    .expect("explicit init");
+    assert!(!exit);
+    let text = std::fs::read_to_string(home.path().join(".commandagent/config.toml"))
+        .expect("config text");
+    assert!(text.contains("default_preset = \"default\""), "{text}");
+    assert!(text.contains("provider = \"ollama\""), "{text}");
+    assert!(
+        text.contains("ollama_host = \"http://127.0.0.1:18011\""),
+        "{text}"
+    );
+    assert!(text.contains("model = \"qwen3:latest\""), "{text}");
+    run_child_test(
+        "ollama_host_preset_child",
+        &[
+            (OLLAMA_HOST_CHILD_ENV, "1"),
+            ("HOME", home.path().to_str().expect("utf8")),
+            (WORKSPACE_ENV, workspace.path().to_str().expect("utf8")),
+            (EXPECTED_OLLAMA_HOST_ENV, "http://127.0.0.1:18011"),
+        ],
+    );
+}
+
+#[test]
+fn preset_toml_writes_ollama_host_only_when_non_default() {
+    let draft = PresetDraft {
+        provider: PresetProvider::Ollama,
+        base_url: None,
+        model: "qwen3:latest".to_string(),
+    };
+    let default = write_config::preset_toml_with_ollama_host(
+        "default",
+        &draft,
+        Some("http://localhost:11434/"),
+    )
+    .expect("fragment");
+    assert_eq!(
+        default,
+        "default_preset = \"default\"\n\n[preset.default]\nprovider = \"ollama\"\nmodel = \"qwen3:latest\"\n"
+    );
+    let custom = write_config::preset_toml_with_ollama_host(
+        "default",
+        &draft,
+        Some("http://127.0.0.1:18011/v1/"),
+    )
+    .expect("fragment");
+    assert!(
+        custom.contains("ollama_host = \"http://127.0.0.1:18011\"\n"),
+        "{custom}"
+    );
+    for bad in [
+        "http://user:secret@127.0.0.1:11434",
+        "http://127.0.0.1:11434?token=secret",
+        "ftp://127.0.0.1:11434",
+    ] {
+        assert!(
+            write_config::preset_toml_with_ollama_host("default", &draft, Some(bad)).is_none(),
+            "{bad:?} must be refused"
+        );
+    }
+    let wrong_provider = PresetDraft {
+        provider: PresetProvider::OpenAi,
+        base_url: None,
+        model: "gpt-5.6-terra".to_string(),
+    };
+    assert!(write_config::preset_toml_with_ollama_host("default", &wrong_provider, None).is_some());
+    assert!(
+        write_config::preset_toml_with_ollama_host(
+            "default",
+            &wrong_provider,
+            Some("http://127.0.0.1:18011"),
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -3029,7 +3138,7 @@ fn wizard_applies_ollama_and_lm_studio_host_overrides_to_probe_endpoints() {
         credentials_snapshot: &snapshot,
         create_ops: default_create_ops(),
         probe_deadline: Duration::from_millis(50),
-        ollama_host: Some(&cli.ollama_host),
+        ollama_host: cli.ollama_host.as_deref(),
         lm_studio_host: Some(&cli.lm_studio_host),
     };
     let mut terminal = ScriptedTerminal::tty();

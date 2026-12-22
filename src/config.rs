@@ -19,6 +19,7 @@ pub(crate) mod default_preset;
 mod env_deferral;
 pub(crate) mod lang;
 mod num_predict;
+pub(crate) mod ollama_host;
 pub mod openrouter_routing;
 mod preset_keys;
 pub(crate) mod provider_compat;
@@ -524,6 +525,7 @@ struct PresetConfig {
     model: Option<Sourced<String>>,
     provider: Option<Sourced<ProviderSelection>>,
     base_url: Option<Sourced<String>>,
+    ollama_host: Option<Sourced<String>>,
     api_key_env: Option<Sourced<String>>,
     openai_api: Option<Sourced<OpenAiApi>>,
     tool_protocol: Option<Sourced<ToolProtocol>>,
@@ -857,6 +859,10 @@ impl Config {
         let replay = compatible_reasoning_replay::resolve(&preset, openai_compatible.is_some())?;
         let stream_timeouts = stream_timeouts::resolve(&cli, preset.as_ref());
         let step_wall_clock_preset = preset_keys::preset_step_wall_clock_cap(&preset);
+        let any_ollama_role = provider.value.provider() == Provider::Ollama
+            || planner_provider.value.provider() == Provider::Ollama
+            || classifier_provider.value.provider() == Provider::Ollama;
+        let ollama_host = ollama_host::resolve(&cli, &preset, any_ollama_role)?;
         let field_sources = ConfigFieldSources {
             model: model.source.clone(),
             provider: provider.source.clone(),
@@ -911,7 +917,7 @@ impl Config {
             classifier_model: classifier_model.value,
             classifier_provider: classifier_provider.value.provider(),
             openai_compatible,
-            ollama_host: cli.ollama_host,
+            ollama_host,
             ollama_think,
             lm_studio_host: normalize_lm_studio_host(&cli.lm_studio_host)?,
             num_predict: num_predict.value,

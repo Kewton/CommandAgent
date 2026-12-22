@@ -281,6 +281,7 @@ pub(super) fn merge_inherited_preset(target: &mut PresetConfig, source: &PresetC
     merge_preset_field(&mut target.model, &source.model);
     merge_preset_field(&mut target.provider, &source.provider);
     merge_preset_field(&mut target.base_url, &source.base_url);
+    super::ollama_host::merge_inherited(target, source);
     merge_preset_field(&mut target.api_key_env, &source.api_key_env);
     merge_preset_field(&mut target.openai_api, &source.openai_api);
     merge_preset_field(&mut target.tool_protocol, &source.tool_protocol);
@@ -367,6 +368,7 @@ pub(super) fn parse_preset_key(
                 source,
             ))
         }
+        "ollama_host" => super::ollama_host::parse(preset, path, line_no, name, value, source)?,
         "api_key_env" => {
             preset.api_key_env = Some(sourced(
                 parse_string_value(path, line_no, &full_key, value)?,

@@ -65,6 +65,16 @@ fn valid_preset_name(name: &str) -> bool {
 /// Render a complete `default_preset` + `[preset.<name>]` fragment. Returns
 /// `None` when any value would not be accepted by the strict config parser.
 pub(crate) fn preset_toml(name: &str, draft: &PresetDraft) -> Option<String> {
+    preset_toml_with_ollama_host(name, draft, None)
+}
+
+/// Render the same fragment, adding `ollama_host` when an `ollama` preset was
+/// detected on a non-default host. The default host emits no line.
+pub(crate) fn preset_toml_with_ollama_host(
+    name: &str,
+    draft: &PresetDraft,
+    ollama_host: Option<&str>,
+) -> Option<String> {
     if !valid_preset_name(name) || !detect::model_id_writable(&draft.model) {
         return None;
     }
@@ -80,6 +90,22 @@ pub(crate) fn preset_toml(name: &str, draft: &PresetDraft) -> Option<String> {
             None
         }
     };
+    let ollama_host = match draft.provider {
+        PresetProvider::Ollama => match ollama_host {
+            Some(raw) => {
+                let normalized = crate::config::ollama_host::normalize(raw).ok()?;
+                (normalized != crate::config::ollama_host::DEFAULT_OLLAMA_HOST)
+                    .then_some(normalized)
+            }
+            None => None,
+        },
+        _ => {
+            if ollama_host.is_some() {
+                return None;
+            }
+            None
+        }
+    };
     if draft.provider == PresetProvider::OpenAi {
         crate::openai_model::validate_strict_id(&draft.model, "executor").ok()?;
     }
@@ -87,6 +113,9 @@ pub(crate) fn preset_toml(name: &str, draft: &PresetDraft) -> Option<String> {
     text.push_str(&format!("default_preset = \"{name}\"\n\n"));
     text.push_str(&format!("[preset.{name}]\n"));
     text.push_str(&format!("provider = \"{}\"\n", draft.provider.as_str()));
+    if let Some(ollama_host) = ollama_host {
+        text.push_str(&format!("ollama_host = \"{ollama_host}\"\n"));
+    }
     if let Some(base_url) = base_url {
         text.push_str(&format!("base_url = \"{base_url}\"\n"));
     }
@@ -192,6 +221,7 @@ fn existing_outcome(
     existing_fd: &std::os::fd::OwnedFd,
     path: &Path,
     draft: &PresetDraft,
+    ollama_host: Option<&str>,
 ) -> anyhow::Result<ConfigOutcome> {
     let bytes = super::secure_fs::read_bounded(existing_fd, path)?;
     let name = if bytes.len() > MAX_DOTENV_BYTES {
@@ -202,7 +232,7 @@ fn existing_outcome(
             Err(_) => DEFAULT_PRESET_NAME.to_string(),
         }
     };
-    let fragment = preset_toml(&name, draft).ok_or_else(|| {
+    let fragment = preset_toml_with_ollama_host(&name, draft, ollama_host).ok_or_else(|| {
         anyhow::anyhow!("{}: could not build the preset fragment", path.display())
     })?;
     Ok(ConfigOutcome::Existing {
@@ -217,6 +247,16 @@ pub(crate) fn write_config(
     draft: &PresetDraft,
     ops: &super::secure_fs::CreateOps,
 ) -> anyhow::Result<ConfigOutcome> {
+    write_config_with_ollama_host(base, draft, None, ops)
+}
+
+#[cfg(unix)]
+pub(crate) fn write_config_with_ollama_host(
+    base: &Path,
+    draft: &PresetDraft,
+    ollama_host: Option<&str>,
+    ops: &super::secure_fs::CreateOps,
+) -> anyhow::Result<ConfigOutcome> {
     use std::os::fd::AsRawFd;
 
     let base_fd = super::secure_fs::open_base(base)?;
@@ -224,11 +264,12 @@ pub(crate) fn write_config(
     let path = config_path(base);
     let name = c"config.toml";
     if let Some(existing) = super::secure_fs::open_existing(dir.as_raw_fd(), name, &path, false)? {
-        return existing_outcome(&existing, &path, draft);
+        return existing_outcome(&existing, &path, draft, ollama_host);
     }
-    let fragment = preset_toml(DEFAULT_PRESET_NAME, draft).ok_or_else(|| {
-        anyhow::anyhow!("{}: could not build the preset fragment", path.display())
-    })?;
+    let fragment = preset_toml_with_ollama_host(DEFAULT_PRESET_NAME, draft, ollama_host)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{}: could not build the preset fragment", path.display())
+        })?;
     match super::secure_fs::create_new_file(dir.as_raw_fd(), name, &path, fragment.as_bytes(), ops)?
     {
         super::secure_fs::CreateOutcome::Created => Ok(ConfigOutcome::Written(path)),
@@ -237,7 +278,7 @@ pub(crate) fn write_config(
                 .ok_or_else(|| {
                     anyhow::anyhow!("{}: could not create the file atomically", path.display())
                 })?;
-            existing_outcome(&existing, &path, draft)
+            existing_outcome(&existing, &path, draft, ollama_host)
         }
         super::secure_fs::CreateOutcome::Unsupported => Ok(ConfigOutcome::Unsupported(path)),
     }
@@ -247,11 +288,22 @@ pub(crate) fn write_config(
 pub(crate) fn write_config(
     base: &Path,
     draft: &PresetDraft,
+    ops: &(),
+) -> anyhow::Result<ConfigOutcome> {
+    write_config_with_ollama_host(base, draft, None, ops)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_config_with_ollama_host(
+    base: &Path,
+    draft: &PresetDraft,
+    ollama_host: Option<&str>,
     _ops: &(),
 ) -> anyhow::Result<ConfigOutcome> {
     let path = config_path(base);
-    let _fragment = preset_toml(DEFAULT_PRESET_NAME, draft).ok_or_else(|| {
-        anyhow::anyhow!("{}: could not build the preset fragment", path.display())
-    })?;
+    let _fragment = preset_toml_with_ollama_host(DEFAULT_PRESET_NAME, draft, ollama_host)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{}: could not build the preset fragment", path.display())
+        })?;
     Ok(ConfigOutcome::Unsupported(path))
 }
