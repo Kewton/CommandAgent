@@ -43,12 +43,29 @@ pub fn render_gate_one_for_events_with_locale(
     events_path: Option<&std::path::Path>,
     locale: GateOneLocale,
 ) -> anyhow::Result<String> {
+    render_gate_one_for_events_with_locale_and_note(
+        identity,
+        pack_locator,
+        events_path,
+        locale,
+        None,
+    )
+}
+
+pub fn render_gate_one_for_events_with_locale_and_note(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+    note: Option<&str>,
+) -> anyhow::Result<String> {
     render_gate_one_for_surface(
         identity,
         pack_locator,
         GateOneSurface::Cli,
         events_path,
         locale,
+        note,
     )
 }
 
@@ -62,6 +79,7 @@ pub fn render_gate_one_for_gui(
         GateOneSurface::Gui,
         None,
         GateOneLocale::Ja,
+        None,
     )
 }
 
@@ -90,6 +108,7 @@ pub(super) fn render_gate_one_compact_for_events_with_locale(
         GateOneSurface::CliCompact,
         events_path,
         locale,
+        None,
     )
 }
 
@@ -99,10 +118,13 @@ fn render_gate_one_for_surface(
     surface: GateOneSurface,
     events_path: Option<&std::path::Path>,
     locale: GateOneLocale,
+    note: Option<&str>,
 ) -> anyhow::Result<String> {
     validate_complete_identity_with_locator(identity, pack_locator)?;
     if surface == GateOneSurface::CliCompact {
-        let raw = super::compact_presentation::compact_card_body(identity, pack_locator, locale)?;
+        let mut raw =
+            super::compact_presentation::compact_card_body(identity, pack_locator, locale)?;
+        append_trailing_note(&mut raw, note);
         return Ok(crate::eval_events::final_sink_with_format(
             &raw,
             events_path,
@@ -264,7 +286,8 @@ fn render_gate_one_for_surface(
             }
         },
     ]);
-    let raw = lines.join("\n");
+    let mut raw = lines.join("\n");
+    append_trailing_note(&mut raw, note);
     Ok(crate::eval_events::final_sink_with_format(
         &raw,
         events_path,
@@ -275,6 +298,13 @@ fn render_gate_one_for_surface(
         None,
         |heading, value| (heading == copy.request_heading).then(|| inline(value)),
     ))
+}
+
+fn append_trailing_note(raw: &mut String, note: Option<&str>) {
+    if let Some(note) = note {
+        raw.push_str("\n\n");
+        raw.push_str(note);
+    }
 }
 
 fn duration_estimate_line(identity: &ConfirmationIdentity, locale: GateOneLocale) -> String {

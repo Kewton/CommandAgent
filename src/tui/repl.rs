@@ -986,11 +986,14 @@ fn render_gate_one_detail(
 ) -> anyhow::Result<String> {
     match state {
         crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { identity, .. } => {
-            let card = render_gate_one_full_card(config, identity, pack_context)?;
-            let Some(note) = gate_one_detail_pin_note(config, identity) else {
-                return Ok(card);
-            };
-            Ok(format!("{card}\n\n{note}"))
+            let note = gate_one_detail_pin_note(config, identity);
+            crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale_and_note(
+                identity,
+                pack_context.locator(),
+                config.eval_events_path.as_deref(),
+                pack_context.locale(),
+                note.as_deref(),
+            )
         }
         _ => Ok(DETAIL_REQUIRES_GATE_ONE.to_string()),
     }
@@ -999,7 +1002,8 @@ fn render_gate_one_detail(
 /// A short note appended to `/detail` when the live model/provider settings no
 /// longer match the pins the awaiting Gate 1 card froze. It names the changed
 /// roles, says the approval will be refused, and gives the recovery steps. The
-/// note goes through the same final sink as the card itself.
+/// caller passes it to the Gate 1 renderer so the card and the note share one
+/// final sink.
 fn gate_one_detail_pin_note(
     config: &Config,
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
@@ -1009,20 +1013,14 @@ fn gate_one_detail_pin_note(
         return None;
     }
     let display = crate::tui::boundary_shell::pin_check::display_value;
-    let raw = format!(
+    Some(format!(
         "Note: model or provider changed since this Gate 1 card was shown ({}); approval of this card will be refused. Current settings: executor {} / {}, planner {} / {}. Submit the request again to review a new Gate 1 card, restore the previous model/provider, or run /cancel.",
         changed.join(", "),
         display(config.provider_label(crate::config::ProviderRole::Executor)),
         display(&config.model),
         display(config.provider_label(crate::config::ProviderRole::Planner)),
         display(&config.planner_model),
-    );
-    let note = crate::eval_events::final_sink(
-        &raw,
-        config.eval_events_path.as_deref(),
-        Some(std::path::Path::new(&identity.workspace)),
-    );
-    (!note.is_empty()).then_some(note)
+    ))
 }
 
 fn generic_pack_refusal(
