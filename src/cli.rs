@@ -469,7 +469,7 @@ pub struct Cli {
         hide_short_help = true,
         long,
         help_heading = "Models and Providers",
-        help = "Set the Ollama server base URL used by CommandAgent."
+        help = "Set the Ollama server base URL used by CommandAgent; overrides a preset ollama_host [default: http://localhost:11434]"
     )]
     pub ollama_host: Option<String>,
     #[arg(
