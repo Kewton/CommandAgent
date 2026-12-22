@@ -478,10 +478,11 @@ pub fn prepare_continuation(
             Some(workspace),
         )?;
         match last {
-            Some(session) => {
-                let history = super::directive_session::render_history(
+            Some((session, executed_rounds)) => {
+                let history = super::directive_session::render_history_with_executed_rounds(
                     session.session(),
                     directive.artifact().round,
+                    &executed_rounds,
                     super::directive_session::MAX_HISTORY_RENDERED_BYTES,
                 )?;
                 continuation_plan_bytes_with_history(&source_bytes, directive, &history)?
@@ -1137,6 +1138,18 @@ mod tests {
         .unwrap();
     }
 
+    fn inject_result(sessions: &Path, round: u32, result: serde_json::Value) {
+        let persisted =
+            super::super::directive_session::load_for_target(sessions, "run-001").unwrap();
+        let path = persisted.path().to_path_buf();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["rounds"][round as usize - 1]["result"] = result;
+        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
     #[test]
     fn gate_four_unconfirmed_restart_keeps_history_free_of_the_unconfirmed_round() {
         let root = tempfile::tempdir().unwrap();
@@ -1163,6 +1176,126 @@ mod tests {
             "{derived}"
         );
         assert!(derived.contains("confirmed second directive"), "{derived}");
+        let session =
+            super::super::directive_session::load_for_target(&sessions, "run-001").unwrap();
+        assert!(session.session().rounds[0].result.is_none());
+    }
+
+    #[test]
+    fn gate_four_fake_result_before_executed_round_is_excluded_from_history() {
+        let root = tempfile::tempdir().unwrap();
+        let events = gate_four_evidence(root.path());
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        session_directive(
+            &artifacts,
+            &sessions,
+            "fake-result unconfirmed first",
+            1,
+            10,
+        );
+        inject_result(
+            &sessions,
+            1,
+            serde_json::json!({
+                "verdict": "failed",
+                "stop_reason": "invented fake result one",
+                "evidence_source": "invented-one",
+            }),
+        );
+        let second = session_directive(&artifacts, &sessions, "executed second directive", 2, 20);
+        mark_executed(root.path(), &second);
+        super::super::directive_session::record_latest_result(
+            &sessions, "run-001", 2, &events, None,
+        )
+        .unwrap();
+        let third = session_directive(&artifacts, &sessions, "confirmed third directive", 3, 30);
+
+        let continuation = prepare_continuation(root.path(), &events, &third).unwrap();
+        let derived = std::fs::read_to_string(continuation.plan_path).unwrap();
+        assert!(derived.contains("<human_directive_history>"), "{derived}");
+        assert!(derived.contains("prior_rounds=1"), "{derived}");
+        assert!(derived.contains("- round=2 "), "{derived}");
+        assert!(derived.contains("executed second directive"), "{derived}");
+        assert!(!derived.contains("- round=1 "), "{derived}");
+        assert!(
+            !derived.contains("fake-result unconfirmed first"),
+            "{derived}"
+        );
+        assert!(!derived.contains("invented fake result one"), "{derived}");
+    }
+
+    #[test]
+    fn gate_four_fake_result_after_executed_round_is_excluded_from_history() {
+        let root = tempfile::tempdir().unwrap();
+        let events = gate_four_evidence(root.path());
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = session_directive(&artifacts, &sessions, "executed first directive", 1, 10);
+        mark_executed(root.path(), &first);
+        super::super::directive_session::record_latest_result(
+            &sessions, "run-001", 1, &events, None,
+        )
+        .unwrap();
+        session_directive(
+            &artifacts,
+            &sessions,
+            "fake-result unconfirmed second",
+            2,
+            20,
+        );
+        inject_result(
+            &sessions,
+            2,
+            serde_json::json!({
+                "verdict": "failed",
+                "stop_reason": "invented fake result two",
+                "evidence_source": "invented-two",
+            }),
+        );
+        let third = session_directive(&artifacts, &sessions, "confirmed third directive", 3, 30);
+
+        let continuation = prepare_continuation(root.path(), &events, &third).unwrap();
+        let derived = std::fs::read_to_string(continuation.plan_path).unwrap();
+        assert!(derived.contains("<human_directive_history>"), "{derived}");
+        assert!(derived.contains("prior_rounds=1"), "{derived}");
+        assert!(derived.contains("- round=1 "), "{derived}");
+        assert!(derived.contains("executed first directive"), "{derived}");
+        assert!(!derived.contains("- round=2 "), "{derived}");
+        assert!(
+            !derived.contains("fake-result unconfirmed second"),
+            "{derived}"
+        );
+        assert!(!derived.contains("invented fake result two"), "{derived}");
+    }
+
+    #[test]
+    fn gate_four_confirmed_unexecuted_round_three_is_excluded_when_preparing_round_four() {
+        let root = tempfile::tempdir().unwrap();
+        let events = gate_four_evidence(root.path());
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let confirmations = root.path().join("boundary-directive-confirmations");
+        let first = session_directive(&artifacts, &sessions, "executed first directive", 1, 10);
+        mark_executed(root.path(), &first);
+        super::super::directive_session::record_latest_result(
+            &sessions, "run-001", 1, &events, None,
+        )
+        .unwrap();
+        session_directive(&artifacts, &sessions, "unconfirmed second directive", 2, 20);
+        let third = session_directive(&artifacts, &sessions, "confirmed unexecuted third", 3, 30);
+        super::confirm(&confirmations, &third).unwrap();
+        let fourth = session_directive(&artifacts, &sessions, "confirmed fourth directive", 4, 40);
+
+        let continuation = prepare_continuation(root.path(), &events, &fourth).unwrap();
+        let derived = std::fs::read_to_string(continuation.plan_path).unwrap();
+        assert!(derived.contains("<human_directive_history>"), "{derived}");
+        assert!(derived.contains("prior_rounds=1"), "{derived}");
+        assert!(derived.contains("- round=1 "), "{derived}");
+        assert!(derived.contains("executed first directive"), "{derived}");
+        assert!(!derived.contains("- round=2 "), "{derived}");
+        assert!(!derived.contains("- round=3 "), "{derived}");
+        assert!(!derived.contains("confirmed unexecuted third"), "{derived}");
     }
 
     #[test]
@@ -1394,5 +1527,26 @@ mod tests {
             std::fs::read(&confirmation_path).unwrap(),
             before_confirmation
         );
+    }
+
+    #[test]
+    fn run_metadata_rejects_invalid_directive_hash_before_path_use() {
+        let root = tempfile::tempdir().unwrap();
+        let continuation = DirectiveContinuation {
+            plan_path: root.path().join("plan.yaml"),
+            plan_workspace_path: ".anvil/plans/plan.yaml".to_string(),
+            target_run_id: "run-001".to_string(),
+            directive_round: 1,
+            directive_hash: "sha256:../escape".to_string(),
+            regression_freeze: None,
+        };
+        let error = persist_run_metadata(root.path(), &continuation, true).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("directive hash must be sha256 followed by 64 hexadecimal characters"),
+            "{error}"
+        );
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
     }
 }

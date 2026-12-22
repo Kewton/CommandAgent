@@ -654,11 +654,14 @@ impl BoundaryShell {
                     None
                 };
                 let history = match last {
-                    Some(session) => Some(directive_session::render_history(
-                        session.session(),
-                        directive.artifact().round,
-                        directive_session::MAX_HISTORY_RENDERED_BYTES,
-                    )?),
+                    Some((session, executed_rounds)) => {
+                        Some(directive_session::render_history_with_executed_rounds(
+                            session.session(),
+                            directive.artifact().round,
+                            &executed_rounds,
+                            directive_session::MAX_HISTORY_RENDERED_BYTES,
+                        )?)
+                    }
                     None => None,
                 };
                 directive_regression::prepare_modification_continuation(
@@ -1250,6 +1253,57 @@ mod tests {
         .unwrap();
     }
 
+    fn write_failed_stop_event(dir: &Path, events: &Path) {
+        write_recovery_plan(dir);
+        crate::eval_events::emit(
+            Some(events),
+            json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "stop_reason": "fixture failure",
+                "effective_profile": "ingest",
+                "profile": "ingest",
+                "recovery_ultra_plan_path": ".anvil/plans/recovery.yaml",
+            }),
+        );
+    }
+
+    fn inject_session_result(dir: &Path, round: u32, result: serde_json::Value) {
+        let sessions = dir.join("boundary-sessions");
+        let persisted = directive_session::load_for_target(&sessions, "run-001").unwrap();
+        let path = persisted.path().to_path_buf();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        value["rounds"][round as usize - 1]["result"] = result;
+        let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
+    fn gate_four_shell(dir: &Path, events: &Path) -> (BoundaryShell, ConfirmationIdentity) {
+        write_failed_stop_event(dir, events);
+        let mut shell = BoundaryShell::new(
+            dir.join("boundary-confirmations"),
+            Some(events.to_path_buf()),
+        );
+        let identity = shell
+            .begin_gate_one(proposal(), "request", dir, pins(), PackSelection::None)
+            .unwrap()
+            .clone();
+        let card_hash = identity.card_hash().unwrap();
+        shell.confirm(&card_hash).unwrap();
+        shell.dispatch(|_| Ok("failed".to_string())).unwrap();
+        shell
+            .present_terminal(
+                "# failed sheet".to_string(),
+                false,
+                Some("failed".to_string()),
+            )
+            .unwrap();
+        (shell, identity)
+    }
+
     fn gate_three_shell(dir: &Path, events: &Path) -> (BoundaryShell, ConfirmationIdentity) {
         write_full_stop_event(events);
         let mut shell = BoundaryShell::new(
@@ -1319,6 +1373,196 @@ mod tests {
         assert!(!derived.contains("<human_directive_history>"), "{derived}");
         assert!(!derived.contains("unconfirmed round one"), "{derived}");
         assert!(derived.contains("confirmed round two"), "{derived}");
+        let sessions = dir.path().join("boundary-sessions");
+        let session = directive_session::load_for_target(&sessions, "run-001").unwrap();
+        assert!(session.session().rounds[0].result.is_none());
+    }
+
+    #[test]
+    fn gate_four_restart_after_unconfirmed_round_prepares_without_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let (mut shell, _identity) = gate_four_shell(dir.path(), &events);
+        let first = shell
+            .begin_directive("unconfirmed round one", "run-001", 1)
+            .unwrap()
+            .clone();
+        assert_eq!(first.artifact().issued_gate, "gate_4");
+
+        let mut restored = BoundaryShell::new(
+            dir.path().join("boundary-confirmations"),
+            Some(events.clone()),
+        );
+        let identity = restored.restore_latest_terminal().unwrap().unwrap();
+        assert_eq!(restored.next_directive_round("run-001").unwrap(), 2);
+        let second = restored
+            .begin_directive("confirmed round two", "run-001", 2)
+            .unwrap()
+            .clone();
+        restored.confirm_directive(second.hash()).unwrap();
+        let continuation = restored
+            .prepare_confirmed_continuation(dir.path(), &events, &identity, &second)
+            .unwrap();
+        assert_eq!(continuation.directive_round, 2);
+        assert!(
+            continuation
+                .plan_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("directive-round-2-")
+        );
+        let derived = std::fs::read_to_string(continuation.plan_path).unwrap();
+        assert!(!derived.contains("<human_directive_history>"), "{derived}");
+        assert!(!derived.contains("unconfirmed round one"), "{derived}");
+        assert!(derived.contains("confirmed round two"), "{derived}");
+        let sessions = dir.path().join("boundary-sessions");
+        let session = directive_session::load_for_target(&sessions, "run-001").unwrap();
+        assert!(session.session().rounds[0].result.is_none());
+    }
+
+    #[test]
+    fn gate_three_fake_result_before_executed_round_is_excluded_from_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let (mut shell, _identity) = gate_three_shell(dir.path(), &events);
+        shell
+            .begin_directive("fake-result unconfirmed round one", "run-001", 1)
+            .unwrap();
+        inject_session_result(
+            dir.path(),
+            1,
+            json!({
+                "verdict": "failed",
+                "stop_reason": "invented fake result one",
+                "evidence_source": "invented-one",
+            }),
+        );
+
+        let confirmations = dir.path().join("boundary-confirmations");
+        let mut second_shell = BoundaryShell::new(confirmations.clone(), Some(events.clone()));
+        let second_identity = second_shell.restore_latest_terminal().unwrap().unwrap();
+        let second = second_shell
+            .begin_directive("executed round two", "run-001", 2)
+            .unwrap()
+            .clone();
+        second_shell.confirm_directive(second.hash()).unwrap();
+        let continuation = second_shell
+            .prepare_confirmed_continuation(dir.path(), &events, &second_identity, &second)
+            .unwrap();
+        let result = second_shell
+            .dispatch_directive(&continuation, || {
+                crate::eval_events::emit(
+                    Some(&events),
+                    json!({
+                        "event": "tui_command_stop",
+                        "ok": true,
+                        "status": "completed",
+                        "assurance_level": "full",
+                        "final_acceptance_status": "full_success",
+                        "effective_profile": "ingest",
+                        "profile": "ingest",
+                    }),
+                );
+                Ok("modified".to_string())
+            })
+            .unwrap();
+        assert_eq!(result, "modified");
+
+        let mut third_shell = BoundaryShell::new(confirmations, Some(events.clone()));
+        let third_identity = third_shell.restore_latest_terminal().unwrap().unwrap();
+        assert_eq!(third_shell.next_directive_round("run-001").unwrap(), 3);
+        let third = third_shell
+            .begin_directive("confirmed round three", "run-001", 3)
+            .unwrap()
+            .clone();
+        third_shell.confirm_directive(third.hash()).unwrap();
+        let continuation = third_shell
+            .prepare_confirmed_continuation(dir.path(), &events, &third_identity, &third)
+            .unwrap();
+        let derived = std::fs::read_to_string(continuation.plan_path).unwrap();
+        assert!(derived.contains("<human_directive_history>"), "{derived}");
+        assert!(derived.contains("prior_rounds=1"), "{derived}");
+        assert!(derived.contains("- round=2 "), "{derived}");
+        assert!(derived.contains("executed round two"), "{derived}");
+        assert!(!derived.contains("- round=1 "), "{derived}");
+        assert!(
+            !derived.contains("fake-result unconfirmed round one"),
+            "{derived}"
+        );
+        assert!(!derived.contains("invented fake result one"), "{derived}");
+    }
+
+    #[test]
+    fn gate_three_fake_result_after_executed_round_is_excluded_from_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let (mut shell, identity) = gate_three_shell(dir.path(), &events);
+        let first = shell
+            .begin_directive("executed round one", "run-001", 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(first.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(dir.path(), &events, &identity, &first)
+            .unwrap();
+        shell
+            .dispatch_directive(&continuation, || {
+                crate::eval_events::emit(
+                    Some(&events),
+                    json!({
+                        "event": "tui_command_stop",
+                        "ok": true,
+                        "status": "completed",
+                        "assurance_level": "full",
+                        "final_acceptance_status": "full_success",
+                        "effective_profile": "ingest",
+                        "profile": "ingest",
+                    }),
+                );
+                Ok("modified".to_string())
+            })
+            .unwrap();
+
+        let confirmations = dir.path().join("boundary-confirmations");
+        let mut second_shell = BoundaryShell::new(confirmations.clone(), Some(events.clone()));
+        second_shell.restore_latest_terminal().unwrap();
+        assert_eq!(second_shell.next_directive_round("run-001").unwrap(), 2);
+        second_shell
+            .begin_directive("fake-result unconfirmed round two", "run-001", 2)
+            .unwrap();
+        inject_session_result(
+            dir.path(),
+            2,
+            json!({
+                "verdict": "failed",
+                "stop_reason": "invented fake result two",
+                "evidence_source": "invented-two",
+            }),
+        );
+
+        let mut third_shell = BoundaryShell::new(confirmations, Some(events.clone()));
+        let third_identity = third_shell.restore_latest_terminal().unwrap().unwrap();
+        assert_eq!(third_shell.next_directive_round("run-001").unwrap(), 3);
+        let third = third_shell
+            .begin_directive("confirmed round three", "run-001", 3)
+            .unwrap()
+            .clone();
+        third_shell.confirm_directive(third.hash()).unwrap();
+        let continuation = third_shell
+            .prepare_confirmed_continuation(dir.path(), &events, &third_identity, &third)
+            .unwrap();
+        let derived = std::fs::read_to_string(continuation.plan_path).unwrap();
+        assert!(derived.contains("<human_directive_history>"), "{derived}");
+        assert!(derived.contains("prior_rounds=1"), "{derived}");
+        assert!(derived.contains("- round=1 "), "{derived}");
+        assert!(derived.contains("executed round one"), "{derived}");
+        assert!(!derived.contains("- round=2 "), "{derived}");
+        assert!(
+            !derived.contains("fake-result unconfirmed round two"),
+            "{derived}"
+        );
+        assert!(!derived.contains("invented fake result two"), "{derived}");
     }
 
     #[test]
