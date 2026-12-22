@@ -92,8 +92,6 @@ mod runtime_bash_policy_telemetry;
 mod runtime_bash_workspace_policy;
 mod short_circuit;
 mod stage_wall_clock;
-#[path = "loop_run/stagnation_advisory.rs"]
-mod stagnation_advisory;
 mod workspace_progress;
 use contract_outcome::{ContractSite, ContractTransition, map_contract_outcome};
 use implementation_completion::ImplementationCompletion;
@@ -593,8 +591,6 @@ fn run_session_planned(
     let mut kev_gate =
         super::kev_client::KevGate::from_env(&session.id, user_prompt, &config.workspace_root);
     kev_gate.set_spill_handle(spill.handle());
-    let mut stagnation_advisory = stagnation_advisory::StagnationAdvisory::default();
-    let stagnation_advisory_enabled = stagnation_advisory::enabled_from_env(kev_gate.is_enabled());
     let mut guard = repeat_failure_guard::RepeatFailureGuard::start(config);
     let guard_on = repeat_failure_guard::enabled_from_env(kev_gate.is_enabled());
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
@@ -655,7 +651,6 @@ fn run_session_planned(
     let profile_guidance = resolve_profile_runtime(&config.profile).guidance(user_prompt);
 
     for iteration in 0..iteration_limit {
-        stagnation_advisory.begin_batch();
         step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         let short_circuit = if iteration > 0 && pending_feedback.is_none() {
             step_wall_clock.short_circuit_step(
@@ -1780,7 +1775,6 @@ fn run_session_planned(
                 batch_had_recoverable_tool_error = true;
                 post_write_completion_tracker.note_recoverable_tool_error(&call.name);
                 budget_closing.note_bash_rejected(&call.name);
-                stagnation_advisory.apply(stagnation_advisory_enabled, &call.name, false);
                 post_edit_wrap_up.observe_blocked_repeat(class, events, &mut pending_feedback);
                 continue;
             }
@@ -1855,7 +1849,6 @@ fn run_session_planned(
                 record_time_sink(&mut time_sinks, sink);
             }
             let mut typed_refusal: Option<crate::state::RefusalDiagnostic> = None;
-            let mut tool_edited = false;
             let result = match result {
                 Ok(result) => {
                     recoverable_tool_error_state.reset();
@@ -1882,7 +1875,6 @@ fn run_session_planned(
                         batch_had_execution_progress = true;
                     }
                     for path in registry.take_committed_paths() {
-                        tool_edited = true;
                         write_or_edit_seen = true;
                         guard.reset();
                         workspace_progress.note_successful_write();
@@ -1899,7 +1891,6 @@ fn run_session_planned(
                         }
                     }
                     if matches!(call.name.as_str(), "Write" | "Edit") {
-                        tool_edited = true;
                         write_or_edit_seen = true;
                         workspace_progress.note_successful_write();
                         budget_observation.note_successful_write();
@@ -2188,8 +2179,7 @@ fn run_session_planned(
                 );
             }
             let result = if typed_refusal.is_none() {
-                stagnation_advisory.apply(stagnation_advisory_enabled, &call.name, tool_edited);
-                let result = guard.after(guard_on, &call, result, &mut stagnation_advisory);
+                let result = guard.after(guard_on, &call, result);
                 kev_gate.after_tool_result(
                     &call.name,
                     &call.arguments,
@@ -2408,13 +2398,6 @@ fn run_session_planned(
                 escalation_carryover,
                 pressure_state.read_only_streak(),
             );
-        }
-        if let Some(index) = stagnation_advisory::delivery_target_index(&session.messages)
-            && let Some(advisory) = stagnation_advisory.deliver(config.eval_events_path.as_deref())
-        {
-            let message = &mut session.messages[index];
-            message.content.push('\n');
-            message.content.push_str(&advisory);
         }
         if required_paths.is_empty()
             && options.allows_tool_only_step_completion()
