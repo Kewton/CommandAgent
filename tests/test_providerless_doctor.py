@@ -253,6 +253,17 @@ RUN_BUDGET_KEV_JQ = (
     "( .checks[] | select(.id == \"provider.run_budget\") | [.id, .status] | @tsv )"
 )
 
+OFFLINE_KEV_JQ = (
+    "( .checks[] | select(.id == \"provider.kev_reachability\") "
+    "| [.id, .category, .status, .details.source, "
+    "(.details.reachable | tostring), (.details.status | tostring), "
+    "(.details.checked | tostring), .details.skipped_reason, "
+    "(.details.enabled | tostring)] | @tsv ), "
+    "( .checks[] | select(.id == \"provider.kev_reachability\") | .message ), "
+    "( .checks[] | select(.id == \"provider.kev_reachability\") | (.remediation // \"\") ), "
+    "( .checks[] | select(.id == \"provider.kev_reachability\") | (.details | tojson) )"
+)
+
 MOCK_FAILURES = [
     "MOCK_NOT_READY",
     "MOCK_NO_HIT",
@@ -720,6 +731,70 @@ def test_doctor_json_with_kev_enabled_env_reports_kev_reachability(
             compat_doctor_json_command(
                 jq_program=KEV_CHECK_JQ,
                 env_prefix='KEV_ENABLED=1 KEV_BASE_URL="http://127.0.0.1:$PORT" ',
+            ),
+            exit_code=0,
+            stdout_contains=[
+                "provider.kev_reachability\tprovider\tpass\tkev\ttrue",
+                "CommandKev server reachable",
+                "hits=2",
+            ],
+            must_not_contain=MOCK_FAILURES,
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_json_offline_skips_non_loopback_kev_probe(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    kev_url = (
+        "http://user:issue1456-secret@192.0.2.1:18081/secret-kev?token=issue1456-query"
+    )
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(
+                jq_program=OFFLINE_KEV_JQ,
+                extra_args="--enable-kev --offline",
+                env_prefix=f'KEV_BASE_URL="{kev_url}" ',
+            ),
+            exit_code=0,
+            stdout_contains=[
+                (
+                    "provider.kev_reachability\tprovider\twarn\tkev\t"
+                    "null\tnull\tfalse\toffline\ttrue"
+                ),
+                "not checked because the session is offline",
+                "hits=1",
+            ],
+            must_not_contain=[
+                "192.0.2.1",
+                "secret-kev",
+                "issue1456",
+                "reachable (HTTP",
+                *MOCK_FAILURES,
+            ],
+        ),
+        binary,
+        guard,
+        case_path,
+    )
+    assert result.passed, result.failures + [result.stdout, result.stderr]
+    assert not result.leaked_processes
+
+
+def test_doctor_json_offline_probes_loopback_kev(
+    binary: Path, guard: harness.NetworkGuard, case_path: str
+) -> None:
+    result = harness.run_case(
+        mock_case(
+            compat_doctor_json_command(
+                jq_program=KEV_CHECK_JQ,
+                extra_args="--enable-kev --offline",
+                env_prefix='KEV_BASE_URL="http://127.0.0.1:$PORT" ',
             ),
             exit_code=0,
             stdout_contains=[
