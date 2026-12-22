@@ -267,6 +267,11 @@ impl SecretCatalog {
         redaction::scrub_text(self, text)
     }
 
+    /// Replace only merged registered-value spans containing a newline.
+    pub fn scrub_multiline_text(&self, text: &str) -> String {
+        redaction::scrub_multiline_text(self, text)
+    }
+
     /// Replace registered values inside an object key.
     pub fn scrub_key(&self, key: &str) -> String {
         redaction::scrub_key(self, key)
@@ -425,6 +430,10 @@ impl RedactionContext {
 
     pub fn scrub_text(&self, text: &str) -> String {
         self.catalog.scrub(text)
+    }
+
+    pub fn scrub_multiline_text(&self, text: &str) -> String {
+        self.catalog.scrub_multiline_text(text)
     }
 
     pub fn scrub_key(&self, key: &str) -> String {

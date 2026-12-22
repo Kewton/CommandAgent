@@ -1785,3 +1785,71 @@ fn bench_replace_values_threshold_sweep() {
         bench_point("sweep", count, len);
     }
 }
+
+#[test]
+fn multiline_scrub_is_a_no_op_without_newline_values() {
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("SINGLE", "SINGLE_LINE_SECRET_1472")
+        .unwrap();
+    let text = "prefix SINGLE_LINE_SECRET_1472 suffix\n";
+    assert_eq!(catalog.scrub_multiline_text(text), text);
+    let context = RedactionContext::from_catalog(catalog);
+    assert_eq!(context.scrub_multiline_text(text), text);
+
+    let mut carriage_only = SecretCatalog::new();
+    carriage_only
+        .register_credential("CR_ONLY", "ALPHA\rBETA_1472")
+        .unwrap();
+    let cr_text = "line ALPHA\rBETA_1472 /outside/dir\n";
+    assert_eq!(carriage_only.scrub_multiline_text(cr_text), cr_text);
+
+    let empty = SecretCatalog::new();
+    assert_eq!(empty.scrub_multiline_text(cr_text), cr_text);
+}
+
+#[test]
+fn multiline_scrub_replaces_only_merged_spans_containing_newline() {
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("SINGLE", "SINGLE_ONLY_1472")
+        .unwrap();
+    catalog
+        .register_credential("MULTI", "MULTI_ONE_1472\nMULTI_TWO_1472")
+        .unwrap();
+    let text = "A SINGLE_ONLY_1472 B MULTI_ONE_1472\nMULTI_TWO_1472 C";
+    let expected = "A SINGLE_ONLY_1472 B <redacted> C";
+    assert_eq!(catalog.scrub_multiline_text(text), expected);
+    let context = RedactionContext::from_catalog(catalog);
+    assert_eq!(context.scrub_multiline_text(text), expected);
+}
+
+#[test]
+fn multiline_scrub_replaces_merged_multiline_and_single_line_overlap() {
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("MULTI", "LINE_ONE_1472\nTAIL_XYZ")
+        .unwrap();
+    catalog
+        .register_credential("SINGLE", "XYZ_OTHER_1472")
+        .unwrap();
+    let text = "prefix LINE_ONE_1472\nTAIL_XYZ_OTHER_1472 suffix";
+    let scrubbed = catalog.scrub_multiline_text(text);
+    assert_eq!(scrubbed, "prefix <redacted> suffix");
+    assert!(!scrubbed.contains("LINE_ONE_1472"));
+    assert!(!scrubbed.contains("TAIL_XYZ"));
+    assert!(!scrubbed.contains("XYZ_OTHER_1472"));
+}
+
+#[test]
+fn multiline_scrub_replaces_crlf_values() {
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("CRLF", "CRLF_ONE_1472\r\nCRLF_TWO_1472")
+        .unwrap();
+    let text = "before CRLF_ONE_1472\r\nCRLF_TWO_1472 after";
+    assert_eq!(
+        catalog.scrub_multiline_text(text),
+        "before <redacted> after"
+    );
+}

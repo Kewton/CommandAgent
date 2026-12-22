@@ -1,11 +1,15 @@
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+
+mod capture;
+use capture::Capture;
 
 #[cfg(test)]
 #[path = "../tests/support/hanging_fake.rs"]
@@ -14,6 +18,27 @@ pub(crate) mod hanging_fake;
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_TIMEOUT_KILL_GRACE: Duration = Duration::from_millis(50);
 pub const USER_INTERRUPT_KILL_GRACE: Duration = Duration::from_secs(5);
+pub const DEFAULT_STREAM_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedProcessOptions {
+    pub stream_limit_bytes: usize,
+    pub user_interrupt_grace: Duration,
+    pub timeout_kill_grace: Duration,
+    pub eof_drain_timeout: Duration,
+}
+
+impl Default for BoundedProcessOptions {
+    fn default() -> Self {
+        Self {
+            stream_limit_bytes: DEFAULT_STREAM_LIMIT_BYTES,
+            user_interrupt_grace: USER_INTERRUPT_KILL_GRACE,
+            timeout_kill_grace: DEFAULT_TIMEOUT_KILL_GRACE,
+            eof_drain_timeout: DEFAULT_EOF_DRAIN_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredServerChild {
@@ -37,6 +62,15 @@ pub enum BoundedProcessOutcomeKind {
     CommandAbortedByUser,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedProcessSeam {
+    pub line: Range<usize>,
+    pub head_content_end: usize,
+    pub tail_content_start: usize,
+    pub tail_content_end: usize,
+    pub total_bytes: u64,
+}
+
 #[derive(Debug)]
 pub struct BoundedProcessOutput {
     pub kind: BoundedProcessOutcomeKind,
@@ -44,11 +78,16 @@ pub struct BoundedProcessOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub elapsed: Duration,
+    pub stdout_dropped_bytes: u64,
+    pub stderr_dropped_bytes: u64,
+    pub stdout_seam: Option<BoundedProcessSeam>,
+    pub stderr_seam: Option<BoundedProcessSeam>,
 }
 
 impl BoundedProcessOutput {
     pub fn success(&self) -> bool {
-        self.status.is_some_and(|status| status.success())
+        self.kind == BoundedProcessOutcomeKind::Exited
+            && self.status.is_some_and(|status| status.success())
     }
 }
 
@@ -277,6 +316,26 @@ where
     F: Fn() -> bool,
     G: Fn() -> bool,
 {
+    run_with_timeout_and_options(
+        command,
+        timeout,
+        is_cancelled,
+        is_force_cancelled,
+        BoundedProcessOptions::default(),
+    )
+}
+
+pub fn run_with_timeout_and_options<F, G>(
+    command: &mut Command,
+    timeout: Duration,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    options: BoundedProcessOptions,
+) -> io::Result<BoundedProcessOutput>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
     crate::tui::status_bus::publish_command_started(command, timeout);
     let child = match spawn_child(command) {
         Ok(child) => child,
@@ -285,8 +344,14 @@ where
             return Err(err);
         }
     };
-    let output =
-        wait_with_timeout_cancel_and_force(child, timeout, is_cancelled, is_force_cancelled);
+    let output = wait_with_timeout_cancel_force_grace_options_and_clock(
+        child,
+        timeout,
+        is_cancelled,
+        is_force_cancelled,
+        options,
+        &SystemGraceClock,
+    );
     crate::tui::status_bus::publish_command_finished();
     output
 }
@@ -325,6 +390,27 @@ where
     )
 }
 
+pub fn wait_with_timeout_and_options<F, G>(
+    child: Child,
+    timeout: Duration,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    options: BoundedProcessOptions,
+) -> io::Result<BoundedProcessOutput>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+{
+    wait_with_timeout_cancel_force_grace_options_and_clock(
+        child,
+        timeout,
+        is_cancelled,
+        is_force_cancelled,
+        options,
+        &SystemGraceClock,
+    )
+}
+
 fn wait_with_timeout_cancel_force_and_grace<F, G>(
     child: Child,
     timeout: Duration,
@@ -347,7 +433,7 @@ where
 }
 
 fn wait_with_timeout_cancel_force_grace_and_clock<F, G, C>(
-    mut child: Child,
+    child: Child,
     timeout: Duration,
     is_cancelled: F,
     is_force_cancelled: G,
@@ -359,50 +445,245 @@ where
     G: Fn() -> bool,
     C: GraceClock,
 {
+    let options = BoundedProcessOptions {
+        user_interrupt_grace,
+        ..BoundedProcessOptions::default()
+    };
+    wait_with_timeout_cancel_force_grace_options_and_clock(
+        child,
+        timeout,
+        is_cancelled,
+        is_force_cancelled,
+        options,
+        grace_clock,
+    )
+}
+
+fn wait_with_timeout_cancel_force_grace_options_and_clock<F, G, C>(
+    mut child: Child,
+    timeout: Duration,
+    is_cancelled: F,
+    is_force_cancelled: G,
+    options: BoundedProcessOptions,
+    grace_clock: &C,
+) -> io::Result<BoundedProcessOutput>
+where
+    F: Fn() -> bool,
+    G: Fn() -> bool,
+    C: GraceClock,
+{
     let started = Instant::now();
+    let mut reaped = false;
+    let mut capture = Capture::new(options.stream_limit_bytes);
+    if let Err(error) = capture.start(&mut child) {
+        return finish_abnormal(&mut child, &mut capture, &mut reaped, error);
+    }
+    let timeout_force_cancelled = || false;
     loop {
-        if child.try_wait()?.is_some() {
-            return output_from_child(
-                child.wait_with_output()?,
-                BoundedProcessOutcomeKind::Exited,
-                started.elapsed(),
-            );
+        let progress = capture.progress();
+        if let Some(error) = capture.read_error() {
+            return finish_abnormal(&mut child, &mut capture, &mut reaped, error);
+        }
+        match child_exited_without_reaping(&mut child) {
+            Ok(true) if capture.all_finished() => {
+                let status = match reap_child(&mut child) {
+                    Ok(status) => {
+                        reaped = true;
+                        status
+                    }
+                    Err(error) => {
+                        return finish_abnormal(&mut child, &mut capture, &mut reaped, error);
+                    }
+                };
+                capture.join_finished();
+                if let Some(error) = capture.read_error() {
+                    return finish_abnormal(&mut child, &mut capture, &mut reaped, error);
+                }
+                return Ok(capture.take_output(
+                    BoundedProcessOutcomeKind::Exited,
+                    Some(status),
+                    started.elapsed(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return finish_abnormal(&mut child, &mut capture, &mut reaped, error);
+            }
         }
         if is_cancelled() {
-            terminate_process_group_with_grace(
+            return stop_child_and_collect(
                 &mut child,
-                user_interrupt_grace,
+                &mut capture,
+                &mut reaped,
+                StopRequest {
+                    kind: BoundedProcessOutcomeKind::CommandAbortedByUser,
+                    grace: options.user_interrupt_grace,
+                    drain_timeout: options.eof_drain_timeout,
+                    started,
+                },
                 &is_force_cancelled,
                 grace_clock,
             );
-            return output_from_child(
-                child.wait_with_output()?,
-                BoundedProcessOutcomeKind::CommandAbortedByUser,
-                started.elapsed(),
-            );
         }
         if started.elapsed() >= timeout {
-            terminate_process_group_with_grace(
+            return stop_child_and_collect(
                 &mut child,
-                DEFAULT_TIMEOUT_KILL_GRACE,
-                || false,
+                &mut capture,
+                &mut reaped,
+                StopRequest {
+                    kind: BoundedProcessOutcomeKind::TimedOut,
+                    grace: options.timeout_kill_grace,
+                    drain_timeout: options.eof_drain_timeout,
+                    started,
+                },
+                &timeout_force_cancelled,
                 grace_clock,
             );
-            return output_from_child(
-                child.wait_with_output()?,
-                BoundedProcessOutcomeKind::TimedOut,
-                started.elapsed(),
-            );
         }
-        thread::sleep(DEFAULT_POLL_INTERVAL);
+        if capture.has_active_reader() {
+            capture.wait_for_progress(progress, DEFAULT_POLL_INTERVAL);
+        } else {
+            thread::sleep(DEFAULT_POLL_INTERVAL);
+        }
+    }
+}
+
+struct StopRequest {
+    kind: BoundedProcessOutcomeKind,
+    grace: Duration,
+    drain_timeout: Duration,
+    started: Instant,
+}
+
+fn stop_child_and_collect<G, C>(
+    child: &mut Child,
+    capture: &mut Capture,
+    reaped: &mut bool,
+    request: StopRequest,
+    is_force_cancelled: &G,
+    grace_clock: &C,
+) -> io::Result<BoundedProcessOutput>
+where
+    G: Fn() -> bool,
+    C: GraceClock,
+{
+    let finished = {
+        let capture_ref = &*capture;
+        terminate_process_group_with_grace(
+            child,
+            request.grace,
+            is_force_cancelled,
+            |child: &mut Child| {
+                let exited = child_exited_without_reaping(child)?;
+                if exited && !capture_ref.all_finished() {
+                    record_event("child-exited-unreaped");
+                }
+                Ok(exited && capture_ref.all_finished())
+            },
+            grace_clock,
+        )
+    };
+    let finished = match finished {
+        Ok(finished) => finished,
+        Err(error) => return finish_abnormal(child, capture, reaped, error),
+    };
+    if !finished {
+        capture.wait_until_finished(request.drain_timeout);
+    }
+    let status = match reap_child(child) {
+        Ok(status) => {
+            *reaped = true;
+            status
+        }
+        Err(error) => return finish_abnormal(child, capture, reaped, error),
+    };
+    capture.detach_and_join();
+    if let Some(error) = capture.read_error() {
+        return Err(error);
+    }
+    Ok(capture.take_output(request.kind, Some(status), request.started.elapsed()))
+}
+
+fn finish_abnormal(
+    child: &mut Child,
+    capture: &mut Capture,
+    reaped: &mut bool,
+    error: io::Error,
+) -> io::Result<BoundedProcessOutput> {
+    if is_echild(&error) {
+        *reaped = true;
+    } else if !*reaped {
+        kill_process_group_and_child(child);
+        match reap_child(child) {
+            Ok(_) => *reaped = true,
+            Err(reap_error) if is_echild(&reap_error) => *reaped = true,
+            Err(_) => {}
+        }
+    }
+    capture.detach_and_join();
+    Err(error)
+}
+
+fn reap_child(child: &mut Child) -> io::Result<ExitStatus> {
+    record_event("reap");
+    #[cfg(all(test, unix))]
+    if matches!(child_exited_without_reaping(child), Ok(true)) {
+        record_event("reap-exited-unreaped");
+    }
+    child.wait()
+}
+
+fn child_exited_without_reaping(child: &mut Child) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        loop {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            // SAFETY: `info` is a valid writable `siginfo_t` and `child.id()` is
+            // this child's own pid; `WNOWAIT` observes the exit without reaping.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                // SAFETY: `waitid` returned 0 and initialized `info`.
+                let info = unsafe { info.assume_init() };
+                return Ok(info.si_signo == libc::SIGCHLD);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(child.try_wait()?.is_some())
+    }
+}
+
+fn is_echild(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ECHILD)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
     }
 }
 
 pub fn terminate_process_group(child: &mut Child) {
-    terminate_process_group_with_grace(
+    let _ = terminate_process_group_with_grace(
         child,
         DEFAULT_TIMEOUT_KILL_GRACE,
         || false,
+        |child: &mut Child| Ok(child.try_wait().ok().flatten().is_some()),
         &SystemGraceClock,
     );
 }
@@ -488,15 +769,53 @@ impl GraceClock for SystemGraceClock {
     }
 }
 
-fn terminate_process_group_with_grace<F, C>(
+fn terminate_process_group_with_grace<F, C, P>(
     child: &mut Child,
     grace: Duration,
     is_force_cancelled: F,
+    mut is_finished: P,
     clock: &C,
-) where
+) -> io::Result<bool>
+where
     F: Fn() -> bool,
     C: GraceClock,
+    P: FnMut(&mut Child) -> io::Result<bool>,
 {
+    #[cfg(unix)]
+    {
+        if let Some(pgid) = signalable_process_group(child.id()) {
+            // Last, non-mutatable defense (Issue #673), written directly in the
+            // function that calls `kill`.
+            assert!(
+                -pgid < -1,
+                "refusing to signal a process group outside the child range"
+            );
+            record_event("term");
+            // SAFETY: `pgid` is greater than 1 and was created with
+            // `configure_child_session()` for this child, so `-pgid` targets
+            // only the child's process group, never pid 0/1 or the caller's.
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
+    }
+    let grace_started = clock.mark();
+    loop {
+        if is_finished(&mut *child)? {
+            return Ok(true);
+        }
+        if is_force_cancelled() || clock.elapsed(grace_started) >= grace {
+            break;
+        }
+        let remaining = grace.saturating_sub(clock.elapsed(grace_started));
+        clock.wait(DEFAULT_POLL_INTERVAL.min(remaining));
+    }
+    kill_process_group_and_child(child);
+    Ok(false)
+}
+
+fn kill_process_group_and_child(child: &mut Child) {
+    record_event("kill");
     #[cfg(unix)]
     {
         if let Some(pgid) = signalable_process_group(child.id()) {
@@ -510,32 +829,6 @@ fn terminate_process_group_with_grace<F, C>(
             // `configure_child_session()` for this child, so `-pgid` targets
             // only the child's process group, never pid 0/1 or the caller's.
             unsafe {
-                libc::kill(-pgid, libc::SIGTERM);
-            }
-        }
-    }
-    let grace_started = clock.mark();
-    loop {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        if is_force_cancelled() || clock.elapsed(grace_started) >= grace {
-            break;
-        }
-        let remaining = grace.saturating_sub(clock.elapsed(grace_started));
-        clock.wait(DEFAULT_POLL_INTERVAL.min(remaining));
-    }
-    #[cfg(unix)]
-    {
-        if let Some(pgid) = signalable_process_group(child.id()) {
-            // Last, non-mutatable defense (Issue #673), written directly in the
-            // function that calls `kill`.
-            assert!(
-                -pgid < -1,
-                "refusing to signal a process group outside the child range"
-            );
-            // SAFETY: the same checked child-derived group identifier as above.
-            unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
         }
@@ -543,19 +836,34 @@ fn terminate_process_group_with_grace<F, C>(
     let _ = child.kill();
 }
 
-fn output_from_child(
-    output: Output,
-    kind: BoundedProcessOutcomeKind,
-    elapsed: Duration,
-) -> io::Result<BoundedProcessOutput> {
-    Ok(BoundedProcessOutput {
-        kind,
-        status: Some(output.status),
-        stdout: output.stdout,
-        stderr: output.stderr,
-        elapsed,
-    })
+#[cfg(test)]
+mod event_log {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(event: &str) {
+        EVENTS.with(|events| events.borrow_mut().push(event.to_string()));
+    }
+
+    pub(crate) fn clear() {
+        EVENTS.with(|events| events.borrow_mut().clear());
+    }
+
+    pub(crate) fn snapshot() -> Vec<String> {
+        EVENTS.with(|events| events.borrow().clone())
+    }
 }
+
+#[cfg(test)]
+fn record_event(event: &str) {
+    event_log::record(event);
+}
+
+#[cfg(not(test))]
+fn record_event(_event: &str) {}
 
 /// Put the child in a new session, and so a new process group, with no
 /// controlling terminal (Issue #667).
@@ -639,9 +947,12 @@ fn detach_terminal_stdin() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::capture::{ReadFault, fault_injection};
     use super::*;
     use crate::cli_pack::tests::own_process;
     use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Test-only upper bound for children expected to terminate on their own. It
     // only waits for child completion; a fast child returns immediately, so
@@ -1297,5 +1608,398 @@ mod tests {
         // SAFETY: signal 0 only probes for the group's existence.
         let rc = unsafe { libc::kill(-pgid, 0) };
         rc == 0
+    }
+
+    #[cfg(unix)]
+    fn child_was_reaped(pid: u32) -> bool {
+        let mut status = 0;
+        // SAFETY: `waitpid` writes the status of this process's own child pid.
+        let result = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+    }
+
+    #[test]
+    fn abnormal_reader_paths_return_error_and_leave_no_child_or_thread() {
+        for case in ["spawn-first", "spawn-second", "read-error", "read-panic"] {
+            fault_injection::reset();
+            let counter = Arc::new(AtomicUsize::new(0));
+            fault_injection::set_live_counter(Arc::clone(&counter));
+            match case {
+                "spawn-first" => fault_injection::fail_spawn_at(1),
+                "spawn-second" => fault_injection::fail_spawn_at(2),
+                "read-error" => fault_injection::set_read_fault(ReadFault::ReadError),
+                "read-panic" => fault_injection::set_read_fault(ReadFault::Panic),
+                _ => unreachable!(),
+            }
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg("sleep 30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = spawn_child(&mut command).unwrap();
+            let pid = child.id();
+
+            let result = wait_with_timeout_cancel_force_grace_and_clock(
+                child,
+                Duration::from_secs(2),
+                || false,
+                || false,
+                Duration::from_millis(100),
+                &SystemGraceClock,
+            );
+
+            assert!(result.is_err(), "{case}: expected an error");
+            assert_eq!(
+                counter.load(Ordering::SeqCst),
+                0,
+                "{case}: a reader thread is still alive"
+            );
+            #[cfg(unix)]
+            assert!(
+                child_was_reaped(pid),
+                "{case}: child was not killed and reaped"
+            );
+            fault_injection::reset();
+        }
+    }
+
+    #[cfg(unix)]
+    fn quote_test_path(path: &std::path::Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+    }
+
+    #[cfg(unix)]
+    fn wait_for_signal_file(child: &mut Child, path: &std::path::Path, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !path.exists() {
+            if Instant::now() >= deadline {
+                let _ = terminate_process_group_by_pid(child.id());
+                let _ = child.wait();
+                panic!("timed out waiting for {what}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_child_exit_without_reaping(child: &mut Child, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match child_exited_without_reaping(child) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = terminate_process_group_by_pid(child.id());
+                    let _ = child.wait();
+                    panic!("waitid failed while waiting for {what}: {error}");
+                }
+            }
+            if Instant::now() >= deadline {
+                let _ = terminate_process_group_by_pid(child.id());
+                let _ = child.wait();
+                panic!("timed out waiting for {what}");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_stays_zombie_until_after_final_signal_and_is_reaped_last() {
+        event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!(
+            "sh -c \"trap '' TERM; touch {ready_path}; exec sleep 3\" & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+        );
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring grandchild ready signal");
+        wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
+
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::from_millis(300),
+            || false,
+            || false,
+            Duration::from_millis(100),
+            &SystemGraceClock,
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+        assert!(!output.success());
+        let events = event_log::snapshot();
+        let position = |name: &str| {
+            events
+                .iter()
+                .position(|event| event == name)
+                .unwrap_or_else(|| panic!("missing {name} in {events:?}"))
+        };
+        let term = position("term");
+        let unreaped = position("child-exited-unreaped");
+        let kill = position("kill");
+        let reap = position("reap");
+        assert!(term < unreaped, "{events:?}");
+        assert!(unreaped < kill, "{events:?}");
+        assert!(kill < reap, "{events:?}");
+        assert!(
+            events.iter().any(|event| event == "reap-exited-unreaped"),
+            "{events:?}"
+        );
+        assert_eq!(
+            events.iter().filter(|event| *event == "reap").count(),
+            1,
+            "{events:?}"
+        );
+        assert!(child_was_reaped(pid), "child must be reaped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_threads_do_not_remain_after_any_return_path() {
+        fault_injection::reset();
+        let counter = Arc::new(AtomicUsize::new(0));
+        fault_injection::set_live_counter(Arc::clone(&counter));
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf hello")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_child(&mut command).unwrap();
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::from_secs(10),
+            || false,
+            || false,
+            Duration::from_millis(100),
+            &SystemGraceClock,
+        )
+        .unwrap();
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "the exited path left a reader thread"
+        );
+
+        fault_injection::reset();
+        let counter = Arc::new(AtomicUsize::new(0));
+        fault_injection::set_live_counter(Arc::clone(&counter));
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("(sleep 0.2; printf tail) & exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_child(&mut command).unwrap();
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_secs(10),
+            || false,
+            || false,
+            BoundedProcessOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert_eq!(output.stdout, b"tail");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "the grandchild EOF path left a reader thread"
+        );
+
+        fault_injection::reset();
+        let counter = Arc::new(AtomicUsize::new(0));
+        fault_injection::set_live_counter(Arc::clone(&counter));
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_child(&mut command).unwrap();
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::from_secs(10),
+            || true,
+            || false,
+            Duration::from_millis(100),
+            &SystemGraceClock,
+        )
+        .unwrap();
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "the cancelled path left a reader thread"
+        );
+
+        fault_injection::reset();
+        let counter = Arc::new(AtomicUsize::new(0));
+        fault_injection::set_live_counter(Arc::clone(&counter));
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "python3 -c 'import os,time,sys; os.setsid(); open(sys.argv[1], \"a\").close(); time.sleep(1.2)' {ready_path} & exit 0"
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "setsid grandchild ready signal");
+        wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_millis(200),
+            || false,
+            || false,
+            BoundedProcessOptions {
+                eof_drain_timeout: Duration::from_millis(100),
+                ..BoundedProcessOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "the detached path left a reader thread"
+        );
+
+        fault_injection::reset();
+        let counter = Arc::new(AtomicUsize::new(0));
+        fault_injection::set_live_counter(Arc::clone(&counter));
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!(
+            "sh -c \"trap '' TERM; touch {ready_path}; exec sleep 3\" & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+        );
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring grandchild ready signal");
+        wait_for_child_exit_without_reaping(&mut child, "parent exit before timeout");
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_millis(200),
+            || false,
+            || false,
+            BoundedProcessOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            0,
+            "the killed-grandchild path left a reader thread"
+        );
+        fault_injection::reset();
+    }
+
+    struct RecordingGraceClock(std::cell::Cell<Duration>);
+
+    impl GraceClock for RecordingGraceClock {
+        type Mark = Duration;
+
+        fn mark(&self) -> Self::Mark {
+            self.0.get()
+        }
+
+        fn elapsed(&self, mark: Self::Mark) -> Duration {
+            self.0.get().saturating_sub(mark)
+        }
+
+        fn wait(&self, duration: Duration) {
+            self.0.set(self.0.get() + duration);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_stop_ignores_force_cancel_and_honors_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!("trap '' TERM; touch {ready_path}; {}", hanging_fake::spin());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring child ready signal");
+        let clock = RecordingGraceClock(std::cell::Cell::new(Duration::ZERO));
+
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::ZERO,
+            || false,
+            || true,
+            Duration::from_millis(100),
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::TimedOut);
+        assert_eq!(clock.0.get(), Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_cancel_stop_still_honors_force_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!("trap '' TERM; touch {ready_path}; {}", hanging_fake::spin());
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_signal_file(&mut child, &ready, "term-ignoring child ready signal");
+        let clock = RecordingGraceClock(std::cell::Cell::new(Duration::ZERO));
+
+        let output = wait_with_timeout_cancel_force_grace_and_clock(
+            child,
+            Duration::from_secs(30),
+            || true,
+            || true,
+            Duration::from_millis(100),
+            &clock,
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::CommandAbortedByUser);
+        assert_eq!(clock.0.get(), Duration::ZERO);
     }
 }
