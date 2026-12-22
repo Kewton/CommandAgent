@@ -887,20 +887,31 @@ fn run_cli(
     }
     drop(child.stdin.take());
     let output = bounded_process::wait_with_timeout(child, PROBE_TIMEOUT)?;
+    Ok(cli_run_from_output(output))
+}
+
+fn cli_run_from_output(output: bounded_process::BoundedProcessOutput) -> CliRun {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if output.stdout_dropped_bytes > 0 || output.stderr_dropped_bytes > 0 {
+        return CliRun {
+            exit_code: None,
+            stdout,
+            stderr: "python_cli_behavior_probe_output_dropped\n".to_string() + &stderr,
+        };
+    }
     if output.kind == BoundedProcessOutcomeKind::TimedOut {
-        return Ok(CliRun {
+        return CliRun {
             exit_code: None,
             stdout,
             stderr: "python_cli_behavior_probe_timeout\n".to_string() + &stderr,
-        });
+        };
     }
-    Ok(CliRun {
+    CliRun {
         exit_code: output.status.and_then(|status| status.code()),
         stdout,
         stderr,
-    })
+    }
 }
 
 fn python_interpreter(root: &Path) -> PathBuf {
@@ -1371,6 +1382,55 @@ SyntaxError: invalid syntax
             profile_inference: None,
             style: "default".to_string(),
             action: Action::Repl,
+        }
+    }
+
+    fn probe_output(
+        stdout: &[u8],
+        stderr: &[u8],
+        stdout_dropped_bytes: u64,
+        stderr_dropped_bytes: u64,
+    ) -> bounded_process::BoundedProcessOutput {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .status()
+            .unwrap();
+        bounded_process::BoundedProcessOutput {
+            kind: BoundedProcessOutcomeKind::Exited,
+            status: Some(status),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+            elapsed: Duration::ZERO,
+            stdout_dropped_bytes,
+            stderr_dropped_bytes,
+            stdout_seam: None,
+            stderr_seam: None,
+        }
+    }
+
+    #[test]
+    fn cli_run_marks_dropped_output_as_failed_probe() {
+        let complete = cli_run_from_output(probe_output(b"ok\n", b"diag\n", 0, 0));
+        assert_eq!(complete.exit_code, Some(0));
+        assert_eq!(complete.stderr, "diag\n");
+
+        for (stdout_dropped, stderr_dropped) in [(1, 0), (0, 1)] {
+            let dropped = cli_run_from_output(probe_output(
+                b"partial\n",
+                b"diag\n",
+                stdout_dropped,
+                stderr_dropped,
+            ));
+            assert_eq!(dropped.exit_code, None);
+            assert!(
+                dropped
+                    .stderr
+                    .starts_with("python_cli_behavior_probe_output_dropped"),
+                "{}",
+                dropped.stderr
+            );
+            assert!(dropped.stderr.contains("diag"));
         }
     }
 }

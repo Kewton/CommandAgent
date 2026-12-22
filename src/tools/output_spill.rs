@@ -68,6 +68,15 @@ pub struct SavedSpill {
     pub original_lines: usize,
     pub saved_head_lines: usize,
     pub spill_index: u64,
+    pub dropped_bytes: u64,
+    pub captured_total_bytes: u64,
+    pub original_head_lines: Option<usize>,
+}
+
+pub fn dropped_stream_marker(heading: &str, dropped_bytes: u64) -> String {
+    format!(
+        "[commandagent: {heading}: the middle was omitted; capture dropped {dropped_bytes} bytes]"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,30 +99,99 @@ pub fn quote_spill_path(path: &str) -> String {
 }
 
 pub fn saved_guidance(path: &Path, first_omitted_line: usize, last_omitted_line: usize) -> String {
+    saved_guidance_for_stream(path, first_omitted_line, last_omitted_line, 0)
+}
+
+fn saved_guidance_text(
+    quoted: &str,
+    dropped_bytes: u64,
+    full_read: String,
+    dropped_read: String,
+) -> String {
+    if dropped_bytes > 0 {
+        format!("truncated output saved to {quoted}; {dropped_read}")
+    } else {
+        format!("full output saved to {quoted}; {full_read}")
+    }
+}
+
+pub fn saved_guidance_for_stream(
+    path: &Path,
+    first_omitted_line: usize,
+    last_omitted_line: usize,
+    dropped_bytes: u64,
+) -> String {
     let quoted = quote_spill_path(&path.to_string_lossy());
     let first = first_omitted_line.max(1);
     let end = (first + 199).min(last_omitted_line.max(first));
-    format!(
-        "full output saved to {quoted}; read the omitted lines with sed -n '{first},{end}p' {quoted} or grep -n PATTERN {quoted} (at most 200 lines per call)"
-    )
+    let full_read = format!(
+        "read the omitted lines with sed -n '{first},{end}p' {quoted} or grep -n PATTERN {quoted} (at most 200 lines per call)"
+    );
+    let dropped_read = format!("use grep -n PATTERN {quoted}");
+    saved_guidance_text(&quoted, dropped_bytes, full_read, dropped_read)
 }
 
 pub fn truncated_file_guidance(path: &Path, original_bytes: usize, head_lines: usize) -> String {
+    truncated_file_guidance_for_stream(path, Some(original_bytes as u64), Some(head_lines), 0)
+}
+
+pub fn truncated_file_guidance_for_stream(
+    path: &Path,
+    original_bytes: Option<u64>,
+    head_lines: Option<usize>,
+    dropped_bytes: u64,
+) -> String {
     let quoted = quote_spill_path(&path.to_string_lossy());
-    format!(
-        "truncated output (first 2 MiB and last 2 MiB of {original_bytes} bytes) saved to {quoted}; original lines 1-{head_lines} keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
-    )
+    if dropped_bytes > 0 {
+        let bytes_phrase = original_bytes
+            .map(|bytes| format!(" of {bytes} bytes"))
+            .unwrap_or_default();
+        let note = match head_lines {
+            Some(lines) if lines > 0 => format!(
+                "; original lines 1-{lines} keep their numbers, the gap is marked in the file"
+            ),
+            _ => "; the gap is marked in the file".to_string(),
+        };
+        format!(
+            "truncated output (first 2 MiB and last 2 MiB{bytes_phrase}) saved to {quoted}{note}; use grep -n PATTERN {quoted}"
+        )
+    } else {
+        let bytes = original_bytes.unwrap_or(0);
+        let lines = head_lines.unwrap_or(0);
+        format!(
+            "truncated output (first 2 MiB and last 2 MiB of {bytes} bytes) saved to {quoted}; original lines 1-{lines} keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+        )
+    }
 }
 
 pub fn byte_saved_guidance(path: &Path, start_byte: usize, len_bytes: usize) -> String {
+    byte_saved_guidance_for_stream(path, start_byte, len_bytes, 0)
+}
+
+pub fn byte_saved_guidance_for_stream(
+    path: &Path,
+    start_byte: usize,
+    len_bytes: usize,
+    dropped_bytes: u64,
+) -> String {
     let quoted = quote_spill_path(&path.to_string_lossy());
-    format!(
-        "full output saved to {quoted}; read the omitted bytes with tail -c +{start_byte} {quoted} | head -c {len_bytes} or grep -n -o PATTERN {quoted}"
-    )
+    let full_read = format!(
+        "read the omitted bytes with tail -c +{start_byte} {quoted} | head -c {len_bytes} or grep -n -o PATTERN {quoted}"
+    );
+    let dropped_read = format!("use grep -n -o PATTERN {quoted}");
+    saved_guidance_text(&quoted, dropped_bytes, full_read, dropped_read)
 }
 
 pub fn not_saved_guidance(reason: SpillSkipReason) -> String {
-    format!("full output not saved: {}", reason.as_str())
+    not_saved_guidance_for_stream(reason, 0)
+}
+
+pub fn not_saved_guidance_for_stream(reason: SpillSkipReason, dropped_bytes: u64) -> String {
+    if dropped_bytes > 0 {
+        format!("truncated output not saved: {}", reason.as_str())
+    } else {
+        format!("full output not saved: {}", reason.as_str())
+    }
 }
 
 /// The default spill root: `/tmp/commandagent-<euid>/`.
@@ -378,20 +456,49 @@ impl SpillStore {
     /// Saves one truncated Bash stream. Only callers that observed a truncated
     /// stream invoke this; the content is the full (already scrubbed) stream.
     pub fn save_bash(&self, stream: StreamKind, content: &str) -> SpillSave {
+        self.save_bash_with_dropped(stream, content, 0, content.len() as u64, None)
+    }
+
+    /// Saves one truncated Bash stream whose source capture also dropped
+    /// `dropped_bytes` from the middle of the stream. `captured_total_bytes`
+    /// and `seam_line_cap_lines` come from the capture and the transformed
+    /// stream's seam line, not recomputed from the scrubbed text.
+    pub fn save_bash_with_dropped(
+        &self,
+        stream: StreamKind,
+        content: &str,
+        dropped_bytes: u64,
+        captured_total_bytes: u64,
+        seam_line_cap_lines: Option<usize>,
+    ) -> SpillSave {
         let result = {
             #[cfg(unix)]
             {
                 let mut state = lock(&self.inner.state);
                 match &mut *state {
-                    StoreState::Active(active) => {
-                        save_bash_active(&self.inner, active, stream, content)
-                    }
+                    StoreState::Active(active) => save_bash_active(
+                        &self.inner,
+                        active,
+                        BashSaveInput {
+                            stream,
+                            content,
+                            dropped_bytes,
+                            captured_total_bytes,
+                            seam_line_cap_lines,
+                        },
+                    ),
                     StoreState::Unavailable(reason) => Err(*reason),
                 }
             }
             #[cfg(not(unix))]
             {
-                let _ = (stream, content);
+                let _ = (
+                    stream,
+                    content,
+                    dropped_bytes,
+                    captured_total_bytes,
+                    seam_line_cap_lines,
+                );
                 Err(SpillSkipReason::UnsupportedPlatform)
             }
         };
@@ -551,7 +658,7 @@ impl Drop for SpillInner {
 fn emit_spilled(
     path: Option<&Path>,
     stream: StreamKind,
-    bytes: usize,
+    bytes: u64,
     lines: usize,
     file_truncated: bool,
     session_total_bytes: u64,
@@ -589,6 +696,9 @@ struct PendingSaved {
     saved_head_lines: usize,
     session_total_bytes: u64,
     spill_index: u64,
+    dropped_bytes: u64,
+    captured_total_bytes: u64,
+    original_head_lines: Option<usize>,
 }
 
 fn finish_bash_save(
@@ -601,7 +711,7 @@ fn finish_bash_save(
             emit_spilled(
                 inner.eval_events_path.as_deref(),
                 stream,
-                saved.original_bytes,
+                saved.captured_total_bytes,
                 saved.original_lines,
                 saved.file_truncated,
                 saved.session_total_bytes,
@@ -614,6 +724,9 @@ fn finish_bash_save(
                 original_lines: saved.original_lines,
                 saved_head_lines: saved.saved_head_lines,
                 spill_index: saved.spill_index,
+                dropped_bytes: saved.dropped_bytes,
+                captured_total_bytes: saved.captured_total_bytes,
+                original_head_lines: saved.original_head_lines,
             })
         }
         Err(reason) => {
@@ -624,13 +737,21 @@ fn finish_bash_save(
 }
 
 #[cfg(unix)]
+struct BashSaveInput<'a> {
+    stream: StreamKind,
+    content: &'a str,
+    dropped_bytes: u64,
+    captured_total_bytes: u64,
+    seam_line_cap_lines: Option<usize>,
+}
+
+#[cfg(unix)]
 fn save_bash_active(
     inner: &SpillInner,
     active: &ActiveDirs,
-    stream: StreamKind,
-    content: &str,
+    input: BashSaveInput<'_>,
 ) -> Result<PendingSaved, SpillSkipReason> {
-    save_bash_active_inner(inner, active, stream, content, false)
+    save_bash_active_inner(inner, active, input, false)
 }
 
 #[cfg(unix)]
@@ -640,18 +761,46 @@ fn save_history_active(
     stream: StreamKind,
     content: &str,
 ) -> Result<PendingSaved, SpillSkipReason> {
-    save_bash_active_inner(inner, active, stream, content, true)
+    save_bash_active_inner(
+        inner,
+        active,
+        BashSaveInput {
+            stream,
+            content,
+            dropped_bytes: 0,
+            captured_total_bytes: content.len() as u64,
+            seam_line_cap_lines: None,
+        },
+        true,
+    )
 }
 
 #[cfg(unix)]
 fn save_bash_active_inner(
     inner: &SpillInner,
     active: &ActiveDirs,
-    stream: StreamKind,
-    content: &str,
+    input: BashSaveInput<'_>,
     history: bool,
 ) -> Result<PendingSaved, SpillSkipReason> {
-    let (payload, file_truncated, head_lines) = file_payload(content);
+    let BashSaveInput {
+        stream,
+        content,
+        dropped_bytes,
+        captured_total_bytes,
+        seam_line_cap_lines,
+    } = input;
+    if dropped_bytes > 0 && content.len() <= FILE_LIMIT_BYTES {
+        return Err(SpillSkipReason::SpillLimit);
+    }
+    let (payload, file_truncated, head_lines) = file_payload(content, dropped_bytes);
+    let original_head_lines = if dropped_bytes > 0 {
+        seam_line_cap_lines.and_then(|cap| {
+            let lines = head_lines.min(cap);
+            (lines > 0).then_some(lines)
+        })
+    } else {
+        Some(head_lines)
+    };
     let write_len = payload.len() as u64;
     let mut limits = lock(&inner.limits);
     if history && limits.history_file_count >= HISTORY_FILE_LIMIT {
@@ -690,6 +839,9 @@ fn save_bash_active_inner(
         saved_head_lines: head_lines,
         session_total_bytes: total,
         spill_index: index,
+        dropped_bytes,
+        captured_total_bytes,
+        original_head_lines,
     })
 }
 
@@ -779,7 +931,7 @@ fn valid_kev_blob_id(blob_id: &str) -> bool {
 /// Builds the bytes written for a Bash spill file, truncating above 4 MiB to
 /// first 2 MiB + one marker line + last 2 MiB. Returns `(payload, truncated,
 /// head_lines)`.
-fn file_payload(content: &str) -> (String, bool, usize) {
+fn file_payload(content: &str, dropped_bytes: u64) -> (String, bool, usize) {
     if content.len() <= FILE_LIMIT_BYTES {
         return (content.to_string(), false, content.lines().count());
     }
@@ -793,9 +945,13 @@ fn file_payload(content: &str) -> (String, bool, usize) {
         return (content.to_string(), false, content.lines().count());
     };
     let omitted_bytes = parts.omitted_bytes;
-    let replacement = format!(
-        "[commandagent: spill file truncated: original lines {first}-{last} ({omitted_bytes} bytes) not saved]"
-    );
+    let replacement = if dropped_bytes > 0 {
+        dropped_stream_marker("spill file truncated", dropped_bytes)
+    } else {
+        format!(
+            "[commandagent: spill file truncated: original lines {first}-{last} ({omitted_bytes} bytes) not saved]"
+        )
+    };
     let head_text = &parts.text[..marker_range.start];
     let mut payload = String::with_capacity(parts.text.len() + replacement.len());
     payload.push_str(head_text);
@@ -1974,6 +2130,146 @@ mod tests {
         assert!(store.bash_dir().is_none());
         drop(store);
         assert!(stale.exists(), "an unsafe root must not trigger cleanup");
+    }
+
+    #[test]
+    fn guidance_for_dropped_stream_avoids_full_and_original_size_claims() {
+        let path = Path::new("/tmp/commandagent-1/s/sess/bash/001-stdout.log");
+        let saved = saved_guidance_for_stream(path, 501, 4_000, 123);
+        assert!(saved.starts_with("truncated output saved to "), "{saved}");
+        assert!(!saved.contains("full"), "{saved}");
+        assert!(!saved.contains("sed -n"), "{saved}");
+        assert!(!saved.contains("tail -c"), "{saved}");
+        assert!(saved.contains("use grep -n PATTERN "), "{saved}");
+
+        let byte = byte_saved_guidance_for_stream(path, 8_001, 26_000, 123);
+        assert!(byte.starts_with("truncated output saved to "), "{byte}");
+        assert!(!byte.contains("full"), "{byte}");
+        assert!(!byte.contains("sed -n"), "{byte}");
+        assert!(!byte.contains("tail -c"), "{byte}");
+        assert!(byte.contains("use grep -n -o PATTERN "), "{byte}");
+
+        assert_eq!(
+            not_saved_guidance_for_stream(SpillSkipReason::SpillLimit, 123),
+            "truncated output not saved: spill_limit"
+        );
+
+        let with_size = truncated_file_guidance_for_stream(path, Some(9_437_184), Some(2_048), 123);
+        assert!(
+            with_size.starts_with(
+                "truncated output (first 2 MiB and last 2 MiB of 9437184 bytes) saved to "
+            ),
+            "{with_size}"
+        );
+        assert!(!with_size.contains("full"), "{with_size}");
+        assert!(
+            with_size.contains("original lines 1-2048 keep their numbers"),
+            "{with_size}"
+        );
+        let without_size = truncated_file_guidance_for_stream(path, None, None, 123);
+        assert!(
+            without_size.starts_with("truncated output (first 2 MiB and last 2 MiB) saved to "),
+            "{without_size}"
+        );
+        assert!(!without_size.contains("original lines"), "{without_size}");
+        assert_eq!(
+            truncated_file_guidance(path, 5_000_000, 2_048),
+            "truncated output (first 2 MiB and last 2 MiB of 5000000 bytes) saved to /tmp/commandagent-1/s/sess/bash/001-stdout.log; original lines 1-2048 keep their numbers, the gap is marked in the file; use grep -n PATTERN /tmp/commandagent-1/s/sess/bash/001-stdout.log"
+        );
+        assert_eq!(
+            saved_guidance(path, 501, 4_000),
+            "full output saved to /tmp/commandagent-1/s/sess/bash/001-stdout.log; read the omitted lines with sed -n '501,700p' /tmp/commandagent-1/s/sess/bash/001-stdout.log or grep -n PATTERN /tmp/commandagent-1/s/sess/bash/001-stdout.log (at most 200 lines per call)"
+        );
+        assert_eq!(
+            byte_saved_guidance(path, 8_001, 26_000),
+            "full output saved to /tmp/commandagent-1/s/sess/bash/001-stdout.log; read the omitted bytes with tail -c +8001 /tmp/commandagent-1/s/sess/bash/001-stdout.log | head -c 26000 or grep -n -o PATTERN /tmp/commandagent-1/s/sess/bash/001-stdout.log"
+        );
+    }
+
+    #[test]
+    fn dropped_spill_without_file_cut_is_refused_before_reserve_limit() {
+        let temp = unit_root();
+        let root = temp.path().join("root");
+        let events = temp.path().join("events.jsonl");
+        let store =
+            SpillStore::with_root(&root, "sid", false, SystemTime::now(), Some(events.clone()));
+        let content = "x".repeat(FILE_LIMIT_BYTES);
+
+        let refused = store.save_bash_with_dropped(
+            StreamKind::Stdout,
+            &content,
+            10,
+            content.len() as u64 + 10,
+            None,
+        );
+        assert_eq!(refused, SpillSave::Skipped(SpillSkipReason::SpillLimit));
+        assert_eq!(fs::read_dir(store.bash_dir().unwrap()).unwrap().count(), 0);
+
+        let next = store.save_bash(StreamKind::Stdout, "next\n");
+        let SpillSave::Saved(saved) = next else {
+            panic!("the refusal must not exhaust the session limit");
+        };
+        assert_eq!(saved.spill_index, 1);
+        assert_eq!(saved.dropped_bytes, 0);
+        assert_eq!(saved.captured_total_bytes, "next\n".len() as u64);
+        assert_eq!(saved.original_head_lines, Some(1));
+
+        let events = event_lines(&events);
+        assert!(events.iter().any(|event| {
+            event["event"] == "bash_output_spill_skipped" && event["reason"] == "spill_limit"
+        }));
+        assert!(
+            events.iter().any(|event| {
+                event["event"] == "bash_output_spilled" && event["spill_index"] == 1
+            })
+        );
+    }
+
+    #[test]
+    fn dropped_spill_file_marks_dropped_bytes_without_original_line_claims() {
+        let temp = unit_root();
+        let root = temp.path().join("root");
+        let store = SpillStore::with_root(&root, "sid", false, SystemTime::now(), None);
+        let line = format!("{}\n", "y".repeat(1023));
+        let mut content = String::with_capacity(line.len() * 4_200);
+        for _ in 0..4_200 {
+            content.push_str(&line);
+        }
+        assert!(content.len() > FILE_LIMIT_BYTES);
+        let dropped = 1_048_576u64;
+        let captured_total = 9_437_184u64;
+
+        let save = store.save_bash_with_dropped(
+            StreamKind::Stdout,
+            &content,
+            dropped,
+            captured_total,
+            Some(100),
+        );
+        let SpillSave::Saved(saved) = save else {
+            panic!("expected saved spill");
+        };
+        assert!(saved.file_truncated);
+        assert_eq!(saved.dropped_bytes, dropped);
+        assert_eq!(saved.original_bytes, content.len());
+        assert_eq!(saved.captured_total_bytes, captured_total);
+        assert_eq!(saved.original_head_lines, Some(100));
+
+        let saved_text = fs::read_to_string(&saved.path).unwrap();
+        let marker_start = saved_text.find("[commandagent:").expect("marker");
+        let marker_end = marker_start + saved_text[marker_start..].find('\n').unwrap();
+        let marker = &saved_text[marker_start..marker_end];
+        let head = &saved_text[..marker_start];
+        let tail = &saved_text[marker_end + 1..];
+        assert_eq!(
+            marker,
+            "[commandagent: spill file truncated: the middle was omitted; capture dropped 1048576 bytes]"
+        );
+        assert!(!marker.contains("original lines"), "{marker}");
+        assert!(!marker.contains("full"), "{marker}");
+        assert!(!marker.contains("kept first"), "{marker}");
+        assert_eq!(head, &content[..head.len()]);
+        assert_eq!(tail, &content[content.len() - tail.len()..]);
     }
 
     #[test]

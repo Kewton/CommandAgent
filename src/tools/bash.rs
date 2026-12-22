@@ -16,12 +16,17 @@ mod read_guard;
 mod search_path;
 mod spill_read_form;
 
+pub(crate) mod seam_secret;
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_STREAM_BYTES: usize = 24_000;
 /// Issue #1415: of the 24,000-byte stream cap, keep 8,000 at the head and
 /// 16,000 at the tail; failures usually sit at the end of the output.
 const BASH_STREAM_HEAD_BYTES: usize = 8_000;
 const BASH_STREAM_HEADING: &str = "bash output truncated";
+/// Issue #1475: of the 128,000-byte Kev delegation cap, keep 42,000 at the
+/// head and the rest at the tail (the #1415 one-third/two-thirds split).
+const KEV_DELEGATED_HEAD_BYTES: usize = 42_000;
 /// The fixed text that replaces the caller's command in an error message.
 /// Issue #557 keeps the error kind and prefix but never echoes the command.
 const OMITTED_COMMAND: &str = "command text omitted";
@@ -360,7 +365,7 @@ where
     };
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
     remove_shell_cdpath(&mut process);
-    let output = bounded_process::run_with_timeout_cancel_and_force(
+    let mut output = bounded_process::run_with_timeout_cancel_and_force(
         &mut process,
         timeout,
         is_cancelled,
@@ -368,19 +373,44 @@ where
     )
     .context("failed to spawn command")?;
 
-    let stdout = redact_engine_private_output(&String::from_utf8_lossy(&output.stdout), root);
-    let stderr = redact_engine_private_output(&String::from_utf8_lossy(&output.stderr), root);
+    let stdout_seam = output.stdout_seam.clone();
+    let stderr_seam = output.stderr_seam.clone();
+    let active_scope = crate::sensitive_data::active_for(Some(root));
     let annotation_dirs = spill.map(SpillStore::annotation_dirs).unwrap_or_default();
-    let stdout =
-        annotate_outside_workspace_output_with_allowed_dirs(&stdout, root, &annotation_dirs);
-    let stderr =
-        annotate_outside_workspace_output_with_allowed_dirs(&stderr, root, &annotation_dirs);
-    let stdout = scrub_bash_stream(stdout, root);
-    let stderr = scrub_bash_stream(stderr, root);
+    let (stdout, stdout_seam_line) = prepare_stream(
+        &mut output.stdout,
+        stdout_seam.as_ref(),
+        root,
+        active_scope.as_ref(),
+        &annotation_dirs,
+    );
+    let (stderr, stderr_seam_line) = prepare_stream(
+        &mut output.stderr,
+        stderr_seam.as_ref(),
+        root,
+        active_scope.as_ref(),
+        &annotation_dirs,
+    );
     let stdout_original_len = stdout.len();
     let stderr_original_len = stderr.len();
-    let (stdout_final, stdout_layout) = finalize_stream(&stdout, spill, StreamKind::Stdout);
-    let (stderr_final, stderr_layout) = finalize_stream(&stderr, spill, StreamKind::Stderr);
+    let stdout_captured_total = stdout_seam.as_ref().map(|seam| seam.total_bytes);
+    let stderr_captured_total = stderr_seam.as_ref().map(|seam| seam.total_bytes);
+    let (stdout_final, stdout_layout) = finalize_stream(
+        &stdout,
+        spill,
+        StreamKind::Stdout,
+        output.stdout_dropped_bytes,
+        stdout_captured_total,
+        stdout_seam_line.as_deref(),
+    );
+    let (stderr_final, stderr_layout) = finalize_stream(
+        &stderr,
+        spill,
+        StreamKind::Stderr,
+        output.stderr_dropped_bytes,
+        stderr_captured_total,
+        stderr_seam_line.as_deref(),
+    );
     let outcome = match output.kind {
         BoundedProcessOutcomeKind::Exited => {
             let status = output
@@ -438,7 +468,12 @@ where
             &outcome,
             stdout_layout,
             stderr_layout,
-            (stdout_original_len, stderr_original_len),
+            (
+                stdout_original_len,
+                stderr_original_len,
+                output.stdout_dropped_bytes,
+                output.stderr_dropped_bytes,
+            ),
             &command,
             root,
         );
@@ -1362,9 +1397,10 @@ fn spill_read_only_rejection(path: &str, root: &Path) -> BashPathConfinementReje
     rejection
 }
 
+#[cfg(test)]
 fn truncate_stream(value: &str) -> String {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        truncate_kev_delegated_stream(value)
+        truncate_kev_delegated_stream(value, 0)
     } else {
         truncate_bash_stream(value)
     }
@@ -1379,6 +1415,7 @@ struct StreamLayout {
     byte_basis: bool,
     tail_starts_line: bool,
     save: SpillSave,
+    dropped_bytes: u64,
 }
 
 impl StreamLayout {
@@ -1399,6 +1436,7 @@ impl StreamLayout {
             byte_basis: self.byte_basis,
             save: self.save,
             tail_starts_line: self.tail_starts_line,
+            dropped_bytes: self.dropped_bytes,
         }
     }
 }
@@ -1407,30 +1445,33 @@ fn finalize_stream(
     value: &str,
     spill: Option<&SpillStore>,
     stream: StreamKind,
+    dropped_bytes: u64,
+    captured_total_bytes: Option<u64>,
+    seam_line: Option<&str>,
 ) -> (String, Option<StreamLayout>) {
     match spill {
-        Some(spill) => truncate_stream_with_spill_layout(value, spill, stream),
-        None => (truncate_stream(value), None),
+        Some(spill) => truncate_stream_with_spill_layout(
+            value,
+            spill,
+            stream,
+            dropped_bytes,
+            captured_total_bytes,
+            seam_line,
+        ),
+        None => (truncate_stream_for_output(value, dropped_bytes), None),
     }
 }
 
-#[cfg(test)]
-fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKind) -> String {
-    truncate_stream_with_spill_layout(value, spill, stream).0
-}
-
-fn truncate_stream_with_spill_layout(
-    value: &str,
-    spill: &SpillStore,
-    stream: StreamKind,
-) -> (String, Option<StreamLayout>) {
+fn truncate_stream_for_output(value: &str, dropped_bytes: u64) -> String {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        return (truncate_kev_delegated_stream(value), None);
+        return truncate_kev_delegated_stream(value, dropped_bytes);
+    }
+    if dropped_bytes == 0 {
+        return truncate_bash_stream(value);
     }
     if value.len() <= MAX_STREAM_BYTES {
-        return (value.to_string(), None);
+        return value.to_string();
     }
-    let save = spill.save_bash(stream, value);
     let parts = crate::util::head_tail_excerpt_parts(
         value,
         MAX_STREAM_BYTES,
@@ -1438,38 +1479,130 @@ fn truncate_stream_with_spill_layout(
         BASH_STREAM_HEADING,
     );
     let Some(marker_range) = parts.marker.clone() else {
+        return parts.text;
+    };
+    let marker =
+        crate::tools::output_spill::dropped_stream_marker(BASH_STREAM_HEADING, dropped_bytes);
+    replace_excerpt_marker(&parts, marker_range, &marker).0
+}
+
+fn replace_excerpt_marker(
+    parts: &crate::util::HeadTailExcerpt,
+    marker_range: Range<usize>,
+    marker: &str,
+) -> (String, Range<usize>) {
+    let head = &parts.text[..marker_range.start];
+    let tail = &parts.text[marker_range.end..];
+    let mut text = String::with_capacity(parts.text.len() + marker.len());
+    text.push_str(head);
+    let start = text.len();
+    text.push_str(marker);
+    let end = text.len();
+    text.push_str(tail);
+    (text, start..end)
+}
+
+fn lines_before_first_seam_line(value: &str, seam_line: &str) -> Option<usize> {
+    let index = value.find(seam_line)?;
+    Some(
+        value.as_bytes()[..index]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count(),
+    )
+}
+
+#[cfg(test)]
+fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKind) -> String {
+    truncate_stream_with_spill_layout(value, spill, stream, 0, None, None).0
+}
+
+fn truncate_stream_with_spill_layout(
+    value: &str,
+    spill: &SpillStore,
+    stream: StreamKind,
+    dropped_bytes: u64,
+    captured_total_bytes: Option<u64>,
+    seam_line: Option<&str>,
+) -> (String, Option<StreamLayout>) {
+    if crate::minimal_loop::kev_client::is_kev_enabled() {
+        return (truncate_kev_delegated_stream(value, dropped_bytes), None);
+    }
+    if value.len() <= MAX_STREAM_BYTES {
+        return (value.to_string(), None);
+    }
+    let seam_line_cap_lines = if dropped_bytes > 0 {
+        seam_line.and_then(|line| lines_before_first_seam_line(value, line))
+    } else {
+        None
+    };
+    let captured_total = captured_total_bytes.unwrap_or(value.len() as u64);
+    let save = spill.save_bash_with_dropped(
+        stream,
+        value,
+        dropped_bytes,
+        captured_total,
+        seam_line_cap_lines,
+    );
+    let parts = crate::util::head_tail_excerpt_parts(
+        value,
+        MAX_STREAM_BYTES,
+        BASH_STREAM_HEAD_BYTES,
+        BASH_STREAM_HEADING,
+    );
+    let Some(original_marker_range) = parts.marker.clone() else {
         return (parts.text, None);
+    };
+    let (working_text, marker_range) = if dropped_bytes > 0 {
+        let marker =
+            crate::tools::output_spill::dropped_stream_marker(BASH_STREAM_HEADING, dropped_bytes);
+        replace_excerpt_marker(&parts, original_marker_range, &marker)
+    } else {
+        (parts.text.clone(), original_marker_range)
     };
     let guidance = match &save {
         SpillSave::Saved(saved) => {
             if saved.file_truncated {
-                crate::tools::output_spill::truncated_file_guidance(
+                crate::tools::output_spill::truncated_file_guidance_for_stream(
                     &saved.path,
-                    saved.original_bytes,
-                    saved.saved_head_lines,
+                    Some(saved.captured_total_bytes),
+                    if dropped_bytes > 0 {
+                        saved.original_head_lines
+                    } else {
+                        Some(saved.saved_head_lines)
+                    },
+                    dropped_bytes,
                 )
             } else if parts.byte_basis {
-                crate::tools::output_spill::byte_saved_guidance(
+                crate::tools::output_spill::byte_saved_guidance_for_stream(
                     &saved.path,
                     parts.head_len + 1,
                     parts.omitted_bytes,
+                    dropped_bytes,
                 )
             } else if let Some((first, last)) = parts.omitted_lines {
-                crate::tools::output_spill::saved_guidance(&saved.path, first, last)
+                crate::tools::output_spill::saved_guidance_for_stream(
+                    &saved.path,
+                    first,
+                    last,
+                    dropped_bytes,
+                )
             } else {
-                return (parts.text, None);
+                return (working_text, None);
             }
         }
-        SpillSave::Skipped(reason) => crate::tools::output_spill::not_saved_guidance(*reason),
+        SpillSave::Skipped(reason) => {
+            crate::tools::output_spill::not_saved_guidance_for_stream(*reason, dropped_bytes)
+        }
     };
     let inserted = format!("; {guidance}");
-    let Some(before) = parts.text.get(..marker_range.end) else {
-        return (parts.text, None);
+    let Some(before) = working_text.get(..marker_range.end) else {
+        return (working_text, None);
     };
-    let Some(after) = parts.text.get(marker_range.end..) else {
-        return (parts.text, None);
+    let Some(after) = working_text.get(marker_range.end..) else {
+        return (working_text, None);
     };
-    let mut out = String::with_capacity(parts.text.len() + inserted.len());
+    let mut out = String::with_capacity(working_text.len() + inserted.len());
     out.push_str(before);
     out.push_str(&inserted);
     out.push_str(after);
@@ -1495,6 +1628,7 @@ fn truncate_stream_with_spill_layout(
         byte_basis: parts.byte_basis,
         tail_starts_line,
         save,
+        dropped_bytes,
     };
     (out, Some(layout))
 }
@@ -1504,11 +1638,12 @@ fn record_stream_delivery(
     outcome: &BashOutcome,
     stdout_layout: Option<StreamLayout>,
     stderr_layout: Option<StreamLayout>,
-    original_lengths: (usize, usize),
+    stream_sizes: (usize, usize, u64, u64),
     command: &str,
     root: &Path,
 ) {
-    let (stdout_original_len, stderr_original_len) = original_lengths;
+    let (stdout_original_len, stderr_original_len, stdout_dropped_bytes, stderr_dropped_bytes) =
+        stream_sizes;
     if crate::minimal_loop::kev_client::is_kev_enabled() {
         return;
     }
@@ -1527,8 +1662,17 @@ fn record_stream_delivery(
     let stderr_range = stderr_offset..stderr_offset + outcome.stderr.len();
     let mut streams = Vec::new();
     let mut pending_streams = Vec::new();
+    let mut dropped_streams = Vec::new();
     if let Some(layout) = stdout_layout {
         streams.push(layout.into_spill(StreamKind::Stdout, stdout_range.clone(), stdout_offset));
+    } else if stdout_dropped_bytes > 0
+        && stdout_original_len > 0
+        && stdout_original_len <= MAX_STREAM_BYTES
+    {
+        dropped_streams.push(UnsavedStream {
+            stream: StreamKind::Stdout,
+            stream_range: stdout_range.clone(),
+        });
     } else if stdout_original_len > 0 && stdout_original_len <= MAX_STREAM_BYTES {
         pending_streams.push(UnsavedStream {
             stream: StreamKind::Stdout,
@@ -1537,13 +1681,21 @@ fn record_stream_delivery(
     }
     if let Some(layout) = stderr_layout {
         streams.push(layout.into_spill(StreamKind::Stderr, stderr_range.clone(), stderr_offset));
+    } else if stderr_dropped_bytes > 0
+        && stderr_original_len > 0
+        && stderr_original_len <= MAX_STREAM_BYTES
+    {
+        dropped_streams.push(UnsavedStream {
+            stream: StreamKind::Stderr,
+            stream_range: stderr_range.clone(),
+        });
     } else if stderr_original_len > 0 && stderr_original_len <= MAX_STREAM_BYTES {
         pending_streams.push(UnsavedStream {
             stream: StreamKind::Stderr,
             stream_range: stderr_range.clone(),
         });
     }
-    if streams.is_empty() && pending_streams.is_empty() {
+    if streams.is_empty() && pending_streams.is_empty() && dropped_streams.is_empty() {
         return;
     }
     let reads_saved_output = command_reads_session_spill(command, root, &spill.allowed_read_dirs());
@@ -1553,15 +1705,41 @@ fn record_stream_delivery(
         stderr_range,
         streams,
         pending_streams,
+        dropped_streams,
         reads_saved_output,
     });
 }
 
-fn scrub_bash_stream(value: String, root: &Path) -> String {
+fn prepare_stream(
+    raw: &mut Vec<u8>,
+    seam: Option<&bounded_process::BoundedProcessSeam>,
+    root: &Path,
+    scope: Option<&crate::sensitive_data::RedactionContext>,
+    annotation_dirs: &[PathBuf],
+) -> (String, Option<String>) {
+    let seam_line = seam.and_then(|seam| {
+        raw.get(seam.line.clone())
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+    });
+    seam_secret::trim_stream_seam_fragments(raw, seam, scope);
+    let lossy = String::from_utf8_lossy(raw);
+    let text = match scope {
+        Some(context) => context.scrub_multiline_text(&lossy),
+        None => lossy.into_owned(),
+    };
+    let text = redact_engine_private_output(&text, root);
+    let text = annotate_outside_workspace_output_with_allowed_dirs(&text, root, annotation_dirs);
+    (scrub_stream_with_scope(text, scope), seam_line)
+}
+
+fn scrub_stream_with_scope(
+    value: String,
+    scope: Option<&crate::sensitive_data::RedactionContext>,
+) -> String {
     if value.is_empty() {
         return value;
     }
-    match crate::sensitive_data::active_for(Some(root)) {
+    match scope {
         Some(context) => context.scrub_text(&value),
         None => value,
     }
@@ -1576,15 +1754,25 @@ fn truncate_bash_stream(value: &str) -> String {
     )
 }
 
-/// Kev-enabled Bash keeps the pre-#1415 head-only cap. Whether it also moves to
-/// the head + tail helper is decided after the Issue #1420 evaluation.
-fn truncate_kev_delegated_stream(value: &str) -> String {
+/// Kev-enabled Bash delegates at most `KEV_DELEGATED_MAX_BYTES` of the
+/// head and tail to CommandKev (Issue #1475), keeping failures at the end.
+fn truncate_kev_delegated_stream(value: &str, dropped_bytes: u64) -> String {
     let limit = crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES;
-    crate::util::excerpt_with_newline_marker(
+    let parts = crate::util::head_tail_excerpt_parts(
         value,
         limit,
-        &format!("[commandagent: bash output truncated at {limit} bytes]"),
-    )
+        KEV_DELEGATED_HEAD_BYTES,
+        BASH_STREAM_HEADING,
+    );
+    if dropped_bytes == 0 {
+        return parts.text;
+    }
+    let Some(marker_range) = parts.marker.clone() else {
+        return parts.text;
+    };
+    let marker =
+        crate::tools::output_spill::dropped_stream_marker(BASH_STREAM_HEADING, dropped_bytes);
+    replace_excerpt_marker(&parts, marker_range, &marker).0
 }
 
 pub fn annotate_outside_workspace_output(value: &str, root: &Path) -> String {
@@ -2352,20 +2540,51 @@ mod tests {
     }
 
     #[test]
-    fn bash_kev_delegated_truncation_keeps_head_only() {
+    fn bash_kev_delegated_truncation_keeps_head_and_tail_with_line_marker() {
         let value: String = (0..12_000).map(|n| format!("line-{n:05}\n")).collect();
         assert!(
             value.len() > crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES,
             "{}",
             value.len()
         );
-        let truncated = truncate_kev_delegated_stream(&value);
+        let truncated = truncate_kev_delegated_stream(&value, 0);
         assert!(truncated.starts_with("line-00000\n"), "{truncated}");
-        assert!(
-            truncated.ends_with("bash output truncated at 128000 bytes]"),
+        assert!(truncated.ends_with("line-11999\n"), "{truncated}");
+        assert_eq!(
+            truncated
+                .lines()
+                .filter(|line| line.starts_with("[commandagent: bash output truncated"))
+                .count(),
+            1,
             "{truncated}"
         );
-        assert!(!truncated.contains("line-11999"), "{truncated}");
+        let (head, marker, tail) = split_excerpt_for_kev_test(&truncated);
+        let total_lines = value.lines().count();
+        let head_lines = head.lines().count();
+        let tail_lines = tail.lines().count();
+        let first = head_lines + 1;
+        let last = total_lines - tail_lines;
+        let omitted_lines = last - first + 1;
+        let omitted_bytes = value.len() - head.len() - tail.len();
+        assert_eq!(
+            marker,
+            format!(
+                "[commandagent: bash output truncated: omitted lines {first}-{last} ({omitted_lines} lines, {omitted_bytes} bytes) of {total_lines}; kept first {} and last {} bytes]",
+                head.len(),
+                tail.len()
+            )
+        );
+        assert!(
+            head.len() + tail.len() <= crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES,
+            "kept {} bytes",
+            head.len() + tail.len()
+        );
+    }
+
+    fn split_excerpt_for_kev_test(excerpt: &str) -> (&str, &str, &str) {
+        let start = excerpt.find("[commandagent:").expect("marker line");
+        let end = start + excerpt[start..].find('\n').expect("marker newline");
+        (&excerpt[..start], &excerpt[start..end], &excerpt[end + 1..])
     }
 
     #[test]
@@ -3505,6 +3724,115 @@ mod tests {
     }
 
     #[test]
+    fn truncate_stream_for_output_keeps_fixed_no_drop_text() {
+        let mut content = String::new();
+        for index in 0..400 {
+            content.push_str(&format!("{index:06} {}\n", "x".repeat(56)));
+        }
+        assert_eq!(content.len(), 25_600);
+        let marker = "[commandagent: bash output truncated: omitted lines 126-150 (25 lines, 1600 bytes) of 400; kept first 8000 and last 16000 bytes]";
+        let expected = format!(
+            "{}{marker}\n{}",
+            &content[..8_000],
+            &content[content.len() - 16_000..]
+        );
+        assert_eq!(truncate_stream_for_output(&content, 0), expected);
+
+        let single = "x".repeat(30_000);
+        let byte_marker = "[commandagent: bash output truncated: omitted bytes 8001-14000 (6000 bytes) on line 1 of 1; kept first 8000 and last 16000 bytes]";
+        let expected_byte = format!(
+            "{}\n{byte_marker}\n{}",
+            "x".repeat(8_000),
+            "x".repeat(16_000)
+        );
+        assert_eq!(truncate_stream_for_output(&single, 0), expected_byte);
+
+        let small = "small\n".repeat(1_000);
+        assert_eq!(truncate_stream_for_output(&small, 0), small);
+
+        let dropped_marker = "[commandagent: bash output truncated: the middle was omitted; capture dropped 123 bytes]";
+        let expected_dropped = format!(
+            "{}{dropped_marker}\n{}",
+            &content[..8_000],
+            &content[content.len() - 16_000..]
+        );
+        assert_eq!(truncate_stream_for_output(&content, 123), expected_dropped);
+        assert_eq!(
+            finalize_stream(&content, None, StreamKind::Stdout, 123, None, None).0,
+            expected_dropped
+        );
+        assert!(!truncate_stream_for_output(&content, 123).contains("kept first"));
+        assert!(!truncate_stream_for_output(&content, 123).contains("omitted lines"));
+    }
+
+    #[test]
+    fn first_fake_seam_line_makes_the_line_cap_smaller() {
+        let seam = "[commandagent: 7 bytes dropped here; only the first 4 and last 4 bytes of the output are kept]";
+        let before_fake = format!("one\n{seam}\ntwo\nthree\n{seam}\nfour");
+        assert_eq!(lines_before_first_seam_line(&before_fake, seam), Some(1));
+        let after_fake = format!("one\ntwo\n{seam}\nthree");
+        assert_eq!(lines_before_first_seam_line(&after_fake, seam), Some(2));
+        assert_eq!(lines_before_first_seam_line("no seam here", seam), None);
+    }
+
+    #[test]
+    fn prepared_stream_for_kev_has_no_seam_fragment() {
+        let secret = "KEVFRAG_1472_HEADPART_TAILPART_42";
+        let split = 20;
+        let head_fragment = &secret[..split];
+        let tail_fragment = &secret[split..];
+        let mut raw = Vec::new();
+        raw.extend_from_slice(head_fragment.as_bytes());
+        let head_content_end = raw.len();
+        if !raw.is_empty() && !raw.ends_with(b"\n") {
+            raw.push(b'\n');
+        }
+        let line_start = raw.len();
+        let seam_line = "[commandagent: 7 bytes dropped here; only the first 4 and last 4 bytes of the output are kept]";
+        raw.extend_from_slice(seam_line.as_bytes());
+        let line_end = raw.len();
+        raw.push(b'\n');
+        let tail_content_start = raw.len();
+        raw.extend_from_slice(tail_fragment.as_bytes());
+        let tail_content_end = raw.len();
+        raw.extend_from_slice(b"[commandagent: final]");
+        let seam = bounded_process::BoundedProcessSeam {
+            line: line_start..line_end,
+            head_content_end,
+            tail_content_start,
+            tail_content_end,
+            total_bytes: 42,
+        };
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register(secret);
+        assert_eq!(catalog.len(), 1);
+        let context = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+        let dir = tempfile::tempdir().unwrap();
+
+        let (prepared, _) = prepare_stream(&mut raw, Some(&seam), dir.path(), Some(&context), &[]);
+        let kev_input = prepared.clone();
+        let kev_output = truncate_kev_delegated_stream(&prepared, 0);
+
+        for (label, text) in [
+            ("prepared Kev input", kev_input.as_str()),
+            ("Kev delegated output", kev_output.as_str()),
+        ] {
+            assert!(
+                !text.contains(head_fragment),
+                "head seam fragment must not reach {label}"
+            );
+            assert!(
+                !text.contains(tail_fragment),
+                "tail seam fragment must not reach {label}"
+            );
+            assert!(
+                !text.contains(secret),
+                "whole secret must not reach {label}"
+            );
+        }
+    }
+
+    #[test]
     fn issue1473_record_delivery_handoff_threshold_is_exactly_4000_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("ws");
@@ -3541,7 +3869,7 @@ mod tests {
             &at_4000,
             None,
             None,
-            (at_4000.stdout.len(), 0),
+            (at_4000.stdout.len(), 0, 0, 0),
             "printf ok",
             &workspace,
         );
@@ -3554,7 +3882,7 @@ mod tests {
             &at_4001,
             None,
             None,
-            (at_4001.stdout.len(), 0),
+            (at_4001.stdout.len(), 0, 0, 0),
             "printf ok",
             &workspace,
         );
@@ -3583,7 +3911,7 @@ mod tests {
             &oversize,
             None,
             None,
-            (MAX_STREAM_BYTES + 1, 0),
+            (MAX_STREAM_BYTES + 1, 0, 0, 0),
             "printf x",
             &workspace,
         );
@@ -3716,5 +4044,214 @@ mod tests {
             "stdout:\n{}",
             String::from_utf8_lossy(&output.stdout)
         );
+    }
+
+    fn prepare_stream_fixture(
+        head: &str,
+        tail: &str,
+        dropped: u64,
+    ) -> (Vec<u8>, bounded_process::BoundedProcessSeam) {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(head.as_bytes());
+        let head_content_end = raw.len();
+        if !raw.is_empty() && !raw.ends_with(b"\n") {
+            raw.push(b'\n');
+        }
+        let line_start = raw.len();
+        let seam_line = format!(
+            "[commandagent: {dropped} bytes dropped here; only the first 4 and last 4 bytes of the output are kept]"
+        );
+        raw.extend_from_slice(seam_line.as_bytes());
+        let line_end = raw.len();
+        raw.push(b'\n');
+        let tail_content_start = raw.len();
+        raw.extend_from_slice(tail.as_bytes());
+        let tail_content_end = raw.len();
+        if !raw.is_empty() && !raw.ends_with(b"\n") {
+            raw.push(b'\n');
+        }
+        raw.extend_from_slice(b"[commandagent: final line]");
+        let seam = bounded_process::BoundedProcessSeam {
+            line: line_start..line_end,
+            head_content_end,
+            tail_content_start,
+            tail_content_end,
+            total_bytes: (head.len() + tail.len()) as u64 + dropped,
+        };
+        (raw, seam)
+    }
+
+    fn prepare_stream_old_pipeline(
+        raw: &[u8],
+        root: &Path,
+        scope: Option<&crate::sensitive_data::RedactionContext>,
+    ) -> String {
+        let text = redact_engine_private_output(&String::from_utf8_lossy(raw), root);
+        let text = annotate_outside_workspace_output_with_allowed_dirs(&text, root, &[]);
+        scrub_stream_with_scope(text, scope)
+    }
+
+    #[test]
+    fn multiline_registered_values_are_scrubbed_before_redaction_and_annotation() {
+        let root = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "outside line1",
+                "ALPHA_LINE_ONE_1472 /outside/dir\nBETA_LINE_TWO_1472 plain",
+                true,
+                false,
+            ),
+            (
+                "outside line2",
+                "ALPHA_LINE_ONE_1472 plain\nBETA_LINE_TWO_1472 /outside/dir",
+                true,
+                false,
+            ),
+            (
+                "private line1",
+                "ALPHA_LINE_ONE_1472 .commandagent/private\nBETA_LINE_TWO_1472 plain",
+                false,
+                true,
+            ),
+            (
+                "private line2",
+                "ALPHA_LINE_1472 plain\nBETA_LINE_TWO_1472 .commandagent/private",
+                false,
+                true,
+            ),
+            (
+                "crlf line2",
+                "ALPHA_CRLF_ONE_1472\r\nBETA_CRLF_TWO_1472 /outside/dir",
+                true,
+                false,
+            ),
+        ];
+        for (label, value, has_outside, has_private) in cases {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            catalog
+                .register_credential("SYNTHETIC_MULTILINE", value)
+                .unwrap();
+            let context = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+            for seam_mode in [false, true] {
+                let (mut raw, seam) = if seam_mode {
+                    let (raw, seam) =
+                        prepare_stream_fixture(&format!("start\n{value}\nsuffix\n"), "tail\n", 7);
+                    (raw, Some(seam))
+                } else {
+                    (format!("start\n{value}\nend\n").into_bytes(), None)
+                };
+                let (prepared, _) =
+                    prepare_stream(&mut raw, seam.as_ref(), root.path(), Some(&context), &[]);
+                for line in value.split('\n') {
+                    let line = line.trim_end_matches('\r');
+                    if !line.is_empty() {
+                        assert!(
+                            !prepared.contains(line),
+                            "{label} seam={seam_mode} leaked a value line: {prepared}"
+                        );
+                    }
+                }
+                assert!(prepared.contains("<redacted>"), "{label} seam={seam_mode}");
+                if has_outside {
+                    assert!(
+                        !prepared.contains("/outside/dir"),
+                        "{label} seam={seam_mode}"
+                    );
+                    assert!(
+                        !prepared.contains(OUTSIDE_WORKSPACE_MARKER),
+                        "{label} seam={seam_mode}: {prepared}"
+                    );
+                }
+                if has_private {
+                    assert!(
+                        !prepared.contains(".commandagent"),
+                        "{label} seam={seam_mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_line_and_unmatched_streams_keep_the_old_pipeline_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical = root.path().canonicalize().unwrap();
+        let root_display = canonical.to_string_lossy().to_string();
+        let run = |label: &str, values: &[String], text: &str| -> String {
+            let mut catalog = crate::sensitive_data::SecretCatalog::new();
+            for (index, value) in values.iter().enumerate() {
+                catalog
+                    .register_credential(&format!("SYNTHETIC_{index}"), value)
+                    .unwrap();
+            }
+            let context = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+            let mut raw = text.as_bytes().to_vec();
+            let expected = prepare_stream_old_pipeline(&raw, root.path(), Some(&context));
+            let (actual, _) = prepare_stream(&mut raw, None, root.path(), Some(&context), &[]);
+            assert_eq!(actual, expected, "{label}");
+            actual
+        };
+
+        let unmatched = run(
+            "no registered value",
+            &["UNUSED_SECRET_1472".to_string()],
+            "line /outside/dir\nplain\n",
+        );
+        assert!(unmatched.contains(OUTSIDE_WORKSPACE_MARKER));
+        assert!(!unmatched.contains("<redacted>"));
+
+        let path_part = run(
+            "path part",
+            &["workspace/sub".to_string()],
+            "cat workspace/sub/file.txt\n",
+        );
+        assert!(path_part.contains("<redacted>/file.txt"), "{path_part}");
+
+        let outside = "/outside/dir";
+        let outside_path = run(
+            "outside path",
+            &[outside.to_string()],
+            &format!("line {outside} tail\n"),
+        );
+        assert!(
+            outside_path.contains(OUTSIDE_WORKSPACE_MARKER),
+            "{outside_path}"
+        );
+        assert!(outside_path.contains("<redacted>"), "{outside_path}");
+
+        let workspace_root = run(
+            "workspace root",
+            std::slice::from_ref(&root_display),
+            &format!("root {root_display} and {root_display}/file.txt\n"),
+        );
+        assert!(
+            !workspace_root.contains(OUTSIDE_WORKSPACE_MARKER),
+            "{workspace_root}"
+        );
+        assert!(workspace_root.contains("<redacted>"), "{workspace_root}");
+        assert!(workspace_root.contains("/file.txt"), "{workspace_root}");
+
+        let private = run(
+            "private path",
+            &[".commandagent/private".to_string()],
+            "line .commandagent/private tail\nother line\n",
+        );
+        assert!(!private.contains(".commandagent"), "{private}");
+        assert!(private.contains("other line"), "{private}");
+    }
+
+    #[test]
+    fn carriage_return_only_values_are_annotated_and_fully_scrubbed() {
+        let root = tempfile::tempdir().unwrap();
+        let value = "ALPHA\rBETA_1472";
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog.register_credential("SYNTHETIC_CR", value).unwrap();
+        let context = crate::sensitive_data::RedactionContext::from_catalog(catalog);
+        let mut raw = format!("line {value} /outside/dir\nend\n").into_bytes();
+        let (prepared, _) = prepare_stream(&mut raw, None, root.path(), Some(&context), &[]);
+        assert!(!prepared.contains(value), "{prepared}");
+        assert!(prepared.contains("<redacted>"), "{prepared}");
+        assert!(prepared.contains(OUTSIDE_WORKSPACE_MARKER), "{prepared}");
+        assert!(prepared.contains("end"), "{prepared}");
     }
 }
