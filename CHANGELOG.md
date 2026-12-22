@@ -8,6 +8,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-22
+
+### Added
+
+- Bash: when output is truncated, the full scrubbed output is saved in a per-session directory outside the worktree (directory `0700`, files `0600`, symlinks not followed; at most 4 MiB per file, 64 MiB and 256 files per session), whether Kev is on or off. The result tells the agent which lines or bytes were omitted and how to read them (`sed -n 'A,Bp' <path>`, `grep -n`), and that guidance survives the 4,000-byte history cut. Results that the history layer cuts between 4,000 and 24,000 bytes are saved the same way, up to 192 files per session. The directory is removed when the session ends; set `COMMANDAGENT_KEEP_SPILL=1` to keep it. A command that names this session's saved directory may only read it (`cat`, `head`, `tail`, `sed -n`, `grep`, `wc` and pipes of these); anything else that names it, even `echo <path>`, is refused. Kev blobs move into the same directory. (#1416, #1473)
+- Providers: transient errors (a failure during the stream, a dropped connection, a timeout, 429, 500, 502, 503, 504) are retried at the loop level up to two times, after 1 and then 2 seconds, within the step and run time limits. Streams that fail after the first chunk are retried too, discarding the partial reply; in a REPL that streams to the screen a line says so. Permanent errors are not retried, and `--chat-retries 0` turns the loop-level retry off. New events `provider_transient_retry` and `provider_transient_retry_exhausted`. (#1418)
+- Minimal loop: a guard for a Bash command that keeps failing with nothing changed in between (no edit, no workspace change, no successful command). The second identical failure runs with a notice; from the third the command is not run and the agent gets a typed refusal. When the failure comes from a missing program or module, the texts say that running it again will not help instead of asking for a code change. The same error repeated three times across different commands gives an advisory only. The guard is off when Kev is on (Kev has its own) and with `COMMANDAGENT_REPEAT_FAILURE_GUARD=off`. New events `repeat_failure_guard` and `repeat_error_advisory`. (#1419)
+
+### Changed
+
+- Bash: truncated output keeps its first 8,000 and last 16,000 bytes per stream instead of only the first 24,000, with a marker line naming the omitted lines and bytes. Output without line breaks is cut on UTF-8 character boundaries. Kev's fail-open truncation uses the same rule. (#1415)
+- Kev: with Kev on, a Bash stream over 128,000 bytes keeps up to 42,000 bytes from its start and up to 86,000 from its end, instead of only the first 128,000, with one marker line between them. Kev's guidance line numbers match the stored blob. (#1475)
+- Kev: a Bash command that Kev refuses before it runs (`HardBlock`) now counts as a recoverable failure, so a plan step with a refused command is not recorded as completed and later reads alone do not confirm completion. (#1474)
+
+### Fixed
+
+- Bash: a command whose output exceeded 64 KiB on stdout or stderr stopped and failed with a timeout. Both streams are now read while the command runs, and each keeps at most 8 MiB (the first and last 4 MiB) with a line saying how many bytes were dropped. Timeout and cancel behave as before and return the output read so far. Other callers of the same process runner (git state, the Kev diff hash, the changed-file list, the `python_cli` probe) report a failure instead of using a partial capture. (#1472)
+
 ## [0.1.22] - 2026-12-20
 
 ### Added
