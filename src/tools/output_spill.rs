@@ -158,8 +158,13 @@ pub fn truncated_file_guidance_for_stream(
     } else {
         let bytes = original_bytes.unwrap_or(0);
         let lines = head_lines.unwrap_or(0);
+        let note = if lines > 0 {
+            format!("; original lines 1-{lines} keep their numbers, the gap is marked in the file")
+        } else {
+            "; the gap is marked in the file".to_string()
+        };
         format!(
-            "truncated output (first 2 MiB and last 2 MiB of {bytes} bytes) saved to {quoted}; original lines 1-{lines} keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+            "truncated output (first 2 MiB and last 2 MiB of {bytes} bytes) saved to {quoted}{note}; use grep -n PATTERN {quoted}"
         )
     }
 }
@@ -957,7 +962,10 @@ fn file_payload(content: &str, dropped_bytes: u64) -> (String, bool, usize) {
     payload.push_str(head_text);
     payload.push_str(&replacement);
     payload.push_str(&parts.text[marker_range.end..]);
-    let head_lines = head_text.lines().count();
+    let head_lines = content[..parts.head_len]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
     (payload, true, head_lines)
 }
 
@@ -2325,5 +2333,93 @@ mod tests {
         assert!(events.iter().any(|event| {
             event["event"] == "bash_output_spill_skipped" && event["reason"] == "spill_limit"
         }));
+    }
+
+    #[test]
+    fn issue1483_file_payload_counts_partial_head_line_numbers() {
+        let mut content = String::with_capacity(5_000_020);
+        content.push_str("start\n");
+        content.push_str(&"x".repeat(5_000_000));
+        content.push_str("\nend");
+        assert!(content.len() > FILE_LIMIT_BYTES);
+        let (payload, truncated, head_lines) = file_payload(&content, 0);
+        assert!(truncated);
+        let parts = crate::util::head_tail_excerpt_parts(
+            &content,
+            FILE_LIMIT_BYTES,
+            FILE_HEAD_BYTES,
+            "spill file truncated",
+        );
+        let expected_head_lines = content[..parts.head_len]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        assert_eq!(head_lines, expected_head_lines);
+        assert_eq!(
+            head_lines, 1,
+            "the newline assembled for a mid-line head must not count as a line"
+        );
+        let tail_start = content.len() - parts.tail_len;
+        let first = content.as_bytes()[..parts.head_len]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count()
+            + 1;
+        let last = content.as_bytes()[..tail_start - 1]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count()
+            + 1;
+        assert_eq!((first, last), (2, 2));
+        let marker = format!(
+            "[commandagent: spill file truncated: original lines {first}-{last} ({} bytes) not saved]",
+            parts.omitted_bytes
+        );
+        assert!(payload.contains(&marker), "{marker}");
+        let marker_line = payload
+            .lines()
+            .position(|line| {
+                line.starts_with("[commandagent: spill file truncated: original lines ")
+            })
+            .map(|index| index + 1)
+            .expect("marker line");
+        let prefix = payload
+            .split_once("[commandagent: spill file truncated")
+            .expect("marker split")
+            .0;
+        assert_eq!(
+            prefix
+                .as_bytes()
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1,
+            marker_line
+        );
+    }
+
+    #[test]
+    fn issue1483_fix1_truncated_file_guidance_omits_zero_head_lines_note() {
+        let temp = unit_root();
+        let store = SpillStore::with_root(
+            &temp.path().join("root"),
+            "sid-1483-zero",
+            false,
+            SystemTime::now(),
+            None,
+        );
+        let content = "x".repeat(FILE_LIMIT_BYTES + 100_000);
+        let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, &content) else {
+            panic!("expected saved spill");
+        };
+        assert!(saved.file_truncated);
+        assert_eq!(saved.saved_head_lines, 0);
+        let guidance =
+            truncated_file_guidance(&saved.path, saved.original_bytes, saved.saved_head_lines);
+        assert!(!guidance.contains("original lines 1-"), "{guidance}");
+        assert!(
+            guidance.contains("the gap is marked in the file"),
+            "{guidance}"
+        );
     }
 }

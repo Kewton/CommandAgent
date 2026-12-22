@@ -376,6 +376,10 @@ where
     let stdout_seam = output.stdout_seam.clone();
     let stderr_seam = output.stderr_seam.clone();
     let active_scope = crate::sensitive_data::active_for(Some(root));
+    let redaction_marker = active_scope
+        .as_ref()
+        .map(|context| context.marker().to_string())
+        .unwrap_or_else(crate::sensitive_data::active_marker);
     let annotation_dirs = spill.map(SpillStore::annotation_dirs).unwrap_or_default();
     let (stdout, stdout_seam_line) = prepare_stream(
         &mut output.stdout,
@@ -395,21 +399,23 @@ where
     let stderr_original_len = stderr.len();
     let stdout_captured_total = stdout_seam.as_ref().map(|seam| seam.total_bytes);
     let stderr_captured_total = stderr_seam.as_ref().map(|seam| seam.total_bytes);
-    let (stdout_final, stdout_layout) = finalize_stream(
+    let (stdout_final, stdout_layout) = finalize_stream_with_marker(
         &stdout,
         spill,
         StreamKind::Stdout,
         output.stdout_dropped_bytes,
         stdout_captured_total,
         stdout_seam_line.as_deref(),
+        &redaction_marker,
     );
-    let (stderr_final, stderr_layout) = finalize_stream(
+    let (stderr_final, stderr_layout) = finalize_stream_with_marker(
         &stderr,
         spill,
         StreamKind::Stderr,
         output.stderr_dropped_bytes,
         stderr_captured_total,
         stderr_seam_line.as_deref(),
+        &redaction_marker,
     );
     let outcome = match output.kind {
         BoundedProcessOutcomeKind::Exited => {
@@ -1441,6 +1447,7 @@ impl StreamLayout {
     }
 }
 
+#[cfg(test)]
 fn finalize_stream(
     value: &str,
     spill: Option<&SpillStore>,
@@ -1449,34 +1456,68 @@ fn finalize_stream(
     captured_total_bytes: Option<u64>,
     seam_line: Option<&str>,
 ) -> (String, Option<StreamLayout>) {
+    finalize_stream_with_marker(
+        value,
+        spill,
+        stream,
+        dropped_bytes,
+        captured_total_bytes,
+        seam_line,
+        &crate::sensitive_data::active_marker(),
+    )
+}
+
+fn finalize_stream_with_marker(
+    value: &str,
+    spill: Option<&SpillStore>,
+    stream: StreamKind,
+    dropped_bytes: u64,
+    captured_total_bytes: Option<u64>,
+    seam_line: Option<&str>,
+    marker: &str,
+) -> (String, Option<StreamLayout>) {
     match spill {
-        Some(spill) => truncate_stream_with_spill_layout(
+        Some(spill) => truncate_stream_with_spill_layout_with_marker(
             value,
             spill,
             stream,
             dropped_bytes,
             captured_total_bytes,
             seam_line,
+            marker,
         ),
-        None => (truncate_stream_for_output(value, dropped_bytes), None),
+        None => (
+            truncate_stream_for_output_with_marker(value, dropped_bytes, marker),
+            None,
+        ),
     }
 }
 
+#[cfg(test)]
 fn truncate_stream_for_output(value: &str, dropped_bytes: u64) -> String {
+    truncate_stream_for_output_with_marker(
+        value,
+        dropped_bytes,
+        &crate::sensitive_data::active_marker(),
+    )
+}
+
+fn truncate_stream_for_output_with_marker(value: &str, dropped_bytes: u64, marker: &str) -> String {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        return truncate_kev_delegated_stream(value, dropped_bytes);
+        return truncate_kev_delegated_stream_with_marker(value, dropped_bytes, marker);
     }
     if dropped_bytes == 0 {
-        return truncate_bash_stream(value);
+        return truncate_bash_stream_with_marker(value, marker);
     }
     if value.len() <= MAX_STREAM_BYTES {
         return value.to_string();
     }
-    let parts = crate::util::head_tail_excerpt_parts(
+    let parts = crate::util::HeadTailExcerpt::parts_with_marker(
         value,
         MAX_STREAM_BYTES,
         BASH_STREAM_HEAD_BYTES,
         BASH_STREAM_HEADING,
+        marker,
     );
     let Some(marker_range) = parts.marker.clone() else {
         return parts.text;
@@ -1517,6 +1558,7 @@ fn truncate_stream_with_spill(value: &str, spill: &SpillStore, stream: StreamKin
     truncate_stream_with_spill_layout(value, spill, stream, 0, None, None).0
 }
 
+#[cfg(test)]
 fn truncate_stream_with_spill_layout(
     value: &str,
     spill: &SpillStore,
@@ -1525,8 +1567,31 @@ fn truncate_stream_with_spill_layout(
     captured_total_bytes: Option<u64>,
     seam_line: Option<&str>,
 ) -> (String, Option<StreamLayout>) {
+    truncate_stream_with_spill_layout_with_marker(
+        value,
+        spill,
+        stream,
+        dropped_bytes,
+        captured_total_bytes,
+        seam_line,
+        &crate::sensitive_data::active_marker(),
+    )
+}
+
+fn truncate_stream_with_spill_layout_with_marker(
+    value: &str,
+    spill: &SpillStore,
+    stream: StreamKind,
+    dropped_bytes: u64,
+    captured_total_bytes: Option<u64>,
+    seam_line: Option<&str>,
+    marker: &str,
+) -> (String, Option<StreamLayout>) {
     if crate::minimal_loop::kev_client::is_kev_enabled() {
-        return (truncate_kev_delegated_stream(value, dropped_bytes), None);
+        return (
+            truncate_kev_delegated_stream_with_marker(value, dropped_bytes, marker),
+            None,
+        );
     }
     if value.len() <= MAX_STREAM_BYTES {
         return (value.to_string(), None);
@@ -1544,11 +1609,12 @@ fn truncate_stream_with_spill_layout(
         captured_total,
         seam_line_cap_lines,
     );
-    let parts = crate::util::head_tail_excerpt_parts(
+    let parts = crate::util::HeadTailExcerpt::parts_with_marker(
         value,
         MAX_STREAM_BYTES,
         BASH_STREAM_HEAD_BYTES,
         BASH_STREAM_HEADING,
+        marker,
     );
     let Some(original_marker_range) = parts.marker.clone() else {
         return (parts.text, None);
@@ -1745,24 +1811,44 @@ fn scrub_stream_with_scope(
     }
 }
 
+#[cfg(test)]
 fn truncate_bash_stream(value: &str) -> String {
-    crate::util::head_tail_excerpt(
+    truncate_bash_stream_with_marker(value, &crate::sensitive_data::active_marker())
+}
+
+fn truncate_bash_stream_with_marker(value: &str, marker: &str) -> String {
+    crate::util::HeadTailExcerpt::text_with_marker(
         value,
         MAX_STREAM_BYTES,
         BASH_STREAM_HEAD_BYTES,
         BASH_STREAM_HEADING,
+        marker,
     )
 }
 
 /// Kev-enabled Bash delegates at most `KEV_DELEGATED_MAX_BYTES` of the
 /// head and tail to CommandKev (Issue #1475), keeping failures at the end.
+#[cfg(test)]
 fn truncate_kev_delegated_stream(value: &str, dropped_bytes: u64) -> String {
+    truncate_kev_delegated_stream_with_marker(
+        value,
+        dropped_bytes,
+        &crate::sensitive_data::active_marker(),
+    )
+}
+
+fn truncate_kev_delegated_stream_with_marker(
+    value: &str,
+    dropped_bytes: u64,
+    marker: &str,
+) -> String {
     let limit = crate::minimal_loop::kev_client::KEV_DELEGATED_MAX_BYTES;
-    let parts = crate::util::head_tail_excerpt_parts(
+    let parts = crate::util::HeadTailExcerpt::parts_with_marker(
         value,
         limit,
         KEV_DELEGATED_HEAD_BYTES,
         BASH_STREAM_HEADING,
+        marker,
     );
     if dropped_bytes == 0 {
         return parts.text;
