@@ -282,6 +282,7 @@ pub(crate) fn run_with_pack_context(
             let changed = begin_gate_four_pack_change(
                 &mut boundary_shell,
                 &identity,
+                &config,
                 selector,
                 &pack_context,
             );
@@ -344,6 +345,7 @@ pub(crate) fn run_with_pack_context(
             let directive = match begin_directive_for(
                 &mut boundary_shell,
                 active_identity.as_ref(),
+                &config,
                 raw,
                 &target_run_id,
                 next_round,
@@ -397,15 +399,19 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             }
-            let directive =
-                match confirm_directive_for(&mut boundary_shell, &identity, directive_hash) {
-                    Ok(directive) => directive,
-                    Err(refused) => {
-                        render_and_remember(&renderer, &mut last_result, refused)?;
-                        ui.reset_interrupt();
-                        continue;
-                    }
-                };
+            let directive = match confirm_directive_for(
+                &mut boundary_shell,
+                &identity,
+                &config,
+                directive_hash,
+            ) {
+                Ok(directive) => directive,
+                Err(refused) => {
+                    render_and_remember(&renderer, &mut last_result, refused)?;
+                    ui.reset_interrupt();
+                    continue;
+                }
+            };
             let Some(events_path) = config.eval_events_path.as_deref() else {
                 render_and_remember(
                     &renderer,
@@ -894,20 +900,7 @@ fn revalidate_confirmed_model_and_provider(
     config: &Config,
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
 ) -> anyhow::Result<()> {
-    let pins = &identity.pins;
-    let mut changed = Vec::new();
-    if pins.executor_provider != config.provider_label(crate::config::ProviderRole::Executor) {
-        changed.push("executor provider");
-    }
-    if pins.executor_model != config.model {
-        changed.push("executor model");
-    }
-    if pins.planner_provider != config.provider_label(crate::config::ProviderRole::Planner) {
-        changed.push("planner provider");
-    }
-    if pins.planner_model != config.planner_model {
-        changed.push("planner model");
-    }
+    let changed = crate::tui::boundary_shell::pin_check::changed_pins(config, &identity.pins);
     if changed.is_empty() {
         return Ok(());
     }
@@ -1009,6 +1002,7 @@ fn generic_pack_refusal(
 fn begin_directive_for<'a>(
     boundary_shell: &'a mut crate::tui::boundary_shell::BoundaryShell,
     identity: Option<&crate::tui::boundary_shell::confirmation::ConfirmationIdentity>,
+    config: &Config,
     raw: &str,
     target_run_id: &str,
     round: u32,
@@ -1026,6 +1020,23 @@ fn begin_directive_for<'a>(
             crate::tui::boundary_shell::generic_route::GENERIC_DIRECTIVE_OUT_OF_SCOPE.to_string(),
         );
     }
+    if let Some(identity) = identity
+        && matches!(
+            boundary_shell.state(),
+            crate::tui::boundary_shell::BoundaryState::FailureReady(_)
+                | crate::tui::boundary_shell::BoundaryState::AcceptanceReady(_)
+        )
+    {
+        let changed = crate::tui::boundary_shell::pin_check::changed_pins(config, &identity.pins);
+        if !changed.is_empty() {
+            return Err(crate::tui::boundary_shell::pin_check::refusal_message(
+                "Directive refused",
+                "/directive",
+                &changed,
+                &identity.pins,
+            ));
+        }
+    }
     boundary_shell
         .begin_directive(raw, target_run_id, round)
         .map_err(|error| format!("Directive refused: {error}"))
@@ -1037,6 +1048,7 @@ fn begin_directive_for<'a>(
 fn confirm_directive_for(
     boundary_shell: &mut crate::tui::boundary_shell::BoundaryShell,
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    config: &Config,
     directive_hash: &str,
 ) -> Result<crate::tui::boundary_shell::directive::PersistedDirective, String> {
     if crate::tui::boundary_shell::generic_route::is_generic_profile(&identity.profile) {
@@ -1048,10 +1060,33 @@ fn confirm_directive_for(
     if let Some(refused) = refused_for_held_pack(&identity.pack) {
         return Err(format!("Directive confirmation refused: {refused}"));
     }
-    boundary_shell
-        .confirm_directive(directive_hash)
-        .map(|confirmed| confirmed.directive().clone())
-        .map_err(|error| format!("Directive confirmation refused: {error}"))
+    let result = boundary_shell.confirm_directive_with_validation(directive_hash, |_| {
+        let changed = crate::tui::boundary_shell::pin_check::changed_pins(config, &identity.pins);
+        if changed.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "{}",
+            crate::tui::boundary_shell::pin_check::refusal_message(
+                "Directive confirmation refused",
+                "/confirm-directive",
+                &changed,
+                &identity.pins,
+            )
+        )
+    });
+    match result {
+        Ok(confirmed) => Ok(confirmed.directive().clone()),
+        Err(error) => {
+            let message = error.to_string();
+            let prefix = "Directive confirmation refused: ";
+            if message.starts_with(prefix) {
+                Err(message)
+            } else {
+                Err(format!("{prefix}{message}"))
+            }
+        }
+    }
 }
 
 fn validate_saved_session_resume(state_dir: &Path, resume: &str) -> anyhow::Result<()> {
@@ -1179,6 +1214,7 @@ fn apply_confirmed_identity(
 fn begin_gate_four_pack_change<'a>(
     boundary_shell: &'a mut crate::tui::boundary_shell::BoundaryShell,
     identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    config: &Config,
     selector: &str,
     pack_context: &pack_selection::ReplPackContext,
 ) -> anyhow::Result<(
@@ -1194,8 +1230,10 @@ fn begin_gate_four_pack_change<'a>(
     if let Some(refused) = refused_for_held_pack(&pack) {
         bail!("{refused}");
     }
+    let mut refreshed = identity.clone();
+    crate::tui::boundary_shell::pin_check::refresh_pins(config, &mut refreshed.pins);
     let changed =
-        boundary_shell.begin_pack_change_with_locator(identity, pack, pack_context.locator())?;
+        boundary_shell.begin_pack_change_with_locator(&refreshed, pack, pack_context.locator())?;
     Ok((changed, Some(directory)))
 }
 
@@ -2398,9 +2436,24 @@ mod tests {
     fn gate_four_pack_change_creates_a_new_gate_one_boundary() {
         let root = tempfile::tempdir().unwrap();
         let (mut shell, identity) = failed_shell(root.path());
+        let config = Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--no-preset",
+            "--provider",
+            "ollama",
+            "--model",
+            "executor",
+            "--planner-model",
+            "planner",
+        ]))
+        .unwrap();
+        assert_eq!(pins_for(&config), identity.pins);
         let (changed, _directory) = begin_gate_four_pack_change(
             &mut shell,
             &identity,
+            &config,
             "cli-assist@1.1.0",
             &workspace_context(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))),
         )
@@ -2749,6 +2802,7 @@ mod tests {
                         let error = begin_gate_four_pack_change(
                             &mut shell,
                             &failed,
+                            &config,
                             "cli-assist@1.0.0",
                             &context,
                         )
@@ -2762,6 +2816,7 @@ mod tests {
                         let (changed, _directory) = begin_gate_four_pack_change(
                             &mut shell,
                             &failed,
+                            &config,
                             "cli-assist@1.1.0",
                             &context,
                         )
@@ -3183,12 +3238,14 @@ mod tests {
         assert_eq!(generic_pack_refusal(&other), None);
 
         let error =
-            begin_directive_for(&mut shell, Some(&identity), "repair", "run-001", 1).unwrap_err();
+            begin_directive_for(&mut shell, Some(&identity), &config, "repair", "run-001", 1)
+                .unwrap_err();
         assert_eq!(
             error,
             crate::tui::boundary_shell::generic_route::GENERIC_DIRECTIVE_OUT_OF_SCOPE
         );
-        let error = confirm_directive_for(&mut shell, &identity, "sha256:fixture").unwrap_err();
+        let error =
+            confirm_directive_for(&mut shell, &identity, &config, "sha256:fixture").unwrap_err();
         assert_eq!(
             error,
             crate::tui::boundary_shell::generic_route::GENERIC_CONFIRM_DIRECTIVE_OUT_OF_SCOPE
@@ -3355,6 +3412,7 @@ mod tests {
                         let refused = begin_gate_four_pack_change(
                             &mut shell,
                             &failed,
+                            &held_config,
                             "cli-assist@1.1.0",
                             &context,
                         )
@@ -3373,6 +3431,7 @@ mod tests {
                         let refused = begin_gate_four_pack_change(
                             &mut shell,
                             &failed,
+                            &held_config,
                             "cli-assist",
                             &context,
                         )
@@ -3445,8 +3504,13 @@ mod tests {
                             .unwrap_or_default();
                         assert!(!events.contains("\"event\":\"route_confirmed\""), "{events}");
 
-                        let shown =
-                            confirm_directive_for(&mut shell, &other, &"0".repeat(64)).unwrap_err();
+                        let shown = confirm_directive_for(
+                            &mut shell,
+                            &other,
+                            &config,
+                            &"0".repeat(64),
+                        )
+                        .unwrap_err();
                         assert!(shown.starts_with("Directive confirmation refused: "), "{shown}");
                         assert!(shown.contains("--pack cli-assist@1.1.0"), "{shown}");
                         assert!(shown.contains("`cli-assist@1.0.0`"), "{shown}");
@@ -3544,10 +3608,16 @@ mod tests {
                         let sessions = config.state_dir.join("boundary-sessions");
                         let before = (count_entries(&artifacts), count_entries(&sessions));
 
-                        let refused =
-                            begin_directive_for(&mut shell, Some(&ran), "retry", &target, round)
-                                .map(|directive| directive.hash().to_string())
-                                .unwrap_err();
+                        let refused = begin_directive_for(
+                            &mut shell,
+                            Some(&ran),
+                            &config,
+                            "retry",
+                            &target,
+                            round,
+                        )
+                        .map(|directive| directive.hash().to_string())
+                        .unwrap_err();
                         assert!(refused.starts_with("Directive refused: "), "{refused}");
                         assert!(refused.contains("--pack cli-assist@1.1.0"), "{refused}");
                         assert!(refused.contains("`cli-assist@1.0.0`"), "{refused}");
@@ -3569,6 +3639,7 @@ mod tests {
                         let (changed, _directory) = begin_gate_four_pack_change(
                             &mut shell,
                             &ran,
+                            &config,
                             "cli-assist@1.1.0",
                             &workspace_context(&config.workspace_root),
                         )
@@ -3604,6 +3675,7 @@ mod tests {
                         let card = begin_gate_four_pack_change(
                             &mut shell,
                             &ran,
+                            &config,
                             "cli-assist@1.1.0",
                             &workspace_context(&config.workspace_root),
                         )
@@ -3616,6 +3688,7 @@ mod tests {
                         let refused = confirm_directive_for(
                             &mut shell,
                             &ran,
+                            &config,
                             &format!("sha256:{}", "0".repeat(64)),
                         )
                         .unwrap_err();
@@ -3666,6 +3739,7 @@ mod tests {
                         let _ = begin_directive_for(
                             &mut shell,
                             Some(&ran),
+                            &config,
                             "REFUSED use the 1.0.0 rules",
                             &target,
                             round,
@@ -3678,6 +3752,7 @@ mod tests {
                         let card = begin_gate_four_pack_change(
                             &mut shell,
                             &ran,
+                            &config,
                             "cli-assist@1.1.0",
                             &workspace_context(&config.workspace_root),
                         )
@@ -3698,6 +3773,7 @@ mod tests {
                         begin_directive_for(
                             &mut shell,
                             Some(&held_run),
+                            &config,
                             "LEGIT keep the held rules",
                             &target,
                             round,
@@ -5745,5 +5821,1059 @@ mod tests {
             (!full).then(|| "failed".to_string()),
         )
         .unwrap()
+    }
+
+    fn pin_config(
+        workspace: &std::path::Path,
+        provider: &str,
+        model: &str,
+        planner_model: &str,
+    ) -> Config {
+        let mut config = Config::from_cli(crate::cli::Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--no-preset",
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--planner-model",
+            planner_model,
+        ]))
+        .unwrap();
+        config.state_dir = workspace.join("state");
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        config
+    }
+
+    fn compatible_pin_config(
+        workspace: &std::path::Path,
+        model: &str,
+        planner_model: &str,
+    ) -> Config {
+        let parsed = crate::provider_cli::parse_from([
+            "commandagent",
+            "--cwd",
+            workspace.to_str().unwrap(),
+            "--no-preset",
+            "--provider",
+            "openai-compatible",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--model",
+            model,
+            "--planner-model",
+            planner_model,
+        ])
+        .unwrap();
+        let mut config =
+            Config::from_cli_with_provider_options(parsed.cli, parsed.provider_options).unwrap();
+        config.state_dir = workspace.join("state");
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        config
+    }
+
+    fn write_stop_evidence(config: &Config, gate: &str) {
+        let events = config.eval_events_path.as_ref().unwrap();
+        std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+        let event = match gate {
+            "gate_3" => serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "python-cli",
+                "profile": "python-cli",
+            }),
+            _ => serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "effective_profile": "python-cli",
+                "profile": "python-cli",
+                "stop_reason": "failed",
+                "recovery_ultra_plan_path": ".commandagent/plans/recovery.yaml",
+            }),
+        };
+        std::fs::write(events, format!("{event}\n")).unwrap();
+    }
+
+    fn shell_at_gate_with_pins(
+        workspace: &std::path::Path,
+        config: &Config,
+        gate: &str,
+        pins: ExecutionPins,
+    ) -> (
+        crate::tui::boundary_shell::BoundaryShell,
+        crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    ) {
+        write_stop_evidence(config, gate);
+        let mut shell = boundary_shell_for(config);
+        let identity = shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                workspace,
+                pins,
+                PackSelection::None,
+            )
+            .unwrap()
+            .clone();
+        let card = identity.card_hash().unwrap();
+        shell.confirm(&card).unwrap();
+        shell.dispatch(|_| Ok("done".to_string())).unwrap();
+        let full = gate == "gate_3";
+        shell
+            .present_terminal(
+                "# sheet\n\n- Command succeeded: false\n\n## 5. Stop reason\nfailed".to_string(),
+                full,
+                (!full).then(|| "failed".to_string()),
+            )
+            .unwrap();
+        if full {
+            assert!(matches!(
+                shell.state(),
+                crate::tui::boundary_shell::BoundaryState::AcceptanceReady(_)
+            ));
+        } else {
+            assert!(matches!(
+                shell.state(),
+                crate::tui::boundary_shell::BoundaryState::FailureReady(_)
+            ));
+        }
+        (shell, identity)
+    }
+
+    fn shell_at_gate(
+        workspace: &std::path::Path,
+        config: &Config,
+        gate: &str,
+    ) -> (
+        crate::tui::boundary_shell::BoundaryShell,
+        crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+    ) {
+        shell_at_gate_with_pins(workspace, config, gate, pins_for(config))
+    }
+
+    fn write_recovery_plan(workspace: &std::path::Path) {
+        let plans = workspace.join(".commandagent/plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(
+            plans.join("recovery.yaml"),
+            "goal: \"repair the CLI\"\nprofile: \"python-cli\"\nstyle: \"default\"\nintent: \"recover\"\nphases:\n  - id: \"repair\"\n    prompt: \"repair the failing run\"\n",
+        )
+        .unwrap();
+    }
+
+    fn directive_round_plans(workspace: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(crate::runtime_paths::plans_dir(workspace))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("directive-round-"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn snapshot_tree(root: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn visit(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            files: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(root, &path, files);
+                } else {
+                    let relative = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    files.insert(relative, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        visit(root, root, &mut files);
+        files
+    }
+
+    #[test]
+    fn directive_confirmation_refuses_switched_pins_for_gate_three_and_gate_four() {
+        for gate in ["gate_3", "gate_4"] {
+            for (command, args, changed_role) in [
+                ("/model", vec!["executor-m2"], "executor model"),
+                ("/provider", vec!["lm-studio"], "executor provider"),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let workspace = root.path().canonicalize().unwrap();
+                let original = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+                let mut config = original.clone();
+                write_recovery_plan(&workspace);
+                let (mut shell, identity) = shell_at_gate(&workspace, &config, gate);
+                let directive = begin_directive_for(
+                    &mut shell,
+                    Some(&identity),
+                    &config,
+                    "repair the CLI",
+                    "run-001",
+                    1,
+                )
+                .unwrap()
+                .clone();
+                let directive_hash = directive.hash().to_string();
+                let awaiting = format!("{:?}", shell.state());
+                let recorded = identity.pins.clone();
+
+                let outcome = run_model_switch_command(&mut config, command, &args).unwrap();
+                assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+
+                let refused =
+                    confirm_directive_for(&mut shell, &identity, &config, &directive_hash)
+                        .unwrap_err();
+                assert!(
+                    refused.starts_with("Directive confirmation refused: "),
+                    "{refused}"
+                );
+                assert!(refused.contains(changed_role), "{refused}");
+                if command == "/provider" {
+                    assert!(refused.contains("planner provider"), "{refused}");
+                    assert!(
+                        refused.contains("(executor provider, planner provider)"),
+                        "{refused}"
+                    );
+                } else {
+                    assert!(refused.contains("(executor model)"), "{refused}");
+                }
+                for value in [
+                    recorded.executor_provider.as_str(),
+                    recorded.executor_model.as_str(),
+                    recorded.planner_provider.as_str(),
+                    recorded.planner_model.as_str(),
+                ] {
+                    assert!(refused.contains(value), "{refused}");
+                }
+                assert!(refused.contains("/confirm-directive"), "{refused}");
+                assert!(refused.contains("/exit"), "{refused}");
+                assert!(!refused.contains("/cancel"), "{refused}");
+                assert!(!refused.contains("http://"), "{refused}");
+                assert!(!refused.contains("https://"), "{refused}");
+                assert!(!refused.contains("start again"), "{refused}");
+
+                let confirmation_root = config.state_dir.join("boundary-directive-confirmations");
+                let freeze_root = config.state_dir.join("boundary-regression-freezes");
+                assert_eq!(count_entries(&confirmation_root), 0);
+                assert_eq!(count_entries(&freeze_root), 0);
+                assert!(directive_round_plans(&workspace).is_empty());
+                let events =
+                    std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+                assert!(
+                    !events.contains("\"event\":\"human_directive_confirmed\""),
+                    "{events}"
+                );
+                assert_eq!(format!("{:?}", shell.state()), awaiting);
+
+                config = original;
+                let restored =
+                    confirm_directive_for(&mut shell, &identity, &config, &directive_hash).unwrap();
+                assert_eq!(restored.hash(), directive_hash);
+                let continuation = shell
+                    .prepare_confirmed_continuation(
+                        &config.workspace_root,
+                        config.eval_events_path.as_deref().unwrap(),
+                        &identity,
+                        &restored,
+                    )
+                    .unwrap();
+                assert_eq!(continuation.directive_hash, directive_hash);
+                assert!(continuation.plan_path.is_file());
+                assert_eq!(directive_round_plans(&workspace).len(), 1);
+                if gate == "gate_3" {
+                    assert!(count_entries(&freeze_root) > 0);
+                } else {
+                    assert_eq!(count_entries(&freeze_root), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn directive_refuses_switched_pins_before_proposal_at_gate_three_and_gate_four() {
+        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for gate in ["gate_3", "gate_4"] {
+            for restored_startup in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let workspace = root.path().canonicalize().unwrap();
+                let config_a = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+                let (mut shell, identity) = shell_at_gate(&workspace, &config_a, gate);
+                let identity = if restored_startup {
+                    begin_directive_for(
+                        &mut shell,
+                        Some(&identity),
+                        &config_a,
+                        "prior directive",
+                        "run-001",
+                        1,
+                    )
+                    .unwrap()
+                    .hash()
+                    .to_string();
+                    let mut restored = boundary_shell_for(&config_a);
+                    let restored_identity = restored.restore_latest_terminal().unwrap().unwrap();
+                    shell = restored;
+                    restored_identity
+                } else {
+                    identity
+                };
+                let config_after = if restored_startup {
+                    pin_config(&workspace, "ollama", "executor-m2", "planner-m1")
+                } else {
+                    let mut switched = config_a.clone();
+                    run_model_switch_command(&mut switched, "/model", &["executor-m2"]).unwrap();
+                    switched
+                };
+                let directives = config_a.state_dir.join("boundary-directives");
+                let sessions = config_a.state_dir.join("boundary-sessions");
+                let before_directives = snapshot_tree(&directives);
+                let before_sessions = snapshot_tree(&sessions);
+                let before_events =
+                    std::fs::read_to_string(config_a.eval_events_path.as_ref().unwrap()).unwrap();
+                let before_state = format!("{:?}", shell.state());
+                let before_round = shell.next_directive_round("run-001").unwrap();
+                let recorded = identity.pins.clone();
+
+                let refused = begin_directive_for(
+                    &mut shell,
+                    Some(&identity),
+                    &config_after,
+                    "blocked directive",
+                    "run-001",
+                    before_round,
+                )
+                .unwrap_err();
+                assert!(refused.starts_with("Directive refused: "), "{refused}");
+                assert!(refused.contains("model or provider changed"), "{refused}");
+                assert!(refused.contains("executor model"), "{refused}");
+                for value in [
+                    recorded.executor_provider.as_str(),
+                    recorded.executor_model.as_str(),
+                    recorded.planner_provider.as_str(),
+                    recorded.planner_model.as_str(),
+                ] {
+                    assert!(refused.contains(value), "{refused}");
+                }
+                assert!(refused.contains("/directive"), "{refused}");
+                assert!(refused.contains("/exit"), "{refused}");
+                assert!(!refused.contains("/cancel"), "{refused}");
+                assert!(!refused.contains("start again"), "{refused}");
+                assert!(!refused.contains("http://"), "{refused}");
+
+                assert_eq!(snapshot_tree(&directives), before_directives);
+                assert_eq!(snapshot_tree(&sessions), before_sessions);
+                assert_eq!(
+                    std::fs::read_to_string(config_a.eval_events_path.as_ref().unwrap()).unwrap(),
+                    before_events
+                );
+                assert_eq!(format!("{:?}", shell.state()), before_state);
+                assert_eq!(shell.next_directive_round("run-001").unwrap(), before_round);
+
+                if gate == "gate_4" {
+                    let (changed, _directory) = begin_gate_four_pack_change(
+                        &mut shell,
+                        &identity,
+                        &config_after,
+                        "cli-assist@1.1.0",
+                        &workspace_context(repository),
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        &changed.pack,
+                        PackSelection::Pinned { id, version, .. }
+                            if id == "cli-assist" && version == "1.1.0"
+                    ));
+                    assert_eq!(changed.pins, pins_for(&config_after));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn directive_pin_refusal_reports_planner_only_and_openai_compatible_records() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let config_a = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+        let (mut shell, identity) = shell_at_gate(&workspace, &config_a, "gate_4");
+        let planner_only = pin_config(&workspace, "ollama", "executor-m1", "planner-m2");
+        let refused = begin_directive_for(
+            &mut shell,
+            Some(&identity),
+            &planner_only,
+            "repair",
+            "run-001",
+            1,
+        )
+        .unwrap_err();
+        assert!(refused.starts_with("Directive refused: "), "{refused}");
+        assert!(refused.contains("(planner model)"), "{refused}");
+        assert!(!refused.contains("(executor model"), "{refused}");
+        assert!(!refused.contains("executor provider"), "{refused}");
+        assert!(!refused.contains("planner provider"), "{refused}");
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::FailureReady(_)
+        ));
+        assert_eq!(
+            count_entries(&config_a.state_dir.join("boundary-directives")),
+            0
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = compatible_pin_config(&workspace, "served-model-a", "planner-model-a");
+        let (mut shell, identity) = shell_at_gate(&workspace, &config, "gate_4");
+        let directive =
+            begin_directive_for(&mut shell, Some(&identity), &config, "repair", "run-001", 1)
+                .unwrap()
+                .clone();
+        let outcome = run_model_switch_command(&mut config, "/provider", &["ollama"]).unwrap();
+        assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+        let refused =
+            confirm_directive_for(&mut shell, &identity, &config, directive.hash()).unwrap_err();
+        assert!(
+            refused.starts_with("Directive confirmation refused: "),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("(executor provider, planner provider)"),
+            "{refused}"
+        );
+        assert!(refused.contains("openai-compatible"), "{refused}");
+        assert!(refused.contains("served-model-a"), "{refused}");
+        assert!(refused.contains("planner-model-a"), "{refused}");
+        assert!(!refused.contains("127.0.0.1"), "{refused}");
+        assert!(!refused.contains("http://"), "{refused}");
+        assert!(!refused.contains("https://"), "{refused}");
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::AwaitingDirectiveConfirmation { .. }
+        ));
+        assert_eq!(
+            count_entries(&config.state_dir.join("boundary-directive-confirmations")),
+            0
+        );
+    }
+
+    #[test]
+    fn gate_four_pack_change_refreshes_card_pins_and_matches_route_event() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+        let mut initial_pins = pins_for(&config);
+        initial_pins.preset = "saved-preset".to_string();
+        initial_pins.think = Some(crate::config::OllamaThink::Low);
+        let (mut shell, identity) =
+            shell_at_gate_with_pins(&workspace, &config, "gate_4", initial_pins);
+        let context = workspace_context(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        run_model_switch_command(&mut config, "/provider", &["lm-studio"]).unwrap();
+        let old_hash = identity.card_hash().unwrap();
+        let (new_hash, directory) = {
+            let (changed, directory) = begin_gate_four_pack_change(
+                &mut shell,
+                &identity,
+                &config,
+                "cli-assist@1.1.0",
+                &context,
+            )
+            .unwrap();
+            assert_eq!(changed.request, identity.request);
+            assert_eq!(changed.pins.executor_provider, "lm-studio");
+            assert_eq!(changed.pins.executor_model, "executor-m1");
+            assert_eq!(changed.pins.planner_provider, "lm-studio");
+            assert_eq!(changed.pins.planner_model, "planner-m1");
+            assert_eq!(changed.pins.preset, "saved-preset");
+            assert_eq!(changed.pins.think, Some(crate::config::OllamaThink::Low));
+            assert!(matches!(
+                &changed.pack,
+                PackSelection::Pinned { id, version, .. }
+                    if id == "cli-assist" && version == "1.1.0"
+            ));
+            let new_hash = changed.card_hash().unwrap();
+            let mut stale = changed.clone();
+            stale.pins = identity.pins.clone();
+            let stale_hash = stale.card_hash().unwrap();
+            assert_ne!(new_hash, old_hash);
+            assert_ne!(new_hash, stale_hash);
+
+            let full_card = render_gate_one_full_card(&config, changed, &context).unwrap();
+            let compact_card =
+                render_gate_one_card(&config, changed, &context, true, false).unwrap();
+            for (name, card) in [("full", &full_card), ("compact", &compact_card)] {
+                for expected in ["lm-studio / executor-m1", "lm-studio / planner-m1"] {
+                    assert!(
+                        card.contains(expected),
+                        "{name} card missing {expected}: {card}"
+                    );
+                }
+                for stale_value in ["ollama / executor-m1", "ollama / planner-m1"] {
+                    assert!(
+                        !card.contains(stale_value),
+                        "{name} card kept {stale_value}: {card}"
+                    );
+                }
+            }
+            assert!(full_card.contains("saved-preset"), "{full_card}");
+
+            let events =
+                std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+            let route = events
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .rfind(|value| {
+                    value.get("event").and_then(serde_json::Value::as_str) == Some("route_proposed")
+                        && value
+                            .get("classifier_parse_reason")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("gate_4_pack_change")
+                })
+                .expect("gate 4 route_proposed event");
+            assert_eq!(
+                route.get("card_hash").and_then(serde_json::Value::as_str),
+                Some(new_hash.as_str())
+            );
+            assert_ne!(
+                route.get("card_hash").and_then(serde_json::Value::as_str),
+                Some(stale_hash.as_str())
+            );
+            (new_hash, directory)
+        };
+        let confirmed = confirm_gate_one(
+            &mut shell,
+            &config,
+            &context,
+            directory.as_deref(),
+            &new_hash,
+        )
+        .unwrap();
+        assert_eq!(confirmed.pins.executor_provider, "lm-studio");
+        assert_eq!(confirmed.pins.planner_provider, "lm-studio");
+        assert_eq!(confirmed.pins.preset, "saved-preset");
+        assert_eq!(confirmed.pins.think, Some(crate::config::OllamaThink::Low));
+    }
+
+    #[test]
+    fn switching_again_after_a_pack_change_card_is_refused_at_gate_one() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+        let (mut shell, identity) = shell_at_gate(&workspace, &config, "gate_4");
+        let context = workspace_context(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        run_model_switch_command(&mut config, "/provider", &["lm-studio"]).unwrap();
+        let card = begin_gate_four_pack_change(
+            &mut shell,
+            &identity,
+            &config,
+            "cli-assist@1.1.0",
+            &context,
+        )
+        .unwrap()
+        .0
+        .card_hash()
+        .unwrap();
+        run_model_switch_command(&mut config, "/model", &["executor-m3"]).unwrap();
+        let refused = confirm_gate_one(&mut shell, &config, &context, None, &card).unwrap_err();
+        assert!(refused.starts_with("Confirmation refused: "), "{refused}");
+        assert!(refused.contains("Gate 1 card"), "{refused}");
+        assert!(refused.contains("executor model"), "{refused}");
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+        ));
+        let events = std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            events.matches("\"event\":\"route_confirmed\"").count(),
+            1,
+            "{events}"
+        );
+    }
+
+    #[test]
+    fn directive_pin_check_follows_state_then_hash_then_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let config_a = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+        let config_b = pin_config(&workspace, "ollama", "executor-m2", "planner-m1");
+        let (mut shell, identity) = shell_at_gate(&workspace, &config_a, "gate_4");
+        let wrong_hash = format!("sha256:{}", "0".repeat(64));
+        let before_state = format!("{:?}", shell.state());
+        let state_refusal =
+            confirm_directive_for(&mut shell, &identity, &config_b, &wrong_hash).unwrap_err();
+        assert!(
+            state_refusal.starts_with("Directive confirmation refused: "),
+            "{state_refusal}"
+        );
+        assert!(
+            state_refusal.contains("no Gate 4 directive is awaiting confirmation"),
+            "{state_refusal}"
+        );
+        assert!(
+            !state_refusal.contains("model or provider changed"),
+            "{state_refusal}"
+        );
+        assert_eq!(format!("{:?}", shell.state()), before_state);
+
+        let directive = begin_directive_for(
+            &mut shell,
+            Some(&identity),
+            &config_a,
+            "repair",
+            "run-001",
+            1,
+        )
+        .unwrap()
+        .clone();
+        let hash_refusal =
+            confirm_directive_for(&mut shell, &identity, &config_b, &wrong_hash).unwrap_err();
+        assert!(
+            hash_refusal.starts_with("Directive confirmation refused: "),
+            "{hash_refusal}"
+        );
+        assert!(
+            hash_refusal.contains("directive identity changed"),
+            "{hash_refusal}"
+        );
+        assert!(
+            !hash_refusal.contains("model or provider changed"),
+            "{hash_refusal}"
+        );
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::AwaitingDirectiveConfirmation { .. }
+        ));
+        let pin_refusal =
+            confirm_directive_for(&mut shell, &identity, &config_b, directive.hash()).unwrap_err();
+        assert!(
+            pin_refusal.contains("model or provider changed"),
+            "{pin_refusal}"
+        );
+        assert_eq!(
+            count_entries(&config_a.state_dir.join("boundary-directive-confirmations")),
+            0
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+        let mut collecting = boundary_shell_for(&config);
+        let refused = begin_directive_for(
+            &mut collecting,
+            Some(&identity),
+            &config_b,
+            "repair",
+            "run-001",
+            1,
+        )
+        .unwrap_err();
+        assert!(refused.starts_with("Directive refused: "), "{refused}");
+        assert!(
+            refused.contains("human directives are available only at Gate 3 or Gate 4"),
+            "{refused}"
+        );
+        assert!(!refused.contains("model or provider changed"), "{refused}");
+        assert_eq!(
+            count_entries(&config.state_dir.join("boundary-directives")),
+            0
+        );
+    }
+
+    #[test]
+    fn directive_paths_pass_without_a_switch_and_on_unchanged_model_commands() {
+        let cases: [Option<(&str, &[&str])>; 5] = [
+            None,
+            Some(("/model", &[])),
+            Some(("/provider", &[])),
+            Some(("/provider", &["unknown"])),
+            Some(("/model", &["--unknown"])),
+        ];
+        for case in cases {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().canonicalize().unwrap();
+            let mut config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+            let (mut shell, identity) = shell_at_gate(&workspace, &config, "gate_4");
+            let before = (
+                config.provider,
+                config.model.clone(),
+                config.planner_provider,
+                config.planner_model.clone(),
+            );
+            if let Some((command, args)) = case {
+                let outcome = run_model_switch_command(&mut config, command, args);
+                if args.is_empty() {
+                    assert!(matches!(
+                        outcome.unwrap(),
+                        model_switch::Outcome::Display(_)
+                    ));
+                } else {
+                    assert!(outcome.is_err());
+                }
+            }
+            assert_eq!(
+                (
+                    config.provider,
+                    config.model.clone(),
+                    config.planner_provider,
+                    config.planner_model.clone(),
+                ),
+                before
+            );
+            let directive =
+                begin_directive_for(&mut shell, Some(&identity), &config, "repair", "run-001", 1)
+                    .unwrap()
+                    .clone();
+            let confirmed =
+                confirm_directive_for(&mut shell, &identity, &config, directive.hash()).unwrap();
+            assert_eq!(confirmed.hash(), directive.hash());
+            assert!(matches!(
+                shell.state(),
+                crate::tui::boundary_shell::BoundaryState::DirectiveConfirmed { .. }
+            ));
+            let events =
+                std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+            assert!(
+                events.contains("\"event\":\"human_directive_confirmed\""),
+                "{events}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("", "directive must not be empty"),
+            (
+                "use token=aaaaaaaaaaaaaaaaaaaaaaaa",
+                "directive rejected by credential scrub; no artifact was written",
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().canonicalize().unwrap();
+            let config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+            let (mut shell, identity) = shell_at_gate(&workspace, &config, "gate_4");
+            let refused =
+                begin_directive_for(&mut shell, Some(&identity), &config, raw, "run-001", 1)
+                    .unwrap_err();
+            assert_eq!(refused, format!("Directive refused: {expected}"));
+            assert!(matches!(
+                shell.state(),
+                crate::tui::boundary_shell::BoundaryState::FailureReady(_)
+            ));
+            assert_eq!(
+                count_entries(&config.state_dir.join("boundary-directives")),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn pack_change_failures_after_a_switch_leave_state_pins_and_events_unchanged() {
+        let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for gate in ["gate_3", "gate_4"] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().canonicalize().unwrap();
+            let mut config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+            let (mut shell, identity) = shell_at_gate(&workspace, &config, gate);
+            run_model_switch_command(&mut config, "/model", &["executor-m2"]).unwrap();
+            let context = workspace_context(repository);
+            let confirmations = config.state_dir.join("boundary-confirmations");
+            let before_state = format!("{:?}", shell.state());
+            let before_events =
+                std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+            let before_pins = identity.pins.clone();
+            let before_record =
+                crate::tui::boundary_shell::confirmation::load_latest_confirmation(&confirmations)
+                    .unwrap()
+                    .unwrap()
+                    .identity()
+                    .pins
+                    .clone();
+            assert_eq!(before_record, before_pins);
+            let selectors: &[&str] = if gate == "gate_4" {
+                &["cli-assist@9.9.9", "data-assist@1.0.0", "cli-assist", ""]
+            } else {
+                &["cli-assist@1.1.0"]
+            };
+            for selector in selectors {
+                let error =
+                    begin_gate_four_pack_change(&mut shell, &identity, &config, selector, &context)
+                        .unwrap_err()
+                        .to_string();
+                if gate == "gate_3" {
+                    assert!(
+                        error.contains("pack changes are available only at Gate 4"),
+                        "{error}"
+                    );
+                }
+                assert_eq!(format!("{:?}", shell.state()), before_state);
+                assert_eq!(identity.pins, before_pins);
+                let events =
+                    std::fs::read_to_string(config.eval_events_path.as_ref().unwrap()).unwrap();
+                assert!(
+                    !events.contains("\"event\":\"next_action_selected\""),
+                    "{events}"
+                );
+                assert_eq!(
+                    events.matches("\"event\":\"route_proposed\"").count(),
+                    before_events
+                        .matches("\"event\":\"route_proposed\"")
+                        .count()
+                );
+            }
+            let after_record =
+                crate::tui::boundary_shell::confirmation::load_latest_confirmation(&confirmations)
+                    .unwrap()
+                    .unwrap()
+                    .identity()
+                    .pins
+                    .clone();
+            assert_eq!(after_record, before_pins);
+        }
+    }
+
+    #[test]
+    fn gate_one_pin_refusal_message_is_unchanged_and_gui_confirm_directive_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let config_a = pin_config(&workspace, "ollama", "executor-old", "planner-old");
+        let config_b = pin_config(&workspace, "lm-studio", "executor-new", "planner-new");
+        let mut shell = boundary_shell_for(&config_a);
+        let identity = shell
+            .begin_gate_one(
+                python_cli_proposal(),
+                "Python CLI filter",
+                &workspace,
+                pins_for(&config_a),
+                PackSelection::None,
+            )
+            .unwrap()
+            .clone();
+        let card = identity.card_hash().unwrap();
+        let context = workspace_context(&workspace);
+        let refused = confirm_gate_one(&mut shell, &config_b, &context, None, &card).unwrap_err();
+        assert_eq!(
+            refused,
+            "Confirmation refused: model or provider changed since the Gate 1 card was shown (executor provider, executor model, planner provider, planner model); submit the request again to review a new Gate 1 card, restore the previous model/provider, or run /cancel"
+        );
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+        ));
+        assert_eq!(
+            count_entries(&config_a.state_dir.join("boundary-confirmations")),
+            0
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let config_a = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+        let config_b = pin_config(&workspace, "lm-studio", "executor-m2", "planner-m2");
+        assert_ne!(pins_for(&config_a), pins_for(&config_b));
+        let (mut shell, identity) = shell_at_gate(&workspace, &config_a, "gate_4");
+        let directive = begin_directive_for(
+            &mut shell,
+            Some(&identity),
+            &config_a,
+            "repair",
+            "run-001",
+            1,
+        )
+        .unwrap()
+        .clone();
+        let confirmed = shell.confirm_directive(directive.hash()).unwrap();
+        assert_eq!(confirmed.directive(), &directive);
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::DirectiveConfirmed { .. }
+        ));
+        let events = std::fs::read_to_string(config_a.eval_events_path.as_ref().unwrap()).unwrap();
+        assert!(
+            events.contains("\"event\":\"human_directive_confirmed\""),
+            "{events}"
+        );
+        assert_eq!(
+            count_entries(&config_a.state_dir.join("boundary-directive-confirmations")),
+            1
+        );
+    }
+
+    struct ScopeReset;
+
+    impl Drop for ScopeReset {
+        fn drop(&mut self) {
+            crate::sensitive_data::reset_scopes_for_tests();
+        }
+    }
+
+    #[test]
+    fn directive_confirmation_passes_after_restoring_pins_with_model_and_provider_commands() {
+        for gate in ["gate_3", "gate_4"] {
+            for (command, switch_args, restore_args) in [
+                ("/model", vec!["executor-m2"], vec!["executor-m1"]),
+                ("/provider", vec!["lm-studio"], vec!["ollama"]),
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                let workspace = root.path().canonicalize().unwrap();
+                let mut config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+                let (mut shell, identity) = shell_at_gate(&workspace, &config, gate);
+                let directive = begin_directive_for(
+                    &mut shell,
+                    Some(&identity),
+                    &config,
+                    "repair",
+                    "run-001",
+                    1,
+                )
+                .unwrap()
+                .clone();
+                let outcome = run_model_switch_command(&mut config, command, &switch_args).unwrap();
+                assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+                let refused =
+                    confirm_directive_for(&mut shell, &identity, &config, directive.hash())
+                        .unwrap_err();
+                assert!(
+                    refused.starts_with("Directive confirmation refused: "),
+                    "{refused}"
+                );
+                let outcome =
+                    run_model_switch_command(&mut config, command, &restore_args).unwrap();
+                assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+                assert_eq!(pins_for(&config), identity.pins);
+                let confirmed =
+                    confirm_directive_for(&mut shell, &identity, &config, directive.hash())
+                        .unwrap();
+                assert_eq!(confirmed.hash(), directive.hash());
+                assert!(matches!(
+                    shell.state(),
+                    crate::tui::boundary_shell::BoundaryState::DirectiveConfirmed { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn restored_terminal_allows_directive_and_confirm_directive_with_the_same_config() {
+        for gate in ["gate_3", "gate_4"] {
+            let root = tempfile::tempdir().unwrap();
+            let workspace = root.path().canonicalize().unwrap();
+            let config = pin_config(&workspace, "ollama", "executor-m1", "planner-m1");
+            let (_original_shell, original_identity) = shell_at_gate(&workspace, &config, gate);
+            let mut shell = boundary_shell_for(&config);
+            let identity = shell.restore_latest_terminal().unwrap().unwrap();
+            assert_eq!(identity.pins, original_identity.pins);
+            let directive =
+                begin_directive_for(&mut shell, Some(&identity), &config, "repair", "run-001", 1)
+                    .unwrap()
+                    .clone();
+            let confirmed =
+                confirm_directive_for(&mut shell, &identity, &config, directive.hash()).unwrap();
+            assert_eq!(confirmed.hash(), directive.hash());
+            assert!(matches!(
+                shell.state(),
+                crate::tui::boundary_shell::BoundaryState::DirectiveConfirmed { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn confirm_directive_refusal_masks_a_registered_secret_model_name() {
+        use crate::sensitive_data::{SecretCatalog, install_scope};
+
+        const CANARY: &str = "SYNTHETIC_CONFIRM_MODEL_1454";
+        crate::sensitive_data::reset_scopes_for_tests();
+        let _reset = ScopeReset;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = pin_config(&workspace, "ollama", CANARY, "planner-m1");
+        let (mut shell, identity) = shell_at_gate(&workspace, &config, "gate_4");
+        let directive =
+            begin_directive_for(&mut shell, Some(&identity), &config, "repair", "run-001", 1)
+                .unwrap()
+                .clone();
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
+            .unwrap();
+        install_scope(
+            catalog,
+            Some(&workspace),
+            config.eval_events_path.as_deref(),
+        );
+        run_model_switch_command(&mut config, "/model", &["another-model"]).unwrap();
+        let refused =
+            confirm_directive_for(&mut shell, &identity, &config, directive.hash()).unwrap_err();
+        let capture = crate::tui::markdown::capture::start();
+        let renderer = TerminalMarkdownRenderer::for_stdout();
+        let mut last_result = None;
+        render_and_remember(&renderer, &mut last_result, refused).unwrap();
+        let output = capture.output();
+        assert!(!output.contains(CANARY), "{output}");
+        assert!(output.contains("<redacted>"), "{output}");
+        assert!(
+            output.contains("Directive confirmation refused: model or provider changed"),
+            "{output}"
+        );
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::AwaitingDirectiveConfirmation { .. }
+        ));
+    }
+
+    #[test]
+    fn directive_pin_refusal_masks_a_registered_secret_model_name() {
+        use crate::sensitive_data::{SecretCatalog, install_scope};
+
+        const CANARY: &str = "SYNTHETIC_PIN_MODEL_1454";
+        crate::sensitive_data::reset_scopes_for_tests();
+        let _reset = ScopeReset;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let config = pin_config(&workspace, "ollama", CANARY, "planner-m1");
+        let (mut shell, identity) = shell_at_gate(&workspace, &config, "gate_4");
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
+            .unwrap();
+        install_scope(
+            catalog,
+            Some(&workspace),
+            config.eval_events_path.as_deref(),
+        );
+        let mut switched = config.clone();
+        run_model_switch_command(&mut switched, "/model", &["another-model"]).unwrap();
+        let refused = begin_directive_for(
+            &mut shell,
+            Some(&identity),
+            &switched,
+            "repair",
+            "run-001",
+            1,
+        )
+        .unwrap_err();
+        let capture = crate::tui::markdown::capture::start();
+        let renderer = TerminalMarkdownRenderer::for_stdout();
+        let mut last_result = None;
+        render_and_remember(&renderer, &mut last_result, refused).unwrap();
+        let output = capture.output();
+        assert!(!output.contains(CANARY), "{output}");
+        assert!(output.contains("<redacted>"), "{output}");
+        assert!(output.contains("model or provider changed"), "{output}");
+        assert!(output.contains("executor"), "{output}");
     }
 }
