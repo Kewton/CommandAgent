@@ -3928,14 +3928,11 @@ mod tests {
             let text = path.to_string_lossy();
             forbidden.iter().any(|needle| text.contains(needle))
         };
-        let mut parents = vec![
+        let parents = [
             std::env::temp_dir(),
             PathBuf::from("/tmp"),
             PathBuf::from("/var/tmp"),
         ];
-        if let Ok(cwd) = std::env::current_dir() {
-            parents.push(cwd);
-        }
         let temp = parents
             .into_iter()
             .filter(|parent| parent.is_dir() && !has_forbidden(parent))
