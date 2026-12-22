@@ -1410,4 +1410,112 @@ inject:
         );
         assert!(!en.contains("修正前"), "{en}");
     }
+
+    /// Issue #1455 fix3: the note-taking entry with `None` is byte-identical to
+    /// the existing entry.
+    #[test]
+    fn gate_one_note_entry_without_note_matches_the_card_byte_for_byte() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let card =
+                render_gate_one_for_events_with_locale(&identity, &locator, Some(&events), locale)
+                    .unwrap();
+            let with_none = render_gate_one_for_events_with_locale_and_note(
+                &identity,
+                &locator,
+                Some(&events),
+                locale,
+                None,
+            )
+            .unwrap();
+            assert_eq!(with_none, card, "{locale:?}");
+        }
+    }
+
+    /// Issue #1455 fix3: an ordinary note is appended after the unchanged card,
+    /// showing the card and note went through one final sink.
+    #[test]
+    fn gate_one_note_is_appended_once_after_the_unchanged_card() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        const NOTE: &str = "Note: ordinary detail annotation";
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let card =
+                render_gate_one_for_events_with_locale(&identity, &locator, Some(&events), locale)
+                    .unwrap();
+            let with_note = render_gate_one_for_events_with_locale_and_note(
+                &identity,
+                &locator,
+                Some(&events),
+                locale,
+                Some(NOTE),
+            )
+            .unwrap();
+            assert_eq!(with_note, format!("{card}\n\n{NOTE}"), "{locale:?}");
+        }
+    }
+
+    /// Issue #1455 fix3: a registered secret in the note is scrubbed once, not
+    /// double-redacted.
+    #[test]
+    fn gate_one_note_scrubs_a_registered_secret_once() {
+        use crate::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+
+        struct ScopeReset;
+
+        impl Drop for ScopeReset {
+            fn drop(&mut self) {
+                crate::sensitive_data::reset_scopes_for_tests();
+            }
+        }
+
+        const CANARY: &str = "SYNTHETIC_PRESENTATION_NOTE_1455";
+        reset_scopes_for_tests();
+        let _reset = ScopeReset;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let events = workspace.join("events.jsonl");
+        let mut identity = identity(PackSelection::None);
+        identity.workspace = workspace.to_string_lossy().into_owned();
+        let locator = PackLocator::new(&workspace);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
+            .unwrap();
+        install_scope(catalog, Some(&workspace), Some(&events));
+        crate::sensitive_data::set_current(None);
+
+        let note = format!("Note: changed model is {CANARY}");
+        let rendered = render_gate_one_for_events_with_locale_and_note(
+            &identity,
+            &locator,
+            Some(&events),
+            GateOneLocale::Ja,
+            Some(&note),
+        )
+        .unwrap();
+
+        assert!(!rendered.contains(CANARY), "{rendered}");
+        assert_eq!(
+            rendered.matches(crate::sensitive_data::REDACTED).count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "Note: changed model is {}",
+                crate::sensitive_data::REDACTED
+            )),
+            "{rendered}"
+        );
+    }
 }
