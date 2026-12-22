@@ -733,7 +733,6 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let artifacts = root.path().join("boundary-directives");
         let sessions = root.path().join("boundary-sessions");
-        let runs = root.path().join("boundary-directive-runs");
         let first = super::super::directive::persist_at_epoch_for_test(
             &artifacts,
             "first instruction",
@@ -759,121 +758,163 @@ mod tests {
         )
         .unwrap();
 
-        let expect_error = |expected: &str| {
-            let error = record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None)
+        let expect_error = |runs: &Path, expected: &str| {
+            let error = record_last_executed_result(&sessions, runs, "run-001", 2, &events, None)
                 .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         };
+        let fresh_runs = || {
+            let root = tempfile::tempdir().unwrap();
+            let runs = root.path().join("boundary-directive-runs");
+            std::fs::create_dir_all(&runs).unwrap();
+            (root, runs)
+        };
 
         // corrupt JSON at the session round's hash path
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(run_metadata_path(&runs, first.hash()), b"not json").unwrap();
-        expect_error("parse directive run metadata");
+        {
+            let (_case, runs) = fresh_runs();
+            std::fs::write(run_metadata_path(&runs, first.hash()), b"not json").unwrap();
+            expect_error(&runs, "parse directive run metadata");
+        }
 
         // wrong schema version
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        let mut metadata: serde_json::Value =
-            serde_json::from_slice(&run_metadata_json(1, first.hash(), "run-001")).unwrap();
-        metadata["schema_version"] = serde_json::json!(2);
-        std::fs::write(
-            run_metadata_path(&runs, first.hash()),
-            serde_json::to_vec_pretty(&metadata).unwrap(),
-        )
-        .unwrap();
-        expect_error("unsupported directive run metadata schema version");
+        {
+            let (_case, runs) = fresh_runs();
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&run_metadata_json(1, first.hash(), "run-001")).unwrap();
+            metadata["schema_version"] = serde_json::json!(2);
+            std::fs::write(
+                run_metadata_path(&runs, first.hash()),
+                serde_json::to_vec_pretty(&metadata).unwrap(),
+            )
+            .unwrap();
+            expect_error(&runs, "unsupported directive run metadata schema version");
+        }
 
         // round mismatch with the session
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(
-            run_metadata_path(&runs, first.hash()),
-            run_metadata_json(2, first.hash(), "run-001"),
-        )
-        .unwrap();
-        expect_error("directive run metadata round 2 is not in the directive session");
+        {
+            let (_case, runs) = fresh_runs();
+            std::fs::write(
+                run_metadata_path(&runs, first.hash()),
+                run_metadata_json(2, first.hash(), "run-001"),
+            )
+            .unwrap();
+            expect_error(
+                &runs,
+                "directive run metadata round 2 is not in the directive session",
+            );
+        }
 
         // hash mismatch with the file name
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(
-            run_metadata_path(&runs, first.hash()),
-            run_metadata_json(1, second.hash(), "run-001"),
-        )
-        .unwrap();
-        expect_error("directive run metadata file name does not match its directive hash");
+        {
+            let (_case, runs) = fresh_runs();
+            std::fs::write(
+                run_metadata_path(&runs, first.hash()),
+                run_metadata_json(1, second.hash(), "run-001"),
+            )
+            .unwrap();
+            expect_error(
+                &runs,
+                "directive run metadata file name does not match its directive hash",
+            );
+        }
 
         // target mismatch with the session lineage
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(
-            run_metadata_path(&runs, first.hash()),
-            run_metadata_json(1, first.hash(), "run-002"),
-        )
-        .unwrap();
-        expect_error("directive run metadata target lineage differs from the directive session");
+        {
+            let (_case, runs) = fresh_runs();
+            std::fs::write(
+                run_metadata_path(&runs, first.hash()),
+                run_metadata_json(1, first.hash(), "run-002"),
+            )
+            .unwrap();
+            expect_error(
+                &runs,
+                "directive run metadata target lineage differs from the directive session",
+            );
+        }
 
         // invalid directive hash shape
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(
-            run_metadata_path(&runs, first.hash()),
-            run_metadata_json(1, "sha256:short", "run-001"),
-        )
-        .unwrap();
-        expect_error("directive hash must be sha256 followed by 64 hexadecimal characters");
+        {
+            let (_case, runs) = fresh_runs();
+            std::fs::write(
+                run_metadata_path(&runs, first.hash()),
+                run_metadata_json(1, "sha256:short", "run-001"),
+            )
+            .unwrap();
+            expect_error(
+                &runs,
+                "directive hash must be sha256 followed by 64 hexadecimal characters",
+            );
+        }
 
         // reverse check: a same-target run record for a round not in the session
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        let orphan = format!("sha256:{}", "c".repeat(64));
-        std::fs::write(
-            run_metadata_path(&runs, &orphan),
-            run_metadata_json(5, &orphan, "run-001"),
-        )
-        .unwrap();
-        expect_error("directive run metadata round 5 is not in the directive session");
+        {
+            let (_case, runs) = fresh_runs();
+            let orphan = format!("sha256:{}", "c".repeat(64));
+            std::fs::write(
+                run_metadata_path(&runs, &orphan),
+                run_metadata_json(5, &orphan, "run-001"),
+            )
+            .unwrap();
+            expect_error(
+                &runs,
+                "directive run metadata round 5 is not in the directive session",
+            );
+        }
 
         // file name hash disagrees with the record hash
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        let mismatched_stem = "d".repeat(64);
-        std::fs::write(
-            runs.join(format!("{mismatched_stem}.json")),
-            run_metadata_json(1, first.hash(), "run-001"),
-        )
-        .unwrap();
-        expect_error("directive run metadata file name does not match its directive hash");
+        {
+            let (_case, runs) = fresh_runs();
+            let mismatched_stem = "d".repeat(64);
+            std::fs::write(
+                runs.join(format!("{mismatched_stem}.json")),
+                run_metadata_json(1, first.hash(), "run-001"),
+            )
+            .unwrap();
+            expect_error(
+                &runs,
+                "directive run metadata file name does not match its directive hash",
+            );
+        }
 
         // non-hash file name for a same-target record
-        std::fs::remove_dir_all(&runs).unwrap();
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(
-            runs.join("bad.json"),
-            run_metadata_json(1, first.hash(), "run-001"),
-        )
-        .unwrap();
-        expect_error("directive run metadata file name must be 64 hexadecimal characters");
+        {
+            let (_case, runs) = fresh_runs();
+            std::fs::write(
+                runs.join("bad.json"),
+                run_metadata_json(1, first.hash(), "run-001"),
+            )
+            .unwrap();
+            expect_error(
+                &runs,
+                "directive run metadata file name must be 64 hexadecimal characters",
+            );
+        }
 
         // missing directory and ignored entries still mean "not executed"
-        std::fs::remove_dir_all(&runs).unwrap();
-        assert!(
-            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None)
-                .unwrap()
-                .is_none()
-        );
-        std::fs::create_dir_all(&runs).unwrap();
-        std::fs::write(runs.join("notes.txt"), b"ignored").unwrap();
-        std::fs::write(
-            run_metadata_path(&runs, second.hash()),
-            run_metadata_json(2, second.hash(), "run-002"),
-        )
-        .unwrap();
-        assert!(
-            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None)
-                .unwrap()
-                .is_none()
-        );
+        {
+            let missing = tempfile::tempdir().unwrap();
+            let runs = missing.path().join("boundary-directive-runs");
+            assert!(
+                record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        {
+            let (_case, runs) = fresh_runs();
+            std::fs::write(runs.join("notes.txt"), b"ignored").unwrap();
+            std::fs::write(
+                run_metadata_path(&runs, second.hash()),
+                run_metadata_json(2, second.hash(), "run-002"),
+            )
+            .unwrap();
+            assert!(
+                record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
