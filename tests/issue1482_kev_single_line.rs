@@ -6,6 +6,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
@@ -134,6 +135,7 @@ struct MockKev {
     base_url: String,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl MockKev {
@@ -144,7 +146,9 @@ impl MockKev {
             .set_nonblocking(true)
             .expect("nonblocking mock Kev");
         let stop = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let thread_stop = Arc::clone(&stop);
+        let thread_requests = Arc::clone(&requests);
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -152,6 +156,10 @@ impl MockKev {
                         stream.set_nonblocking(false).ok();
                         stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
                         if let Some((path, body)) = read_http_request(&mut stream) {
+                            thread_requests
+                                .lock()
+                                .unwrap()
+                                .push((path.clone(), body.clone()));
                             let response_body = mock_kev_response(&path, &body);
                             let response = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -173,7 +181,18 @@ impl MockKev {
             base_url: format!("http://{addr}"),
             stop,
             handle: Some(handle),
+            requests,
         }
+    }
+
+    fn score_spans_bodies(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains("/v1/kev/score_spans"))
+            .map(|(_, body)| body.clone())
+            .collect()
     }
 }
 
@@ -301,6 +320,11 @@ fn kev_fail_open_cut_uses_workspace_scope_marker() {
 }
 
 #[test]
+fn kev_score_spans_requests_never_carry_the_raw_secret() {
+    assert_scenario_ok("score_spans_scrubbed");
+}
+
+#[test]
 fn kev_on_multiline_and_within_limit_outputs_are_unchanged() {
     assert_scenario_ok("multiline_unchanged");
     assert_scenario_ok("within_limit_unchanged");
@@ -321,6 +345,7 @@ fn child_scenario() {
         "single_line_normal" => scenario_single_line(false),
         "secret_fail_open" => scenario_secret_fail_open(),
         "marker_fail_open" => scenario_marker_fail_open(),
+        "score_spans_scrubbed" => scenario_score_spans_scrubbed(),
         "multiline_unchanged" => scenario_multiline_unchanged(),
         "within_limit_unchanged" => scenario_within_limit_unchanged(),
         "kev_off" => scenario_kev_off(),
@@ -425,30 +450,46 @@ fn scenario_secret_fail_open() {
         .register_credential("ISSUE1482_API_KEY", secret)
         .expect("register secret");
     let marker = catalog.marker().to_string();
-    install_scope(catalog, Some(&ws), None);
+    let context = install_scope(catalog, Some(&ws), None);
     assert_eq!(marker, "<redacted>");
+    assert_eq!(secret.len(), 44);
+    assert_eq!(marker.len(), 10);
 
+    // Geometry on the scrubbed string: each secret (44 bytes) becomes the
+    // marker `<redacted>` (10 bytes), so the second marker sits
+    // marker.len() + tail_after + suffix.len() bytes before the end.
+    // To make the scrubbed tail cut (scrubbed_len - 16,000) fall 4 bytes into
+    // that marker:
+    //   marker.len() + tail_after + suffix.len() == 16_000 + 4
+    let suffix = "\nstderr:\n";
+    let tail_after = 16_000 + 4 - marker.len() - suffix.len();
+    // The prefix before the first secret is unchanged by scrubbing, so the
+    // first marker starts at the same offset as the raw secret: 8,000 - 4.
     let prefix = header();
-    let head_secret_start = 8_000usize - 4;
-    let pad_len = head_secret_start - prefix.len();
+    let head_marker_start = 8_000usize - 4;
+    let pad_len = head_marker_start - prefix.len();
     let middle = "m".repeat(120_000);
-    let tail_after = 16_000usize - (secret.len() - 4);
     let raw = format!(
-        "{prefix}{}{secret}{middle}{secret}{}\nstderr:\n",
+        "{prefix}{}{secret}{middle}{secret}{}{suffix}",
         "a".repeat(pad_len),
         "z".repeat(tail_after),
     );
     assert!(raw.len() > 128_000);
-    let head_index = raw.find(secret).unwrap();
+
+    let scrubbed = context.scrub_text(&raw);
+    assert!(!scrubbed.contains(secret));
+    let head_marker = scrubbed.find(&marker).unwrap();
     assert!(
-        head_index < 8_000 && 8_000 < head_index + secret.len(),
-        "head secret must straddle the fail-open head cut"
+        head_marker < 8_000 && 8_000 < head_marker + marker.len(),
+        "scrubbed head marker {head_marker}..{} must straddle 8,000",
+        head_marker + marker.len()
     );
-    let tail_index = raw.rfind(secret).unwrap();
-    let tail_cut = raw.len() - 16_000;
+    let tail_marker = scrubbed.rfind(&marker).unwrap();
+    let scrubbed_tail_cut = scrubbed.len() - 16_000;
     assert!(
-        tail_index < tail_cut && tail_cut < tail_index + secret.len(),
-        "tail secret must straddle the fail-open tail cut"
+        tail_marker < scrubbed_tail_cut && scrubbed_tail_cut < tail_marker + marker.len(),
+        "scrubbed tail marker {tail_marker}..{} must straddle {scrubbed_tail_cut}",
+        tail_marker + marker.len()
     );
 
     let store = store_for(&temp, "sess-1482-secret");
@@ -466,11 +507,12 @@ fn scenario_secret_fail_open() {
         compressed.len()
     );
     assert!(compressed.starts_with(prefix), "{compressed}");
+    assert!(compressed.ends_with(suffix), "{compressed}");
     assert!(
         !compressed.contains(secret),
         "fail-open leaked the registered secret:\n{compressed}"
     );
-    for k in 8..secret.len() {
+    for k in 4..secret.len() {
         assert!(
             !compressed.contains(&secret[..k]),
             "fail-open leaked a head fragment of the secret:\n{compressed}"
@@ -480,18 +522,9 @@ fn scenario_secret_fail_open() {
             "fail-open leaked a tail fragment of the secret:\n{compressed}"
         );
     }
+    let stripped = compressed.replace(&marker, "");
     assert!(
-        compressed.contains(&marker),
-        "the scrubbed marker must survive the cut:\n{compressed}"
-    );
-    assert_eq!(
-        compressed.matches("<redac").count(),
-        compressed.matches("<redacted>").count(),
-        "the fail-open cut split the redaction marker:\n{compressed}"
-    );
-    assert_eq!(
-        compressed.matches("edacted>").count(),
-        compressed.matches("<redacted>").count(),
+        !stripped.contains("<red") && !stripped.contains("redac") && !stripped.contains("acted>"),
         "the fail-open cut split the redaction marker:\n{compressed}"
     );
 }
@@ -565,6 +598,89 @@ fn scenario_marker_fail_open() {
         compressed.matches("[hidden]").count(),
         "the fail-open head cut landed inside the workspace marker:\n{compressed}"
     );
+}
+
+fn scenario_score_spans_scrubbed() {
+    reset_scopes_for_tests();
+    let _reset = ScopeReset;
+    let temp = tempfile::tempdir().unwrap();
+    let ws = workspace_in(&temp);
+    let mock = MockKev::spawn();
+    let secret = "ISSUE1482_SPANS_SECRET_0123456789_ABCDEFGH";
+    let mut catalog = SecretCatalog::new();
+    catalog
+        .register_credential("ISSUE1482_SPANS_KEY", secret)
+        .expect("register secret");
+    let marker = catalog.marker().to_string();
+    assert_eq!(marker, "<redacted>");
+    install_scope(catalog, Some(&ws), None);
+
+    let mut lines = Vec::with_capacity(200);
+    for index in 1..=200 {
+        if matches!(index, 1 | 100 | 200) {
+            lines.push(format!("line {index:03} {secret} {}", "s".repeat(200)));
+        } else {
+            lines.push(format!("line {index:03} {}", "s".repeat(300)));
+        }
+    }
+    let formatted = format!("{}{}\nstderr:\n", header(), lines.join("\n"));
+    assert!(formatted.len() > 60_000);
+    assert!(formatted.len() < KEV_LIMIT);
+
+    let store = store_for(&temp, "sess-1482-spans");
+    let cfg = KevConfig {
+        enabled: true,
+        base_url: mock.base_url.clone(),
+        session_id: "sess-1482-spans".to_string(),
+        budget_tokens: 1200,
+        bypass_tokens: 200,
+        timeout_ms: 2_000,
+        blob_root: ws.join("blobs"),
+    };
+    let mut gate = KevGate::with_config(cfg, "Fix bug", &ws);
+    assert!(gate.is_enabled());
+    gate.set_spill_handle(store.handle());
+    let compressed = gate.after_tool_result(
+        "Read",
+        &json!({"path": "src/big.txt"}),
+        formatted,
+        false,
+        None,
+        &ws,
+        None,
+    );
+
+    let bodies = mock.score_spans_bodies();
+    assert!(
+        !bodies.is_empty(),
+        "Kev must receive score_spans for a chunked output"
+    );
+    for body in &bodies {
+        assert!(
+            !body.contains(secret),
+            "score_spans request carried the raw secret"
+        );
+        assert!(
+            body.contains(&marker),
+            "score_spans request must carry the scrubbed marker"
+        );
+        for k in 4..secret.len() {
+            assert!(
+                !body.contains(&secret[..k]),
+                "score_spans request carried a head fragment of the secret"
+            );
+            assert!(
+                !body.contains(&secret[secret.len() - k..]),
+                "score_spans request carried a tail fragment of the secret"
+            );
+        }
+    }
+    assert!(!compressed.contains(secret));
+    let blob_path = blob_path_from_guidance(&compressed);
+    assert!(blob_path.is_file(), "{}", blob_path.display());
+    let saved = fs::read_to_string(&blob_path).unwrap();
+    assert!(!saved.contains(secret));
+    assert!(saved.contains(&marker));
 }
 
 fn scenario_multiline_unchanged() {

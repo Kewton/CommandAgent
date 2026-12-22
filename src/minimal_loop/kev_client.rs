@@ -759,7 +759,7 @@ impl KevGate {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "compression passes effective and raw tool names, error state, targets, token count, workspace root, and telemetry path"
+        reason = "compression passes effective and raw tool names, error state, targets, token count, and telemetry path"
     )]
     fn compress_scrubbed_with_blob_pointer(
         &mut self,
