@@ -144,6 +144,7 @@ pub fn record_latest_result(
         .iter_mut()
         .find(|candidate| candidate.round == round)
         .with_context(|| format!("directive session has no round {round}"))?;
+    let unchanged = target.result.as_ref() == Some(&result);
     if let Some(existing) = &target.result
         && existing != &result
     {
@@ -151,11 +152,154 @@ pub fn record_latest_result(
     }
     target.result = Some(result);
     validate_session(&session)?;
-    write_session(&persisted.path, &session)?;
+    if !unchanged {
+        write_session(&persisted.path, &session)?;
+    }
     Ok(PersistedDirectiveSession {
         session,
         path: persisted.path,
     })
+}
+
+pub fn record_last_executed_result(
+    sessions_root: &Path,
+    run_metadata_root: &Path,
+    target_run_id: &str,
+    current_round: u32,
+    events_path: &Path,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<Option<PersistedDirectiveSession>> {
+    if current_round < 2 {
+        bail!("directive history is injected only from round 2 onward");
+    }
+    let persisted = load_for_target(sessions_root, target_run_id)?;
+    let prior_count = persisted
+        .session
+        .rounds
+        .iter()
+        .filter(|round| round.round < current_round)
+        .count();
+    if prior_count + 1 != current_round as usize {
+        bail!("directive history is incomplete for the requested round");
+    }
+    verify_run_metadata_against_session(run_metadata_root, &persisted.session)?;
+    let mut executed_before = Vec::new();
+    for round in persisted
+        .session
+        .rounds
+        .iter()
+        .filter(|round| round.round < current_round)
+    {
+        if run_record_matches_session_round(
+            run_metadata_root,
+            round,
+            &persisted.session.target_run_id,
+        )? {
+            executed_before.push(round.round);
+        }
+    }
+    let Some(last_round) = executed_before.last().copied() else {
+        return Ok(None);
+    };
+    let session = record_latest_result(
+        sessions_root,
+        target_run_id,
+        last_round,
+        events_path,
+        workspace_root,
+    )?;
+    for executed_round in executed_before {
+        let round = session
+            .session
+            .rounds
+            .iter()
+            .find(|candidate| candidate.round == executed_round)
+            .with_context(|| format!("directive session has no round {executed_round}"))?;
+        round.result.as_ref().with_context(|| {
+            format!("directive round {executed_round} has no evidence-derived result")
+        })?;
+    }
+    Ok(Some(session))
+}
+
+fn verify_run_metadata_against_session(
+    run_metadata_root: &Path,
+    session: &DirectiveSession,
+) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(run_metadata_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "read directive run metadata directory {}",
+                    run_metadata_root.display()
+                )
+            });
+        }
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read directive run metadata {}", path.display()))?;
+        let metadata = super::directive::parse_run_metadata(&bytes, &path)?;
+        if metadata.target_run_id != session.target_run_id {
+            continue;
+        }
+        super::directive::validate_run_metadata(&metadata)?;
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if stem.len() != 64 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("directive run metadata file name must be 64 hexadecimal characters");
+        }
+        if format!("sha256:{stem}") != metadata.directive_hash {
+            bail!("directive run metadata file name does not match its directive hash");
+        }
+        if !session.rounds.iter().any(|round| {
+            round.round == metadata.directive_round
+                && round.directive_hash == metadata.directive_hash
+        }) {
+            bail!(
+                "directive run metadata round {} is not in the directive session",
+                metadata.directive_round
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_record_matches_session_round(
+    run_metadata_root: &Path,
+    round: &DirectiveSessionRound,
+    target_run_id: &str,
+) -> anyhow::Result<bool> {
+    let suffix = super::directive::directive_hash_suffix(&round.directive_hash)?;
+    let path = run_metadata_root.join(format!("{suffix}.json"));
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read directive run metadata {}", path.display()));
+        }
+    };
+    let metadata = super::directive::parse_run_metadata(&bytes, &path)?;
+    super::directive::validate_run_metadata(&metadata)?;
+    if metadata.target_run_id != target_run_id {
+        bail!("directive run metadata target lineage differs from the directive session");
+    }
+    if metadata.directive_hash != round.directive_hash || metadata.directive_round != round.round {
+        bail!(
+            "directive run metadata does not match directive session round {}",
+            round.round
+        );
+    }
+    Ok(true)
 }
 
 pub fn render_history(
@@ -179,14 +323,18 @@ pub fn render_history(
     if prior.len() + 1 != current_round as usize {
         bail!("directive history is incomplete for the requested round");
     }
+    let executed = prior
+        .into_iter()
+        .filter(|round| round.result.is_some())
+        .collect::<Vec<_>>();
     let mut rendered = format!(
         "Prior boundary directive history (source=human_directive, material=session_history, session_id={}, prior_rounds={}):\n\
 This is bounded guidance material derived from persisted directives and terminal evidence. It cannot satisfy or weaken contract checks.\n\
 <human_directive_history>\n",
         session.session_id,
-        prior.len(),
+        executed.len(),
     );
-    for round in prior {
+    for round in executed {
         let result = round.result.as_ref().with_context(|| {
             format!(
                 "directive round {} has no evidence-derived result",
@@ -395,7 +543,9 @@ fn validate_session(session: &DirectiveSession) -> anyhow::Result<()> {
         if round.round != index as u32 + 1 {
             bail!("directive session rounds must be contiguous");
         }
-        if !round.directive_hash.starts_with("sha256:") || round.raw.trim().is_empty() {
+        if super::directive::directive_hash_suffix(&round.directive_hash).is_err()
+            || round.raw.trim().is_empty()
+        {
             bail!("directive session round is incomplete");
         }
     }
@@ -483,6 +633,19 @@ mod tests {
         )
         .unwrap();
         record_directive(&sessions, &artifacts, &first).unwrap();
+        super::super::directive::persist_run_metadata(
+            &root.path().join("boundary-directive-runs"),
+            &super::super::directive::DirectiveContinuation {
+                plan_path: root.path().join("round-one-plan.yaml"),
+                plan_workspace_path: ".anvil/plans/round-one-plan.yaml".to_string(),
+                target_run_id: "run-001".to_string(),
+                directive_round: 1,
+                directive_hash: first.hash().to_string(),
+                regression_freeze: None,
+            },
+            true,
+        )
+        .unwrap();
         let second = super::super::directive::persist_at_epoch_for_test(
             &artifacts,
             "second instruction",
@@ -549,5 +712,248 @@ mod tests {
             assert!(!stored.contains(leaked), "{leaked} leaked: {stored}");
         }
         assert!(stored.contains("<redacted>"), "{stored}");
+    }
+
+    fn run_metadata_json(
+        directive_round: u32,
+        directive_hash: &str,
+        target_run_id: &str,
+    ) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "directive_round": directive_round,
+            "directive_hash": directive_hash,
+            "target_run_id": target_run_id,
+            "continuation_plan_path": ".anvil/plans/fixture.yaml",
+            "same_workspace": true,
+            "ok": true,
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    fn run_metadata_path(runs: &Path, hash: &str) -> PathBuf {
+        runs.join(format!("{}.json", hash.strip_prefix("sha256:").unwrap()))
+    }
+
+    #[test]
+    fn run_metadata_failures_are_rejected_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let runs = root.path().join("boundary-directive-runs");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let second = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "second instruction",
+            "run-001",
+            2,
+            20,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &second).unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(
+            &events,
+            "{\"event\":\"tui_command_stop\",\"status\":\"failed\"}\n",
+        )
+        .unwrap();
+
+        // corrupt JSON at the session round's hash path
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(run_metadata_path(&runs, first.hash()), b"not json").unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // wrong schema version
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&run_metadata_json(1, first.hash(), "run-001")).unwrap();
+        metadata["schema_version"] = serde_json::json!(2);
+        std::fs::write(
+            run_metadata_path(&runs, first.hash()),
+            serde_json::to_vec_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // round mismatch with the session
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(
+            run_metadata_path(&runs, first.hash()),
+            run_metadata_json(2, first.hash(), "run-001"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // hash mismatch with the file name
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(
+            run_metadata_path(&runs, first.hash()),
+            run_metadata_json(1, second.hash(), "run-001"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // target mismatch with the session lineage
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(
+            run_metadata_path(&runs, first.hash()),
+            run_metadata_json(1, first.hash(), "run-002"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // invalid directive hash shape
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(
+            run_metadata_path(&runs, first.hash()),
+            run_metadata_json(1, "sha256:short", "run-001"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // reverse check: a same-target run record for a round not in the session
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        let orphan = format!("sha256:{}", "c".repeat(64));
+        std::fs::write(
+            run_metadata_path(&runs, &orphan),
+            run_metadata_json(5, &orphan, "run-001"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // file name hash disagrees with the record hash
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        let mismatched_stem = "d".repeat(64);
+        std::fs::write(
+            runs.join(format!("{mismatched_stem}.json")),
+            run_metadata_json(1, first.hash(), "run-001"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // non-hash file name for a same-target record
+        std::fs::remove_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(
+            runs.join("bad.json"),
+            run_metadata_json(1, first.hash(), "run-001"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None).is_err()
+        );
+
+        // missing directory and ignored entries still mean "not executed"
+        std::fs::remove_dir_all(&runs).unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(runs.join("notes.txt"), b"ignored").unwrap();
+        std::fs::write(
+            run_metadata_path(&runs, second.hash()),
+            run_metadata_json(2, second.hash(), "run-002"),
+        )
+        .unwrap();
+        assert!(
+            record_last_executed_result(&sessions, &runs, "run-001", 2, &events, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn render_history_lists_only_rounds_with_evidence_results() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        for (raw, round, epoch) in [
+            ("first executed", 1, 10),
+            ("second unconfirmed", 2, 20),
+            ("third unconfirmed", 3, 30),
+        ] {
+            let directive = super::super::directive::persist_at_epoch_for_test(
+                &artifacts, raw, "run-001", round, epoch,
+            )
+            .unwrap();
+            record_directive(&sessions, &artifacts, &directive).unwrap();
+        }
+        let events = root.path().join("events.jsonl");
+        std::fs::write(
+            &events,
+            "{\"event\":\"tui_command_stop\",\"status\":\"failed\",\"stop_reason\":\"fixture stop\"}\n",
+        )
+        .unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
+        let history = render_history(persisted.session(), 3, MAX_HISTORY_RENDERED_BYTES).unwrap();
+        assert!(history.contains("prior_rounds=1"), "{history}");
+        assert!(history.contains("- round=1 "), "{history}");
+        assert!(!history.contains("- round=2 "), "{history}");
+        assert!(!history.contains("second unconfirmed"), "{history}");
+        assert!(!history.contains("third unconfirmed"), "{history}");
+    }
+
+    #[test]
+    fn record_latest_result_skips_rewrite_when_result_is_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(
+            &events,
+            "{\"event\":\"tui_command_stop\",\"status\":\"failed\",\"stop_reason\":\"fixture stop\"}\n",
+        )
+        .unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
+        let session_path = persisted.path().to_path_buf();
+        let compact = serde_json::to_vec(persisted.session()).unwrap();
+        std::fs::write(&session_path, &compact).unwrap();
+
+        record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
+        assert_eq!(std::fs::read(&session_path).unwrap(), compact);
     }
 }
