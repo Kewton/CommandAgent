@@ -444,13 +444,48 @@ fn a_stream_failure_between_the_caps_is_reported_not_hidden() {
     .expect_err("a truncated stream past the chat cap must not pass as done")
     .to_string();
     assert!(!error.is_empty());
-    // One send: a failure after the first chunk is terminal, never resent
-    // (#1142/#1156), even though 3s is still under the 30s stream total.
-    assert_eq!(fake.requests(), 1, "no resend after the first chunk");
+    assert!(
+        error.contains("provider stream failed after partial output:"),
+        "the last stream failure is reported: {error}"
+    );
+    assert!(
+        commandagent::providers::streaming::is_after_first_chunk_error(&error),
+        "the last failure is the after-first-chunk stream failure: {error}"
+    );
+    // #1418（ユーザーの決定 2026-12-21）で最初の chunk の後の失敗も loop の
+    // 層で 2 回まで送り直す。送り直しても最後のエラーは隠さない。
+    assert_eq!(fake.requests(), 3, "two resends after the first chunk");
     assert!(
         !error.contains("exceeded the configured wall-clock cap"),
         "a truncated stream is not a cap timeout: {error}"
     );
+    let events = std::fs::read_to_string(&events_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect::<Vec<_>>();
+    let retries = events
+        .iter()
+        .filter(|event| event["event"] == "provider_transient_retry")
+        .collect::<Vec<_>>();
+    assert_eq!(retries.len(), 2, "{events:?}");
+    assert_eq!(retries[0]["attempt"], serde_json::json!(1), "{retries:?}");
+    assert_eq!(
+        retries[0]["attempt_limit"],
+        serde_json::json!(2),
+        "{retries:?}"
+    );
+    assert_eq!(retries[1]["attempt"], serde_json::json!(2), "{retries:?}");
+    assert_eq!(
+        retries[1]["attempt_limit"],
+        serde_json::json!(2),
+        "{retries:?}"
+    );
+    let exhausted = events
+        .iter()
+        .filter(|event| event["event"] == "provider_transient_retry_exhausted")
+        .collect::<Vec<_>>();
+    assert_eq!(exhausted.len(), 1, "{events:?}");
 }
 
 /// Finding 3: a streamed turn that fails *before its first chunk* between the

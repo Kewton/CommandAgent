@@ -256,8 +256,21 @@ fn run_structured(
         }
     };
     process.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = bounded_process::run_with_timeout(&mut process, timeout)
+    let mut output = bounded_process::run_with_timeout(&mut process, timeout)
         .with_context(|| format!("failed to spawn verifier command: {command}"))?;
+    let scope = crate::sensitive_data::active_for(Some(root));
+    let stdout_seam = output.stdout_seam.clone();
+    let stderr_seam = output.stderr_seam.clone();
+    crate::tools::bash::seam_secret::trim_stream_seam_fragments(
+        &mut output.stdout,
+        stdout_seam.as_ref(),
+        scope.as_ref(),
+    );
+    crate::tools::bash::seam_secret::trim_stream_seam_fragments(
+        &mut output.stderr,
+        stderr_seam.as_ref(),
+        scope.as_ref(),
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -493,6 +506,96 @@ mod tests {
             verify_timeout_for_command("python -m pytest", Some("generic")),
             DEFAULT_VERIFY_TIMEOUT
         );
+    }
+
+    struct ScopeReset;
+
+    impl Drop for ScopeReset {
+        fn drop(&mut self) {
+            crate::sensitive_data::reset_scopes_for_tests();
+        }
+    }
+
+    fn seam_crossing_verifier_output(secret: &str) -> Vec<u8> {
+        let head_len = 4 * 1024 * 1024;
+        let gap = 16;
+        let before = 20;
+        let total = 8 * 1024 * 1024 + gap;
+        let mut payload = vec![b'a'; total];
+        let secret_start = head_len - before;
+        let line_start = secret_start - "error ".len();
+        payload[line_start..secret_start].copy_from_slice(b"error ");
+        if line_start > 0 {
+            payload[line_start - 1] = b'\n';
+        }
+        payload[secret_start..secret_start + secret.len()].copy_from_slice(secret.as_bytes());
+        for byte in &mut payload[secret_start + secret.len()..] {
+            *byte = b'b';
+        }
+        payload
+    }
+
+    #[test]
+    fn verifier_summary_has_no_seam_fragment_and_keeps_kind_and_status() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "VERIFIER_SEAM_1472_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789";
+        assert!(secret.len() > 36);
+        let payload = seam_crossing_verifier_output(secret);
+        std::fs::write(dir.path().join("payload.bin"), &payload).unwrap();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("VERIFIER_SYNTHETIC", secret)
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, Some(dir.path()), None);
+        let _reset = ScopeReset;
+
+        let outcome = run_structured_for_verify_with_timeout(
+            "cat payload.bin; exit 1",
+            dir.path(),
+            false,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, BashOutcomeKind::CommandFailed);
+        assert_eq!(outcome.status.as_deref(), Some("exit status: 1"));
+        assert!(outcome.summary.contains("error"));
+        let head_fragment = &secret[..20];
+        let tail_fragment = &secret[36..];
+        for (label, text) in [
+            ("summary", outcome.summary.as_str()),
+            ("stdout", outcome.stdout.as_str()),
+            ("stderr", outcome.stderr.as_str()),
+        ] {
+            assert!(
+                !text.contains(head_fragment),
+                "head seam fragment must not appear in verifier {label}"
+            );
+            assert!(
+                !text.contains(tail_fragment),
+                "tail seam fragment must not appear in verifier {label}"
+            );
+            assert!(
+                !text.contains(secret),
+                "whole secret must not appear in verifier {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_summary_without_dropped_bytes_stays_fixed_text() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_structured_for_verify_with_timeout(
+            "printf 'error: known failure\\n'; exit 1",
+            dir.path(),
+            false,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(outcome.kind, BashOutcomeKind::CommandFailed);
+        assert_eq!(outcome.status.as_deref(), Some("exit status: 1"));
+        assert_eq!(outcome.summary, "error: known failure");
     }
 
     fn run_ignored_self_test(test_name: &str, envs: &[(&str, &str)]) -> std::process::ExitStatus {

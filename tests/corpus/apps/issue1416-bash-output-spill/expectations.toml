@@ -1,0 +1,35 @@
+case_id = "issue1416-bash-output-spill"
+source = "Issue #1416: truncated Bash output spills full text to a session file under /tmp/commandagent-<euid>/s/<session>/bash/ and Kev blobs share the session dir under kev/; tests/issue1416_bash_output_spill.rs drives the event shapes and confinement boundaries over fixtures/cases.json."
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.json = [
+  "\"event\": \"bash_output_spilled\"",
+  "\"event\": \"bash_output_spill_skipped\"",
+  "\"event\": \"bash_output_spill_reinspect\"",
+  "\"event\": \"kev_blob_reinspect\"",
+  "\"session_total_bytes\"",
+  "\"file_truncated\"",
+  "\"spill_index\"",
+  "\"reinspect_count\"",
+  "\"returned_bytes\"",
+  "\"id\": \"own-session-bash-allowed\"",
+  "\"id\": \"other-session-rejected\"",
+  "\"id\": \"parent-component-rejected\"",
+  "\"id\": \"leaf-symlink-rejected\"",
+  "\"id\": \"relative-candidate-rejected\"",
+  "\"id\": \"write-rejected\"",
+  "\"id\": \"path-entry-rejected\"",
+  "\"id\": \"glob-rejected\""
+]

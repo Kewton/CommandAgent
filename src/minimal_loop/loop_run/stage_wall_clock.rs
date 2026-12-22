@@ -150,6 +150,20 @@ impl StageWallClock {
         now.duration_since(self.stage_started)
     }
 
+    /// The smaller of the stage and run time left, using the same bounds as
+    /// [`Self::verdict`].
+    pub(crate) fn remaining(&self, now: Instant) -> Duration {
+        if self.exhausted.is_some() {
+            return Duration::ZERO;
+        }
+        let stage_remaining = self
+            .cap
+            .saturating_sub(now.duration_since(self.stage_started));
+        let run_cap = self.cap.saturating_mul(self.stage_count() as u32);
+        let run_remaining = run_cap.saturating_sub(now.duration_since(self.run_started));
+        stage_remaining.min(run_remaining)
+    }
+
     /// Ends the run with the wall-clock reason when the bound fired. The caller
     /// is wiring: the judgment, the dominant sink, and the record are here.
     pub(crate) fn stop_if_exhausted(

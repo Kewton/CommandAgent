@@ -170,6 +170,14 @@ fn use_automaton(value_count: usize, text_len: usize) -> bool {
     scan >= build.saturating_add(build / 4)
 }
 
+fn collect_spans(catalog: &SecretCatalog, text: &str) -> Vec<(usize, usize)> {
+    if use_automaton(catalog.len(), text.len()) {
+        occurrence_spans_automaton(catalog.values(), text)
+    } else {
+        occurrence_spans_scan(catalog.values(), text)
+    }
+}
+
 /// Replace every registered value with the marker.
 ///
 /// Occurrences are collected as spans and merged, so two overlapping secrets
@@ -179,12 +187,30 @@ fn replace_values(catalog: &SecretCatalog, text: &str) -> String {
     if text.is_empty() || catalog.is_empty() {
         return text.to_string();
     }
-    let spans = if use_automaton(catalog.len(), text.len()) {
-        occurrence_spans_automaton(catalog.values(), text)
-    } else {
-        occurrence_spans_scan(catalog.values(), text)
-    };
+    let spans = collect_spans(catalog, text);
     splice_marker(catalog.marker(), text, spans)
+}
+
+/// Replace only merged registered-value spans that contain `\n`.
+///
+/// redact and annotate split text with `split_inclusive('\n')` and place
+/// annotations only before the line-ending `\n` (after `\r` for CRLF), so a
+/// value containing only `\r` is not broken by line processing; only `\n`
+/// selects here.
+pub fn scrub_multiline_text(catalog: &SecretCatalog, text: &str) -> String {
+    if text.is_empty()
+        || catalog.is_empty()
+        || !catalog.values().iter().any(|value| value.contains('\n'))
+    {
+        return text.to_string();
+    }
+    let spans = collect_spans(catalog, text);
+    let merged = merge_spans(spans);
+    let multiline: Vec<(usize, usize)> = merged
+        .into_iter()
+        .filter(|(start, end)| text[*start..*end].contains('\n'))
+        .collect();
+    splice_merged_marker(catalog.marker(), text, multiline)
 }
 
 /// Every occurrence of every value (overlapping ones included), one scan per
@@ -223,11 +249,7 @@ pub(super) fn occurrence_spans_automaton(values: &[String], text: &str) -> Vec<(
         .collect()
 }
 
-/// Merge overlapping and touching spans and replace each region with `marker`.
-pub(super) fn splice_marker(marker: &str, text: &str, mut spans: Vec<(usize, usize)>) -> String {
-    if spans.is_empty() {
-        return text.to_string();
-    }
+fn merge_spans(mut spans: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     spans.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     for (start, end) in spans {
@@ -239,6 +261,13 @@ pub(super) fn splice_marker(marker: &str, text: &str, mut spans: Vec<(usize, usi
         }
         merged.push((start, end));
     }
+    merged
+}
+
+fn splice_merged_marker(marker: &str, text: &str, merged: Vec<(usize, usize)>) -> String {
+    if merged.is_empty() {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     for (start, end) in merged {
@@ -248,6 +277,11 @@ pub(super) fn splice_marker(marker: &str, text: &str, mut spans: Vec<(usize, usi
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+/// Merge overlapping and touching spans and replace each region with `marker`.
+pub(super) fn splice_marker(marker: &str, text: &str, spans: Vec<(usize, usize)>) -> String {
+    splice_merged_marker(marker, text, merge_spans(spans))
 }
 
 /// Exact-value replacement for free text.

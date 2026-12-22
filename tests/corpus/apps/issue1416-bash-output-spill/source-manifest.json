@@ -1,0 +1,12 @@
+{
+  "issue": "#1416",
+  "kind": "synthetic",
+  "origin": "synthetic",
+  "owner": "src/tools/output_spill.rs, src/tools/bash.rs, src/tools/registry.rs, src/minimal_loop/kev_client.rs: session spill files, events, and confinement boundaries",
+  "origin_note": "Issue #1416 synthetic regression rows for produced event shapes and spill-dir confinement boundaries; no real host path, secret, provider response, or recorded run is stored",
+  "derived_fixture": "tests/issue1416_bash_output_spill.rs reads fixtures/cases.json",
+  "regenerate_digests": "shasum -a 256 fixtures/cases.json",
+  "fixture_sha256": {
+    "cases.json": "555cc7e4ea0a09222b425d384216c3842d78c87a8e3f9290bbfae5082a87b7c7"
+  }
+}

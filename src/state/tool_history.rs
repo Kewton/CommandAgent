@@ -12,6 +12,7 @@
 //! flattened snippet.
 
 mod bash;
+pub(crate) use bash::{BASH_HISTORY_MAX_BYTES, bash_history_content_with_delivery};
 pub(crate) mod stage;
 
 const READ_TOOL_NAME: &str = "Read";

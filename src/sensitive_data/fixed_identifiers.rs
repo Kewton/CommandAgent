@@ -52,6 +52,14 @@ pub const FIXED_SCHEMA_CONTAINERS: &[&str] = &["evidence_envelope"];
 /// scrub for any other JSON.
 pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
     (
+        "bash_output_spill_reinspect",
+        &["reinspect_count", "returned_bytes"],
+    ),
+    (
+        "bash_output_spilled",
+        &["file_truncated", "session_total_bytes", "spill_index"],
+    ),
+    (
         "compaction_applied",
         &[
             "compacted_blocks",
@@ -68,6 +76,7 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
         "compaction_over_budget",
         &["budget_chars", "context_budget", "remaining_chars"],
     ),
+    ("kev_blob_reinspect", &["reinspect_count"]),
     (
         "provider_request",
         &[
@@ -85,6 +94,7 @@ pub const EVENT_SCHEMA_KEYS: &[(&str, &[&str])] = &[
             "reasoning_replay_dropped_types",
         ],
     ),
+    ("repeat_failure_guard", &["history_len"]),
     (
         "stage_deadline_exceeded",
         &[
@@ -210,6 +220,9 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "attempt",
     "attempts",
     "bash_failures_after_last_write",
+    "bash_output_spill_reinspect",
+    "bash_output_spill_skipped",
+    "bash_output_spilled",
     "bash_path_confinement_rejected",
     "bash_results_after_last_write",
     "bash_results_after_prompt",
@@ -541,6 +554,8 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "provider_request",
     "provider_response",
     "provider_retry",
+    "provider_transient_retry",
+    "provider_transient_retry_exhausted",
     "provider_turn_aborted_by_user",
     "provider_turn_duration",
     "provider_turn_timeout",
@@ -603,6 +618,8 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "repair_start_write_guidance_queued",
     "repair_target_reclassified",
     "repair_unreachable",
+    "repeat_error_advisory",
+    "repeat_failure_guard",
     "replay_turn_unrecorded",
     "replayed",
     "reported",
@@ -648,6 +665,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "running",
     "runtime_bash_policy",
     "runtime_sha256",
+    "same_command",
     "schema_limit_exceeded",
     "schema_mismatch",
     "schema_refusal_limit",

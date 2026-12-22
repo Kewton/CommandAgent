@@ -4,11 +4,10 @@
 //! - Strict Fail-Open: any network/timeout error leaves existing CommandAgent behavior untouched.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::eval_events;
+use crate::tools::output_spill::{SpillHandle, SpillStore, quote_spill_path};
 
 static KEV_CLI_ENABLE_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
@@ -35,6 +35,9 @@ pub(crate) fn is_kev_enabled() -> bool {
 /// then Fail-Open falls back to this cap if Kev is unavailable).
 pub(crate) const KEV_DELEGATED_MAX_BYTES: usize = 128_000;
 const KEV_FAIL_OPEN_CAP_BYTES: usize = 24_000;
+/// Issue #1415: of the 24,000-byte fail-open cap, keep 8,000 at the head and
+/// 16,000 at the tail.
+const KEV_FAIL_OPEN_HEAD_BYTES: usize = 8_000;
 
 fn is_truthy_env(key: &str) -> bool {
     std::env::var(key)
@@ -89,11 +92,7 @@ impl KevConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&n| n >= 50)
             .unwrap_or(400);
-        let blob_root = std::env::var("KEV_BLOB_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp/commandagent_blobs"));
+        let blob_root = crate::tools::output_spill::spill_root_from_env();
 
         Self {
             enabled,
@@ -267,6 +266,7 @@ pub struct KevGate {
     last_tool_name: Option<String>,
     failed_attempts: Vec<FailedAttemptPayload>,
     allowed_scope: Vec<String>,
+    spill: Option<SpillStore>,
     pub telemetry: KevTelemetry,
 }
 
@@ -309,8 +309,31 @@ impl KevGate {
             last_tool_name: None,
             failed_attempts: Vec::new(),
             allowed_scope: Vec::new(),
+            spill: None,
             telemetry: KevTelemetry::default(),
         }
+    }
+
+    /// Issue #1416: uses the session's shared spill store instead of the
+    /// `blob_root` fallback. The loop calls this once per run.
+    pub fn set_spill_handle(&mut self, handle: SpillHandle) {
+        self.spill = Some(handle.store().clone());
+    }
+
+    fn ensure_spill(&mut self) -> &SpillStore {
+        if self.spill.is_none() {
+            let store = SpillStore::with_root(
+                &self.config.blob_root,
+                &self.config.session_id,
+                false,
+                SystemTime::now(),
+                None,
+            );
+            self.spill = Some(store);
+        }
+        self.spill
+            .as_ref()
+            .expect("the spill store was just initialized")
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -356,7 +379,8 @@ impl KevGate {
 
         // Detect agent re-inspecting a saved CommandKev blob
         let arg_str = arguments.to_string();
-        if arg_str.contains(&self.config.blob_root.to_string_lossy().to_string()) {
+        let reinspect_matches = self.ensure_spill().kev_reinspect_matches(&arg_str);
+        if reinspect_matches {
             self.telemetry.blob_reinspects += 1;
             eval_events::emit(
                 eval_events_path,
@@ -632,6 +656,7 @@ impl KevGate {
                 target_files,
                 est_tokens,
                 eval_events_path,
+                workspace_root,
             );
             match compressed_res {
                 Some((compressed, advisory)) => {
@@ -704,7 +729,7 @@ impl KevGate {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "compression passes effective and raw tool names, error state, targets, token count, and telemetry path"
+        reason = "compression passes effective and raw tool names, error state, targets, token count, workspace root, and telemetry path"
     )]
     fn compress_with_blob_pointer(
         &mut self,
@@ -716,7 +741,13 @@ impl KevGate {
         target_files: Vec<String>,
         tokens_in: usize,
         eval_events_path: Option<&Path>,
+        workspace_root: &Path,
     ) -> Option<(String, Option<GuardAdvisoryPayload>)> {
+        let scrubbed = match crate::sensitive_data::active_for(Some(workspace_root)) {
+            Some(context) => context.scrub_text(raw_result),
+            None => raw_result.to_string(),
+        };
+        let raw_result = scrubbed.as_str();
         let chunks = split_into_line_chunks(raw_result, tool_name);
         if chunks.len() <= 2 {
             return None;
@@ -786,11 +817,12 @@ impl KevGate {
         // Step C: Reassemble in strict original line order; collapse contiguous omitted runs
         let mut out_parts: Vec<String> = Vec::new();
         let mut omitted_run: Vec<&LineSpanChunk> = Vec::new();
+        let blob_quoted = quote_spill_path(&blob_path.to_string_lossy());
 
         let flush_omitted =
             |run: &mut Vec<&LineSpanChunk>,
              out: &mut Vec<String>,
-             blob_path: &Path,
+             blob_quoted: &str,
              prob_map: &std::collections::HashMap<String, f64>| {
                 if run.is_empty() {
                     return;
@@ -806,21 +838,20 @@ impl KevGate {
                 let summary = summarize_omitted_run(run);
                 let peek_end = end_line.min(start_line + 199);
                 out.push(format!(
-                "... [CommandKev omitted lines {start_line}-{end_line} ({n_lines} lines, ~{omitted_tokens} tokens, max_rel={max_rel:.2}; summary: {summary}) -> inspect via `sed -n '{start_line},{peek_end}p' {}` (max 200 lines/call)] ...",
-                blob_path.display()
+                "... [CommandKev omitted lines {start_line}-{end_line} ({n_lines} lines, ~{omitted_tokens} tokens, max_rel={max_rel:.2}; summary: {summary}) -> inspect via `sed -n '{start_line},{peek_end}p' {blob_quoted}` (max 200 lines/call)] ...",
             ));
                 run.clear();
             };
 
         for chunk in &chunks {
             if keep_ids.contains(&chunk.span_id) {
-                flush_omitted(&mut omitted_run, &mut out_parts, &blob_path, &prob_map);
+                flush_omitted(&mut omitted_run, &mut out_parts, &blob_quoted, &prob_map);
                 out_parts.push(chunk.text.clone());
             } else {
                 omitted_run.push(chunk);
             }
         }
-        flush_omitted(&mut omitted_run, &mut out_parts, &blob_path, &prob_map);
+        flush_omitted(&mut omitted_run, &mut out_parts, &blob_quoted, &prob_map);
 
         let compressed = out_parts.join("\n");
         let tokens_out = estimate_tokens(&compressed);
@@ -853,29 +884,8 @@ impl KevGate {
         Some((compressed, resp.advisory))
     }
 
-    fn write_blob_file(&self, blob_id: &str, raw_result: &str) -> Option<PathBuf> {
-        let safe_sess: String = self
-            .config
-            .session_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(96)
-            .collect();
-        let dir = self.config.blob_root.join(if safe_sess.is_empty() {
-            "default".to_string()
-        } else {
-            safe_sess
-        });
-        fs::create_dir_all(&dir).ok()?;
-        let path = dir.join(format!("{blob_id}.log"));
-        fs::write(&path, raw_result.as_bytes()).ok()?;
-        Some(path)
+    fn write_blob_file(&mut self, blob_id: &str, raw_result: &str) -> Option<PathBuf> {
+        self.ensure_spill().save_kev_blob(blob_id, raw_result)
     }
 
     #[allow(
@@ -978,12 +988,11 @@ fn fail_open_cap_result(raw_result: String) -> String {
     if raw_result.len() <= KEV_FAIL_OPEN_CAP_BYTES {
         return raw_result;
     }
-    crate::util::excerpt_with_newline_marker(
+    crate::util::head_tail_excerpt(
         &raw_result,
         KEV_FAIL_OPEN_CAP_BYTES,
-        &format!(
-            "[commandagent: output truncated at {KEV_FAIL_OPEN_CAP_BYTES} bytes (kev fail-open)]"
-        ),
+        KEV_FAIL_OPEN_HEAD_BYTES,
+        "output truncated (kev fail-open)",
     )
 }
 
@@ -1330,7 +1339,11 @@ fn compute_git_diff_hash(workspace_root: &Path) -> Option<String> {
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
     let out = crate::bounded_process::run_with_timeout(&mut cmd, Duration::from_secs(2)).ok()?;
-    if !out.success() {
+    git_diff_hash_from_output(&out)
+}
+
+fn git_diff_hash_from_output(out: &crate::bounded_process::BoundedProcessOutput) -> Option<String> {
+    if !out.success() || out.stdout_dropped_bytes > 0 {
         return None;
     }
     let mut hasher = Sha256::new();
@@ -1341,6 +1354,7 @@ fn compute_git_diff_hash(workspace_root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -1475,12 +1489,38 @@ mod tests {
             "expected >70% reduction, got {comp_tokens}/{raw_tokens}"
         );
         // 4. Saved blob matches exact line numbers of original raw output
-        let blob_path = tmp.path().join("blobs/test-sess-blob/blob_01.log");
-        assert!(blob_path.is_file());
+        let blob_path = blob_path_from_guidance(&compressed);
+        assert!(blob_path.is_file(), "{}", blob_path.display());
+        assert!(
+            blob_path.starts_with(tmp.path().join("blobs/s")),
+            "{}",
+            blob_path.display()
+        );
+        assert!(
+            blob_path
+                .components()
+                .any(|component| component.as_os_str() == "kev"),
+            "{}",
+            blob_path.display()
+        );
+        assert_eq!(
+            blob_path.file_name().and_then(|name| name.to_str()),
+            Some("blob_01.log")
+        );
         let saved = fs::read_to_string(&blob_path).expect("read blob");
         assert_eq!(saved, raw);
         let saved_lines: Vec<&str> = saved.lines().collect();
         assert_eq!(saved_lines[120], "Traceback (most recent call last):");
+    }
+
+    fn blob_path_from_guidance(compressed: &str) -> PathBuf {
+        let marker = "sed -n '";
+        let start = compressed.find(marker).expect("blob guidance") + marker.len();
+        let after_range = &compressed[start..];
+        let range_end = after_range.find("p' ").expect("range end") + 3;
+        let rest = &after_range[range_end..];
+        let end = rest.find('`').expect("guidance end");
+        PathBuf::from(rest[..end].trim())
     }
 
     #[test]
@@ -1649,6 +1689,19 @@ mod tests {
     }
 
     #[test]
+    fn fail_open_cap_keeps_head_and_tail_with_line_marker() {
+        let big: String = (1..=4_000)
+            .map(|n| format!("fail-open line {n}\n"))
+            .collect();
+        assert!(big.len() > KEV_FAIL_OPEN_CAP_BYTES);
+        let out = fail_open_cap_result(big);
+        assert!(out.contains("kev fail-open"), "{out}");
+        assert!(out.contains("omitted lines"), "{out}");
+        assert!(out.starts_with("fail-open line 1\n"), "{out}");
+        assert!(out.ends_with("fail-open line 4000\n"), "{out}");
+    }
+
+    #[test]
     fn post_tool_advisory_appends_single_line_nudge_and_emits_telemetry() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let events_path = tmp.path().join("events.jsonl");
@@ -1779,5 +1832,391 @@ mod tests {
         assert!(!is_read_only_bash_command(
             &json!({"command": "sed -i 's/a/b/' foo.py"})
         ));
+    }
+
+    fn issue1416_kev_root(name: &str) -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/issue1416-kev-tests")
+            .join(name);
+        fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    struct ScopeReset;
+
+    impl Drop for ScopeReset {
+        fn drop(&mut self) {
+            crate::sensitive_data::reset_scopes_for_tests();
+        }
+    }
+
+    #[test]
+    fn issue1416_kev_blob_is_scrubbed_and_line_aligned_without_a_server() {
+        let temp = issue1416_kev_root("scrub");
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let secret = "SYNTHETIC_KEV_SECRET_LINE_ONE\nSYNTHETIC_KEV_SECRET_LINE_TWO";
+        let mut lines = Vec::new();
+        for index in 1..=120 {
+            if index == 60 {
+                lines.push(secret.to_string());
+            } else {
+                lines.push(format!(
+                    "source line {index:03} with enough padding text for chunks"
+                ));
+            }
+        }
+        let raw = lines.join("\n");
+        let expected = raw.replace(secret, crate::sensitive_data::REDACTED);
+        assert_ne!(expected, raw);
+        assert!(!expected.contains("SYNTHETIC_KEV_SECRET"));
+
+        let _reset = ScopeReset;
+        crate::sensitive_data::reset_scopes_for_tests();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", secret)
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, Some(&workspace), None);
+
+        let store_root = temp.path().join("spill");
+        let store = crate::tools::output_spill::SpillStore::with_root(
+            &store_root,
+            "sess-kev",
+            false,
+            SystemTime::now(),
+            None,
+        );
+        let cfg = KevConfig {
+            enabled: false,
+            base_url: "http://127.0.0.1:9".to_string(),
+            session_id: "sess-kev".to_string(),
+            budget_tokens: 1200,
+            bypass_tokens: 200,
+            timeout_ms: 500,
+            blob_root: temp.path().join("blobs"),
+        };
+        let mut gate = KevGate::with_config(cfg, "Fix bug", &workspace);
+        gate.set_spill_handle(store.handle());
+        let result = gate.compress_with_blob_pointer(
+            "Read",
+            "Read",
+            &json!({"path": "src/big.py"}),
+            &raw,
+            false,
+            Vec::new(),
+            estimate_tokens(&raw),
+            None,
+            &workspace,
+        );
+        assert!(result.is_none(), "no client means fail-open after saving");
+        let kev_dir = store.kev_dir().expect("kev dir");
+        let saved_path = kev_dir.join("blob_01.log");
+        assert!(saved_path.is_file(), "{}", saved_path.display());
+        let saved = fs::read_to_string(&saved_path).unwrap();
+        assert_eq!(saved, expected);
+        assert!(!saved.contains("SYNTHETIC_KEV_SECRET"));
+        assert!(saved.contains(crate::sensitive_data::REDACTED));
+        let chunks = split_into_line_chunks(&saved, "Read");
+        assert!(chunks.len() > 2, "chunks: {}", chunks.len());
+        assert_eq!(chunks.first().unwrap().start_line, 1);
+        assert_eq!(chunks.last().unwrap().end_line, saved.lines().count());
+    }
+
+    #[test]
+    fn issue1416_kev_reinspect_detects_kev_dir_only_and_keeps_fields() {
+        let temp = issue1416_kev_root("reinspect");
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let events = temp.path().join("events.jsonl");
+        let store_root = temp.path().join("spill");
+        let store = crate::tools::output_spill::SpillStore::with_root(
+            &store_root,
+            "sess-reinspect",
+            false,
+            SystemTime::now(),
+            None,
+        );
+        let crate::tools::output_spill::SpillSave::Saved(bash_saved) =
+            store.save_bash(crate::tools::output_spill::StreamKind::Stdout, "bash\n")
+        else {
+            panic!("save bash");
+        };
+        let kev_file = store.save_kev_blob("blob_01", "kev\n").unwrap();
+        let cfg = KevConfig {
+            enabled: true,
+            base_url: "http://127.0.0.1:9".to_string(),
+            session_id: "sess-reinspect".to_string(),
+            budget_tokens: 1200,
+            bypass_tokens: 1400,
+            timeout_ms: 500,
+            blob_root: temp.path().join("blobs"),
+        };
+        let mut gate = KevGate::with_config(cfg, "Fix bug", &workspace);
+        assert!(
+            gate.is_enabled(),
+            "gate must be enabled for reinspect detection"
+        );
+        gate.set_spill_handle(store.handle());
+
+        let bash_decision = gate.before_tool_call(
+            "Bash",
+            &json!({"command": format!("cat {}", bash_saved.path.display())}),
+            &workspace,
+            Some(&events),
+        );
+        assert_eq!(bash_decision, KevGuardDecision::Allow);
+        let emitted = fs::read_to_string(&events).unwrap_or_default();
+        assert!(
+            !emitted.contains("kev_blob_reinspect"),
+            "bash path must not count as kev reinspect: {emitted}"
+        );
+
+        let kev_display = format!("cat {}", kev_file.display());
+        let canonical_kev =
+            store.allowed_read_dirs()[1].join(kev_file.file_name().expect("blob name"));
+        let kev_canonical = format!("cat {}", canonical_kev.display());
+        for command in [&kev_display, &kev_canonical] {
+            let decision = gate.before_tool_call(
+                "Bash",
+                &json!({"command": command}),
+                &workspace,
+                Some(&events),
+            );
+            assert_eq!(decision, KevGuardDecision::Allow);
+        }
+        let emitted: Vec<Value> = fs::read_to_string(&events)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let reinspects: Vec<&Value> = emitted
+            .iter()
+            .filter(|event| event["event"] == "kev_blob_reinspect")
+            .collect();
+        assert_eq!(reinspects.len(), 2, "{emitted:?}");
+        for (index, event) in reinspects.iter().enumerate() {
+            assert_eq!(event["tool"], "Bash");
+            assert_eq!(event["session_id"], "sess-reinspect");
+            assert_eq!(event["reinspect_count"], index + 1);
+            assert!(event.get("reason").is_none(), "{event}");
+        }
+    }
+
+    #[test]
+    fn issue1416_kev_mock_compression_keeps_scrubbed_blob_line_numbers() {
+        let temp = issue1416_kev_root("mock-compress");
+        let workspace = temp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let secret = "SYNTHETIC_KEV_SECRET_LINE_ONE\nSYNTHETIC_KEV_SECRET_LINE_TWO";
+        let mut raw_lines = Vec::new();
+        for index in 1..=5 {
+            raw_lines.push(format!(
+                "tests/test_ok.py::test_pass_{index:03} PASSED in 0.01s"
+            ));
+        }
+        raw_lines.push(secret.to_string());
+        raw_lines.push("UNIQUE_AFTER_SECRET_LINE_MARKER".to_string());
+        for index in 6..=115 {
+            raw_lines.push(format!(
+                "tests/test_ok.py::test_pass_{index:03} PASSED in 0.01s"
+            ));
+        }
+        raw_lines.push("Traceback (most recent call last):".to_string());
+        raw_lines.push("  File \"src/calc.py\", line 42, in divide".to_string());
+        raw_lines.push("AssertionError: expected 0 got None".to_string());
+        raw_lines.push("FAILED tests/test_calc.py::test_divide".to_string());
+        for index in 1..=149 {
+            raw_lines.push(format!(
+                "DeprecationWarning: legacy option #{index} is deprecated"
+            ));
+        }
+        raw_lines.push("UNIQUE_SECOND_OMITTED_MARKER".to_string());
+        let raw = raw_lines.join("\n");
+        let expected = raw.replace(secret, crate::sensitive_data::REDACTED);
+        assert!(!expected.contains("SYNTHETIC_KEV_SECRET"));
+        assert_ne!(expected, raw);
+
+        let _reset = ScopeReset;
+        crate::sensitive_data::reset_scopes_for_tests();
+        let mut catalog = crate::sensitive_data::SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", secret)
+            .unwrap();
+        crate::sensitive_data::install_scope(catalog, Some(&workspace), None);
+
+        let (base_url, _srv) = spawn_mock_kev_server(false, 0);
+        let cfg = KevConfig {
+            enabled: true,
+            base_url,
+            session_id: "sess-issue1416-mock".to_string(),
+            budget_tokens: 1200,
+            bypass_tokens: 200,
+            timeout_ms: 500,
+            blob_root: temp.path().join("blobs"),
+        };
+        let mut gate = KevGate::with_config(cfg, "Fix bug", &workspace);
+        let compressed = gate.after_tool_result(
+            "Read",
+            &json!({"path": "src/big.py"}),
+            raw.clone(),
+            false,
+            None,
+            &workspace,
+            None,
+        );
+        assert!(!compressed.contains("SYNTHETIC_KEV_SECRET"), "{compressed}");
+        assert!(compressed.contains("Traceback (most recent call last):"));
+        assert!(compressed.contains("FAILED tests/test_calc.py::test_divide"));
+
+        let blob_path = blob_path_from_guidance(&compressed);
+        assert!(blob_path.is_file(), "{}", blob_path.display());
+        let saved = fs::read_to_string(&blob_path).expect("read blob");
+        assert_eq!(saved, expected);
+        assert!(!saved.contains("SYNTHETIC_KEV_SECRET"));
+        assert!(saved.contains(crate::sensitive_data::REDACTED));
+        let scrubbed_lines: Vec<&str> = expected.lines().collect();
+        let blob_lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(scrubbed_lines, blob_lines);
+        let redacted_line = scrubbed_lines
+            .iter()
+            .position(|line| *line == crate::sensitive_data::REDACTED)
+            .expect("redacted line")
+            + 1;
+        let unique_line = scrubbed_lines
+            .iter()
+            .position(|line| *line == "UNIQUE_AFTER_SECRET_LINE_MARKER")
+            .expect("unique marker after secret")
+            + 1;
+        let second_unique_line = scrubbed_lines
+            .iter()
+            .position(|line| *line == "UNIQUE_SECOND_OMITTED_MARKER")
+            .expect("second unique marker")
+            + 1;
+        assert!(unique_line > redacted_line);
+        assert!(second_unique_line > redacted_line);
+
+        let first_pointer = compressed
+            .find("CommandKev omitted lines ")
+            .expect("first omitted pointer");
+        let protected_at = compressed
+            .find("Traceback (most recent call last):")
+            .expect("protected line");
+        let last_pointer = compressed
+            .rfind("CommandKev omitted lines ")
+            .expect("second omitted pointer");
+        assert!(
+            first_pointer < protected_at && protected_at < last_pointer,
+            "expected omitted section, protected section, then a second omitted section: {compressed}"
+        );
+
+        let mut expected_line = 1usize;
+        let mut pointer_ranges = Vec::new();
+        for line in compressed.lines() {
+            if let Some(segment) = line.strip_prefix("... [CommandKev omitted lines ") {
+                let range_token = segment.split_whitespace().next().expect("omitted range");
+                let (start, end) = range_token.split_once('-').expect("range separator");
+                let start: usize = start.parse().expect("start line");
+                let end: usize = end.parse().expect("end line");
+                assert_eq!(
+                    start, expected_line,
+                    "omitted range must start at the next blob line: {line}"
+                );
+                let after = segment
+                    .split_once("sed -n '")
+                    .unwrap_or_else(|| panic!("no sed range in {segment}"))
+                    .1;
+                let (sed_range, rest) = after.split_once("p' ").expect("sed range end");
+                let (sed_start, sed_end) = sed_range.split_once(',').expect("sed range");
+                let sed_start: usize = sed_start.parse().unwrap();
+                let sed_end: usize = sed_end.parse().unwrap();
+                assert_eq!(sed_start, start);
+                assert_eq!(sed_end, end.min(start + 199));
+                let path_token = rest.split('`').next().expect("pointer end").trim();
+                assert_eq!(PathBuf::from(path_token), blob_path);
+                pointer_ranges.push((start, end));
+                expected_line = end + 1;
+            } else {
+                assert!(
+                    expected_line <= blob_lines.len(),
+                    "kept line past the blob: {line}"
+                );
+                assert_eq!(
+                    line,
+                    blob_lines[expected_line - 1],
+                    "kept line must match blob line {expected_line}"
+                );
+                expected_line += 1;
+            }
+        }
+        assert_eq!(
+            expected_line - 1,
+            blob_lines.len(),
+            "compressed lines and pointers must cover every blob line: {compressed}"
+        );
+        assert!(
+            pointer_ranges.len() >= 2,
+            "expected at least two omitted sections: {compressed}"
+        );
+        assert_eq!(
+            blob_lines[unique_line - 1],
+            "UNIQUE_AFTER_SECRET_LINE_MARKER"
+        );
+        assert_eq!(
+            blob_lines[second_unique_line - 1],
+            "UNIQUE_SECOND_OMITTED_MARKER"
+        );
+        let (second_start, second_end) = pointer_ranges
+            .iter()
+            .copied()
+            .find(|(start, _)| *start > redacted_line)
+            .expect("an omitted section after the secret");
+        assert!(
+            second_start <= second_unique_line && second_unique_line <= second_end,
+            "second omitted section {second_start}-{second_end} must cover line {second_unique_line}"
+        );
+        assert!(
+            second_start > unique_line,
+            "second omitted section must follow the first post-secret marker"
+        );
+        assert!(
+            pointer_ranges
+                .iter()
+                .any(|(start, end)| *start <= unique_line && unique_line <= *end),
+            "the first post-secret marker must fall in an omitted range: {pointer_ranges:?}"
+        );
+    }
+
+    fn diff_output(
+        stdout: &[u8],
+        stdout_dropped_bytes: u64,
+    ) -> crate::bounded_process::BoundedProcessOutput {
+        let status = Command::new("sh").arg("-c").arg("exit 0").status().unwrap();
+        crate::bounded_process::BoundedProcessOutput {
+            kind: crate::bounded_process::BoundedProcessOutcomeKind::Exited,
+            status: Some(status),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            elapsed: Duration::ZERO,
+            stdout_dropped_bytes,
+            stderr_dropped_bytes: 0,
+            stdout_seam: None,
+            stderr_seam: None,
+        }
+    }
+
+    #[test]
+    fn git_diff_hash_is_none_when_stdout_dropped_bytes() {
+        let complete = diff_output(b"diff --git a/x b/x\n", 0);
+        let hash = git_diff_hash_from_output(&complete).expect("hash for complete output");
+        let mut expected = Sha256::new();
+        expected.update(b"diff --git a/x b/x\n");
+        assert_eq!(hash, format!("{:x}", expected.finalize()));
+
+        let dropped = diff_output(b"diff --git a/x b/x\n", 1);
+        assert!(git_diff_hash_from_output(&dropped).is_none());
     }
 }

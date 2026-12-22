@@ -1,13 +1,26 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::RuntimeBashPolicyDecision;
 use crate::planner::verify::VerifyCommandViolationKind;
 use crate::tools::bash_write_guard::verifier_mutation;
 
+#[allow(
+    dead_code,
+    reason = "the empty allowed-read-dirs delegate is kept for the existing policy tests and callers"
+)]
 pub(super) fn apply(
+    decision: RuntimeBashPolicyDecision,
+    command: &str,
+    root: &Path,
+) -> RuntimeBashPolicyDecision {
+    apply_with_allowed_read_dirs(decision, command, root, &[])
+}
+
+pub(super) fn apply_with_allowed_read_dirs(
     mut decision: RuntimeBashPolicyDecision,
     command: &str,
     root: &Path,
+    allowed_read_dirs: &[PathBuf],
 ) -> RuntimeBashPolicyDecision {
     // Issue #1238: the tool's order is placeholder, credential, structural, then
     // confinement, and this pre-check keeps it. The raw command's own refusal is
@@ -51,7 +64,11 @@ pub(super) fn apply(
         }
         return decision;
     }
-    let Some(rejection) = crate::tools::bash::path_confinement_rejection(command, root) else {
+    let Some(rejection) = crate::tools::bash::path_confinement_rejection_with_allowed_read_dirs(
+        command,
+        root,
+        allowed_read_dirs,
+    ) else {
         return reject_verifier_mutation(decision, command);
     };
     decision.verifier_policy_ok = !decision.verifier_policy_checked;
@@ -1127,5 +1144,112 @@ mod tests {
             }
         }
         assert!(checked >= 60, "corpus table shrank: {checked}");
+    }
+
+    fn issue1416_policy_root(name: &str) -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/issue1416-policy-tests")
+            .join(name);
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    fn issue1416_decide(command: &str, root: &Path, dirs: &[PathBuf]) -> RuntimeBashPolicyDecision {
+        apply_with_allowed_read_dirs(
+            RuntimeBashPolicyDecision::for_step(RunSessionStepKind::Implement, command, root),
+            command,
+            root,
+            dirs,
+        )
+    }
+
+    #[test]
+    fn issue1416_apply_with_allowed_read_dirs_allows_own_session_and_refuses_boundaries() {
+        use crate::tools::output_spill::{SpillSave, SpillStore, StreamKind, quote_spill_path};
+
+        let dir = issue1416_policy_root("implement");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        let store_root = dir.path().join("spill");
+        let now = std::time::SystemTime::now();
+        let store = SpillStore::with_root(&store_root, "sess", false, now, None);
+        let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, "readable\n") else {
+            panic!("save");
+        };
+        let kev = store.save_kev_blob("blob_01", "kev\n").unwrap();
+        let dirs = store.allowed_read_dirs();
+        let bash_dir = store.bash_dir().unwrap();
+        let bash_file_name = saved
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let canonical_bash_file = dirs[0].join(&bash_file_name);
+        let bash_dir_quoted = quote_spill_path(&bash_dir.to_string_lossy());
+        let link = bash_dir.join("link.log");
+        std::os::unix::fs::symlink(&saved.path, &link).unwrap();
+        let relative_link = workspace.join("spill-link");
+        std::os::unix::fs::symlink(&saved.path, &relative_link).unwrap();
+        let sibling = store.session_dir().unwrap().join("bash-sibling");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("secret.txt"), "sibling").unwrap();
+        let other_store = SpillStore::with_root(&store_root, "other", false, now, None);
+        let SpillSave::Saved(other_saved) = other_store.save_bash(StreamKind::Stdout, "other\n")
+        else {
+            panic!("save other");
+        };
+
+        for command in [
+            format!("cat {}", quote_spill_path(&saved.path.to_string_lossy())),
+            format!(
+                "cat {}",
+                quote_spill_path(&canonical_bash_file.to_string_lossy())
+            ),
+            format!("cat {}", quote_spill_path(&kev.to_string_lossy())),
+        ] {
+            let decision = issue1416_decide(&command, &workspace, &dirs);
+            assert!(!decision.blocked, "{command}: {}", decision.reason);
+        }
+        let without_dirs = issue1416_decide(
+            &format!("cat {}", quote_spill_path(&saved.path.to_string_lossy())),
+            &workspace,
+            &[],
+        );
+        assert!(
+            without_dirs.blocked,
+            "empty dirs must reject the spill path"
+        );
+
+        for command in [
+            format!(
+                "cat {}",
+                quote_spill_path(&other_saved.path.to_string_lossy())
+            ),
+            format!(
+                "cat {}",
+                quote_spill_path(&sibling.join("secret.txt").to_string_lossy())
+            ),
+            format!("cat {bash_dir_quoted}/../bash/{bash_file_name}"),
+            format!("cat {bash_dir_quoted}/../kev/blob_01.log"),
+            format!("cat {}", quote_spill_path(&link.to_string_lossy())),
+            "cat spill-link".to_string(),
+            format!("printf x > {bash_dir_quoted}/write.log"),
+            format!("PATH={bash_dir_quoted} ls"),
+            format!("cat {bash_dir_quoted}/*.log"),
+        ] {
+            let decision = issue1416_decide(&command, &workspace, &dirs);
+            assert!(
+                decision.blocked,
+                "{command} must be blocked: {}",
+                decision.reason
+            );
+            assert_eq!(
+                decision.policy_error_kind, "bash_path_confinement_error",
+                "{command}: {}",
+                decision.reason
+            );
+        }
     }
 }

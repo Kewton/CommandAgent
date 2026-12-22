@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::eval_events;
+use crate::eval_events::provider_turn::ExecutionTelemetry;
 use crate::mode::ExecutionMode;
 use crate::planner::profile::resolve_profile_runtime;
 use crate::planner::setup_step_policy;
@@ -24,6 +25,7 @@ use crate::tools::path_guard::{normalize_workspace_path, resolve_existing};
 use crate::tools::registry::{
     ToolContext, missing_arg_name, recoverable_tool_error, tool_error_kind,
 };
+use crate::tools::spill_history;
 use crate::tui::status::UiStatus;
 use crate::tui::{InteractionUi, NOOP_UI};
 
@@ -76,11 +78,14 @@ mod output_limit_feedback;
 mod post_edit_wrap_up;
 #[path = "profile_tool_runtime.rs"]
 mod profile_tool_runtime;
+#[path = "loop_run/provider_transient_retry.rs"]
+mod provider_transient_retry;
 mod recoverable_tool_errors;
 mod repair_start_feedback;
 mod repair_turn_observation;
 mod requested_artifacts;
 pub(crate) use requested_artifacts::extract_requested_artifact_paths;
+mod repeat_failure_guard;
 #[path = "loop_run/runtime_bash_effects.rs"]
 mod runtime_bash_effects;
 mod runtime_bash_policy_telemetry;
@@ -343,6 +348,7 @@ fn runtime_bash_policy_decision(
     tool_name: &str,
     arguments: &Value,
     root: &Path,
+    spill: &crate::tools::output_spill::SpillStore,
 ) -> Option<RuntimeBashPolicyDecision> {
     if tool_name != "Bash" {
         return None;
@@ -350,10 +356,11 @@ fn runtime_bash_policy_decision(
     let recovered = recover_tool_arguments(tool_name, arguments.clone());
     let command = recovered.arguments.get("command").and_then(Value::as_str)?;
     let step_kind = options.step_kind.unwrap_or(RunSessionStepKind::Unknown);
-    Some(runtime_bash_workspace_policy::apply(
+    Some(runtime_bash_workspace_policy::apply_with_allowed_read_dirs(
         RuntimeBashPolicyDecision::for_step(step_kind, command, root),
         command,
         root,
+        &spill.allowed_read_dirs(),
     ))
 }
 
@@ -489,8 +496,11 @@ fn run_session_planned(
     // scope during config resolution; direct minimal-loop callers get it here.
     // A source refusal is propagated so the run refuses honestly.
     crate::config::install_run_secret_scope(config)?;
+    let keep_spill = std::env::var("COMMANDAGENT_KEEP_SPILL").is_ok_and(|v| v == "1");
+    let spill = crate::tools::output_spill::SpillStore::open(&session.id, keep_spill, config);
     let (registry, _schema_tools, admission) =
         profile_tool_runtime::session_registry(config, &*client, &options)?;
+    registry.set_spill_handle(spill.handle());
     let mut native_tools_enabled = super::tool_protocol::native_tools_enabled(
         config.tool_protocol,
         client.supports_native_tools(&config.model),
@@ -580,6 +590,9 @@ fn run_session_planned(
     let mut post_edit_wrap_up = post_edit_wrap_up::PostEditWrapUp::default();
     let mut kev_gate =
         super::kev_client::KevGate::from_env(&session.id, user_prompt, &config.workspace_root);
+    kev_gate.set_spill_handle(spill.handle());
+    let mut guard = repeat_failure_guard::RepeatFailureGuard::start(config);
+    let guard_on = repeat_failure_guard::enabled_from_env(kev_gate.is_enabled());
     let mut budget_observation = budget_exhaustion_observation::BudgetObservation::default();
     let mut workspace_progress =
         workspace_progress::WorkspaceProgress::start(&config.workspace_root);
@@ -817,54 +830,61 @@ fn run_session_planned(
         let label = format!("{} {}", client.label(), config.model);
         let call_scope = provider_call_scope_for_options(&options, pending_feedback.as_deref());
         let provider_stage = step_wall_clock.current_stage_id().map(str::to_string);
-        let mut turn_events =
-            eval_events::provider_turn::ExecutionTelemetry::new(config.eval_events_path.as_deref());
-        let chat_outcome = {
-            let mut guard = ui.before_model_call(&label);
-            let (mut watch, shared) = output_limit.watch_shared(&mut *client);
-            let request = provider_call::ProviderChatRequest {
-                scope: call_scope,
-                model: &config.model,
-                messages: &request_messages,
-                tools: &request_tools,
-                native_tools_enabled,
+        let mut transient_retry = provider_transient_retry::ProviderTransientRetry::new();
+        let (chat_outcome, mut turn_events) = loop {
+            let turn_events = ExecutionTelemetry::new(config.eval_events_path.as_deref());
+            let chat_outcome = {
+                let mut guard = ui.before_model_call(&label);
+                let (mut watch, shared) = output_limit.watch_shared(&mut *client);
+                let request = provider_call::ProviderChatRequest {
+                    scope: call_scope,
+                    model: &config.model,
+                    messages: &request_messages,
+                    tools: &request_tools,
+                    native_tools_enabled,
+                };
+                let mut outcome = if low_budget_wrap_up.enabled() {
+                    low_budget_wrap_up.chat_with_cancel_and_stream(
+                        &mut watch,
+                        shared,
+                        config,
+                        request,
+                        || ui.interrupted(),
+                        &mut |chunk| guard.push_assistant_chunk(chunk),
+                    )
+                } else {
+                    budget_closing.chat_with_cancel_and_stream(
+                        &mut watch,
+                        shared,
+                        config,
+                        request,
+                        || ui.interrupted(),
+                        &mut |chunk| guard.push_assistant_chunk(chunk),
+                    )
+                };
+                if let Err(err) = guard.finish_assistant_stream()
+                    && outcome.result.is_ok()
+                {
+                    outcome.result =
+                        Err(anyhow::anyhow!("failed to finish provider stream: {err:#}"));
+                }
+                outcome
             };
-            let mut outcome = if low_budget_wrap_up.enabled() {
-                low_budget_wrap_up.chat_with_cancel_and_stream(
-                    &mut watch,
-                    shared,
-                    config,
-                    request,
-                    || ui.interrupted(),
-                    &mut |chunk| guard.push_assistant_chunk(chunk),
-                )
-            } else {
-                budget_closing.chat_with_cancel_and_stream(
-                    &mut watch,
-                    shared,
-                    config,
-                    request,
-                    || ui.interrupted(),
-                    &mut |chunk| guard.push_assistant_chunk(chunk),
-                )
+            output_limit.settle();
+            let attempt_sink = TimeSink {
+                kind: "provider",
+                label: call_scope.as_str().to_string(),
+                duration_ms: chat_outcome.elapsed.as_millis(),
             };
-            if let Err(err) = guard.finish_assistant_stream()
-                && outcome.result.is_ok()
-            {
-                outcome.result = Err(anyhow::anyhow!("failed to finish provider stream: {err:#}"));
+            step_wall_clock.record_sink(provider_stage.as_deref(), attempt_sink.clone());
+            record_time_sink(&mut time_sinks, attempt_sink);
+            step_wall_clock.stop_structured(config, &options, &time_sinks)?;
+            let retry_remaining = step_wall_clock.remaining(Instant::now());
+            if !transient_retry.should_resend(&chat_outcome, config, retry_remaining, ui) {
+                break (chat_outcome, turn_events);
             }
-            outcome
         };
-        output_limit.settle();
         let provider_turn_elapsed = chat_outcome.elapsed;
-        let provider_sink = TimeSink {
-            kind: "provider",
-            label: call_scope.as_str().to_string(),
-            duration_ms: provider_turn_elapsed.as_millis(),
-        };
-        step_wall_clock.record_sink(provider_stage.as_deref(), provider_sink.clone());
-        record_time_sink(&mut time_sinks, provider_sink);
-        step_wall_clock.stop_structured(config, &options, &time_sinks)?;
         // Issue #1192: the stream deadlines (idle / total) are decided in the
         // stream_deadline leaf; the loop only wires the settlement in. With no
         // stream deadline in force `timeout_cap_secs` is the chat cap and
@@ -1607,6 +1627,7 @@ fn run_session_planned(
                     &call.name,
                     &call.arguments,
                     &config.workspace_root,
+                    &spill,
                 ),
             ) {
                 runtime_bash_policy_telemetry::emit_policy(
@@ -1747,6 +1768,16 @@ fn run_session_planned(
                 }
                 split_bash_segments = decision.split_segments.clone();
             }
+            let events = config.eval_events_path.as_deref();
+            let blocked = guard.before(guard_on, &call, bash_policy_substituted, iteration);
+            if let Some(repeat_failure_guard::BlockedRepeat { message, class }) = blocked {
+                repeat_failure_guard::push_blocked(session, &call, message);
+                batch_had_recoverable_tool_error = true;
+                post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                budget_closing.note_bash_rejected(&call.name);
+                post_edit_wrap_up.observe_blocked_repeat(class, events, &mut pending_feedback);
+                continue;
+            }
             let kev_soft_nudge = match kev_gate.before_tool_call(
                 &call.name,
                 &call.arguments,
@@ -1756,6 +1787,9 @@ fn run_session_planned(
                 super::kev_client::KevGuardDecision::Allow => None,
                 super::kev_client::KevGuardDecision::SoftNudge(notice) => Some(notice),
                 super::kev_client::KevGuardDecision::HardBlock(block_msg) => {
+                    batch_had_recoverable_tool_error = true;
+                    post_write_completion_tracker.note_recoverable_tool_error(&call.name);
+                    budget_closing.note_bash_rejected(&call.name);
                     session.messages.push(ConversationMessage::tool_result(
                         call.name,
                         Some(call.id),
@@ -1842,6 +1876,7 @@ fn run_session_planned(
                     }
                     for path in registry.take_committed_paths() {
                         write_or_edit_seen = true;
+                        guard.reset();
                         workspace_progress.note_successful_write();
                         post_write_completion_tracker.note_successful_write(&path);
                         kev_gate.note_successful_edit(
@@ -1862,6 +1897,7 @@ fn run_session_planned(
                         // Issue #1242: a new edit starts a fresh post-edit Bash
                         // failure count, so the wrap-up nudge can be given again.
                         post_edit_wrap_up.note_successful_write();
+                        guard.reset();
                         kev_gate.note_successful_edit(&changed_paths, &config.workspace_root);
                         obligation_review.note_successful_edit();
                         budget_closing.note_write_success(&call.name, &call.arguments);
@@ -2021,6 +2057,7 @@ fn run_session_planned(
                             bail!("command_timeout_loop: {sink}");
                         }
                         if repeats == COMMAND_TIMEOUT_STRATEGY_FEEDBACK_AT {
+                            spill.clear_history_delivery();
                             continue_with_timeout_feedback(
                                 session,
                                 call,
@@ -2142,6 +2179,7 @@ fn run_session_planned(
                 );
             }
             let result = if typed_refusal.is_none() {
+                let result = guard.after(guard_on, &call, result);
                 kev_gate.after_tool_result(
                     &call.name,
                     &call.arguments,
@@ -2158,7 +2196,7 @@ fn run_session_planned(
                 Some(refusal) => {
                     ConversationMessage::tool_refusal(call.name, Some(call.id), result, refusal)
                 }
-                None => ConversationMessage::tool_result(call.name, Some(call.id), result),
+                None => spill_history::tool_message(&spill, &call.name, Some(call.id), result),
             };
             session.messages.push(message);
             if let Some(feedback) = write_required_off_target_warning {
