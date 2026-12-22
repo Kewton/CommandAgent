@@ -1008,13 +1008,14 @@ fn gate_one_detail_pin_note(
     if changed.is_empty() {
         return None;
     }
+    let display = crate::tui::boundary_shell::pin_check::display_value;
     let raw = format!(
         "Note: model or provider changed since this Gate 1 card was shown ({}); approval of this card will be refused. Current settings: executor {} / {}, planner {} / {}. Submit the request again to review a new Gate 1 card, restore the previous model/provider, or run /cancel.",
         changed.join(", "),
-        detail_pin_value(config.provider_label(crate::config::ProviderRole::Executor)),
-        detail_pin_value(&config.model),
-        detail_pin_value(config.provider_label(crate::config::ProviderRole::Planner)),
-        detail_pin_value(&config.planner_model),
+        display(config.provider_label(crate::config::ProviderRole::Executor)),
+        display(&config.model),
+        display(config.provider_label(crate::config::ProviderRole::Planner)),
+        display(&config.planner_model),
     );
     let note = crate::eval_events::final_sink(
         &raw,
@@ -1022,18 +1023,6 @@ fn gate_one_detail_pin_note(
         Some(std::path::Path::new(&identity.workspace)),
     );
     (!note.is_empty()).then_some(note)
-}
-
-fn detail_pin_value(value: &str) -> &str {
-    if value
-        .chars()
-        .any(|ch| matches!(ch, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}'))
-        || crate::tui::markdown::sanitize(value) != value
-    {
-        "<name not shown: control characters>"
-    } else {
-        value
-    }
 }
 
 fn generic_pack_refusal(
@@ -5947,6 +5936,7 @@ mod tests {
             Some(&workspace),
             config.eval_events_path.as_deref(),
         );
+        crate::sensitive_data::set_current(None);
 
         run_model_switch_command(&mut config, "/model", &[CANARY]).unwrap();
         let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
@@ -5962,6 +5952,38 @@ mod tests {
             shell.state(),
             crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
         ));
+    }
+
+    /// Issue #1455 fix1: control-character and Bidi names in the `/detail`
+    /// note are replaced with the fixed placeholder.
+    #[test]
+    fn detail_pin_note_hides_control_and_bidi_names() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let context = workspace_context(&workspace);
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let control = "executor\u{001b}name";
+        let bidi = "planner\u{202E}name";
+        config.model = control.to_string();
+        config.planner_model = bidi.to_string();
+
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+
+        assert!(!detail.contains(control), "{detail}");
+        assert!(!detail.contains(bidi), "{detail}");
+        assert!(!detail.contains('\u{001b}'), "{detail}");
+        assert!(!detail.contains('\u{202E}'), "{detail}");
+        assert_eq!(
+            detail
+                .matches("<name not shown: control characters>")
+                .count(),
+            2,
+            "{detail}"
+        );
+        assert!(detail.contains("executor model"), "{detail}");
+        assert!(detail.contains("planner model"), "{detail}");
     }
 
     #[test]
