@@ -43,12 +43,29 @@ pub fn render_gate_one_for_events_with_locale(
     events_path: Option<&std::path::Path>,
     locale: GateOneLocale,
 ) -> anyhow::Result<String> {
+    render_gate_one_for_events_with_locale_and_note(
+        identity,
+        pack_locator,
+        events_path,
+        locale,
+        None,
+    )
+}
+
+pub fn render_gate_one_for_events_with_locale_and_note(
+    identity: &ConfirmationIdentity,
+    pack_locator: &PackLocator,
+    events_path: Option<&std::path::Path>,
+    locale: GateOneLocale,
+    note: Option<&str>,
+) -> anyhow::Result<String> {
     render_gate_one_for_surface(
         identity,
         pack_locator,
         GateOneSurface::Cli,
         events_path,
         locale,
+        note,
     )
 }
 
@@ -62,6 +79,7 @@ pub fn render_gate_one_for_gui(
         GateOneSurface::Gui,
         None,
         GateOneLocale::Ja,
+        None,
     )
 }
 
@@ -90,6 +108,7 @@ pub(super) fn render_gate_one_compact_for_events_with_locale(
         GateOneSurface::CliCompact,
         events_path,
         locale,
+        None,
     )
 }
 
@@ -99,10 +118,13 @@ fn render_gate_one_for_surface(
     surface: GateOneSurface,
     events_path: Option<&std::path::Path>,
     locale: GateOneLocale,
+    note: Option<&str>,
 ) -> anyhow::Result<String> {
     validate_complete_identity_with_locator(identity, pack_locator)?;
     if surface == GateOneSurface::CliCompact {
-        let raw = super::compact_presentation::compact_card_body(identity, pack_locator, locale)?;
+        let mut raw =
+            super::compact_presentation::compact_card_body(identity, pack_locator, locale)?;
+        append_trailing_note(&mut raw, note);
         return Ok(crate::eval_events::final_sink_with_format(
             &raw,
             events_path,
@@ -264,7 +286,8 @@ fn render_gate_one_for_surface(
             }
         },
     ]);
-    let raw = lines.join("\n");
+    let mut raw = lines.join("\n");
+    append_trailing_note(&mut raw, note);
     Ok(crate::eval_events::final_sink_with_format(
         &raw,
         events_path,
@@ -275,6 +298,13 @@ fn render_gate_one_for_surface(
         None,
         |heading, value| (heading == copy.request_heading).then(|| inline(value)),
     ))
+}
+
+fn append_trailing_note(raw: &mut String, note: Option<&str>) {
+    if let Some(note) = note {
+        raw.push_str("\n\n");
+        raw.push_str(note);
+    }
 }
 
 fn duration_estimate_line(identity: &ConfirmationIdentity, locale: GateOneLocale) -> String {
@@ -724,7 +754,7 @@ fn validate_complete_identity(identity: &ConfirmationIdentity) -> anyhow::Result
     pack_catalog::validate_selection(&identity.profile, &identity.intent, &identity.pack)
 }
 
-pub(super) fn validate_complete_identity_with_locator(
+fn validate_complete_identity_with_locator(
     identity: &ConfirmationIdentity,
     locator: &PackLocator,
 ) -> anyhow::Result<()> {
@@ -1379,5 +1409,142 @@ inject:
             "{en}"
         );
         assert!(!en.contains("修正前"), "{en}");
+    }
+
+    /// Issue #1455 fix3: the note-taking entry with `None` is byte-identical to
+    /// the existing entry.
+    #[test]
+    fn gate_one_note_entry_without_note_matches_the_card_byte_for_byte() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let card =
+                render_gate_one_for_events_with_locale(&identity, &locator, Some(&events), locale)
+                    .unwrap();
+            let with_none = render_gate_one_for_events_with_locale_and_note(
+                &identity,
+                &locator,
+                Some(&events),
+                locale,
+                None,
+            )
+            .unwrap();
+            assert_eq!(with_none, card, "{locale:?}");
+        }
+    }
+
+    /// Issue #1455 fix3: an ordinary note is appended after the unchanged card,
+    /// showing the card and note went through one final sink.
+    #[test]
+    fn gate_one_note_is_appended_once_after_the_unchanged_card() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        const NOTE: &str = "Note: ordinary detail annotation";
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let card =
+                render_gate_one_for_events_with_locale(&identity, &locator, Some(&events), locale)
+                    .unwrap();
+            let with_note = render_gate_one_for_events_with_locale_and_note(
+                &identity,
+                &locator,
+                Some(&events),
+                locale,
+                Some(NOTE),
+            )
+            .unwrap();
+            assert_eq!(with_note, format!("{card}\n\n{NOTE}"), "{locale:?}");
+        }
+    }
+
+    /// Issue #1455 fix3: a registered secret in the note is scrubbed once, not
+    /// double-redacted.
+    #[test]
+    fn gate_one_note_scrubs_a_registered_secret_once() {
+        use crate::sensitive_data::{SecretCatalog, install_scope, reset_scopes_for_tests};
+
+        struct ScopeReset;
+
+        impl Drop for ScopeReset {
+            fn drop(&mut self) {
+                crate::sensitive_data::reset_scopes_for_tests();
+            }
+        }
+
+        const CANARY: &str = "SYNTHETIC_PRESENTATION_NOTE_1455";
+        reset_scopes_for_tests();
+        let _reset = ScopeReset;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(dir.path()).unwrap();
+        let events = workspace.join("events.jsonl");
+        let mut identity = identity(PackSelection::None);
+        identity.workspace = workspace.to_string_lossy().into_owned();
+        let locator = PackLocator::new(&workspace);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
+            .unwrap();
+        install_scope(catalog, Some(&workspace), Some(&events));
+        crate::sensitive_data::set_current(None);
+
+        let note = format!("Note: changed model is {CANARY}");
+        let rendered = render_gate_one_for_events_with_locale_and_note(
+            &identity,
+            &locator,
+            Some(&events),
+            GateOneLocale::Ja,
+            Some(&note),
+        )
+        .unwrap();
+
+        assert!(!rendered.contains(CANARY), "{rendered}");
+        assert_eq!(
+            rendered.matches(crate::sensitive_data::REDACTED).count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "Note: changed model is {}",
+                crate::sensitive_data::REDACTED
+            )),
+            "{rendered}"
+        );
+    }
+
+    /// Issue #1455 fix4b: a mid-line note containing the locale's request
+    /// heading text keeps its bytes.
+    /// 注記の行頭の形は守らない：注記はいつも固定の文 `Note: …` で始まり、差し込む値は `display_value` が改行と制御文字を含む名前を置き換えるので、注記の中に新しい行頭はできない。
+    #[test]
+    fn gate_one_note_mid_line_request_heading_stays_byte_identical() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let identity = identity(PackSelection::None);
+        let locator = PackLocator::new(root);
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let heading = locale.copy().request_heading;
+            let card =
+                render_gate_one_for_events_with_locale(&identity, &locator, Some(&events), locale)
+                    .unwrap();
+            let note = format!("Note: middle {heading}first  second");
+            let with_note = render_gate_one_for_events_with_locale_and_note(
+                &identity,
+                &locator,
+                Some(&events),
+                locale,
+                Some(&note),
+            )
+            .unwrap();
+            assert_eq!(with_note, format!("{card}\n\n{note}"), "{locale:?}: {note}");
+        }
     }
 }

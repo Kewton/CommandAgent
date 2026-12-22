@@ -26,7 +26,7 @@ pub fn refresh_pins(config: &Config, pins: &mut ExecutionPins) {
     pins.planner_model = config.planner_model.clone();
 }
 
-fn display_value(value: &str) -> &str {
+pub(crate) fn display_value(value: &str) -> &str {
     if value
         .chars()
         .any(|ch| matches!(ch, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}'))

@@ -209,16 +209,18 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             }
+            Some("/detail") => {
+                let detail = match require_no_arguments(&words, "/detail") {
+                    Ok(()) => {
+                        render_gate_one_detail(&config, boundary_shell.state(), &pack_context)
+                    }
+                    Err(error) => Err(error),
+                };
+                render_command_result(&renderer, &mut last_result, detail)?;
+                ui.reset_interrupt();
+                continue;
+            }
             _ => {}
-        }
-        if words.first().map(String::as_str) == Some("/detail") {
-            let detail = match require_no_arguments(&words, "/detail") {
-                Ok(()) => render_gate_one_detail(&config, boundary_shell.state(), &pack_context),
-                Err(error) => Err(error),
-            };
-            render_command_result(&renderer, &mut last_result, detail)?;
-            ui.reset_interrupt();
-            continue;
         }
         if line == "/packs" {
             let (profile, intent) = active_identity
@@ -984,10 +986,41 @@ fn render_gate_one_detail(
 ) -> anyhow::Result<String> {
     match state {
         crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { identity, .. } => {
-            render_gate_one_full_card(config, identity, pack_context)
+            let note = gate_one_detail_pin_note(config, identity);
+            crate::tui::boundary_shell::presentation::render_gate_one_for_events_with_locale_and_note(
+                identity,
+                pack_context.locator(),
+                config.eval_events_path.as_deref(),
+                pack_context.locale(),
+                note.as_deref(),
+            )
         }
         _ => Ok(DETAIL_REQUIRES_GATE_ONE.to_string()),
     }
+}
+
+/// A short note appended to `/detail` when the live model/provider settings no
+/// longer match the pins the awaiting Gate 1 card froze. It names the changed
+/// roles, says the approval will be refused, and gives the recovery steps. The
+/// caller passes it to the Gate 1 renderer so the card and the note share one
+/// final sink.
+fn gate_one_detail_pin_note(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) -> Option<String> {
+    let changed = crate::tui::boundary_shell::pin_check::changed_pins(config, &identity.pins);
+    if changed.is_empty() {
+        return None;
+    }
+    let display = crate::tui::boundary_shell::pin_check::display_value;
+    Some(format!(
+        "Note: model or provider changed since this Gate 1 card was shown ({}); approval of this card will be refused. Current settings: executor {} / {}, planner {} / {}. Submit the request again to review a new Gate 1 card, restore the previous model/provider, or run /cancel.",
+        changed.join(", "),
+        display(config.provider_label(crate::config::ProviderRole::Executor)),
+        display(&config.model),
+        display(config.provider_label(crate::config::ProviderRole::Planner)),
+        display(&config.planner_model),
+    ))
 }
 
 fn generic_pack_refusal(
@@ -5750,6 +5783,354 @@ mod tests {
                 .to_string(),
             "usage: /detail"
         );
+    }
+
+    /// Issue #1455: on the compact card (interactive TTY, non-strict) a model or
+    /// provider switch while the card awaits is shown by `/detail` as the
+    /// original card plus a note, the card stays awaiting confirmation, and
+    /// `y`, bare `/confirm`, and `/confirm <hash>` are all refused without
+    /// recording a confirmation or event.
+    #[test]
+    fn compact_card_sequence_switch_detail_note_and_refusals() {
+        for (command, args, changed_role) in [
+            ("/model", vec!["m2"], "executor model"),
+            ("/provider", vec!["lm-studio"], "executor provider"),
+        ] {
+            for approval in ["y", "/confirm", "explicit"] {
+                let root = tempfile::tempdir().unwrap();
+                let workspace = root.path().canonicalize().unwrap();
+                let mut config = gate_one_switching_config(&workspace);
+                config.eval_events_path = Some(workspace.join("events.jsonl"));
+                let context = workspace_context(&workspace);
+                let (mut shell, card) = gate_one_shell(&workspace, &config);
+                let identity = match shell.state() {
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                        identity,
+                        ..
+                    } => identity.clone(),
+                    state => panic!("unexpected state: {state:?}"),
+                };
+                let compact =
+                    render_gate_one_card(&config, &identity, &context, true, false).unwrap();
+                assert!(compact.lines().count() <= 15, "{compact}");
+                assert!(compact.contains("[/detail]"), "{compact}");
+
+                let before_switch =
+                    render_gate_one_detail(&config, shell.state(), &context).unwrap();
+                assert!(
+                    !before_switch.contains("model or provider changed"),
+                    "{before_switch}"
+                );
+
+                let outcome = run_model_switch_command(&mut config, command, &args).unwrap();
+                assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+
+                let awaiting = format!("{:?}", shell.state());
+                let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+                assert_eq!(format!("{:?}", shell.state()), awaiting);
+                assert!(matches!(
+                    shell.state(),
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+                ));
+                assert!(
+                    detail.starts_with(&format!("{before_switch}\n\n")),
+                    "the original card is not the byte-for-byte prefix: {detail}"
+                );
+                assert!(detail.contains(changed_role), "{detail}");
+                assert!(
+                    detail.contains("approval of this card will be refused"),
+                    "{detail}"
+                );
+                assert!(detail.contains("Submit the request again"), "{detail}");
+                assert!(
+                    detail.contains("restore the previous model/provider"),
+                    "{detail}"
+                );
+                assert!(detail.contains("/cancel"), "{detail}");
+
+                let line = match approval {
+                    "y" => "y".to_string(),
+                    "/confirm" => "/confirm".to_string(),
+                    _ => format!("/confirm {card}"),
+                };
+                let GateOneInput::Confirm { supplied_hash } = handle_gate_one_input(
+                    &line,
+                    &line,
+                    awaiting_confirmation_hash(shell.state()),
+                    false,
+                    true,
+                    false,
+                ) else {
+                    panic!("{approval} was not a confirmation input");
+                };
+                let resolved =
+                    resolve_confirmation_hash(shell.state(), &supplied_hash, false).unwrap();
+                let refused =
+                    confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap_err();
+                assert!(refused.starts_with("Confirmation refused: "), "{refused}");
+                assert!(refused.contains("model or provider changed"), "{refused}");
+                assert!(refused.contains(changed_role), "{refused}");
+                assert_eq!(format!("{:?}", shell.state()), awaiting);
+                assert!(matches!(
+                    shell.state(),
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+                ));
+                assert_eq!(count_entries(&workspace.join("confirmations")), 0);
+                let events =
+                    std::fs::read_to_string(workspace.join("events.jsonl")).unwrap_or_default();
+                assert!(
+                    !events.contains("\"event\":\"route_confirmed\""),
+                    "{events}"
+                );
+            }
+        }
+    }
+
+    /// Issue #1455: without a switch, `/detail` is byte-identical to the full
+    /// card it showed before.
+    #[test]
+    fn detail_without_a_pin_switch_is_byte_identical_to_the_full_card() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let context = workspace_context(&workspace);
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let identity = match shell.state() {
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                identity, ..
+            } => identity.clone(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+        let card = render_gate_one_full_card(&config, &identity, &context).unwrap();
+
+        assert_eq!(detail, card);
+        assert!(!detail.contains("model or provider changed"), "{detail}");
+    }
+
+    /// Issue #1455: a registered secret used as the switched-to model name is
+    /// masked on the `/detail` note path, not only on the card path.
+    #[test]
+    fn detail_pin_note_masks_a_registered_secret_model_name() {
+        use crate::sensitive_data::{SecretCatalog, install_scope};
+
+        const CANARY: &str = "SYNTHETIC_DETAIL_PIN_MODEL_1455";
+        crate::sensitive_data::reset_scopes_for_tests();
+        let _reset = ScopeReset;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let context = workspace_context(&workspace);
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
+            .unwrap();
+        install_scope(
+            catalog,
+            Some(&workspace),
+            config.eval_events_path.as_deref(),
+        );
+        crate::sensitive_data::set_current(None);
+
+        run_model_switch_command(&mut config, "/model", &[CANARY]).unwrap();
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+
+        assert!(!detail.contains(CANARY), "{detail}");
+        assert!(detail.contains("<redacted>"), "{detail}");
+        assert!(detail.contains("executor model"), "{detail}");
+        assert!(
+            detail.contains("approval of this card will be refused"),
+            "{detail}"
+        );
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+        ));
+    }
+
+    /// Issue #1455 fix1: control-character and Bidi names in the `/detail`
+    /// note are replaced with the fixed placeholder.
+    #[test]
+    fn detail_pin_note_hides_control_and_bidi_names() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let context = workspace_context(&workspace);
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let control = "executor\u{001b}name";
+        let bidi = "planner\u{202E}name";
+        config.model = control.to_string();
+        config.planner_model = bidi.to_string();
+
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+
+        assert!(!detail.contains(control), "{detail}");
+        assert!(!detail.contains(bidi), "{detail}");
+        assert!(!detail.contains('\u{001b}'), "{detail}");
+        assert!(!detail.contains('\u{202E}'), "{detail}");
+        assert_eq!(
+            detail
+                .matches("<name not shown: control characters>")
+                .count(),
+            2,
+            "{detail}"
+        );
+        assert!(detail.contains("executor model"), "{detail}");
+        assert!(detail.contains("planner model"), "{detail}");
+    }
+
+    /// Issue #1455 fix4b: a request heading and double spaces in the executor
+    /// model name keep the `/detail` note line identical to the note source.
+    /// 注記の行頭の形は守らない：注記はいつも固定の文 `Note: …` で始まり、差し込む値は `display_value` が改行と制御文字を含む名前を置き換えるので、注記の中に新しい行頭はできない。
+    #[test]
+    fn detail_pin_note_model_name_with_request_heading_stays_plain() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let identity = match shell.state() {
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                identity, ..
+            } => identity.clone(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let context = workspace_context(&workspace).with_locale(locale);
+            let heading = locale.copy().request_heading;
+            config.model = format!("model {heading}first  second");
+            let expected_note = gate_one_detail_pin_note(&config, &identity).unwrap();
+            let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+            assert!(
+                detail.ends_with(&format!("\n\n{expected_note}")),
+                "{locale:?}: {detail}"
+            );
+            assert_eq!(
+                detail.lines().find(|line| line.starts_with("Note: ")),
+                Some(expected_note.as_str()),
+                "{locale:?}: {detail}"
+            );
+        }
+    }
+
+    /// Issue #1455 fix4b: a newline plus request heading text in an executor or
+    /// planner model name cannot create a new heading line in the `/detail` note.
+    /// 注記の行頭の形は守らない：注記はいつも固定の文 `Note: …` で始まり、差し込む値は `display_value` が改行と制御文字を含む名前を置き換えるので、注記の中に新しい行頭はできない。
+    #[test]
+    fn detail_pin_note_newlines_in_model_names_cannot_make_a_heading_line() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut base = gate_one_switching_config(&workspace);
+        base.eval_events_path = Some(workspace.join("events.jsonl"));
+        let (shell, _card) = gate_one_shell(&workspace, &base);
+        let identity = match shell.state() {
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                identity, ..
+            } => identity.clone(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+
+        for locale in [GateOneLocale::Ja, GateOneLocale::En] {
+            let context = workspace_context(&workspace).with_locale(locale);
+            let heading = locale.copy().request_heading;
+            for newline in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+                for planner in [false, true] {
+                    let mut config = base.clone();
+                    let value = format!("value{newline}{heading}tail");
+                    if planner {
+                        config.planner_model = value;
+                    } else {
+                        config.model = value;
+                    }
+                    let expected_note = gate_one_detail_pin_note(&config, &identity).unwrap();
+                    assert!(
+                        !expected_note
+                            .chars()
+                            .any(|ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')),
+                        "{locale:?} planner={planner} {newline:?}: {expected_note:?}"
+                    );
+                    assert!(
+                        expected_note.contains("<name not shown: control characters>"),
+                        "{locale:?} planner={planner} {newline:?}: {expected_note:?}"
+                    );
+                    let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+                    assert!(
+                        detail.ends_with(&format!("\n\n{expected_note}")),
+                        "{locale:?} planner={planner} {newline:?}: {detail}"
+                    );
+                    let note = detail.rsplit("\n\n").next().unwrap();
+                    assert!(!note.contains('\n'), "{note:?}");
+                    assert!(!note.starts_with(heading), "{note:?}");
+                    assert_eq!(
+                        detail
+                            .lines()
+                            .filter(|line| line.starts_with(heading))
+                            .count(),
+                        1,
+                        "{locale:?} planner={planner} {newline:?}: {detail}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Issue #1455 fix4b: every provider display label has no line break or
+    /// control character and passes through `display_value` unchanged.
+    #[test]
+    fn provider_display_labels_pass_display_value_unchanged() {
+        use crate::config::{Provider, ProviderRole};
+
+        let display_value = crate::tui::boundary_shell::pin_check::display_value;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = pin_config(&workspace, "ollama", "m1", "m1");
+        let providers = [
+            Provider::Ollama,
+            Provider::LmStudio,
+            Provider::Openai,
+            Provider::Gemini,
+            Provider::Anthropic,
+        ];
+        for provider in providers {
+            let expected = match provider {
+                Provider::Ollama => "ollama",
+                Provider::LmStudio => "lm-studio",
+                Provider::Openai => "openai",
+                Provider::Gemini => "gemini",
+                Provider::Anthropic => "anthropic",
+            };
+            config.provider = provider;
+            config.planner_provider = provider;
+            for role in [ProviderRole::Executor, ProviderRole::Planner] {
+                let label = config.provider_label(role);
+                assert_eq!(label, expected, "{provider:?} {role:?}");
+                assert!(!label.chars().any(char::is_control), "{label:?}");
+                assert!(
+                    !label
+                        .chars()
+                        .any(|ch| matches!(ch, '\u{2028}' | '\u{2029}')),
+                    "{label:?}"
+                );
+                assert_eq!(display_value(label), label, "{label:?}");
+            }
+        }
+        let compat = compatible_pin_config(&workspace, "m1", "m1");
+        let label = compat.provider_label(ProviderRole::Executor);
+        assert_eq!(label, "openai-compatible");
+        assert!(!label.chars().any(char::is_control), "{label:?}");
+        assert!(
+            !label
+                .chars()
+                .any(|ch| matches!(ch, '\u{2028}' | '\u{2029}')),
+            "{label:?}"
+        );
+        assert_eq!(display_value(label), label, "{label:?}");
     }
 
     #[test]
