@@ -263,6 +263,7 @@ See [Configuration](configuration.md) for the exact per-field layers.
 | `chat_timeout_secs` | `600` seconds when either provider role is Ollama or LM Studio; `180` seconds when both are remote |
 | `chat_retries` | `1` retry after the first attempt |
 | `context_budget` | `65536` |
+| `ollama_host` | `http://localhost:11434` |
 
 ### Streamed turn deadlines
 

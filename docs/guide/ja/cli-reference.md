@@ -194,6 +194,7 @@ context budget、timeout、profile、footer、stream などは `Config::from_cli
 | `chat_timeout_secs` | いずれかのプロバイダ役割が Ollama または LM Studio なら `600` 秒、両方がリモートなら `180` 秒 |
 | `chat_retries` | 最初の試行後に `1` 回再試行 |
 | `context_budget` | `65536` |
+| `ollama_host` | `http://localhost:11434` |
 
 ### stream の手番の期限
 

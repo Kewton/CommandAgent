@@ -1280,7 +1280,6 @@ const ACTION_FLAGS: &[&str] = &[
 const CLAP_DEFAULTS: &[(&str, &str)] = &[
     ("--style", "default"),
     ("--sandbox", "auto"),
-    ("--ollama-host", "http://localhost:11434"),
     ("--lm-studio-host", "http://localhost:1234"),
     ("--max-iterations", "12"),
     ("--recovery-plan-auto-runs", "0"),
@@ -1396,8 +1395,8 @@ fn clap_default_values_match_pinned_table_and_bilingual_references() {
         .collect::<BTreeMap<_, _>>();
     assert_eq!(
         pinned.len(),
-        7,
-        "the Clap default table is pinned at 7 rows"
+        6,
+        "the Clap default table is pinned at 6 rows"
     );
     assert_eq!(
         clap_defaults, pinned,
@@ -1423,6 +1422,7 @@ const RESOLVED_DEFAULT_ROWS: &[(&str, &str)] = &[
     ("max_iterations", "12"),
     ("chat_retries", "1"),
     ("context_budget", "65536"),
+    ("ollama_host", "http://localhost:11434"),
 ];
 const LOCAL_CHAT_TIMEOUT_SECS: u64 = 600;
 const REMOTE_CHAT_TIMEOUT_SECS: u64 = 180;
@@ -1491,6 +1491,7 @@ fn effective_defaults_from_empty_environment_match_bilingual_references() {
         ("max_iterations", local.max_iterations.to_string()),
         ("chat_retries", local.chat_retries.to_string()),
         ("context_budget", local.context_budget.to_string()),
+        ("ollama_host", local.ollama_host.to_string()),
     ]);
     for (setting, value) in RESOLVED_DEFAULT_ROWS {
         assert_eq!(
