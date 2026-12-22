@@ -3923,7 +3923,37 @@ mod tests {
 
     #[test]
     fn issue1473_command_reads_session_spill_uses_stripped_command_and_read_candidates() {
-        let temp = tempfile::tempdir().unwrap();
+        let forbidden = ["PATH", "BASH_", "ENV"];
+        let has_forbidden = |path: &Path| {
+            let text = path.to_string_lossy();
+            forbidden.iter().any(|needle| text.contains(needle))
+        };
+        let parents = [
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+        ];
+        let temp = parents
+            .into_iter()
+            .filter(|parent| parent.is_dir() && !has_forbidden(parent))
+            .find_map(|parent| {
+                let parent = parent.canonicalize().ok()?;
+                if has_forbidden(&parent) {
+                    return None;
+                }
+                (0..16).find_map(|_| {
+                    let dir = tempfile::Builder::new()
+                        .prefix("spill-read-")
+                        .tempdir_in(&parent)
+                        .ok()?;
+                    let canonical = dir
+                        .path()
+                        .canonicalize()
+                        .unwrap_or_else(|_| dir.path().to_path_buf());
+                    (!has_forbidden(dir.path()) && !has_forbidden(&canonical)).then_some(dir)
+                })
+            })
+            .expect("temporary directory path without PATH, BASH_ or ENV");
         let workspace = temp.path().join("ws");
         std::fs::create_dir_all(&workspace).unwrap();
         let workspace = workspace.canonicalize().unwrap();
@@ -3946,6 +3976,10 @@ mod tests {
             .unwrap_or_else(|_| saved.path.clone())
             .to_string_lossy()
             .to_string();
+        assert!(
+            !has_forbidden(Path::new(&display)) && !has_forbidden(Path::new(&canonical)),
+            "spill path must not contain PATH, BASH_ or ENV: {display} / {canonical}"
+        );
         for path in [&display, &canonical] {
             for command in [
                 format!("cat {path}"),
