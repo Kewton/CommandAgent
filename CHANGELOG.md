@@ -8,6 +8,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-23
+
+### Added
+
+- Config: presets accept `ollama_host`. The Ollama host is taken from `--ollama-host`, then the preset's `ollama_host`, then `http://localhost:11434`. `--init` and `--init-config` write `ollama_host` when Ollama was detected at a non-default host, so the next start uses it. Values with credentials, a query or fragment, a scheme other than http(s), or over 2,048 bytes are refused without echoing the value. (#1457)
+
+### Changed
+
+- Bash: a very long line between short lines is no longer dropped whole. The head/tail excerpt and the 4,000-byte history cut keep part of it on each side, and the marker names the cut line with the bytes kept and omitted; `sed -n` line numbers still match the saved file. Output where every line fits the budget is unchanged. (#1483)
+- Kev: with Kev on, a Bash result is scrubbed once before Kev, the blob and the fail-open cut all use it, and the fail-open cut uses the workspace's redaction marker. A single long output line without newlines now reaches the model with its head and tail. (#1482)
+- REPL: `/detail` on a pending Gate 1 card adds a note when `/model` or `/provider` changed since the card was shown: which roles changed, that approval will be refused, the current settings and how to recover. Without a switch the card is unchanged. (#1455)
+
+### Fixed
+
+- Directives: `/confirm-directive` now refuses to continue when the model or provider changed since the pins were recorded, as Gate 1 approval already did, and Gate 4 `/pack` carries the current pins into the new card. (#1454)
+- Directives: after a restart, a `/directive` round that was recorded but never confirmed no longer enters the next round's history or makes the next preparation fail. The history is built only from rounds with a run record; damaged session files from older versions are read without being rewritten, and inconsistent run records fail closed. (#1479)
+- `--doctor` / `/doctor`: the opt-in Kev / `request_pattern` reachability check honours `--offline` and does not connect to a non-loopback endpoint. (#1456)
+- REPL: `/provider anthropic --save` works when a preset is active. (#1463)
+- Tests: `--init-config`'s `0600` mode and symlink refusal are covered by tests (#1458), and the #1473 spill-read test no longer depends on the temporary directory's name (#1484).
+
 ## [0.1.23] - 2026-12-22
 
 ### Added
