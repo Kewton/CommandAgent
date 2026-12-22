@@ -647,23 +647,23 @@ impl KevGate {
             }
             raw_result
         } else {
-            let compressed_res = self.compress_with_blob_pointer(
+            let (scrubbed, marker) = scrub_with_active_scope(&raw_result, workspace_root);
+            let compressed_res = self.compress_scrubbed_with_blob_pointer(
                 effective_tool_name,
                 tool_name,
                 arguments,
-                &raw_result,
+                &scrubbed,
                 looks_failed,
                 target_files,
                 est_tokens,
                 eval_events_path,
-                workspace_root,
             );
             match compressed_res {
                 Some((compressed, advisory)) => {
                     post_tool_advisory = advisory;
                     compressed
                 }
-                None => fail_open_cap_result(raw_result),
+                None => fail_open_cap_result(&scrubbed, &marker),
             }
         };
 
@@ -727,6 +727,7 @@ impl KevGate {
         );
     }
 
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "compression passes effective and raw tool names, error state, targets, token count, workspace root, and telemetry path"
@@ -743,11 +744,35 @@ impl KevGate {
         eval_events_path: Option<&Path>,
         workspace_root: &Path,
     ) -> Option<(String, Option<GuardAdvisoryPayload>)> {
-        let scrubbed = match crate::sensitive_data::active_for(Some(workspace_root)) {
-            Some(context) => context.scrub_text(raw_result),
-            None => raw_result.to_string(),
-        };
-        let raw_result = scrubbed.as_str();
+        let (scrubbed, _marker) = scrub_with_active_scope(raw_result, workspace_root);
+        self.compress_scrubbed_with_blob_pointer(
+            effective_tool_name,
+            tool_name,
+            arguments,
+            &scrubbed,
+            is_error,
+            target_files,
+            tokens_in,
+            eval_events_path,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "compression passes effective and raw tool names, error state, targets, token count, workspace root, and telemetry path"
+    )]
+    fn compress_scrubbed_with_blob_pointer(
+        &mut self,
+        effective_tool_name: &str,
+        tool_name: &str,
+        arguments: &Value,
+        scrubbed: &str,
+        is_error: bool,
+        target_files: Vec<String>,
+        tokens_in: usize,
+        eval_events_path: Option<&Path>,
+    ) -> Option<(String, Option<GuardAdvisoryPayload>)> {
+        let raw_result = scrubbed;
         let chunks = split_into_line_chunks(raw_result, tool_name);
         if chunks.len() <= 2 {
             return None;
@@ -984,15 +1009,26 @@ fn is_boundary_line(line: &str) -> bool {
         || t.starts_with("error[E")
 }
 
-fn fail_open_cap_result(raw_result: String) -> String {
-    if raw_result.len() <= KEV_FAIL_OPEN_CAP_BYTES {
-        return raw_result;
+fn scrub_with_active_scope(raw_result: &str, workspace_root: &Path) -> (String, String) {
+    match crate::sensitive_data::active_for(Some(workspace_root)) {
+        Some(context) => (context.scrub_text(raw_result), context.marker().to_string()),
+        None => (
+            raw_result.to_string(),
+            crate::sensitive_data::active_marker(),
+        ),
     }
-    crate::util::head_tail_excerpt(
-        &raw_result,
+}
+
+fn fail_open_cap_result(raw_result: &str, marker: &str) -> String {
+    if raw_result.len() <= KEV_FAIL_OPEN_CAP_BYTES {
+        return raw_result.to_string();
+    }
+    crate::util::HeadTailExcerpt::text_with_marker(
+        raw_result,
         KEV_FAIL_OPEN_CAP_BYTES,
         KEV_FAIL_OPEN_HEAD_BYTES,
         "output truncated (kev fail-open)",
+        marker,
     )
 }
 
@@ -1694,7 +1730,7 @@ mod tests {
             .map(|n| format!("fail-open line {n}\n"))
             .collect();
         assert!(big.len() > KEV_FAIL_OPEN_CAP_BYTES);
-        let out = fail_open_cap_result(big);
+        let out = fail_open_cap_result(&big, &crate::sensitive_data::active_marker());
         assert!(out.contains("kev fail-open"), "{out}");
         assert!(out.contains("omitted lines"), "{out}");
         assert!(out.starts_with("fail-open line 1\n"), "{out}");
