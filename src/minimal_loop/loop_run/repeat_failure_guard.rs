@@ -25,6 +25,7 @@ pub(super) const DISABLE_ENV: &str = "COMMANDAGENT_REPEAT_FAILURE_GUARD";
 const MAX_HISTORY: usize = 6;
 const BLOCK_STRIKE: usize = 2;
 const REPEAT_ERROR_THRESHOLD: usize = 3;
+const REPEAT_ERROR_ADVISORY_COOLDOWN_TURNS: usize = 4;
 
 pub(super) const NOTICE_MESSAGE: &str = "[CommandAgent Guard Notice] The same command failed before and nothing has changed since (no edit, no workspace change, no successful command). Before retrying the same command, inspect root cause lines or modify code hypothesis.";
 
@@ -114,6 +115,7 @@ pub(super) struct RepeatFailureGuard {
     tool_turns: usize,
     current: Option<CurrentBash>,
     notice_turn: Option<usize>,
+    last_repeat_error_advisory: Option<usize>,
 }
 
 pub(super) fn disabled_by(value: Option<&str>) -> bool {
@@ -147,6 +149,7 @@ impl RepeatFailureGuard {
             tool_turns: 0,
             current: None,
             notice_turn: None,
+            last_repeat_error_advisory: None,
         }
     }
 
@@ -213,13 +216,7 @@ impl RepeatFailureGuard {
         None
     }
 
-    pub(super) fn after(
-        &mut self,
-        enabled: bool,
-        call: &ToolCall,
-        result: String,
-        advisory: &mut super::stagnation_advisory::StagnationAdvisory,
-    ) -> String {
+    pub(super) fn after(&mut self, enabled: bool, call: &ToolCall, result: String) -> String {
         if !enabled {
             return result;
         }
@@ -284,7 +281,7 @@ impl RepeatFailureGuard {
                 result
             }
             Outcome::CommandFailed => {
-                self.record_failure(current, failure, result, notice_appended, advisory)
+                self.record_failure(current, failure, result, notice_appended)
             }
             Outcome::Other => result,
         }
@@ -310,7 +307,6 @@ impl RepeatFailureGuard {
         failure: FailureObservation,
         mut result: String,
         notice_appended: bool,
-        advisory: &mut super::stagnation_advisory::StagnationAdvisory,
     ) -> String {
         let Some(key) = current.key else {
             return result;
@@ -375,8 +371,8 @@ impl RepeatFailureGuard {
         if self.signature_count >= REPEAT_ERROR_THRESHOLD {
             let same_turn_notice = notice_appended || self.notice_turn == Some(current.turn);
             if same_turn_notice {
-                advisory.start_shared_advisory_cooldown(self.tool_turns);
-            } else if advisory.repeat_error_advisory_allowed(self.tool_turns) {
+                self.last_repeat_error_advisory = Some(self.tool_turns);
+            } else if self.repeat_error_advisory_allowed() {
                 let count = self.signature_count;
                 eval_events::emit(
                     self.events_path.as_deref(),
@@ -385,12 +381,21 @@ impl RepeatFailureGuard {
                         "count": count,
                     }),
                 );
-                advisory.start_shared_advisory_cooldown(self.tool_turns);
+                self.last_repeat_error_advisory = Some(self.tool_turns);
                 result.push('\n');
                 result.push_str(&advisory_message(count));
             }
         }
         result
+    }
+
+    fn repeat_error_advisory_allowed(&self) -> bool {
+        match self.last_repeat_error_advisory {
+            None => true,
+            Some(last) => {
+                self.tool_turns.saturating_sub(last) > REPEAT_ERROR_ADVISORY_COOLDOWN_TURNS
+            }
+        }
     }
 }
 
