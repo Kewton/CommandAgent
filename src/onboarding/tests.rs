@@ -1885,8 +1885,9 @@ fn preset_toml_writes_ollama_host_only_when_non_default() {
     let wrong_provider = PresetDraft {
         provider: PresetProvider::OpenAi,
         base_url: None,
-        model: "gpt-5.6".to_string(),
+        model: "gpt-5.6-terra".to_string(),
     };
+    assert!(write_config::preset_toml_with_ollama_host("default", &wrong_provider, None).is_some());
     assert!(
         write_config::preset_toml_with_ollama_host(
             "default",

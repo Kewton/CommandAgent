@@ -18,6 +18,7 @@ use super::{PresetConfig, parse_string_value, sourced};
 
 /// The Ollama base URL assumed when neither the flag nor a preset names one.
 pub(crate) const DEFAULT_OLLAMA_HOST: &str = "http://localhost:11434";
+const MAX_OLLAMA_HOST_BYTES: usize = 2048;
 
 fn is_allowed_base_url_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
@@ -31,11 +32,15 @@ fn is_allowed_base_url_byte(byte: u8) -> bool {
 /// run on the raw string first so characters the URL parser would silently
 /// strip are refused. No error includes the value.
 pub(crate) fn normalize(value: &str) -> anyhow::Result<String> {
+    if value.len() > MAX_OLLAMA_HOST_BYTES {
+        bail!("ollama_host must be at most {MAX_OLLAMA_HOST_BYTES} bytes");
+    }
     let trimmed = value.trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("ollama_host must not be empty");
     }
     let normalized = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let normalized = normalized.trim_end_matches('/');
     let parsed = reqwest::Url::parse(normalized)
         .map_err(|_| anyhow::anyhow!("ollama_host must be an http or https base URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -301,6 +306,43 @@ mod tests {
         assert_eq!(
             normalize("https://ollama.example.test/v1").unwrap(),
             "https://ollama.example.test"
+        );
+    }
+
+    #[test]
+    fn normalize_strips_a_double_slash_before_v1() {
+        assert_eq!(
+            normalize("http://127.0.0.1:18011//v1").unwrap(),
+            "http://127.0.0.1:18011"
+        );
+    }
+
+    #[test]
+    fn normalize_enforces_the_byte_limit_without_echoing_the_value() {
+        let base = "http://127.0.0.1:11434/";
+        let exact = format!("{base}{}", "a".repeat(2048 - base.len()));
+        assert_eq!(exact.len(), 2048);
+        assert_eq!(
+            normalize(&exact).expect("exactly 2048 bytes passes").len(),
+            2048
+        );
+        let over = format!("{base}{}", "a".repeat(2049 - base.len()));
+        assert_eq!(over.len(), 2049);
+        let error = format!("{:#}", normalize(&over).expect_err("2049 bytes fails"));
+        assert!(error.contains("2048 bytes"), "{error}");
+        assert!(!error.contains("http://"), "{error}");
+        assert!(!error.contains(&"a".repeat(64)), "{error}");
+    }
+
+    #[test]
+    fn normalize_keeps_ipv6_and_path_urls_unchanged() {
+        assert_eq!(
+            normalize("http://[::1]:11434").unwrap(),
+            "http://[::1]:11434"
+        );
+        assert_eq!(
+            normalize("http://127.0.0.1:18011/ollama").unwrap(),
+            "http://127.0.0.1:18011/ollama"
         );
     }
 

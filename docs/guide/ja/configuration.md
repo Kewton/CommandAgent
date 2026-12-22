@@ -232,14 +232,14 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 `stream` の 11 フィールドが揃った時点で早期停止します。
 
 `prompt_layout`、`api`、`tool_protocol`、`pack`、`planner_think`、
-`classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、
+`classifier_model`、`classifier_provider`、`base_url`、`ollama_host`、`api_key_env`、
 `openrouter_provider`、`classifier_disable_thinking`、`compatible_reasoning_replay`、
 `num_predict`、`extends` は受け付けるキーですが、
 この完全性判定には**含まれません**。優先度の高い preset が
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 27 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 29 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
 
 ### 分類器の思考を無効化する
 

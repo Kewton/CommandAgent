@@ -213,7 +213,7 @@ Preset merging stops early once these 11 fields are present: `model`,
 `stream`.
 
 `prompt_layout`, `api`, `tool_protocol`, `pack`, `planner_think`,
-`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`,
+`classifier_model`, `classifier_provider`, `base_url`, `ollama_host`, `api_key_env`,
 `openrouter_provider`, `classifier_disable_thinking`, `compatible_reasoning_replay`,
 `num_predict`, and `extends` are
 accepted but are **not** part
@@ -222,7 +222,7 @@ higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 27 accepted keys are the same as
+lower layer to be visited. Do not assume the 29 accepted keys are the same as
 the 11-key early-stop condition.
 
 ### Disabling thinking for the classifier

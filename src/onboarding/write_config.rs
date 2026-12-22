@@ -305,5 +305,5 @@ pub(crate) fn write_config_with_ollama_host(
         .ok_or_else(|| {
             anyhow::anyhow!("{}: could not build the preset fragment", path.display())
         })?;
-    Ok(ConfigOutcome::Unsupported)
+    Ok(ConfigOutcome::Unsupported(path))
 }
