@@ -724,7 +724,7 @@ fn validate_complete_identity(identity: &ConfirmationIdentity) -> anyhow::Result
     pack_catalog::validate_selection(&identity.profile, &identity.intent, &identity.pack)
 }
 
-pub(super) fn validate_complete_identity_with_locator(
+fn validate_complete_identity_with_locator(
     identity: &ConfirmationIdentity,
     locator: &PackLocator,
 ) -> anyhow::Result<()> {

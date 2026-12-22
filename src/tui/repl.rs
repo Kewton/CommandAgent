@@ -209,16 +209,18 @@ pub(crate) fn run_with_pack_context(
                 ui.reset_interrupt();
                 continue;
             }
+            Some("/detail") => {
+                let detail = match require_no_arguments(&words, "/detail") {
+                    Ok(()) => {
+                        render_gate_one_detail(&config, boundary_shell.state(), &pack_context)
+                    }
+                    Err(error) => Err(error),
+                };
+                render_command_result(&renderer, &mut last_result, detail)?;
+                ui.reset_interrupt();
+                continue;
+            }
             _ => {}
-        }
-        if words.first().map(String::as_str) == Some("/detail") {
-            let detail = match require_no_arguments(&words, "/detail") {
-                Ok(()) => render_gate_one_detail(&config, boundary_shell.state(), &pack_context),
-                Err(error) => Err(error),
-            };
-            render_command_result(&renderer, &mut last_result, detail)?;
-            ui.reset_interrupt();
-            continue;
         }
         if line == "/packs" {
             let (profile, intent) = active_identity
@@ -984,9 +986,53 @@ fn render_gate_one_detail(
 ) -> anyhow::Result<String> {
     match state {
         crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { identity, .. } => {
-            render_gate_one_full_card(config, identity, pack_context)
+            let card = render_gate_one_full_card(config, identity, pack_context)?;
+            let Some(note) = gate_one_detail_pin_note(config, identity) else {
+                return Ok(card);
+            };
+            Ok(format!("{card}\n\n{note}"))
         }
         _ => Ok(DETAIL_REQUIRES_GATE_ONE.to_string()),
+    }
+}
+
+/// A short note appended to `/detail` when the live model/provider settings no
+/// longer match the pins the awaiting Gate 1 card froze. It names the changed
+/// roles, says the approval will be refused, and gives the recovery steps. The
+/// note goes through the same final sink as the card itself.
+fn gate_one_detail_pin_note(
+    config: &Config,
+    identity: &crate::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) -> Option<String> {
+    let changed = crate::tui::boundary_shell::pin_check::changed_pins(config, &identity.pins);
+    if changed.is_empty() {
+        return None;
+    }
+    let raw = format!(
+        "Note: model or provider changed since this Gate 1 card was shown ({}); approval of this card will be refused. Current settings: executor {} / {}, planner {} / {}. Submit the request again to review a new Gate 1 card, restore the previous model/provider, or run /cancel.",
+        changed.join(", "),
+        detail_pin_value(config.provider_label(crate::config::ProviderRole::Executor)),
+        detail_pin_value(&config.model),
+        detail_pin_value(config.provider_label(crate::config::ProviderRole::Planner)),
+        detail_pin_value(&config.planner_model),
+    );
+    let note = crate::eval_events::final_sink(
+        &raw,
+        config.eval_events_path.as_deref(),
+        Some(std::path::Path::new(&identity.workspace)),
+    );
+    (!note.is_empty()).then_some(note)
+}
+
+fn detail_pin_value(value: &str) -> &str {
+    if value
+        .chars()
+        .any(|ch| matches!(ch, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}'))
+        || crate::tui::markdown::sanitize(value) != value
+    {
+        "<name not shown: control characters>"
+    } else {
+        value
     }
 }
 
@@ -5750,6 +5796,172 @@ mod tests {
                 .to_string(),
             "usage: /detail"
         );
+    }
+
+    /// Issue #1455: on the compact card (interactive TTY, non-strict) a model or
+    /// provider switch while the card awaits is shown by `/detail` as the
+    /// original card plus a note, the card stays awaiting confirmation, and
+    /// `y`, bare `/confirm`, and `/confirm <hash>` are all refused without
+    /// recording a confirmation or event.
+    #[test]
+    fn compact_card_sequence_switch_detail_note_and_refusals() {
+        for (command, args, changed_role) in [
+            ("/model", vec!["m2"], "executor model"),
+            ("/provider", vec!["lm-studio"], "executor provider"),
+        ] {
+            for approval in ["y", "/confirm", "explicit"] {
+                let root = tempfile::tempdir().unwrap();
+                let workspace = root.path().canonicalize().unwrap();
+                let mut config = gate_one_switching_config(&workspace);
+                config.eval_events_path = Some(workspace.join("events.jsonl"));
+                let context = workspace_context(&workspace);
+                let (mut shell, card) = gate_one_shell(&workspace, &config);
+                let identity = match shell.state() {
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                        identity,
+                        ..
+                    } => identity.clone(),
+                    state => panic!("unexpected state: {state:?}"),
+                };
+                let compact =
+                    render_gate_one_card(&config, &identity, &context, true, false).unwrap();
+                assert!(compact.lines().count() <= 15, "{compact}");
+                assert!(compact.contains("[/detail]"), "{compact}");
+
+                let before_switch =
+                    render_gate_one_detail(&config, shell.state(), &context).unwrap();
+                assert!(
+                    !before_switch.contains("model or provider changed"),
+                    "{before_switch}"
+                );
+
+                let outcome = run_model_switch_command(&mut config, command, &args).unwrap();
+                assert!(matches!(outcome, model_switch::Outcome::Applied(_)));
+
+                let awaiting = format!("{:?}", shell.state());
+                let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+                assert_eq!(format!("{:?}", shell.state()), awaiting);
+                assert!(matches!(
+                    shell.state(),
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+                ));
+                assert!(
+                    detail.starts_with(&format!("{before_switch}\n\n")),
+                    "the original card is not the byte-for-byte prefix: {detail}"
+                );
+                assert!(detail.contains(changed_role), "{detail}");
+                assert!(
+                    detail.contains("approval of this card will be refused"),
+                    "{detail}"
+                );
+                assert!(detail.contains("Submit the request again"), "{detail}");
+                assert!(
+                    detail.contains("restore the previous model/provider"),
+                    "{detail}"
+                );
+                assert!(detail.contains("/cancel"), "{detail}");
+
+                let line = match approval {
+                    "y" => "y".to_string(),
+                    "/confirm" => "/confirm".to_string(),
+                    _ => format!("/confirm {card}"),
+                };
+                let GateOneInput::Confirm { supplied_hash } = handle_gate_one_input(
+                    &line,
+                    &line,
+                    awaiting_confirmation_hash(shell.state()),
+                    false,
+                    true,
+                    false,
+                ) else {
+                    panic!("{approval} was not a confirmation input");
+                };
+                let resolved =
+                    resolve_confirmation_hash(shell.state(), &supplied_hash, false).unwrap();
+                let refused =
+                    confirm_gate_one(&mut shell, &config, &context, None, &resolved).unwrap_err();
+                assert!(refused.starts_with("Confirmation refused: "), "{refused}");
+                assert!(refused.contains("model or provider changed"), "{refused}");
+                assert!(refused.contains(changed_role), "{refused}");
+                assert_eq!(format!("{:?}", shell.state()), awaiting);
+                assert!(matches!(
+                    shell.state(),
+                    crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+                ));
+                assert_eq!(count_entries(&workspace.join("confirmations")), 0);
+                let events =
+                    std::fs::read_to_string(workspace.join("events.jsonl")).unwrap_or_default();
+                assert!(
+                    !events.contains("\"event\":\"route_confirmed\""),
+                    "{events}"
+                );
+            }
+        }
+    }
+
+    /// Issue #1455: without a switch, `/detail` is byte-identical to the full
+    /// card it showed before.
+    #[test]
+    fn detail_without_a_pin_switch_is_byte_identical_to_the_full_card() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let context = workspace_context(&workspace);
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let identity = match shell.state() {
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation {
+                identity, ..
+            } => identity.clone(),
+            state => panic!("unexpected state: {state:?}"),
+        };
+
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+        let card = render_gate_one_full_card(&config, &identity, &context).unwrap();
+
+        assert_eq!(detail, card);
+        assert!(!detail.contains("model or provider changed"), "{detail}");
+    }
+
+    /// Issue #1455: a registered secret used as the switched-to model name is
+    /// masked on the `/detail` note path, not only on the card path.
+    #[test]
+    fn detail_pin_note_masks_a_registered_secret_model_name() {
+        use crate::sensitive_data::{SecretCatalog, install_scope};
+
+        const CANARY: &str = "SYNTHETIC_DETAIL_PIN_MODEL_1455";
+        crate::sensitive_data::reset_scopes_for_tests();
+        let _reset = ScopeReset;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let mut config = gate_one_switching_config(&workspace);
+        config.eval_events_path = Some(workspace.join("events.jsonl"));
+        let context = workspace_context(&workspace);
+        let (shell, _card) = gate_one_shell(&workspace, &config);
+        let mut catalog = SecretCatalog::new();
+        catalog
+            .register_credential("SYNTHETIC_API_KEY", CANARY)
+            .unwrap();
+        install_scope(
+            catalog,
+            Some(&workspace),
+            config.eval_events_path.as_deref(),
+        );
+
+        run_model_switch_command(&mut config, "/model", &[CANARY]).unwrap();
+        let detail = render_gate_one_detail(&config, shell.state(), &context).unwrap();
+
+        assert!(!detail.contains(CANARY), "{detail}");
+        assert!(detail.contains("<redacted>"), "{detail}");
+        assert!(detail.contains("executor model"), "{detail}");
+        assert!(
+            detail.contains("approval of this card will be refused"),
+            "{detail}"
+        );
+        assert!(matches!(
+            shell.state(),
+            crate::tui::boundary_shell::BoundaryState::AwaitingConfirmation { .. }
+        ));
     }
 
     #[test]
