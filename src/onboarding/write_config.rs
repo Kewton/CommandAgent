@@ -26,6 +26,15 @@ pub(crate) enum PresetProvider {
 }
 
 impl PresetProvider {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Ollama,
+        Self::LmStudio,
+        Self::OpenAiCompatible,
+        Self::OpenAi,
+        Self::Gemini,
+        Self::Anthropic,
+    ];
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Ollama => "ollama",

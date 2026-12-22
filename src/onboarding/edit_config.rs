@@ -10,18 +10,21 @@ use anyhow::bail;
 use crate::sensitive_data::MAX_DOTENV_BYTES;
 
 use super::detect;
+use super::write_config::PresetProvider;
 
 const PRESET_KEY_MODEL: &str = "model";
 const PRESET_KEY_PROVIDER: &str = "provider";
 
-fn allowed_provider_values() -> [&'static str; 5] {
-    [
-        super::write_config::PresetProvider::Ollama.as_str(),
-        super::write_config::PresetProvider::LmStudio.as_str(),
-        super::write_config::PresetProvider::OpenAiCompatible.as_str(),
-        super::write_config::PresetProvider::OpenAi.as_str(),
-        super::write_config::PresetProvider::Gemini.as_str(),
-    ]
+fn allowed_provider_values() -> [&'static str; PresetProvider::ALL.len()] {
+    PresetProvider::ALL.map(PresetProvider::as_str)
+}
+
+fn provider_choices() -> String {
+    let values = allowed_provider_values();
+    let (last, rest) = values
+        .split_last()
+        .expect("PresetProvider::ALL is not empty");
+    format!("{}, or {last}", rest.join(", "))
 }
 
 fn validate_setting(path: &Path, key: &str, value: &str) -> anyhow::Result<()> {
@@ -37,8 +40,9 @@ fn validate_setting(path: &Path, key: &str, value: &str) -> anyhow::Result<()> {
         PRESET_KEY_PROVIDER => {
             if !allowed_provider_values().contains(&value) {
                 bail!(
-                    "{}: `provider` must be one of ollama, lm-studio, openai-compatible, openai, or gemini",
-                    path.display()
+                    "{}: `provider` must be one of {}",
+                    path.display(),
+                    provider_choices()
                 );
             }
         }
@@ -437,5 +441,53 @@ mod tests {
             "x".repeat(MAX_DOTENV_BYTES)
         );
         assert!(edit(&large, "model", "new").is_err());
+    }
+
+    #[test]
+    fn allow_list_covers_every_preset_provider_variant() {
+        use super::super::write_config::PresetProvider;
+
+        let allowed = allowed_provider_values();
+        let mut seen = [false; 6];
+        for provider in PresetProvider::ALL {
+            let index = match provider {
+                PresetProvider::Ollama => 0,
+                PresetProvider::LmStudio => 1,
+                PresetProvider::OpenAiCompatible => 2,
+                PresetProvider::OpenAi => 3,
+                PresetProvider::Gemini => 4,
+                PresetProvider::Anthropic => 5,
+            };
+            assert_eq!(allowed[index], provider.as_str());
+            seen[index] = true;
+            let updated = edit(
+                "[preset.work]\nprovider = \"ollama\"\n",
+                "provider",
+                provider.as_str(),
+            )
+            .unwrap();
+            assert_eq!(
+                updated,
+                format!("[preset.work]\nprovider = \"{}\"\n", provider.as_str())
+            );
+        }
+        assert!(seen.iter().all(|seen| *seen), "{seen:?}");
+    }
+
+    #[test]
+    fn rejects_an_unknown_provider_with_all_six_choices_in_the_message() {
+        let error = edit(
+            "[preset.work]\nprovider = \"ollama\"\n",
+            "provider",
+            "unknown",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(
+                "`provider` must be one of ollama, lm-studio, openai-compatible, openai, gemini, or anthropic"
+            ),
+            "{error}"
+        );
     }
 }
