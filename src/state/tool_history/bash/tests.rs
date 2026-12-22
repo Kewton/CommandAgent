@@ -3110,3 +3110,135 @@ fn issue1483_history_cut_uses_active_marker_for_avoidance() {
     assert_eq!(head.len(), 1_010, "{head}");
     assert!(!head.contains('['), "{head}");
 }
+
+#[test]
+fn issue1483_fix1_cut_tail_never_starts_with_an_empty_line() {
+    let text = format!(
+        "{}\n{}\n{}",
+        "A".repeat(700),
+        "B".repeat(5_000),
+        "C".repeat(999)
+    );
+    let tail = super::cut_tail(&text, 1_000);
+    assert!(!tail.starts_with('\n'), "{tail:?}");
+    assert_eq!(tail, "C".repeat(999));
+
+    let text = format!("{}{}\n{}", "L".repeat(1_995), "<redacted>", "C".repeat(995));
+    let tail = super::cut_tail(&text, 1_000);
+    assert!(!tail.starts_with('\n'), "{tail:?}");
+    assert_eq!(tail, "C".repeat(995));
+
+    let text = format!(
+        "{}{}\r\n{}",
+        "L".repeat(1_995),
+        "<redacted>",
+        "C".repeat(995)
+    );
+    let tail = super::cut_tail(&text, 1_000);
+    assert!(!tail.starts_with('\r'), "{tail:?}");
+    assert!(!tail.starts_with('\n'), "{tail:?}");
+    assert_eq!(tail, "C".repeat(995));
+}
+
+#[test]
+fn issue1483_fix1_degraded_partial_cut_head_avoids_crlf_split() {
+    let text = format!(
+        "{}\r\n{}{}\n{}",
+        "A".repeat(700),
+        "<redacted>",
+        "B".repeat(2_000),
+        "C".repeat(10)
+    );
+    let head = super::cut_head(&text, 706);
+    assert!(!head.ends_with('\r'), "{head:?}");
+    assert_eq!(head, "A".repeat(700));
+}
+
+#[test]
+fn issue1483_fix1_zero_head_lines_guidance_omits_original_lines_note() {
+    let tools_guidance = crate::tools::output_spill::truncated_file_guidance_for_stream(
+        std::path::Path::new(STRUCT_STDOUT),
+        Some(9_000_000),
+        Some(0),
+        0,
+    );
+    assert!(
+        !tools_guidance.contains("original lines 1-"),
+        "{tools_guidance}"
+    );
+    assert!(
+        tools_guidance.contains("the gap is marked in the file"),
+        "{tools_guidance}"
+    );
+
+    let head = numbered("head", 1, 150);
+    let tail = numbered("tail", 251, 400);
+    let marker = "[commandagent: bash output truncated: omitted lines 2-2 (1 lines, 1 bytes) of 12; kept first 2 and last 1 bytes]";
+    let (stream, head_range, marker_range, tail_range) = line_stream(&head, marker, &tail);
+    for byte_basis in [false, true] {
+        let spec = StreamSpec {
+            stream: StreamKind::Stdout,
+            head_range: head_range.clone(),
+            marker_range: marker_range.clone(),
+            tail_range: tail_range.clone(),
+            original_bytes: 12_000,
+            original_lines: 400,
+            byte_basis,
+            save: saved_file(STRUCT_STDOUT, true, 12_000, 400, 0),
+            tail_starts_line: true,
+        };
+        let (formatted, delivery) = deliver(&stream, "", Some(spec), None);
+        let stored = history_with_delivery(&formatted, 0, &delivery);
+        let guidance = stored
+            .lines()
+            .find(|line| line.starts_with("[commandagent: truncated stdout saved to "))
+            .unwrap_or_else(|| panic!("no guidance in {stored}"));
+        assert!(
+            !guidance.contains("original lines 1-"),
+            "{byte_basis}: {guidance}"
+        );
+    }
+}
+
+#[test]
+fn issue1483_fix1_history_keeps_part_of_long_line_from_saved_stream_spec() {
+    let original = format!(
+        "{}\n{}\n{}",
+        "A".repeat(700),
+        "B".repeat(60_000),
+        "C".repeat(1_500)
+    );
+    let parts =
+        crate::util::head_tail_excerpt_parts(&original, 24_000, 8_000, "bash output truncated");
+    assert!(!parts.byte_basis);
+    let display = parts.text.clone();
+    let marker = parts.marker.clone().expect("marker range");
+    let tail_range = display.len() - parts.tail_len..display.len();
+    let original_tail_start = original.len() - parts.tail_len;
+    let tail_starts_line = original_tail_start == 0
+        || original.as_bytes().get(original_tail_start - 1) == Some(&b'\n');
+    let spec = StreamSpec {
+        stream: StreamKind::Stdout,
+        head_range: 0..parts.head_len,
+        marker_range: marker,
+        tail_range,
+        original_bytes: original.len(),
+        original_lines: original.lines().count(),
+        byte_basis: parts.byte_basis,
+        save: saved_file(
+            STRUCT_STDOUT,
+            false,
+            original.len(),
+            original.lines().count(),
+            0,
+        ),
+        tail_starts_line,
+    };
+    let (formatted, delivery) = deliver(&display, "", Some(spec), None);
+    let stored = history_with_delivery(&formatted, 0, &delivery);
+    assert_bounded(&stored);
+    assert!(
+        stored.contains(&"B".repeat(100)),
+        "history must keep part of the long line: {stored}"
+    );
+}

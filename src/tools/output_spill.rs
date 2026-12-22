@@ -158,8 +158,13 @@ pub fn truncated_file_guidance_for_stream(
     } else {
         let bytes = original_bytes.unwrap_or(0);
         let lines = head_lines.unwrap_or(0);
+        let note = if lines > 0 {
+            format!("; original lines 1-{lines} keep their numbers, the gap is marked in the file")
+        } else {
+            "; the gap is marked in the file".to_string()
+        };
         format!(
-            "truncated output (first 2 MiB and last 2 MiB of {bytes} bytes) saved to {quoted}; original lines 1-{lines} keep their numbers, the gap is marked in the file; use grep -n PATTERN {quoted}"
+            "truncated output (first 2 MiB and last 2 MiB of {bytes} bytes) saved to {quoted}{note}; use grep -n PATTERN {quoted}"
         )
     }
 }
@@ -2390,6 +2395,31 @@ mod tests {
                 .count()
                 + 1,
             marker_line
+        );
+    }
+
+    #[test]
+    fn issue1483_fix1_truncated_file_guidance_omits_zero_head_lines_note() {
+        let temp = unit_root();
+        let store = SpillStore::with_root(
+            &temp.path().join("root"),
+            "sid-1483-zero",
+            false,
+            SystemTime::now(),
+            None,
+        );
+        let content = "x".repeat(FILE_LIMIT_BYTES + 100_000);
+        let SpillSave::Saved(saved) = store.save_bash(StreamKind::Stdout, &content) else {
+            panic!("expected saved spill");
+        };
+        assert!(saved.file_truncated);
+        assert_eq!(saved.saved_head_lines, 0);
+        let guidance =
+            truncated_file_guidance(&saved.path, saved.original_bytes, saved.saved_head_lines);
+        assert!(!guidance.contains("original lines 1-"), "{guidance}");
+        assert!(
+            guidance.contains("the gap is marked in the file"),
+            "{guidance}"
         );
     }
 }

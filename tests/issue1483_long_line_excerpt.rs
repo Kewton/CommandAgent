@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use commandagent::minimal_loop::kev_client::{KevConfig, KevGate};
@@ -30,6 +31,30 @@ fn workspace_in(temp: &tempfile::TempDir) -> std::path::PathBuf {
 fn marker_text(parts: &HeadTailExcerpt) -> &str {
     let range = parts.marker.clone().expect("marker range");
     &parts.text[range]
+}
+
+fn unquote_path(token: &str) -> PathBuf {
+    if token.len() >= 2 && token.starts_with('\'') && token.ends_with('\'') {
+        PathBuf::from(token[1..token.len() - 1].replace("'\\''", "'"))
+    } else {
+        PathBuf::from(token)
+    }
+}
+
+fn saved_path_and_sed_range(guidance: &str) -> (PathBuf, usize, usize) {
+    let after = guidance
+        .split_once("saved to ")
+        .expect("saved-to guidance")
+        .1;
+    let token = after.split_once(';').expect("path terminator").0.trim();
+    let sed = guidance.split_once("sed -n '").expect("sed guidance").1;
+    let range = sed.split_once("p'").expect("sed range end").0;
+    let (first, last) = range.split_once(',').expect("sed range separator");
+    (
+        unquote_path(token),
+        first.parse().expect("sed first"),
+        last.parse().expect("sed last"),
+    )
 }
 
 #[test]
@@ -280,6 +305,23 @@ fn issue1483_bash_kev_off_keeps_part_of_the_long_line_and_names_the_saved_file()
         message.contains(&"x".repeat(100)),
         "the long line must be kept partly in history: {message}"
     );
+    let guidance = message
+        .lines()
+        .find(|line| line.starts_with("[commandagent: full stdout saved to "))
+        .unwrap_or_else(|| panic!("no saved-file guidance in {message}"));
+    let (path, first, last) = saved_path_and_sed_range(guidance);
+    assert!(path.is_file(), "{}", path.display());
+    let saved = fs::read_to_string(&path).expect("read saved file");
+    assert_eq!(saved.len(), 60_010);
+    let saved_lines: Vec<&str> = saved.lines().collect();
+    assert_eq!(saved_lines.len(), 3);
+    assert_eq!(saved_lines[1].len(), 60_000);
+    assert!(saved_lines[1].bytes().all(|byte| byte == b'x'));
+    assert!(
+        first <= 2 && 2 <= last,
+        "sed range {first},{last} must point at the long line 2"
+    );
+    assert_eq!((first, last), (2, 2));
 }
 
 #[test]
@@ -327,4 +369,34 @@ fn issue1483_kev_fail_open_cap_keeps_part_of_the_long_line_without_a_pointer() {
     assert!(capped.contains(&"x".repeat(5_000)), "{capped}");
     assert!(capped.ends_with("stderr:\n"), "{capped}");
     assert!(!capped.contains("saved to "), "{capped}");
+}
+
+#[test]
+fn issue1483_fix1_crlf_tail_boundary_keeps_no_empty_line() {
+    let value = format!(
+        "start\r\n{}{}\r\n{}",
+        "x".repeat(50_000),
+        "<redacted>",
+        "e".repeat(15_995)
+    );
+    let parts = head_tail_excerpt_parts(&value, 24_000, 8_000, HEADING);
+    let marker = marker_text(&parts).to_string();
+    assert!(!marker.contains("last 1 bytes"), "{marker}");
+    let range = parts.marker.clone().expect("marker range");
+    let tail_text = &parts.text[range.end + 1..];
+    assert!(tail_text.starts_with('e'), "{tail_text:?}");
+    assert!(!tail_text.starts_with('\r'), "{tail_text:?}");
+    assert!(!tail_text.starts_with('\n'), "{tail_text:?}");
+    assert_eq!(parts.tail_len, 15_995);
+    assert!(!parts.text.contains("\n\r\n"), "empty CRLF line in excerpt");
+
+    let value = format!("start\r\n{}\r\n{}", "x".repeat(50_000), "e".repeat(15_998));
+    let parts = head_tail_excerpt_parts(&value, 24_000, 8_000, HEADING);
+    let marker = marker_text(&parts).to_string();
+    assert!(!marker.contains("last 1 bytes"), "{marker}");
+    let range = parts.marker.clone().expect("marker range");
+    let tail_text = &parts.text[range.end + 1..];
+    assert!(tail_text.starts_with('e'), "{tail_text:?}");
+    assert_eq!(parts.tail_len, 15_998);
+    assert!(!parts.text.contains("\n\r\n"), "empty CRLF line in excerpt");
 }

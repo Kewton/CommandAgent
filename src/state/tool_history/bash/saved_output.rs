@@ -93,7 +93,7 @@ fn line_saved(input: &LineGuidance<'_>, saved: &crate::tools::output_spill::Save
                 }
                 None => format!("grep -n PATTERN {quoted}"),
             };
-            let note = if saved.file_truncated {
+            let note = if saved.file_truncated && head_lines > 0 {
                 format!("; original lines 1-{head_lines} keep their numbers")
             } else {
                 String::new()
@@ -110,7 +110,7 @@ fn line_saved(input: &LineGuidance<'_>, saved: &crate::tools::output_spill::Save
             } else {
                 format!("sed -n '1,200p' {quoted} or grep -n PATTERN {quoted}")
             };
-            let note = if saved.file_truncated {
+            let note = if saved.file_truncated && head_lines > 0 {
                 format!("; original lines 1-{head_lines} keep their numbers")
             } else {
                 String::new()
@@ -190,7 +190,7 @@ fn byte_saved(input: &ByteGuidance<'_>, saved: &crate::tools::output_spill::Save
     } else {
         let quoted = quoted_path(&saved.path.to_string_lossy());
         if mapping_valid {
-            let note = if saved.file_truncated {
+            let note = if saved.file_truncated && head_lines > 0 {
                 format!("; original lines 1-{head_lines} keep their numbers")
             } else {
                 String::new()
@@ -199,7 +199,7 @@ fn byte_saved(input: &ByteGuidance<'_>, saved: &crate::tools::output_spill::Save
                 "[commandagent: {label} {stream_name} saved to {quoted}; bytes {start_byte}-{end_byte} of {total_bytes} are omitted above; read them with tail -c +{command_start} {quoted} | head -c {command_len} or grep -n -o PATTERN {quoted}{note}; {RESULT_KEPT_PHRASE} {BASH_HISTORY_MAX_BYTES} bytes]"
             )
         } else {
-            let note = if saved.file_truncated {
+            let note = if saved.file_truncated && head_lines > 0 {
                 format!("; original lines 1-{head_lines} keep their numbers")
             } else {
                 String::new()

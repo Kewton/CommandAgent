@@ -1399,7 +1399,7 @@ fn cut_head(text: &str, budget: usize) -> &str {
     let marker = active_marker();
     let mut chosen = avoid_head_cut(text, &marker, candidate);
     if partial_candidate && chosen <= old_candidate + 1 {
-        chosen = old_candidate;
+        chosen = avoid_head_cut(text, &marker, old_candidate);
     } else if chosen == 0 && candidate > 0 {
         chosen = candidate;
     }
@@ -1443,24 +1443,31 @@ fn cut_tail(text: &str, budget: usize) -> &str {
     };
     let mut candidate = old_start;
     let mut partial_candidate = false;
+    let mut line_body_end = old_start;
     if let Some(newline) = newline
         && newline < tail.len() / 2
         && old_start > start
     {
         let abs_newline = start + newline;
+        let body_end = if abs_newline > 0 && text.as_bytes()[abs_newline - 1] == b'\r' {
+            abs_newline - 1
+        } else {
+            abs_newline
+        };
         let line_start = text[..abs_newline]
             .rfind('\n')
             .map(|index| index + 1)
             .unwrap_or(0);
         let line_len = abs_newline - line_start;
-        if line_len > budget {
+        if line_len > budget && start < body_end {
             candidate = start;
             partial_candidate = true;
+            line_body_end = body_end;
         }
     }
     let marker = active_marker();
     let mut chosen = avoid_tail_cut(text, &marker, candidate);
-    if partial_candidate && chosen >= old_start {
+    if partial_candidate && chosen >= line_body_end {
         chosen = old_start;
     } else if chosen >= text.len() && candidate < text.len() {
         chosen = candidate;

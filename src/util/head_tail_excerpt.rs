@@ -197,12 +197,17 @@ fn line_split_with_partial(
         .rfind('\n')
         .map(|index| index + 1)
         .unwrap_or(0);
+    let line_body_end = if line_end > line_start && value.as_bytes()[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
     let tail_line_len = line_end - line_start;
     let mut tail_start = tail_base;
     let mut tail_partial = false;
-    if tail_line_len > tail_budget && boundary < line_end {
+    if tail_line_len > tail_budget && boundary < line_body_end {
         let adjusted = avoid_tail_marker_crlf(value, marker, boundary);
-        if adjusted < line_end {
+        if adjusted < line_body_end {
             tail_start = adjusted;
             tail_partial = true;
         }
