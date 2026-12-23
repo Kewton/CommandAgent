@@ -388,13 +388,7 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
         return Ok(plan);
     }
     let mut prompt = build_step_plan_user_prompt(goal, config);
-    if let Some(guidance) = resolve_profile_runtime(&config.profile).guidance(goal) {
-        prompt.push_str("\n\nProfile contract:\n");
-        prompt.push_str(&guidance);
-        prompt.push_str(
-            "\nInclude expected_paths on the final step so deterministic verification can catch missing artifacts.",
-        );
-    }
+    append_profile_contract(&mut prompt, goal, config);
     let mut last_error = None;
     let mut last_lint_report = None;
     let mut last_valid_plan: Option<StepPlan> = None;
@@ -470,15 +464,15 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     &verify_before_repair,
                     &verify_after_repair,
                 );
-                admission.strengthen(config, &mut plan);
-                let python_cli_canonicalized =
-                    crate::planner::python_cli_plan_synthesis::canonicalize_implementation_plan(
+                let python_cli_shaping =
+                    crate::planner::python_cli_plan_synthesis::shape_implementation_plan(
                         &mut plan,
                         &config.workspace_root,
                         &config.profile,
                         config.resolved_run_intent() == IntentId::Create,
                         config.eval_events_path.as_deref(),
                     );
+                admission.strengthen(config, &mut plan);
                 repair_generated_step_plan_contract(&mut plan);
                 let runtime = resolve_profile_runtime(&config.profile);
                 let step_checks_converted = runtime.canonicalize_create_plan(
@@ -523,7 +517,7 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     || !sanitizer_report.is_empty()
                     || step_checks_converted > 0
                     || preset_converted > 0
-                    || python_cli_canonicalized > 0
+                    || python_cli_shaping.changes > 0
                     || recovery_contract_bound;
                 emit_planner_plan_sanitized(
                     config,
@@ -544,6 +538,9 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     &config.profile,
                     config.resolved_run_intent() == IntentId::Create,
                 );
+                for loss in &python_cli_shaping.losses {
+                    lint_report.push_shaping_owner_loss(&loss.step_id, &loss.path, &loss.reason);
+                }
                 if lint_report.is_pass() {
                     let quality_context = plan_quality_context(config, goal);
                     let quality_report = step_plan_quality_report(&plan, &quality_context);
@@ -605,8 +602,13 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     for err in &lint_report.errors {
                         lint_categories_seen.insert(err.category.clone());
                     }
-                    prompt =
-                        build_lint_retry_prompt(goal, &lint_report, attempt, &lint_categories_seen);
+                    prompt = build_lint_retry_prompt_for_config(
+                        goal,
+                        &lint_report,
+                        attempt,
+                        &lint_categories_seen,
+                        config,
+                    );
                     admission.append_retry_context(&mut prompt)?;
                     session_mode = PlannerSessionMode::Standard;
                     continue;
@@ -618,8 +620,13 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                 for err in &lint_report.errors {
                     lint_categories_seen.insert(err.category.clone());
                 }
-                prompt =
-                    build_lint_retry_prompt(goal, &lint_report, attempt, &lint_categories_seen);
+                prompt = build_lint_retry_prompt_for_config(
+                    goal,
+                    &lint_report,
+                    attempt,
+                    &lint_categories_seen,
+                    config,
+                );
                 admission.append_retry_context(&mut prompt)?;
                 session_mode = PlannerSessionMode::Standard;
             }
@@ -2310,6 +2317,28 @@ Minimal phase context:\n{minimal_context}"
     )
 }
 
+pub(super) fn build_lint_retry_prompt_for_config(
+    goal: &str,
+    report: &PlanLintReport,
+    attempt: usize,
+    categories_seen: &BTreeSet<String>,
+    config: &Config,
+) -> String {
+    let mut prompt = build_lint_retry_prompt(goal, report, attempt, categories_seen);
+    append_profile_contract(&mut prompt, goal, config);
+    prompt
+}
+
+pub(super) fn append_profile_contract(prompt: &mut String, goal: &str, config: &Config) {
+    if let Some(guidance) = resolve_profile_runtime(&config.profile).guidance(goal) {
+        prompt.push_str("\n\nProfile contract:\n");
+        prompt.push_str(&guidance);
+        prompt.push_str(
+            "\nInclude expected_paths on the final step so deterministic verification can catch missing artifacts.",
+        );
+    }
+}
+
 pub(super) fn build_lint_retry_prompt(
     goal: &str,
     report: &PlanLintReport,
@@ -2414,6 +2443,9 @@ pub(super) fn lint_retry_hard_constraints(
     }
     if categories.contains("path_ownership") {
         out.push("- Do not duplicate expected_paths across steps; move shared validation into verify commands instead.");
+    }
+    if categories.contains(crate::planner::lint::SHAPING_OWNER_LOSS_CATEGORY) {
+        out.push("- Keep every required output, change and needed check from a removed non-implement step on an implement step; do not drop them when returning implement steps only.");
     }
     if categories.contains("dependency_order") {
         out.push("- Put package manifest and dependency setup before npm/pnpm/yarn build or test verification.");

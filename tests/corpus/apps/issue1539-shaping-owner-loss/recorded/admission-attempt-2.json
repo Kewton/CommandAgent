@@ -1,0 +1,66 @@
+{
+  "bounded_repair_proof": null,
+  "classification": "proposal_repairable",
+  "event": "recovery_verifier_plan_admission",
+  "host_augmented_proposal": {
+    "goal": "Original ultra goal: --pattern で行を絞り込む CLI コマンドを作ってください\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-implementation\nPhase task: Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: --pattern で行を絞り込む CLI コマンドを作ってください. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error.",
+    "steps": [
+      {
+        "expected_paths": [
+          "src/app/main.py",
+          "README.md"
+        ],
+        "expected_result": "pass",
+        "id": "implement-pattern-filter",
+        "instruction": "Implement the CLI in src/app/main.py so --pattern filters lines from stdin and prints matching lines.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "pyproject.toml"
+        ],
+        "expected_result": "pass",
+        "id": "setup-pyproject",
+        "instruction": "Create pyproject.toml for the CLI package identity.\n\nProfile contract:\nThis step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
+        "kind": "setup",
+        "verify": []
+      }
+    ]
+  },
+  "model_proposal": {
+    "goal": "Original ultra goal: --pattern で行を絞り込む CLI コマンドを作ってください\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-implementation\nPhase task: Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: --pattern で行を絞り込む CLI コマンドを作ってください. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error.",
+    "steps": [
+      {
+        "expected_paths": [
+          "src/app/main.py",
+          "README.md"
+        ],
+        "expected_result": "pass",
+        "id": "implement-pattern-filter",
+        "instruction": "Implement the CLI in src/app/main.py so --pattern filters lines from stdin and prints matching lines.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "pyproject.toml"
+        ],
+        "expected_result": "pass",
+        "id": "setup-pyproject",
+        "instruction": "Create pyproject.toml for the CLI package identity.",
+        "kind": "setup",
+        "verify": []
+      }
+    ]
+  },
+  "planner_attempt": 2,
+  "reason": "Recovery verifier binding ProposalRepairable: profile instruction provenance lost host guidance owner setup-pyproject before sanitization",
+  "recovery_budget_changed": false,
+  "remaining_planner_attempts": 1,
+  "retry_allowed": true,
+  "schema_version": "1",
+  "stage": "preclosure_formation",
+  "status": "retry",
+  "terminal_reason": null
+}

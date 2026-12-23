@@ -1,0 +1,48 @@
+{
+  "bounded_repair_proof": null,
+  "classification": "proposal_repairable",
+  "event": "recovery_verifier_plan_admission",
+  "host_augmented_proposal": {
+    "goal": "Original ultra goal: --pattern で行を絞り込む CLI コマンドを作ってください\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-implementation\nPhase task: Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: --pattern で行を絞り込む CLI コマンドを作ってください. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error.",
+    "steps": [
+      {
+        "expected_paths": [
+          "pyproject.toml",
+          "src/app/main.py",
+          "README.md"
+        ],
+        "expected_result": "pass",
+        "id": "implement-pattern-filter",
+        "instruction": "Implement the CLI in src/app/main.py so --pattern filters lines from stdin and prints matching lines. Keep pyproject.toml as the project metadata file.\n\nProfile contract:\nThis step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
+        "kind": "implement",
+        "verify": []
+      }
+    ]
+  },
+  "model_proposal": {
+    "goal": "Original ultra goal: --pattern で行を絞り込む CLI コマンドを作ってください\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-implementation\nPhase task: Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: --pattern で行を絞り込む CLI コマンドを作ってください. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error.",
+    "steps": [
+      {
+        "expected_paths": [
+          "pyproject.toml",
+          "src/app/main.py",
+          "README.md"
+        ],
+        "expected_result": "pass",
+        "id": "implement-pattern-filter",
+        "instruction": "Implement the CLI in src/app/main.py so --pattern filters lines from stdin and prints matching lines. Keep pyproject.toml as the project metadata file.",
+        "kind": "implement",
+        "verify": []
+      }
+    ]
+  },
+  "planner_attempt": 3,
+  "reason": "Recovery verifier binding ProposalRepairable: formation dropped original required output owner pyproject.toml",
+  "recovery_budget_changed": false,
+  "remaining_planner_attempts": 0,
+  "retry_allowed": false,
+  "schema_version": "1",
+  "stage": "preclosure_formation",
+  "status": "exhausted",
+  "terminal_reason": null
+}

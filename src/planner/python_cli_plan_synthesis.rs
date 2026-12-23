@@ -1,10 +1,11 @@
 use std::path::Path;
 
-use serde_json::json;
-
 use crate::planner::profile::{ProfileDeterministicStepPlan, ProfileQualityExpectations};
 use crate::planner::profiles::python_cli::{self, manifest};
-use crate::planner::step_plan::{PlanStep, StepKind, StepPlan};
+use crate::planner::step_plan::{PlanStep, StepPlan};
+
+mod shaping_owners;
+pub(crate) use shaping_owners::shape_implementation_plan;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhaseRole {
@@ -61,6 +62,7 @@ pub(crate) fn implementation_only_guidance(goal: &str) -> Option<&'static str> {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn canonicalize_implementation_plan(
     plan: &mut StepPlan,
     root: &Path,
@@ -68,61 +70,7 @@ pub(crate) fn canonicalize_implementation_plan(
     create_intent: bool,
     eval_events_path: Option<&Path>,
 ) -> usize {
-    if !create_intent
-        || crate::planner::profile::canonical_profile_name(profile)
-            != crate::planner::profile_descriptor::PYTHON_CLI_PROFILE_ID
-        || phase_role(&plan.goal) != Some(PhaseRole::Implementation)
-    {
-        return 0;
-    }
-
-    let original_step_count = plan.steps.len();
-    plan.steps
-        .retain(|step| step.step_kind() == StepKind::Implement);
-    let removed_step_count = original_step_count.saturating_sub(plan.steps.len());
-    let setup_paths = project_setup_paths(root, &plan.goal);
-    let mut cleared_verify_count = 0usize;
-    let mut removed_setup_path_count = 0usize;
-    for step in &mut plan.steps {
-        if !step.verify.is_empty() {
-            step.verify.clear();
-            cleared_verify_count += 1;
-        }
-        let before = step.expected_paths.len();
-        step.expected_paths
-            .retain(|path| !setup_paths.contains(path));
-        removed_setup_path_count += before.saturating_sub(step.expected_paths.len());
-    }
-
-    let required_paths = implementation_paths(root, &plan.goal);
-    let injected_paths = required_paths
-        .into_iter()
-        .filter(|path| {
-            !plan
-                .steps
-                .iter()
-                .any(|step| step.expected_paths.contains(path))
-        })
-        .collect::<Vec<_>>();
-    if let Some(target) = plan.steps.last_mut() {
-        target.expected_paths.extend(injected_paths.iter().cloned());
-    }
-
-    let changes =
-        removed_step_count + cleared_verify_count + removed_setup_path_count + injected_paths.len();
-    if changes > 0 {
-        crate::eval_events::emit(
-            eval_events_path,
-            json!({
-                "event": "python_cli_implementation_plan_canonicalized",
-                "removed_non_implement_steps": removed_step_count,
-                "cleared_model_verify_steps": cleared_verify_count,
-                "removed_setup_paths": removed_setup_path_count,
-                "injected_implementation_paths": injected_paths,
-            }),
-        );
-    }
-    changes
+    shape_implementation_plan(plan, root, profile, create_intent, eval_events_path).changes
 }
 
 pub(crate) const ENTRYPOINT_PLACEMENT_LINT_CATEGORY: &str = "python_cli_entrypoint_placement";
@@ -271,7 +219,9 @@ fn profile_verify_commands() -> Vec<String> {
 }
 
 fn phase_role(phase_prompt: &str) -> Option<PhaseRole> {
-    let id = python_cli::program_location::phase_id(phase_prompt)?;
+    let id = python_cli::program_location::phase_id(phase_prompt)
+        .map(str::to_string)
+        .or_else(|| phase_field(phase_prompt, "Phase id:"))?;
     let phases = &manifest::get().plan.phases;
     if phases.first().is_some_and(|phase| phase.id == id) {
         Some(PhaseRole::Setup)
@@ -282,6 +232,14 @@ fn phase_role(phase_prompt: &str) -> Option<PhaseRole> {
     } else {
         None
     }
+}
+
+fn phase_field(phase_prompt: &str, prefix: &str) -> Option<String> {
+    phase_prompt.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix(prefix)
+            .map(|value| value.trim().to_string())
+    })
 }
 
 #[cfg(test)]

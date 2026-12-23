@@ -1,0 +1,28 @@
+case_id = "issue1539-shaping-owner-loss"
+source = "Issue #1539 recorded python-cli cli-implementation planner attempts 2 and 3: host guidance was assigned to setup-pyproject and shaping then removed that owner; replay is driven by tests/issue1539_shaping_owner_loss.rs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+recorded/admission-attempt-2.json = [
+  "\"planner_attempt\": 2",
+  "\"id\": \"setup-pyproject\"",
+  "\"pyproject.toml\"",
+  "profile instruction provenance lost host guidance owner setup-pyproject before sanitization"
+]
+recorded/admission-attempt-3.json = [
+  "\"planner_attempt\": 3",
+  "\"id\": \"implement-pattern-filter\"",
+  "\"pyproject.toml\"",
+  "formation dropped original required output owner pyproject.toml"
+]
