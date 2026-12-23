@@ -260,8 +260,10 @@ setTimeout(() => {
     });
   };
   await errorPage.route(`**/api/sessions/${pollingMissingId}`, pollingMissingRoute);
-  await reconnectInput.fill(pollingMissingId);
-  await reconnectButton.click();
+  await errorPage.goto(
+    new URL(`/try/status/?session=${pollingMissingId}`, server.origin).href,
+    { waitUntil: "domcontentloaded" },
+  );
   const monitor = errorPage.locator("[data-testid='monitor-state']");
   await monitor.waitFor();
   await waitForMonitorLoss(errorPage);
@@ -275,10 +277,6 @@ setTimeout(() => {
   await errorPage.close();
 
   const invalidPage = await browser.newPage();
-  await invalidPage.goto(new URL("/try/", server.origin).href, { waitUntil: "networkidle" });
-  await invalidPage.locator("[data-testid='trial-token']").fill(trialToken);
-  const invalidReconnectInput = invalidPage.locator("[data-testid='reconnect-session']");
-  const invalidReconnectButton = invalidPage.locator("[data-testid='reconnect-session-button']");
   const invalidSessionId = "00000000-0000-4000-8000-000000000170";
   let invalidEventRequests = 0;
   const invalidEventRoute = async (route) => {
@@ -293,8 +291,11 @@ setTimeout(() => {
     });
   };
   await invalidPage.route(`**/api/sessions/${invalidSessionId}`, invalidEventRoute);
-  await invalidReconnectInput.fill(invalidSessionId);
-  await invalidReconnectButton.click();
+  await invalidPage.goto(
+    new URL(`/try/status/?session=${invalidSessionId}`, server.origin).href,
+    { waitUntil: "domcontentloaded" },
+  );
+  await invalidPage.locator("[data-testid='trial-token']").fill(trialToken);
   const invalidMonitor = invalidPage.locator("[data-testid='monitor-state']");
   await invalidMonitor.waitFor();
   await waitForMonitorLoss(invalidPage);

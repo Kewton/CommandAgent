@@ -79,14 +79,13 @@ async function runCase(smokeCase) {
 
   try {
     const prefix = displayBasePath(smokeCase.serverBasePath);
-    const trialUrl = new URL(`${prefix}try/`, server.origin).href;
+    const trialUrl = new URL(`${prefix}try/history/`, server.origin).href;
     const sessionsPath = `${prefix}api/sessions`;
     const storageKey = trialTokenStorageKey(smokeCase.serverBasePath);
     await page.goto(trialUrl, { waitUntil: "networkidle" });
-    await page
-      .locator("[data-testid='trial-profile'] option[value='python-cli']")
-      .waitFor({ state: "attached" });
+    await page.locator("[data-testid='trial-session-index']").waitFor();
     const tokenInput = page.locator("[data-testid='trial-token']");
+    await tokenInput.waitFor();
     const initialValueEmpty = (await tokenInput.inputValue()) === "";
     const renderedOutput = await page.content();
 
