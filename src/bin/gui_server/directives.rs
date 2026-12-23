@@ -9,7 +9,7 @@ use commandagent::tui::boundary_shell::BoundaryShell;
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use super::delegate::spawn_cli_continuation;
+use super::delegate::{require_confirmed_openai_compatible_endpoint, spawn_cli_continuation};
 use super::session_paths::SessionPaths;
 use super::sessions::{
     SessionError, bad_request, internal, not_found, require_current_terminal,
@@ -95,6 +95,7 @@ pub async fn confirm(
         .restore_directive_proposal(&hash)
         .map_err(bad_request)?
         .clone();
+    require_confirmed_openai_compatible_endpoint(&state, &identity)?;
     state
         .trial_workspace
         .acquire(&id)

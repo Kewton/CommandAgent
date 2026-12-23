@@ -426,6 +426,21 @@ fn confirmed_openai_compatible_endpoint<'a>(
     Ok(Some(endpoint))
 }
 
+pub(super) fn require_confirmed_openai_compatible_endpoint(
+    state: &AppState,
+    identity: &ConfirmationIdentity,
+) -> Result<(), SessionError> {
+    confirmed_openai_compatible_endpoint(state, identity)
+        .map(|_| ())
+        .map_err(|error| {
+            super::error_response::GuiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "trial_confirmation_stale",
+                error.to_string(),
+            )
+        })
+}
+
 fn restore_allowed_environment(command: &mut Command) {
     for name in DELEGATE_PARENT_ENV_ALLOWLIST {
         if let Some(value) = commandagent::startup_credentials::var_os(name) {

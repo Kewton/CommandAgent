@@ -1540,6 +1540,17 @@ fn launch_openai_compatible_fixture_session(server: &Server) -> String {
 }
 
 #[cfg(unix)]
+fn assert_session_not_running_and_lease_idle(server: &Server, id: &str) {
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_ne!(status.json()["status"], "running", "{}", status.body);
+    assert_eq!(status.json()["process_generation"], serde_json::Value::Null);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.status, 200, "{}", lease.body);
+    assert_eq!(lease.json()["status"], "idle");
+}
+
+#[cfg(unix)]
 #[test]
 fn openai_compatible_continuation_refuses_a_changed_base_url() {
     let temp = tempfile::tempdir().unwrap();
@@ -1598,6 +1609,9 @@ fn openai_compatible_continuation_refuses_a_changed_base_url() {
     );
     assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
     assert!(!run_root.join("recovery-started").exists());
+    assert_session_not_running_and_lease_idle(&second, &id);
+    let restart_id = launch_openai_compatible_fixture_session(&second);
+    assert_ne!(restart_id, id);
     second.stop();
 }
 
@@ -1654,6 +1668,9 @@ fn openai_compatible_recovery_run_refuses_a_changed_context_budget() {
     );
     assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
     assert!(!run_root.join("recovery-started").exists());
+    assert_session_not_running_and_lease_idle(&second, &id);
+    let restart_id = launch_openai_compatible_fixture_session(&second);
+    assert_ne!(restart_id, id);
     second.stop();
 }
 
@@ -1771,6 +1788,10 @@ fn openai_compatible_recovery_run_refuses_an_unconfigured_restart() {
     );
     assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
     assert!(!run_root.join("recovery-started").exists());
+    assert_session_not_running_and_lease_idle(&second, &id);
+    let restarted = launch_fixture_session(&second);
+    assert_ne!(restarted["id"].as_str().unwrap(), id);
+    wait_for_idle_lease(&second, gui_wait::IDLE_LEASE_TIMEOUT);
     second.stop();
 }
 

@@ -266,7 +266,9 @@ fn build_catalog_with_configured(
                 .register_credential("configured key variable name", name)
                 .map_err(|_| Withheld)?;
         } else {
-            let _ = catalog.register_credential(name, value);
+            catalog
+                .register_credential(name, value)
+                .map_err(|_| Withheld)?;
         }
     }
     if configured_key_env.is_some() && !configured_seen {
@@ -734,6 +736,11 @@ mod tests {
                 &StoreState::Absent,
                 Some("CUSTOM_KEY"),
             ),
+            Err(Withheld)
+        ));
+        let built_in_short = vec![("OPENAI_API_KEY".to_string(), "short".to_string())];
+        assert!(matches!(
+            build_catalog_with_configured(root.path(), &built_in_short, &StoreState::Absent, None,),
             Err(Withheld)
         ));
         let short_name = vec![(
