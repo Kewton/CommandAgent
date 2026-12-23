@@ -1574,11 +1574,10 @@ fn remove_round_result(root: &Path, round: u32) {
         for item in rounds {
             if item.get("round").and_then(Value::as_u64) == Some(u64::from(round))
                 && item.get("result").is_some()
+                && let Some(object) = item.as_object_mut()
             {
-                if let Some(object) = item.as_object_mut() {
-                    object.remove("result");
-                    changed = true;
-                }
+                object.remove("result");
+                changed = true;
             }
         }
         if changed {
