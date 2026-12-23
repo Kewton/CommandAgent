@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 import { describeError } from "../lib/errors";
 import { elapsedLabel } from "../lib/format";
 import {
+  checkAgainDirective as checkSessionAgain,
   confirmDirective as confirmSessionDirective,
   confirmRecoveryRun as confirmSessionRecoveryRun,
   createDirective as requestDirective,
@@ -15,10 +16,12 @@ import {
   fetchSessionRecoveryDocument,
 } from "../lib/trial-api";
 import type {
+  CheckAgainResponse,
   CreatedSession,
   DirectiveProposal,
   DocumentRecord,
   DocumentSummary,
+  FollowUpPermission,
   PolledSession,
   RecoveryRunProposal,
   TrialWorkspaceLease,
@@ -53,6 +56,10 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
   const notifiedTerminalRef = useRef<string | null>(null);
   const [directiveText, setDirectiveText] = useState("");
   const [directive, setDirective] = useState<DirectiveProposal | null>(null);
+  const [directivePermission, setDirectivePermission] = useState<FollowUpPermission | null>(null);
+  const [directiveTargets, setDirectiveTargets] = useState<string[]>([]);
+  const [checkAgainResult, setCheckAgainResult] = useState<CheckAgainResponse | null>(null);
+  const [checkingAgain, setCheckingAgain] = useState(false);
   const [recoveryRun, setRecoveryRun] = useState<RecoveryRunProposal | null>(null);
   const [recoveryRunAcknowledged, setRecoveryRunAcknowledged] = useState(false);
   const [artifacts, setArtifacts] = useState<DocumentSummary[]>([]);
@@ -107,7 +114,50 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
     setError(null);
     setErrorReconnectSessionId(null);
     try {
-      setDirective(await requestDirective(trialToken, created.id, directiveText));
+      const proposal = await requestDirective(trialToken, created.id, directiveText);
+      setDirective(proposal);
+      setDirectivePermission(null);
+      setDirectiveTargets(proposal.suggested_targets ?? []);
+    } catch (reason) {
+      recordError(reason);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function selectDirectivePermission(permission: FollowUpPermission) {
+    setDirectivePermission(permission);
+    if (
+      permission === "only_these_files" &&
+      directiveTargets.length === 0 &&
+      directive !== null
+    ) {
+      setDirectiveTargets(directive.suggested_targets ?? []);
+    }
+  }
+
+  async function persistDirectiveSelection() {
+    if (created === null || directive === null || directivePermission === null) return;
+    const selection = {
+      permission: directivePermission,
+      targets: directivePermission === "only_these_files" ? directiveTargets : [],
+    };
+    if (selection.permission === "only_these_files" && selection.targets.length === 0) return;
+    setBusy(true);
+    setError(null);
+    setErrorReconnectSessionId(null);
+    try {
+      const proposal = await requestDirective(
+        trialToken,
+        created.id,
+        directiveText,
+        selection,
+      );
+      setDirective(proposal);
+      if (proposal.permission !== undefined && proposal.permission !== null) {
+        setDirectivePermission(proposal.permission);
+      }
+      setDirectiveTargets(proposal.targets ?? selection.targets);
     } catch (reason) {
       recordError(reason);
     } finally {
@@ -116,7 +166,20 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
   }
 
   async function confirmDirective() {
-    if (created === null || directive === null) return;
+    if (created === null || directive === null || directive.directive_hash === null) return;
+    let selection: { permission: FollowUpPermission; targets: string[] } | undefined;
+    if (directive.issued_gate === "gate_3") {
+      const permission = directive.permission ?? directivePermission;
+      if (permission !== "only_these_files" && permission !== "any_file") return;
+      const targets =
+        permission === "only_these_files"
+          ? (directive.targets && directive.targets.length > 0
+            ? directive.targets
+            : directiveTargets)
+          : [];
+      if (permission === "only_these_files" && targets.length === 0) return;
+      selection = { permission, targets };
+    }
     setBusy(true);
     setError(null);
     setErrorReconnectSessionId(null);
@@ -125,15 +188,33 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
         trialToken,
         created.id,
         directive.directive_hash,
+        selection,
       );
       setDirective(null);
+      setDirectivePermission(null);
+      setDirectiveTargets([]);
       setDirectiveText("");
+      setCheckAgainResult(null);
       setWorkspaceLease(null);
       resumeForDirective(continuation.process_generation);
     } catch (reason) {
       recordError(reason);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function runCheckAgain() {
+    if (created === null || checkingAgain) return;
+    setCheckingAgain(true);
+    setError(null);
+    setErrorReconnectSessionId(null);
+    try {
+      setCheckAgainResult(await checkSessionAgain(trialToken, created.id));
+    } catch (reason) {
+      recordError(reason);
+    } finally {
+      setCheckingAgain(false);
     }
   }
 
@@ -165,6 +246,7 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
       );
       setRecoveryRun(null);
       setRecoveryRunAcknowledged(false);
+      setCheckAgainResult(null);
       setWorkspaceLease(null);
       resumeForDirective(confirmed.process_generation);
     } catch (reason) {
@@ -214,20 +296,26 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
     setEvidenceAnnouncement(null);
     setRecoveryRun(null);
     setRecoveryRunAcknowledged(false);
+    setCheckAgainResult(null);
+    setCheckingAgain(false);
   }
 
   function resetForNewRun() {
     resetForLaunch();
     setDirectiveText("");
     setDirective(null);
+    setDirectivePermission(null);
+    setDirectiveTargets([]);
   }
 
   return {
-    artifacts, confirmDirective, confirmRecoveryRun, directive, directiveText, evidenceAnnouncement, evidenceDocument,
+    artifacts, checkAgainResult, checkingAgain, confirmDirective, confirmRecoveryRun, directive,
+    directivePermission, directiveTargets, directiveText, evidenceAnnouncement, evidenceDocument,
     evidenceError, evidenceLoading, evidenceOpen, loadArtifacts, persistDirective,
-    proposeRecoveryRun, readArtifact, readEvents, readRecoveryDocument, recoveryRun,
-    recoveryRunAcknowledged, resetForLaunch, resetForNewRun, setDirective, setDirectiveText,
-    setRecoveryRunAcknowledged, setStage, terminalRef,
+    persistDirectiveSelection, proposeRecoveryRun, readArtifact, readEvents, readRecoveryDocument,
+    recoveryRun, recoveryRunAcknowledged, resetForLaunch, resetForNewRun, runCheckAgain,
+    selectDirectivePermission, setCheckAgainResult, setDirective, setDirectivePermission,
+    setDirectiveTargets, setDirectiveText, setRecoveryRunAcknowledged, setStage, terminalRef,
   };
 }
 

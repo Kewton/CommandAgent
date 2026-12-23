@@ -66,6 +66,11 @@ try {
         server.origin,
         smokeCase.serverBasePath,
       );
+      const stage4Screens = await probeStage4FollowUpScreens(
+        browser,
+        server.origin,
+        smokeCase.serverBasePath,
+      );
       results.push({
         id: smokeCase.id,
         base_path: smokeCase.buildBasePath,
@@ -74,12 +79,14 @@ try {
         result_displays: resultDisplays,
         resource_revalidation: resourceRevalidation,
         source_matrix: sourceMatrix,
+        stage4_screens: stage4Screens,
         ok:
           authDisabledPaths.ok &&
           lifecycle.ok &&
           resultDisplays.ok &&
           resourceRevalidation.ok &&
-          sourceMatrix.ok,
+          sourceMatrix.ok &&
+          stage4Screens.ok,
       });
     } finally {
       await browser.close();
@@ -1084,6 +1091,231 @@ async function probeLifecycle(browser, origin, basePath) {
         visibilityRevalidated &&
         runtimeBadgeReconnect.ok &&
         routeOwnership.ok,
+    };
+  } finally {
+    await page.close();
+  }
+}
+
+async function probeStage4FollowUpScreens(browser, origin, basePath) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 1000 } });
+  const id = existingSessionId;
+  const selectedHash = `sha256:${"a".repeat(64)}`;
+  const followUp = {
+    state: "failed",
+    permission: "only_these_files",
+    targets: ["cli/main.py"],
+    changed_files: ["cli/main.py"],
+    changed_file_count: 1,
+    changes: [{ path: "cli/main.py", change: "modified" }],
+    out_of_target_files: ["notes.txt"],
+    out_of_target_count: 1,
+    excluded_locations: [".commandagent"],
+    check_results: [{ id: "verify:npm test", result: "failed" }],
+    stop_reason: "follow-up confirmation still pending: notes.txt [out-of-target]",
+    confirmed: false,
+    inspection_incomplete: false,
+  };
+  const terminal = { ...terminalSession(id), follow_up: followUp };
+  const directiveRequests = [];
+  let checkAgainRequests = 0;
+  let checkAgainBody = null;
+  try {
+    await page.route("**/api/**", async (route) => {
+      const request = route.request();
+      const pathname = new URL(request.url()).pathname;
+      const method = request.method();
+      if (pathname.endsWith("/api/runtime-status") && method === "GET") {
+        await json(route, 200, {
+          trial_available: true,
+          trial_token_auth_enabled: false,
+          session: null,
+        });
+      } else if (pathname.endsWith("/api/trial-options") && method === "GET") {
+        await json(route, 200, syntheticOptions());
+      } else if (pathname.endsWith(`/api/sessions/${id}`) && method === "GET") {
+        await json(route, 200, terminal);
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/paths`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, sessionPaths(id, "available"));
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/artifacts`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, []);
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/directives/check-again`) &&
+        method === "POST"
+      ) {
+        checkAgainRequests += 1;
+        checkAgainBody = request.postDataJSON();
+        await json(route, 200, {
+          directive_hash: selectedHash,
+          directive_round: 1,
+          target_run_id: id,
+          state: "failed",
+          confirmed: false,
+          inspection_incomplete: false,
+          stop_reason: "could not confirm. Make another follow-up request.",
+          changed_files: ["cli/main.py"],
+          changed_file_count: 1,
+          changes: [{ path: "cli/main.py", change: "modified" }],
+          out_of_target_files: [],
+          out_of_target_count: 0,
+          excluded_locations: [],
+          permission: "only_these_files",
+          targets: ["cli/main.py"],
+          check_results: [{ id: "child_last_acceptance", result: "not run" }],
+        });
+      } else if (
+        pathname.endsWith(`/api/sessions/${id}/directives`) &&
+        method === "POST"
+      ) {
+        const body = request.postDataJSON();
+        directiveRequests.push(body);
+        if (body.permission === undefined) {
+          await json(route, 200, {
+            directive_hash: null,
+            directive_round: 2,
+            issued_gate: "gate_3",
+            scrubbed_directive: "update cli/main.py",
+            confirmation_required: false,
+            proposal_version: 2,
+            target_run_id: id,
+            selection_required: true,
+            permission_options: ["only_these_files", "any_file"],
+            suggested_targets: ["cli/main.py"],
+            permission: null,
+            targets: [],
+          });
+        } else {
+          await json(route, 200, {
+            directive_hash: selectedHash,
+            directive_round: 2,
+            issued_gate: "gate_3",
+            scrubbed_directive: "update cli/main.py",
+            confirmation_required: true,
+            proposal_version: 2,
+            target_run_id: id,
+            selection_required: false,
+            permission_options: ["only_these_files", "any_file"],
+            suggested_targets: ["cli/main.py"],
+            permission: body.permission,
+            targets: body.targets,
+          });
+        }
+      } else {
+        await json(route, 404, {
+          error: `unexpected stage-4 API: ${method} ${pathname}`,
+        });
+      }
+    });
+
+    const prefix = displayBasePath(basePath);
+    await page.goto(
+      new URL(`${prefix}try/history/detail/?session=${id}`, origin).href,
+      { waitUntil: "networkidle" },
+    );
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const summary = page.locator("[data-testid='follow-up-summary']");
+    await summary.waitFor();
+    const stateBefore = await page.locator("[data-testid='follow-up-state']").innerText();
+    const stopBefore = await page.locator("[data-testid='follow-up-stop-reason']").innerText();
+    const changedBefore = await page.locator("[data-testid='follow-up-changed-files']").innerText();
+    const outOfTargetBefore = await page
+      .locator("[data-testid='follow-up-out-of-target-files']")
+      .innerText();
+    const singleButton = (await page.locator("[data-testid='follow-up-check-again']").count()) === 1;
+    const noProgressOrCancel =
+      (await summary.locator("[role='progressbar']").count()) === 0 &&
+      (await summary.getByRole("button", { name: /キャンセル|中止/ }).count()) === 0;
+    await page.locator("[data-testid='follow-up-check-again']").click();
+    await page.waitForFunction(() =>
+      document.querySelector("[data-testid='follow-up-stop-reason']")?.textContent?.includes(
+        "could not confirm. Make another follow-up request.",
+      ));
+    const stateAfter = await page.locator("[data-testid='follow-up-state']").innerText();
+    const stopAfter = await page.locator("[data-testid='follow-up-stop-reason']").innerText();
+    const checkAgainRequestOk = checkAgainRequests === 1 &&
+      checkAgainBody !== null && Object.keys(checkAgainBody).length === 0;
+
+    await page.locator("[data-testid='directive-input']").fill("update cli/main.py");
+    await page.getByRole("button", { name: "追加の依頼を確認用に準備" }).click();
+    const onlyButton = page.locator("[data-testid='directive-permission-only-these-files']");
+    const anyButton = page.locator("[data-testid='directive-permission-any-file']");
+    await onlyButton.waitFor();
+    const suggestionRequest = directiveRequests[0] ?? {};
+    const suggestionOnlyRequest =
+      suggestionRequest.directive === "update cli/main.py" &&
+      !("permission" in suggestionRequest) && !("targets" in suggestionRequest);
+    const permissionNeverPreselected =
+      (await onlyButton.getAttribute("aria-pressed")) === "false" &&
+      (await anyButton.getAttribute("aria-pressed")) === "false";
+    const suggestionPreselected = await page
+      .locator("[data-testid='directive-suggested-target']")
+      .isChecked();
+    const noReceiptBeforePermission =
+      (await page.locator("[data-testid='directive-receipt']").count()) === 0;
+    await onlyButton.click();
+    const permissionPressed =
+      (await onlyButton.getAttribute("aria-pressed")) === "true" &&
+      (await anyButton.getAttribute("aria-pressed")) === "false";
+    const targetVisible = (await page.locator("[data-testid='directive-targets']").innerText())
+      .includes("cli/main.py");
+    await page.locator("[data-testid='directive-selection-prepare']").click();
+    await page.locator("[data-testid='directive-receipt']").waitFor();
+    const selectionRequest = directiveRequests[1] ?? {};
+    const selectionBoundRequest =
+      selectionRequest.directive === "update cli/main.py" &&
+      selectionRequest.permission === "only_these_files" &&
+      Array.isArray(selectionRequest.targets) &&
+      selectionRequest.targets.length === 1 &&
+      selectionRequest.targets[0] === "cli/main.py";
+    const receiptText = await page.locator("[data-testid='directive-receipt']").innerText();
+    const receiptShowsSelection =
+      receiptText.includes(selectedHash) &&
+      receiptText.includes("only_these_files") &&
+      receiptText.includes("cli/main.py") &&
+      !(await page.getByRole("button", { name: "確認して追加の依頼を実行" }).isDisabled());
+    return {
+      ok:
+        stateBefore === "failed" &&
+        stopBefore.includes("follow-up confirmation still pending") &&
+        changedBefore.includes("cli/main.py") &&
+        outOfTargetBefore.includes("notes.txt") &&
+        singleButton &&
+        noProgressOrCancel &&
+        checkAgainRequestOk &&
+        stopAfter.includes("could not confirm. Make another follow-up request.") &&
+        stateAfter === "failed" &&
+        suggestionOnlyRequest &&
+        permissionNeverPreselected &&
+        suggestionPreselected &&
+        noReceiptBeforePermission &&
+        permissionPressed &&
+        targetVisible &&
+        selectionBoundRequest &&
+        receiptShowsSelection,
+      state_before: stateBefore,
+      stop_before: stopBefore,
+      changed_before: changedBefore,
+      out_of_target_before: outOfTargetBefore,
+      single_button: singleButton,
+      no_progress_or_cancel: noProgressOrCancel,
+      check_again_request_ok: checkAgainRequestOk,
+      state_after: stateAfter,
+      stop_after: stopAfter,
+      suggestion_only_request: suggestionOnlyRequest,
+      permission_never_preselected: permissionNeverPreselected,
+      suggestion_preselected: suggestionPreselected,
+      no_receipt_before_permission: noReceiptBeforePermission,
+      permission_pressed: permissionPressed,
+      target_visible: targetVisible,
+      selection_bound_request: selectionBoundRequest,
+      receipt_shows_selection: receiptShowsSelection,
+      directive_requests: directiveRequests,
     };
   } finally {
     await page.close();

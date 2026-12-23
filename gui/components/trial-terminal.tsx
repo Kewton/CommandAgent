@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { TrialRunState } from "../hooks/use-trial-run";
 import { trialRoutePath } from "../lib/base-path";
@@ -14,6 +14,7 @@ import type {
 } from "../lib/types";
 import { DocumentViewer } from "./document-viewer";
 import { TrialFailureExplanation } from "./trial-failure-explanation";
+import { TrialFollowUp } from "./trial-follow-up";
 import { TrialPhaseTiming } from "./trial-phase-timing";
 import { TrialRunIdentity } from "./trial-run-identity";
 import { TrialTaskProgress } from "./trial-task-progress";
@@ -25,17 +26,36 @@ import {
 
 export function TrialTerminal({ run }: { run: TrialRunState }) {
   const {
-    artifacts, busy, confirmDirective, confirmRecoveryRun, created, directive, directiveText,
+    artifacts, busy, checkAgainResult, checkingAgain, confirmDirective, confirmRecoveryRun,
+    created, directive, directivePermission, directiveTargets, directiveText,
     evidenceAnnouncement, evidenceDocument, evidenceError, evidenceLoading, evidenceOpen,
-    persistDirective, proposeRecoveryRun, readArtifact, readEvents, readRecoveryDocument,
-    recoveryRun, recoveryRunAcknowledged, session, setDirective, setDirectiveText,
+    persistDirective, persistDirectiveSelection, proposeRecoveryRun, readArtifact, readEvents,
+    readRecoveryDocument, recoveryRun, recoveryRunAcknowledged, runCheckAgain, selectDirectivePermission,
+    session, setDirective, setDirectivePermission, setDirectiveTargets, setDirectiveText,
     setRecoveryRunAcknowledged, setStage, stage, startNewRun, terminalRef,
   } = run;
   const evidenceViewerRef = useRef<HTMLDivElement>(null);
+  const [targetDraft, setTargetDraft] = useState("");
   const displayedFailureExplanation = session === null
     ? null
     : visibleFailureExplanation(session);
   const previousRunNotice = session?.recovery_plan?.previous_run_notice ?? null;
+  const selectionPending =
+    directive !== null && directive.selection_required === true && directive.directive_hash === null;
+  const selectionReady =
+    directivePermission === "any_file" ||
+    (directivePermission === "only_these_files" && directiveTargets.length > 0);
+  const receiptConfirmReady =
+    directive !== null &&
+    directive.directive_hash !== null &&
+    (directive.issued_gate === "gate_4" ||
+      directive.permission === "any_file" ||
+      (directive.permission === "only_these_files" &&
+        (directive.targets?.length ?? 0) > 0));
+
+  function updateTargets(update: (current: string[]) => string[]) {
+    setDirectiveTargets(update);
+  }
 
   useEffect(() => {
     if (evidenceDocument === null || evidenceLoading) return;
@@ -77,6 +97,13 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
                 <dd data-testid="terminal-status-summary">{nextActionSummary(session)}</dd>
               </div>
             </dl>
+            <TrialFollowUp
+              busy={busy}
+              checkAgainResult={checkAgainResult}
+              checkingAgain={checkingAgain}
+              followUp={session.follow_up ?? null}
+              onCheckAgain={() => void runCheckAgain()}
+            />
             {session.gate === "gate_4" && displayedFailureExplanation !== null && (
               <TrialFailureExplanation
                 busy={busy}
@@ -165,6 +192,9 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
               onChange={(event) => {
                 setDirectiveText(event.target.value);
                 setDirective(null);
+                setDirectivePermission(null);
+                setDirectiveTargets([]);
+                setTargetDraft("");
               }}
               placeholder="実行結果を踏まえた追加の依頼を入力…"
               rows={4}
@@ -178,14 +208,129 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
             >
               追加の依頼を確認用に準備
             </button>
-            {directive !== null && (
+            {directive !== null && selectionPending && (
+              <div className="directive-selection" data-testid="directive-permission-options">
+                <strong>{directive.scrubbed_directive}</strong>
+                <p>
+                  変更を許可する範囲を選んでください。選択するまで確定できません。
+                </p>
+                <div aria-label="変更を許可する範囲" role="group">
+                  <button
+                    aria-pressed={directivePermission === "only_these_files"}
+                    className={directivePermission === "only_these_files" ? "primary-action" : "secondary-action"}
+                    data-testid="directive-permission-only-these-files"
+                    disabled={busy}
+                    onClick={() => void selectDirectivePermission("only_these_files")}
+                    type="button"
+                  >
+                    指定したファイルだけ変更を許可
+                  </button>
+                  <button
+                    aria-pressed={directivePermission === "any_file"}
+                    className={directivePermission === "any_file" ? "primary-action" : "secondary-action"}
+                    data-testid="directive-permission-any-file"
+                    disabled={busy}
+                    onClick={() => void selectDirectivePermission("any_file")}
+                    type="button"
+                  >
+                    作業フォルダー内の任意のファイル変更を許可
+                  </button>
+                </div>
+                {(directive.suggested_targets?.length ?? 0) > 0 && (
+                  <fieldset data-testid="directive-suggested-targets">
+                    <legend>依頼文で見つかった既存ファイル（候補）</legend>
+                    {(directive.suggested_targets ?? []).map((path) => (
+                      <label key={path}>
+                        <input
+                          checked={directiveTargets.includes(path)}
+                          data-testid="directive-suggested-target"
+                          onChange={(event) => {
+                            updateTargets((current) => event.target.checked
+                              ? (current.includes(path) ? current : [...current, path])
+                              : current.filter((value) => value !== path));
+                          }}
+                          type="checkbox"
+                        />
+                        <span>{path}</span>
+                      </label>
+                    ))}
+                  </fieldset>
+                )}
+                {directivePermission === "any_file" && (
+                  <p data-testid="directive-any-file-note">
+                    作業フォルダー内の任意のファイルが対象です（対象: []）。
+                  </p>
+                )}
+                {directivePermission === "only_these_files" && (
+                  <div className="directive-targets" data-testid="directive-targets">
+                    <ul>
+                      {directiveTargets.map((path) => (
+                        <li key={path}>
+                          <span>{path}</span>
+                          <button
+                            aria-label={`${path} を対象から外す`}
+                            disabled={busy}
+                            onClick={() => updateTargets((current) => current.filter((value) => value !== path))}
+                            type="button"
+                          >
+                            削除
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                    <label htmlFor="directive-target-input">対象ファイルを追加</label>
+                    <input
+                      data-testid="directive-target-input"
+                      id="directive-target-input"
+                      onChange={(event) => setTargetDraft(event.target.value)}
+                      placeholder="src/app/page.tsx"
+                      type="text"
+                      value={targetDraft}
+                    />
+                    <button
+                      className="secondary-action"
+                      data-testid="directive-target-add"
+                      disabled={busy || targetDraft.trim() === ""}
+                      onClick={() => {
+                        const value = targetDraft.trim();
+                        if (value !== "") {
+                          updateTargets((current) => current.includes(value) ? current : [...current, value]);
+                        }
+                        setTargetDraft("");
+                      }}
+                      type="button"
+                    >
+                      対象に追加
+                    </button>
+                  </div>
+                )}
+                <button
+                  className="primary-action"
+                  data-testid="directive-selection-prepare"
+                  disabled={busy || directivePermission === null || !selectionReady}
+                  onClick={() => void persistDirectiveSelection()}
+                  type="button"
+                >
+                  選択内容で確認用に準備
+                </button>
+              </div>
+            )}
+            {directive !== null && directive.directive_hash !== null && (
               <div className="directive-receipt" data-testid="directive-receipt">
                 <strong>{directive.scrubbed_directive}</strong>
                 <code>{directive.directive_hash}</code>
                 <small>{trialGateLabel(directive.issued_gate)} · 追加依頼 {directive.directive_round}</small>
+                {directive.permission !== undefined && directive.permission !== null && (
+                  <small data-testid="directive-receipt-permission">許可範囲: {directive.permission}</small>
+                )}
+                {directive.permission === "only_these_files" && (
+                  <small data-testid="directive-receipt-targets">
+                    対象: {(directive.targets ?? []).join(", ")}
+                  </small>
+                )}
                 <button
                   className="primary-action"
-                  disabled={busy}
+                  disabled={busy || !receiptConfirmReady}
                   onClick={() => void confirmDirective()}
                   type="button"
                 >

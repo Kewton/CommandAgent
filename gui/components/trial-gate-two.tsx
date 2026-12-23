@@ -7,14 +7,15 @@ import {
   trialStatusLabel,
 } from "../lib/format";
 import type { MonitorStatus } from "../lib/trial-monitor";
+import { TrialFollowUp } from "./trial-follow-up";
 import { TrialRunIdentity } from "./trial-run-identity";
 import { TrialTaskProgress } from "./trial-task-progress";
 
 export function TrialGateTwo({ run }: { run: TrialRunState }) {
   const {
-    busy, cancelStop, confirmStop, created, currentPhase, elapsedSeconds, evidenceLoading, executionRef,
-    loadArtifacts, monitor, priceDuration, proposal, readEvents, session, stage,
-    stopActiveSession, stopError, stopState,
+    busy, cancelStop, checkAgainResult, checkingAgain, confirmStop, created, currentPhase,
+    elapsedSeconds, evidenceLoading, executionRef, loadArtifacts, monitor, priceDuration, proposal,
+    readEvents, runCheckAgain, session, stage, stopActiveSession, stopError, stopState,
   } = run;
   if (stage !== "gate_2" || created === null) return null;
   const runIdentity = session?.identity ?? proposal?.identity ?? null;
@@ -84,6 +85,13 @@ export function TrialGateTwo({ run }: { run: TrialRunState }) {
           </div>
         )}
       </div>
+      <TrialFollowUp
+        busy={busy}
+        checkAgainResult={checkAgainResult}
+        checkingAgain={checkingAgain}
+        followUp={session?.follow_up ?? null}
+        onCheckAgain={() => void runCheckAgain()}
+      />
       {created.process_generation !== null && (
         <div className="trial-stop-control" data-stop-state={stopState} data-testid="trial-stop-control">
           {stopState === "idle" && (

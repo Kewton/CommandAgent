@@ -424,14 +424,72 @@ export type PolledSession = {
       en: string;
     } | null;
   };
+  follow_up?: FollowUpSummary | null;
+};
+
+export type FollowUpPermission = "only_these_files" | "any_file";
+
+export type FollowUpChangeSummary = {
+  path: string;
+  change: string;
+  previous_path?: string | null;
+};
+
+export type FollowUpCheckResult = {
+  id: string;
+  result: string;
+};
+
+export type FollowUpSummary = {
+  state: "running" | "verdict_pending" | "passed" | "failed";
+  permission: FollowUpPermission;
+  targets: string[];
+  changed_files: string[];
+  changed_file_count: number;
+  changes: FollowUpChangeSummary[];
+  out_of_target_files: string[];
+  out_of_target_count: number;
+  excluded_locations: string[];
+  check_results: FollowUpCheckResult[];
+  stop_reason: string | null;
+  confirmed: boolean;
+  inspection_incomplete: boolean;
+  confirmation_source?: string | null;
 };
 
 export type DirectiveProposal = {
-  directive_hash: string;
+  directive_hash: string | null;
   directive_round: number;
   issued_gate: "gate_3" | "gate_4";
   scrubbed_directive: string;
   confirmation_required: boolean;
+  proposal_version?: number | null;
+  target_run_id?: string | null;
+  selection_required?: boolean | null;
+  permission_options?: FollowUpPermission[];
+  suggested_targets?: string[];
+  permission?: FollowUpPermission | null;
+  targets?: string[];
+};
+
+export type CheckAgainResponse = {
+  directive_hash: string;
+  directive_round: number;
+  target_run_id: string;
+  state: "passed" | "failed" | "verdict_pending";
+  confirmed: boolean;
+  inspection_incomplete: boolean;
+  confirmation_source?: string | null;
+  stop_reason: string;
+  changed_files: string[];
+  changed_file_count: number;
+  changes: FollowUpChangeSummary[];
+  out_of_target_files: string[];
+  out_of_target_count: number;
+  excluded_locations: string[];
+  permission: FollowUpPermission;
+  targets: string[];
+  check_results: FollowUpCheckResult[];
 };
 
 export type RecoveryRunProposal = {
