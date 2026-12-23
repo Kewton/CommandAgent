@@ -48,7 +48,7 @@ pub(crate) fn run(
         report,
     );
     crate::planner::profiles::python_cli::readme_verify::run_step_check(
-        root, profile, step, report,
+        root, profile, goal, step, report,
     );
     crate::planner::profiles::ingest::phase_verify::run_step_check(root, profile, step, report);
     crate::planner::profiles::nextjs::package_script_check::run_step_check(

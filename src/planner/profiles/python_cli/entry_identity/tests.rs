@@ -662,7 +662,8 @@ fn issue896_finish_rejects_fallback_and_last_valid_plans_that_change_the_entry()
         "{error}"
     );
 
-    // The python-cli setup fallback derives its package from the phase prompt.
+    // The python-cli setup fallback resolves the original goal and the existing
+    // project; it never takes a name from the phase task.
     let setup_goal = phase_prompt(
         RECORDED_GOAL,
         "project-setup",
@@ -672,19 +673,32 @@ fn issue896_finish_rejects_fallback_and_last_valid_plans_that_change_the_entry()
     let fallback =
         crate::planner::profile_preset::python_cli_setup_fallback(root.path(), &setup_goal)
             .expect("setup fallback");
+    assert_eq!(
+        fallback.steps[0].expected_paths,
+        ["pyproject.toml", "src/app/main.py"],
+        "{fallback:?}"
+    );
     assert!(
-        fallback.steps[0]
+        !fallback.steps[0]
             .expected_paths
             .iter()
             .any(|p| p == "src/csv_analyzer/main.py"),
         "{fallback:?}"
     );
+    assert!(
+        admission
+            .finish(&c, Some("project-setup"), fallback.clone())
+            .is_ok()
+    );
+    let mut differing = fallback;
+    differing.steps[0].expected_paths[1] = "src/csv_analyzer/main.py".to_string();
     let error = format!(
         "{:#}",
         admission
-            .finish(&c, Some("project-setup"), fallback)
+            .finish(&c, Some("project-setup"), differing)
             .unwrap_err()
     );
+    assert!(error.contains("src/app/main.py"), "{error}");
     assert!(error.contains("src/csv_analyzer/main.py"), "{error}");
 
     let kept = feature_plan(&goal, "src/app/main.py");
@@ -713,8 +727,14 @@ fn issue896_deterministic_template_goes_through_the_same_check() {
     )
     .expect("setup template");
     let mut plan = template.plan;
+    assert_eq!(
+        plan.steps[0].expected_paths,
+        ["pyproject.toml", "src/app/main.py"],
+        "{plan:?}"
+    );
     assert!(
-        plan.steps
+        !plan
+            .steps
             .iter()
             .any(|s| s.expected_paths.iter().any(|p| p == "src/beta/main.py")),
         "{plan:?}"
@@ -722,8 +742,23 @@ fn issue896_deterministic_template_goes_through_the_same_check() {
     let model = plan.clone();
     let mut admission = Admission::default();
     admission.strengthen(&c, &mut plan);
-    // The deterministic path bails on any Retry, so either outcome stops it.
     let result = admission.check(&c, Some(&setup_phase), &model, &mut plan, 1);
+    match result {
+        Ok(crate::planner::recovery_step_plan_binding::admission::Decision::Ready(_)) => {}
+        Err(error) => panic!("the resolved template keeps the existing entry: {error:#}"),
+        Ok(crate::planner::recovery_step_plan_binding::admission::Decision::Retry(feedback)) => {
+            panic!("the resolved template keeps the existing entry: {feedback}");
+        }
+    }
+
+    // A phase plan that names another entry directly is still refused.
+    let mut differing = model;
+    differing.steps[0].expected_paths[1] = "src/beta/main.py".to_string();
+    let differing_model = differing.clone();
+    let mut differing_admission = Admission::default();
+    differing_admission.strengthen(&c, &mut differing);
+    let result =
+        differing_admission.check(&c, Some(&setup_phase), &differing_model, &mut differing, 1);
     let stopped = match result {
         Err(_) => true,
         Ok(crate::planner::recovery_step_plan_binding::admission::Decision::Retry(feedback)) => {
@@ -732,7 +767,10 @@ fn issue896_deterministic_template_goes_through_the_same_check() {
         }
         Ok(crate::planner::recovery_step_plan_binding::admission::Decision::Ready(_)) => false,
     };
-    assert!(stopped, "the template must not bypass the entry check");
+    assert!(
+        stopped,
+        "a phase plan naming another entry must not bypass the entry check"
+    );
 }
 
 fn bind_recovery(c: &mut Config) -> crate::planner::recovery_contract_authority::RunAuthorityGuard {
@@ -832,4 +870,44 @@ fn issue896_negative_instruction_naming_another_entry_is_returned_with_guidance(
         reason.contains("Do not write the path of any entry you did not choose in instructions, not even in a negative sentence"),
         "{reason}"
     );
+}
+
+#[test]
+fn issue1541_explicit_name_conflict_is_checked_before_an_empty_named_list() {
+    let root = workspace(&["src/alpha/main.py"]);
+    let goal = phase_prompt(
+        "Create beta.py that echoes input",
+        "add-output",
+        "Add output.",
+        &[],
+    );
+    let no_entries = StepPlan {
+        goal,
+        steps: vec![step(
+            "docs",
+            "implement",
+            "Write usage.",
+            &["README.md"],
+            &[],
+        )],
+    };
+
+    let reason = repairable(assess(root.path(), &no_entries));
+    assert!(reason.contains("src/beta/main.py"), "{reason}");
+    assert!(reason.contains("src/alpha/main.py"), "{reason}");
+}
+
+#[test]
+fn issue1541_multi_paragraph_goal_keeps_a_name_after_a_blank_line() {
+    let root = workspace(&["src/app/main.py"]);
+    let goal = phase_prompt(
+        "標準入力を処理する CLI を作ってください。\n\n要件:\n- 行数を数える\n\nファイル名は linecount.py にしてください。",
+        "add-output",
+        "Add output.",
+        &[],
+    );
+
+    let reason = repairable(assess(root.path(), &feature_plan(&goal, "src/app/main.py")));
+    assert!(reason.contains("src/linecount/main.py"), "{reason}");
+    assert!(reason.contains("src/app/main.py"), "{reason}");
 }
