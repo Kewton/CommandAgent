@@ -93,6 +93,7 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
                 onProposeRecoveryRun={proposeRecoveryRun}
                 recoveryRun={recoveryRun}
                 recoveryRunAcknowledged={recoveryRunAcknowledged}
+                runnable={session.recovery_plan?.runnable ?? true}
                 setRecoveryRunAcknowledged={setRecoveryRunAcknowledged}
               />
             )}
@@ -290,7 +291,7 @@ function visibleFailureExplanation(session: PolledSession): FailureExplanation |
   const explanation = session.failure_explanation ?? null;
   const recoveryPlan = session.recovery_plan;
   if (explanation === null) {
-    if (recoveryPlan === undefined || !recoveryPlan.runnable || recoveryPlan.path === null) {
+    if (recoveryPlan === undefined || recoveryPlan.path === null) {
       return null;
     }
     return recoveryOnlyFailureExplanation(session, recoveryPlan.path);
@@ -300,8 +301,7 @@ function visibleFailureExplanation(session: PolledSession): FailureExplanation |
     ...explanation,
     recovery: {
       ...explanation.recovery,
-      recovery_plan_path:
-        recoveryPlan.runnable && recoveryPlan.path !== null ? recoveryPlan.path : null,
+      recovery_plan_path: recoveryPlan.path ?? explanation.recovery.recovery_plan_path,
     },
   };
 }

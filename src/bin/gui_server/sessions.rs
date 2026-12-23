@@ -13,6 +13,7 @@ use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, load_latest_confirmation,
 };
 use commandagent::tui::boundary_shell::sheet;
+use commandagent::tui::boundary_shell::{BoundaryShell, BoundaryState};
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -172,7 +173,6 @@ pub async fn status(
         &paths,
         &events,
         &events_path,
-        confirmed.identity(),
         current_event_start,
         &workspace,
     );
@@ -351,14 +351,12 @@ fn recovery_plan_status(
     paths: &SessionPaths,
     events: &[Value],
     events_path: &FilePath,
-    identity: &ConfirmationIdentity,
     display_event_start: usize,
     execution_root: &FilePath,
 ) -> RecoveryPlanStatus {
     let (permission_start, _) = current_event_interval(events);
     let permission_events = &events[permission_start..];
-    let has_current_terminal = latest_event(permission_events, "tui_command_stop").is_some();
-    let pending_directive = pending_directive_blocks_recovery(permission_events);
+    let terminal_ready = matches!(current_terminal_state(events), CurrentTerminalState::Ready);
     let treatment_ready = recovery_treatment_allows_run(permission_events);
     let latest_stop = commandagent::eval_events::latest_tui_command_stop_event(Some(events_path));
     let latest_failed = latest_stop
@@ -377,17 +375,9 @@ fn recovery_plan_status(
             .as_deref()
             .is_some_and(|workspace| runnable_recovery_plan_exists(raw, workspace))
     });
-    let failure_ready = latest_stop.as_ref().is_some_and(|event| {
-        let command_succeeded = event.get("ok").and_then(Value::as_bool) == Some(true);
-        sheet::generate_with_outcome(identity, Some(events_path), command_succeeded)
-            .is_ok_and(|(generated, unmeasured_complete)| !generated.full && !unmeasured_complete)
-    });
-    let runnable = has_current_terminal
-        && !pending_directive
-        && treatment_ready
-        && latest_failed
-        && failure_ready
-        && plan_exists;
+    let failure_ready = gate_four_ready(paths, events_path);
+    let runnable =
+        terminal_ready && treatment_ready && latest_failed && failure_ready && plan_exists;
     let from_previous_run = raw_plan_path.as_deref().is_some_and(|path| {
         !events[display_event_start..].iter().any(|event| {
             string(event, "recovery_ultra_plan_path")
@@ -410,17 +400,10 @@ fn recovery_plan_status(
     }
 }
 
-fn pending_directive_blocks_recovery(events: &[Value]) -> bool {
-    let Some(terminal) = events
-        .iter()
-        .rposition(|event| string(event, "event") == Some("tui_command_stop"))
-    else {
-        return true;
-    };
-    events
-        .iter()
-        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
-        .is_some_and(|proposal| proposal > terminal)
+fn gate_four_ready(paths: &SessionPaths, events_path: &FilePath) -> bool {
+    let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path.to_path_buf()));
+    shell.restore_latest_terminal().ok().flatten().is_some()
+        && matches!(shell.state(), BoundaryState::FailureReady(_))
 }
 
 fn recovery_treatment_allows_run(events: &[Value]) -> bool {
@@ -960,10 +943,38 @@ async fn metadata_created(path: &FilePath) -> u64 {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CurrentTerminalState {
+    Running,
+    PendingDirective,
+    Ready,
+}
+
+pub(super) fn current_terminal_state(events: &[Value]) -> CurrentTerminalState {
+    let (start, _) = current_event_interval(events);
+    let current = &events[start..];
+    let Some(terminal) = current
+        .iter()
+        .rposition(|event| string(event, "event") == Some("tui_command_stop"))
+    else {
+        return CurrentTerminalState::Running;
+    };
+    if current
+        .iter()
+        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
+        .is_some_and(|proposal| proposal > terminal)
+    {
+        return CurrentTerminalState::PendingDirective;
+    }
+    CurrentTerminalState::Ready
+}
+
 pub(super) async fn require_current_terminal(path: &FilePath) -> Result<(), SessionError> {
     let events = parse_events(&read_events(path).await?)?;
-    let (start, _) = current_event_interval(&events);
-    if latest_event(&events[start..], "tui_command_stop").is_none() {
+    if matches!(
+        current_terminal_state(&events),
+        CurrentTerminalState::Running
+    ) {
         return Err(conflict("the current execution interval is still running"));
     }
     Ok(())
@@ -980,22 +991,13 @@ pub(super) async fn require_current_active(path: &FilePath) -> Result<(), Sessio
 
 pub(super) async fn require_no_pending_directive(path: &FilePath) -> Result<(), SessionError> {
     let events = parse_events(&read_events(path).await?)?;
-    let (start, _) = current_event_interval(&events);
-    let current = &events[start..];
-    let terminal = current
-        .iter()
-        .rposition(|event| string(event, "event") == Some("tui_command_stop"))
-        .ok_or_else(|| conflict("session has not reached Gate 3 or Gate 4"))?;
-    if current
-        .iter()
-        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
-        .is_some_and(|proposal| proposal > terminal)
-    {
-        return Err(conflict(
+    match current_terminal_state(&events) {
+        CurrentTerminalState::Running => Err(conflict("session has not reached Gate 3 or Gate 4")),
+        CurrentTerminalState::PendingDirective => Err(conflict(
             "the current terminal already has a pending directive proposal",
-        ));
+        )),
+        CurrentTerminalState::Ready => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn parse_events(text: &str) -> Result<Vec<Value>, SessionError> {

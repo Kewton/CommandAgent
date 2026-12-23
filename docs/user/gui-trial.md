@@ -316,6 +316,9 @@ permission checks. When the runnable plan comes from an earlier execution, the
 status keeps the current failure cause and shows both
 **この Recovery Plan は前回の実行で記録されたものです。** and
 **This Recovery Plan was recorded by a previous execution, not the current execution interval.**
+A recorded plan path remains visible and **Recovery Plan を開く** stays available
+when the proposal would be refused; only the **Recovery Plan を実行する** button
+is disabled.
 
 Inspect `summary.md`, the event tail, and acceptance-related text artifacts.
 You may **追加の依頼を確認用に準備**; the directive is credential-scrubbed,

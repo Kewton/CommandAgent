@@ -1433,6 +1433,9 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
     const refusedButton = refusedCard.locator("[data-testid='propose-recovery-run']");
     const refusedRecoveryButtonDisabled =
       (await refusedButton.count()) === 1 && (await refusedButton.isDisabled());
+    const refusedOpenButton = refusedCard.locator("[data-testid='open-recovery-plan']");
+    const refusedOpenButtonVisible =
+      (await refusedOpenButton.count()) === 1 && (await refusedOpenButton.isVisible());
 
     return {
       verification_passing_state: passingState,
@@ -1447,6 +1450,7 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
       no_new_plan_recovery_button: noNewPlanRecoveryButton,
       no_new_plan_recovery_notice: noNewPlanRecoveryNotice,
       refused_recovery_button_disabled: refusedRecoveryButtonDisabled,
+      refused_open_button_visible: refusedOpenButtonVisible,
       ok:
         verificationColours &&
         manualRecoveryApart &&
@@ -1457,7 +1461,8 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
         forceStoppedRecoveryNotice &&
         noNewPlanRecoveryButton &&
         noNewPlanRecoveryNotice &&
-        refusedRecoveryButtonDisabled,
+        refusedRecoveryButtonDisabled &&
+        refusedOpenButtonVisible,
     };
   } finally {
     await page.close();

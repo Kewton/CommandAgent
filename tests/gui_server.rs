@@ -4807,6 +4807,173 @@ esac
     server.stop();
 }
 
+#[cfg(unix)]
+#[test]
+fn recovery_plan_runnable_matches_recovery_proposal_api_for_each_state() {
+    let recovery_prompt = r#"{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}"#;
+    let failed_stop = r#"{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"failed","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}"#;
+    let failed_stop_no_plan = r#"{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"failed"}"#;
+    let run_start = r#"{"event":"run_start"}"#;
+    let gui_stop = r#"{"event":"gui_trial_stop_completed","status":"interrupted","forced":true,"ok":false,"stop_reason":"GUI stop grace period expired; the delegated process group was forcibly terminated"}"#;
+    let auto_start = r#"{"event":"recovery_plan_auto_run_start","recovery_plan_auto_run_current":1,"recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}"#;
+    let treatment_promoted = r#"{"event":"recovery_treatment_promoted","recovery_plan_auto_run_current":1,"reason":"verified"}"#;
+    let promotion_promoted = r#"{"event":"recovery_promotion_decision","recovery_plan_auto_run_current":1,"decision":"promoted","reason":"verified"}"#;
+    let control_retained = r#"{"event":"recovery_control_retained","recovery_plan_auto_run_current":1,"reason":"rejected"}"#;
+    let promotion_rejected = r#"{"event":"recovery_promotion_decision","recovery_plan_auto_run_current":1,"decision":"rejected","reason":"rejected"}"#;
+    let directive_proposed = r#"{"event":"human_directive_proposed"}"#;
+    let continuation_started = r#"{"event":"human_directive_continuation_started"}"#;
+    let tui_start = r#"{"event":"tui_command_start"}"#;
+    let auto_complete_success = r#"{"event":"recovery_plan_auto_run_complete","effective_profile":"python-cli","recovery_plan_auto_run_current":1,"recovery_plan_auto_runs_used":1,"recovery_plan_auto_runs":1,"recovery_plan_auto_run_stop_reason":"recovery_succeeded"}"#;
+    let completed_full_stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"full","release_gate_status":"pass","final_acceptance_status":"full_success","stop_reason":"completed"}"#;
+    let completed_static_stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"static","release_gate_status":"not_applicable","final_acceptance_status":"static","stop_reason":"completed"}"#;
+    let valid_plan = [
+        r#"goal: "recover""#,
+        r#"profile: "python-cli""#,
+        r#"style: "recovery""#,
+        r#"intent: "recover""#,
+        r#"phases:"#,
+        r#"  - id: "repair""#,
+        r#"    prompt: "repair""#,
+        r#"  - id: "verify""#,
+        r#"    prompt: "verify""#,
+    ];
+    let scenarios: Vec<(&str, Vec<&str>, Vec<&str>, u16)> = vec![
+        (
+            "first_failure",
+            vec![recovery_prompt, failed_stop],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "recovery_failed_without_new_plan",
+            vec![recovery_prompt, failed_stop, run_start, failed_stop_no_plan],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "force_stopped_recovery",
+            vec![recovery_prompt, failed_stop, run_start, gui_stop],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "adoption_confirmed",
+            vec![
+                recovery_prompt,
+                auto_start,
+                treatment_promoted,
+                promotion_promoted,
+                failed_stop,
+            ],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "adoption_pending",
+            vec![recovery_prompt, auto_start, failed_stop],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "adoption_rejected",
+            vec![
+                recovery_prompt,
+                auto_start,
+                control_retained,
+                promotion_rejected,
+                failed_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_waiting_for_confirmation",
+            vec![recovery_prompt, failed_stop, directive_proposed],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_running",
+            vec![recovery_prompt, failed_stop],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "recovery_succeeded",
+            vec![
+                recovery_prompt,
+                auto_start,
+                treatment_promoted,
+                promotion_promoted,
+                auto_complete_success,
+                completed_full_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "success_but_static",
+            vec![recovery_prompt, completed_static_stop],
+            valid_plan.to_vec(),
+            422,
+        ),
+        (
+            "no_plan",
+            vec![failed_stop_no_plan],
+            valid_plan.to_vec(),
+            422,
+        ),
+        (
+            "invalid_plan",
+            vec![recovery_prompt, failed_stop],
+            vec!["not a valid plan"],
+            422,
+        ),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    for (name, events, plan_lines, expected_status) in scenarios {
+        let case_root = temp.path().join(name);
+        let workspace = case_root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cli = case_root.join("scenario-commandagent");
+        let script = recovery_scenario_script(&events, &plan_lines);
+        exec_fixture::stage(&cli, Some(&script), "755");
+        let mut server = Server::start(&workspace, &cli);
+        let created = launch_fixture_session(&server);
+        let id = created["id"].as_str().unwrap().to_string();
+        wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+        if name == "follow_up_running" {
+            let events_path = runs_dir(&workspace).join(&id).join("events.jsonl");
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&events_path)
+                .unwrap();
+            writeln!(file, "{continuation_started}").unwrap();
+            writeln!(file, "{tui_start}").unwrap();
+        }
+        let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+        assert_eq!(status.status, 200, "{name}: {}", status.body);
+        let status_json = status.json();
+        let runnable = status_json["recovery_plan"]["runnable"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{name}: missing runnable in {status_json}"));
+        let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+        assert_eq!(
+            proposal.status, expected_status,
+            "{name}: {}",
+            proposal.body
+        );
+        assert_eq!(
+            runnable,
+            proposal.status == 200,
+            "{name}: runnable={runnable}, proposal={} {}",
+            proposal.status,
+            proposal.body
+        );
+        server.stop();
+    }
+}
+
 #[test]
 fn gui_run_record_summary_uses_the_known_workspace_and_reports_unrecorded_changed_files() {
     let temp = tempfile::tempdir().unwrap();
@@ -6552,6 +6719,33 @@ fn assert_error(response: &HttpResponse, code: &str, error: &str) {
             "error": error,
         })
     );
+}
+
+#[cfg(unix)]
+fn shell_lines(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("'{}'", line.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(unix)]
+fn recovery_scenario_script(events: &[&str], plan_lines: &[&str]) -> String {
+    let mut script = String::from(
+        "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nmkdir -p .commandagent/plans\n",
+    );
+    if !plan_lines.is_empty() {
+        script.push_str(&format!(
+            "printf '%s\\n' {} > .commandagent/plans/recovery.yaml\n",
+            shell_lines(plan_lines)
+        ));
+    }
+    script.push_str(&format!(
+        "printf '%s\\n' {} > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        shell_lines(events)
+    ));
+    script
 }
 
 #[cfg(unix)]
