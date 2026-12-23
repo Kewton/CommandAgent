@@ -10,8 +10,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::directive::follow_up_scope::{
-    FollowUpScope, PinnedContractChecks, capture_baseline, read_follow_up_events,
-    state_root_from_directive_path,
+    FollowUpScope, PinnedContractChecks, capture_baseline, carry_baseline, continuing_follow_up,
+    load_baseline, read_follow_up_events, state_root_from_directive_path,
 };
 use super::directive::{
     DEFAULT_MAX_RENDERED_BYTES, DirectiveContinuation, PersistedDirective, render,
@@ -61,6 +61,37 @@ impl PersistedRegressionFreeze {
         }
         Ok(())
     }
+}
+
+pub fn load_freeze(root: &Path, hash: &str) -> anyhow::Result<PersistedRegressionFreeze> {
+    let suffix = hash
+        .strip_prefix("sha256:")
+        .context("regression freeze hash must start with sha256:")?;
+    if suffix.len() != 64
+        || !suffix
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+    {
+        bail!("regression freeze hash is invalid");
+    }
+    let path = root.join(format!("{suffix}.json"));
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("read regression freeze {}", path.display()))?;
+    let artifact: RegressionFreezeArtifact = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse regression freeze {}", path.display()))?;
+    validate_artifact(&artifact)?;
+    let hash = sha256(&bytes);
+    let expected = format!("sha256:{suffix}");
+    if hash != expected {
+        bail!("persisted regression freeze changed after confirmation");
+    }
+    let persisted = PersistedRegressionFreeze {
+        artifact,
+        hash,
+        path,
+    };
+    persisted.validate()?;
+    Ok(persisted)
 }
 
 pub fn freeze_from_full(
@@ -276,7 +307,6 @@ fn pin_verified_contract(
         .map_err(|_| format!("completion contract escapes the work folder: {contract_raw}"))?;
     let relative_contract = relative_contract.to_string_lossy().replace('\\', "/");
     let mut check_file_hashes = BTreeMap::new();
-    check_file_hashes.insert(relative_contract.clone(), contract_hash.clone());
     let scripts = crate::planner::recovery_contract_authority::verifier_obligations::scripts(
         &contract.verify_commands,
     );
@@ -302,7 +332,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn non_empty<'a>(value: Option<&'a str>) -> Option<&'a str> {
+fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
@@ -339,17 +369,34 @@ pub fn prepare_modification_continuation(
     if directive.artifact().target_run_id != freeze.artifact.target_run_id {
         bail!("directive and regression freeze target different lineages");
     }
-    let scope = FollowUpScope::any_file();
     let state_root = state_root_from_directive_path(directive.path())?;
-    capture_baseline(
-        workspace,
-        &state_root,
-        directive.hash(),
-        directive.artifact().round,
-        &directive.artifact().target_run_id,
-        scope.clone(),
-        Some(Path::new(&freeze.artifact().source_event)),
-    )?;
+    let events_path = Path::new(&freeze.artifact().source_event);
+    let events = read_follow_up_events(events_path)?;
+    let continuing = continuing_follow_up(&events)
+        .filter(|previous| previous.directive_target_run_id == directive.artifact().target_run_id);
+    let baseline = if let Some(previous) = continuing {
+        let previous_baseline = load_baseline(&state_root, &previous.directive_hash)?;
+        carry_baseline(
+            workspace,
+            &state_root,
+            &previous_baseline,
+            directive.hash(),
+            directive.artifact().round,
+            &directive.artifact().target_run_id,
+            FollowUpScope::any_file(),
+        )?
+    } else {
+        capture_baseline(
+            workspace,
+            &state_root,
+            directive.hash(),
+            directive.artifact().round,
+            &directive.artifact().target_run_id,
+            FollowUpScope::any_file(),
+            Some(events_path),
+        )?
+    };
+    let scope = baseline.scope.clone();
     let scope_guidance = scope.phase_guidance();
     let rendered_directive = render(directive, DEFAULT_MAX_RENDERED_BYTES)?;
     let mut prompt = format!(

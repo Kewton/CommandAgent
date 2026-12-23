@@ -541,6 +541,16 @@ impl BoundaryShell {
         generic_route::unmeasured_complete(true, true, full, &event)
     }
 
+    fn continuing_follow_up(
+        &self,
+        target_run_id: &str,
+    ) -> Option<directive::follow_up_scope::FollowUpProjection> {
+        let events_path = self.audit_events_path.as_deref()?;
+        let events = directive::follow_up_scope::read_follow_up_events(events_path).ok()?;
+        directive::follow_up_scope::continuing_follow_up(&events)
+            .filter(|projection| projection.directive_target_run_id == target_run_id)
+    }
+
     pub fn begin_directive(
         &mut self,
         raw: &str,
@@ -555,7 +565,14 @@ impl BoundaryShell {
             bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
         }
         let (terminal, issued_gate) = match &self.state {
-            BoundaryState::FailureReady(terminal) => (terminal, "gate_4"),
+            BoundaryState::FailureReady(terminal) => {
+                let gate = if self.continuing_follow_up(target_run_id).is_some() {
+                    "gate_3"
+                } else {
+                    "gate_4"
+                };
+                (terminal, gate)
+            }
             BoundaryState::AcceptanceReady(terminal) => (terminal, "gate_3"),
             BoundaryState::UnmeasuredComplete(_) => {
                 bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE)
@@ -621,16 +638,29 @@ impl BoundaryShell {
         {
             bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
         }
-        let (terminal, issued_gate) = match &self.state {
-            BoundaryState::FailureReady(terminal) => (terminal, "gate_4"),
-            BoundaryState::AcceptanceReady(terminal) => (terminal, "gate_3"),
-            _ => bail!("directive restoration requires Gate 3 or Gate 4"),
-        };
-        let card_hash = terminal.card_hash.clone();
+        let acceptance = matches!(self.state, BoundaryState::AcceptanceReady(_));
+        if !acceptance && !matches!(self.state, BoundaryState::FailureReady(_)) {
+            bail!("directive restoration requires Gate 3 or Gate 4");
+        }
         let directive = directive::load(&self.directive_root, directive_hash)?;
+        let issued_gate = if acceptance
+            || self
+                .continuing_follow_up(&directive.artifact().target_run_id)
+                .is_some()
+        {
+            "gate_3"
+        } else {
+            "gate_4"
+        };
         if directive.artifact().issued_gate != issued_gate {
             bail!("persisted directive gate differs from the current terminal gate");
         }
+        let card_hash = match &self.state {
+            BoundaryState::AcceptanceReady(terminal) | BoundaryState::FailureReady(terminal) => {
+                terminal.card_hash.clone()
+            }
+            _ => unreachable!(),
+        };
         self.state = BoundaryState::AwaitingDirectiveConfirmation {
             directive,
             card_hash,
@@ -651,15 +681,58 @@ impl BoundaryShell {
         match directive.artifact().issued_gate.as_str() {
             "gate_4" => directive::prepare_continuation(workspace, events_path, directive),
             "gate_3" => {
-                let freeze = directive_regression::freeze_from_full_with_workspace(
-                    &self.regression_freeze_root,
-                    workspace,
-                    events_path,
-                    &directive.artifact().target_run_id,
-                    &identity.profile,
-                    &identity.intent,
-                    &identity.contract_checks,
-                )?;
+                let state_root =
+                    directive::follow_up_scope::state_root_from_directive_path(directive.path())?;
+                let events = directive::follow_up_scope::read_follow_up_events(events_path)?;
+                let continuing =
+                    directive::follow_up_scope::continuing_follow_up(&events).filter(|previous| {
+                        previous.directive_target_run_id == directive.artifact().target_run_id
+                    });
+                let freeze = if let Some(previous) = continuing {
+                    let metadata = directive::load_run_metadata(
+                        &self.directive_run_metadata_root,
+                        &previous.directive_hash,
+                    )?
+                    .context("continuing follow-up has no previous run metadata")?;
+                    if metadata.target_run_id != directive.artifact().target_run_id {
+                        bail!("continuing follow-up previous metadata targets a different lineage");
+                    }
+                    let freeze_hash = metadata.regression_freeze_hash.context(
+                        "continuing follow-up has no pinned checks from the last confirmed success",
+                    )?;
+                    let freeze = directive_regression::load_freeze(
+                        &self.regression_freeze_root,
+                        &freeze_hash,
+                    )?;
+                    freeze.validate()?;
+                    if freeze.artifact().target_run_id != directive.artifact().target_run_id {
+                        bail!("continuing follow-up pinned checks target a different lineage");
+                    }
+                    let previous_baseline = directive::follow_up_scope::load_baseline(
+                        &state_root,
+                        &previous.directive_hash,
+                    )?;
+                    directive::follow_up_scope::carry_baseline(
+                        workspace,
+                        &state_root,
+                        &previous_baseline,
+                        directive.hash(),
+                        directive.artifact().round,
+                        &directive.artifact().target_run_id,
+                        directive::follow_up_scope::FollowUpScope::any_file(),
+                    )?;
+                    freeze
+                } else {
+                    directive_regression::freeze_from_full_with_workspace(
+                        &self.regression_freeze_root,
+                        workspace,
+                        events_path,
+                        &directive.artifact().target_run_id,
+                        &identity.profile,
+                        &identity.intent,
+                        &identity.contract_checks,
+                    )?
+                };
                 let last = if directive.artifact().round >= 2 {
                     directive_session::record_last_executed_result(
                         &self.directive_session_root,
@@ -728,15 +801,36 @@ impl BoundaryShell {
                 .directive_root
                 .parent()
                 .context("follow-up state root is unavailable")?;
-            directive::follow_up_scope::capture_baseline(
-                workspace,
-                state_root,
-                directive.hash(),
-                directive.artifact().round,
-                &directive.artifact().target_run_id,
-                directive::follow_up_scope::FollowUpScope::any_file(),
-                Some(events_path),
-            )?;
+            let events = directive::follow_up_scope::read_follow_up_events(events_path)?;
+            let continuing =
+                directive::follow_up_scope::continuing_follow_up(&events).filter(|previous| {
+                    previous.directive_target_run_id == directive.artifact().target_run_id
+                });
+            if let Some(previous) = continuing {
+                let previous_baseline = directive::follow_up_scope::load_baseline(
+                    state_root,
+                    &previous.directive_hash,
+                )?;
+                directive::follow_up_scope::carry_baseline(
+                    workspace,
+                    state_root,
+                    &previous_baseline,
+                    directive.hash(),
+                    directive.artifact().round,
+                    &directive.artifact().target_run_id,
+                    directive::follow_up_scope::FollowUpScope::any_file(),
+                )?;
+            } else {
+                directive::follow_up_scope::capture_baseline(
+                    workspace,
+                    state_root,
+                    directive.hash(),
+                    directive.artifact().round,
+                    &directive.artifact().target_run_id,
+                    directive::follow_up_scope::FollowUpScope::any_file(),
+                    Some(events_path),
+                )?;
+            }
         }
         let card_hash = card_hash.clone();
         let confirmed = directive::confirm(&self.directive_confirmation_root, directive)?;
@@ -863,15 +957,18 @@ impl BoundaryShell {
                 };
                 let child_stop_reason =
                     directive::follow_up_scope::pending_child_failure_reason(Some(events_path));
+                let child = directive::follow_up_scope::HostChildOutcome {
+                    ok: child_ok,
+                    output: child_output,
+                    error: child_error.as_deref(),
+                    stop_reason: child_stop_reason.as_deref(),
+                    verification,
+                };
                 let verdict = directive::follow_up_scope::evaluate_host_verdict(
                     workspace,
                     baseline,
                     &freeze.artifact().pinned,
-                    child_ok,
-                    child_output,
-                    child_error.as_deref(),
-                    child_stop_reason.as_deref(),
-                    verification,
+                    child,
                     &freeze.artifact().check_ids,
                     directive::follow_up_scope::SnapshotLimits::default(),
                 );
@@ -919,8 +1016,8 @@ impl BoundaryShell {
                 }
                 result = Err(error);
             }
-            if let Some(events_path) = self.audit_events_path.as_deref() {
-                if let Err(error) = directive_session::record_host_verdict_result(
+            if let Some(events_path) = self.audit_events_path.as_deref()
+                && let Err(error) = directive_session::record_host_verdict_result(
                     &self.directive_session_root,
                     &continuation.target_run_id,
                     continuation.directive_round,
@@ -928,10 +1025,10 @@ impl BoundaryShell {
                     &record_stop_reason,
                     events_path,
                     self.workspace_root.as_deref(),
-                ) {
-                    record_stop_reason = error.to_string();
-                    result = Err(error);
-                }
+                )
+            {
+                record_stop_reason = error.to_string();
+                result = Err(error);
             }
             if let Some(events_path) = self.audit_events_path.as_deref() {
                 let end_event = json!({
@@ -1428,7 +1525,7 @@ mod tests {
         std::fs::create_dir_all(workspace.join(".commandagent")).unwrap();
         std::fs::write(workspace.join("verify_check.py"), "print('ok')\n").unwrap();
         std::fs::write(
-            workspace.join(".commandagent/follow-up-fixture-contract.json"),
+            workspace.join(".commandagent/completion-contract-ultra-plan-run.json"),
             json!({
                 "required_paths": ["events.jsonl"],
                 "verify_commands": ["python3 verify_check.py"],
@@ -1447,7 +1544,7 @@ mod tests {
                 "final_acceptance_status": "full_success",
                 "effective_profile": "ingest",
                 "profile": "ingest",
-                "completion_contract_path": ".commandagent/follow-up-fixture-contract.json",
+                "completion_contract_path": ".commandagent/completion-contract-ultra-plan-run.json",
                 "completion_contract_verification_enabled": true,
                 "external_contract_checked": true,
                 "external_contract_ok": true,

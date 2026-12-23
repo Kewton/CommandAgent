@@ -55,7 +55,7 @@ pub(super) struct DirectiveRunMetadata {
     same_workspace: bool,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    regression_freeze_hash: Option<String>,
+    pub(super) regression_freeze_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     regression_check_ids: Option<Vec<String>>,
 }
@@ -213,6 +213,25 @@ pub(super) fn validate_run_metadata(metadata: &DirectiveRunMetadata) -> anyhow::
         bail!("directive run metadata target run ID must not be empty");
     }
     Ok(())
+}
+
+pub(super) fn load_run_metadata(
+    root: &Path,
+    directive_hash: &str,
+) -> anyhow::Result<Option<DirectiveRunMetadata>> {
+    let suffix = directive_hash_suffix(directive_hash)?;
+    let path = root.join(format!("{suffix}.json"));
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("read directive run metadata {}", path.display()))?;
+    let metadata = parse_run_metadata(&bytes, &path)?;
+    validate_run_metadata(&metadata)?;
+    if metadata.directive_hash != directive_hash {
+        bail!("directive run metadata does not match the requested directive");
+    }
+    Ok(Some(metadata))
 }
 
 pub fn load(root: &Path, hash: &str) -> anyhow::Result<PersistedDirective> {

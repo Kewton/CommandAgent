@@ -8,8 +8,8 @@ use commandagent::tui::boundary_shell::ambiguity::{
 };
 use commandagent::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
 use commandagent::tui::boundary_shell::directive::follow_up_scope::{
-    FollowUpPermission, FollowUpScope, PinnedContractChecks, SnapshotLimits, capture_baseline,
-    emit_host_verdict, evaluate_host_verdict, verify_workspace,
+    FollowUpPermission, FollowUpScope, HostChildOutcome, PinnedContractChecks, SnapshotLimits,
+    capture_baseline, emit_host_verdict, evaluate_host_verdict, load_baseline, verify_workspace,
 };
 use commandagent::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace;
 use commandagent::tui::boundary_shell::family_catalog::TaskFamilyId;
@@ -58,7 +58,7 @@ fn pins() -> ExecutionPins {
     }
 }
 
-const CONTRACT_PATH: &str = ".commandagent/follow-up-contract.json";
+const CONTRACT_PATH: &str = ".commandagent/completion-contract-ultra-plan-run.json";
 
 fn write_contract(
     workspace: &Path,
@@ -236,7 +236,7 @@ fn follow_up_host_verdict_lists_changed_files_before_the_existing_end_event() {
     );
     assert!(pinned.check_file_hashes.contains_key("verify_check.py"));
     assert!(
-        pinned
+        !pinned
             .check_file_hashes
             .contains_key(CONTRACT_PATH.trim_start_matches("./"))
     );
@@ -677,11 +677,13 @@ fn only_these_files_marks_out_of_target_changes_and_reports_thirty_paths() {
         root,
         &baseline,
         &pinned,
-        true,
-        Some("modified".to_string()),
-        None,
-        None,
-        Ok(()),
+        HostChildOutcome {
+            ok: true,
+            output: Some("modified".to_string()),
+            error: None,
+            stop_reason: None,
+            verification: Ok(()),
+        },
         &["N1".to_string()],
         SnapshotLimits::default(),
     );
@@ -724,11 +726,13 @@ fn only_these_files_marks_out_of_target_changes_and_reports_thirty_paths() {
         root,
         &baseline,
         &pinned,
-        true,
-        Some("modified".to_string()),
-        None,
-        None,
-        Ok(()),
+        HostChildOutcome {
+            ok: true,
+            output: Some("modified".to_string()),
+            error: None,
+            stop_reason: None,
+            verification: Ok(()),
+        },
         &["N1".to_string()],
         SnapshotLimits::default(),
     );
@@ -767,11 +771,13 @@ fn could_not_confirm_when_the_pinned_contract_is_unavailable() {
             pin_error: Some("the previous verified contract was unavailable".to_string()),
             ..PinnedContractChecks::default()
         },
-        true,
-        Some("modified".to_string()),
-        None,
-        None,
-        Ok(()),
+        HostChildOutcome {
+            ok: true,
+            output: Some("modified".to_string()),
+            error: None,
+            stop_reason: None,
+            verification: Ok(()),
+        },
         &["N1".to_string()],
         SnapshotLimits::default(),
     );
@@ -814,4 +820,202 @@ fn confirm_refuses_at_the_size_limit_before_confirmed_and_allows_retry() {
         shell.state(),
         BoundaryState::DirectiveConfirmed { .. }
     ));
+}
+
+#[test]
+fn rewritten_contract_file_is_neither_hashed_nor_used_by_the_host_check() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::write(root.join("README.md"), "old\n").unwrap();
+    write_contract(
+        root,
+        &["README.md"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
+    let original_contract = std::fs::read(root.join(CONTRACT_PATH)).unwrap();
+    let directive = shell
+        .begin_directive("README.md を更新", "run-001", 1)
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    let pinned = continuation
+        .regression_freeze
+        .as_ref()
+        .unwrap()
+        .artifact()
+        .pinned
+        .clone();
+    assert!(pinned.pin_error.is_none(), "{pinned:?}");
+    assert!(pinned.check_file_hashes.contains_key("verify_check.py"));
+    assert!(!pinned.check_file_hashes.contains_key(CONTRACT_PATH));
+
+    let closure_root = root.to_path_buf();
+    let closure_events = events.clone();
+    let output = shell
+        .dispatch_directive(&continuation, || {
+            std::fs::write(closure_root.join("README.md"), "new\n").unwrap();
+            std::fs::write(
+                closure_root.join(".commandagent/rewritten_check.py"),
+                "raise SystemExit(1)\n",
+            )
+            .unwrap();
+            std::fs::write(
+                closure_root.join(CONTRACT_PATH),
+                json!({
+                    "required_paths": ["README.md"],
+                    "verify_commands": ["python3 .commandagent/rewritten_check.py"],
+                    "goal": "rewritten"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap();
+    assert_eq!(output, "modified");
+    assert_ne!(
+        std::fs::read(root.join(CONTRACT_PATH)).unwrap(),
+        original_contract
+    );
+
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(true), "{recorded:?}");
+    assert_eq!(
+        recorded[verdict]["changed_files"],
+        json!(["README.md"]),
+        "{recorded:?}"
+    );
+    let checks = recorded[verdict]["check_results"].as_array().unwrap();
+    assert!(
+        checks.iter().any(|item| {
+            item["id"] == "verify:python3 verify_check.py" && item["result"] == "passed"
+        }),
+        "{recorded:?}"
+    );
+    assert!(
+        checks
+            .iter()
+            .all(|item| !item["id"].as_str().unwrap().contains("rewritten_check")),
+        "{recorded:?}"
+    );
+}
+
+#[test]
+fn failed_follow_up_continues_with_previous_pinned_checks_and_baseline() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::create_dir_all(root.join("src/greet")).unwrap();
+    std::fs::write(root.join("README.md"), "OK\n").unwrap();
+    std::fs::write(root.join("src/greet/main.py"), "stable\n").unwrap();
+    write_contract(
+        root,
+        &["README.md", "src/greet/main.py"],
+        "python3 verify_check.py",
+        Some(
+            "from pathlib import Path\nimport sys\nif Path('README.md').read_text().strip() == 'FAIL':\n    sys.exit(1)\nprint('ok')\n",
+        ),
+    );
+    let directive = shell
+        .begin_directive("first follow-up", "run-001", 1)
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    let freeze_hash = continuation
+        .regression_freeze
+        .as_ref()
+        .unwrap()
+        .hash()
+        .to_string();
+    let baseline = load_baseline(root, directive.hash()).unwrap();
+
+    let closure_root = root.to_path_buf();
+    let closure_events = events.clone();
+    let error = shell
+        .dispatch_directive(&continuation, || {
+            std::fs::write(closure_root.join("README.md"), "FAIL\n").unwrap();
+            std::fs::write(closure_root.join("src/greet/main.py"), "leftover\n").unwrap();
+            std::fs::write(
+                closure_root.join(CONTRACT_PATH),
+                json!({
+                    "required_paths": ["README.md"],
+                    "verify_commands": ["python3 rewritten_check.py"],
+                    "goal": "rewritten"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pinned completion contract checks failed"),
+        "{error:#}"
+    );
+
+    let mut restored =
+        BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()))
+            .with_workspace_root(root.to_path_buf());
+    let restored_identity = restored.restore_latest_terminal().unwrap().unwrap();
+    assert!(matches!(restored.state(), BoundaryState::FailureReady(_)));
+    let round = restored.next_directive_round("run-001").unwrap();
+    assert_eq!(round, 2);
+    let directive2 = restored
+        .begin_directive("second follow-up", "run-001", round)
+        .unwrap()
+        .clone();
+    assert_eq!(directive2.artifact().issued_gate, "gate_3");
+    restored.confirm_directive(directive2.hash()).unwrap();
+    let continuation2 = restored
+        .prepare_confirmed_continuation(root, &events, &restored_identity, &directive2)
+        .unwrap();
+    let freeze = continuation2.regression_freeze.as_ref().unwrap();
+    assert_eq!(freeze.hash(), freeze_hash);
+    let pinned = &freeze.artifact().pinned;
+    assert_eq!(
+        pinned.contract.as_ref().unwrap().verify_commands,
+        vec!["python3 verify_check.py".to_string()]
+    );
+    let carried = load_baseline(root, directive2.hash()).unwrap();
+    assert_eq!(carried.entries, baseline.entries);
+    assert_eq!(carried.scope, baseline.scope);
+
+    let closure_events = events.clone();
+    restored
+        .dispatch_directive(&continuation2, || {
+            std::fs::write(root.join("README.md"), "PASS\n").unwrap();
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap();
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(true), "{recorded:?}");
+    assert_eq!(
+        recorded[verdict]["changed_files"],
+        json!(["README.md", "src/greet/main.py"]),
+        "{recorded:?}"
+    );
+    let checks = recorded[verdict]["check_results"].as_array().unwrap();
+    assert!(
+        checks.iter().any(|item| {
+            item["id"] == "verify:python3 verify_check.py" && item["result"] == "passed"
+        }),
+        "{recorded:?}"
+    );
 }

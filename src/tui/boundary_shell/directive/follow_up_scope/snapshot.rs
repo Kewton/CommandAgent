@@ -329,6 +329,48 @@ pub fn load_baseline(state_root: &Path, directive_hash: &str) -> anyhow::Result<
     Ok(baseline)
 }
 
+pub fn carry_baseline(
+    workspace: &Path,
+    state_root: &Path,
+    previous: &FollowUpBaseline,
+    directive_hash: &str,
+    directive_round: u32,
+    directive_target_run_id: &str,
+    scope: FollowUpScope,
+) -> anyhow::Result<FollowUpBaseline> {
+    validate_baseline(previous)?;
+    let current = RootIdentity::capture(workspace)?;
+    if current != previous.root {
+        bail!("inspection incomplete: continuing follow-up work folder moved or replaced");
+    }
+    let baseline = FollowUpBaseline {
+        schema_version: BASELINE_SCHEMA_VERSION,
+        directive_hash: directive_hash.to_string(),
+        directive_round,
+        directive_target_run_id: directive_target_run_id.to_string(),
+        scope: previous.scope.union(&scope),
+        root: previous.root.clone(),
+        host_managed_paths: previous.host_managed_paths.clone(),
+        entries: previous.entries.clone(),
+        excluded_locations: previous.excluded_locations.clone(),
+    };
+    validate_baseline(&baseline)?;
+    let path = baseline_path(state_root, directive_hash)?;
+    if path.is_file() {
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read follow-up baseline {}", path.display()))?;
+        let existing: FollowUpBaseline = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse follow-up baseline {}", path.display()))?;
+        validate_baseline(&existing)?;
+        if existing != baseline {
+            bail!("follow-up baseline collision or stale baseline");
+        }
+        return Ok(existing);
+    }
+    write_immutable_json(&path, &baseline)?;
+    Ok(baseline)
+}
+
 pub fn verify_workspace(
     workspace: &Path,
     baseline: &FollowUpBaseline,
@@ -478,10 +520,7 @@ pub fn diff_snapshots(
         .map(|change| FollowUpChange {
             path: render(&change.path),
             change: change.change,
-            previous_path: change
-                .previous_path
-                .as_deref()
-                .map(|previous| render(previous)),
+            previous_path: change.previous_path.as_deref().map(render),
         })
         .collect::<Vec<_>>();
     let mut raw_changed = BTreeSet::new();
@@ -1256,6 +1295,41 @@ mod tests {
             assert_eq!(snapshot.entries["outside-link"].kind, "link");
             assert_eq!(snapshot.entries["outside-dir"].kind, "link");
         }
+    }
+
+    #[test]
+    fn carry_baseline_keeps_the_previous_snapshot_and_unions_targets() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let state_root = root.join("state");
+        let first = capture_baseline(
+            root,
+            &state_root,
+            &format!("sha256:{}", "a".repeat(64)),
+            1,
+            "run-001",
+            FollowUpScope::only_these_files(["README.md".to_string()]).unwrap(),
+            None,
+        )
+        .unwrap();
+        let carried = carry_baseline(
+            root,
+            &state_root,
+            &first,
+            &format!("sha256:{}", "b".repeat(64)),
+            2,
+            "run-001",
+            FollowUpScope::only_these_files(["docs/guide.md".to_string()]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(carried.entries, first.entries);
+        assert_eq!(carried.root, first.root);
+        assert_eq!(
+            carried.scope,
+            FollowUpScope::only_these_files(["README.md".to_string(), "docs/guide.md".to_string()])
+                .unwrap()
+        );
     }
 
     #[test]

@@ -54,6 +54,26 @@ impl FollowUpScope {
         }
     }
 
+    pub fn union(&self, other: &Self) -> Self {
+        match (&self.permission, &other.permission) {
+            (FollowUpPermission::OnlyTheseFiles, FollowUpPermission::OnlyTheseFiles) => {
+                let targets = self
+                    .targets
+                    .iter()
+                    .cloned()
+                    .chain(other.targets.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                Self {
+                    permission: FollowUpPermission::OnlyTheseFiles,
+                    targets,
+                }
+            }
+            _ => Self::any_file(),
+        }
+    }
+
     fn prompt_targets(&self) -> String {
         if self.targets.is_empty() {
             "(none)".to_string()

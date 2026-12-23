@@ -1114,10 +1114,7 @@ pub(super) fn current_terminal_state(events: &[Value]) -> CurrentTerminalState {
                         string(event, "event"),
                         Some("tui_command_stop" | "follow_up_host_verdict")
                     )
-                }) && current
-                    .iter()
-                    .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
-                    .is_some_and(|proposal| proposal > terminal)
+                }) && has_unconfirmed_proposal(&current[terminal + 1..])
                 {
                     return CurrentTerminalState::PendingDirective;
                 }
@@ -1131,14 +1128,26 @@ pub(super) fn current_terminal_state(events: &[Value]) -> CurrentTerminalState {
     else {
         return CurrentTerminalState::Running;
     };
-    if current
-        .iter()
-        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
-        .is_some_and(|proposal| proposal > terminal)
-    {
+    if has_unconfirmed_proposal(&current[terminal + 1..]) {
         return CurrentTerminalState::PendingDirective;
     }
     CurrentTerminalState::Ready
+}
+
+fn has_unconfirmed_proposal(events: &[Value]) -> bool {
+    let Some(proposal) = events
+        .iter()
+        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
+    else {
+        return false;
+    };
+    let Some(hash) = string(&events[proposal], "directive_hash") else {
+        return true;
+    };
+    !events[proposal + 1..].iter().any(|event| {
+        string(event, "event") == Some("human_directive_confirmed")
+            && string(event, "directive_hash") == Some(hash)
+    })
 }
 
 pub(super) async fn require_current_terminal(path: &FilePath) -> Result<(), SessionError> {
@@ -2075,6 +2084,57 @@ mod tests {
         )
         .unwrap();
         require_current_terminal(&path).await.unwrap();
+        require_no_pending_directive(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmed_proposal_does_not_stay_pending_for_the_next_step() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        let base = vec![
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+            }),
+            follow_up_marker(),
+            follow_up_child_stop(),
+            follow_up_verdict(false),
+            follow_up_end(false),
+            serde_json::json!({
+                "event": "human_directive_proposed",
+                "directive_hash": "sha256:next",
+                "directive_round": 2,
+                "directive_target_run_id": "run-001",
+            }),
+        ];
+        assert_eq!(
+            current_terminal_state(&base),
+            CurrentTerminalState::PendingDirective
+        );
+        let mut confirmed = base;
+        confirmed.push(serde_json::json!({
+            "event": "human_directive_confirmed",
+            "directive_hash": "sha256:next",
+            "directive_round": 2,
+            "directive_target_run_id": "run-001",
+        }));
+        assert_eq!(
+            current_terminal_state(&confirmed),
+            CurrentTerminalState::Ready
+        );
+        std::fs::write(
+            &path,
+            confirmed
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
         require_no_pending_directive(&path).await.unwrap();
     }
 }
