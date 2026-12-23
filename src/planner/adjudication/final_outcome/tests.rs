@@ -218,35 +218,33 @@ fn plan_run_external_contract_failure_reports_incomplete_status() {
 
 #[test]
 fn failed_final_report_reports_incomplete_status_not_full_success() {
-    let dir = tempfile::tempdir().unwrap();
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     std::fs::write(
         dir.path().join("pyproject.toml"),
-        "[project]\nname = \"app\"\n",
+        "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"other.main:main\"\n",
     )
     .unwrap();
-    for package in ["app", "second_pkg"] {
-        std::fs::create_dir_all(dir.path().join("src").join(package)).unwrap();
-        std::fs::write(
-            dir.path().join("src").join(package).join("main.py"),
-            "print('value=7')\n",
-        )
-        .unwrap();
-    }
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    let main = dir.path().join("src/app/main.py");
+    #[cfg(unix)]
+    crate::exec_fixture::stage(&main, Some("print('value=7')\n"), "755");
+    #[cfg(not(unix))]
+    std::fs::write(&main, "print('value=7')\n").unwrap();
     let step_plan = serde_json::to_string(&StepPlan {
         goal: "Create a command line tool".to_string(),
         steps: vec![PlanStep {
             id: "write".to_string(),
             kind: "implement".to_string(),
             expected_result: "pass".to_string(),
-            instruction: "Create src/second_pkg/main.py.".to_string(),
-            expected_paths: vec!["src/second_pkg/main.py".to_string()],
+            instruction: "Create src/app/main.py.".to_string(),
+            expected_paths: vec!["src/app/main.py".to_string()],
             verify: Vec::new(),
         }],
     })
     .unwrap();
-    let write = ToolCall::new(
+    let write_main = ToolCall::new(
         "Write",
-        serde_json::json!({"path": "src/second_pkg/main.py", "content": "print('value=7')\n"}),
+        serde_json::json!({"path": "src/app/main.py", "content": "print('value=7')\n"}),
     );
     let plan = UltraPlan {
         goal: "Create a command line tool".to_string(),
@@ -267,7 +265,10 @@ fn failed_final_report_reports_incomplete_status_not_full_success() {
             reply(&step_plan, Vec::new()),
             reply(&step_plan, Vec::new()),
         ]),
-        &mut Scripted(vec![reply("", vec![write.clone()]), reply("", vec![write])]),
+        &mut Scripted(vec![
+            reply("", vec![write_main.clone()]),
+            reply("", vec![write_main]),
+        ]),
         &plan,
         &cfg,
     );
