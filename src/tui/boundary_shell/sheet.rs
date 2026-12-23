@@ -314,10 +314,15 @@ fn follow_up_section(projection: &FollowUpProjection) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let confirmation_source = projection
+        .confirmation_source
+        .as_deref()
+        .unwrap_or("not recorded");
     format!(
         "\n\n## 6. Follow-up host verdict\n\n\
          - Verdict: {}\n\
          - Confirmed: {}\n\
+         - Confirmation source: {confirmation_source}\n\
          - Inspection incomplete: {}\n\
          - Permission: {}\n\
          - Targets: {}\n\

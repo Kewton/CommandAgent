@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +15,14 @@ impl FollowUpPermission {
         match self {
             Self::OnlyTheseFiles => "only_these_files",
             Self::AnyFile => "any_file",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "only_these_files" => Some(Self::OnlyTheseFiles),
+            "any_file" => Some(Self::AnyFile),
+            _ => None,
         }
     }
 }
@@ -108,4 +118,134 @@ fn normalize_target(raw: &str) -> anyhow::Result<String> {
         bail!("target path is empty");
     }
     Ok(parts.join("/"))
+}
+
+pub fn validate_target_path(workspace: &Path, raw: &str) -> anyhow::Result<String> {
+    if raw.is_empty() || raw.trim() != raw {
+        bail!("follow-up target path is not allowed");
+    }
+    if raw.contains(['*', '?', '[', ']', '{', '}']) {
+        bail!("follow-up target may not contain wildcards");
+    }
+    if raw.ends_with('/') {
+        bail!("follow-up target may not be a folder");
+    }
+    let normalized = normalize_target(raw)
+        .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
+    if normalized != raw {
+        bail!("follow-up target path is not normalized");
+    }
+    if forbidden_target_relative(&normalized) {
+        bail!("follow-up target path is sensitive");
+    }
+    let root = workspace
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
+    let candidate = workspace.join(&normalized);
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(metadata) => {
+            if metadata.file_type().is_dir() {
+                bail!("follow-up target may not be a folder");
+            }
+            if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
+                bail!("follow-up target path is not allowed");
+            }
+            let resolved = crate::tools::path_guard::resolve_existing(workspace, &normalized)
+                .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
+            let relative = resolved
+                .strip_prefix(&root)
+                .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if forbidden_target_relative(&relative) {
+                bail!("follow-up target path is sensitive");
+            }
+            let resolved_metadata = std::fs::metadata(&resolved)
+                .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
+            if resolved_metadata.is_dir() {
+                bail!("follow-up target may not be a folder");
+            }
+            if !resolved_metadata.is_file() {
+                bail!("follow-up target path is not allowed");
+            }
+            Ok(normalized)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::tools::path_guard::resolve_for_create(workspace, &normalized)
+                .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
+            let mut ancestor = candidate.as_path();
+            while let Some(parent) = ancestor.parent() {
+                if std::fs::symlink_metadata(parent).is_ok() {
+                    let canonical_parent = parent
+                        .canonicalize()
+                        .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
+                    let relative = canonical_parent
+                        .strip_prefix(&root)
+                        .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if forbidden_target_relative(&relative) {
+                        bail!("follow-up target path is sensitive");
+                    }
+                    break;
+                }
+                ancestor = parent;
+            }
+            Ok(normalized)
+        }
+        Err(_) => bail!("follow-up target path is not allowed"),
+    }
+}
+
+pub fn suggested_existing_targets(workspace: &Path, directive: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut targets = Vec::new();
+    for token in directive.split_whitespace() {
+        let token = token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '`' | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | '.'
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '、'
+                    | '。'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+            )
+        });
+        if token.is_empty() {
+            continue;
+        }
+        let Ok(normalized) = validate_target_path(workspace, token) else {
+            continue;
+        };
+        let candidate = workspace.join(&normalized);
+        if !candidate.is_file() {
+            continue;
+        }
+        if seen.insert(normalized.clone()) {
+            targets.push(normalized);
+        }
+    }
+    targets
+}
+
+fn forbidden_target_relative(relative: &str) -> bool {
+    crate::tools::sensitive_path::relative_path_is_sensitive(Path::new(relative))
+        || super::snapshot::relative_path_is_host_managed_target(relative)
 }

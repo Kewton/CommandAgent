@@ -166,7 +166,7 @@ fn freeze_from_full_inner(
     if unique.len() != check_ids.len() || unique.iter().any(|check| check.trim().is_empty()) {
         bail!("regression freeze check IDs must be non-empty and unique");
     }
-    let pinned = match pin_verified_contract(workspace, events_path) {
+    let pinned = match pin_verified_contract(workspace, events_path, profile) {
         Ok(pinned) => pinned,
         Err(reason) => PinnedContractChecks {
             pin_error: Some(reason),
@@ -218,6 +218,7 @@ fn freeze_from_full_inner(
 fn pin_verified_contract(
     workspace: Option<&Path>,
     events_path: &Path,
+    profile: &str,
 ) -> Result<PinnedContractChecks, String> {
     let workspace = workspace.ok_or_else(|| {
         "the follow-up workspace was unavailable when the checks were pinned".to_string()
@@ -250,10 +251,55 @@ fn pin_verified_contract(
         .or_else(|| {
             plan_final.and_then(|event| non_empty(string(event, "completion_contract_path")))
         })
-        .or_else(|| bound.and_then(|event| non_empty(string(event, "completion_contract_path"))))
-        .ok_or_else(|| {
-            "the last successful interval did not record a completion contract path".to_string()
-        })?;
+        .or_else(|| bound.and_then(|event| non_empty(string(event, "completion_contract_path"))));
+    let Some(contract_raw) = contract_raw else {
+        let profile_id = crate::planner::profile::ProfileId::parse(profile);
+        let runtime = crate::planner::profile::resolve_profile_runtime(profile);
+        let goal = interval
+            .iter()
+            .rev()
+            .find(|event| string(event, "event") == Some("tui_command_start"))
+            .and_then(|event| string(event, "goal"))
+            .unwrap_or("");
+        let capabilities = interval
+            .iter()
+            .rev()
+            .find_map(|event| event.get("required_capabilities").and_then(Value::as_array))
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if runtime.requires_completion_contract(&profile_id, goal, &capabilities) {
+            return Err(
+                "the last successful interval did not record a completion contract path"
+                    .to_string(),
+            );
+        }
+        let mut deliverables = BTreeSet::new();
+        let event_deliverables = plan_final
+            .map(|event| string_array(event, "required_final_artifacts"))
+            .unwrap_or_default()
+            .into_iter()
+            .chain(
+                bound
+                    .map(|event| string_array(event, "required_paths"))
+                    .unwrap_or_default(),
+            );
+        for path in event_deliverables {
+            crate::tools::path_guard::validate_workspace_relative(&path)
+                .map_err(|error| format!("invalid deliverable path {path}: {error}"))?;
+            deliverables.insert(path);
+        }
+        return Ok(PinnedContractChecks {
+            contract_absent: true,
+            deliverables: deliverables.into_iter().collect(),
+            ..PinnedContractChecks::default()
+        });
+    };
     let root = workspace
         .canonicalize()
         .map_err(|error| format!("the work folder is unavailable: {error}"))?;
@@ -325,6 +371,7 @@ fn pin_verified_contract(
         deliverables: deliverables.into_iter().collect(),
         check_file_hashes,
         pin_error: None,
+        ..PinnedContractChecks::default()
     })
 }
 
@@ -374,6 +421,11 @@ pub fn prepare_modification_continuation(
     let events = read_follow_up_events(events_path)?;
     let continuing = continuing_follow_up(&events)
         .filter(|previous| previous.directive_target_run_id == directive.artifact().target_run_id);
+    let scope = directive
+        .artifact()
+        .follow_up_scope
+        .clone()
+        .unwrap_or_else(FollowUpScope::any_file);
     let baseline = if let Some(previous) = continuing {
         let previous_baseline = load_baseline(&state_root, &previous.directive_hash)?;
         carry_baseline(
@@ -383,7 +435,7 @@ pub fn prepare_modification_continuation(
             directive.hash(),
             directive.artifact().round,
             &directive.artifact().target_run_id,
-            FollowUpScope::any_file(),
+            scope,
         )?
     } else {
         capture_baseline(
@@ -392,7 +444,7 @@ pub fn prepare_modification_continuation(
             directive.hash(),
             directive.artifact().round,
             &directive.artifact().target_run_id,
-            FollowUpScope::any_file(),
+            scope,
             Some(events_path),
         )?
     };
@@ -562,6 +614,11 @@ fn validate_artifact(artifact: &RegressionFreezeArtifact) -> anyhow::Result<()> 
     {
         bail!("regression freeze artifact is incomplete");
     }
+    if artifact.pinned.contract_absent
+        && (artifact.pinned.contract.is_some() || artifact.pinned.pin_error.is_some())
+    {
+        bail!("regression freeze contract absence is inconsistent");
+    }
     Ok(())
 }
 
@@ -718,6 +775,61 @@ mod tests {
         full_event(&events);
         assert!(
             freeze_from_full(root.path(), &events, "run-001", "python-cli", "create", &[]).is_err()
+        );
+    }
+
+    #[test]
+    fn no_contract_record_is_explicit_and_contract_profiles_still_fail() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let events = workspace.join("events.jsonl");
+        let stop = |profile: &str| {
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": profile,
+                "profile": profile,
+            })
+        };
+        std::fs::write(&events, format!("{}\n", stop("data"))).unwrap();
+        let freeze = freeze_from_full_with_workspace(
+            &workspace.join("freezes"),
+            workspace,
+            &events,
+            "run-001",
+            "data",
+            "inspect",
+            &["C1".to_string()],
+        )
+        .unwrap();
+        let pinned = &freeze.artifact().pinned;
+        assert!(pinned.contract_absent);
+        assert!(pinned.contract.is_none());
+        assert!(pinned.pin_error.is_none());
+
+        std::fs::write(&events, format!("{}\n", stop("nextjs"))).unwrap();
+        let freeze = freeze_from_full_with_workspace(
+            &workspace.join("freezes"),
+            workspace,
+            &events,
+            "run-001",
+            "nextjs",
+            "create",
+            &["C1".to_string()],
+        )
+        .unwrap();
+        let pinned = &freeze.artifact().pinned;
+        assert!(!pinned.contract_absent);
+        assert!(pinned.contract.is_none());
+        assert!(
+            pinned
+                .pin_error
+                .as_deref()
+                .is_some_and(|reason| reason.contains("completion contract path")),
+            "{pinned:?}"
         );
     }
 }

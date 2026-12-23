@@ -93,6 +93,8 @@ pub(super) struct FollowUpSummary {
     stop_reason: Option<String>,
     confirmed: bool,
     inspection_incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -160,6 +162,7 @@ impl FollowUpSummary {
             stop_reason: projection.stop_reason.as_deref().map(redact),
             confirmed: projection.confirmed,
             inspection_incomplete: projection.inspection_incomplete,
+            confirmation_source: projection.confirmation_source.as_deref().map(redact),
         }
     }
 }
@@ -251,7 +254,16 @@ pub async fn status(
     } else {
         FailureDiagnostics::default()
     };
-    if follow_up_failed && let Some(projection) = &follow_up {
+    let later_run_ended = follow_up
+        .as_ref()
+        .is_some_and(|projection| projection.later_run_started && !projection.later_run_running);
+    let later_run_failed =
+        later_run_ended && cli_terminal.or(terminal).is_some_and(terminal_failed_event);
+    let preserve_later_reason = follow_up_failed && later_run_failed;
+    if follow_up_failed
+        && !preserve_later_reason
+        && let Some(projection) = &follow_up
+    {
         failure_diagnostics.stop_reason = projection
             .stop_reason
             .as_deref()
@@ -286,7 +298,7 @@ pub async fn status(
         .or(terminal_details.stop_reason);
     if follow_up_pending {
         stop_reason = Some("verdict_pending".to_string());
-    } else if follow_up_failed {
+    } else if follow_up_failed && !preserve_later_reason {
         stop_reason = follow_up
             .as_ref()
             .and_then(|projection| projection.stop_reason.clone())
@@ -1099,6 +1111,14 @@ pub(super) enum CurrentTerminalState {
     VerdictPending,
     PendingDirective,
     Ready,
+}
+
+pub(super) fn terminal_failed_event(event: &Value) -> bool {
+    event.get("ok").and_then(Value::as_bool) == Some(false)
+        || matches!(
+            string(event, "status"),
+            Some("failed" | "interrupted" | "aborted" | "incomplete" | "partial")
+        )
 }
 
 pub(super) fn current_terminal_state(events: &[Value]) -> CurrentTerminalState {

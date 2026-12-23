@@ -41,6 +41,12 @@ const HOST_MANAGED_WORKSPACE_DIRECTORIES: &[&str] = &[
 pub const FOLLOW_UP_SCOPES_DIR: &str = "boundary-follow-up-scopes";
 pub const SENSITIVE_PATH_PLACEHOLDER: &str = "<redacted>";
 
+pub(crate) fn relative_path_is_host_managed_target(relative: &str) -> bool {
+    relative
+        .split('/')
+        .any(|component| HOST_MANAGED_WORKSPACE_DIRECTORIES.contains(&component))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotLimits {
     pub max_files: usize,

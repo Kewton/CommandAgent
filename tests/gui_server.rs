@@ -3414,7 +3414,11 @@ esac
     let directive = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
-        Some(&serde_json::json!({ "directive": "Preserve the verified behavior" })),
+        Some(&serde_json::json!({
+            "directive": "Preserve the verified behavior",
+            "permission": "any_file",
+            "targets": []
+        })),
     );
     assert_eq!(directive.status, 200, "{}", directive.body);
     let hash = directive.json()["directive_hash"]
@@ -3424,7 +3428,7 @@ esac
     let continued = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/{hash}"),
-        None,
+        Some(&serde_json::json!({ "permission": "any_file", "targets": [] })),
     );
     assert_eq!(continued.status, 202, "{}", continued.body);
     let generation = continued.json()["process_generation"]
@@ -4854,7 +4858,11 @@ esac\n"
     );
     assert_eq!(rejected.status, 422, "{}", rejected.body);
 
-    let directive_request = serde_json::json!({ "directive": "Keep the output sorted" });
+    let directive_request = serde_json::json!({
+        "directive": "Keep the output sorted",
+        "permission": "any_file",
+        "targets": []
+    });
     let proposed = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
@@ -4866,18 +4874,38 @@ esac\n"
         proposed_json["scrubbed_directive"],
         "Keep the output sorted"
     );
-    assert!(
-        proposed_json["directive_hash"]
-            .as_str()
-            .unwrap()
-            .starts_with("sha256:")
-    );
-    let duplicate = server.request(
+    let first_hash = proposed_json["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(first_hash.starts_with("sha256:"));
+    assert_eq!(proposed_json["proposal_version"], 2);
+    assert_eq!(proposed_json["selection_required"], false);
+    assert_eq!(proposed_json["permission"], "any_file");
+    assert_eq!(proposed_json["targets"], serde_json::json!([]));
+    let replacement = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
         Some(&directive_request),
     );
-    assert_eq!(duplicate.status, 409, "{}", duplicate.body);
+    assert_eq!(replacement.status, 200, "{}", replacement.body);
+    let replacement_json: serde_json::Value = serde_json::from_str(&replacement.body).unwrap();
+    let directive_hash = replacement_json["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(directive_hash, first_hash);
+    let stale_confirmation = serde_json::json!({
+        "permission": "any_file",
+        "targets": []
+    });
+    let stale = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{first_hash}"),
+        Some(&stale_confirmation),
+    );
+    assert_eq!(stale.status, 412, "{}", stale.body);
+    assert_eq!(stale.json()["code"], "trial_confirmation_stale");
     let wrong_hash = format!("sha256:{}", "f".repeat(64));
     let unconfirmed = server.request(
         "POST",
@@ -4886,11 +4914,10 @@ esac\n"
     );
     assert_eq!(unconfirmed.status, 400, "{}", unconfirmed.body);
 
-    let directive_hash = proposed_json["directive_hash"].as_str().unwrap();
     let continued = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/{directive_hash}"),
-        None,
+        Some(&stale_confirmation),
     );
     assert_eq!(continued.status, 202, "{}", continued.body);
     let continued_json = continued.json();
@@ -5087,7 +5114,11 @@ esac
         canonical_selected.to_string_lossy().as_ref()
     );
 
-    let directive = serde_json::json!({"directive": "Keep using the selected directory"});
+    let directive = serde_json::json!({
+        "directive": "Keep using the selected directory",
+        "permission": "any_file",
+        "targets": []
+    });
     let proposed = restarted.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
@@ -5101,7 +5132,7 @@ esac
     let continued = restarted.request(
         "POST",
         &format!("/api/sessions/{id}/directives/{hash}"),
-        None,
+        Some(&serde_json::json!({ "permission": "any_file", "targets": [] })),
     );
     assert_eq!(continued.status, 202, "{}", continued.body);
     wait_for_idle_lease(&restarted, gui_wait::IDLE_LEASE_TIMEOUT);

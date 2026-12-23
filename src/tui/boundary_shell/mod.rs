@@ -547,8 +547,41 @@ impl BoundaryShell {
     ) -> Option<directive::follow_up_scope::FollowUpProjection> {
         let events_path = self.audit_events_path.as_deref()?;
         let events = directive::follow_up_scope::read_follow_up_events(events_path).ok()?;
-        directive::follow_up_scope::continuing_follow_up(&events)
+        directive::follow_up_scope::unresolved_follow_up(&events)
             .filter(|projection| projection.directive_target_run_id == target_run_id)
+    }
+
+    fn gate_four_recovery_available(&self) -> bool {
+        let Some(events_path) = self.audit_events_path.as_deref() else {
+            return false;
+        };
+        directive::gate_four_recovery_available(events_path, self.workspace_root.as_deref())
+    }
+
+    pub fn directive_gate(&self, target_run_id: &str) -> anyhow::Result<&'static str> {
+        if self
+            .active_profile
+            .as_deref()
+            .is_some_and(generic_route::is_generic_profile)
+        {
+            bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
+        }
+        match &self.state {
+            BoundaryState::FailureReady(_) => {
+                if self.continuing_follow_up(target_run_id).is_some()
+                    && !self.gate_four_recovery_available()
+                {
+                    Ok("gate_3")
+                } else {
+                    Ok("gate_4")
+                }
+            }
+            BoundaryState::AcceptanceReady(_) => Ok("gate_3"),
+            BoundaryState::UnmeasuredComplete(_) => {
+                bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE)
+            }
+            _ => bail!("human directives are available only at Gate 3 or Gate 4"),
+        }
     }
 
     pub fn begin_directive(
@@ -557,29 +590,23 @@ impl BoundaryShell {
         target_run_id: &str,
         round: u32,
     ) -> anyhow::Result<&PersistedDirective> {
-        if self
-            .active_profile
-            .as_deref()
-            .is_some_and(generic_route::is_generic_profile)
-        {
-            bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
-        }
-        let (terminal, issued_gate) = match &self.state {
-            BoundaryState::FailureReady(terminal) => {
-                let gate = if self.continuing_follow_up(target_run_id).is_some() {
-                    "gate_3"
-                } else {
-                    "gate_4"
-                };
-                (terminal, gate)
+        self.begin_directive_with_selection(raw, target_run_id, round, None)
+    }
+
+    pub fn begin_directive_with_selection(
+        &mut self,
+        raw: &str,
+        target_run_id: &str,
+        round: u32,
+        selection: Option<directive::follow_up_scope::FollowUpScope>,
+    ) -> anyhow::Result<&PersistedDirective> {
+        let issued_gate = self.directive_gate(target_run_id)?;
+        let card_hash = match &self.state {
+            BoundaryState::AcceptanceReady(terminal) | BoundaryState::FailureReady(terminal) => {
+                terminal.card_hash.clone()
             }
-            BoundaryState::AcceptanceReady(terminal) => (terminal, "gate_3"),
-            BoundaryState::UnmeasuredComplete(_) => {
-                bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE)
-            }
-            _ => bail!("human directives are available only at Gate 3 or Gate 4"),
+            _ => unreachable!(),
         };
-        let card_hash = terminal.card_hash.clone();
         let directive = if issued_gate == "gate_4" {
             // v0 compatibility boundary: preserve the exact Gate 4 artifact bytes.
             directive::persist(
@@ -591,14 +618,19 @@ impl BoundaryShell {
                 self.workspace_root.as_deref(),
             )?
         } else {
-            directive::persist_for_gate(
+            let selection =
+                selection.unwrap_or_else(directive::follow_up_scope::FollowUpScope::any_file);
+            directive::persist_for_gate_with_selection(
                 &self.directive_root,
                 raw,
                 target_run_id,
                 round,
                 issued_gate,
-                self.audit_events_path.as_deref(),
-                self.workspace_root.as_deref(),
+                Some(&selection),
+                directive::DirectiveWriteContext {
+                    events_path: self.audit_events_path.as_deref(),
+                    workspace_root: self.workspace_root.as_deref(),
+                },
             )?
         };
         directive_session::record_directive(
@@ -606,17 +638,22 @@ impl BoundaryShell {
             &self.directive_root,
             &directive,
         )?;
-        crate::eval_events::emit(
-            self.audit_events_path.as_deref(),
-            json!({
-                "event": "human_directive_proposed",
-                "directive_hash": directive.hash(),
-                "directive_round": directive.artifact().round,
-                "directive_target_run_id": directive.artifact().target_run_id,
-                "issued_gate": directive.artifact().issued_gate,
-                "confirmation_required": true,
-            }),
-        );
+        let mut proposed_event = json!({
+            "event": "human_directive_proposed",
+            "directive_hash": directive.hash(),
+            "directive_round": directive.artifact().round,
+            "directive_target_run_id": directive.artifact().target_run_id,
+            "issued_gate": directive.artifact().issued_gate,
+            "confirmation_required": true,
+        });
+        if issued_gate == "gate_3"
+            && let Some(scope) = directive.artifact().follow_up_scope.as_ref()
+        {
+            proposed_event["proposal_version"] = json!(2);
+            proposed_event["permission"] = json!(scope.permission.as_str());
+            proposed_event["targets"] = json!(scope.targets);
+        }
+        crate::eval_events::emit(self.audit_events_path.as_deref(), proposed_event);
         self.state = BoundaryState::AwaitingDirectiveConfirmation {
             directive,
             card_hash,
@@ -638,20 +675,13 @@ impl BoundaryShell {
         {
             bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
         }
-        let acceptance = matches!(self.state, BoundaryState::AcceptanceReady(_));
-        if !acceptance && !matches!(self.state, BoundaryState::FailureReady(_)) {
-            bail!("directive restoration requires Gate 3 or Gate 4");
+        if !matches!(self.state, BoundaryState::AcceptanceReady(_)) {
+            if !matches!(self.state, BoundaryState::FailureReady(_)) {
+                bail!("directive restoration requires Gate 3 or Gate 4");
+            }
         }
         let directive = directive::load(&self.directive_root, directive_hash)?;
-        let issued_gate = if acceptance
-            || self
-                .continuing_follow_up(&directive.artifact().target_run_id)
-                .is_some()
-        {
-            "gate_3"
-        } else {
-            "gate_4"
-        };
+        let issued_gate = self.directive_gate(&directive.artifact().target_run_id)?;
         if directive.artifact().issued_gate != issued_gate {
             bail!("persisted directive gate differs from the current terminal gate");
         }
@@ -669,6 +699,30 @@ impl BoundaryShell {
             BoundaryState::AwaitingDirectiveConfirmation { directive, .. } => Ok(directive),
             _ => unreachable!(),
         }
+    }
+
+    fn load_carried_freeze(
+        &self,
+        previous: &directive::follow_up_scope::FollowUpProjection,
+        target_run_id: &str,
+    ) -> anyhow::Result<directive_regression::PersistedRegressionFreeze> {
+        let metadata = directive::load_run_metadata(
+            &self.directive_run_metadata_root,
+            &previous.directive_hash,
+        )?
+        .context("continuing follow-up has no previous run metadata")?;
+        if metadata.target_run_id != target_run_id {
+            bail!("continuing follow-up previous metadata targets a different lineage");
+        }
+        let freeze_hash = metadata
+            .regression_freeze_hash
+            .context("continuing follow-up has no pinned checks from the last confirmed success")?;
+        let freeze = directive_regression::load_freeze(&self.regression_freeze_root, &freeze_hash)?;
+        freeze.validate()?;
+        if freeze.artifact().target_run_id != target_run_id {
+            bail!("continuing follow-up pinned checks target a different lineage");
+        }
+        Ok(freeze)
     }
 
     pub fn prepare_confirmed_continuation(
@@ -689,29 +743,17 @@ impl BoundaryShell {
                         previous.directive_target_run_id == directive.artifact().target_run_id
                     });
                 let freeze = if let Some(previous) = continuing {
-                    let metadata = directive::load_run_metadata(
-                        &self.directive_run_metadata_root,
-                        &previous.directive_hash,
-                    )?
-                    .context("continuing follow-up has no previous run metadata")?;
-                    if metadata.target_run_id != directive.artifact().target_run_id {
-                        bail!("continuing follow-up previous metadata targets a different lineage");
-                    }
-                    let freeze_hash = metadata.regression_freeze_hash.context(
-                        "continuing follow-up has no pinned checks from the last confirmed success",
-                    )?;
-                    let freeze = directive_regression::load_freeze(
-                        &self.regression_freeze_root,
-                        &freeze_hash,
-                    )?;
-                    freeze.validate()?;
-                    if freeze.artifact().target_run_id != directive.artifact().target_run_id {
-                        bail!("continuing follow-up pinned checks target a different lineage");
-                    }
+                    let freeze =
+                        self.load_carried_freeze(&previous, &directive.artifact().target_run_id)?;
                     let previous_baseline = directive::follow_up_scope::load_baseline(
                         &state_root,
                         &previous.directive_hash,
                     )?;
+                    let scope = directive
+                        .artifact()
+                        .follow_up_scope
+                        .clone()
+                        .unwrap_or_else(directive::follow_up_scope::FollowUpScope::any_file);
                     directive::follow_up_scope::carry_baseline(
                         workspace,
                         &state_root,
@@ -719,7 +761,7 @@ impl BoundaryShell {
                         directive.hash(),
                         directive.artifact().round,
                         &directive.artifact().target_run_id,
-                        directive::follow_up_scope::FollowUpScope::any_file(),
+                        scope,
                     )?;
                     freeze
                 } else {
@@ -806,7 +848,13 @@ impl BoundaryShell {
                 directive::follow_up_scope::continuing_follow_up(&events).filter(|previous| {
                     previous.directive_target_run_id == directive.artifact().target_run_id
                 });
+            let scope = directive
+                .artifact()
+                .follow_up_scope
+                .clone()
+                .unwrap_or_else(directive::follow_up_scope::FollowUpScope::any_file);
             if let Some(previous) = continuing {
+                self.load_carried_freeze(&previous, &directive.artifact().target_run_id)?;
                 let previous_baseline = directive::follow_up_scope::load_baseline(
                     state_root,
                     &previous.directive_hash,
@@ -818,7 +866,7 @@ impl BoundaryShell {
                     directive.hash(),
                     directive.artifact().round,
                     &directive.artifact().target_run_id,
-                    directive::follow_up_scope::FollowUpScope::any_file(),
+                    scope,
                 )?;
             } else {
                 directive::follow_up_scope::capture_baseline(
@@ -827,7 +875,7 @@ impl BoundaryShell {
                     directive.hash(),
                     directive.artifact().round,
                     &directive.artifact().target_run_id,
-                    directive::follow_up_scope::FollowUpScope::any_file(),
+                    scope,
                     Some(events_path),
                 )?;
             }

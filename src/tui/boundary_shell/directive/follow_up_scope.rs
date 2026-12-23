@@ -40,12 +40,18 @@ pub struct PinnedContractChecks {
     pub contract_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub contract_absent: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliverables: Vec<String>,
     #[serde(default, skip_serializing_if = "map_is_empty")]
     pub check_file_hashes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_error: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn map_is_empty(map: &BTreeMap<String, String>) -> bool {
@@ -91,6 +97,9 @@ pub struct FollowUpProjection {
     pub inspection_incomplete: bool,
     pub child_succeeded: bool,
     pub later_run_started: bool,
+    pub later_run_running: bool,
+    pub plan_workspace_path: Option<String>,
+    pub confirmation_source: Option<String>,
 }
 
 pub struct HostVerdict {
@@ -104,6 +113,7 @@ pub struct HostVerdict {
     pub excluded_locations: Vec<String>,
     pub check_results: Vec<CheckResult>,
     pub frozen_check_ids: Vec<String>,
+    pub confirmation_source: Option<String>,
 }
 
 pub struct HostChildOutcome<'a> {
@@ -220,6 +230,17 @@ pub fn evaluate_host_verdict(
     } else {
         error_message.clone()
     };
+    let confirmation_source = if pinned.contract_absent
+        && pinned.contract.is_none()
+        && pinned.pin_error.is_none()
+        && confirmed
+        && check_failure.is_none()
+        && !inspection_incomplete
+    {
+        Some("confirmed by the child's last acceptance".to_string())
+    } else {
+        None
+    };
     HostVerdict {
         passed,
         confirmed: confirmed && !inspection_incomplete,
@@ -231,6 +252,7 @@ pub fn evaluate_host_verdict(
         excluded_locations,
         check_results,
         frozen_check_ids: check_ids.to_vec(),
+        confirmation_source,
     }
 }
 
@@ -265,6 +287,58 @@ fn run_pinned_checks(
             }],
             failure_reason: Some(format!("could not confirm: {error}")),
             excluded_locations: Vec::new(),
+        };
+    }
+    if pinned.contract_absent && pinned.contract.is_none() {
+        return match capture_against_baseline(workspace, baseline, limits) {
+            Ok(post) => {
+                let mut results = Vec::new();
+                let failure_reason = if &post.entries != pre_entries {
+                    let changed =
+                        diff_snapshots(pre_entries, &post.entries, &FollowUpScope::any_file());
+                    let message = format!(
+                        "workspace changed between the child's acceptance and the verdict: {}",
+                        changed.changed_files.join(", ")
+                    );
+                    results.push(CheckResult {
+                        id: "child_last_acceptance".to_string(),
+                        result: "failed".to_string(),
+                    });
+                    results.push(CheckResult {
+                        id: "workspace_after_check".to_string(),
+                        result: "failed".to_string(),
+                    });
+                    Some(message)
+                } else {
+                    results.push(CheckResult {
+                        id: "child_last_acceptance".to_string(),
+                        result: "passed".to_string(),
+                    });
+                    results.push(CheckResult {
+                        id: "workspace_after_check".to_string(),
+                        result: "passed".to_string(),
+                    });
+                    None
+                };
+                PinnedCheckRun {
+                    confirmed: true,
+                    results,
+                    failure_reason,
+                    excluded_locations: post.excluded_locations,
+                }
+            }
+            Err(error) => {
+                *inspection_incomplete = true;
+                PinnedCheckRun {
+                    confirmed: false,
+                    results: vec![CheckResult {
+                        id: "workspace_after_check".to_string(),
+                        result: "could not confirm".to_string(),
+                    }],
+                    failure_reason: Some(format!("could not confirm: {error}")),
+                    excluded_locations: Vec::new(),
+                }
+            }
         };
     }
     let Some(contract) = pinned.contract.as_ref() else {
@@ -474,9 +548,17 @@ fn check_results_for_report(
             || !report.compile_errors.is_empty()
             || !report.python_tracebacks.is_empty()
             || !report.verifier_command_false_negatives.is_empty();
+        let not_run = !failed && !report.dependency_missing.is_empty();
         results.push(CheckResult {
             id: format!("profile:{profile}"),
-            result: if failed { "failed" } else { "passed" }.to_string(),
+            result: if failed {
+                "failed"
+            } else if not_run {
+                "not run"
+            } else {
+                "passed"
+            }
+            .to_string(),
         });
     }
     if !report.dependency_missing.is_empty() {
@@ -525,6 +607,7 @@ pub fn emit_host_verdict(
             "targets": scope.targets,
             "check_results": verdict.check_results,
             "frozen_check_ids": verdict.frozen_check_ids,
+            "confirmation_source": verdict.confirmation_source,
         }),
     )
 }
@@ -606,6 +689,9 @@ fn incomplete_projection(reason: String) -> FollowUpProjection {
         inspection_incomplete: true,
         child_succeeded: false,
         later_run_started: false,
+        later_run_running: false,
+        plan_workspace_path: None,
+        confirmation_source: None,
     }
 }
 
@@ -622,6 +708,8 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
         ));
     };
     let (interval_end, later_run_started) = follow_up_interval_end(events, marker_index);
+    let later_run_running =
+        later_run_started && later_run_is_running(&events[interval_end..events.len()]);
     let slice = &events[marker_index + 1..interval_end];
     let segment = follow_up_segment(
         slice,
@@ -630,15 +718,30 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
         &directive_target_run_id,
     );
     let child_stop = segment.child_stop;
-    let verdict_event = segment.verdict;
-    let end_event = segment.end;
-    let state = segment.state;
+    let full_slice = &events[marker_index + 1..];
+    let matches_identity = |event: &Value| {
+        string(event, "directive_hash") == Some(directive_hash.as_str())
+            && event.get("directive_round").and_then(Value::as_u64) == Some(directive_round)
+            && string(event, "directive_target_run_id") == Some(directive_target_run_id.as_str())
+    };
+    let verdict_event = full_slice.iter().rev().find(|event| {
+        string(event, "event") == Some(host_verdict_event_name()) && matches_identity(event)
+    });
+    let end_event = full_slice.iter().rev().find(|event| {
+        string(event, "event") == Some("human_directive_continuation_stopped")
+            && matches_identity(event)
+    });
+    let mut state = follow_up_state(child_stop, verdict_event, end_event);
+    if later_run_running {
+        state = FollowUpVerdictState::Running;
+    }
     let child_succeeded = child_stop.is_some_and(is_full_stop);
     let verdict_passed = verdict_event.is_some_and(|event| {
         event.get("ok").and_then(Value::as_bool) == Some(true)
             && string(event, "verdict") == Some("passed")
     });
     let end_ok = end_event.and_then(|event| event.get("ok").and_then(Value::as_bool));
+    let plan_workspace_path = string(marker, "continuation_plan_path").map(str::to_string);
     let mut projection = FollowUpProjection {
         state,
         directive_hash,
@@ -658,6 +761,9 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
         inspection_incomplete: false,
         child_succeeded,
         later_run_started,
+        later_run_running,
+        plan_workspace_path,
+        confirmation_source: None,
     };
     if let Some(verdict) = verdict_event {
         projection.changed_files = string_list(verdict.get("changed_files"));
@@ -695,6 +801,7 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
             .get("inspection_incomplete")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        projection.confirmation_source = string(verdict, "confirmation_source").map(str::to_string);
     } else if let Some(stop) = child_stop {
         projection.stop_reason = string(stop, "stop_reason").map(str::to_string);
     }
@@ -714,7 +821,9 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
         projection.stop_reason =
             Some("could not confirm: follow-up records are incomplete".to_string());
     }
-    if later_run_started && state != FollowUpVerdictState::Passed {
+    if later_run_running {
+        projection.stop_reason = None;
+    } else if later_run_started && state != FollowUpVerdictState::Passed {
         let base = projection
             .stop_reason
             .take()
@@ -724,16 +833,180 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
     Some(projection)
 }
 
-pub fn continuing_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
+fn later_run_is_running(events: &[Value]) -> bool {
+    let mut running = false;
+    for event in events {
+        match string(event, "event") {
+            Some("run_start" | "tui_command_start" | "human_directive_continuation_started") => {
+                running = true;
+            }
+            Some("tui_command_stop" | "gui_trial_stop_completed" | "run_stop") => {
+                running = false;
+            }
+            _ => {}
+        }
+    }
+    running
+}
+
+pub fn unresolved_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
     let projection = project_follow_up(events)?;
-    if projection.state == FollowUpVerdictState::Failed
-        && projection.child_succeeded
-        && !projection.directive_hash.is_empty()
+    if matches!(
+        projection.state,
+        FollowUpVerdictState::Pending | FollowUpVerdictState::Failed
+    ) && !projection.directive_hash.is_empty()
     {
         Some(projection)
     } else {
         None
     }
+}
+
+pub fn continuing_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
+    unresolved_follow_up(events)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckAgainError {
+    NotCheckable,
+    RecordsUnavailable,
+}
+
+impl CheckAgainError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotCheckable => "trial_follow_up_not_checkable",
+            Self::RecordsUnavailable => "trial_follow_up_records_unavailable",
+        }
+    }
+
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::NotCheckable => "the latest follow-up has no unresolved host verdict to check",
+            Self::RecordsUnavailable => {
+                "the pinned checks or snapshot for the last confirmed success are unavailable"
+            }
+        }
+    }
+}
+
+pub struct CheckAgainRecords {
+    pub projection: FollowUpProjection,
+    pub baseline: FollowUpBaseline,
+    pub pinned: PinnedContractChecks,
+    pub check_ids: Vec<String>,
+}
+
+pub fn load_check_again_records(
+    state_root: &Path,
+    workspace: &Path,
+    events_path: &Path,
+) -> Result<CheckAgainRecords, CheckAgainError> {
+    let events =
+        read_follow_up_events(events_path).map_err(|_| CheckAgainError::RecordsUnavailable)?;
+    let projection = project_follow_up(&events).ok_or(CheckAgainError::NotCheckable)?;
+    if !matches!(
+        projection.state,
+        FollowUpVerdictState::Pending | FollowUpVerdictState::Failed
+    ) || !projection.child_succeeded
+        || projection.directive_hash.is_empty()
+    {
+        return Err(CheckAgainError::NotCheckable);
+    }
+    let baseline = load_baseline(state_root, &projection.directive_hash)
+        .map_err(|_| CheckAgainError::RecordsUnavailable)?;
+    validate_baseline_for_continuation(
+        &baseline,
+        &projection.directive_hash,
+        projection.directive_round,
+        &projection.directive_target_run_id,
+    )
+    .map_err(|_| CheckAgainError::RecordsUnavailable)?;
+    let freeze_hash = crate::tui::boundary_shell::directive::regression_freeze_hash_for(
+        &state_root.join("boundary-directive-runs"),
+        &projection.directive_hash,
+    )
+    .map_err(|_| CheckAgainError::RecordsUnavailable)?
+    .or_else(|| freeze_hash_from_plan(workspace, projection.plan_workspace_path.as_deref()))
+    .ok_or(CheckAgainError::RecordsUnavailable)?;
+    let freeze = crate::tui::boundary_shell::directive_regression::load_freeze(
+        &state_root.join("boundary-regression-freezes"),
+        &freeze_hash,
+    )
+    .map_err(|_| CheckAgainError::RecordsUnavailable)?;
+    freeze
+        .validate()
+        .map_err(|_| CheckAgainError::RecordsUnavailable)?;
+    if freeze.artifact().target_run_id != projection.directive_target_run_id {
+        return Err(CheckAgainError::RecordsUnavailable);
+    }
+    let pinned = freeze.artifact().pinned.clone();
+    if pinned.pin_error.is_some() || (pinned.contract.is_none() && !pinned.contract_absent) {
+        return Err(CheckAgainError::RecordsUnavailable);
+    }
+    Ok(CheckAgainRecords {
+        projection,
+        baseline,
+        pinned,
+        check_ids: freeze.artifact().check_ids.clone(),
+    })
+}
+
+fn freeze_hash_from_plan(workspace: &Path, plan_relative: Option<&str>) -> Option<String> {
+    let plan_relative = plan_relative?;
+    let plan = crate::tools::path_guard::resolve_existing(workspace, plan_relative).ok()?;
+    let text = std::fs::read_to_string(plan).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("regression_freeze_hash:") {
+            let value = rest.trim().trim_matches('"').trim_matches('\'');
+            if value.starts_with("sha256:") && value.len() == 71 {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn run_check_again(
+    workspace: &Path,
+    events_path: &Path,
+    records: &CheckAgainRecords,
+    limits: SnapshotLimits,
+) -> anyhow::Result<HostVerdict> {
+    let verdict = evaluate_host_verdict(
+        workspace,
+        &records.baseline,
+        &records.pinned,
+        HostChildOutcome {
+            ok: true,
+            output: None,
+            error: None,
+            stop_reason: None,
+            verification: Ok(()),
+        },
+        &records.check_ids,
+        limits,
+    );
+    emit_host_verdict(
+        events_path,
+        &records.projection.directive_hash,
+        records.projection.directive_round,
+        &records.projection.directive_target_run_id,
+        &records.baseline.scope,
+        &verdict,
+    )?;
+    crate::eval_events::append_event_failsafe(
+        Some(events_path),
+        json!({
+            "event": "human_directive_continuation_stopped",
+            "directive_hash": records.projection.directive_hash,
+            "directive_round": records.projection.directive_round,
+            "directive_target_run_id": records.projection.directive_target_run_id,
+            "stop_reason": verdict.stop_reason,
+            "ok": verdict.passed,
+        }),
+    )?;
+    Ok(verdict)
 }
 
 fn marker_identity(marker: &Value) -> Option<(String, u64, String)> {
@@ -756,38 +1029,19 @@ fn marker_is_host_follow_up(marker: &Value) -> bool {
 struct FollowUpSegment<'a> {
     state: FollowUpVerdictState,
     child_stop: Option<&'a Value>,
-    verdict: Option<&'a Value>,
-    end: Option<&'a Value>,
 }
 
-fn follow_up_segment<'a>(
-    slice: &'a [Value],
-    hash: &str,
-    round: u64,
-    run: &str,
-) -> FollowUpSegment<'a> {
-    let child_stop = slice
-        .iter()
-        .rev()
-        .find(|event| string(event, "event") == Some("tui_command_stop"));
-    let matches_identity = |event: &Value| {
-        string(event, "directive_hash") == Some(hash)
-            && event.get("directive_round").and_then(Value::as_u64) == Some(round)
-            && string(event, "directive_target_run_id") == Some(run)
-    };
-    let verdict = slice.iter().rev().find(|event| {
-        string(event, "event") == Some(host_verdict_event_name()) && matches_identity(event)
-    });
-    let end = slice.iter().rev().find(|event| {
-        string(event, "event") == Some("human_directive_continuation_stopped")
-            && matches_identity(event)
-    });
+fn follow_up_state(
+    child_stop: Option<&Value>,
+    verdict: Option<&Value>,
+    end: Option<&Value>,
+) -> FollowUpVerdictState {
     let verdict_passed = verdict.is_some_and(|event| {
         event.get("ok").and_then(Value::as_bool) == Some(true)
             && string(event, "verdict") == Some("passed")
     });
     let end_ok = end.and_then(|event| event.get("ok").and_then(Value::as_bool));
-    let state = match (child_stop, verdict, end) {
+    match (child_stop, verdict, end) {
         (None, None, None) => FollowUpVerdictState::Running,
         (None, None, Some(_)) => {
             if end_ok == Some(true) {
@@ -818,13 +1072,33 @@ fn follow_up_segment<'a>(
                 FollowUpVerdictState::Failed
             }
         }
-    };
-    FollowUpSegment {
-        state,
-        child_stop,
-        verdict,
-        end,
     }
+}
+
+fn follow_up_segment<'a>(
+    slice: &'a [Value],
+    hash: &str,
+    round: u64,
+    run: &str,
+) -> FollowUpSegment<'a> {
+    let child_stop = slice
+        .iter()
+        .rev()
+        .find(|event| string(event, "event") == Some("tui_command_stop"));
+    let matches_identity = |event: &Value| {
+        string(event, "directive_hash") == Some(hash)
+            && event.get("directive_round").and_then(Value::as_u64) == Some(round)
+            && string(event, "directive_target_run_id") == Some(run)
+    };
+    let verdict = slice.iter().rev().find(|event| {
+        string(event, "event") == Some(host_verdict_event_name()) && matches_identity(event)
+    });
+    let end = slice.iter().rev().find(|event| {
+        string(event, "event") == Some("human_directive_continuation_stopped")
+            && matches_identity(event)
+    });
+    let state = follow_up_state(child_stop, verdict, end);
+    FollowUpSegment { state, child_stop }
 }
 
 fn follow_up_interval_end(events: &[Value], marker_index: usize) -> (usize, bool) {
@@ -1112,6 +1386,7 @@ mod tests {
             contract_sha256: Some(sha256_hex(
                 &std::fs::read(root.join(contract_path)).unwrap(),
             )),
+            contract_absent: false,
             deliverables: vec!["README.md".to_string()],
             check_file_hashes: BTreeMap::from([(
                 "verify_check.py".to_string(),
@@ -1183,6 +1458,7 @@ mod tests {
             contract: Some(contract),
             contract_path: Some(contract_path.to_string()),
             contract_sha256: None,
+            contract_absent: false,
             deliverables: vec!["README.md".to_string()],
             check_file_hashes: BTreeMap::from([(
                 "verify_check.py".to_string(),
@@ -1228,7 +1504,7 @@ mod tests {
     #[test]
     fn checks_that_did_not_run_are_not_passed() {
         let workspace = tempfile::tempdir().unwrap();
-        let contract: CompletionContract = serde_json::from_str(
+        let contract: CompletionContract = serde_json::from_str::<CompletionContract>(
             r#"{"required_paths":[],"verify_commands":["python3 verify_check.py"]}"#,
         )
         .unwrap()
@@ -1386,5 +1662,128 @@ mod tests {
             child_full,
         ];
         assert!(project_follow_up(&resolved_later).is_none());
+    }
+
+    #[test]
+    fn later_run_running_is_running_until_it_ends() {
+        let marker = json!({
+            "event": "human_directive_continuation_started",
+            "directive_hash": "sha256:abc",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "host_verdict_required": true,
+        });
+        let child_full = json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+            "effective_profile": "python-cli",
+        });
+        let failed_verdict = json!({
+            "event": "follow_up_host_verdict",
+            "directive_hash": "sha256:abc",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": false,
+            "verdict": "failed",
+            "stop_reason": "out.txt [out-of-target]",
+            "changed_files": ["out.txt"],
+            "changed_file_count": 1,
+            "changes": [{"path": "out.txt", "change": "modified"}],
+            "out_of_target_files": ["out.txt"],
+            "out_of_target_count": 1,
+            "excluded_locations": [],
+            "permission": "only_these_files",
+            "targets": ["README.md"],
+            "check_results": [],
+        });
+        let failed_end = json!({
+            "event": "human_directive_continuation_stopped",
+            "directive_hash": "sha256:abc",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": false,
+            "stop_reason": "out.txt [out-of-target]",
+        });
+        let running = vec![
+            marker.clone(),
+            child_full.clone(),
+            failed_verdict.clone(),
+            failed_end.clone(),
+            json!({"event": "run_start"}),
+        ];
+        let projection = project_follow_up(&running).unwrap();
+        assert_eq!(projection.state, FollowUpVerdictState::Running);
+        assert!(projection.later_run_running);
+        assert!(projection.stop_reason.is_none(), "{projection:?}");
+
+        let mut ended_failed = running;
+        ended_failed.push(json!({
+            "event": "tui_command_stop",
+            "ok": false,
+            "status": "failed",
+            "stop_reason": "later run failed",
+            "effective_profile": "python-cli",
+        }));
+        let projection = project_follow_up(&ended_failed).unwrap();
+        assert_eq!(projection.state, FollowUpVerdictState::Failed);
+        assert!(!projection.later_run_running);
+        assert_eq!(projection.changed_files, vec!["out.txt".to_string()]);
+        assert!(
+            projection
+                .stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("follow-up confirmation still pending")),
+            "{projection:?}"
+        );
+    }
+
+    #[test]
+    fn contract_absent_stand_in_names_the_child_acceptance_source() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let baseline = capture_baseline(
+            root,
+            &root.join("state"),
+            &format!("sha256:{}", "a".repeat(64)),
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            None,
+        )
+        .unwrap();
+        let pinned = PinnedContractChecks {
+            contract_absent: true,
+            deliverables: vec!["README.md".to_string()],
+            ..PinnedContractChecks::default()
+        };
+        let verdict = evaluate_host_verdict(
+            root,
+            &baseline,
+            &pinned,
+            HostChildOutcome {
+                ok: true,
+                output: Some("done".to_string()),
+                error: None,
+                stop_reason: None,
+                verification: Ok(()),
+            },
+            &["N1".to_string()],
+            SnapshotLimits::default(),
+        );
+        assert!(verdict.passed, "{}", verdict.stop_reason);
+        assert_eq!(
+            verdict.confirmation_source.as_deref(),
+            Some("confirmed by the child's last acceptance")
+        );
+        assert!(
+            verdict
+                .check_results
+                .iter()
+                .any(|item| { item.id == "child_last_acceptance" && item.result == "passed" })
+        );
     }
 }

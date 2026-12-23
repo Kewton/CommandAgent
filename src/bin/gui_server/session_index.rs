@@ -302,11 +302,27 @@ async fn session_projection(
         };
     }
     if follow_up_state == Some(FollowUpVerdictState::Failed) {
+        let later_run_ended = follow_up.as_ref().is_some_and(|projection| {
+            projection.later_run_started && !projection.later_run_running
+        });
+        let later_run_failed = later_run_ended
+            && current_events
+                .iter()
+                .rev()
+                .find(|event| {
+                    matches!(
+                        event.get("event").and_then(Value::as_str),
+                        Some("tui_command_stop" | "gui_trial_stop_completed")
+                    )
+                })
+                .is_some_and(super::sessions::terminal_failed_event);
         let mut failure_diagnostics = project_diagnostics(current_events);
-        failure_diagnostics.stop_reason = follow_up
-            .as_ref()
-            .and_then(|projection| projection.stop_reason.as_deref())
-            .map(|value| super::public_projection::text(value, execution_root));
+        if !later_run_failed {
+            failure_diagnostics.stop_reason = follow_up
+                .as_ref()
+                .and_then(|projection| projection.stop_reason.as_deref())
+                .map(|value| super::public_projection::text(value, execution_root));
+        }
         failure_diagnostics.redact_execution_root(execution_root);
         return SessionProjection {
             gate: Some("gate_4"),
@@ -715,5 +731,91 @@ mod tests {
         let projection = session_projection(&path, temp.path(), false).await;
         assert_eq!(projection.status, "completed");
         assert_eq!(projection.gate, Some("gate_3"));
+    }
+
+    #[tokio::test]
+    async fn later_run_reports_running_success_and_failure_with_pending_follow_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        let write = |events: &[Value]| {
+            std::fs::write(
+                &path,
+                events
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n",
+            )
+            .unwrap();
+        };
+        let unresolved = || {
+            vec![
+                initial_stop(),
+                marker(),
+                child_stop(),
+                verdict(false),
+                end(false),
+            ]
+        };
+        let mut running = unresolved();
+        running.push(serde_json::json!({"event": "run_start"}));
+        write(&running);
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_eq!(projection.status, "running");
+        assert_eq!(projection.gate, Some("gate_2"));
+        let follow_up = serde_json::to_value(&projection.follow_up).unwrap();
+        assert_eq!(follow_up["state"], "running");
+        assert!(follow_up["stop_reason"].is_null());
+
+        let mut failed = running.clone();
+        failed.push(serde_json::json!({
+            "event": "tui_command_stop",
+            "ok": false,
+            "status": "failed",
+            "stop_reason": "later run failed",
+            "effective_profile": "python-cli",
+        }));
+        write(&failed);
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_eq!(projection.status, "failed");
+        assert_eq!(projection.gate, Some("gate_4"));
+        assert_eq!(
+            projection.failure_diagnostics.stop_reason.as_deref(),
+            Some("later run failed")
+        );
+        let follow_up = serde_json::to_value(&projection.follow_up).unwrap();
+        assert!(
+            follow_up["stop_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("follow-up confirmation still pending")),
+            "{follow_up}"
+        );
+
+        let mut succeeded = unresolved();
+        succeeded.push(serde_json::json!({"event": "run_start"}));
+        succeeded.push(serde_json::json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+            "effective_profile": "python-cli",
+            "stop_reason": "completed",
+        }));
+        write(&succeeded);
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_ne!(projection.status, "completed");
+        assert_eq!(projection.status, "failed");
+        assert_eq!(projection.gate, Some("gate_4"));
+        assert!(
+            projection
+                .failure_diagnostics
+                .stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("follow-up confirmation still pending")),
+            "{:?}",
+            projection.failure_diagnostics
+        );
     }
 }

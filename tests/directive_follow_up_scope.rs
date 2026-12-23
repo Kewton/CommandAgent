@@ -1004,7 +1004,26 @@ fn failed_follow_up_continues_with_previous_pinned_checks_and_baseline() {
         })
         .unwrap();
     let recorded = event_lines(&events);
-    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    let verdicts = recorded
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event.get("event").and_then(Value::as_str) == Some("follow_up_host_verdict")
+        })
+        .collect::<Vec<_>>();
+    assert!(verdicts.len() >= 2, "{recorded:?}");
+    assert_eq!(
+        recorded[verdicts[0].0]["ok"],
+        Value::Bool(false),
+        "{recorded:?}"
+    );
+    let verdict = verdicts
+        .iter()
+        .find_map(|(index, event)| {
+            (event.get("directive_hash").and_then(Value::as_str) == Some(directive2.hash()))
+                .then_some(*index)
+        })
+        .unwrap_or_else(|| panic!("missing second follow-up verdict: {recorded:?}"));
     assert_eq!(recorded[verdict]["ok"], Value::Bool(true), "{recorded:?}");
     assert_eq!(
         recorded[verdict]["changed_files"],
@@ -1018,4 +1037,112 @@ fn failed_follow_up_continues_with_previous_pinned_checks_and_baseline() {
         }),
         "{recorded:?}"
     );
+}
+
+#[test]
+fn follow_up_dead_ends_continue_as_gate_three_with_last_success_checks_and_baseline() {
+    for mode in ["failed_then_recovery", "static", "no_stop"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let events = root.join("events.jsonl");
+        let (mut shell, identity) = gate_three_shell(root, &events);
+        std::fs::write(root.join("README.md"), "OK\n").unwrap();
+        write_contract(
+            root,
+            &["README.md"],
+            "python3 verify_check.py",
+            Some("print('ok')\n"),
+        );
+        let directive = shell
+            .begin_directive("first follow-up", "run-001", 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(directive.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(root, &events, &identity, &directive)
+            .unwrap();
+        let freeze_hash = continuation
+            .regression_freeze
+            .as_ref()
+            .unwrap()
+            .hash()
+            .to_string();
+        let baseline = load_baseline(root, directive.hash()).unwrap();
+
+        let closure_events = events.clone();
+        let closure_root = root.to_path_buf();
+        let result = shell.dispatch_directive(&continuation, || -> anyhow::Result<String> {
+            match mode {
+                "failed_then_recovery" => {
+                    commandagent::eval_events::emit(
+                        Some(&closure_events),
+                        json!({
+                            "event": "tui_command_stop",
+                            "ok": false,
+                            "status": "failed",
+                            "stop_reason": "child failed",
+                            "effective_profile": "ingest",
+                        }),
+                    );
+                    Err(anyhow::Error::msg("child failed"))
+                }
+                "static" => {
+                    std::fs::write(closure_root.join("README.md"), "static\n").unwrap();
+                    commandagent::eval_events::emit(
+                        Some(&closure_events),
+                        json!({
+                            "event": "tui_command_stop",
+                            "ok": true,
+                            "status": "completed",
+                            "assurance_level": "static",
+                            "final_acceptance_status": "static",
+                            "effective_profile": "ingest",
+                        }),
+                    );
+                    Ok("static".to_string())
+                }
+                _ => Ok("no stop".to_string()),
+            }
+        });
+        assert!(result.is_err(), "{mode}: {result:?}");
+        if mode == "failed_then_recovery" {
+            commandagent::eval_events::emit(Some(&events), json!({"event": "run_start"}));
+            emit_full_follow_up_stop(&events);
+        }
+
+        let mut restored =
+            BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()))
+                .with_workspace_root(root.to_path_buf());
+        let restored_identity = restored.restore_latest_terminal().unwrap().unwrap();
+        assert!(
+            matches!(restored.state(), BoundaryState::FailureReady(_)),
+            "{mode}"
+        );
+        let round = restored.next_directive_round("run-001").unwrap();
+        let directive2 = restored
+            .begin_directive("second follow-up", "run-001", round)
+            .unwrap()
+            .clone();
+        assert_eq!(directive2.artifact().issued_gate, "gate_3", "{mode}");
+        restored.confirm_directive(directive2.hash()).unwrap();
+        let continuation2 = restored
+            .prepare_confirmed_continuation(root, &events, &restored_identity, &directive2)
+            .unwrap();
+        let freeze = continuation2.regression_freeze.as_ref().unwrap();
+        assert_eq!(freeze.hash(), freeze_hash, "{mode}");
+        assert_eq!(
+            freeze
+                .artifact()
+                .pinned
+                .contract
+                .as_ref()
+                .unwrap()
+                .verify_commands,
+            vec!["python3 verify_check.py".to_string()],
+            "{mode}"
+        );
+        let carried = load_baseline(root, directive2.hash()).unwrap();
+        assert_eq!(carried.entries, baseline.entries, "{mode}");
+        assert_eq!(carried.scope, baseline.scope, "{mode}");
+    }
 }
