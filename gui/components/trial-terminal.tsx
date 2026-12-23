@@ -291,7 +291,7 @@ function visibleFailureExplanation(session: PolledSession): FailureExplanation |
   const explanation = session.failure_explanation ?? null;
   const recoveryPlan = session.recovery_plan;
   if (explanation === null) {
-    if (recoveryPlan === undefined || recoveryPlan.path === null) {
+    if (recoveryPlan === undefined || !recoveryPlan.runnable || recoveryPlan.path === null) {
       return null;
     }
     return recoveryOnlyFailureExplanation(session, recoveryPlan.path);

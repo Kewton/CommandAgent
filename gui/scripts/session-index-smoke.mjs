@@ -1272,6 +1272,28 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
       previous_run_notice: null,
     },
   };
+  const successfulStaticPreviousPlanPayload = {
+    ...base,
+    gate: "gate_4",
+    status: "completed",
+    verdict: "static",
+    assurance: "static",
+    assurance_reason: null,
+    stop_reason: "completed",
+    next_action: "none",
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [],
+    },
+    failure_explanation: null,
+    recovery_plan: {
+      runnable: false,
+      path: bounded(".commandagent/plans/recovery.yaml"),
+      from_previous_run: true,
+      previous_run_notice: previousPlanNotice,
+    },
+  };
   let payload = passingPayload;
   try {
     await page.route("**/api/**", async (route) => {
@@ -1437,6 +1459,13 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
     const refusedOpenButtonVisible =
       (await refusedOpenButton.count()) === 1 && (await refusedOpenButton.isVisible());
 
+    payload = successfulStaticPreviousPlanPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const successfulStaticNoFailureCard =
+      (await page.locator("[data-testid='terminal-failure-explanation']").count()) === 0 &&
+      (await page.locator("[data-testid='terminal-failure-diagnostics']").count()) === 0;
+
     return {
       verification_passing_state: passingState,
       verification_failing_state: failingState,
@@ -1451,6 +1480,7 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
       no_new_plan_recovery_notice: noNewPlanRecoveryNotice,
       refused_recovery_button_disabled: refusedRecoveryButtonDisabled,
       refused_open_button_visible: refusedOpenButtonVisible,
+      successful_static_no_failure_card: successfulStaticNoFailureCard,
       ok:
         verificationColours &&
         manualRecoveryApart &&
@@ -1462,7 +1492,8 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
         noNewPlanRecoveryButton &&
         noNewPlanRecoveryNotice &&
         refusedRecoveryButtonDisabled &&
-        refusedOpenButtonVisible,
+        refusedOpenButtonVisible &&
+        successfulStaticNoFailureCard,
     };
   } finally {
     await page.close();
