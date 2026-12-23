@@ -4883,13 +4883,23 @@ esac\n"
     assert_eq!(proposed_json["selection_required"], false);
     assert_eq!(proposed_json["permission"], "any_file");
     assert_eq!(proposed_json["targets"], serde_json::json!([]));
+    let replacement_request = serde_json::json!({
+        "directive": "Keep the output sorted",
+        "permission": "only_these_files",
+        "targets": ["cli/main.py"]
+    });
     let replacement = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
-        Some(&directive_request),
+        Some(&replacement_request),
     );
     assert_eq!(replacement.status, 200, "{}", replacement.body);
     let replacement_json: serde_json::Value = serde_json::from_str(&replacement.body).unwrap();
+    assert_eq!(replacement_json["permission"], "only_these_files");
+    assert_eq!(
+        replacement_json["targets"],
+        serde_json::json!(["cli/main.py"])
+    );
     let directive_hash = replacement_json["directive_hash"]
         .as_str()
         .unwrap()
@@ -4914,10 +4924,14 @@ esac\n"
     );
     assert_eq!(unconfirmed.status, 400, "{}", unconfirmed.body);
 
+    let confirmed_selection = serde_json::json!({
+        "permission": "only_these_files",
+        "targets": ["cli/main.py"]
+    });
     let continued = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/{directive_hash}"),
-        Some(&stale_confirmation),
+        Some(&confirmed_selection),
     );
     assert_eq!(continued.status, 202, "{}", continued.body);
     let continued_json = continued.json();
