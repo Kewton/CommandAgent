@@ -127,6 +127,7 @@ pub fn prepare_modification_continuation(
     workspace: &Path,
     directive: &PersistedDirective,
     freeze: PersistedRegressionFreeze,
+    goal: &str,
     history: Option<&str>,
 ) -> anyhow::Result<DirectiveContinuation> {
     directive.validate()?;
@@ -151,16 +152,28 @@ Frozen checks: {}",
     }
     prompt.push_str("\n\n");
     prompt.push_str(&rendered_directive);
+    let confirmation_prompt = format!(
+        "Re-run the frozen contract checks in the existing workspace and repair only regressions.\n\
+Regression freeze: {}\n\
+Frozen checks: {}",
+        freeze.hash,
+        freeze.artifact.check_ids.join(", ")
+    );
     let plan = crate::planner::ultra_plan::UltraPlan {
-        goal: "Apply a confirmed post-full boundary directive without regressing acceptance"
-            .to_string(),
+        goal: goal.to_string(),
         profile: freeze.artifact.profile.clone(),
         style: "default".to_string(),
         intent: freeze.artifact.intent.clone(),
-        phases: vec![crate::planner::ultra_plan::UltraPhase {
-            id: "implement-fix".to_string(),
-            prompt,
-        }],
+        phases: vec![
+            crate::planner::ultra_plan::UltraPhase {
+                id: "implement-fix".to_string(),
+                prompt,
+            },
+            crate::planner::ultra_plan::UltraPhase {
+                id: "confirm-regressions".to_string(),
+                prompt: confirmation_prompt,
+            },
+        ],
     };
     let mut rendered = format!(
         "# anvil-directive-modification\n\
@@ -201,7 +214,13 @@ pub fn verify_preserved_full(
     events_path: &Path,
 ) -> anyhow::Result<()> {
     freeze.validate()?;
-    let event = latest_stop_event(events_path)?;
+    let event = stop_event_after_continuation_start(events_path)?;
+    let Some(event) = event else {
+        bail!(
+            "post-full modification has no stop event after continuation start for frozen checks: {}",
+            freeze.artifact.check_ids.join(", ")
+        );
+    };
     if !is_full(&event) {
         bail!(
             "post-full modification regressed frozen checks: {}",
@@ -217,6 +236,27 @@ pub fn verify_preserved_full(
         bail!("post-full modification changed the frozen profile");
     }
     Ok(())
+}
+
+fn stop_event_after_continuation_start(path: &Path) -> anyhow::Result<Option<serde_json::Value>> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open regression evidence {}", path.display()))?;
+    let mut after_continuation_start = false;
+    let mut latest = None;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        let value: serde_json::Value = serde_json::from_str(&line)
+            .with_context(|| format!("parse regression evidence {}", path.display()))?;
+        match value.get("event").and_then(serde_json::Value::as_str) {
+            Some("human_directive_continuation_started") => {
+                after_continuation_start = true;
+                latest = None;
+            }
+            Some("tui_command_stop") if after_continuation_start => latest = Some(value),
+            _ => {}
+        }
+    }
+    Ok(latest)
 }
 
 fn latest_stop_event(path: &Path) -> anyhow::Result<serde_json::Value> {
@@ -327,11 +367,68 @@ mod tests {
             "gate_3",
         )
         .unwrap();
-        let continuation =
-            prepare_modification_continuation(root.path(), &directive, freeze, None).unwrap();
+        let continuation = prepare_modification_continuation(
+            root.path(),
+            &directive,
+            freeze,
+            "create a Python CLI",
+            None,
+        )
+        .unwrap();
         let plan = std::fs::read_to_string(continuation.plan_path).unwrap();
         assert!(plan.contains("regression_check_ids: \"C1,C2,C3,C4\""));
+        let parsed = crate::planner::ultra_plan::parse_ultra_plan(&plan).unwrap();
+        assert_eq!(parsed.goal, "create a Python CLI");
+        assert_eq!(parsed.phases.len(), 2);
+        assert_eq!(parsed.phases[0].id, "implement-fix");
+        assert_eq!(parsed.phases[1].id, "confirm-regressions");
         assert!(continuation.regression_freeze.is_some());
+    }
+
+    #[test]
+    fn verification_ignores_the_earlier_success_and_requires_a_stop_after_continuation_start() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        full_event(&events);
+        let checks = vec!["C1".into(), "C2".into()];
+        let freeze = freeze_from_full(
+            &root.path().join("freezes"),
+            &events,
+            "run-001",
+            "python-cli",
+            "create",
+            &checks,
+        )
+        .unwrap();
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({ "event": "human_directive_continuation_started" }),
+        );
+        assert!(verify_preserved_full(&freeze, &events).is_err());
+
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": false,
+                "status": "failed",
+                "effective_profile": "python-cli",
+            }),
+        );
+        assert!(verify_preserved_full(&freeze, &events).is_err());
+
+        crate::eval_events::emit(
+            Some(&events),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "python-cli",
+            }),
+        );
+        verify_preserved_full(&freeze, &events).unwrap();
     }
 
     #[test]

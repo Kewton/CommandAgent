@@ -668,6 +668,7 @@ impl BoundaryShell {
                     workspace,
                     directive,
                     freeze,
+                    &identity.request,
                     history.as_deref(),
                 )
             }

@@ -175,6 +175,26 @@ export function TrialSessionIndexPanel({
               <span className={`session-status ${session.status}`}>
                 {trialGateLabel(session.gate)} / {trialStatusLabel(session.status)}
               </span>
+              {session.segments !== undefined && session.segments.length > 1 && (
+                <ol className="session-segments" data-testid="session-segments">
+                  {session.segments.map((segment, index) => (
+                    <li
+                      className={`session-segment ${segment.status}`}
+                      data-gate={segment.gate ?? ""}
+                      data-status={segment.status}
+                      data-testid="session-segment"
+                      key={`${session.id}-segment-${index}`}
+                    >
+                      <span className="session-segment-label">
+                        {index === 0 ? "初回" : `追加依頼 ${index}`}
+                      </span>
+                      <span>
+                        {trialGateLabel(segment.gate)} / {trialStatusLabel(segment.status)}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              )}
               <span className="session-profile" data-testid="session-profile">
                 プロファイル: {session.profile ?? "記録なし"}
               </span>

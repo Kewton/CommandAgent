@@ -38,6 +38,13 @@ struct SessionSummary {
     intent: Option<String>,
     failure_diagnostics: FailureDiagnostics,
     pack: Option<SessionPack>,
+    segments: Vec<SessionSegmentSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SessionSegmentSummary {
+    gate: Option<&'static str>,
+    status: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +61,7 @@ struct SessionProjection {
     gate: Option<&'static str>,
     status: String,
     failure_diagnostics: FailureDiagnostics,
+    segments: Vec<SessionSegmentSummary>,
 }
 
 pub async fn list(
@@ -62,6 +70,10 @@ pub async fn list(
 ) -> Result<Json<SessionIndex>, SessionError> {
     let workspace = require_trial(&state, &headers, false)?;
     let lease = state.trial_workspace.lease_snapshot().map_err(internal)?;
+    let running_session = match &lease {
+        LeaseSnapshot::Running { session_id } => Some(session_id.as_str()),
+        LeaseSnapshot::Idle | LeaseSnapshot::RecoveryRequired { .. } => None,
+    };
     let mut sessions = Vec::new();
     let mut seen = HashSet::new();
     for runs_root in commandagent::runtime_paths::run_read_dirs(&workspace) {
@@ -94,7 +106,9 @@ pub async fn list(
                 continue;
             }
             let events_path = path.join("events.jsonl");
-            let projection = session_projection(&events_path, &workspace).await;
+            let running_under_lease = running_session == Some(id.as_str());
+            let projection =
+                session_projection(&events_path, &workspace, running_under_lease).await;
             let started_epoch_seconds = started_epoch_seconds(&id, &path, &events_path).await;
             let confirmed = load_latest_confirmation(&confirmation_root).ok().flatten();
             sessions.push(SessionSummary {
@@ -113,6 +127,7 @@ pub async fn list(
                 pack: confirmed
                     .as_ref()
                     .and_then(|record| confirmed_pack(record.identity())),
+                segments: projection.segments,
             });
         }
     }
@@ -203,7 +218,11 @@ async fn metadata_modified(path: &Path) -> u64 {
         .unwrap_or_default()
 }
 
-async fn session_projection(events_path: &Path, execution_root: &Path) -> SessionProjection {
+async fn session_projection(
+    events_path: &Path,
+    execution_root: &Path,
+    running_under_lease: bool,
+) -> SessionProjection {
     let metadata = match tokio::fs::symlink_metadata(events_path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -211,6 +230,7 @@ async fn session_projection(events_path: &Path, execution_root: &Path) -> Sessio
                 gate: Some("gate_2"),
                 status: "starting".to_string(),
                 failure_diagnostics: FailureDiagnostics::default(),
+                segments: Vec::new(),
             };
         }
         Err(_) => return unreadable_projection(),
@@ -259,8 +279,10 @@ async fn session_projection(events_path: &Path, execution_root: &Path) -> Sessio
             gate: Some("gate_2"),
             status: "starting".to_string(),
             failure_diagnostics: FailureDiagnostics::default(),
+            segments: Vec::new(),
         };
     }
+    let segments = session_segments(&events, running_under_lease);
     let terminal_is_current = terminal
         .as_ref()
         .is_some_and(|(terminal_index, _, _)| *terminal_index >= interval_start);
@@ -269,6 +291,7 @@ async fn session_projection(events_path: &Path, execution_root: &Path) -> Sessio
             gate: Some("gate_2"),
             status: "running".to_string(),
             failure_diagnostics: FailureDiagnostics::default(),
+            segments,
         };
     }
     let full = terminal.as_ref().is_some_and(|(_, _, full)| *full);
@@ -288,6 +311,7 @@ async fn session_projection(events_path: &Path, execution_root: &Path) -> Sessio
         gate: Some(if full { "gate_3" } else { "gate_4" }),
         status,
         failure_diagnostics,
+        segments,
     }
 }
 
@@ -296,7 +320,159 @@ fn unreadable_projection() -> SessionProjection {
         gate: None,
         status: "unreadable".to_string(),
         failure_diagnostics: FailureDiagnostics::default(),
+        segments: Vec::new(),
     }
+}
+
+fn session_segments(events: &[Value], running_under_lease: bool) -> Vec<SessionSegmentSummary> {
+    let mut starts = vec![0usize];
+    let mut terminal_since_boundary = false;
+    for (index, event) in events.iter().enumerate() {
+        let name = event.get("event").and_then(Value::as_str);
+        if name == Some("human_directive_continuation_started") {
+            starts.push(index + 1);
+            terminal_since_boundary = false;
+        } else if name == Some("tui_command_start") && terminal_since_boundary {
+            starts.push(index);
+            terminal_since_boundary = false;
+        }
+        if let Some("tui_command_stop" | "gui_trial_stop_completed") = name {
+            terminal_since_boundary = true;
+        }
+    }
+    let mut slices = Vec::new();
+    for (position, start) in starts.iter().copied().enumerate() {
+        let end = starts
+            .get(position + 1)
+            .copied()
+            .unwrap_or(events.len())
+            .min(events.len());
+        let start = start.min(end);
+        let slice = &events[start..end];
+        if slice.iter().all(is_boundary_marker) {
+            continue;
+        }
+        slices.push(slice);
+    }
+    let last = slices.len().checked_sub(1);
+    slices
+        .iter()
+        .enumerate()
+        .map(|(index, slice)| {
+            if running_under_lease
+                && Some(index) == last
+                && !slice.iter().any(is_segment_stop_event)
+            {
+                return SessionSegmentSummary {
+                    gate: Some("gate_2"),
+                    status: "running".to_string(),
+                };
+            }
+            segment_result(slice)
+        })
+        .collect()
+}
+
+fn is_segment_stop_event(event: &Value) -> bool {
+    matches!(
+        event.get("event").and_then(Value::as_str),
+        Some("tui_command_stop" | "gui_trial_stop_completed" | "run_stop")
+    )
+}
+
+fn is_boundary_marker(event: &Value) -> bool {
+    matches!(
+        event.get("event").and_then(Value::as_str),
+        Some("human_directive_continuation_started" | "tui_command_start")
+    )
+}
+
+fn segment_result(events: &[Value]) -> SessionSegmentSummary {
+    if let Some(event) = events.iter().rev().find(|event| {
+        matches!(
+            event.get("event").and_then(Value::as_str),
+            Some("tui_command_stop" | "gui_trial_stop_completed")
+        )
+    }) {
+        let event_status = recorded_status(event);
+        let full = full_terminal_without_sheet(event, event_status.as_deref());
+        let status = event_status
+            .or_else(|| latest_run_stop_status(events))
+            .unwrap_or_else(|| "running".to_string());
+        return SessionSegmentSummary {
+            gate: Some(if full { "gate_3" } else { "gate_4" }),
+            status,
+        };
+    }
+    if let Some(event) = events
+        .iter()
+        .rev()
+        .find(|event| event.get("event").and_then(Value::as_str) == Some("run_stop"))
+    {
+        let status = recorded_status(event)
+            .or_else(|| {
+                event
+                    .get("ok")
+                    .and_then(Value::as_bool)
+                    .map(|ok| if ok { "completed" } else { "failed" }.to_string())
+            })
+            .unwrap_or_else(|| "failed".to_string());
+        let full = full_terminal_without_sheet(event, Some(&status));
+        return SessionSegmentSummary {
+            gate: Some(if full { "gate_3" } else { "gate_4" }),
+            status,
+        };
+    }
+    for event in events.iter().rev() {
+        if let Some(status) = segment_failure_status(event) {
+            return SessionSegmentSummary {
+                gate: Some("gate_4"),
+                status,
+            };
+        }
+        if event.get("ok").and_then(Value::as_bool).is_some() || recorded_status(event).is_some() {
+            break;
+        }
+    }
+    SessionSegmentSummary {
+        gate: Some("gate_2"),
+        status: "running".to_string(),
+    }
+}
+
+fn latest_run_stop_status(events: &[Value]) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .find(|event| event.get("event").and_then(Value::as_str) == Some("run_stop"))
+        .and_then(recorded_status)
+}
+
+fn segment_failure_status(event: &Value) -> Option<String> {
+    let status = recorded_status(event);
+    let terminal_status = event
+        .get("terminal_status")
+        .and_then(Value::as_str)
+        .filter(|status| is_failure_status(status))
+        .map(str::to_string);
+    let ok_failed = event.get("ok").and_then(Value::as_bool) == Some(false);
+    let status_failed =
+        status.as_deref().is_some_and(is_failure_status) || terminal_status.is_some();
+    if !(ok_failed || status_failed) {
+        return None;
+    }
+    Some(
+        status
+            .or(terminal_status)
+            .unwrap_or_else(|| "failed".to_string()),
+    )
+}
+
+fn is_failure_status(status: &str) -> bool {
+    matches!(
+        status,
+        "failed" | "interrupted" | "aborted" | "incomplete" | "partial" | "unreadable"
+    )
 }
 
 fn full_terminal_without_sheet(event: &Value, status: Option<&str>) -> bool {

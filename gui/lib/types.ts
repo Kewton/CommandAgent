@@ -203,6 +203,11 @@ export type TrialWorkspaceLease =
   | { status: "running"; session_id: string }
   | { status: "recovery_required"; session_id: string };
 
+export type TrialSessionSegment = {
+  gate: "gate_2" | "gate_3" | "gate_4" | null;
+  status: string;
+};
+
 export type TrialSessionSummary = {
   id: string;
   started_epoch_seconds: number;
@@ -219,6 +224,7 @@ export type TrialSessionSummary = {
     source: "admitted" | "repository" | "local";
     source_label: string;
   } | null;
+  segments?: TrialSessionSegment[];
 };
 
 export type TrialSessionIndex = {
