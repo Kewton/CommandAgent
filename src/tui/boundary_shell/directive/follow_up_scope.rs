@@ -326,17 +326,17 @@ fn evaluate_host_verdict_inner(
     let mut confirmed = false;
     let mut check_failure: Option<String> = None;
     if let Some(captured) = pre.as_ref() {
-        let run = run_pinned_checks(
+        let run = run_pinned_checks(PinnedCheckInputs {
             workspace,
             baseline,
             pinned,
-            &captured.entries,
+            pre_entries: &captured.entries,
             limits,
-            &mut inspection_incomplete,
+            inspection_incomplete: &mut inspection_incomplete,
             acceptance_ok,
             force_unconfirmed_failure,
             pinned_acceptance,
-        );
+        });
         if !run.excluded_locations.is_empty() {
             let mut merged = excluded_locations
                 .into_iter()
@@ -444,17 +444,30 @@ struct PinnedCheckRun {
     excluded_locations: Vec<String>,
 }
 
-fn run_pinned_checks(
-    workspace: &Path,
-    baseline: &FollowUpBaseline,
-    pinned: &PinnedContractChecks,
-    pre_entries: &BTreeMap<String, SnapshotEntry>,
+struct PinnedCheckInputs<'a> {
+    workspace: &'a Path,
+    baseline: &'a FollowUpBaseline,
+    pinned: &'a PinnedContractChecks,
+    pre_entries: &'a BTreeMap<String, SnapshotEntry>,
     limits: SnapshotLimits,
-    inspection_incomplete: &mut bool,
+    inspection_incomplete: &'a mut bool,
     acceptance_ok: bool,
     force_unconfirmed_failure: bool,
-    pinned_acceptance: Option<&BTreeMap<String, SnapshotEntry>>,
-) -> PinnedCheckRun {
+    pinned_acceptance: Option<&'a BTreeMap<String, SnapshotEntry>>,
+}
+
+fn run_pinned_checks(inputs: PinnedCheckInputs<'_>) -> PinnedCheckRun {
+    let PinnedCheckInputs {
+        workspace,
+        baseline,
+        pinned,
+        pre_entries,
+        limits,
+        inspection_incomplete,
+        acceptance_ok,
+        force_unconfirmed_failure,
+        pinned_acceptance,
+    } = inputs;
     if force_unconfirmed_failure {
         return PinnedCheckRun {
             confirmed: false,
@@ -1433,8 +1446,8 @@ fn follow_up_segment<'a>(
 
 fn follow_up_interval_end(events: &[Value], marker_index: usize) -> (usize, bool) {
     let mut terminal = false;
-    for index in marker_index + 1..events.len() {
-        let name = string(&events[index], "event");
+    for (index, event) in events.iter().enumerate().skip(marker_index + 1) {
+        let name = string(event, "event");
         if terminal
             && matches!(
                 name,
@@ -2319,13 +2332,15 @@ mod tests {
         let freeze =
             crate::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace_request(
                 &state_root.join("boundary-regression-freezes"),
-                workspace,
-                events,
-                "run-001",
-                "data",
-                "inspect",
-                "analyze sales CSV",
-                &["C1".to_string()],
+                crate::tui::boundary_shell::directive_regression::RegressionFreezeSource {
+                    workspace,
+                    events_path: events,
+                    target_run_id: "run-001",
+                    profile: "data",
+                    intent: "inspect",
+                    request: "analyze sales CSV",
+                    check_ids: &["C1".to_string()],
+                },
             )
             .unwrap();
         assert!(freeze.artifact().pinned.contract_absent);
@@ -2661,13 +2676,15 @@ mod tests {
         let freeze =
             crate::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace_request(
                 &state.path().join("boundary-regression-freezes"),
-                workspace.path(),
-                &events,
-                "run-001",
-                "python-cli",
-                "create",
-                "create a Python CLI",
-                &["C1".to_string()],
+                crate::tui::boundary_shell::directive_regression::RegressionFreezeSource {
+                    workspace: workspace.path(),
+                    events_path: &events,
+                    target_run_id: "run-001",
+                    profile: "python-cli",
+                    intent: "create",
+                    request: "create a Python CLI",
+                    check_ids: &["C1".to_string()],
+                },
             )
             .unwrap();
         assert!(freeze.artifact().pinned.pin_error.is_some());

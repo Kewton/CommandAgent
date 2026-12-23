@@ -696,10 +696,11 @@ impl BoundaryShell {
         {
             bail!("{}", generic_route::GENERIC_DIRECTIVE_SHELL_MESSAGE);
         }
-        if !matches!(self.state, BoundaryState::AcceptanceReady(_)) {
-            if !matches!(self.state, BoundaryState::FailureReady(_)) {
-                bail!("directive restoration requires Gate 3 or Gate 4");
-            }
+        if !matches!(
+            self.state,
+            BoundaryState::AcceptanceReady(_) | BoundaryState::FailureReady(_)
+        ) {
+            bail!("directive restoration requires Gate 3 or Gate 4");
         }
         let directive = directive::load(&self.directive_root, directive_hash)?;
         let issued_gate = self.directive_gate(&directive.artifact().target_run_id)?;
@@ -788,13 +789,15 @@ impl BoundaryShell {
                 } else {
                     directive_regression::freeze_from_full_with_workspace_request(
                         &self.regression_freeze_root,
-                        workspace,
-                        events_path,
-                        &directive.artifact().target_run_id,
-                        &identity.profile,
-                        &identity.intent,
-                        &identity.request,
-                        &identity.contract_checks,
+                        directive_regression::RegressionFreezeSource {
+                            workspace,
+                            events_path,
+                            target_run_id: &directive.artifact().target_run_id,
+                            profile: &identity.profile,
+                            intent: &identity.intent,
+                            request: &identity.request,
+                            check_ids: &identity.contract_checks,
+                        },
                     )?
                 };
                 let last = if directive.artifact().round >= 2 {

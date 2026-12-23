@@ -135,25 +135,29 @@ pub fn freeze_from_full_with_workspace(
     )
 }
 
+pub struct RegressionFreezeSource<'a> {
+    pub workspace: &'a Path,
+    pub events_path: &'a Path,
+    pub target_run_id: &'a str,
+    pub profile: &'a str,
+    pub intent: &'a str,
+    pub request: &'a str,
+    pub check_ids: &'a [String],
+}
+
 pub fn freeze_from_full_with_workspace_request(
     root: &Path,
-    workspace: &Path,
-    events_path: &Path,
-    target_run_id: &str,
-    profile: &str,
-    intent: &str,
-    request: &str,
-    check_ids: &[String],
+    source: RegressionFreezeSource<'_>,
 ) -> anyhow::Result<PersistedRegressionFreeze> {
     freeze_from_full_inner(
         root,
-        Some(workspace),
-        events_path,
-        target_run_id,
-        profile,
-        intent,
-        request,
-        check_ids,
+        Some(source.workspace),
+        source.events_path,
+        source.target_run_id,
+        source.profile,
+        source.intent,
+        source.request,
+        source.check_ids,
     )
 }
 
@@ -822,13 +826,15 @@ mod tests {
         std::fs::write(&events, format!("{}\n", stop("data"))).unwrap();
         let freeze = freeze_from_full_with_workspace_request(
             &workspace.join("freezes"),
-            workspace,
-            &events,
-            "run-001",
-            "data",
-            "inspect",
-            "analyze sales CSV",
-            &["C1".to_string()],
+            RegressionFreezeSource {
+                workspace,
+                events_path: &events,
+                target_run_id: "run-001",
+                profile: "data",
+                intent: "inspect",
+                request: "analyze sales CSV",
+                check_ids: &["C1".to_string()],
+            },
         )
         .unwrap();
         let pinned = &freeze.artifact().pinned;
@@ -839,13 +845,15 @@ mod tests {
         std::fs::write(&events, format!("{}\n", stop("python-cli"))).unwrap();
         let freeze = freeze_from_full_with_workspace_request(
             &workspace.join("freezes"),
-            workspace,
-            &events,
-            "run-001",
-            "python-cli",
-            "create",
-            "create a Python CLI",
-            &["C1".to_string()],
+            RegressionFreezeSource {
+                workspace,
+                events_path: &events,
+                target_run_id: "run-001",
+                profile: "python-cli",
+                intent: "create",
+                request: "create a Python CLI",
+                check_ids: &["C1".to_string()],
+            },
         )
         .unwrap();
         let pinned = &freeze.artifact().pinned;
