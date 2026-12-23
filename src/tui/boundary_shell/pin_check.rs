@@ -97,6 +97,8 @@ mod tests {
             executor_model: "executor-m".to_string(),
             preset: "saved-preset".to_string(),
             think: Some(crate::config::OllamaThink::Low),
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
         }
     }
 
@@ -171,6 +173,8 @@ mod tests {
             executor_model: "EXECUTOR_MODEL_VAL".to_string(),
             preset: "saved-preset".to_string(),
             think: Some(crate::config::OllamaThink::Low),
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
         }
     }
 
@@ -288,6 +292,8 @@ mod tests {
             executor_model: "モデル: a/b".to_string(),
             preset: "saved-preset".to_string(),
             think: Some(crate::config::OllamaThink::Low),
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
         };
         let message = refusal_message(
             "Directive confirmation refused",

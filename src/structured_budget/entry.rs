@@ -414,6 +414,14 @@ fn within_command_reach(path: &Path, writes: &CommandWrites) -> bool {
     })
 }
 
+/// Whether `name` may be the GUI's operator-pinned provider key variable. The same two rules
+/// the CLI applies to a configured `api_key_env`: a control of the run budget is refused by
+/// [`is_a_control`], and a variable a command inherits or is handed is refused by
+/// [`refuse_a_key_commands_inherit`]. Only the name is compared; no value is read.
+pub(crate) fn gui_key_env_name_refused(name: &str) -> bool {
+    is_a_control(name) || commands_inherit(name) || commands_are_handed(name)
+}
+
 /// The provider key's variable may not be one a Bash command of the run inherits from this
 /// process, nor one this program hands a command itself.
 fn refuse_a_key_commands_inherit(config: &Config) -> Result<(), EntryRefusal> {

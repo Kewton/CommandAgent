@@ -9,7 +9,7 @@ use commandagent::tui::boundary_shell::BoundaryShell;
 use serde::{Deserialize, Serialize};
 
 use super::AppState;
-use super::delegate::spawn_cli_continuation;
+use super::delegate::{require_confirmed_openai_compatible_endpoint, spawn_cli_continuation};
 use super::session_paths::SessionPaths;
 use super::sessions::{
     SessionError, bad_request, internal, not_found, require_current_terminal,
@@ -59,6 +59,11 @@ pub async fn propose(
     let events_path = paths.events_path();
     require_current_terminal(&events_path).await?;
     require_no_pending_directive(&events_path).await?;
+    if super::public_projection::contains_provider_key_secret(&request.directive) {
+        return Err(unprocessable(
+            "directive must not contain a configured secret",
+        ));
+    }
     let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path));
     shell.restore_latest_terminal().map_err(bad_request)?;
     let round = shell.next_directive_round(&id).map_err(internal)?;
@@ -95,6 +100,7 @@ pub async fn confirm(
         .restore_directive_proposal(&hash)
         .map_err(bad_request)?
         .clone();
+    require_confirmed_openai_compatible_endpoint(&state, &identity)?;
     state
         .trial_workspace
         .acquire(&id)

@@ -135,6 +135,8 @@ export type ConfirmationIdentity = {
     executor_model: string;
     preset: string;
     think?: OllamaThink;
+    openai_compatible_base_url?: string;
+    openai_compatible_context_budget?: number;
   };
   pack:
     | { selection: "none" }
@@ -459,6 +461,8 @@ export type RuntimeStatus = {
   gui_contract_version?: string;
   trial_available: boolean;
   trial_token_auth_enabled: boolean;
+  openai_compatible_configured?: boolean;
+  openai_compatible_key_present?: boolean;
   prerequisites: {
     execution_root: RuntimePrerequisite;
     extension_root: RuntimePrerequisite;

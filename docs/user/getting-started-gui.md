@@ -14,6 +14,8 @@ shown by the application.
 - npm using the committed `gui/package-lock.json`
 - an existing, trusted Trial execution root that is separate from this repository
 - the exact `commandagent` product binary and provider model IDs you intend to use
+- optionally, an operator-pinned OpenAI-compatible (vLLM / CommandInfer)
+  endpoint configured on `gui_server`
 
 Install the pinned GUI dependency graph with `npm ci --include=dev` from
 `gui/`. For a guided build and preflight, use the
@@ -79,6 +81,24 @@ The four route cards match the fixed Trial ownership boundaries:
 - `/try/history/` — compact **実行履歴**; and
 - `/try/history/detail/?session=<id>` — terminal **結果詳細** and evidence.
 
+## OpenAI-compatible provider
+
+The provider selector can include `OpenAI-compatible (vLLM / CommandInfer)` only
+when the operator pinned that endpoint on `gui_server`. When `runtime-status`
+reports `openai_compatible_configured: false`, the option is disabled and the
+form shows:
+
+OpenAI-compatible (vLLM / CommandInfer) はサーバーで --openai-compatible-base-url を設定するまで選択できません。
+
+The form never accepts a base URL, API key, or environment variable name from
+the browser. When configured, select `openai-compatible` and enter the exact
+model ID; Gate 1 displays the credential-free base URL and context budget and
+binds them into the confirmation hash. The GUI server never calls the endpoint
+itself; the delegated CLI child receives the pinned flags and, when configured,
+only the named key variable from the server environment. See
+[GUI setup](gui-setup.md#delegate-openai-compatible-trials)
+for server flags and restart rules.
+
 ## First Trial walkthrough
 
 1. Select **サンプル目標を Trial に入力**. The GUI fills a small Python CLI
@@ -89,7 +109,9 @@ The four route cards match the fixed Trial ownership boundaries:
 3. In each **Executor / 実行** and **Planner / 計画** group, select the provider
    and enter its exact model ID. Each pair shares one row on desktop; on mobile,
    the model immediately follows its provider. Changing either provider does
-   not rewrite the corresponding model pin.
+   not rewrite the corresponding model pin. `OpenAI-compatible (vLLM /
+   CommandInfer)` is available only when `runtime-status` reports the endpoint
+   configured.
 4. Leave **実行目的** at **自動判定** for request-word compatibility, or
    explicitly select **作成**, **修正**, or **調査**. An explicit choice is
    frozen at Gate 1 even when the goal contains words associated with another

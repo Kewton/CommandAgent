@@ -636,6 +636,8 @@ fn a_gate_one_dispatch_does_nothing_to_the_workspace_before_a_refusal() {
                 executor_model: "m".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             PackSelection::None,
         )
@@ -1305,6 +1307,8 @@ fn a_directive_dispatch_does_nothing_to_the_workspace_before_a_refusal() {
                 executor_model: "m".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             PackSelection::None,
         )

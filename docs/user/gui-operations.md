@@ -101,8 +101,20 @@ symlinks, and individual text views are capped at 1 MiB.
 
 `GET api/trial-options` and `GET api/pack-options` are unauthenticated read-only
 metadata; they do not inspect the execution workspace or contact providers.
-Other Trial routes require authentication when enabled. All POSTs require an
-allowed Origin.
+`api/trial-options` keeps the four built-in providers unless the operator pinned
+an OpenAI-compatible endpoint with `--openai-compatible-base-url`, in which case
+it adds the fifth provider `openai-compatible`. `GET api/provider-models`
+rejects `openai-compatible` with `422 provider_models_unsupported` and makes no
+outbound connection. Other Trial routes require authentication when enabled.
+All POSTs require an allowed Origin.
+
+`GET api/runtime-status` adds exactly two top-level booleans:
+`openai_compatible_configured` and `openai_compatible_key_present`. It never
+returns the pinned base URL or context budget; those appear only on the Gate 1
+card and the authenticated session identity APIs. The key value never appears
+in `runtime-status`, `trial-options`, Gate 1 cards, session APIs, error
+responses, static export, or GUI logs; it is scrubbed from GUI response
+projections.
 
 | Route | Operation |
 | --- | --- |
@@ -119,7 +131,14 @@ allowed Origin.
 The process boundary executes `commandagent` directly without a shell. It
 clears the child environment and restores basic process/locale variables plus
 documented provider credentials. GUI access secrets and ambient
-`COMMANDAGENT_PACK_*` selectors are not inherited. Extension lifecycle routes
+`COMMANDAGENT_PACK_*` selectors are not inherited. When an operator-pinned
+OpenAI-compatible endpoint is configured and the confirmed executor or planner
+role is `openai-compatible`, the child also receives `--base-url`, the bound
+`--context-budget`, and, when configured, `--api-key-env`; only that named key
+variable is added from the server environment. Other provider sessions and the
+`--version` check receive neither the URL nor that key. Follow-up directive text
+that contains a configured key value or variable name is refused before
+anything is saved. Extension lifecycle routes
 are listed separately in [GUI extensions](gui-extensions.md#extension-supply-api).
 
 ## Error responses and recovery
@@ -137,6 +156,7 @@ The GUI translates the code into a next action without hiding the server detail.
 | `409 trial_workspace_conflict` | Restore the startup path and root separation. |
 | `412 trial_confirmation_stale` | Request and confirm the current Gate 1 card. |
 | `428 trial_confirmation_required` | Check contract/price and explicitly confirm. |
+| `422 trial_request_invalid` | Correct the request; for `openai-compatible`, restart with `--openai-compatible-base-url` first or confirm a new Gate 1 card after configuration changes. |
 | `503 trial_execution_disabled` | Restart with a valid execution root and required token. |
 | `500 trial_internal_error` | Check the CLI path/server log; reconnect rather than double-dispatch. |
 | `401 profile_auth_failed` | Enter the current Trial token, then preview again. |
@@ -176,6 +196,10 @@ npm run smoke:errors
   [read-only recovery guide](gui-trial.md#workspace-lease-inspection-and-recovery).
 - Monitoring is lost: inspect network/proxy and reconnect; do not infer child
   termination from the browser alone.
+- `openai-compatible` is unavailable: restart the server with
+  `--openai-compatible-base-url` and a well-formed, present key variable when
+  needed. A restart that changes the base URL or context budget requires a new
+  Gate 1 card before continuation or Recovery Run.
 
 ## Two-basePath browser smoke
 
