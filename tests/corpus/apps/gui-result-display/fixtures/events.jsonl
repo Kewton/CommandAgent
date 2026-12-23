@@ -1,0 +1,5 @@
+{"event":"run_start","workspace_root":"<execution-root>","occurred_at_epoch_ms":1000}
+{"event":"ultra_phase_start","phase_id":"implementation","phase_index":1,"total_phases":1,"occurred_at_epoch_ms":2000}
+{"event":"ultra_phase_complete","phase_id":"implementation","phase_index":1,"total_phases":1,"stage":"complete","occurred_at_epoch_ms":7000}
+{"event":"tui_command_stop","ok":false,"status":"failed","assurance_level":"partial","release_gate_status":"failed","occurred_at_epoch_ms":8000,"time_profile":{"total_ms":8000}}
+{"event":"gui_trial_stop_completed","status":"interrupted","forced":true,"ok":false,"occurred_at_epoch_ms":9000}

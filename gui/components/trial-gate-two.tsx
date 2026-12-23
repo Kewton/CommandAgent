@@ -36,7 +36,11 @@ export function TrialGateTwo({ run }: { run: TrialRunState }) {
         </span>
       </header>
       {runIdentity !== null && (
-        <TrialRunIdentity identity={runIdentity} recovery={session?.recovery_auto_run} />
+        <TrialRunIdentity
+          identity={runIdentity}
+          manualRecovery={session?.recovery_manual_run}
+          recovery={session?.recovery_auto_run}
+        />
       )}
       <p
         aria-atomic="true"

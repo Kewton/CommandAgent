@@ -6,7 +6,12 @@ import { useEffect, useRef } from "react";
 import type { TrialRunState } from "../hooks/use-trial-run";
 import { trialRoutePath } from "../lib/base-path";
 import { byteLabel, trialGateLabel } from "../lib/format";
-import type { PolledSession } from "../lib/types";
+import type {
+  BoundedText,
+  FailureDiagnostics,
+  FailureExplanation,
+  PolledSession,
+} from "../lib/types";
 import { DocumentViewer } from "./document-viewer";
 import { TrialFailureExplanation } from "./trial-failure-explanation";
 import { TrialPhaseTiming } from "./trial-phase-timing";
@@ -27,6 +32,10 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
     setRecoveryRunAcknowledged, setStage, stage, startNewRun, terminalRef,
   } = run;
   const evidenceViewerRef = useRef<HTMLDivElement>(null);
+  const displayedFailureExplanation = session === null
+    ? null
+    : visibleFailureExplanation(session);
+  const previousRunNotice = session?.recovery_plan?.previous_run_notice ?? null;
 
   useEffect(() => {
     if (evidenceDocument === null || evidenceLoading) return;
@@ -68,11 +77,11 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
                 <dd data-testid="terminal-status-summary">{nextActionSummary(session)}</dd>
               </div>
             </dl>
-            {session.gate === "gate_4" && session.failure_explanation != null && (
+            {session.gate === "gate_4" && displayedFailureExplanation !== null && (
               <TrialFailureExplanation
                 busy={busy}
                 evidenceLoading={evidenceLoading}
-                explanation={session.failure_explanation}
+                explanation={displayedFailureExplanation}
                 onConfirmRecoveryRun={confirmRecoveryRun}
                 onApplyToContinuation={(value) => {
                   setDirectiveText(value);
@@ -84,10 +93,21 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
                 onProposeRecoveryRun={proposeRecoveryRun}
                 recoveryRun={recoveryRun}
                 recoveryRunAcknowledged={recoveryRunAcknowledged}
+                runnable={session.recovery_plan?.runnable ?? true}
                 setRecoveryRunAcknowledged={setRecoveryRunAcknowledged}
               />
             )}
-            {(session.gate === "gate_4" && session.failure_explanation == null &&
+            {session.gate === "gate_4" && displayedFailureExplanation !== null &&
+              previousRunNotice !== null && (
+                <div
+                  className="source-note recovery-plan-previous-run"
+                  data-testid="recovery-plan-previous-run"
+                >
+                  <p>{previousRunNotice.ja}</p>
+                  <p lang="en">{previousRunNotice.en}</p>
+                </div>
+              )}
+            {(session.gate === "gate_4" && displayedFailureExplanation == null &&
               (session.status === "failed" ||
               hasFailureDiagnostics(session.failure_diagnostics, session.stop_reason))) && (
               <TrialFailureDiagnostics
@@ -106,11 +126,13 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
             )}
             <TrialRunIdentity
               identity={session.identity}
+              manualRecovery={session.recovery_manual_run}
               recovery={session.recovery_auto_run}
             />
             <TrialPhaseTiming
               phases={session.phases}
               totalProcessingDurationMs={session.total_processing_duration_ms ?? null}
+              wallDurationMs={session.wall_duration_ms ?? null}
             />
             <TrialTaskProgress
               evidenceLoading={evidenceLoading}
@@ -265,6 +287,98 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
   );
 }
 
+function visibleFailureExplanation(session: PolledSession): FailureExplanation | null {
+  const explanation = session.failure_explanation ?? null;
+  const recoveryPlan = session.recovery_plan;
+  if (explanation === null) {
+    if (recoveryPlan === undefined || !recoveryPlan.runnable || recoveryPlan.path === null) {
+      return null;
+    }
+    return recoveryOnlyFailureExplanation(session, recoveryPlan.path);
+  }
+  if (recoveryPlan === undefined) return explanation;
+  return {
+    ...explanation,
+    recovery: {
+      ...explanation.recovery,
+      recovery_plan_path: recoveryPlan.path ?? explanation.recovery.recovery_plan_path,
+    },
+  };
+}
+
+function recoveryOnlyFailureExplanation(
+  session: PolledSession,
+  path: BoundedText,
+): FailureExplanation {
+  const emptyList = { items: [], total_count: 0, truncated: false };
+  const totalPhases = Math.max(0, ...session.phases.map((phase) => phase.total));
+  return {
+    projection_status: "fallback",
+    category: session.status === "interrupted" ? "interrupted" : "unknown",
+    location: {
+      interval_index: 1,
+      plan_execution_id: null,
+      phase: null,
+      step: null,
+    },
+    primary: {
+      summary: {
+        value: session.stop_reason ?? "現在の実行区間は中断されました。",
+        truncated: false,
+      },
+      failure_kind: null,
+      reason_code: null,
+    },
+    evidence: {
+      command: null,
+      exit_code: null,
+      stdout: null,
+      stderr: null,
+      verification_status: null,
+      acceptance_status: null,
+      release_gate_status: null,
+      observations: [],
+      observation_count: 0,
+      observations_truncated: false,
+      missing_paths: emptyList,
+      changed_paths: emptyList,
+      evidence_paths: emptyList,
+    },
+    progress: {
+      completed_phases: session.phases.length,
+      total_phases: totalPhases,
+      completed_tasks: 0,
+      total_tasks: 0,
+      repair_attempts: 0,
+      workspace_state: "unknown",
+      partial_artifact_state: "unknown",
+    },
+    recovery: {
+      next_action_code: null,
+      explanation: {
+        value: "Review the recorded execution and the runnable Recovery Plan.",
+        truncated: false,
+      },
+      viable_actions: emptyList,
+      repair_prompt_path: null,
+      recovery_plan_path: path,
+      suggested_command: null,
+      suggested_yaml_command: null,
+      continuation_eligible: false,
+      continuation_reason: { value: "no_structured_recovery", truncated: false },
+      resolution: {
+        control_final_acceptance_status: null,
+        treatment_final_acceptance_status: null,
+        treatment_promotion_status: "not_attempted",
+        treatment_rejection_reason: null,
+        control_retained: false,
+        effective_artifact_source: "control",
+      },
+    },
+    technical: { machine_codes: emptyList },
+  };
+}
+
 export function terminalHeading(session: PolledSession): string {
   return session.gate === "gate_3"
     ? "すべての必須チェックに合格しました"
@@ -296,7 +410,17 @@ function reasonSummary(session: PolledSession): string {
     return "独立検証を含む必須チェックがすべて合格しました。";
   }
   const assurance = assuranceSummary(session.assurance);
-  const assuranceReason = translateAssuranceReason(session.assurance_reason);
+  const probeFailure = failedProfileBehaviorProbe(session.failure_diagnostics);
+  const translatedReason = translateAssuranceReason(session.assurance_reason);
+  const assuranceReason =
+    probeFailure !== null
+      ? session.assurance_reason === "cli_probe_not_run" ||
+        session.assurance_reason === null ||
+        session.assurance_reason.trim() === "" ||
+        translatedReason === null
+        ? profileBehaviorProbeFailureReason(probeFailure)
+        : `${profileBehaviorProbeFailureReason(probeFailure)} ${translatedReason}`
+      : translatedReason;
   const stopReason = translateStopReason(session.stop_reason);
   if (stopReason !== null && assuranceReason !== null) {
     return `${stopReason} ${assurance} ${assuranceReason}`;
@@ -304,6 +428,27 @@ function reasonSummary(session: PolledSession): string {
   if (stopReason !== null) return `${stopReason} ${assurance}`;
   if (assuranceReason !== null) return `${assurance} ${assuranceReason}`;
   return `${assurance} 原因は記録されていません。`;
+}
+
+type ProbeFinding = FailureDiagnostics["probe_findings"][number];
+
+function failedProfileBehaviorProbe(
+  diagnostics: FailureDiagnostics | null | undefined,
+): ProbeFinding | null {
+  return diagnostics?.probe_findings.find(
+    (finding) => finding.name === "profile_behavior_probe" && isFailedProbeStatus(finding.status),
+  ) ?? null;
+}
+
+function isFailedProbeStatus(status: string | null): boolean {
+  return status !== null && status.trim().toLowerCase() === "failed";
+}
+
+function profileBehaviorProbeFailureReason(finding: ProbeFinding): string {
+  const reasons = finding.reasons.map((reason) => reason.trim()).filter((reason) => reason !== "");
+  const why = reasons.length > 0 ? reasons.join(" / ") : "理由は記録されていません";
+  const evidence = finding.evidence_path?.trim();
+  return `独立した動作プローブは実行され、失敗しました。理由: ${why}${evidence ? `（証跡: ${evidence}）` : ""}`;
 }
 
 function assuranceSummary(assurance: string | null): string {

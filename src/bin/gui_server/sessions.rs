@@ -7,12 +7,13 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use commandagent::eval_events::failure_explanation::{
-    FailureExplanation, ProjectionContext, WorkspaceState, project as project_failure,
+    BoundedText, FailureExplanation, ProjectionContext, WorkspaceState, project as project_failure,
 };
 use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, load_latest_confirmation,
 };
 use commandagent::tui::boundary_shell::sheet;
+use commandagent::tui::boundary_shell::{BoundaryShell, BoundaryState};
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -24,7 +25,12 @@ use super::session_paths::{SessionPaths, WorkingDirectoryState, relative_path};
 use super::trial_access::AccessError;
 
 const MAX_EVENTS_BYTES: u64 = 4 * 1024 * 1024;
+const RECOVERY_PLAN_PATH_MAX_CHARS: usize = 512;
 const STATUS_PROJECTION_REVISION: &str = "2026-08-25-phase-timing-v1";
+const PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_JA: &str =
+    "この Recovery Plan は前回の実行で記録されたものです。";
+const PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_EN: &str =
+    "This Recovery Plan was recorded by a previous execution, not the current execution interval.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PhaseStatus {
@@ -54,6 +60,7 @@ pub struct PolledSession {
     failure_explanation: Option<FailureExplanation>,
     next_action: Option<String>,
     phases: Vec<PhaseStatus>,
+    wall_duration_ms: Option<u64>,
     total_processing_duration_ms: Option<u64>,
     task_progress: super::session_tasks::TaskProgress,
     event_count: usize,
@@ -62,6 +69,8 @@ pub struct PolledSession {
     events_path: String,
     identity: ConfirmationIdentity,
     recovery_auto_run: RecoveryAutoRunStatus,
+    recovery_manual_run: RecoveryManualRunStatus,
+    recovery_plan: RecoveryPlanStatus,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -70,6 +79,25 @@ struct RecoveryAutoRunStatus {
     used: u64,
     limit: u64,
     stop_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct RecoveryManualRunStatus {
+    count: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct RecoveryPlanStatus {
+    runnable: bool,
+    path: Option<BoundedText>,
+    from_previous_run: bool,
+    previous_run_notice: Option<RecoveryPlanNotice>,
+}
+
+#[derive(Debug, Serialize)]
+struct RecoveryPlanNotice {
+    ja: &'static str,
+    en: &'static str,
 }
 
 pub type SessionError = GuiError;
@@ -100,14 +128,19 @@ pub async fn status(
         .map_err(internal)?
         .ok_or_else(|| not_found("session confirmation was not found"))?;
     let events_path = paths.events_path();
-    let etag = status_etag(confirmed.card_hash(), &events_path).await?;
+    let process_generation = state.trial_processes.generation_for(&id);
+    let etag = status_etag(
+        confirmed.card_hash(),
+        &events_path,
+        process_generation.as_deref(),
+    )
+    .await?;
     if if_none_match(&headers, &etag) {
         return Ok(status_response(StatusCode::NOT_MODIFIED, &etag));
     }
     let text = read_events(&events_path).await?;
     let events = parse_events(&text)?;
-    let process_generation = state.trial_processes.generation_for(&id);
-    let (current_event_start, interval_index) = current_event_interval(&events);
+    let (current_event_start, interval_index) = display_event_interval(&events);
     let continuation_index = current_event_start.checked_sub(1);
     let current_events = &events[current_event_start..];
     let cli_terminal = latest_event(current_events, "tui_command_stop");
@@ -128,17 +161,21 @@ pub async fn status(
         Ok(WorkingDirectoryState::Missing) => WorkspaceState::Missing,
         Err(_) => WorkspaceState::Unknown,
     };
-    let mut failure_explanation = terminal_seen
-        .then(|| {
-            project_failure(
-                current_events,
-                ProjectionContext::new(interval_index, workspace_state),
-            )
-        })
-        .flatten();
+    let mut failure_explanation = if terminal_seen {
+        display_failure_explanation(current_events, interval_index, workspace_state)
+    } else {
+        None
+    };
     if let Some(explanation) = &mut failure_explanation {
         explanation.transform_text(|value| super::public_projection::text(value, &workspace));
     }
+    let recovery_plan = recovery_plan_status(
+        &paths,
+        &events,
+        &events_path,
+        current_event_start,
+        &workspace,
+    );
     let stop_reason = failure_diagnostics
         .stop_reason
         .as_ref()
@@ -195,8 +232,13 @@ pub async fn status(
     let average_duration_seconds =
         super::gate_one::average_duration_seconds(&state.repository_root, confirmed.identity())
             .await?;
-    let phases = phase_statuses(&events);
+    let phases = phase_statuses(current_events);
+    let wall_duration_ms = wall_duration_ms(current_events);
     let total_processing_duration_ms = total_processing_duration_ms(current_events, &phases);
+    let state_root = paths.state_root();
+    let recovery_manual_run = RecoveryManualRunStatus {
+        count: manual_recovery_run_count(&state_root).await,
+    };
     let session = PolledSession {
         process_generation,
         id,
@@ -212,6 +254,7 @@ pub async fn status(
         failure_explanation,
         next_action: terminal_details.next_action,
         phases,
+        wall_duration_ms,
         total_processing_duration_ms,
         task_progress: super::session_tasks::project(&events, terminal_is_current),
         event_count: events.len(),
@@ -220,6 +263,8 @@ pub async fn status(
         events_path: relative_path(&workspace, &events_path),
         identity: super::public_projection::identity(confirmed.identity(), &workspace),
         recovery_auto_run: recovery_auto_run_status(current_events, confirmed.identity()),
+        recovery_manual_run,
+        recovery_plan,
     };
     let mut response = Json(session).into_response();
     insert_status_headers(&mut response, &etag);
@@ -252,6 +297,196 @@ fn recovery_auto_run_status(
     }
 }
 
+async fn manual_recovery_run_count(state_root: &FilePath) -> u64 {
+    let root = state_root.join("boundary-recovery-run-confirmations");
+    let mut entries = match tokio::fs::read_dir(&root).await {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let mut count = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("json")
+            && entry
+                .file_type()
+                .await
+                .is_ok_and(|file_type| file_type.is_file() && !file_type.is_symlink())
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn display_failure_explanation(
+    events: &[Value],
+    interval_index: usize,
+    workspace_state: WorkspaceState,
+) -> Option<FailureExplanation> {
+    let context = ProjectionContext::new(interval_index, workspace_state);
+    if let Some(explanation) = project_failure(events, context) {
+        return Some(explanation);
+    }
+    let index = events
+        .iter()
+        .rposition(|event| string(event, "event") == Some("gui_trial_stop_completed"))?;
+    let mut projected = events.to_vec();
+    let Value::Object(object) = &mut projected[index] else {
+        return None;
+    };
+    object.insert(
+        "event".to_string(),
+        Value::String("tui_command_stop".to_string()),
+    );
+    let mut explanation = project_failure(&projected, context)?;
+    if let Some(terminal_code) = explanation.technical.machine_codes.items.first_mut()
+        && terminal_code.value == "tui_command_stop"
+    {
+        terminal_code.value = "gui_trial_stop_completed".to_string();
+    }
+    Some(explanation)
+}
+
+fn recovery_plan_status(
+    paths: &SessionPaths,
+    events: &[Value],
+    events_path: &FilePath,
+    display_event_start: usize,
+    execution_root: &FilePath,
+) -> RecoveryPlanStatus {
+    let (permission_start, _) = current_event_interval(events);
+    let permission_events = &events[permission_start..];
+    let terminal_ready = matches!(current_terminal_state(events), CurrentTerminalState::Ready);
+    // Original: src/tui/boundary_shell/recovery_run.rs::require_treatment_allows_run; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let treatment_ready = recovery_treatment_allows_run(permission_events);
+    let latest_stop = commandagent::eval_events::latest_tui_command_stop_event(Some(events_path));
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan (failed terminal check); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let latest_failed = latest_stop
+        .as_ref()
+        .and_then(|event| event.get("ok").and_then(Value::as_bool))
+        == Some(false);
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan (plan path lookup); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let raw_plan_path = latest_stop
+        .as_ref()
+        .and_then(|event| string(event, "recovery_ultra_plan_path"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    // Original: src/bin/gui_server/recovery_runs.rs::propose (execution workspace check); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let execution_workspace = paths.require_execution_workspace().ok();
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan and propose/validate_proposal; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let plan_exists = raw_plan_path.as_deref().is_some_and(|raw| {
+        execution_workspace
+            .as_deref()
+            .is_some_and(|workspace| runnable_recovery_plan_exists(raw, workspace))
+    });
+    // Original: src/bin/gui_server/recovery_runs.rs::gate_four_identity via restore_latest_terminal; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let failure_ready = gate_four_ready(paths, events_path);
+    // Original: src/bin/gui_server/recovery_runs.rs::propose gate combination; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let runnable =
+        terminal_ready && treatment_ready && latest_failed && failure_ready && plan_exists;
+    let from_previous_run = raw_plan_path.as_deref().is_some_and(|path| {
+        !events[display_event_start..].iter().any(|event| {
+            string(event, "recovery_ultra_plan_path")
+                .map(str::trim)
+                .is_some_and(|value| value == path || value.ends_with(path))
+        })
+    });
+    let path = raw_plan_path
+        .as_deref()
+        .map(|raw| bounded_recovery_plan_path(raw, execution_root));
+    let previous_run_notice = (from_previous_run && path.is_some()).then_some(RecoveryPlanNotice {
+        ja: PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_JA,
+        en: PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_EN,
+    });
+    RecoveryPlanStatus {
+        runnable,
+        path,
+        from_previous_run,
+        previous_run_notice,
+    }
+}
+
+// Original: src/bin/gui_server/recovery_runs.rs::gate_four_identity; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+fn gate_four_ready(paths: &SessionPaths, events_path: &FilePath) -> bool {
+    let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path.to_path_buf()));
+    shell.restore_latest_terminal().ok().flatten().is_some()
+        && matches!(shell.state(), BoundaryState::FailureReady(_))
+}
+
+// Original: src/tui/boundary_shell/recovery_run.rs::require_treatment_allows_run; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+fn recovery_treatment_allows_run(events: &[Value]) -> bool {
+    enum TreatmentState {
+        Ready,
+        Pending,
+        Rejected,
+    }
+    let mut state = TreatmentState::Ready;
+    for event in events {
+        match string(event, "event") {
+            Some("recovery_plan_auto_run_start") => state = TreatmentState::Pending,
+            Some("recovery_treatment_promoted") => state = TreatmentState::Ready,
+            Some("recovery_control_retained") => state = TreatmentState::Rejected,
+            Some("recovery_promotion_decision") => match string(event, "decision") {
+                Some("promoted") => state = TreatmentState::Ready,
+                Some("rejected") => state = TreatmentState::Rejected,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    matches!(state, TreatmentState::Ready)
+}
+
+fn runnable_recovery_plan_exists(raw: &str, execution_workspace: &FilePath) -> bool {
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan (workspace plan resolution); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let Ok(canonical) = execution_workspace.canonicalize() else {
+        return false;
+    };
+    let resolved = if FilePath::new(raw).is_absolute() {
+        match FilePath::new(raw).canonicalize() {
+            Ok(path) => path,
+            Err(_) => return false,
+        }
+    } else {
+        match commandagent::tools::path_guard::resolve_existing(&canonical, raw) {
+            Ok(path) => path,
+            Err(_) => return false,
+        }
+    };
+    if !resolved.starts_with(&canonical) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    // Original: src/tui/boundary_shell/recovery_run.rs::propose and validate_proposal (plan parse and phases); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
+    let Ok(plan) = commandagent::planner::ultra_plan::parse_ultra_plan(text) else {
+        return false;
+    };
+    if plan.phases.is_empty() || plan.phases.iter().any(|phase| phase.id.trim().is_empty()) {
+        return false;
+    }
+    let Ok(relative) = resolved.strip_prefix(&canonical) else {
+        return false;
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    commandagent::tools::path_guard::validate_workspace_relative(&relative).is_ok()
+}
+
+fn bounded_recovery_plan_path(raw: &str, execution_root: &FilePath) -> BoundedText {
+    let redacted = super::public_projection::text(raw, execution_root);
+    let trimmed = redacted.trim();
+    let truncated = trimmed.chars().count() > RECOVERY_PLAN_PATH_MAX_CHARS;
+    BoundedText {
+        value: trimmed.chars().take(RECOVERY_PLAN_PATH_MAX_CHARS).collect(),
+        truncated,
+    }
+}
+
 pub(super) fn current_event_interval(events: &[Value]) -> (usize, usize) {
     let mut interval_index = 1usize;
     let mut start = 0usize;
@@ -263,6 +498,32 @@ pub(super) fn current_event_interval(events: &[Value]) -> (usize, usize) {
             start = index + 1;
             terminal_since_boundary = false;
         } else if name == Some("tui_command_start") && terminal_since_boundary {
+            interval_index += 1;
+            start = index;
+            terminal_since_boundary = false;
+        }
+        if matches!(
+            name,
+            Some("tui_command_stop" | "run_stop" | "gui_trial_stop_completed")
+        ) {
+            terminal_since_boundary = true;
+        }
+    }
+    (start, interval_index)
+}
+
+pub(super) fn display_event_interval(events: &[Value]) -> (usize, usize) {
+    let mut interval_index = 1usize;
+    let mut start = 0usize;
+    let mut terminal_since_boundary = false;
+    for (index, event) in events.iter().enumerate() {
+        let name = string(event, "event");
+        if name == Some("human_directive_continuation_started") {
+            interval_index += 1;
+            start = index + 1;
+            terminal_since_boundary = false;
+        } else if matches!(name, Some("run_start" | "tui_command_start")) && terminal_since_boundary
+        {
             interval_index += 1;
             start = index;
             terminal_since_boundary = false;
@@ -549,6 +810,27 @@ fn total_processing_duration_ms(events: &[Value], phases: &[PhaseStatus]) -> Opt
         })
 }
 
+fn is_terminal_stop_event(event: &Value) -> bool {
+    matches!(
+        string(event, "event"),
+        Some("tui_command_stop" | "run_stop" | "gui_trial_stop_completed")
+    )
+}
+
+fn wall_duration_ms(events: &[Value]) -> Option<u64> {
+    let (end_index, end_event) = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, event)| is_terminal_stop_event(event))?;
+    let ended = event_epoch_ms(end_event)?;
+    let started = events[..end_index]
+        .iter()
+        .filter(|event| !is_terminal_stop_event(event))
+        .find_map(event_epoch_ms)?;
+    ended.checked_sub(started)
+}
+
 #[derive(Clone, Copy)]
 enum PhaseEventEffect {
     Status(&'static str),
@@ -588,7 +870,11 @@ pub(super) async fn read_events(path: &FilePath) -> Result<String, SessionError>
     tokio::fs::read_to_string(path).await.map_err(internal)
 }
 
-async fn status_etag(card_hash: &str, events_path: &FilePath) -> Result<String, SessionError> {
+async fn status_etag(
+    card_hash: &str,
+    events_path: &FilePath,
+    process_generation: Option<&str>,
+) -> Result<String, SessionError> {
     let revision = match tokio::fs::metadata(events_path).await {
         Ok(metadata) => {
             let modified = metadata
@@ -602,8 +888,9 @@ async fn status_etag(card_hash: &str, events_path: &FilePath) -> Result<String, 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
         Err(error) => return Err(internal(error)),
     };
+    let generation = process_generation.unwrap_or("none");
     Ok(format!(
-        "W/\"{}-{STATUS_PROJECTION_REVISION}-{revision}\"",
+        "W/\"{}-{STATUS_PROJECTION_REVISION}-{generation}-{revision}\"",
         card_hash.trim_start_matches("sha256:")
     ))
 }
@@ -670,10 +957,38 @@ async fn metadata_created(path: &FilePath) -> u64 {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CurrentTerminalState {
+    Running,
+    PendingDirective,
+    Ready,
+}
+
+pub(super) fn current_terminal_state(events: &[Value]) -> CurrentTerminalState {
+    let (start, _) = current_event_interval(events);
+    let current = &events[start..];
+    let Some(terminal) = current
+        .iter()
+        .rposition(|event| string(event, "event") == Some("tui_command_stop"))
+    else {
+        return CurrentTerminalState::Running;
+    };
+    if current
+        .iter()
+        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
+        .is_some_and(|proposal| proposal > terminal)
+    {
+        return CurrentTerminalState::PendingDirective;
+    }
+    CurrentTerminalState::Ready
+}
+
 pub(super) async fn require_current_terminal(path: &FilePath) -> Result<(), SessionError> {
     let events = parse_events(&read_events(path).await?)?;
-    let (start, _) = current_event_interval(&events);
-    if latest_event(&events[start..], "tui_command_stop").is_none() {
+    if matches!(
+        current_terminal_state(&events),
+        CurrentTerminalState::Running
+    ) {
         return Err(conflict("the current execution interval is still running"));
     }
     Ok(())
@@ -690,22 +1005,13 @@ pub(super) async fn require_current_active(path: &FilePath) -> Result<(), Sessio
 
 pub(super) async fn require_no_pending_directive(path: &FilePath) -> Result<(), SessionError> {
     let events = parse_events(&read_events(path).await?)?;
-    let (start, _) = current_event_interval(&events);
-    let current = &events[start..];
-    let terminal = current
-        .iter()
-        .rposition(|event| string(event, "event") == Some("tui_command_stop"))
-        .ok_or_else(|| conflict("session has not reached Gate 3 or Gate 4"))?;
-    if current
-        .iter()
-        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
-        .is_some_and(|proposal| proposal > terminal)
-    {
-        return Err(conflict(
+    match current_terminal_state(&events) {
+        CurrentTerminalState::Running => Err(conflict("session has not reached Gate 3 or Gate 4")),
+        CurrentTerminalState::PendingDirective => Err(conflict(
             "the current terminal already has a pending directive proposal",
-        ));
+        )),
+        CurrentTerminalState::Ready => Ok(()),
     }
-    Ok(())
 }
 
 pub(super) fn parse_events(text: &str) -> Result<Vec<Value>, SessionError> {
@@ -899,6 +1205,147 @@ mod tests {
     }
 
     #[test]
+    fn current_interval_keeps_the_execution_boundary_for_a_run_start_after_a_terminal() {
+        let events = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "tui_command_stop", "ok": false, "status": "failed"}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "ultra_phase_start", "phase_id": "recovery"}),
+        ];
+
+        assert_eq!(current_event_interval(&events), (0, 1));
+    }
+
+    #[test]
+    fn display_interval_starts_at_a_run_start_after_a_terminal() {
+        let events = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "tui_command_stop", "ok": false, "status": "failed"}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "ultra_phase_start", "phase_id": "recovery"}),
+        ];
+
+        assert_eq!(display_event_interval(&events), (2, 2));
+    }
+
+    #[test]
+    fn gui_result_display_fixture_projects_recorded_wall_duration() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/apps/gui-result-display/fixtures/events.jsonl");
+        let events = parse_events(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let stopped = events
+            .iter()
+            .find(|event| string(event, "event") == Some("gui_trial_stop_completed"))
+            .unwrap();
+
+        assert_eq!(event_epoch_ms(stopped), Some(9_000));
+        assert_eq!(wall_duration_ms(&events), Some(8_000));
+    }
+
+    #[test]
+    fn wall_duration_requires_recorded_start_and_end_times() {
+        let recorded = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "ultra_plan_generation_attempt",
+                "occurred_at_epoch_ms": 1_000
+            }),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
+        ];
+        let missing_start = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
+        ];
+        let missing_end = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "ultra_phase_start", "occurred_at_epoch_ms": 1_000}),
+            serde_json::json!({"event": "tui_command_stop"}),
+        ];
+
+        assert_eq!(wall_duration_ms(&recorded), Some(46_000));
+        assert_eq!(wall_duration_ms(&missing_start), None);
+        assert_eq!(wall_duration_ms(&missing_end), None);
+    }
+
+    #[test]
+    fn wall_duration_starts_from_the_displayed_interval_first_recorded_time() {
+        let events = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "ultra_phase_start",
+                "phase_id": "previous",
+                "occurred_at_epoch_ms": 1_000
+            }),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 2_000}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "ultra_phase_start",
+                "phase_id": "follow_up",
+                "occurred_at_epoch_ms": 10_000
+            }),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 12_000}),
+        ];
+
+        let (start, _) = display_event_interval(&events);
+        assert_eq!(start, 3);
+        assert_eq!(wall_duration_ms(&events[start..]), Some(2_000));
+    }
+
+    #[test]
+    fn wall_duration_does_not_derive_a_start_from_the_run_id() {
+        let events = vec![
+            serde_json::json!({
+                "event": "run_start",
+                "run_id": "0198b9c8-fab8-7000-8000-000000000150"
+            }),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
+        ];
+
+        assert_eq!(wall_duration_ms(&events), None);
+    }
+
+    #[tokio::test]
+    async fn status_etag_includes_process_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let events_path = temp.path().join("events.jsonl");
+        std::fs::write(&events_path, "{\"event\":\"run_start\"}\n").unwrap();
+
+        let none = status_etag("sha256:card", &events_path, None)
+            .await
+            .unwrap();
+        let first = status_etag("sha256:card", &events_path, Some("generation-a"))
+            .await
+            .unwrap();
+        let second = status_etag("sha256:card", &events_path, Some("generation-b"))
+            .await
+            .unwrap();
+
+        assert!(first.contains("generation-a"), "{first}");
+        assert_ne!(none, first);
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_count_uses_confirmation_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let root = state.join("boundary-recovery-run-confirmations");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        std::fs::write(root.join("one.json"), "{}\n").unwrap();
+        std::fs::write(root.join("two.json"), "{}\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "{}\n").unwrap();
+
+        assert_eq!(manual_recovery_run_count(&state).await, 2);
+        assert_eq!(
+            manual_recovery_run_count(&temp.path().join("missing")).await,
+            0
+        );
+    }
+
+    #[test]
     fn directive_marker_and_its_cli_start_create_only_one_new_interval() {
         let events = vec![
             serde_json::json!({"event": "tui_command_stop", "ok": false}),
@@ -1039,7 +1486,9 @@ mod tests {
         let events_path = temp.path().join("events.jsonl");
         std::fs::write(&events_path, "{\"event\":\"tui_command_start\"}\n").unwrap();
 
-        let etag = status_etag("sha256:card", &events_path).await.unwrap();
+        let etag = status_etag("sha256:card", &events_path, None)
+            .await
+            .unwrap();
 
         assert!(etag.contains(STATUS_PROJECTION_REVISION), "{etag}");
     }

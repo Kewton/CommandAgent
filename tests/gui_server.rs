@@ -2689,6 +2689,7 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
     );
     let runs_root = runs_dir(&workspace);
     let full_stop = "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\",\"final_acceptance_status\":\"full_success\",\"effective_profile\":\"python-cli\"}\n";
+    let run_start = "{\"event\":\"run_start\",\"occurred_at_epoch_ms\":1000}\n";
     let continuation_started =
         "{\"event\":\"human_directive_continuation_started\",\"directive_round\":1}\n";
     let failed_stop = "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"stop_reason\":\"planner_error: UltraPlan must have 2-8 phases\",\"effective_profile\":\"python-cli\"}\n";
@@ -2714,6 +2715,7 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
             "follow-up-extracted-error-without-stop",
             format!("{full_stop}{continuation_started}{extracted_error_without_stop}"),
         ),
+        ("recovery-run-start", format!("{full_stop}{run_start}")),
     ];
     let mut ids = Vec::new();
     for (name, events) in fixtures {
@@ -2787,6 +2789,17 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
             { "gate": "gate_2", "status": "running" }
         ])
     );
+
+    let recovery = summary("recovery-run-start");
+    assert_eq!(recovery["gate"], "gate_2");
+    assert_eq!(recovery["status"], "running");
+    assert_eq!(
+        recovery["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
     server.stop();
 }
 
@@ -2849,6 +2862,90 @@ wait "$child"
         Some(&serde_json::json!({ "generation": generation })),
     );
     assert_eq!(accepted.status, 202, "{}", accepted.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_run_start_shows_a_running_phase_segment_and_generation_bound_etag() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("recovery-run-start-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+printf '%s\n' \
+  '{"event":"ultra_phase_start","phase_id":"initial","phase_index":1,"total_phases":1,"occurred_at_epoch_ms":1000}' \
+  '{"event":"ultra_phase_complete","phase_id":"initial","phase_index":1,"total_phases":1,"stage":"complete","occurred_at_epoch_ms":2000}' \
+  '{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli","occurred_at_epoch_ms":3000}' \
+  '{"event":"run_start","occurred_at_epoch_ms":10000}' \
+  '{"event":"ultra_phase_start","phase_id":"recovery-phase","phase_index":1,"total_phases":2,"occurred_at_epoch_ms":10001}' > "$COMMANDAGENT_EVAL_EVENTS"
+trap 'printf "%s\n" "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"interrupted\",\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+tail -f /dev/null &
+child=$!
+wait "$child"
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    let generation = created["process_generation"].as_str().unwrap().to_string();
+    let run_root = runs_dir(&workspace).join(&id);
+    let events_path = run_root.join("events.jsonl");
+    wait_for_event(
+        &events_path,
+        "ultra_phase_start",
+        DELEGATED_ARTIFACT_TIMEOUT,
+    );
+
+    let manual_root = run_root.join("state/boundary-recovery-run-confirmations");
+    std::fs::create_dir_all(&manual_root).unwrap();
+    std::fs::write(manual_root.join("confirmed.json"), "{}\n").unwrap();
+
+    let index = server.request("GET", "/api/sessions", None);
+    assert_eq!(index.status, 200, "{}", index.body);
+    let index: serde_json::Value = serde_json::from_str(&index.body).unwrap();
+    assert_eq!(
+        index["lease"],
+        serde_json::json!({ "status": "running", "session_id": id })
+    );
+    let sessions = index["sessions"].as_array().unwrap();
+    let summary = sessions
+        .iter()
+        .find(|session| session["id"] == id.as_str())
+        .expect("running recovery session");
+    assert_eq!(summary["gate"], "gate_2");
+    assert_eq!(summary["status"], "running");
+    assert_eq!(
+        summary["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let etag = status.header("etag").unwrap().to_string();
+    assert!(etag.contains(&generation), "{etag}");
+    let status_json = status.json();
+    assert_eq!(status_json["process_generation"], generation);
+    assert_eq!(status_json["gate"], "gate_2");
+    assert_eq!(status_json["status"], "running");
+    assert_eq!(status_json["phases"].as_array().unwrap().len(), 1);
+    assert_eq!(status_json["phases"][0]["id"], "recovery-phase");
+    assert_eq!(status_json["phases"][0]["status"], "running");
+    assert!(status_json["wall_duration_ms"].is_null());
+    assert!(status_json["total_processing_duration_ms"].is_null());
+    assert_eq!(status_json["recovery_manual_run"]["count"], 1);
+
+    let stopped = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(stopped.status, 202, "{}", stopped.body);
     wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
     server.stop();
 }
@@ -3495,12 +3592,15 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
             "task_progress",
             "next_action",
             "recovery_auto_run",
+            "recovery_manual_run",
+            "recovery_plan",
             "section5",
             "started_epoch_seconds",
             "status",
             "stop_reason",
             "total_processing_duration_ms",
             "verdict",
+            "wall_duration_ms",
         ])
     );
     assert_eq!(status_json["started_epoch_seconds"], started_epoch_seconds);
@@ -4866,6 +4966,437 @@ fn gate_four_recovery_run_requires_confirmation_and_executes_exact_frozen_identi
 
 #[cfg(unix)]
 #[test]
+fn manual_recovery_run_start_keeps_recovery_proposal_and_follow_up_available_after_force_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("recovery-run-start-force-stop-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+case " $* " in
+  *" --run-ultra-plan "*)
+    printf '%s\n' '{"event":"run_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
+    trap '' INT
+    sleep 30 &
+    child=$!
+    printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/recovery-run.pid"
+    wait "$child"
+    ;;
+  *)
+    mkdir -p .commandagent/plans
+    printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "recover"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","stop_reason":"initial failure cause","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+esac
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    let generation = confirmed.json()["process_generation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_root = runs_dir(&workspace).join(&id);
+    let events_path = run_root.join("events.jsonl");
+    wait_for_event(&events_path, "run_start", DELEGATED_ARTIFACT_TIMEOUT);
+    wait_for_path(
+        &run_root.join("recovery-run.pid"),
+        gui_wait::DESCENDANT_READY_TIMEOUT,
+    );
+
+    let stopped = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(stopped.status, 202, "{}", stopped.body);
+    let events_log = gui_wait::wait_for_stop_evidence(
+        &gui_wait::SystemClock::new(),
+        &events_path,
+        &id,
+        &generation,
+        gui_wait::STOP_EVIDENCE_TIMEOUT,
+    )
+    .events_log;
+    let parsed = parse_json_lines(&events_log);
+    let run_start = parsed
+        .iter()
+        .position(|event| event["event"] == "run_start")
+        .expect("recovery run_start event");
+    assert!(
+        parsed
+            .iter()
+            .skip(run_start + 1)
+            .all(|event| event["event"] != "tui_command_stop"),
+        "force stop left a tui_command_stop after run_start"
+    );
+    let stop_completed = parsed
+        .iter()
+        .find(|event| event["event"] == "gui_trial_stop_completed")
+        .expect("gui_trial_stop_completed event");
+    assert_eq!(stop_completed["forced"], true);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let status_json = status.json();
+    let explanation = &status_json["failure_explanation"];
+    assert!(explanation.is_object(), "{status_json}");
+    assert_eq!(explanation["category"], "interrupted");
+    let primary_summary = explanation["primary"]["summary"]["value"].as_str().unwrap();
+    assert!(
+        !primary_summary.contains("initial failure cause"),
+        "previous failure cause was shown: {primary_summary}"
+    );
+    assert!(
+        primary_summary.contains("GUI stop grace period expired"),
+        "{primary_summary}"
+    );
+    assert_eq!(
+        explanation["technical"]["machine_codes"]["items"][0]["value"],
+        "gui_trial_stop_completed"
+    );
+    assert!(explanation["recovery"]["recovery_plan_path"].is_null());
+    assert_eq!(status_json["recovery_plan"]["runnable"], true);
+    assert_eq!(status_json["recovery_plan"]["from_previous_run"], true);
+    assert_eq!(
+        status_json["recovery_plan"]["path"]["value"],
+        ".commandagent/plans/recovery.yaml"
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["ja"]
+            .as_str()
+            .unwrap()
+            .contains("前回の実行")
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["en"]
+            .as_str()
+            .unwrap()
+            .contains("previous execution")
+    );
+
+    let recovery_proposal =
+        server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(recovery_proposal.status, 200, "{}", recovery_proposal.body);
+    let follow_up = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({ "directive": "Retry with a narrower change" })),
+    );
+    assert_eq!(follow_up.status, 200, "{}", follow_up.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_failure_without_a_new_plan_keeps_the_previous_runnable_plan_but_shows_the_current_cause()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("recovery-no-new-plan-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+case " $* " in
+  *" --run-ultra-plan "*)
+    printf '%s\n' '{"event":"run_start"}' '{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"recovery attempt failed"}' >> "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+  *)
+    mkdir -p .commandagent/plans
+    printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "recover"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","stop_reason":"initial failure cause","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+esac
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let status_json = status.json();
+    let explanation = &status_json["failure_explanation"];
+    assert!(explanation.is_object(), "{status_json}");
+    let primary_summary = explanation["primary"]["summary"]["value"].as_str().unwrap();
+    assert_eq!(primary_summary, "recovery attempt failed");
+    assert!(!primary_summary.contains("initial failure cause"));
+    assert!(explanation["recovery"]["recovery_plan_path"].is_null());
+    assert_eq!(status_json["recovery_plan"]["runnable"], true);
+    assert_eq!(status_json["recovery_plan"]["from_previous_run"], true);
+    assert_eq!(
+        status_json["recovery_plan"]["path"]["value"],
+        ".commandagent/plans/recovery.yaml"
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["ja"]
+            .as_str()
+            .unwrap()
+            .contains("前回の実行")
+    );
+    let recovery_proposal =
+        server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(recovery_proposal.status, 200, "{}", recovery_proposal.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_plan_runnable_matches_recovery_proposal_api_for_each_state() {
+    let recovery_prompt = r#"{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}"#;
+    let failed_stop = r#"{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"failed","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}"#;
+    let failed_stop_no_plan = r#"{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"failed"}"#;
+    let run_start = r#"{"event":"run_start"}"#;
+    let gui_stop = r#"{"event":"gui_trial_stop_completed","status":"interrupted","forced":true,"ok":false,"stop_reason":"GUI stop grace period expired; the delegated process group was forcibly terminated"}"#;
+    let auto_start = r#"{"event":"recovery_plan_auto_run_start","recovery_plan_auto_run_current":1,"recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}"#;
+    let treatment_promoted = r#"{"event":"recovery_treatment_promoted","recovery_plan_auto_run_current":1,"reason":"verified"}"#;
+    let promotion_promoted = r#"{"event":"recovery_promotion_decision","recovery_plan_auto_run_current":1,"decision":"promoted","reason":"verified"}"#;
+    let control_retained = r#"{"event":"recovery_control_retained","recovery_plan_auto_run_current":1,"reason":"rejected"}"#;
+    let promotion_rejected = r#"{"event":"recovery_promotion_decision","recovery_plan_auto_run_current":1,"decision":"rejected","reason":"rejected"}"#;
+    let directive_proposed = r#"{"event":"human_directive_proposed"}"#;
+    let continuation_started = r#"{"event":"human_directive_continuation_started"}"#;
+    let tui_start = r#"{"event":"tui_command_start"}"#;
+    let auto_complete_success = r#"{"event":"recovery_plan_auto_run_complete","effective_profile":"python-cli","recovery_plan_auto_run_current":1,"recovery_plan_auto_runs_used":1,"recovery_plan_auto_runs":1,"recovery_plan_auto_run_stop_reason":"recovery_succeeded"}"#;
+    let completed_full_stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"full","release_gate_status":"pass","final_acceptance_status":"full_success","stop_reason":"completed"}"#;
+    let completed_static_stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"static","release_gate_status":"not_applicable","final_acceptance_status":"static","stop_reason":"completed"}"#;
+    let valid_plan = [
+        r#"goal: "recover""#,
+        r#"profile: "python-cli""#,
+        r#"style: "recovery""#,
+        r#"intent: "recover""#,
+        r#"phases:"#,
+        r#"  - id: "repair""#,
+        r#"    prompt: "repair""#,
+        r#"  - id: "verify""#,
+        r#"    prompt: "verify""#,
+    ];
+    let scenarios: Vec<(&str, Vec<&str>, Vec<&str>, u16)> = vec![
+        (
+            "first_failure",
+            vec![recovery_prompt, failed_stop],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "recovery_failed_without_new_plan",
+            vec![recovery_prompt, failed_stop, run_start, failed_stop_no_plan],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "force_stopped_recovery",
+            vec![recovery_prompt, failed_stop, run_start, gui_stop],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "adoption_confirmed",
+            vec![
+                recovery_prompt,
+                auto_start,
+                treatment_promoted,
+                promotion_promoted,
+                failed_stop,
+            ],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "follow_up_failed_without_new_plan",
+            vec![
+                recovery_prompt,
+                failed_stop,
+                continuation_started,
+                failed_stop_no_plan,
+            ],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
+            "adoption_pending",
+            vec![recovery_prompt, auto_start, failed_stop],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "adoption_rejected",
+            vec![
+                recovery_prompt,
+                auto_start,
+                control_retained,
+                promotion_rejected,
+                failed_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_waiting_for_confirmation",
+            vec![recovery_prompt, failed_stop, directive_proposed],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_running",
+            vec![recovery_prompt, failed_stop],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_force_stopped",
+            vec![
+                recovery_prompt,
+                failed_stop,
+                continuation_started,
+                tui_start,
+                gui_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "recovery_succeeded",
+            vec![
+                recovery_prompt,
+                auto_start,
+                treatment_promoted,
+                promotion_promoted,
+                auto_complete_success,
+                completed_full_stop,
+            ],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "success_but_static",
+            vec![recovery_prompt, completed_static_stop],
+            valid_plan.to_vec(),
+            422,
+        ),
+        (
+            "no_plan",
+            vec![failed_stop_no_plan],
+            valid_plan.to_vec(),
+            422,
+        ),
+        (
+            "invalid_plan",
+            vec![recovery_prompt, failed_stop],
+            vec!["not a valid plan"],
+            422,
+        ),
+        (
+            "no_phase",
+            vec![recovery_prompt, failed_stop],
+            vec![r#"goal: "recover""#, r#"profile: "python-cli""#],
+            422,
+        ),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    for (name, events, plan_lines, expected_status) in scenarios {
+        let case_root = temp.path().join(name);
+        let workspace = case_root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cli = case_root.join("scenario-commandagent");
+        let script = recovery_scenario_script(&events, &plan_lines);
+        exec_fixture::stage(&cli, Some(&script), "755");
+        let mut server = Server::start(&workspace, &cli);
+        let created = launch_fixture_session(&server);
+        let id = created["id"].as_str().unwrap().to_string();
+        wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+        if name == "follow_up_running" {
+            let events_path = runs_dir(&workspace).join(&id).join("events.jsonl");
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&events_path)
+                .unwrap();
+            writeln!(file, "{continuation_started}").unwrap();
+            writeln!(file, "{tui_start}").unwrap();
+        }
+        let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+        assert_eq!(status.status, 200, "{name}: {}", status.body);
+        let status_json = status.json();
+        let runnable = status_json["recovery_plan"]["runnable"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{name}: missing runnable in {status_json}"));
+        let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+        assert_eq!(
+            proposal.status, expected_status,
+            "{name}: {}",
+            proposal.body
+        );
+        assert_eq!(
+            runnable,
+            proposal.status == 200,
+            "{name}: runnable={runnable}, proposal={} {}",
+            proposal.status,
+            proposal.body
+        );
+        server.stop();
+    }
+}
+
+#[test]
+fn gui_run_record_summary_uses_the_known_workspace_and_reports_unrecorded_changed_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let events_path = runs_dir(&workspace)
+        .join("0198b9c8-fab8-7000-8000-000000000150")
+        .join("events.jsonl");
+    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &events_path,
+        "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\"}\n",
+    )
+    .unwrap();
+
+    commandagent::eval_events::write_run_summary(Some(&events_path), "Status: completed");
+
+    let summary =
+        std::fs::read_to_string(events_path.parent().unwrap().join("summary.md")).unwrap();
+    let unrecorded = summary.contains("- 変更ファイル: 未記録")
+        || summary.contains("- Changed files: not recorded");
+    assert!(unrecorded, "{summary}");
+    assert!(!summary.contains("- 変更ファイル: 0"), "{summary}");
+    assert!(!summary.contains("- Changed files: 0"), "{summary}");
+}
+
+#[cfg(unix)]
+#[test]
 fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
@@ -4967,7 +5498,8 @@ fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() 
     drop(file);
     let treatment_status = server.request("GET", &format!("/api/sessions/{treatment_id}"), None);
     assert_eq!(treatment_status.status, 200, "{}", treatment_status.body);
-    let resolution = &treatment_status.json()["failure_explanation"]["recovery"]["resolution"];
+    let treatment_json = treatment_status.json();
+    let resolution = &treatment_json["failure_explanation"]["recovery"]["resolution"];
     assert_eq!(resolution["treatment_promotion_status"], "rejected");
     assert_eq!(
         resolution["treatment_rejection_reason"]["value"],
@@ -4975,6 +5507,7 @@ fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() 
     );
     assert_eq!(resolution["control_retained"], true);
     assert_eq!(resolution["effective_artifact_source"], "control");
+    assert_eq!(treatment_json["recovery_plan"]["runnable"], false);
     let treatment_rejected = server.request(
         "POST",
         &format!("/api/sessions/{treatment_id}/recovery-runs"),
@@ -6581,6 +7114,33 @@ fn assert_error(response: &HttpResponse, code: &str, error: &str) {
             "error": error,
         })
     );
+}
+
+#[cfg(unix)]
+fn shell_lines(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|line| format!("'{}'", line.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(unix)]
+fn recovery_scenario_script(events: &[&str], plan_lines: &[&str]) -> String {
+    let mut script = String::from(
+        "#!/bin/sh\nif [ \"${1-}\" = \"--version\" ]; then printf 'commandagent 0.1.0 test\\n'; exit 0; fi\nmkdir -p .commandagent/plans\n",
+    );
+    if !plan_lines.is_empty() {
+        script.push_str(&format!(
+            "printf '%s\\n' {} > .commandagent/plans/recovery.yaml\n",
+            shell_lines(plan_lines)
+        ));
+    }
+    script.push_str(&format!(
+        "printf '%s\\n' {} > \"$COMMANDAGENT_EVAL_EVENTS\"\n",
+        shell_lines(events)
+    ));
+    script
 }
 
 #[cfg(unix)]

@@ -501,6 +501,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "plan_only_turn",
     "plan_preset_resolved",
     "plan_run_step",
+    "plan_step_completed",
     "plan_step_started",
     "planner_error",
     "planner_fallback_plan",

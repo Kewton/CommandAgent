@@ -3268,6 +3268,26 @@ a.runtime-badge:focus-visible {
   color: var(--muted);
 }
 
+.trial-failure-diagnostics[data-mode="verification"][data-outcome="success"] {
+  border-color: color-mix(in srgb, var(--success) 28%, var(--line));
+  background: var(--success-soft);
+  color: var(--muted-strong);
+}
+
+.trial-failure-diagnostics[data-mode="verification"][data-outcome="success"] h3 {
+  color: var(--success);
+}
+
+.trial-failure-diagnostics[data-mode="verification"] li[data-status="success"],
+.trial-failure-diagnostics[data-mode="verification"] li[data-status="success"] code {
+  color: var(--success);
+}
+
+.trial-failure-diagnostics[data-mode="verification"] li[data-status="failure"],
+.trial-failure-diagnostics[data-mode="verification"] li[data-status="failure"] code {
+  color: var(--danger);
+}
+
 .trial-failure-explanation {
   margin-top: 1rem;
   overflow: hidden;
@@ -4706,7 +4726,26 @@ a.runtime-badge:focus-visible {
   text-align: right;
 }
 
-.trial-phase-timing > header strong {
+.trial-phase-timing-durations {
+  display: grid;
+  gap: 0.35rem;
+  text-align: right;
+}
+
+.trial-phase-timing-durations p {
+  display: grid;
+  gap: 0.2rem;
+  margin: 0;
+  text-align: right;
+}
+
+.trial-phase-timing-durations span {
+  color: var(--muted);
+  font-size: 0.62rem;
+}
+
+.trial-phase-timing > header strong,
+.trial-phase-timing-durations strong {
   font: 700 0.82rem/1.3 var(--mono);
 }
 
@@ -4716,7 +4755,8 @@ a.runtime-badge:focus-visible {
 
 .trial-phase-timing table {
   width: 100%;
-  min-width: 38rem;
+  min-width: 0;
+  table-layout: auto;
   border-collapse: collapse;
 }
 

@@ -230,11 +230,34 @@ card repeats the run's confirmed goal, profile, model pins, and pack so the
 outcome remains bound to the execution it describes.
 
 The result card also shows a **フェーズ別タイムライン** with each recorded
-phase's start time, end time, and duration, plus the terminal command's total
-processing duration. Boundary timestamps are recorded for new runs. Older
-sessions keep unavailable boundary values as **未記録** rather than inferring
-times from file metadata or event order; their total is still shown when the
-terminal time profile recorded it.
+phase's start time, end time, and duration, plus the recorded wall time and the
+terminal command's total processing duration. Wall time is shown first as
+**実時間（最初の記録から終了まで）** (English: **Wall time (from the first
+recorded point to the end)**). It starts at the first event inside the displayed
+segment that carries a recorded timestamp (the plan start or first phase start)
+and ends at the terminal stop, so it never reuses a timestamp from an earlier
+segment or derives one from the run ID. Older sessions without either timestamp
+keep it as **未記録** rather than guessing. The processing total keeps its
+existing value and meaning and is labeled as the sum of the processing
+breakdown. Boundary timestamps are recorded for new runs without changing the
+CLI `run_start` record shape. Older sessions keep unavailable boundary values
+as **未記録** rather than inferring times from file metadata or event order;
+their total is still shown when the terminal time profile recorded it. The
+timeline fits the result card at 1500 px so the duration column stays visible.
+
+Passing probe results in 検証結果 use a success or neutral style, while any
+failing probe among the results keeps the failure style. When a
+`profile_behavior_probe` has `failed` status, the result cause says the probe
+ran, failed, and why, instead of claiming the CLI probe did not run; `partial`
+and `static` keep their existing wording. The text
+**独立した CLI 動作プローブは実行されていません。** remains for a probe that
+really did not run. Changed files come from Git when it is readable, otherwise
+from recorded `changed_paths` events; when neither exists the summary says
+**未記録**, while a successful Git check with no files keeps `0`. When an event
+marks `changed_paths_truncated`, the count is shown as a lower bound such as
+**16 件以上**, and the changed-files list ends with **他にも変更ファイルがあります。**
+(English: **There are more changed files.**). Collected paths still pass the
+existing redaction.
 
 The result detail lists every task represented by a typed lifecycle interval.
 `completed`, `short-circuited`, `FAILED`, and `interrupted` each have a symbol
@@ -308,6 +331,23 @@ request, or a competing workspace lease. The returned reason is shown without
 starting a process. Creating or confirming a Recovery Run does not rewrite the
 additional-request artifact, Gate 1 identity, prior events, or source Recovery
 Plan.
+
+A `run_start` after a terminal event begins a new display segment. While that
+process runs, the status and history views show the running recovery instead of
+the previous terminal's phases or failed Gate 4 result, and the status response
+ETag includes the process generation. The manual Recovery run count is read from
+the existing Recovery Run confirmation records and shown apart from the
+automatic Recovery count.
+
+The failure explanation, phase, state, and timing stay on that display segment.
+Runnable Recovery Plan information comes from the interval used by the Recovery
+permission checks. When the runnable plan comes from an earlier execution, the
+status keeps the current failure cause and shows both
+**この Recovery Plan は前回の実行で記録されたものです。** and
+**This Recovery Plan was recorded by a previous execution, not the current execution interval.**
+A recorded plan path remains visible and **Recovery Plan を開く** stays available
+when the proposal would be refused; only the **Recovery Plan を実行する** button
+is disabled.
 
 Inspect `summary.md`, the event tail, and acceptance-related text artifacts.
 You may **追加の依頼を確認用に準備**; the directive is credential-scrubbed,
