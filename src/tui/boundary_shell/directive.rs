@@ -155,7 +155,7 @@ pub fn persist(
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch")?
         .as_secs();
-    persist_at_epoch_scoped(
+    Ok(into_persisted(persist_at_epoch_scoped(
         root,
         raw,
         target_run_id,
@@ -163,7 +163,7 @@ pub fn persist(
         epoch,
         events_path,
         workspace_root,
-    )
+    )?))
 }
 
 pub struct DirectiveWriteContext<'a> {
@@ -184,7 +184,7 @@ pub fn persist_for_gate(
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch")?
         .as_secs();
-    persist_at_epoch_for_gate_scoped(
+    Ok(into_persisted(persist_at_epoch_for_gate_scoped(
         root,
         raw,
         target_run_id,
@@ -194,7 +194,8 @@ pub fn persist_for_gate(
         None,
         events_path,
         workspace_root,
-    )
+        GateSinkMode::Persist,
+    )?))
 }
 
 pub fn persist_for_gate_with_selection(
@@ -210,7 +211,7 @@ pub fn persist_for_gate_with_selection(
         .duration_since(UNIX_EPOCH)
         .context("system time before UNIX epoch")?
         .as_secs();
-    persist_at_epoch_for_gate_scoped(
+    Ok(into_persisted(persist_at_epoch_for_gate_scoped(
         root,
         raw,
         target_run_id,
@@ -220,7 +221,8 @@ pub fn persist_for_gate_with_selection(
         selection,
         context.events_path,
         context.workspace_root,
-    )
+        GateSinkMode::Persist,
+    )?))
 }
 
 pub fn scrub_preview(
@@ -228,12 +230,38 @@ pub fn scrub_preview(
     events_path: Option<&Path>,
     workspace_root: Option<&Path>,
 ) -> anyhow::Result<String> {
-    validate_scrubbed_text(raw)?;
-    Ok(crate::eval_events::final_sink(
+    scrub_via_gate_sink(raw, events_path, workspace_root, GateSinkMode::Preview)
+}
+
+pub fn scrub_recorded_text(
+    raw: &str,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<String> {
+    scrub_via_gate_sink(raw, events_path, workspace_root, GateSinkMode::Raw)
+}
+
+fn scrub_via_gate_sink(
+    raw: &str,
+    events_path: Option<&Path>,
+    workspace_root: Option<&Path>,
+    mode: GateSinkMode,
+) -> anyhow::Result<String> {
+    match persist_at_epoch_for_gate_scoped(
+        Path::new("."),
         raw,
+        "scrub",
+        1,
+        0,
+        "gate_4",
+        None,
         events_path,
         workspace_root,
-    ))
+        mode,
+    )? {
+        GateSinkOutcome::Scrubbed(value) => Ok(value),
+        GateSinkOutcome::Persisted(_) => unreachable!("scrub mode must not persist"),
+    }
 }
 
 pub(super) fn directive_hash_suffix(hash: &str) -> anyhow::Result<&str> {
@@ -381,7 +409,7 @@ fn persist_at_epoch_scoped(
     epoch: u64,
     events_path: Option<&Path>,
     workspace_root: Option<&Path>,
-) -> anyhow::Result<PersistedDirective> {
+) -> anyhow::Result<GateSinkOutcome> {
     persist_at_epoch_for_gate_scoped(
         root,
         raw,
@@ -392,7 +420,26 @@ fn persist_at_epoch_scoped(
         None,
         events_path,
         workspace_root,
+        GateSinkMode::Persist,
     )
+}
+
+enum GateSinkMode {
+    Persist,
+    Preview,
+    Raw,
+}
+
+enum GateSinkOutcome {
+    Persisted(PersistedDirective),
+    Scrubbed(String),
+}
+
+fn into_persisted(outcome: GateSinkOutcome) -> PersistedDirective {
+    match outcome {
+        GateSinkOutcome::Persisted(persisted) => persisted,
+        GateSinkOutcome::Scrubbed(_) => unreachable!("persist mode must return a directive"),
+    }
 }
 
 #[allow(
@@ -409,9 +456,18 @@ fn persist_at_epoch_for_gate_scoped(
     selection: Option<&follow_up_scope::FollowUpScope>,
     events_path: Option<&Path>,
     workspace_root: Option<&Path>,
-) -> anyhow::Result<PersistedDirective> {
-    validate_scrubbed_text(raw)?;
-    let raw = crate::eval_events::final_sink(raw, events_path, workspace_root);
+    mode: GateSinkMode,
+) -> anyhow::Result<GateSinkOutcome> {
+    let raw = match mode {
+        GateSinkMode::Persist | GateSinkMode::Preview => {
+            validate_scrubbed_text(raw)?;
+            crate::eval_events::final_sink(raw, events_path, workspace_root)
+        }
+        GateSinkMode::Raw => crate::eval_events::final_sink(raw, events_path, workspace_root),
+    };
+    if !matches!(mode, GateSinkMode::Persist) {
+        return Ok(GateSinkOutcome::Scrubbed(raw));
+    }
     if target_run_id.trim().is_empty() {
         bail!("directive target run ID must not be empty");
     }
@@ -468,7 +524,7 @@ fn persist_at_epoch_for_gate_scoped(
         path,
     };
     persisted.validate()?;
-    Ok(persisted)
+    Ok(GateSinkOutcome::Persisted(persisted))
 }
 
 #[cfg(test)]
@@ -479,7 +535,15 @@ fn persist_at_epoch(
     round: u32,
     epoch: u64,
 ) -> anyhow::Result<PersistedDirective> {
-    persist_at_epoch_scoped(root, raw, target_run_id, round, epoch, None, None)
+    Ok(into_persisted(persist_at_epoch_scoped(
+        root,
+        raw,
+        target_run_id,
+        round,
+        epoch,
+        None,
+        None,
+    )?))
 }
 
 #[cfg(test)]
@@ -502,7 +566,7 @@ pub(super) fn persist_at_epoch_for_gate_for_test(
     epoch: u64,
     issued_gate: &str,
 ) -> anyhow::Result<PersistedDirective> {
-    persist_at_epoch_for_gate_scoped(
+    Ok(into_persisted(persist_at_epoch_for_gate_scoped(
         root,
         raw,
         target_run_id,
@@ -512,7 +576,8 @@ pub(super) fn persist_at_epoch_for_gate_for_test(
         None,
         None,
         None,
-    )
+        GateSinkMode::Persist,
+    )?))
 }
 
 pub fn render(directive: &PersistedDirective, max_rendered_bytes: usize) -> anyhow::Result<String> {
@@ -961,6 +1026,18 @@ mod tests {
         let error = persist_at_epoch(root.path(), &credential, "run-001", 1, 1).unwrap_err();
         assert!(error.to_string().contains("credential scrub"));
         assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn scrub_preview_matches_the_final_sink_scrub() {
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        std::fs::write(&events, "").unwrap();
+        let raw = "repair README.md";
+        assert_eq!(
+            scrub_preview(raw, Some(&events), Some(root.path())).unwrap(),
+            crate::eval_events::final_sink(raw, Some(&events), Some(root.path()))
+        );
     }
 
     #[test]

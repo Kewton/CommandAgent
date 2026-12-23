@@ -3,6 +3,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use crate::planner::side_effect_paths::UNAMBIGUOUS_SIDE_EFFECT_PATHS;
 
 const BASELINE_SCHEMA_VERSION: u8 = 2;
 const SNAPSHOT_HASH_BUFFER_BYTES: usize = 64 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(3);
 const HOST_MANAGED_STATE_DIRECTORIES: &[&str] = &[
     "boundary-confirmations",
     "boundary-directives",
@@ -977,12 +979,13 @@ fn git_output(root: &Path, args: &[&str]) -> Option<String> {
 fn run_git_bytes(command: &mut Command) -> Option<Vec<u8>> {
     command
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let output = command.output().ok()?;
-    if !output.status.success() {
+    let outcome = crate::bounded_process::run_with_timeout(command, GIT_TIMEOUT).ok()?;
+    if !outcome.success() {
         return None;
     }
-    Some(output.stdout)
+    Some(outcome.stdout)
 }
 
 fn file_sha256(path: &Path, relative: &str) -> anyhow::Result<String> {

@@ -407,10 +407,8 @@ fn session_segments(events: &[Value], running_under_lease: bool) -> Vec<SessionS
     let mut terminal_since_boundary = false;
     for (index, event) in events.iter().enumerate() {
         let name = event.get("event").and_then(Value::as_str);
-        if name == Some("human_directive_continuation_started") {
-            starts.push(index);
-            terminal_since_boundary = false;
-        } else if matches!(name, Some("run_start" | "tui_command_start")) && terminal_since_boundary
+        if name == Some("human_directive_continuation_started")
+            || (matches!(name, Some("run_start" | "tui_command_start")) && terminal_since_boundary)
         {
             starts.push(index);
             terminal_since_boundary = false;

@@ -260,12 +260,13 @@ fn record_result_values(
 ) -> anyhow::Result<PersistedDirectiveSession> {
     let persisted = load_for_target(sessions_root, target_run_id)?;
     let mut session = persisted.session;
-    let scrub =
-        |value: &str| crate::eval_events::final_sink(value, Some(events_path), workspace_root);
+    let scrub = |value: &str| {
+        super::directive::scrub_recorded_text(value, Some(events_path), workspace_root)
+    };
     let result = DirectiveRoundResult {
-        verdict: scrub(verdict),
-        stop_reason: scrub(stop_reason),
-        evidence_source: scrub(&events_path.display().to_string()),
+        verdict: scrub(verdict)?,
+        stop_reason: scrub(stop_reason)?,
+        evidence_source: scrub(&events_path.display().to_string())?,
     };
     let target = session
         .rounds
@@ -1200,6 +1201,37 @@ mod tests {
 
         record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
         assert_eq!(std::fs::read(&session_path).unwrap(), compact);
+    }
+
+    #[test]
+    fn record_latest_result_matches_the_final_sink_scrub() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let events = root.path().join("events.jsonl");
+        let stop_reason = "could not use sk-ABCDEFGHIJKLMNOPQRSTUVWX";
+        std::fs::write(
+            &events,
+            format!(
+                "{{\"event\":\"tui_command_stop\",\"status\":\"failed\",\"stop_reason\":\"{stop_reason}\"}}\n"
+            ),
+        )
+        .unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
+        let result = persisted.session().rounds[0].result.as_ref().unwrap();
+        assert_eq!(
+            result.stop_reason,
+            crate::eval_events::final_sink(stop_reason, Some(&events), None)
+        );
     }
 
     #[test]

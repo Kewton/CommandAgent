@@ -802,10 +802,9 @@ fn confirm_refuses_at_the_size_limit_before_confirmed_and_allows_retry() {
         .begin_directive("README.md に使い方の例を追加", "run-001", 1)
         .unwrap()
         .clone();
-    let bulk = root.join("bulk");
-    std::fs::create_dir_all(&bulk).unwrap();
+    let bulk = tempfile::tempdir_in(root).unwrap();
     for index in 0..4097 {
-        std::fs::write(bulk.join(format!("file-{index}.txt")), "").unwrap();
+        std::fs::write(bulk.path().join(format!("file-{index}.txt")), "").unwrap();
     }
     let error = shell.confirm_directive(directive.hash()).unwrap_err();
     assert!(
@@ -816,7 +815,7 @@ fn confirm_refuses_at_the_size_limit_before_confirmed_and_allows_retry() {
         shell.state(),
         BoundaryState::AwaitingDirectiveConfirmation { .. }
     ));
-    std::fs::remove_dir_all(&bulk).unwrap();
+    drop(bulk);
     shell.confirm_directive(directive.hash()).unwrap();
     assert!(matches!(
         shell.state(),

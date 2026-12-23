@@ -365,6 +365,7 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "fix_regression_contract_bound",
     "fix_reproducer_suggested",
     "fixture",
+    "follow_up_child_outcome",
     "follow_up_host_verdict",
     "foreign_toolchain_detected",
     "full",

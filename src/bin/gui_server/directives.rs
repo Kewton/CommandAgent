@@ -194,7 +194,14 @@ fn payload_too_large() -> SessionError {
 }
 
 fn body_rejection_is_too_large(rejection: &JsonRejection) -> bool {
-    rejection.status() == StatusCode::PAYLOAD_TOO_LARGE
+    matches!(
+        rejection,
+        JsonRejection::BytesRejection(
+            axum::extract::rejection::BytesRejection::FailedToBufferBody(
+                axum::extract::rejection::FailedToBufferBody::LengthLimitError(_)
+            )
+        )
+    )
 }
 
 fn parse_selection_scope(
@@ -237,7 +244,7 @@ fn parse_selection_scope(
                     return Err(selection_invalid());
                 }
             }
-            FollowUpScope::only_these_files(normalized.into_iter()).map_err(|_| selection_invalid())
+            FollowUpScope::only_these_files(normalized).map_err(|_| selection_invalid())
         }
     }
 }
@@ -600,7 +607,7 @@ pub async fn check_again(
             if body_rejection_is_too_large(&rejection) {
                 return Err(payload_too_large());
             }
-            if rejection.status() != StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            if !matches!(rejection, JsonRejection::MissingJsonContentType(_)) {
                 return Err(unprocessable(
                     "check-again request body must be an empty JSON object",
                 ));

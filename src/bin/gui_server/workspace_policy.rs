@@ -342,34 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn restart_recovery_for_unfinished_follow_up_clears_after_archiving_the_run() {
-        let temp = tempfile::tempdir().unwrap();
-        let repository = temp.path().join("repository");
-        let workspace = temp.path().join("workspace");
-        let archive = temp.path().join("archive");
-        std::fs::create_dir_all(&repository).unwrap();
-        let run = workspace.join(".commandagent/runs").join("session-408");
-        std::fs::create_dir_all(run.join("state/boundary-confirmations")).unwrap();
-        std::fs::write(
-            run.join("events.jsonl"),
-            "{\"event\":\"human_directive_continuation_started\",\"host_verdict_required\":true}\n",
-        )
-        .unwrap();
-        let restart = TrialWorkspace::configure(&repository, Some(&workspace)).unwrap();
-        assert_eq!(
-            restart.lease_snapshot().unwrap(),
-            LeaseSnapshot::RecoveryRequired {
-                session_id: "session-408".to_string(),
-            }
-        );
-
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::rename(&run, archive.join("session-408")).unwrap();
-        let recovered = TrialWorkspace::configure(&repository, Some(&workspace)).unwrap();
-        assert_eq!(recovered.lease_snapshot().unwrap(), LeaseSnapshot::Idle);
-    }
-
-    #[test]
     fn unverified_process_tree_keeps_recovery_required_even_with_terminal_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let events = temp.path().join("events.jsonl");

@@ -3706,6 +3706,73 @@ fn recovery_required_lease_is_exposed_by_an_authenticated_get() {
 
 #[cfg(unix)]
 #[test]
+fn restart_recovery_for_unfinished_follow_up_clears_after_archiving_the_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let archive = temp.path().join("archive");
+    let session_id = "0198b9c8-fab8-7000-8000-000000000408";
+    let run = workspace.join(".commandagent/runs").join(session_id);
+    std::fs::create_dir_all(run.join("state/boundary-confirmations")).unwrap();
+    std::fs::write(
+        run.join("events.jsonl"),
+        "{\"event\":\"human_directive_continuation_started\",\"host_verdict_required\":true}\n",
+    )
+    .unwrap();
+    let cli = std::path::Path::new(env!("CARGO_BIN_EXE_commandagent"));
+    let mut server = Server::start(&workspace, cli);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({
+            "status": "recovery_required",
+            "session_id": session_id,
+        }),
+        "{}",
+        lease.body
+    );
+    server.stop();
+
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::rename(&run, archive.join(session_id)).unwrap();
+    let mut recovered = Server::start(&workspace, cli);
+    let lease = recovered.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({ "status": "idle" }),
+        "{}",
+        lease.body
+    );
+    recovered.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn check_again_requires_trial_token_and_origin_without_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, workspace, _) = directive_gate3_fixture(&temp, "    :", &[]);
+    let run_root = runs_dir(&workspace).join(&id);
+    let before = tree_bytes(&run_root);
+    let unauthorized = server.request_without_access(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(unauthorized.status, 401, "{}", unauthorized.body);
+    assert_eq!(tree_bytes(&run_root), before);
+    let forbidden = server.request_with_access(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+        Some(TEST_TRIAL_TOKEN),
+        Some("https://attacker.invalid"),
+    );
+    assert_eq!(forbidden.status, 403, "{}", forbidden.body);
+    assert_eq!(tree_bytes(&run_root), before);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn malformed_session_events_return_a_dedicated_error_code() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
@@ -5692,15 +5759,7 @@ fn follow_up_without_end_record_and_live_grandchild_keeps_recovery_required() {
             "{}",
             next_confirmed.body
         );
-        let pid: i32 = std::fs::read_to_string(execution.join("grandchild.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // SAFETY: the PID was recorded by the fixture's own grandchild.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
+        kill_recorded_grandchild(&execution.join("grandchild.pid"));
         server.stop();
     }
 }
@@ -9476,6 +9535,24 @@ fn wait_for_session_gate(server: &Server, id: &str, expected: &str, timeout: Dur
 }
 
 #[cfg(unix)]
+fn tree_bytes(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(tree_bytes(&path));
+        } else if path.is_file() {
+            let bytes = std::fs::read(&path).unwrap();
+            files.insert(path, bytes);
+        }
+    }
+    files
+}
+
+#[cfg(unix)]
 fn parse_json_lines(text: &str) -> Vec<serde_json::Value> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -9484,13 +9561,43 @@ fn parse_json_lines(text: &str) -> Vec<serde_json::Value> {
 }
 
 #[cfg(unix)]
+fn signal_test_process(target: i32, signal: i32) -> i32 {
+    // SAFETY: callers only signal a process or process group created by this test suite.
+    unsafe { libc::kill(target, signal) }
+}
+
+#[cfg(unix)]
 fn assert_process_group_absent(process_group: i32) {
-    // SAFETY: signal 0 only probes whether the group exists; it delivers no signal.
-    assert_eq!(unsafe { libc::kill(-process_group, 0) }, -1);
+    // Signal 0 only probes whether the group exists; it delivers no signal.
+    assert_eq!(signal_test_process(-process_group, 0), -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
+}
+
+#[cfg(unix)]
+fn kill_recorded_grandchild(pid_file: &std::path::Path) {
+    let pid: i32 = std::fs::read_to_string(pid_file)
+        .expect("the fixture must record its grandchild PID")
+        .trim()
+        .parse()
+        .expect("the grandchild PID must be numeric");
+    assert!(
+        pid > 1 && pid != std::process::id() as i32,
+        "refusing to signal unrelated PID {pid}"
+    );
+    let inspection = Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .expect("inspect the recorded grandchild");
+    let command = String::from_utf8_lossy(&inspection.stdout);
+    assert!(
+        inspection.status.success()
+            && (command.contains("sleep 30") || command.contains("time.sleep(30)")),
+        "refusing to signal PID {pid}; it is not this test's grandchild: {command}"
+    );
+    assert_eq!(signal_test_process(pid, libc::SIGKILL), 0);
 }
 
 fn session_spec() -> serde_json::Value {
