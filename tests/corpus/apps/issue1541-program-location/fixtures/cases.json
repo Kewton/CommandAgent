@@ -1,0 +1,143 @@
+{
+  "source": {
+    "issue": "Kewton/CommandAgent#1541",
+    "note": "Program location decisions from the original request and the existing project only; host guidance text is never a source."
+  },
+  "cases": [
+    {
+      "id": "no-name-guidance-example-legacy",
+      "layout": "legacy",
+      "existing": [],
+      "original_goal": "--pattern で行を絞り込む CLI コマンドを作ってください",
+      "phase_id": "cli-scaffold",
+      "phase_task": "Create pyproject.toml, exactly one src/<package>/main.py entrypoint, and one README for this goal. Derive <package> from an explicit requested Python filename (for example greet.py becomes src/greet/main.py); otherwise preserve the existing project identity or use src/app/main.py.",
+      "expect_entrypoint": "src/app/main.py"
+    },
+    {
+      "id": "no-name-guidance-example-stable",
+      "layout": "stable",
+      "existing": [],
+      "original_goal": "--pattern で行を絞り込む CLI コマンドを作ってください",
+      "phase_id": "cli-scaffold",
+      "phase_task": "Create pyproject.toml, exactly one src/<package>/main.py entrypoint, and one README for this goal. Derive <package> from an explicit requested Python filename (for example greet.py becomes src/greet/main.py); otherwise preserve the existing project identity or use src/app/main.py.",
+      "expect_entrypoint": "src/app/main.py"
+    },
+    {
+      "id": "existing-single-package",
+      "layout": "plain",
+      "existing": ["src/legacy_tool/main.py"],
+      "original_goal": "Build a small Python CLI that echoes stdin",
+      "expect_entrypoint": "src/legacy_tool/main.py"
+    },
+    {
+      "id": "japanese-name",
+      "layout": "plain",
+      "existing": [],
+      "original_goal": "「wc.py」で標準入力の行数を数える CLI を作ってください",
+      "expect_entrypoint": "src/wc/main.py"
+    },
+    {
+      "id": "multi-paragraph-later-paragraph-name",
+      "layout": "legacy",
+      "existing": [],
+      "original_goal": "標準入力を処理する CLI を作ってください。\n\n要件:\n- 行数を数える\n\nファイル名は linecount.py にしてください。",
+      "phase_id": "cli-scaffold",
+      "phase_task": "Create pyproject.toml and one entrypoint for this goal. Derive <package> from an explicit requested Python filename (for example greet.py becomes src/greet/main.py); otherwise use src/app/main.py.",
+      "expect_entrypoint": "src/linecount/main.py"
+    },
+    {
+      "id": "conflict-existing-and-named",
+      "layout": "plain",
+      "existing": ["src/alpha/main.py"],
+      "original_goal": "Create beta.py that echoes input",
+      "expect_correction_contains": ["ambiguous", "src/beta/main.py", "only entry is src/alpha/main.py"]
+    },
+    {
+      "id": "embedded-partial-header",
+      "layout": "raw",
+      "raw": "Build a CLI\n\nOriginal ultra goal: build a CLI\nProfile: python-cli\nPhase id: cli-scaffold\nPhase task: example greet.py",
+      "expect_correction_contains": ["ambiguous", "ask for a correction"]
+    },
+    {
+      "id": "competing-headers",
+      "layout": "raw",
+      "raw": "Original ultra goal: one\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-scaffold\nPhase task: first\n\nOriginal ultra goal: two\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-scaffold\nPhase task: second",
+      "expect_correction_contains": ["competing", "ask for a correction"]
+    },
+    {
+      "id": "existing-multiple-entries-no-name",
+      "layout": "plain",
+      "existing": ["src/alpha/main.py", "src/beta/main.py"],
+      "original_goal": "Build a CLI",
+      "expect_correction_contains": ["ambiguous", "src/alpha/main.py", "src/beta/main.py"]
+    },
+    {
+      "id": "other-py-wc-with-test-file",
+      "layout": "plain",
+      "existing": [],
+      "original_goal": "wc.py, with tests in tests/test_wc.py",
+      "expect_entrypoint": "src/wc/main.py"
+    },
+    {
+      "id": "other-py-wc-and-root-test-file",
+      "layout": "plain",
+      "existing": [],
+      "original_goal": "Create wc.py and test_wc.py with unit tests",
+      "expect_entrypoint": "src/wc/main.py"
+    },
+    {
+      "id": "other-py-same-src-package",
+      "layout": "plain",
+      "existing": [],
+      "original_goal": "split into src/wc/main.py and src/wc/counter.py",
+      "expect_entrypoint": "src/wc/main.py"
+    },
+    {
+      "id": "other-py-packaging-setup",
+      "layout": "plain",
+      "existing": [],
+      "original_goal": "make wc.py, without using setup.py",
+      "expect_entrypoint": "src/wc/main.py"
+    },
+    {
+      "id": "other-py-existing-main-and-test-file",
+      "layout": "plain",
+      "existing": ["src/app/main.py"],
+      "original_goal": "add to the existing src/app/main.py and write tests/test_main.py",
+      "expect_entrypoint": "src/app/main.py"
+    }
+  ],
+  "assess_cases": [
+    {
+      "id": "multi-paragraph-name-conflicts-with-existing",
+      "existing": ["src/app/main.py"],
+      "original_goal": "標準入力を処理する CLI を作ってください。\n\n要件:\n- 行数を数える\n\nファイル名は linecount.py にしてください。",
+      "plan_entry": "src/app/main.py",
+      "expect_repairable_contains": ["ambiguous", "src/linecount/main.py", "only entry is src/app/main.py"]
+    },
+    {
+      "id": "phase-task-name-is-not-a-request",
+      "existing": ["src/app/main.py"],
+      "original_goal": "Build a CLI",
+      "phase_task": "Create src/beta/main.py and src/gamma/main.py.",
+      "plan_entry": "src/app/main.py",
+      "expect_admitted": true
+    },
+    {
+      "id": "other-py-request-with-test-file-is-admitted",
+      "existing": ["src/app/main.py"],
+      "original_goal": "add to the existing src/app/main.py and write tests/test_main.py",
+      "phase_task": "Add output.",
+      "plan_entry": "src/app/main.py",
+      "expect_admitted": true
+    }
+  ],
+  "final_cases": [
+    {
+      "id": "two-programs",
+      "mains": ["src/app/main.py", "src/greet/main.py"],
+      "goal": "Build a CLI",
+      "expect_contains": "must have exactly one src/<package>/main.py; found 2"
+    }
+  ]
+}

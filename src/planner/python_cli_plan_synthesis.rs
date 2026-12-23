@@ -271,7 +271,7 @@ fn profile_verify_commands() -> Vec<String> {
 }
 
 fn phase_role(phase_prompt: &str) -> Option<PhaseRole> {
-    let id = phase_field(phase_prompt, "Phase id:")?;
+    let id = python_cli::program_location::phase_id(phase_prompt)?;
     let phases = &manifest::get().plan.phases;
     if phases.first().is_some_and(|phase| phase.id == id) {
         Some(PhaseRole::Setup)
@@ -282,14 +282,6 @@ fn phase_role(phase_prompt: &str) -> Option<PhaseRole> {
     } else {
         None
     }
-}
-
-fn phase_field(phase_prompt: &str, prefix: &str) -> Option<String> {
-    phase_prompt.lines().find_map(|line| {
-        line.trim_start()
-            .strip_prefix(prefix)
-            .map(|value| value.trim().to_string())
-    })
 }
 
 #[cfg(test)]
@@ -324,7 +316,7 @@ mod tests {
 
     fn phase_prompt(goal: &str, phase_id: &str, phase_task: &str) -> String {
         format!(
-            "Original ultra goal: {goal}\nProfile: python-cli\nIntent: create\nPhase id: {phase_id}\nPhase task: {phase_task}"
+            "Original ultra goal: {goal}\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: {phase_id}\nPhase task: {phase_task}"
         )
     }
 
