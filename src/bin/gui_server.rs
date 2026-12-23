@@ -69,6 +69,7 @@ pub struct AppState {
     pub commandagent_bin: PathBuf,
     pub ollama_host: String,
     pub lm_studio_host: String,
+    pub openai_compatible: Option<trial_options::OpenAiCompatibleEndpoint>,
     pub extension_root: Option<PathBuf>,
     pub trial_access: trial_access::TrialAccess,
     pub trial_processes: trial_process::TrialProcesses,
@@ -106,6 +107,23 @@ struct Arguments {
         help = "Set the LM Studio base URL used for model discovery and delegated runs."
     )]
     lm_studio_host: String,
+    #[arg(
+        long,
+        help = "Set the pinned OpenAI-compatible (vLLM / CommandInfer) base URL for delegated Trial runs."
+    )]
+    openai_compatible_base_url: Option<String>,
+    #[arg(
+        long,
+        requires = "openai_compatible_base_url",
+        help = "Name the server environment variable that holds the pinned OpenAI-compatible API key."
+    )]
+    openai_compatible_api_key_env: Option<String>,
+    #[arg(
+        long,
+        requires = "openai_compatible_base_url",
+        help = "Set the pinned OpenAI-compatible context budget."
+    )]
+    openai_compatible_context_budget: Option<usize>,
     #[arg(long, conflicts_with = "check")]
     init: bool,
     #[arg(long)]
@@ -146,6 +164,7 @@ async fn serve() -> anyhow::Result<()> {
         &arguments.lm_studio_host,
         commandagent::config::Provider::LmStudio,
     )?;
+    let openai_compatible = openai_compatible_endpoint(&arguments)?;
     if arguments.check || arguments.init {
         let report = preflight::Report::run(&arguments);
         let passed = report.passed();
@@ -212,6 +231,11 @@ async fn serve() -> anyhow::Result<()> {
         arguments.trial_token_auth.is_enabled(),
         actual.port(),
     )?;
+    public_projection::configure_openai_compatible_key_env(
+        openai_compatible
+            .as_ref()
+            .and_then(|endpoint| endpoint.api_key_env.clone()),
+    );
     let state = AppState {
         repository_root,
         static_root: arguments.static_dir,
@@ -219,6 +243,7 @@ async fn serve() -> anyhow::Result<()> {
         commandagent_bin,
         ollama_host,
         lm_studio_host,
+        openai_compatible,
         extension_root: extension_root.clone(),
         trial_access,
         trial_processes: trial_process::TrialProcesses::new(),
@@ -470,6 +495,42 @@ fn dashboard_router() -> Router<AppState> {
             post(directives::confirm),
         )
         .fallback(static_files::serve)
+}
+
+fn openai_compatible_endpoint(
+    arguments: &Arguments,
+) -> anyhow::Result<Option<trial_options::OpenAiCompatibleEndpoint>> {
+    let Some(base_url) = arguments.openai_compatible_base_url.as_deref() else {
+        return Ok(None);
+    };
+    let base_url = commandagent::config::normalize_openai_compatible_base_url(base_url)
+        .map_err(|error| anyhow::anyhow!("--openai-compatible-base-url: {error}"))?;
+    let context_budget = match arguments.openai_compatible_context_budget {
+        Some(0) => bail!("--openai-compatible-context-budget must be greater than 0"),
+        Some(value) => value,
+        None => commandagent::config::DEFAULT_CONTEXT_BUDGET,
+    };
+    let api_key_env = match arguments.openai_compatible_api_key_env.as_deref() {
+        Some(value) => {
+            let name = commandagent::config::validate_api_key_env_name(value)
+                .map_err(|error| anyhow::anyhow!("--openai-compatible-api-key-env: {error}"))?;
+            if commandagent::startup_credentials::gui_key_env_name_refused(&name)
+                || delegate::is_refused_key_env_name(&name)
+            {
+                bail!("--openai-compatible-api-key-env is not an allowed provider key variable");
+            }
+            if !commandagent::startup_credentials::is_present(&name) {
+                bail!("--openai-compatible-api-key-env has no value in the server environment");
+            }
+            Some(name)
+        }
+        None => None,
+    };
+    Ok(Some(trial_options::OpenAiCompatibleEndpoint {
+        base_url,
+        api_key_env,
+        context_budget,
+    }))
 }
 
 fn normalize_base_path(value: &str) -> anyhow::Result<String> {

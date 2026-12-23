@@ -1285,6 +1285,8 @@ fn gate_one_shell(config: &Config, env: &Env) -> (BoundaryShell, String, String)
                 executor_model: "m".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             PackSelection::None,
         )

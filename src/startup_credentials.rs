@@ -75,12 +75,25 @@ pub fn var(name: &str) -> Result<String, VarError> {
 }
 
 /// Whether a received credential is present and not blank. Never returns the value.
-pub(crate) fn is_present(name: &str) -> bool {
+pub fn is_present(name: &str) -> bool {
     match held(name) {
         Some(value) => !value.trim().is_empty(),
         None => std::env::var_os(name)
             .is_some_and(|value| value.to_str().is_some_and(|text| !text.trim().is_empty())),
     }
+}
+
+/// The value of the variable named by the GUI's operator-pinned openai-compatible
+/// configuration, for the one delegated child that needs it. A received value is read
+/// from the start-up store; otherwise the plain environment read is returned.
+pub fn delegation_env_value(name: &str) -> Option<std::ffi::OsString> {
+    var_os(name)
+}
+
+/// Whether `name` is refused as the GUI's operator-pinned openai-compatible key variable
+/// by the CLI's two existing key-variable rules.
+pub fn gui_key_env_name_refused(name: &str) -> bool {
+    crate::structured_budget::entry::gui_key_env_name_refused(name)
 }
 
 /// The same for the GUI's delegation, the one place a received value goes to a child's
@@ -107,10 +120,36 @@ pub fn bootstrap_cli() {
 }
 
 /// The same for the GUI server, which has no provider arguments. Call this before its async
-/// runtime starts.
+/// runtime starts. The operator-pinned openai-compatible key variable named by the startup
+/// arguments is included in the handoff.
 pub fn bootstrap_gui() {
     #[cfg(target_os = "macos")]
-    boot::run(|| None);
+    boot::run(gui_api_key_env);
+}
+
+/// The openai-compatible key variable named on the GUI server's own command line. A value
+/// that does not parse ends the start right after this with no server started, so it adds
+/// no name.
+#[cfg(target_os = "macos")]
+fn gui_api_key_env() -> Option<String> {
+    let mut arguments = std::env::args_os().skip(1);
+    let mut name = None;
+    while let Some(argument) = arguments.next() {
+        let Ok(text) = argument.into_string() else {
+            return None;
+        };
+        if let Some(value) = text.strip_prefix("--openai-compatible-api-key-env=") {
+            let value = value.trim();
+            name = frame::is_name(value).then(|| value.to_string());
+        } else if text == "--openai-compatible-api-key-env" {
+            name = arguments
+                .next()
+                .and_then(|value| value.into_string().ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| frame::is_name(value));
+        }
+    }
+    name
 }
 
 /// The compatible provider's key name, by the same resolution a run uses. A command line that

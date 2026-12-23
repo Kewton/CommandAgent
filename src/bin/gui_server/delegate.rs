@@ -31,6 +31,15 @@ const DELEGATE_PARENT_ENV_ALLOWLIST: &[&str] = &[
     "GEMINI_API_KEY",
     "LM_STUDIO_API_TOKEN",
 ];
+const DELEGATE_PARENT_KEY_NAMES: [&str; 3] =
+    ["OPENAI_API_KEY", "GEMINI_API_KEY", "LM_STUDIO_API_TOKEN"];
+
+pub(super) fn is_refused_key_env_name(name: &str) -> bool {
+    name == "GUI_TRIAL_TOKEN"
+        || name == "GUI_TRIAL_ALLOWED_ORIGINS"
+        || (DELEGATE_PARENT_ENV_ALLOWLIST.contains(&name)
+            && !DELEGATE_PARENT_KEY_NAMES.contains(&name))
+}
 const DELEGATION_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before CLI delegation";
 const CONTINUATION_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before CLI continuation";
 const RECOVERY_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before Recovery Run";
@@ -315,6 +324,7 @@ fn delegated_cli_command(
     let mut command = Command::new(&state.commandagent_bin);
     command.env_clear();
     restore_allowed_environment(&mut command);
+    let openai_compatible = confirmed_openai_compatible_endpoint(state, identity)?;
     let confirmed_pack_applied = apply_confirmed_pack(&mut command, state, identity)?;
     command
         .current_dir(&execution_workspace)
@@ -347,10 +357,71 @@ fn delegated_cli_command(
     if let Some(think) = identity.pins.think {
         command.arg(format!("--think={}", think.as_str()));
     }
+    if let Some(endpoint) = openai_compatible {
+        command
+            .args(["--base-url", endpoint.base_url.as_str()])
+            .arg("--context-budget")
+            .arg(endpoint.context_budget.to_string());
+        if let Some(api_key_env) = endpoint.api_key_env.as_deref() {
+            command.args(["--api-key-env", api_key_env]);
+            if !DELEGATE_PARENT_ENV_ALLOWLIST.contains(&api_key_env) {
+                let value = commandagent::startup_credentials::delegation_env_value(api_key_env);
+                let value = value.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the configured openai-compatible api key variable is not present in the server environment"
+                    )
+                })?;
+                command.env(api_key_env, value);
+            }
+        }
+    }
     if !confirmed_pack_applied && let Some(extension_root) = state.extension_root.as_deref() {
         command.arg("--extension-root").arg(extension_root);
     }
     Ok(command)
+}
+
+fn confirmed_openai_compatible_endpoint<'a>(
+    state: &'a AppState,
+    identity: &ConfirmationIdentity,
+) -> anyhow::Result<Option<&'a super::trial_options::OpenAiCompatibleEndpoint>> {
+    let uses_openai_compatible =
+        super::trial_options::is_openai_compatible_provider(&identity.pins.executor_provider)
+            || super::trial_options::is_openai_compatible_provider(&identity.pins.planner_provider);
+    if !uses_openai_compatible {
+        return Ok(None);
+    }
+    let endpoint = state.openai_compatible.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "confirmed openai-compatible session requires the server to run with --openai-compatible-base-url"
+        )
+    })?;
+    let confirmed_base_url = identity
+        .pins
+        .openai_compatible_base_url
+        .as_deref()
+        .ok_or_else(|| {
+            anyhow::anyhow!("confirmed Gate 1 card does not pin an openai-compatible base URL")
+        })?;
+    if confirmed_base_url != endpoint.base_url {
+        anyhow::bail!(
+            "confirmed openai-compatible base URL differs from the server configuration; request and confirm a new Gate 1 card"
+        );
+    }
+    let confirmed_budget = identity
+        .pins
+        .openai_compatible_context_budget
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "confirmed Gate 1 card does not pin an openai-compatible context budget"
+            )
+        })?;
+    if confirmed_budget != endpoint.context_budget {
+        anyhow::bail!(
+            "confirmed openai-compatible context budget differs from the server configuration; request and confirm a new Gate 1 card"
+        );
+    }
+    Ok(Some(endpoint))
 }
 
 fn restore_allowed_environment(command: &mut Command) {

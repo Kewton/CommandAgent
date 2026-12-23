@@ -241,6 +241,19 @@ fn render_gate_one_for_surface(
             }
         },
     ]);
+    if let Some(base_url) = identity.pins.openai_compatible_base_url.as_deref() {
+        lines.push(format!(
+            "{}{}",
+            copy.openai_compatible_base_url_heading,
+            locale.display_value(base_url)
+        ));
+    }
+    if let Some(context_budget) = identity.pins.openai_compatible_context_budget {
+        lines.push(format!(
+            "{}{}",
+            copy.openai_compatible_context_budget_heading, context_budget
+        ));
+    }
     if let Some(think) = identity.pins.think {
         lines.push(format!(
             "{}{}",
@@ -832,6 +845,8 @@ mod tests {
                 executor_model: "executor".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             pack,
         )
@@ -888,6 +903,8 @@ mod tests {
                 executor_model: "executor".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             PackSelection::None,
         )

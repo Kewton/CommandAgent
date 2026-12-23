@@ -17,6 +17,11 @@ use serde_json::Value;
 use super::AppState;
 use super::error_response::GuiError;
 
+pub const OPENAI_COMPATIBLE_PROVIDER: &str = "openai-compatible";
+const OPENAI_COMPATIBLE_LABEL: &str = "OpenAI-compatible (vLLM / CommandInfer)";
+const OPENAI_COMPATIBLE_MODEL_HINT: &str =
+    "設定済みの OpenAI 互換エンドポイントで利用できるモデルの正確な ID を入力してください。";
+
 const ADMITTED_PROVIDERS: [Provider; 4] = [
     Provider::Ollama,
     Provider::LmStudio,
@@ -24,6 +29,13 @@ const ADMITTED_PROVIDERS: [Provider; 4] = [
     Provider::Gemini,
 ];
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatibleEndpoint {
+    pub base_url: String,
+    pub api_key_env: Option<String>,
+    pub context_budget: usize,
+}
 
 #[derive(Debug, Serialize)]
 pub struct TrialOptions {
@@ -72,8 +84,8 @@ struct PackOption {
     source_label: &'static str,
 }
 
-pub async fn get() -> Json<TrialOptions> {
-    Json(options())
+pub async fn get(State(state): State<AppState>) -> Json<TrialOptions> {
+    Json(options(state.openai_compatible.is_some()))
 }
 
 pub async fn get_provider_models(
@@ -175,6 +187,10 @@ pub fn is_admitted_provider(value: &str) -> bool {
     ADMITTED_PROVIDERS
         .iter()
         .any(|provider| provider.as_str() == value)
+}
+
+pub fn is_openai_compatible_provider(value: &str) -> bool {
+    value == OPENAI_COMPATIBLE_PROVIDER
 }
 
 pub fn normalize_model_host(value: &str, provider: Provider) -> anyhow::Result<String> {
@@ -282,7 +298,22 @@ const fn host_option_name(provider: Provider) -> &'static str {
     }
 }
 
-fn options() -> TrialOptions {
+fn options(openai_compatible_configured: bool) -> TrialOptions {
+    let mut providers = ADMITTED_PROVIDERS
+        .into_iter()
+        .map(|provider| ProviderOption {
+            id: provider.as_str(),
+            label: provider.display_name(),
+            model_hint: provider_model_hint(provider),
+        })
+        .collect::<Vec<_>>();
+    if openai_compatible_configured {
+        providers.push(ProviderOption {
+            id: OPENAI_COMPATIBLE_PROVIDER,
+            label: OPENAI_COMPATIBLE_LABEL,
+            model_hint: OPENAI_COMPATIBLE_MODEL_HINT,
+        });
+    }
     let mut profiles = admitted_profiles()
         .into_iter()
         .map(profile_option)
@@ -302,14 +333,7 @@ fn options() -> TrialOptions {
     );
     TrialOptions {
         profiles,
-        providers: ADMITTED_PROVIDERS
-            .into_iter()
-            .map(|provider| ProviderOption {
-                id: provider.as_str(),
-                label: provider.display_name(),
-                model_hint: provider_model_hint(provider),
-            })
-            .collect(),
+        providers,
         supported_intents: admitted_profiles()
             .into_iter()
             .map(|profile| {

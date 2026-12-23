@@ -44,10 +44,11 @@ pub(super) fn compact_card_body(
             copy.planner_model_heading, identity.pins.planner_provider, identity.pins.planner_model
         ),
         format!(
-            "{}{} / {}",
+            "{}{} / {}{}",
             copy.executor_model_heading,
             identity.pins.executor_provider,
-            identity.pins.executor_model
+            identity.pins.executor_model,
+            compact_openai_compatible_suffix(identity, copy)
         ),
     ];
     lines.extend(identity.contract_checks.iter().map(|check| {
@@ -60,6 +61,38 @@ pub(super) fn compact_card_body(
     compact_pack_lines(identity, pack_locator, &mut lines, locale)?;
     lines.push(copy.compact_confirm_prompt.to_string());
     Ok(lines.join("\n"))
+}
+
+fn compact_openai_compatible_suffix(
+    identity: &ConfirmationIdentity,
+    copy: &super::locale::GateOneCopy,
+) -> String {
+    let base_url = identity.pins.openai_compatible_base_url.as_deref();
+    let budget = identity.pins.openai_compatible_context_budget;
+    match (base_url, budget) {
+        (None, None) => String::new(),
+        (Some(base_url), None) => format!(
+            " [{} {base_url}]",
+            copy.openai_compatible_base_url_heading
+                .trim_start_matches("- ")
+                .trim_end_matches(": ")
+        ),
+        (None, Some(budget)) => format!(
+            " [{} {budget}]",
+            copy.openai_compatible_context_budget_heading
+                .trim_start_matches("- ")
+                .trim_end_matches(": ")
+        ),
+        (Some(base_url), Some(budget)) => format!(
+            " [{} {base_url}, {} {budget}]",
+            copy.openai_compatible_base_url_heading
+                .trim_start_matches("- ")
+                .trim_end_matches(": "),
+            copy.openai_compatible_context_budget_heading
+                .trim_start_matches("- ")
+                .trim_end_matches(": ")
+        ),
+    }
 }
 
 fn compact_profile_line(identity: &ConfirmationIdentity, locale: GateOneLocale) -> String {
@@ -145,6 +178,8 @@ mod tests {
                 executor_model: "executor".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             pack,
         )
@@ -289,6 +324,8 @@ inject:
                 executor_model: "executor".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             PackSelection::Pinned {
                 id: "ingest-assist".to_string(),

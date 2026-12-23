@@ -50,6 +50,60 @@ environment (run outside the nested sandbox, or use a kernel with Landlock
 enabled) rather than looking for a GUI switch that turns the isolation off;
 there is none.
 
+## Delegate OpenAI-compatible trials
+
+`gui_server` can delegate Trials to an operator-pinned OpenAI-compatible endpoint
+(for example vLLM or CommandInfer). The browser never supplies a URL or API key:
+it can select only provider `openai-compatible` and exact model IDs, while the
+server resolves the pinned endpoint and starts the delegated CLI.
+
+```bash
+VLLM_API_KEY=... \
+cargo run --features gui --bin gui_server -- \
+  --port 4173 \
+  --base-path / \
+  --static-dir gui/out \
+  --repository-root . \
+  --execution-root /path/to/trial-workspace \
+  --commandagent-bin target/release/commandagent \
+  --openai-compatible-base-url http://127.0.0.1:8000/v1 \
+  --openai-compatible-api-key-env VLLM_API_KEY \
+  --openai-compatible-context-budget 65536
+```
+
+- `--openai-compatible-base-url <URL>` is the only way to configure the
+  endpoint. The URL must use http or https and must not contain userinfo, a
+  query, or a fragment; a trailing `/` and optional `/v1` are normalized.
+- `--openai-compatible-api-key-env <NAME>` names an optional server-process
+  environment variable. It must be a well-formed variable name with a non-empty
+  value in the server's environment. The CLI's control and inherited
+  key-variable rules refuse names such as `PATH`, `HOME`, or `NODE_OPTIONS`;
+  `GUI_TRIAL_TOKEN`, `GUI_TRIAL_ALLOWED_ORIGINS`, and the non-key
+  `DELEGATE_PARENT_ENV_ALLOWLIST` names such as `USER`, `LOGNAME`, `TZ`, and
+  `LANG` are refused too.
+- `--openai-compatible-context-budget <N>` is optional and must be greater than
+  zero; when omitted, the CLI default is pinned.
+
+`--openai-compatible-api-key-env` and `--openai-compatible-context-budget`
+require `--openai-compatible-base-url`. An invalid or incomplete configuration
+stops the server before it listens. Without `--openai-compatible-base-url`,
+`GET /api/trial-options` keeps its four providers and proposing or delegating
+`openai-compatible` fails with `422 trial_request_invalid`.
+
+The GUI server never contacts the configured endpoint: all provider traffic
+stays in the delegated CLI child, and `GET /api/provider-models` rejects
+`openai-compatible` with `422 provider_models_unsupported`. Gate 1 displays the
+credential-free base URL and context budget and binds them into the confirmation
+hash. Delegation passes `--base-url`, `--context-budget`, and (when configured)
+`--api-key-env` only for sessions with `openai-compatible` in the executor or
+planner role, and adds the named key variable to that child's environment after
+the base allowlist. Existing Ollama, LM Studio, OpenAI, and Gemini sessions keep
+their previous arguments and environment. Restarting with a different base URL
+or context budget (or without the flag) refuses a directive continuation or
+Recovery Run for an older `openai-compatible` session; request and confirm a new
+Gate 1 card. The key value is never accepted over HTTP, stored in confirmation
+records, or returned by the GUI; it is scrubbed from response projections.
+
 ## Rebuild the static GUI and server together
 
 The static export and `gui_server` carry the same GUI contract marker. Rebuild

@@ -6,6 +6,14 @@ use commandagent::config::credentials_store::{self, StoreState};
 use commandagent::sensitive_data::{self, RedactionContext, SecretCatalog, SecretScrubError};
 use commandagent::tui::boundary_shell::confirmation::{ConfirmationIdentity, PackSelection};
 
+static OPENAI_COMPATIBLE_KEY_ENV: OnceLock<Option<String>> = OnceLock::new();
+
+/// Record the operator-pinned openai-compatible key variable name on this server
+/// process so its exact value joins every GUI response's redaction catalog.
+pub(super) fn configure_openai_compatible_key_env(name: Option<String>) {
+    let _ = OPENAI_COMPATIBLE_KEY_ENV.set(name);
+}
+
 pub(super) const EXECUTION_ROOT_LABEL: &str = "<execution-root>";
 
 /// Displayed instead of projected content when the credentials store cannot be
@@ -60,6 +68,9 @@ fn identity_for(
     redact(&mut projected.pins.executor_provider);
     redact(&mut projected.pins.executor_model);
     redact(&mut projected.pins.preset);
+    if let Some(base_url) = projected.pins.openai_compatible_base_url.as_mut() {
+        redact(base_url);
+    }
     if let PackSelection::Pinned {
         id,
         version,
@@ -193,12 +204,23 @@ pub(super) fn context(root: &Path) -> RedactionContext {
 }
 
 fn process_provider_keys() -> Vec<(String, String)> {
-    BUILT_IN_PROVIDER_KEYS
+    let mut names = BUILT_IN_PROVIDER_KEYS
         .iter()
+        .map(|name| (*name).to_string())
+        .collect::<Vec<_>>();
+    if let Some(name) = OPENAI_COMPATIBLE_KEY_ENV
+        .get()
+        .and_then(|configured| configured.as_deref())
+        && !names.iter().any(|existing| existing == name)
+    {
+        names.push(name.to_string());
+    }
+    names
+        .into_iter()
         .filter_map(|name| {
-            commandagent::config::load_process_api_key(name)
+            commandagent::config::load_process_api_key(&name)
                 .ok()
-                .map(|value| (name.to_string(), value))
+                .map(|value| (name, value))
         })
         .collect()
 }

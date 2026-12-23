@@ -113,7 +113,7 @@ pub(super) fn gate_one(
     workspace: &Path,
     confirmation_root: PathBuf,
 ) -> Result<(BoundaryShell, ConfirmationIdentity, String), SessionError> {
-    validate_spec(spec)?;
+    validate_spec(spec, state.openai_compatible.is_some())?;
     let descriptor = descriptor_for_name(&spec.profile)
         .ok_or_else(|| unprocessable(format!("profile `{}` is not registered", spec.profile)))?;
     let profile = descriptor.id.clone();
@@ -179,6 +179,23 @@ pub(super) fn gate_one(
         executor_model: spec.model.clone(),
         preset: "profile".to_string(),
         think: spec.think,
+        openai_compatible_base_url: None,
+        openai_compatible_context_budget: None,
+    };
+    let uses_openai_compatible = trial_options::is_openai_compatible_provider(&spec.provider)
+        || trial_options::is_openai_compatible_provider(&spec.planner_provider);
+    let pins = if uses_openai_compatible {
+        let endpoint = state
+            .openai_compatible
+            .as_ref()
+            .expect("openai-compatible provider admission requires a configured endpoint");
+        ExecutionPins {
+            openai_compatible_base_url: Some(endpoint.base_url.clone()),
+            openai_compatible_context_budget: Some(endpoint.context_budget),
+            ..pins
+        }
+    } else {
+        pins
     };
     let mut shell = BoundaryShell::new(confirmation_root, None);
     let identity = shell
@@ -340,7 +357,10 @@ fn canonical_profile_name(profile: &str) -> &str {
         .unwrap_or(profile)
 }
 
-fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {
+fn validate_spec(
+    spec: &SessionSpec,
+    openai_compatible_configured: bool,
+) -> Result<(), SessionError> {
     if spec.recovery_plan_auto_runs > 20 {
         return Err(unprocessable("recovery_plan_auto_runs must be in 0..=20"));
     }
@@ -370,6 +390,11 @@ fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {
                 "{name} must contain 1..={MAX_FIELD_BYTES} UTF-8 bytes"
             )));
         }
+        if matches!(name, "model" | "planner_model") && value.chars().any(char::is_control) {
+            return Err(unprocessable(format!(
+                "{name} must not contain control characters"
+            )));
+        }
     }
     if spec
         .pack
@@ -381,7 +406,10 @@ fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {
         )));
     }
     for provider in [&spec.provider, &spec.planner_provider] {
-        if !trial_options::is_admitted_provider(provider) {
+        let admitted = trial_options::is_admitted_provider(provider)
+            || (openai_compatible_configured
+                && trial_options::is_openai_compatible_provider(provider));
+        if !admitted {
             return Err(unprocessable(format!(
                 "provider `{provider}` is not admitted"
             )));
@@ -516,6 +544,6 @@ mod tests {
             recovery_plan_auto_runs: 0,
         };
 
-        validate_spec(&spec).unwrap();
+        validate_spec(&spec, false).unwrap();
     }
 }

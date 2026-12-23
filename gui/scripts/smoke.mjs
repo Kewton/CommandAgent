@@ -28,6 +28,11 @@ const fixtureRoot = resolve(
     join(repositoryRoot, "tests/corpus/apps/test0725_cli_elev_003/fixtures"),
 );
 const model = valueArgument(arguments_, "--model") ?? "qwen3:8b";
+const openaiCompatibleBaseUrl = "http://127.0.0.1:9/v1";
+const openaiCompatibleBaseUrlNormalized = "http://127.0.0.1:9";
+const openaiCompatibleKeyEnv = "ISSUE1137_GUI_SMOKE_VLLM_KEY";
+const openaiCompatibleKeyValue = "issue1137-gui-smoke-openai-compatible-secret-9876543210";
+const openaiCompatibleContextBudget = "31337";
 const japaneseSampleGoal = "--pattern で行を絞り込む CLI コマンドを作ってください";
 const ambiguousNextjsGoal =
   "・あなたが考える最高にかっこいいToDoアプリを60302ポートで起動可能なnext.jsアプリとして開発してください。";
@@ -96,6 +101,11 @@ const helpMapEntries = [
   {
     copy: "Gate 1 は CLI 実行前の確認です",
     owner: "gui-trial.md#gate-1-confirm-before-execution",
+    source: "gui/components/trial-compose.tsx",
+  },
+  {
+    copy: "OpenAI-compatible (vLLM / CommandInfer) はサーバーで --openai-compatible-base-url を設定するまで選択できません。",
+    owner: "getting-started-gui.md#openai-compatible-provider",
     source: "gui/components/trial-compose.tsx",
   },
   {
@@ -193,7 +203,9 @@ const require = createRequire(import.meta.url);
 const { chromium } = require(managedPlaywrightPath);
 const axeSource = await readFile(join(guiRoot, "node_modules", "axe-core", "axe.min.js"), "utf8");
 const scratchRoot = await mkdtemp(join(tmpdir(), "commandagent-g1-gui-smoke-"));
-const providerProbeBin = providerOnly ? await createProviderProbeBinary() : null;
+const providerProbeBin = providerOnly
+  ? await createProviderProbeBinary(openaiCompatibleKeyEnv)
+  : null;
 
 const cases = [
   { id: "root", buildBasePath: "/", serverBasePath: "/" },
@@ -260,7 +272,7 @@ const report = {
                   ? "polling_only"
                   : "full_trial",
     commandagent_bin: providerProbeBin ?? commandagentBin,
-    provider: providerOnly ? "openai+gemini+ollama" : "ollama",
+    provider: providerOnly ? "openai+gemini+ollama+openai-compatible" : "ollama",
     model,
     fixture: fixtureRoot,
     scratch_runtime:
@@ -280,7 +292,7 @@ await writeFile(join(outputDirectory, "browser-smoke.json"), `${JSON.stringify(r
 console.log(JSON.stringify(report, null, 2));
 if (!report.ok) process.exitCode = 1;
 
-async function createProviderProbeBinary() {
+async function createProviderProbeBinary(keyEnv) {
   const path = join(scratchRoot, "provider-probe-commandagent");
   const terminalEvents = await readFile(
     join(repositoryRoot, "tests/fixtures/gui_cli_events.jsonl"),
@@ -294,6 +306,12 @@ async function createProviderProbeBinary() {
     "fi",
     'run_directory=${COMMANDAGENT_EVAL_EVENTS%/*}',
     'printf \'%s\\n\' "$@" > "$run_directory/delegated-args.txt"',
+    'env | cut -d= -f1 | sort > "$run_directory/delegated-env-names.txt"',
+    `if [ -n "\${${keyEnv}-}" ]; then`,
+    '  printf \'present\\n\' > "$run_directory/key-env-state.txt"',
+    "else",
+    '  printf \'absent\\n\' > "$run_directory/key-env-state.txt"',
+    "fi",
     `printf '%s' '${terminalEvents.replaceAll("'", "'\\''")}' > "$COMMANDAGENT_EVAL_EVENTS"`,
     "",
   ].join("\n");
@@ -309,7 +327,20 @@ async function runProviderCase(smokeCase, probeBinary) {
     ...process.env,
     GUI_BASE_PATH: smokeCase.buildBasePath,
   });
-  const server = await startServer(smokeCase.serverBasePath, executionRoot, probeBinary);
+  const server = await startServer(
+    smokeCase.serverBasePath,
+    executionRoot,
+    probeBinary,
+    [
+      "--openai-compatible-base-url",
+      openaiCompatibleBaseUrl,
+      "--openai-compatible-api-key-env",
+      openaiCompatibleKeyEnv,
+      "--openai-compatible-context-budget",
+      openaiCompatibleContextBudget,
+    ],
+    { [openaiCompatibleKeyEnv]: openaiCompatibleKeyValue },
+  );
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
   const consoleErrors = [];
@@ -326,11 +357,16 @@ async function runProviderCase(smokeCase, probeBinary) {
     await page
       .locator("[data-testid='trial-planner-provider'] option[value='gemini']")
       .waitFor({ state: "attached" });
+    await page
+      .locator("[data-testid='trial-provider'] option[value='openai-compatible']")
+      .waitFor({ state: "attached" });
     const providers = [];
     const rolePairs = [
       { executorProvider: "openai", plannerProvider: "gemini", think: null },
       { executorProvider: "gemini", plannerProvider: "openai", think: null },
       { executorProvider: "ollama", plannerProvider: "openai", think: "high" },
+      { executorProvider: "openai-compatible", plannerProvider: "ollama", think: "high" },
+      { executorProvider: "ollama", plannerProvider: "openai-compatible", think: "high" },
     ];
     for (const [index, { executorProvider, plannerProvider, think }] of rolePairs.entries()) {
       const executorModel = `${executorProvider}-executor-model`;
@@ -363,11 +399,16 @@ async function runProviderCase(smokeCase, probeBinary) {
       ]);
       const createBody = createRequest.postDataJSON();
       const created = await createResponse.json();
+      const runDirectory = join(executionRoot, ".commandagent", "runs", created.id);
       const delegatedArgs = (
-        await readEventually(
-          join(executionRoot, ".commandagent", "runs", created.id, "delegated-args.txt"),
-        )
+        await readEventually(join(runDirectory, "delegated-args.txt"))
       ).trim().split("\n");
+      const delegatedEnvNames = (
+        await readEventually(join(runDirectory, "delegated-env-names.txt"))
+      ).trim().split("\n");
+      const keyEnvState = (
+        await readEventually(join(runDirectory, "key-env-state.txt"))
+      ).trim();
       await page.locator("[data-testid='terminal-gate']").waitFor({ timeout: 10_000 });
       const identityText = await page.locator("[data-testid='trial-run-identity']").innerText();
       const executorIdentity = await page
@@ -382,6 +423,8 @@ async function runProviderCase(smokeCase, probeBinary) {
         : await thinkIdentityControl.innerText();
       const cliThinkArgument = delegatedArgs.find((argument) => argument.startsWith("--think="));
       const cliThink = cliThinkArgument?.slice("--think=".length) ?? null;
+      const usesEndpoint =
+        executorProvider === "openai-compatible" || plannerProvider === "openai-compatible";
       const result = {
         executor_provider: executorProvider,
         planner_provider: plannerProvider,
@@ -392,6 +435,11 @@ async function runProviderCase(smokeCase, probeBinary) {
         cli_planner_provider: cliArgumentValue(delegatedArgs, "--planner-provider"),
         cli_model: cliArgumentValue(delegatedArgs, "--model"),
         cli_planner_model: cliArgumentValue(delegatedArgs, "--planner-model"),
+        cli_base_url: cliArgumentValue(delegatedArgs, "--base-url"),
+        cli_api_key_env: cliArgumentValue(delegatedArgs, "--api-key-env"),
+        cli_context_budget: cliArgumentValue(delegatedArgs, "--context-budget"),
+        key_env_state: keyEnvState,
+        env_names_include_key: delegatedEnvNames.includes(openaiCompatibleKeyEnv),
         cli_think: cliThink,
         gate_one_text: gateOneText,
         identity_executor: executorIdentity,
@@ -405,6 +453,27 @@ async function runProviderCase(smokeCase, probeBinary) {
           thinkIdentity === null && !gateOneText.includes("Ollama thinking:")
         : !thinkDisabled && result.request_think === think && cliThink === think &&
           thinkIdentity === think && gateOneText.includes(`Ollama thinking: ${think}`);
+      const endpointOk = usesEndpoint
+        ? result.cli_base_url === openaiCompatibleBaseUrlNormalized &&
+          result.cli_api_key_env === openaiCompatibleKeyEnv &&
+          result.cli_context_budget === openaiCompatibleContextBudget &&
+          result.key_env_state === "present" &&
+          result.env_names_include_key &&
+          gateOneText.includes(
+            `OpenAI-compatible base URL: ${openaiCompatibleBaseUrlNormalized}`,
+          ) &&
+          gateOneText.includes(`Context budget: ${openaiCompatibleContextBudget}`)
+        : result.cli_base_url === null &&
+          result.cli_api_key_env === null &&
+          result.cli_context_budget === null &&
+          result.key_env_state === "absent" &&
+          !result.env_names_include_key &&
+          !gateOneText.includes("OpenAI-compatible base URL:");
+      const keyValueAbsent =
+        !JSON.stringify(createBody).includes(openaiCompatibleKeyValue) &&
+        !gateOneText.includes(openaiCompatibleKeyValue) &&
+        !identityText.includes(openaiCompatibleKeyValue) &&
+        !delegatedArgs.join("\n").includes(openaiCompatibleKeyValue);
       result.ok =
         createResponse.status() === 202 &&
         result.request_provider === executorProvider &&
@@ -417,6 +486,8 @@ async function runProviderCase(smokeCase, probeBinary) {
         gateOneText.includes(`計画モデル: ${plannerProvider} / ${plannerModel}`) &&
         executorIdentity === `${executorProvider} / ${executorModel}` &&
         plannerIdentity === `${plannerProvider} / ${plannerModel}` &&
+        endpointOk &&
+        keyValueAbsent &&
         thinkOk;
       providers.push(result);
       await page
@@ -439,7 +510,7 @@ async function runProviderCase(smokeCase, probeBinary) {
       unexpected_console_errors: consoleErrors,
       ok:
         response?.status() === 200 &&
-        providers.length === 3 &&
+        providers.length === rolePairs.length &&
         providers.every((provider) => provider.ok) &&
         consoleErrors.length === 0,
     };
@@ -4849,7 +4920,13 @@ async function probeExtensionCatalog(page) {
   };
 }
 
-async function startServer(basePath, executionRoot, delegateBin = commandagentBin) {
+async function startServer(
+  basePath,
+  executionRoot,
+  delegateBin = commandagentBin,
+  extraArguments = [],
+  extraEnvironment = {},
+) {
   const extensionRoot = `${executionRoot}-extensions`;
   await mkdir(extensionRoot, { recursive: true, mode: 0o700 });
   await chmod(extensionRoot, 0o700);
@@ -4886,10 +4963,15 @@ async function startServer(basePath, executionRoot, delegateBin = commandagentBi
       "on",
       "--commandagent-bin",
       delegateBin,
+      ...extraArguments,
     ],
     {
       cwd: repositoryRoot,
-      env: { ...process.env, GUI_TRIAL_TOKEN: trialCredential },
+      env: {
+        ...process.env,
+        GUI_TRIAL_TOKEN: trialCredential,
+        ...extraEnvironment,
+      },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
