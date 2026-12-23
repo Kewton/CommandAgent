@@ -399,6 +399,7 @@ fn issue1540_later_phase_conflict_is_replanned_and_both_checks_pass() {
         "create-smoke-check",
         "do not create, overwrite or replace",
         "path that is not yet used",
+        "takes precedence over any general example in the instructions that names a check file to create",
     ] {
         assert!(phase2_request.contains(needle), "{needle:?} missing");
     }

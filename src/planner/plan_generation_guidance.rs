@@ -40,7 +40,7 @@ pub(crate) fn system_prompt() -> String {
 
 pub(crate) fn registered_check_guidance(listing: &str) -> String {
     format!(
-        "Registered verifier checks from earlier phases are kept unchanged; do not create, overwrite or replace these check paths:\n{listing}\nReuse a registered check by running its admitted rerun command in a standalone Verify step with no expected_paths. If this phase needs an additional check, create it at a path that is not yet used in its own Implement/pass step and run both the earlier check and the new check."
+        "Registered verifier checks from earlier phases are kept unchanged; do not create, overwrite or replace these check paths:\n{listing}\nReuse a registered check by running its admitted rerun command in a standalone Verify step with no expected_paths. If this phase needs an additional check, create it at a path that is not yet used in its own Implement/pass step and run both the earlier check and the new check. This rule takes precedence over any general example in the instructions that names a check file to create."
     )
 }
 

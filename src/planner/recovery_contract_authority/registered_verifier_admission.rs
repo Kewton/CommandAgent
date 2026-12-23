@@ -585,6 +585,7 @@ mod tests {
             "do not create, overwrite or replace",
             "standalone Verify step",
             "path that is not yet used",
+            "takes precedence over any general example in the instructions that names a check file to create",
         ] {
             assert!(text.contains(needle), "{needle:?} missing from {text}");
         }
