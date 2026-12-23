@@ -359,6 +359,50 @@ Gate 4 is an honest failure or missing-evidence outcome. Preserve its evidence
 and follow a displayed recovery path; do not weaken verification to turn it
 into Gate 3.
 
+## Follow-up requests and host verdicts
+
+After a terminal result, a Gate 3 follow-up directive asks the person to press a
+permission choice before the proposal receipt can be prepared:
+**指定したファイルだけ変更を許可** (`only_these_files`) with an explicit target
+list, or **作業フォルダー内の任意のファイル変更を許可** (`any_file`, whose
+targets are `[]`). Suggested existing paths may be shown preselected, but the
+permission itself is never preselected. Text typed into the target field without
+pressing **対象に追加** keeps **選択内容で確認用に準備** disabled. The chosen
+permission and targets are bound into the proposal and sent again on
+confirmation. Gate 4 directives require no selection, so their confirmation
+body remains `{}`. A stale `412 trial_confirmation_stale` clears the receipt so
+the person can prepare the directive again.
+
+When the follow-up child ends, the host verdict compares the confirmed scope
+and the workspace snapshot against the pinned checks. It reports changed files,
+out-of-target files, excluded locations, check results, the stop reason, and
+whether confirmation actually ran (the confirmation source). A failed or
+pending child never reports success. The result shows at most one
+**もう一度確認** button, with no progress display and no cancel button. Check
+again sends an empty JSON object; when confirmation cannot run it records an
+explicit failed verdict, and when it passes it reloads the session so the upper
+result and title show the same passing verdict. `verdict_pending` is labeled
+**判定待ち** (English: **Verdict pending**) in the session list, detail, and
+history segments.
+
+The TUI has no selection screen: a TUI directive continuation uses the
+`any_file` permission.
+
+Known limitations:
+
+- Changes between the child's acceptance and the end of its process are not
+  visible to the contract-free stand-in.
+- After a server restart, a workspace stopped in a follow-up needs the existing
+  [Workspace lease inspection and recovery](#workspace-lease-inspection-and-recovery)
+  procedure. That procedure allows moving the unfinished run out, then copying
+  the session artifacts (excluding `.commandagent/` and `.anvil/`) into a new
+  folder for a new Trial; frozen checks and the last-success snapshot do not
+  carry over.
+- A successful later run while a follow-up is unconfirmed does not show
+  `completed` until the follow-up is confirmed.
+- If the follow-up child dies without an end record, the workspace needs the
+  Recovery procedure and the copy-to-a-new-Trial path, like a normal run.
+
 ## Reconnect monitoring
 
 New in-flight links use `try/status/?session=<id>` and terminal links use
