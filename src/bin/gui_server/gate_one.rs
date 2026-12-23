@@ -4,9 +4,12 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use commandagent::config::OllamaThink;
-use commandagent::planner::adjudication::contract::IntentId;
+use commandagent::planner::adjudication::contract::{IntentId, intent_contract};
 use commandagent::planner::pack::catalog::PackLocator;
-use commandagent::planner::profile_descriptor::descriptor_for_name;
+use commandagent::planner::profile_descriptor::{
+    DATA_PROFILE_ID, INGEST_PROFILE_ID, NEXTJS_PROFILE_ID, PYTHON_CLI_PROFILE_ID,
+    descriptor_for_name,
+};
 use commandagent::tui::boundary_shell::BoundaryShell;
 use commandagent::tui::boundary_shell::ambiguity::{
     ClassifierProvenance, ProposalStatus, RouteProposal,
@@ -17,8 +20,8 @@ use commandagent::tui::boundary_shell::confirmation::{
 use commandagent::tui::boundary_shell::pack_catalog;
 use commandagent::tui::boundary_shell::presentation::render_gate_one_for_gui;
 use commandagent::tui::boundary_shell::route::{
-    DeterministicResolution, DeterministicRouteResult, ExplicitRouteBinding, RouteRequest,
-    deterministic_route_excluding_top_level,
+    DeterministicResolution, DeterministicRouteResult, ExplicitRouteBinding, RouteBasis,
+    RouteRequest, deterministic_route_excluding_top_level,
 };
 use commandagent::tui::boundary_shell::unmeasured_route::{
     candidate_for as unmeasured_candidate_for, is_supported_unmeasured_pair,
@@ -227,12 +230,19 @@ fn rejection(
         ));
     }
     if deterministic.resolution == DeterministicResolution::ContradictoryExplicitBinding {
+        if let Some((observed, basis)) = workspace_profile_conflict(deterministic, profile) {
+            return unprocessable(format!(
+                "Gate 1 cannot use profile `{}` with this work folder because the work folder looks like `{observed}` ({}). Choose another work folder or the matching profile `{observed}`, then retry.",
+                canonical_profile_name(profile),
+                basis.rule
+            ));
+        }
         return unprocessable(
             "Gate 1 cannot use the explicit profile and intent because they conflict with the request wording; remove the conflicting wording or choose the matching profile and intent, then retry.",
         );
     }
     if deterministic.candidates.is_empty() {
-        return unprocessable(empty_candidates_message(spec, profile));
+        return unprocessable(empty_candidates_message(spec, deterministic, profile));
     }
     let family_observed = deterministic.observations.iter().any(|basis| {
         basis.rule == "explicit.family"
@@ -249,17 +259,32 @@ fn rejection(
     ))
 }
 
-fn empty_candidates_message(spec: &SessionSpec, profile: &str) -> String {
-    let profile_name = descriptor_for_name(profile)
-        .map(|descriptor| descriptor.canonical)
-        .unwrap_or(profile);
+fn empty_candidates_message(
+    spec: &SessionSpec,
+    deterministic: &DeterministicRouteResult,
+    profile: &str,
+) -> String {
+    let profile_name = canonical_profile_name(profile);
     let supported = supported_intents_for(profile_name);
-    match spec.intent {
-        Some(intent) if !is_supported_unmeasured_pair(profile_name, intent) => format!(
-            "Gate 1 does not support profile `{profile_name}` with intent `{}`. Choose a supported profile × intent pair ({}) or a supported intent, then retry.",
-            intent.as_str(),
-            supported_pairs_description()
-        ),
+    let intent = spec
+        .intent
+        .or_else(|| observed_request_intent(deterministic));
+    match intent {
+        Some(intent) if !is_supported_unmeasured_pair(profile_name, intent) => {
+            if supported.is_empty() {
+                format!(
+                    "Gate 1 has no registered route for profile `{profile_name}`. Choose a supported profile × intent pair ({}), then retry.",
+                    supported_pairs_description()
+                )
+            } else {
+                format!(
+                    "Gate 1 does not support profile `{profile_name}` with intent `{}`. Choose a supported profile × intent pair ({}), or change the execution intent to one this profile supports ({}), then retry.",
+                    intent.as_str(),
+                    supported_pairs_description(),
+                    supported.join(", ")
+                )
+            }
+        }
         Some(intent) => format!(
             "Gate 1 found no registered family for `{profile_name}` × `{}`. Remove family terms that do not belong to this profile and intent, or choose another profile and intent, then retry.",
             intent.as_str()
@@ -269,9 +294,50 @@ fn empty_candidates_message(spec: &SessionSpec, profile: &str) -> String {
             supported_pairs_description()
         ),
         None => format!(
-            "Gate 1 found no deterministic route for profile `{profile_name}`. Select an execution intent (create, fix, or investigate) or include a registered family term, then retry."
+            "Gate 1 found no deterministic route for profile `{profile_name}`. Select an execution intent ({}) or include a registered family term, then retry.",
+            supported.join(", ")
         ),
     }
+}
+
+fn observed_request_intent(deterministic: &DeterministicRouteResult) -> Option<IntentId> {
+    let mut observed = None;
+    for basis in &deterministic.observations {
+        let Some(value) = basis.rule.strip_prefix("request.intent.") else {
+            continue;
+        };
+        let Some(intent) = intent_contract(value).map(|contract| contract.id) else {
+            continue;
+        };
+        if observed.is_some_and(|existing| existing != intent) {
+            return None;
+        }
+        observed = Some(intent);
+    }
+    observed
+}
+
+fn workspace_profile_conflict<'a>(
+    deterministic: &'a DeterministicRouteResult,
+    profile: &str,
+) -> Option<(&'static str, &'a RouteBasis)> {
+    let selected = canonical_profile_name(profile);
+    deterministic.observations.iter().find_map(|basis| {
+        let observed = match basis.rule {
+            "workspace.snapshots" => INGEST_PROFILE_ID,
+            "workspace.cli_main" => PYTHON_CLI_PROFILE_ID,
+            "workspace.nextjs_app_router" => NEXTJS_PROFILE_ID,
+            "workspace.tabular_pipeline" => DATA_PROFILE_ID,
+            _ => return None,
+        };
+        (observed != selected).then_some((observed, basis))
+    })
+}
+
+fn canonical_profile_name(profile: &str) -> &str {
+    descriptor_for_name(profile)
+        .map(|descriptor| descriptor.canonical)
+        .unwrap_or(profile)
 }
 
 fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {

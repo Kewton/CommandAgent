@@ -4222,6 +4222,113 @@ fn gate_one_admits_only_the_supported_unmeasured_pairs_and_explains_rejections()
 
 #[cfg(unix)]
 #[test]
+fn gate_one_auto_intent_rejection_names_the_supported_pairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("auto-intent-rejection-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let spec = serde_json::json!({
+        "goal": "wordcount CLI の数え方を修正してください",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "nextjs × create, nextjs × fix, data × create, data × investigate, python-cli × create, ingest × create"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("change the execution intent to one this profile supports (create)"),
+        "{message}"
+    );
+
+    let family_spec = serde_json::json!({
+        "goal": "Create a CLI schema tool",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&family_spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "Gate 1 found no registered family for `python-cli` × `create`. Remove family terms that do not belong to this profile and intent"
+        ),
+        "{message}"
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_workspace_profile_conflict_names_the_work_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("app")).unwrap();
+    std::fs::write(workspace.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        workspace.join("app/page.tsx"),
+        "export default function Page() {}",
+    )
+    .unwrap();
+    let cli = temp.path().join("workspace-conflict-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let spec = serde_json::json!({
+        "goal": "Create a CLI tool",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(message.contains("work folder"), "{message}");
+    assert!(
+        message.contains("Choose another work folder or the matching profile `nextjs`"),
+        "{message}"
+    );
+    assert!(message.contains("`python-cli`"), "{message}");
+    assert!(!message.contains("request wording"), "{message}");
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn selected_think_is_confirmed_and_delegated_only_for_an_ollama_role() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
