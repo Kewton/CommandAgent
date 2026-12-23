@@ -501,12 +501,11 @@ fn safe_path_entries(path_var: Option<&OsStr>, root: &Path) -> Vec<PathBuf> {
         if entry_lexical.starts_with(&root_lexical) || entry_lexical.starts_with(&root_canonical) {
             continue;
         }
-        if let Ok(entry_canonical) = entry.canonicalize() {
-            if entry_canonical.starts_with(&root_lexical)
-                || entry_canonical.starts_with(&root_canonical)
-            {
-                continue;
-            }
+        if let Ok(entry_canonical) = entry.canonicalize()
+            && (entry_canonical.starts_with(&root_lexical)
+                || entry_canonical.starts_with(&root_canonical))
+        {
+            continue;
         }
         if link_points_inside(&entry, &root_lexical, &root_canonical) {
             continue;
@@ -686,13 +685,12 @@ fn remove_non_minimal_env(command: &mut std::process::Command) {
 
 fn isolated_cwd(root: &Path) -> PathBuf {
     let temp = std::env::temp_dir();
-    if path_is_within(&temp, root) {
-        if let Some(parent) = root
+    if path_is_within(&temp, root)
+        && let Some(parent) = root
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            return parent.to_path_buf();
-        }
+    {
+        return parent.to_path_buf();
     }
     temp
 }
