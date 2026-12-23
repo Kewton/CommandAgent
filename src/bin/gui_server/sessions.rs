@@ -54,6 +54,7 @@ pub struct PolledSession {
     failure_explanation: Option<FailureExplanation>,
     next_action: Option<String>,
     phases: Vec<PhaseStatus>,
+    wall_duration_ms: Option<u64>,
     total_processing_duration_ms: Option<u64>,
     task_progress: super::session_tasks::TaskProgress,
     event_count: usize,
@@ -62,6 +63,7 @@ pub struct PolledSession {
     events_path: String,
     identity: ConfirmationIdentity,
     recovery_auto_run: RecoveryAutoRunStatus,
+    recovery_manual_run: RecoveryManualRunStatus,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -70,6 +72,11 @@ struct RecoveryAutoRunStatus {
     used: u64,
     limit: u64,
     stop_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct RecoveryManualRunStatus {
+    count: u64,
 }
 
 pub type SessionError = GuiError;
@@ -100,13 +107,18 @@ pub async fn status(
         .map_err(internal)?
         .ok_or_else(|| not_found("session confirmation was not found"))?;
     let events_path = paths.events_path();
-    let etag = status_etag(confirmed.card_hash(), &events_path).await?;
+    let process_generation = state.trial_processes.generation_for(&id);
+    let etag = status_etag(
+        confirmed.card_hash(),
+        &events_path,
+        process_generation.as_deref(),
+    )
+    .await?;
     if if_none_match(&headers, &etag) {
         return Ok(status_response(StatusCode::NOT_MODIFIED, &etag));
     }
     let text = read_events(&events_path).await?;
     let events = parse_events(&text)?;
-    let process_generation = state.trial_processes.generation_for(&id);
     let (current_event_start, interval_index) = current_event_interval(&events);
     let continuation_index = current_event_start.checked_sub(1);
     let current_events = &events[current_event_start..];
@@ -195,8 +207,13 @@ pub async fn status(
     let average_duration_seconds =
         super::gate_one::average_duration_seconds(&state.repository_root, confirmed.identity())
             .await?;
-    let phases = phase_statuses(&events);
+    let phases = phase_statuses(current_events);
+    let wall_duration_ms = wall_duration_ms(current_events);
     let total_processing_duration_ms = total_processing_duration_ms(current_events, &phases);
+    let state_root = paths.state_root();
+    let recovery_manual_run = RecoveryManualRunStatus {
+        count: manual_recovery_run_count(&state_root).await,
+    };
     let session = PolledSession {
         process_generation,
         id,
@@ -212,6 +229,7 @@ pub async fn status(
         failure_explanation,
         next_action: terminal_details.next_action,
         phases,
+        wall_duration_ms,
         total_processing_duration_ms,
         task_progress: super::session_tasks::project(&events, terminal_is_current),
         event_count: events.len(),
@@ -220,6 +238,7 @@ pub async fn status(
         events_path: relative_path(&workspace, &events_path),
         identity: super::public_projection::identity(confirmed.identity(), &workspace),
         recovery_auto_run: recovery_auto_run_status(current_events, confirmed.identity()),
+        recovery_manual_run,
     };
     let mut response = Json(session).into_response();
     insert_status_headers(&mut response, &etag);
@@ -252,6 +271,27 @@ fn recovery_auto_run_status(
     }
 }
 
+async fn manual_recovery_run_count(state_root: &FilePath) -> u64 {
+    let root = state_root.join("boundary-recovery-run-confirmations");
+    let mut entries = match tokio::fs::read_dir(&root).await {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let mut count = 0;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("json")
+            && entry
+                .file_type()
+                .await
+                .is_ok_and(|file_type| file_type.is_file() && !file_type.is_symlink())
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 pub(super) fn current_event_interval(events: &[Value]) -> (usize, usize) {
     let mut interval_index = 1usize;
     let mut start = 0usize;
@@ -261,6 +301,10 @@ pub(super) fn current_event_interval(events: &[Value]) -> (usize, usize) {
         if name == Some("human_directive_continuation_started") {
             interval_index += 1;
             start = index + 1;
+            terminal_since_boundary = false;
+        } else if name == Some("run_start") && terminal_since_boundary {
+            interval_index += 1;
+            start = index;
             terminal_since_boundary = false;
         } else if name == Some("tui_command_start") && terminal_since_boundary {
             interval_index += 1;
@@ -549,6 +593,24 @@ fn total_processing_duration_ms(events: &[Value], phases: &[PhaseStatus]) -> Opt
         })
 }
 
+fn wall_duration_ms(events: &[Value]) -> Option<u64> {
+    let started = events
+        .iter()
+        .filter(|event| string(event, "event") == Some("run_start"))
+        .find_map(event_epoch_ms)?;
+    let ended = events
+        .iter()
+        .rev()
+        .filter(|event| {
+            matches!(
+                string(event, "event"),
+                Some("tui_command_stop" | "run_stop" | "gui_trial_stop_completed")
+            )
+        })
+        .find_map(event_epoch_ms)?;
+    ended.checked_sub(started)
+}
+
 #[derive(Clone, Copy)]
 enum PhaseEventEffect {
     Status(&'static str),
@@ -588,7 +650,11 @@ pub(super) async fn read_events(path: &FilePath) -> Result<String, SessionError>
     tokio::fs::read_to_string(path).await.map_err(internal)
 }
 
-async fn status_etag(card_hash: &str, events_path: &FilePath) -> Result<String, SessionError> {
+async fn status_etag(
+    card_hash: &str,
+    events_path: &FilePath,
+    process_generation: Option<&str>,
+) -> Result<String, SessionError> {
     let revision = match tokio::fs::metadata(events_path).await {
         Ok(metadata) => {
             let modified = metadata
@@ -602,8 +668,9 @@ async fn status_etag(card_hash: &str, events_path: &FilePath) -> Result<String, 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing".to_string(),
         Err(error) => return Err(internal(error)),
     };
+    let generation = process_generation.unwrap_or("none");
     Ok(format!(
-        "W/\"{}-{STATUS_PROJECTION_REVISION}-{revision}\"",
+        "W/\"{}-{STATUS_PROJECTION_REVISION}-{generation}-{revision}\"",
         card_hash.trim_start_matches("sha256:")
     ))
 }
@@ -899,6 +966,79 @@ mod tests {
     }
 
     #[test]
+    fn current_interval_starts_at_a_run_start_after_a_terminal() {
+        let events = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "tui_command_stop", "ok": false, "status": "failed"}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "ultra_phase_start", "phase_id": "recovery"}),
+        ];
+
+        assert_eq!(current_event_interval(&events), (2, 2));
+    }
+
+    #[test]
+    fn wall_duration_requires_recorded_start_and_end_times() {
+        let recorded = vec![
+            serde_json::json!({"event": "run_start", "occurred_at_epoch_ms": 1_000}),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
+        ];
+        let missing_start = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
+        ];
+        let missing_end = vec![
+            serde_json::json!({"event": "run_start", "occurred_at_epoch_ms": 1_000}),
+            serde_json::json!({"event": "tui_command_stop"}),
+        ];
+
+        assert_eq!(wall_duration_ms(&recorded), Some(46_000));
+        assert_eq!(wall_duration_ms(&missing_start), None);
+        assert_eq!(wall_duration_ms(&missing_end), None);
+    }
+
+    #[tokio::test]
+    async fn status_etag_includes_process_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let events_path = temp.path().join("events.jsonl");
+        std::fs::write(&events_path, "{\"event\":\"run_start\"}\n").unwrap();
+
+        let none = status_etag("sha256:card", &events_path, None)
+            .await
+            .unwrap();
+        let first = status_etag("sha256:card", &events_path, Some("generation-a"))
+            .await
+            .unwrap();
+        let second = status_etag("sha256:card", &events_path, Some("generation-b"))
+            .await
+            .unwrap();
+
+        assert!(first.contains("generation-a"), "{first}");
+        assert_ne!(none, first);
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn manual_recovery_count_uses_confirmation_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let root = state.join("boundary-recovery-run-confirmations");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        std::fs::write(root.join("one.json"), "{}\n").unwrap();
+        std::fs::write(root.join("two.json"), "{}\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "{}\n").unwrap();
+
+        assert_eq!(manual_recovery_run_count(&state).await, 2);
+        assert_eq!(
+            manual_recovery_run_count(&temp.path().join("missing")).await,
+            0
+        );
+    }
+
+    #[test]
     fn directive_marker_and_its_cli_start_create_only_one_new_interval() {
         let events = vec![
             serde_json::json!({"event": "tui_command_stop", "ok": false}),
@@ -1039,7 +1179,9 @@ mod tests {
         let events_path = temp.path().join("events.jsonl");
         std::fs::write(&events_path, "{\"event\":\"tui_command_start\"}\n").unwrap();
 
-        let etag = status_etag("sha256:card", &events_path).await.unwrap();
+        let etag = status_etag("sha256:card", &events_path, None)
+            .await
+            .unwrap();
 
         assert!(etag.contains(STATUS_PROJECTION_REVISION), "{etag}");
     }

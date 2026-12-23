@@ -259,6 +259,9 @@ async fn session_projection(
         if name == Some("human_directive_continuation_started") {
             interval_start = index + 1;
             terminal_since_boundary = false;
+        } else if name == Some("run_start") && terminal_since_boundary {
+            interval_start = index;
+            terminal_since_boundary = false;
         } else if name == Some("tui_command_start") && terminal_since_boundary {
             interval_start = index;
             terminal_since_boundary = false;
@@ -270,6 +273,8 @@ async fn session_projection(
                 status.clone(),
                 full_terminal_without_sheet(&event, status.as_deref()),
             ));
+            terminal_since_boundary = true;
+        } else if name == Some("run_stop") {
             terminal_since_boundary = true;
         }
         events.push(event);
@@ -283,6 +288,14 @@ async fn session_projection(
         };
     }
     let segments = session_segments(&events, running_under_lease);
+    if running_under_lease {
+        return SessionProjection {
+            gate: Some("gate_2"),
+            status: "running".to_string(),
+            failure_diagnostics: FailureDiagnostics::default(),
+            segments,
+        };
+    }
     let terminal_is_current = terminal
         .as_ref()
         .is_some_and(|(terminal_index, _, _)| *terminal_index >= interval_start);
@@ -332,11 +345,14 @@ fn session_segments(events: &[Value], running_under_lease: bool) -> Vec<SessionS
         if name == Some("human_directive_continuation_started") {
             starts.push(index + 1);
             terminal_since_boundary = false;
-        } else if name == Some("tui_command_start") && terminal_since_boundary {
+        } else if matches!(name, Some("run_start" | "tui_command_start")) && terminal_since_boundary
+        {
             starts.push(index);
             terminal_since_boundary = false;
         }
         if let Some("tui_command_stop" | "gui_trial_stop_completed") = name {
+            terminal_since_boundary = true;
+        } else if name == Some("run_stop") {
             terminal_since_boundary = true;
         }
     }

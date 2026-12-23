@@ -46,6 +46,11 @@ try {
     const browser = await chromium.launch({ headless: true });
     try {
       const lifecycle = await probeLifecycle(browser, server.origin, smokeCase.serverBasePath);
+      const resultDisplays = await probeTrialResultDisplays(
+        browser,
+        server.origin,
+        smokeCase.serverBasePath,
+      );
       const authDisabledPaths = await probeAuthDisabledSessionPaths(
         browser,
         server.origin,
@@ -66,11 +71,13 @@ try {
         base_path: smokeCase.buildBasePath,
         auth_disabled_paths: authDisabledPaths,
         lifecycle,
+        result_displays: resultDisplays,
         resource_revalidation: resourceRevalidation,
         source_matrix: sourceMatrix,
         ok:
           authDisabledPaths.ok &&
           lifecycle.ok &&
+          resultDisplays.ok &&
           resourceRevalidation.ok &&
           sourceMatrix.ok,
       });
@@ -455,6 +462,45 @@ async function probeLifecycle(browser, origin, basePath) {
       phaseTimingText.includes("トータル処理時間") &&
       phaseTimingText.includes("00:01:05") &&
       (await phaseTiming.locator("time").count()) === 2;
+    const wallDurationAndLabel = await phaseTiming.locator("header").evaluate((header) => {
+      const wall = header.querySelector("[data-testid='trial-wall-duration']");
+      const total = header.querySelector("[data-testid='trial-total-processing-duration']");
+      if (!wall || !total) return false;
+      const wallBeforeTotal =
+        (wall.compareDocumentPosition(total) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+      return wallBeforeTotal &&
+        (wall.textContent ?? "").includes("00:00:46") &&
+        (total.textContent ?? "").includes("トータル処理時間") &&
+        (total.textContent ?? "").includes("処理内訳");
+    });
+    assert(wallDurationAndLabel, "wall duration was not shown before the labeled processing total");
+    await page.setViewportSize({ width: 1500, height: 1000 });
+    const phaseTimingFitsAt1500 = await phaseTiming.evaluate((section) => {
+      const wrapper = section.querySelector(".trial-phase-timing-table");
+      const lastHeader = wrapper?.querySelector("thead th:last-child");
+      if (!wrapper || !lastHeader) return false;
+      const wrapperRect = wrapper.getBoundingClientRect();
+      const headerRect = lastHeader.getBoundingClientRect();
+      return headerRect.right <= wrapperRect.right + 0.5 &&
+        headerRect.left >= wrapperRect.left - 0.5 &&
+        wrapper.scrollWidth <= wrapper.clientWidth + 0.5;
+    });
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    assert(phaseTimingFitsAt1500, "the duration column was hidden at 1500 px");
+    const terminalAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const probeFailureExplained =
+      terminalAssurance.includes("独立した CLI 動作プローブは実行され") &&
+      terminalAssurance.includes("失敗しました") &&
+      terminalAssurance.includes("unavailable pack source") &&
+      !terminalAssurance.includes("実行されていません");
+    assert(probeFailureExplained, `probe failure was hidden: ${terminalAssurance}`);
+    const manualRecovery = page.locator("[data-testid='trial-run-identity-recovery-manual']");
+    const automaticRecovery = page.locator("[data-testid='trial-run-identity-recovery-status']");
+    const recoveryManualApart =
+      (await manualRecovery.innerText()).includes("2 回") &&
+      (await automaticRecovery.innerText()).includes("現在 0 回目");
     assertIncludes(
       await page
         .locator("[data-testid='task-failed'] [data-testid='task-failure-reason']")
@@ -943,6 +989,10 @@ async function probeLifecycle(browser, origin, basePath) {
       rejected_treatment_explained: rejectedTreatmentExplained,
       rejected_recovery_plan_disabled: rejectedRecoveryPlanDisabled,
       phase_timing_visible: phaseTimingVisible,
+      wall_duration_and_label: wallDurationAndLabel,
+      phase_timing_fits_at_1500: phaseTimingFitsAt1500,
+      probe_failure_explained: probeFailureExplained,
+      recovery_manual_apart: recoveryManualApart,
       time_labels_use_shared_ja_jp_format: timeLabelsUseSharedJaJpFormat,
       refresh_error_retained_last_success: refreshErrorRetainedLastSuccess,
       focus_revalidated: focusRevalidated,
@@ -1023,12 +1073,196 @@ async function probeLifecycle(browser, origin, basePath) {
         rejectedTreatmentExplained &&
         rejectedRecoveryPlanDisabled &&
         phaseTimingVisible &&
+        wallDurationAndLabel &&
+        phaseTimingFitsAt1500 &&
+        probeFailureExplained &&
+        recoveryManualApart &&
         timeLabelsUseSharedJaJpFormat &&
         refreshErrorRetainedLastSuccess &&
         focusRevalidated &&
         visibilityRevalidated &&
         runtimeBadgeReconnect.ok &&
         routeOwnership.ok,
+    };
+  } finally {
+    await page.close();
+  }
+}
+
+async function probeTrialResultDisplays(browser, origin, basePath) {
+  const page = await browser.newPage({ viewport: { width: 1500, height: 1000 } });
+  const displaySessionId = "0198b9c8-fab8-7000-8000-000000000142";
+  const base = terminalSession(displaySessionId);
+  const passingPayload = {
+    ...base,
+    gate: "gate_3",
+    status: "completed",
+    verdict: "full_success",
+    assurance: "full",
+    assurance_reason: null,
+    stop_reason: "completed",
+    next_action: "none",
+    failure_explanation: null,
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "pass",
+          reasons: [],
+          evidence_path: ".commandagent/evidence/cli-probe.json",
+        },
+        {
+          name: "browser_readiness",
+          status: "passed",
+          reasons: [],
+          evidence_path: ".commandagent/evidence/browser-readiness.json",
+        },
+      ],
+    },
+    task_progress: { status: "unsupported", executions: [] },
+    recovery_auto_run: { current: 0, used: 0, limit: 0, stop_reason: null },
+    recovery_manual_run: { count: 1 },
+    wall_duration_ms: 46_000,
+  };
+  const failingPayload = {
+    ...passingPayload,
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        ...passingPayload.failure_diagnostics.probe_findings,
+        {
+          name: "interaction_evidence",
+          status: "failed",
+          reasons: ["missing interaction evidence"],
+          evidence_path: ".commandagent/evidence/interaction.json",
+        },
+      ],
+    },
+  };
+  const probeNotRunPayload = {
+    ...base,
+    failure_explanation: null,
+    assurance_reason: "cli_probe_not_run",
+    stop_reason: "release_gate_failed",
+    next_action: "repair_release_gate_failure",
+    failure_diagnostics: {
+      stop_reason: "release_gate_failed",
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "browser_readiness",
+          status: "failed",
+          reasons: ["route returned 500"],
+          evidence_path: ".commandagent/evidence/browser-readiness.json",
+        },
+      ],
+    },
+    task_progress: { status: "unsupported", executions: [] },
+  };
+  let payload = passingPayload;
+  try {
+    await page.route("**/api/**", async (route) => {
+      const request = route.request();
+      const pathname = new URL(request.url()).pathname;
+      const method = request.method();
+      if (pathname.endsWith("/api/runtime-status") && method === "GET") {
+        await json(route, 200, {
+          trial_available: true,
+          trial_token_auth_enabled: false,
+          session: null,
+        });
+      } else if (pathname.endsWith("/api/trial-options") && method === "GET") {
+        await json(route, 200, syntheticOptions());
+      } else if (pathname.endsWith(`/api/sessions/${displaySessionId}`) && method === "GET") {
+        await json(route, 200, payload);
+      } else if (
+        pathname.endsWith(`/api/sessions/${displaySessionId}/paths`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, sessionPaths(displaySessionId, "available"));
+      } else if (
+        pathname.endsWith(`/api/sessions/${displaySessionId}/artifacts`) &&
+        method === "GET"
+      ) {
+        await json(route, 200, []);
+      } else {
+        await json(route, 404, {
+          error: `unexpected result display API: ${method} ${pathname}`,
+        });
+      }
+    });
+
+    const prefix = displayBasePath(basePath);
+    const detailUrl = new URL(
+      `${prefix}try/history/detail/?session=${displaySessionId}`,
+      origin,
+    ).href;
+    await page.goto(detailUrl, { waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const verification = page.locator("[data-testid='terminal-verification-results']");
+    await verification.waitFor();
+    const passingState = await verification.evaluate((node) => ({
+      mode: node.getAttribute("data-mode"),
+      outcome: node.getAttribute("data-outcome"),
+      background: getComputedStyle(node).backgroundColor,
+      heading_color: getComputedStyle(node.querySelector("h3")).color,
+      statuses: Array.from(node.querySelectorAll("li")).map((item) =>
+        item.getAttribute("data-status")
+      ),
+    }));
+    const manualRecovery = page.locator("[data-testid='trial-run-identity-recovery-manual']");
+    const automaticRecovery = page.locator("[data-testid='trial-run-identity-recovery-status']");
+    const manualRecoveryApart =
+      (await manualRecovery.innerText()).includes("1 回") &&
+      (await automaticRecovery.innerText()).includes("現在 0 回目") &&
+      (await page.locator("[data-testid='trial-run-identity'] > div").count()) >= 2;
+
+    payload = failingPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const failingVerification = page.locator("[data-testid='terminal-verification-results']");
+    await failingVerification.waitFor();
+    const failingState = await failingVerification.evaluate((node) => ({
+      mode: node.getAttribute("data-mode"),
+      outcome: node.getAttribute("data-outcome"),
+      background: getComputedStyle(node).backgroundColor,
+      heading_color: getComputedStyle(node.querySelector("h3")).color,
+      statuses: Array.from(node.querySelectorAll("li")).map((item) =>
+        item.getAttribute("data-status")
+      ),
+    }));
+    const verificationColours =
+      passingState.mode === "verification" &&
+      passingState.outcome === "success" &&
+      passingState.statuses.length === 2 &&
+      passingState.statuses.every((status) => status === "success") &&
+      failingState.mode === "verification" &&
+      failingState.outcome === "failure" &&
+      failingState.statuses.includes("success") &&
+      failingState.statuses.includes("failure") &&
+      passingState.background !== failingState.background &&
+      passingState.heading_color !== failingState.heading_color;
+
+    payload = probeNotRunPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const notRunAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const notRunTextKept = notRunAssurance.includes(
+      "独立した CLI 動作プローブは実行されていません。",
+    );
+
+    return {
+      verification_passing_state: passingState,
+      verification_failing_state: failingState,
+      verification_colours: verificationColours,
+      manual_recovery_apart: manualRecoveryApart,
+      not_run_text_kept: notRunTextKept,
+      ok: verificationColours && manualRecoveryApart && notRunTextKept,
     };
   } finally {
     await page.close();
@@ -1649,13 +1883,20 @@ function terminalSession(id) {
     status: "failed",
     verdict: "incomplete",
     assurance: "partial",
-    assurance_reason: "verification_failed",
+    assurance_reason: "cli_probe_not_run",
     stop_reason: "build verification still fails after bounded repair",
     next_action: "fix_command_failure",
     failure_diagnostics: {
       stop_reason: "build verification still fails after bounded repair",
       release_gate_reasons: [],
-      probe_findings: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "failed",
+          reasons: ["unavailable pack source"],
+          evidence_path: "evidence/cli-probe.json",
+        },
+      ],
     },
     failure_explanation: supportedFailureExplanation(),
     phases: [{
@@ -1668,6 +1909,7 @@ function terminalSession(id) {
       ended_at_epoch_ms: 1_723_769_665_000,
       duration_ms: 65_000,
     }],
+    wall_duration_ms: 46_000,
     total_processing_duration_ms: 65_000,
     task_progress: terminalTaskProgress(),
     event_count: 205,
@@ -1675,6 +1917,13 @@ function terminalSession(id) {
     section5: "PASS",
     events_path: `.commandagent/runs/${id}/events.jsonl`,
     identity: syntheticProposal().identity,
+    recovery_auto_run: {
+      current: 0,
+      used: 0,
+      limit: 0,
+      stop_reason: null,
+    },
+    recovery_manual_run: { count: 2 },
   };
 }
 

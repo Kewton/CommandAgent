@@ -8,9 +8,16 @@ type TrialRunIdentityProps = {
     limit: number;
     stop_reason: string | null;
   };
+  manualRecovery?: {
+    count: number;
+  };
 };
 
-export function TrialRunIdentity({ identity, recovery }: TrialRunIdentityProps) {
+export function TrialRunIdentity({
+  identity,
+  recovery,
+  manualRecovery,
+}: TrialRunIdentityProps) {
   if (identity === undefined) {
     return (
       <div className="trial-identity-warning" data-testid="trial-identity-unavailable" role="status">
@@ -76,6 +83,14 @@ export function TrialRunIdentity({ identity, recovery }: TrialRunIdentityProps) 
           <dd data-testid="trial-run-identity-recovery-status">
             現在 {recovery.current} 回目 · 使用 {recovery.used} / {recovery.limit} 回
             {recovery.stop_reason === null ? "" : ` · 停止理由: ${recovery.stop_reason}`}
+          </dd>
+        </div>
+      )}
+      {manualRecovery !== undefined && (
+        <div>
+          <dt>Recovery Plan 手動実行</dt>
+          <dd data-testid="trial-run-identity-recovery-manual">
+            {manualRecovery.count} 回
           </dd>
         </div>
       )}

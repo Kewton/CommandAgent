@@ -143,6 +143,13 @@ impl SummaryLanguage {
         }
     }
 
+    pub(crate) fn not_recorded(self) -> &'static str {
+        match self {
+            Self::English => "not recorded",
+            Self::Japanese => "未記録",
+        }
+    }
+
     pub(crate) fn unavailable(self) -> &'static str {
         match self {
             Self::English => "unavailable",

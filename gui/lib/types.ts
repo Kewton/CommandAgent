@@ -406,6 +406,10 @@ export type PolledSession = {
     limit: number;
     stop_reason: string | null;
   };
+  wall_duration_ms?: number | null;
+  recovery_manual_run?: {
+    count: number;
+  };
 };
 
 export type DirectiveProposal = {

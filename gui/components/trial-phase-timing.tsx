@@ -6,9 +6,14 @@ import type { PhaseStatus } from "../lib/types";
 type TrialPhaseTimingProps = {
   phases: PhaseStatus[];
   totalProcessingDurationMs: number | null;
+  wallDurationMs: number | null;
 };
 
-export function TrialPhaseTiming({ phases, totalProcessingDurationMs }: TrialPhaseTimingProps) {
+export function TrialPhaseTiming({
+  phases,
+  totalProcessingDurationMs,
+  wallDurationMs,
+}: TrialPhaseTimingProps) {
   const hasRecordedBoundaries = phases.some(
     (phase) => phase.started_at_epoch_ms != null || phase.ended_at_epoch_ms != null,
   );
@@ -19,10 +24,16 @@ export function TrialPhaseTiming({ phases, totalProcessingDurationMs }: TrialPha
           <span>処理時間</span>
           <h3>フェーズ別タイムライン</h3>
         </div>
-        <p data-testid="trial-total-processing-duration">
-          <span>トータル処理時間</span>
-          <strong>{durationLabel(totalProcessingDurationMs)}</strong>
-        </p>
+        <div className="trial-phase-timing-durations">
+          <p data-testid="trial-wall-duration">
+            <span>実時間（開始から終了）</span>
+            <strong>{durationLabel(wallDurationMs)}</strong>
+          </p>
+          <p data-testid="trial-total-processing-duration">
+            <span>トータル処理時間（処理内訳の合計）</span>
+            <strong>{durationLabel(totalProcessingDurationMs)}</strong>
+          </p>
+        </div>
       </header>
       {phases.length === 0 ? (
         <p className="source-note">フェーズ情報は記録されていません。</p>

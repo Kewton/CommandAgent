@@ -2662,6 +2662,7 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
     );
     let runs_root = runs_dir(&workspace);
     let full_stop = "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\",\"final_acceptance_status\":\"full_success\",\"effective_profile\":\"python-cli\"}\n";
+    let run_start = "{\"event\":\"run_start\",\"occurred_at_epoch_ms\":1000}\n";
     let continuation_started =
         "{\"event\":\"human_directive_continuation_started\",\"directive_round\":1}\n";
     let failed_stop = "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"stop_reason\":\"planner_error: UltraPlan must have 2-8 phases\",\"effective_profile\":\"python-cli\"}\n";
@@ -2687,6 +2688,7 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
             "follow-up-extracted-error-without-stop",
             format!("{full_stop}{continuation_started}{extracted_error_without_stop}"),
         ),
+        ("recovery-run-start", format!("{full_stop}{run_start}")),
     ];
     let mut ids = Vec::new();
     for (name, events) in fixtures {
@@ -2760,6 +2762,17 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
             { "gate": "gate_2", "status": "running" }
         ])
     );
+
+    let recovery = summary("recovery-run-start");
+    assert_eq!(recovery["gate"], "gate_2");
+    assert_eq!(recovery["status"], "running");
+    assert_eq!(
+        recovery["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
     server.stop();
 }
 
@@ -2822,6 +2835,90 @@ wait "$child"
         Some(&serde_json::json!({ "generation": generation })),
     );
     assert_eq!(accepted.status, 202, "{}", accepted.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_run_start_shows_a_running_phase_segment_and_generation_bound_etag() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("recovery-run-start-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+printf '%s\n' \
+  '{"event":"ultra_phase_start","phase_id":"initial","phase_index":1,"total_phases":1,"occurred_at_epoch_ms":1000}' \
+  '{"event":"ultra_phase_complete","phase_id":"initial","phase_index":1,"total_phases":1,"stage":"complete","occurred_at_epoch_ms":2000}' \
+  '{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli","occurred_at_epoch_ms":3000}' \
+  '{"event":"run_start","occurred_at_epoch_ms":10000}' \
+  '{"event":"ultra_phase_start","phase_id":"recovery-phase","phase_index":1,"total_phases":2,"occurred_at_epoch_ms":10001}' > "$COMMANDAGENT_EVAL_EVENTS"
+trap 'printf "%s\n" "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"interrupted\",\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+tail -f /dev/null &
+child=$!
+wait "$child"
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    let generation = created["process_generation"].as_str().unwrap().to_string();
+    let run_root = runs_dir(&workspace).join(&id);
+    let events_path = run_root.join("events.jsonl");
+    wait_for_event(
+        &events_path,
+        "ultra_phase_start",
+        DELEGATED_ARTIFACT_TIMEOUT,
+    );
+
+    let manual_root = run_root.join("state/boundary-recovery-run-confirmations");
+    std::fs::create_dir_all(&manual_root).unwrap();
+    std::fs::write(manual_root.join("confirmed.json"), "{}\n").unwrap();
+
+    let index = server.request("GET", "/api/sessions", None);
+    assert_eq!(index.status, 200, "{}", index.body);
+    let index: serde_json::Value = serde_json::from_str(&index.body).unwrap();
+    assert_eq!(
+        index["lease"],
+        serde_json::json!({ "status": "running", "session_id": id })
+    );
+    let sessions = index["sessions"].as_array().unwrap();
+    let summary = sessions
+        .iter()
+        .find(|session| session["id"] == id.as_str())
+        .expect("running recovery session");
+    assert_eq!(summary["gate"], "gate_2");
+    assert_eq!(summary["status"], "running");
+    assert_eq!(
+        summary["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let etag = status.header("etag").unwrap().to_string();
+    assert!(etag.contains(&generation), "{etag}");
+    let status_json = status.json();
+    assert_eq!(status_json["process_generation"], generation);
+    assert_eq!(status_json["gate"], "gate_2");
+    assert_eq!(status_json["status"], "running");
+    assert_eq!(status_json["phases"].as_array().unwrap().len(), 1);
+    assert_eq!(status_json["phases"][0]["id"], "recovery-phase");
+    assert_eq!(status_json["phases"][0]["status"], "running");
+    assert!(status_json["wall_duration_ms"].is_null());
+    assert!(status_json["total_processing_duration_ms"].is_null());
+    assert_eq!(status_json["recovery_manual_run"]["count"], 1);
+
+    let stopped = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(stopped.status, 202, "{}", stopped.body);
     wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
     server.stop();
 }
@@ -3468,12 +3565,14 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
             "task_progress",
             "next_action",
             "recovery_auto_run",
+            "recovery_manual_run",
             "section5",
             "started_epoch_seconds",
             "status",
             "stop_reason",
             "total_processing_duration_ms",
             "verdict",
+            "wall_duration_ms",
         ])
     );
     assert_eq!(status_json["started_epoch_seconds"], started_epoch_seconds);

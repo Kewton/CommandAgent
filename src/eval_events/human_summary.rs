@@ -162,7 +162,11 @@ fn render_document(
         format!(
             "- {}: {}",
             language.changed_files_label(),
-            report.changed_files.len()
+            if report.changed_files_recorded {
+                report.changed_files.len().to_string()
+            } else {
+                language.not_recorded().to_string()
+            }
         ),
         format!(
             "- {}: {verification_summary}",
@@ -173,7 +177,11 @@ fn render_document(
         format!("## {}", language.changed_files_label()),
         String::new(),
     ];
-    push_list(&mut lines, &report.changed_files, language.none());
+    if report.changed_files_recorded {
+        push_list(&mut lines, &report.changed_files, language.none());
+    } else {
+        lines.push(format!("- {}", language.not_recorded()));
+    }
     lines.extend([
         String::new(),
         format!("## {}", language.verification_commands_heading()),
@@ -285,6 +293,7 @@ mod tests {
             stop_reason: Some("tests failed\nPaths:\n- src/main.rs".to_string()),
             next_action: Some("fix_command_failure".to_string()),
             changed_files: vec!["src/main.rs".to_string()],
+            changed_files_recorded: true,
             verifications: vec![
                 VerificationObservation {
                     command: "cargo test --test focused".to_string(),
@@ -562,5 +571,39 @@ mod tests {
             )),
             "Status: running"
         );
+    }
+
+    #[test]
+    fn unrecorded_changed_files_are_shown_as_not_recorded() {
+        let mut report = report();
+        report.changed_files.clear();
+        report.changed_files_recorded = false;
+
+        let english = render_document("", SummaryLanguage::English, &report);
+        assert!(
+            english.contains("- Changed files: not recorded"),
+            "{english}"
+        );
+        assert!(
+            english.contains("## Changed files\n\n- not recorded"),
+            "{english}"
+        );
+
+        let japanese = render_document("", SummaryLanguage::Japanese, &report);
+        assert!(japanese.contains("- 変更ファイル: 未記録"), "{japanese}");
+        assert!(
+            japanese.contains("## 変更ファイル\n\n- 未記録"),
+            "{japanese}"
+        );
+    }
+
+    #[test]
+    fn zero_changed_files_stay_zero_and_none() {
+        let mut report = report();
+        report.changed_files.clear();
+
+        let japanese = render_document("", SummaryLanguage::Japanese, &report);
+        assert!(japanese.contains("- 変更ファイル: 0"), "{japanese}");
+        assert!(japanese.contains("## 変更ファイル\n\n- なし"), "{japanese}");
     }
 }

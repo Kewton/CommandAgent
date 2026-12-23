@@ -6,7 +6,7 @@ import { useEffect, useRef } from "react";
 import type { TrialRunState } from "../hooks/use-trial-run";
 import { trialRoutePath } from "../lib/base-path";
 import { byteLabel, trialGateLabel } from "../lib/format";
-import type { PolledSession } from "../lib/types";
+import type { FailureDiagnostics, PolledSession } from "../lib/types";
 import { DocumentViewer } from "./document-viewer";
 import { TrialFailureExplanation } from "./trial-failure-explanation";
 import { TrialPhaseTiming } from "./trial-phase-timing";
@@ -106,11 +106,13 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
             )}
             <TrialRunIdentity
               identity={session.identity}
+              manualRecovery={session.recovery_manual_run}
               recovery={session.recovery_auto_run}
             />
             <TrialPhaseTiming
               phases={session.phases}
               totalProcessingDurationMs={session.total_processing_duration_ms ?? null}
+              wallDurationMs={session.wall_duration_ms ?? null}
             />
             <TrialTaskProgress
               evidenceLoading={evidenceLoading}
@@ -296,7 +298,17 @@ function reasonSummary(session: PolledSession): string {
     return "独立検証を含む必須チェックがすべて合格しました。";
   }
   const assurance = assuranceSummary(session.assurance);
-  const assuranceReason = translateAssuranceReason(session.assurance_reason);
+  const probeFailure = failedProfileBehaviorProbe(session.failure_diagnostics);
+  const translatedReason = translateAssuranceReason(session.assurance_reason);
+  const assuranceReason =
+    probeFailure !== null
+      ? session.assurance_reason === "cli_probe_not_run" ||
+        session.assurance_reason === null ||
+        session.assurance_reason.trim() === "" ||
+        translatedReason === null
+        ? profileBehaviorProbeFailureReason(probeFailure)
+        : `${profileBehaviorProbeFailureReason(probeFailure)} ${translatedReason}`
+      : translatedReason;
   const stopReason = translateStopReason(session.stop_reason);
   if (stopReason !== null && assuranceReason !== null) {
     return `${stopReason} ${assurance} ${assuranceReason}`;
@@ -304,6 +316,33 @@ function reasonSummary(session: PolledSession): string {
   if (stopReason !== null) return `${stopReason} ${assurance}`;
   if (assuranceReason !== null) return `${assurance} ${assuranceReason}`;
   return `${assurance} 原因は記録されていません。`;
+}
+
+type ProbeFinding = FailureDiagnostics["probe_findings"][number];
+
+function failedProfileBehaviorProbe(
+  diagnostics: FailureDiagnostics | null | undefined,
+): ProbeFinding | null {
+  return diagnostics?.probe_findings.find(
+    (finding) => finding.name === "profile_behavior_probe" && isFailedProbeStatus(finding.status),
+  ) ?? null;
+}
+
+function isFailedProbeStatus(status: string | null): boolean {
+  if (status === null) return false;
+  const normalized = status.trim().toLowerCase();
+  if (normalized === "") return false;
+  return ![
+    "ok", "pass", "passed", "ready", "completed", "full", "full_success",
+    "not_applicable", "not_required",
+  ].includes(normalized);
+}
+
+function profileBehaviorProbeFailureReason(finding: ProbeFinding): string {
+  const reasons = finding.reasons.map((reason) => reason.trim()).filter((reason) => reason !== "");
+  const why = reasons.length > 0 ? reasons.join(" / ") : "理由は記録されていません";
+  const evidence = finding.evidence_path?.trim();
+  return `独立した CLI 動作プローブは実行され、失敗しました。理由: ${why}${evidence ? `（証跡: ${evidence}）` : ""}`;
 }
 
 function assuranceSummary(assurance: string | null): string {
