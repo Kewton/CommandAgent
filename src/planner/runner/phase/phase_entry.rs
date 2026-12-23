@@ -66,6 +66,11 @@ pub(super) fn prepare(
         &plan.intent,
         &phase.id,
     )?;
+    let phase_prompt =
+        crate::planner::recovery_contract_authority::registered_verifier_admission::append_phase_prompt(
+            phase_prompt,
+            config,
+        );
     let step_plan_result = phase_machine.resolve(
         planner,
         &phase_prompt,

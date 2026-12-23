@@ -1,0 +1,30 @@
+{
+  "goal": "Create a simple memo app with a smoke check.",
+  "steps": [
+    {
+      "id": "create-app",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Create index.html and script.js for a simple memo app: an input, a save button, a visible list, and handlers that update the stored notes.",
+      "expected_paths": [
+        "index.html",
+        "script.js"
+      ],
+      "verify": [
+        "grep -q \"button\" index.html"
+      ]
+    },
+    {
+      "id": "create-smoke-check",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Create smoke-check.js as the deterministic smoke check for the app and run it with node.",
+      "expected_paths": [
+        "smoke-check.js"
+      ],
+      "verify": [
+        "node smoke-check.js"
+      ]
+    }
+  ]
+}

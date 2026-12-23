@@ -1,0 +1,38 @@
+case_id = "issue1540-registered-verifier-conflict"
+source = "Issue #1540 synthetic phase plans: phase1 registers smoke-check.js, phase2 first rewrites it then corrects to a distinct memo-check.js producer; replay is driven by tests/issue1540_registered_verifier_conflict.rs"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+phase1-plan.json = [
+  "\"create-smoke-check\"",
+  "\"smoke-check.js\"",
+  "\"node smoke-check.js\""
+]
+phase2-mixed-plan.json = [
+  "\"update-app-and-smoke-check\"",
+  "\"script.js\"",
+  "\"smoke-check.js\"",
+  "\"node smoke-check.js\""
+]
+phase2-conflict-plan.json = [
+  "\"update-smoke-check\"",
+  "\"smoke-check.js\"",
+  "\"node smoke-check.js\""
+]
+phase2-corrected-plan.json = [
+  "\"create-memo-check\"",
+  "\"memo-check.js\"",
+  "\"node memo-check.js\"",
+  "\"node smoke-check.js\""
+]
