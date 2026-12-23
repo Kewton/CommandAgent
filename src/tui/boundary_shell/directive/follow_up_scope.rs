@@ -1,224 +1,54 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::tools::workspace_policy::WorkspacePolicy;
+use crate::minimal_loop::completion::CompletionContract;
+use crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority;
+use crate::planner::verify::VerificationReport;
 
-const BASELINE_SCHEMA_VERSION: u8 = 1;
-const SNAPSHOT_HASH_BUFFER_BYTES: usize = 64 * 1024;
-const HOST_MANAGED_DIRECTORIES: &[&str] = &[
-    "boundary-confirmations",
-    "boundary-directives",
-    "boundary-directive-confirmations",
-    "boundary-directive-runs",
-    "boundary-sessions",
-    "boundary-regression-freezes",
-    "boundary-sheets",
-    "boundary-recovery-run-confirmations",
-    "boundary-follow-up-scopes",
-];
+pub mod permission;
+pub mod snapshot;
 
-pub const FOLLOW_UP_SCOPES_DIR: &str = "boundary-follow-up-scopes";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SnapshotLimits {
-    pub max_files: usize,
-    pub max_total_bytes: u64,
-}
-
-impl Default for SnapshotLimits {
-    fn default() -> Self {
-        Self {
-            max_files: 4096,
-            max_total_bytes: 64 * 1024 * 1024,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FollowUpPermission {
-    OnlyTheseFiles,
-    AnyFile,
-}
-
-impl FollowUpPermission {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::OnlyTheseFiles => "only_these_files",
-            Self::AnyFile => "any_file",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FollowUpScope {
-    pub permission: FollowUpPermission,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<String>,
-}
-
-impl FollowUpScope {
-    pub fn any_file() -> Self {
-        Self {
-            permission: FollowUpPermission::AnyFile,
-            targets: Vec::new(),
-        }
-    }
-
-    pub fn only_these_files(targets: impl IntoIterator<Item = String>) -> anyhow::Result<Self> {
-        let mut normalized = BTreeSet::new();
-        for raw in targets {
-            normalized.insert(normalize_target(&raw)?);
-        }
-        if normalized.is_empty() {
-            bail!("only-these-files permission requires at least one target file");
-        }
-        Ok(Self {
-            permission: FollowUpPermission::OnlyTheseFiles,
-            targets: normalized.into_iter().collect(),
-        })
-    }
-
-    pub fn allows(&self, path: &str) -> bool {
-        match self.permission {
-            FollowUpPermission::AnyFile => true,
-            FollowUpPermission::OnlyTheseFiles => self.targets.iter().any(|target| target == path),
-        }
-    }
-
-    fn prompt_targets(&self) -> String {
-        if self.targets.is_empty() {
-            "(none)".to_string()
-        } else {
-            self.targets.join(", ")
-        }
-    }
-
-    pub fn phase_guidance(&self) -> String {
-        let permission = match self.permission {
-            FollowUpPermission::OnlyTheseFiles => {
-                "only these files may change (the confirmed targets below)".to_string()
-            }
-            FollowUpPermission::AnyFile => "any file in the work folder may change".to_string(),
-        };
-        format!(
-            "Follow-up permission: {permission}.\nFollow-up targets: {}.",
-            self.prompt_targets()
-        )
-    }
-}
-
-fn normalize_target(raw: &str) -> anyhow::Result<String> {
-    let normalized = raw.trim().replace('\\', "/");
-    let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
-    crate::tools::path_guard::validate_workspace_relative(normalized)?;
-    let parts = normalized
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect::<Vec<_>>();
-    if parts.is_empty() {
-        bail!("target path is empty");
-    }
-    Ok(parts.join("/"))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SnapshotEntry {
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub link_target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes: Option<u64>,
-}
-
-impl SnapshotEntry {
-    fn fingerprint(&self) -> String {
-        match self.kind.as_str() {
-            "link" => format!("link:{}", self.link_target.as_deref().unwrap_or("")),
-            "file" => format!("file:{}", self.sha256.as_deref().unwrap_or("")),
-            other => other.to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FollowUpBaseline {
-    pub schema_version: u8,
-    pub directive_hash: String,
-    pub directive_round: u32,
-    pub directive_target_run_id: String,
-    pub scope: FollowUpScope,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ignored_paths: Vec<String>,
-    pub entries: BTreeMap<String, SnapshotEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub excluded_locations: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FollowUpChangeKind {
-    Added,
-    Deleted,
-    Modified,
-    Moved,
-    KindChanged,
-    LinkTargetChanged,
-}
-
-impl FollowUpChangeKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Added => "added",
-            Self::Deleted => "deleted",
-            Self::Modified => "modified",
-            Self::Moved => "moved",
-            Self::KindChanged => "kind_changed",
-            Self::LinkTargetChanged => "link_target_changed",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FollowUpChange {
-    pub path: String,
-    pub change: FollowUpChangeKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FollowUpDiff {
-    pub changed_files: Vec<String>,
-    pub changes: Vec<FollowUpChange>,
-    pub out_of_target_files: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FollowUpComparison {
-    pub diff: FollowUpDiff,
-    pub excluded_locations: Vec<String>,
-}
+pub use permission::{FollowUpPermission, FollowUpScope};
+pub use snapshot::{
+    CapturedWorkspace, FOLLOW_UP_SCOPES_DIR, FollowUpBaseline, FollowUpChange, FollowUpChangeKind,
+    FollowUpComparison, FollowUpDiff, RootIdentity, SENSITIVE_PATH_PLACEHOLDER, SnapshotEntry,
+    SnapshotLimits, WorkspaceSnapshot, append_changed_files, baseline_path,
+    capture_against_baseline, capture_baseline, diff_snapshots, load_baseline,
+    out_of_target_message, snapshot_workspace, state_root_from_directive_path, verify_workspace,
+    workspace_from_plan_path,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckResult {
     pub id: String,
     pub result: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedContractChecks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<CompletionContract>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<String>,
+    #[serde(default, skip_serializing_if = "map_is_empty")]
+    pub check_file_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_error: Option<String>,
+}
+
+fn map_is_empty(map: &BTreeMap<String, String>) -> bool {
+    map.is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,280 +77,125 @@ pub struct FollowUpProjection {
     pub directive_round: u32,
     pub directive_target_run_id: String,
     pub changed_files: Vec<String>,
+    pub changed_file_count: usize,
     pub changes: Vec<FollowUpChange>,
     pub out_of_target_files: Vec<String>,
+    pub out_of_target_count: usize,
     pub excluded_locations: Vec<String>,
     pub check_results: Vec<CheckResult>,
     pub permission: FollowUpPermission,
     pub targets: Vec<String>,
     pub stop_reason: Option<String>,
+    pub confirmed: bool,
+    pub inspection_incomplete: bool,
+}
+
+pub struct HostVerdict {
+    pub passed: bool,
+    pub confirmed: bool,
+    pub inspection_incomplete: bool,
+    pub stop_reason: String,
+    pub error_message: String,
+    pub output: Option<String>,
+    pub diff: FollowUpDiff,
+    pub excluded_locations: Vec<String>,
+    pub check_results: Vec<CheckResult>,
+    pub frozen_check_ids: Vec<String>,
 }
 
 pub fn host_verdict_event_name() -> &'static str {
     "follow_up_host_verdict"
 }
 
-pub fn baseline_path(state_root: &Path, directive_hash: &str) -> anyhow::Result<PathBuf> {
-    let suffix = super::directive_hash_suffix(directive_hash)?;
-    Ok(state_root
-        .join(FOLLOW_UP_SCOPES_DIR)
-        .join(format!("{suffix}.json")))
-}
-
-pub fn state_root_from_directive_path(path: &Path) -> anyhow::Result<PathBuf> {
-    path.parent()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .context("directive artifact has no boundary state root")
-}
-
-pub fn workspace_from_plan_path(plan_path: &Path) -> Option<PathBuf> {
-    let plans = plan_path.parent()?;
-    if plans.file_name()?.to_str()? != "plans" {
-        return None;
-    }
-    let runtime = plans.parent()?;
-    if runtime.file_name()?.to_str()? != crate::runtime_paths::WORKSPACE_DIR {
-        return None;
-    }
-    runtime.parent().map(Path::to_path_buf)
-}
-
-pub fn capture_baseline(
-    workspace: &Path,
-    state_root: &Path,
-    directive_hash: &str,
-    directive_round: u32,
-    directive_target_run_id: &str,
-    scope: FollowUpScope,
-    events_path: Option<&Path>,
-) -> anyhow::Result<FollowUpBaseline> {
-    capture_baseline_with_limits(
-        workspace,
-        state_root,
-        directive_hash,
-        directive_round,
-        directive_target_run_id,
-        scope,
-        events_path,
-        SnapshotLimits::default(),
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "capture identity is explicit at the sink"
-)]
-fn capture_baseline_with_limits(
-    workspace: &Path,
-    state_root: &Path,
-    directive_hash: &str,
-    directive_round: u32,
-    directive_target_run_id: &str,
-    scope: FollowUpScope,
-    events_path: Option<&Path>,
-    limits: SnapshotLimits,
-) -> anyhow::Result<FollowUpBaseline> {
-    let path = baseline_path(state_root, directive_hash)?;
-    if path.is_file() {
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("read follow-up baseline {}", path.display()))?;
-        let existing: FollowUpBaseline = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse follow-up baseline {}", path.display()))?;
-        validate_baseline(&existing)?;
-        if existing.directive_hash != directive_hash
-            || existing.directive_round != directive_round
-            || existing.directive_target_run_id != directive_target_run_id
-        {
-            bail!("follow-up baseline identity changed");
-        }
-        return Ok(existing);
-    }
-    let ignored_paths = ignored_paths_for(workspace, state_root, events_path);
-    let snapshot = snapshot_workspace(workspace, &ignored_paths, limits)?;
-    let baseline = FollowUpBaseline {
-        schema_version: BASELINE_SCHEMA_VERSION,
-        directive_hash: directive_hash.to_string(),
-        directive_round,
-        directive_target_run_id: directive_target_run_id.to_string(),
-        scope,
-        ignored_paths,
-        entries: snapshot.entries,
-        excluded_locations: snapshot.excluded_locations,
-    };
-    validate_baseline(&baseline)?;
-    write_immutable_json(&path, &baseline)?;
-    Ok(baseline)
-}
-
-pub fn load_baseline(state_root: &Path, directive_hash: &str) -> anyhow::Result<FollowUpBaseline> {
-    let path = baseline_path(state_root, directive_hash)?;
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("read follow-up baseline {}", path.display()))?;
-    let baseline: FollowUpBaseline = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse follow-up baseline {}", path.display()))?;
-    validate_baseline(&baseline)?;
-    if baseline.directive_hash != directive_hash {
-        bail!("follow-up baseline does not match the confirmed directive");
-    }
-    Ok(baseline)
-}
-
-pub fn verify_workspace(
-    workspace: &Path,
-    baseline: &FollowUpBaseline,
-    limits: SnapshotLimits,
-) -> anyhow::Result<FollowUpComparison> {
-    validate_baseline(baseline)?;
-    let snapshot = snapshot_workspace(workspace, &baseline.ignored_paths, limits)?;
-    let diff = diff_snapshots(&baseline.entries, &snapshot.entries, &baseline.scope);
-    Ok(FollowUpComparison {
-        diff,
-        excluded_locations: snapshot.excluded_locations,
-    })
-}
-
-pub fn diff_snapshots(
-    before: &BTreeMap<String, SnapshotEntry>,
-    after: &BTreeMap<String, SnapshotEntry>,
-    scope: &FollowUpScope,
-) -> FollowUpDiff {
-    let mut changes = Vec::new();
-    let mut removed = BTreeMap::<String, Vec<String>>::new();
-    let mut added = BTreeMap::<String, Vec<String>>::new();
-    for (path, entry) in before {
-        match after.get(path) {
-            Some(current) if current == entry => {}
-            Some(current) => changes.push(diff_common_entry(path, entry, current)),
-            None => removed
-                .entry(entry.fingerprint())
-                .or_default()
-                .push(path.clone()),
-        }
-    }
-    for (path, entry) in after {
-        if !before.contains_key(path) {
-            added
-                .entry(entry.fingerprint())
-                .or_default()
-                .push(path.clone());
-        }
-    }
-    let mut paired = BTreeSet::new();
-    for (fingerprint, old_paths) in &removed {
-        let Some(new_paths) = added.get(fingerprint) else {
-            continue;
-        };
-        if old_paths.len() == 1 && new_paths.len() == 1 {
-            paired.insert(fingerprint.clone());
-            changes.push(FollowUpChange {
-                path: new_paths[0].clone(),
-                change: FollowUpChangeKind::Moved,
-                previous_path: Some(old_paths[0].clone()),
-            });
-        }
-    }
-    for (fingerprint, paths) in removed {
-        if paired.contains(&fingerprint) {
-            continue;
-        }
-        for path in paths {
-            changes.push(FollowUpChange {
-                path,
-                change: FollowUpChangeKind::Deleted,
-                previous_path: None,
-            });
-        }
-    }
-    for (fingerprint, paths) in added {
-        if paired.contains(&fingerprint) {
-            continue;
-        }
-        for path in paths {
-            changes.push(FollowUpChange {
-                path,
-                change: FollowUpChangeKind::Added,
-                previous_path: None,
-            });
-        }
-    }
-    changes.sort_by(|left, right| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.previous_path.cmp(&right.previous_path))
-    });
-    let mut changed_files = BTreeSet::new();
-    for change in &changes {
-        changed_files.insert(change.path.clone());
-        if let Some(previous) = &change.previous_path {
-            changed_files.insert(previous.clone());
-        }
-    }
-    let changed_files = changed_files.into_iter().collect::<Vec<_>>();
-    let out_of_target_files = changed_files
-        .iter()
-        .filter(|path| !scope.allows(path))
-        .cloned()
-        .collect::<Vec<_>>();
-    FollowUpDiff {
-        changed_files,
-        changes,
-        out_of_target_files,
-    }
-}
-
-fn diff_common_entry(path: &str, before: &SnapshotEntry, after: &SnapshotEntry) -> FollowUpChange {
-    let change = if before.kind != after.kind {
-        FollowUpChangeKind::KindChanged
-    } else if before.kind == "link" && before.link_target != after.link_target {
-        FollowUpChangeKind::LinkTargetChanged
-    } else {
-        FollowUpChangeKind::Modified
-    };
-    FollowUpChange {
-        path: path.to_string(),
-        change,
-        previous_path: None,
-    }
-}
-
 pub fn evaluate_host_verdict(
     workspace: &Path,
     baseline: &FollowUpBaseline,
+    pinned: &PinnedContractChecks,
     child_ok: bool,
     child_output: Option<String>,
     child_error: Option<&str>,
     child_stop_reason: Option<&str>,
-    verification: Result<(), String>,
+    child_verification: Result<(), String>,
     check_ids: &[String],
     limits: SnapshotLimits,
 ) -> HostVerdict {
-    let verification_error = verification.err();
-    let comparison = verify_workspace(workspace, baseline, limits);
-    let (diff, excluded_locations, comparison_error) = match comparison {
-        Ok(comparison) => (comparison.diff, comparison.excluded_locations, None),
-        Err(error) => (FollowUpDiff::default(), Vec::new(), Some(error.to_string())),
+    let child_verification_error = child_verification.err();
+    let child_verification_ok = child_verification_error.is_none();
+    let mut inspection_incomplete = false;
+    let (pre, comparison_error) = match capture_against_baseline(workspace, baseline, limits) {
+        Ok(captured) => (Some(captured), None),
+        Err(error) => {
+            inspection_incomplete = true;
+            (None, Some(error.to_string()))
+        }
     };
-    let verification_ok = child_ok && verification_error.is_none();
+    let (diff, mut excluded_locations) = match &pre {
+        Some(captured) => (captured.diff.clone(), captured.excluded_locations.clone()),
+        None => (FollowUpDiff::default(), Vec::new()),
+    };
+    let mut check_results = Vec::new();
+    let mut confirmed = false;
+    let mut check_failure: Option<String> = None;
+    if let Some(captured) = pre.as_ref() {
+        let run = run_pinned_checks(
+            workspace,
+            baseline,
+            pinned,
+            &captured.entries,
+            limits,
+            &mut inspection_incomplete,
+        );
+        if !run.excluded_locations.is_empty() {
+            let mut merged = excluded_locations
+                .into_iter()
+                .chain(run.excluded_locations)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            merged.sort();
+            excluded_locations = merged;
+        }
+        check_results = run.results;
+        confirmed = run.confirmed;
+        check_failure = run.failure_reason;
+    } else {
+        check_results.push(CheckResult {
+            id: "workspace_before_check".to_string(),
+            result: "could not confirm".to_string(),
+        });
+    }
     let scope_ok = comparison_error.is_none() && diff.out_of_target_files.is_empty();
-    let passed = child_ok && verification_ok && scope_ok;
-    let checks_ok = verification_ok;
-    let check_results = check_ids
-        .iter()
-        .map(|id| CheckResult {
-            id: id.clone(),
-            result: if checks_ok { "passed" } else { "failed" }.to_string(),
+    let passed = child_ok
+        && child_verification_ok
+        && comparison_error.is_none()
+        && scope_ok
+        && confirmed
+        && check_failure.is_none()
+        && !inspection_incomplete;
+    let base_error = comparison_error
+        .clone()
+        .or_else(|| {
+            if !confirmed || inspection_incomplete {
+                check_failure.clone()
+            } else {
+                None
+            }
         })
-        .collect::<Vec<_>>();
+        .or_else(|| child_verification_error.clone())
+        .or_else(|| check_failure.clone())
+        .or_else(|| child_error.map(str::to_string));
     let error_message = if passed {
         "completed".to_string()
+    } else if !diff.out_of_target_files.is_empty() {
+        let scope_message = out_of_target_message(&diff);
+        match base_error {
+            Some(base) => format!("{scope_message}; {base}"),
+            None => scope_message,
+        }
+    } else if let Some(base) = base_error {
+        append_changed_files(&base, &diff)
     } else {
-        compose_error_message(
-            comparison_error.as_deref(),
-            verification_error.as_deref(),
-            child_error,
-            &diff,
-        )
+        append_changed_files("follow-up host verdict failed", &diff)
     };
     let stop_reason = if passed {
         "completed".to_string()
@@ -533,23 +208,16 @@ pub fn evaluate_host_verdict(
     };
     HostVerdict {
         passed,
+        confirmed: confirmed && !inspection_incomplete,
+        inspection_incomplete,
         stop_reason,
         error_message,
         output: child_output,
         diff,
         excluded_locations,
         check_results,
+        frozen_check_ids: check_ids.to_vec(),
     }
-}
-
-pub struct HostVerdict {
-    pub passed: bool,
-    pub stop_reason: String,
-    pub error_message: String,
-    pub output: Option<String>,
-    pub diff: FollowUpDiff,
-    pub excluded_locations: Vec<String>,
-    pub check_results: Vec<CheckResult>,
 }
 
 fn compose_child_stop_reason(reason: &str, diff: &FollowUpDiff) -> String {
@@ -559,53 +227,226 @@ fn compose_child_stop_reason(reason: &str, diff: &FollowUpDiff) -> String {
     format!("{}; {reason}", out_of_target_message(diff))
 }
 
-fn compose_error_message(
-    comparison_error: Option<&str>,
-    verification_error: Option<&str>,
-    child_error: Option<&str>,
-    diff: &FollowUpDiff,
-) -> String {
-    let base = comparison_error.or(verification_error).or(child_error);
-    if !diff.out_of_target_files.is_empty() {
-        let scope_message = out_of_target_message(diff);
-        return match base {
-            Some(base) => format!("{scope_message}; {base}"),
-            None => scope_message,
+struct PinnedCheckRun {
+    confirmed: bool,
+    results: Vec<CheckResult>,
+    failure_reason: Option<String>,
+    excluded_locations: Vec<String>,
+}
+
+fn run_pinned_checks(
+    workspace: &Path,
+    baseline: &FollowUpBaseline,
+    pinned: &PinnedContractChecks,
+    pre_entries: &BTreeMap<String, SnapshotEntry>,
+    limits: SnapshotLimits,
+    inspection_incomplete: &mut bool,
+) -> PinnedCheckRun {
+    if let Some(error) = pinned.pin_error.as_deref() {
+        return PinnedCheckRun {
+            confirmed: false,
+            results: vec![CheckResult {
+                id: "pinned_contract".to_string(),
+                result: "could not confirm".to_string(),
+            }],
+            failure_reason: Some(format!("could not confirm: {error}")),
+            excluded_locations: Vec::new(),
         };
     }
-    match base {
-        Some(base) => append_changed_files(base, diff),
-        None => append_changed_files("follow-up host verdict failed", diff),
-    }
-}
-
-pub fn out_of_target_message(diff: &FollowUpDiff) -> String {
-    let marked = diff
-        .changed_files
-        .iter()
-        .map(|path| {
-            if diff.out_of_target_files.contains(path) {
-                format!("{path} [out-of-target]")
-            } else {
-                path.clone()
+    let Some(contract) = pinned.contract.as_ref() else {
+        return PinnedCheckRun {
+            confirmed: false,
+            results: vec![CheckResult {
+                id: "pinned_contract".to_string(),
+                result: "could not confirm".to_string(),
+            }],
+            failure_reason: Some(
+                "could not confirm: the previous verified completion contract was not pinned"
+                    .to_string(),
+            ),
+            excluded_locations: Vec::new(),
+        };
+    };
+    let mut results = Vec::new();
+    for (path, expected) in &pinned.check_file_hashes {
+        if let Err(error) = crate::tools::path_guard::validate_workspace_relative(path) {
+            return PinnedCheckRun {
+                confirmed: false,
+                results: vec![CheckResult {
+                    id: format!("check_file:{path}"),
+                    result: "could not confirm".to_string(),
+                }],
+                failure_reason: Some(format!(
+                    "could not confirm: pinned check path is invalid: {path}: {error}"
+                )),
+                excluded_locations: Vec::new(),
+            };
+        }
+        match std::fs::read(workspace.join(path)) {
+            Ok(bytes) if sha256_hex(&bytes).as_str() == expected.as_str() => {
+                results.push(CheckResult {
+                    id: format!("check_file:{path}"),
+                    result: "passed".to_string(),
+                })
             }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "follow-up changed files outside the confirmed targets: {}; files changed since follow-up start: {marked}",
-        diff.out_of_target_files.join(", ")
-    )
+            Ok(_) => {
+                results.push(CheckResult {
+                    id: format!("check_file:{path}"),
+                    result: "could not confirm".to_string(),
+                });
+                return PinnedCheckRun {
+                    confirmed: false,
+                    results,
+                    failure_reason: Some(format!(
+                        "could not confirm: check file changed since it was pinned: {path}"
+                    )),
+                    excluded_locations: Vec::new(),
+                };
+            }
+            Err(error) => {
+                results.push(CheckResult {
+                    id: format!("check_file:{path}"),
+                    result: "could not confirm".to_string(),
+                });
+                return PinnedCheckRun {
+                    confirmed: false,
+                    results,
+                    failure_reason: Some(format!(
+                        "could not confirm: check file is unavailable: {path}: {error}"
+                    )),
+                    excluded_locations: Vec::new(),
+                };
+            }
+        }
+    }
+    let goal = contract.goal.as_deref().unwrap_or("");
+    let (report, _) = contract.verify_with_goal_observed_with_setup_authority(
+        workspace,
+        goal,
+        NodeDependencySetupAuthority::None,
+        false,
+    );
+    results.extend(check_results_for_report(contract, pinned, &report));
+    let mut failure_reason = if report.is_pass() {
+        None
+    } else {
+        Some(format!(
+            "pinned completion contract checks failed: {}",
+            report.primary_reason()
+        ))
+    };
+    let excluded_locations = match capture_against_baseline(workspace, baseline, limits) {
+        Ok(post) => {
+            if &post.entries != pre_entries {
+                let changed =
+                    diff_snapshots(pre_entries, &post.entries, &FollowUpScope::any_file());
+                let message = format!(
+                    "workspace changed while running the pinned checks: {}",
+                    changed.changed_files.join(", ")
+                );
+                results.push(CheckResult {
+                    id: "workspace_after_check".to_string(),
+                    result: "failed".to_string(),
+                });
+                failure_reason = Some(match failure_reason {
+                    Some(existing) => format!("{existing}; {message}"),
+                    None => message,
+                });
+            } else {
+                results.push(CheckResult {
+                    id: "workspace_after_check".to_string(),
+                    result: "passed".to_string(),
+                });
+            }
+            post.excluded_locations
+        }
+        Err(error) => {
+            *inspection_incomplete = true;
+            results.push(CheckResult {
+                id: "workspace_after_check".to_string(),
+                result: "could not confirm".to_string(),
+            });
+            let message = format!("could not confirm: {error}");
+            failure_reason = Some(match failure_reason {
+                Some(existing) => format!("{existing}; {message}"),
+                None => message,
+            });
+            return PinnedCheckRun {
+                confirmed: false,
+                results,
+                failure_reason,
+                excluded_locations: Vec::new(),
+            };
+        }
+    };
+    PinnedCheckRun {
+        confirmed: true,
+        results,
+        failure_reason,
+        excluded_locations,
+    }
 }
 
-pub fn append_changed_files(base: &str, diff: &FollowUpDiff) -> String {
-    if diff.changed_files.is_empty() {
-        return base.to_string();
+fn check_results_for_report(
+    contract: &CompletionContract,
+    pinned: &PinnedContractChecks,
+    report: &VerificationReport,
+) -> Vec<CheckResult> {
+    let mut results = Vec::new();
+    let deliverables = pinned
+        .deliverables
+        .iter()
+        .cloned()
+        .chain(contract.required_paths.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    for path in deliverables {
+        let result = if report.missing_paths.contains(&path) {
+            "failed"
+        } else {
+            "passed"
+        };
+        results.push(CheckResult {
+            id: format!("path:{path}"),
+            result: result.to_string(),
+        });
     }
-    format!(
-        "{base}; files changed since follow-up start: {}",
-        diff.changed_files.join(", ")
-    )
+    for command in &contract.verify_commands {
+        let failed = report
+            .command_failures
+            .iter()
+            .any(|failure| failure.command.as_str() == command.as_str())
+            || report
+                .verifier_command_false_negatives
+                .iter()
+                .any(|failure| failure.command.as_str() == command.as_str());
+        results.push(CheckResult {
+            id: format!("verify:{command}"),
+            result: if failed { "failed" } else { "passed" }.to_string(),
+        });
+    }
+    if let Some(profile) = contract.profile.as_deref() {
+        let failed = !report.profile_failures.is_empty()
+            || !report.compile_errors.is_empty()
+            || !report.python_tracebacks.is_empty()
+            || !report.verifier_command_false_negatives.is_empty();
+        results.push(CheckResult {
+            id: format!("profile:{profile}"),
+            result: if failed { "failed" } else { "passed" }.to_string(),
+        });
+    }
+    if !report.dependency_missing.is_empty() {
+        results.push(CheckResult {
+            id: "dependencies".to_string(),
+            result: "failed".to_string(),
+        });
+    }
+    if !report.is_pass() && results.iter().all(|item| item.result == "passed") {
+        results.push(CheckResult {
+            id: "verification_report".to_string(),
+            result: "failed".to_string(),
+        });
+    }
+    results
 }
 
 pub fn emit_host_verdict(
@@ -615,8 +456,8 @@ pub fn emit_host_verdict(
     directive_target_run_id: &str,
     scope: &FollowUpScope,
     verdict: &HostVerdict,
-) {
-    crate::eval_events::emit(
+) -> anyhow::Result<()> {
+    crate::eval_events::append_event_failsafe(
         Some(events_path),
         json!({
             "event": host_verdict_event_name(),
@@ -625,26 +466,27 @@ pub fn emit_host_verdict(
             "directive_target_run_id": directive_target_run_id,
             "ok": verdict.passed,
             "verdict": if verdict.passed { "passed" } else { "failed" },
+            "confirmed": verdict.confirmed,
+            "inspection_incomplete": verdict.inspection_incomplete,
             "stop_reason": verdict.stop_reason,
             "changed_files": verdict.diff.changed_files,
+            "changed_file_count": verdict.diff.changed_file_count,
             "changes": verdict.diff.changes,
             "out_of_target_files": verdict.diff.out_of_target_files,
+            "out_of_target_count": verdict.diff.out_of_target_count,
             "excluded_locations": verdict.excluded_locations,
+            "excluded_location_count": verdict.excluded_locations.len(),
             "permission": scope.permission.as_str(),
             "targets": scope.targets,
             "check_results": verdict.check_results,
+            "frozen_check_ids": verdict.frozen_check_ids,
         }),
-    );
+    )
 }
 
 pub fn pending_child_failure_reason(events_path: Option<&Path>) -> Option<String> {
     let path = events_path?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let events = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect::<Vec<_>>();
+    let events = read_follow_up_events(path).ok()?;
     let marker_index = current_follow_up_marker(&events)?;
     let marker = &events[marker_index];
     if marker.get("host_verdict_required").and_then(Value::as_bool) != Some(true) {
@@ -667,15 +509,56 @@ pub fn pending_child_failure_reason(events_path: Option<&Path>) -> Option<String
         .map(str::to_string)
 }
 
+pub fn read_follow_up_events(path: &Path) -> anyhow::Result<Vec<Value>> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        anyhow::anyhow!("could not confirm: follow-up event stream is unreadable: {error}")
+    })?;
+    let mut events = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(line).map_err(|error| {
+            anyhow::anyhow!(
+                "could not confirm: follow-up event stream is unreadable at line {}: {error}",
+                index + 1
+            )
+        })?;
+        events.push(value);
+    }
+    Ok(events)
+}
+
 pub fn project_follow_up_from_path(path: Option<&Path>) -> Option<FollowUpProjection> {
     let path = path?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let events = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect::<Vec<_>>();
-    project_follow_up(&events)
+    match read_follow_up_events(path) {
+        Ok(events) => project_follow_up(&events),
+        Err(error) => Some(incomplete_projection(error.to_string())),
+    }
+}
+
+fn incomplete_projection(reason: String) -> FollowUpProjection {
+    FollowUpProjection {
+        state: FollowUpVerdictState::Failed,
+        directive_hash: String::new(),
+        directive_round: 0,
+        directive_target_run_id: String::new(),
+        changed_files: Vec::new(),
+        changed_file_count: 0,
+        changes: Vec::new(),
+        out_of_target_files: Vec::new(),
+        out_of_target_count: 0,
+        excluded_locations: Vec::new(),
+        check_results: vec![CheckResult {
+            id: "event_stream".to_string(),
+            result: "could not confirm".to_string(),
+        }],
+        permission: FollowUpPermission::AnyFile,
+        targets: Vec::new(),
+        stop_reason: Some(reason),
+        confirmed: false,
+        inspection_incomplete: true,
+    }
 }
 
 pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
@@ -684,31 +567,72 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
     if marker.get("host_verdict_required").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let directive_hash = string(marker, "directive_hash")?.to_string();
-    let directive_round = marker.get("directive_round").and_then(Value::as_u64)? as u32;
-    let directive_target_run_id = string(marker, "directive_target_run_id")
-        .unwrap_or_default()
-        .to_string();
+    let Some(directive_hash) = string(marker, "directive_hash").map(str::to_string) else {
+        return Some(incomplete_projection(
+            "could not confirm: follow-up marker has no directive hash".to_string(),
+        ));
+    };
+    let Some(directive_round) = marker.get("directive_round").and_then(Value::as_u64) else {
+        return Some(incomplete_projection(
+            "could not confirm: follow-up marker has no directive round".to_string(),
+        ));
+    };
+    let Some(directive_target_run_id) = string(marker, "directive_target_run_id")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+    else {
+        return Some(incomplete_projection(
+            "could not confirm: follow-up marker has no target run ID".to_string(),
+        ));
+    };
     let slice = &events[marker_index + 1..];
     let child_stop = slice
         .iter()
         .rev()
         .find(|event| string(event, "event") == Some("tui_command_stop"));
+    let matches_identity = |event: &Value| {
+        string(event, "directive_hash") == Some(directive_hash.as_str())
+            && event.get("directive_round").and_then(Value::as_u64) == Some(directive_round)
+            && string(event, "directive_target_run_id") == Some(directive_target_run_id.as_str())
+    };
     let verdict_event = slice.iter().rev().find(|event| {
-        string(event, "event") == Some(host_verdict_event_name())
-            && string(event, "directive_hash") == Some(directive_hash.as_str())
-            && event.get("directive_round").and_then(Value::as_u64)
-                == Some(u64::from(directive_round))
-            && string(event, "directive_target_run_id")
-                .is_none_or(|value| value == directive_target_run_id)
+        string(event, "event") == Some(host_verdict_event_name()) && matches_identity(event)
     });
-    let state = match (child_stop, verdict_event) {
-        (None, None) => FollowUpVerdictState::Running,
-        (Some(_), None) => FollowUpVerdictState::Pending,
-        (child_stop, Some(verdict)) => {
-            let ok = verdict.get("ok").and_then(Value::as_bool) == Some(true)
-                && string(verdict, "verdict") == Some("passed");
-            if ok && child_stop.is_some_and(is_full_stop) {
+    let end_event = slice.iter().rev().find(|event| {
+        string(event, "event") == Some("human_directive_continuation_stopped")
+            && matches_identity(event)
+    });
+    let verdict_passed = verdict_event.is_some_and(|event| {
+        event.get("ok").and_then(Value::as_bool) == Some(true)
+            && string(event, "verdict") == Some("passed")
+    });
+    let end_ok = end_event.and_then(|event| event.get("ok").and_then(Value::as_bool));
+    let state = match (child_stop, verdict_event, end_event) {
+        (None, None, None) => FollowUpVerdictState::Running,
+        (None, None, Some(_)) => {
+            if end_ok == Some(true) {
+                FollowUpVerdictState::Pending
+            } else {
+                FollowUpVerdictState::Failed
+            }
+        }
+        (Some(_), None, None) => FollowUpVerdictState::Pending,
+        (Some(_), None, Some(_)) => {
+            if end_ok == Some(true) {
+                FollowUpVerdictState::Pending
+            } else {
+                FollowUpVerdictState::Failed
+            }
+        }
+        (_, Some(_), None) => {
+            if verdict_passed {
+                FollowUpVerdictState::Pending
+            } else {
+                FollowUpVerdictState::Failed
+            }
+        }
+        (child_stop, Some(_), Some(_)) => {
+            if verdict_passed && end_ok == Some(true) && child_stop.is_some_and(is_full_stop) {
                 FollowUpVerdictState::Passed
             } else {
                 FollowUpVerdictState::Failed
@@ -718,24 +642,38 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
     let mut projection = FollowUpProjection {
         state,
         directive_hash,
-        directive_round,
+        directive_round: directive_round as u32,
         directive_target_run_id,
         changed_files: Vec::new(),
+        changed_file_count: 0,
         changes: Vec::new(),
         out_of_target_files: Vec::new(),
+        out_of_target_count: 0,
         excluded_locations: Vec::new(),
         check_results: Vec::new(),
         permission: FollowUpPermission::AnyFile,
         targets: Vec::new(),
         stop_reason: None,
+        confirmed: false,
+        inspection_incomplete: false,
     };
     if let Some(verdict) = verdict_event {
         projection.changed_files = string_list(verdict.get("changed_files"));
+        projection.changed_file_count = verdict
+            .get("changed_file_count")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(projection.changed_files.len());
         projection.changes = verdict
             .get("changes")
             .and_then(|value| serde_json::from_value::<Vec<FollowUpChange>>(value.clone()).ok())
             .unwrap_or_default();
         projection.out_of_target_files = string_list(verdict.get("out_of_target_files"));
+        projection.out_of_target_count = verdict
+            .get("out_of_target_count")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(projection.out_of_target_files.len());
         projection.excluded_locations = string_list(verdict.get("excluded_locations"));
         projection.check_results = verdict
             .get("check_results")
@@ -747,8 +685,32 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
         };
         projection.targets = string_list(verdict.get("targets"));
         projection.stop_reason = string(verdict, "stop_reason").map(str::to_string);
+        projection.confirmed = verdict
+            .get("confirmed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        projection.inspection_incomplete = verdict
+            .get("inspection_incomplete")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     } else if let Some(stop) = child_stop {
         projection.stop_reason = string(stop, "stop_reason").map(str::to_string);
+    }
+    let end_stop = end_event
+        .and_then(|event| string(event, "stop_reason"))
+        .map(str::to_string);
+    if state == FollowUpVerdictState::Failed {
+        match (verdict_event.is_some(), end_stop) {
+            (true, Some(reason)) if !verdict_passed || end_ok != Some(true) => {
+                projection.stop_reason = Some(reason);
+            }
+            (false, Some(reason)) => projection.stop_reason = Some(reason),
+            _ => {}
+        }
+    }
+    if projection.stop_reason.is_none() && state == FollowUpVerdictState::Failed {
+        projection.stop_reason =
+            Some("could not confirm: follow-up records are incomplete".to_string());
     }
     Some(projection)
 }
@@ -788,263 +750,8 @@ fn is_full_stop(event: &Value) -> bool {
         )
 }
 
-fn validate_baseline(baseline: &FollowUpBaseline) -> anyhow::Result<()> {
-    if baseline.schema_version != BASELINE_SCHEMA_VERSION {
-        bail!("unsupported follow-up baseline schema version");
-    }
-    super::directive_hash_suffix(&baseline.directive_hash)?;
-    if baseline.directive_round == 0 {
-        bail!("follow-up baseline round must be positive");
-    }
-    if baseline.directive_target_run_id.trim().is_empty() {
-        bail!("follow-up baseline target run ID must not be empty");
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-struct WorkspaceSnapshot {
-    entries: BTreeMap<String, SnapshotEntry>,
-    excluded_locations: Vec<String>,
-}
-
-fn snapshot_workspace(
-    workspace: &Path,
-    ignored_paths: &[String],
-    limits: SnapshotLimits,
-) -> anyhow::Result<WorkspaceSnapshot> {
-    let root = workspace
-        .canonicalize()
-        .with_context(|| format!("follow-up workspace {} is unavailable", workspace.display()))?;
-    let mut entries = BTreeMap::new();
-    let mut excluded_locations = BTreeSet::new();
-    let mut total_bytes = 0u64;
-    let mut stack = vec![root.clone()];
-    while let Some(directory) = stack.pop() {
-        let mut children = std::fs::read_dir(&directory)
-            .with_context(|| format!("read follow-up workspace directory {}", directory.display()))?
-            .collect::<Result<Vec<_>, _>>()?;
-        children.sort_by_key(std::fs::DirEntry::file_name);
-        for child in children {
-            let path = child.path();
-            let relative_raw = path
-                .strip_prefix(&root)
-                .context("follow-up workspace entry escaped the work folder")?;
-            let relative = relative_path(relative_raw);
-            if ignored_by_host(&relative, ignored_paths) {
-                continue;
-            }
-            let metadata = std::fs::symlink_metadata(&path)
-                .with_context(|| format!("inspect follow-up workspace entry {relative}"))?;
-            let file_type = metadata.file_type();
-            if file_type.is_dir() {
-                if generated_directory_component(&relative) {
-                    excluded_locations.insert(relative);
-                    continue;
-                }
-                stack.push(path);
-                continue;
-            }
-            if crate::tools::sensitive_path::relative_path_rule(relative_raw).is_some() {
-                continue;
-            }
-            if file_type.is_symlink() {
-                if entries.len() >= limits.max_files {
-                    bail!(
-                        "follow-up snapshot exceeded the file count limit of {} in the work folder",
-                        limits.max_files
-                    );
-                }
-                let target = std::fs::read_link(&path)
-                    .ok()
-                    .map(|target| target.to_string_lossy().replace('\\', "/"));
-                entries.insert(
-                    relative,
-                    SnapshotEntry {
-                        kind: "link".to_string(),
-                        sha256: None,
-                        link_target: target,
-                        bytes: None,
-                    },
-                );
-                continue;
-            }
-            if file_type.is_file() {
-                if entries.len() >= limits.max_files {
-                    bail!(
-                        "follow-up snapshot exceeded the file count limit of {} in the work folder",
-                        limits.max_files
-                    );
-                }
-                total_bytes = total_bytes
-                    .checked_add(metadata.len())
-                    .context("follow-up snapshot total size overflowed")?;
-                if total_bytes > limits.max_total_bytes {
-                    bail!(
-                        "follow-up snapshot exceeded the total size limit of {} bytes in the work folder",
-                        limits.max_total_bytes
-                    );
-                }
-                let sha256 = file_sha256(&path)?;
-                entries.insert(
-                    relative,
-                    SnapshotEntry {
-                        kind: "file".to_string(),
-                        sha256: Some(sha256),
-                        link_target: None,
-                        bytes: Some(metadata.len()),
-                    },
-                );
-                continue;
-            }
-            if entries.len() >= limits.max_files {
-                bail!(
-                    "follow-up snapshot exceeded the file count limit of {} in the work folder",
-                    limits.max_files
-                );
-            }
-            entries.insert(
-                relative,
-                SnapshotEntry {
-                    kind: "special".to_string(),
-                    sha256: None,
-                    link_target: None,
-                    bytes: None,
-                },
-            );
-        }
-    }
-    Ok(WorkspaceSnapshot {
-        entries,
-        excluded_locations: excluded_locations.into_iter().collect(),
-    })
-}
-
-fn ignored_by_host(relative: &str, ignored_paths: &[String]) -> bool {
-    if ignored_paths
-        .iter()
-        .any(|ignored| relative == ignored || relative.starts_with(&format!("{ignored}/")))
-    {
-        return true;
-    }
-    relative.split('/').any(|component| {
-        host_managed_component(component) || HOST_MANAGED_DIRECTORIES.contains(&component)
-    })
-}
-
-fn host_managed_component(component: &str) -> bool {
-    matches!(
-        component,
-        ".git"
-            | ".commandagent"
-            | ".anvil"
-            | ".commandagent-state"
-            | ".goal-verify-baseline"
-            | ".goal-verify-tools"
-    ) || component.starts_with(".commandagent-eval-")
-}
-
-fn generated_directory_component(relative: &str) -> bool {
-    relative.split('/').any(|component| {
-        (!WorkspacePolicy::NormalTask.allows_component(component)
-            && !host_managed_component(component))
-            || crate::planner::side_effect_paths::UNAMBIGUOUS_SIDE_EFFECT_PATHS.contains(&component)
-            || crate::planner::side_effect_paths::AMBIGUOUS_SIDE_EFFECT_PATHS.contains(&component)
-            || (component.starts_with('.') && component.ends_with("_cache"))
-    })
-}
-
-fn ignored_paths_for(
-    workspace: &Path,
-    state_root: &Path,
-    events_path: Option<&Path>,
-) -> Vec<String> {
-    let mut ignored = Vec::new();
-    let root = workspace
-        .canonicalize()
-        .unwrap_or_else(|_| workspace.to_path_buf());
-    if let Some(events) = events_path {
-        let events = events
-            .canonicalize()
-            .unwrap_or_else(|_| events.to_path_buf());
-        if let Ok(relative) = events.strip_prefix(&root)
-            && !relative.as_os_str().is_empty()
-        {
-            ignored.push(relative_path(relative));
-        }
-        if let Some(parent) = events.parent()
-            && let Ok(relative) = parent.strip_prefix(&root)
-            && !relative.as_os_str().is_empty()
-        {
-            ignored.push(relative_path(relative));
-        }
-    }
-    let state_root = state_root
-        .canonicalize()
-        .unwrap_or_else(|_| state_root.to_path_buf());
-    match state_root.strip_prefix(&root) {
-        Ok(relative) if !relative.as_os_str().is_empty() => {
-            ignored.push(relative_path(relative));
-        }
-        Ok(_) => {
-            for name in HOST_MANAGED_DIRECTORIES {
-                if workspace.join(name).is_dir() {
-                    ignored.push((*name).to_string());
-                }
-            }
-        }
-        Err(_) => {}
-    }
-    ignored.sort();
-    ignored.dedup();
-    ignored
-}
-
-fn relative_path(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn file_sha256(path: &Path) -> anyhow::Result<String> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("read follow-up workspace file {}", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; SNAPSHOT_HASH_BUFFER_BYTES];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", digest.finalize()))
-}
-
-fn write_immutable_json(path: &Path, value: &FollowUpBaseline) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create follow-up baseline directory {}", parent.display()))?;
-    }
-    let mut bytes = serde_json::to_vec_pretty(value)?;
-    bytes.push(b'\n');
-    if path.exists() {
-        let existing = std::fs::read(path)
-            .with_context(|| format!("read existing follow-up baseline {}", path.display()))?;
-        if existing != bytes {
-            bail!("follow-up baseline collision or stale baseline");
-        }
-        return Ok(());
-    }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("create follow-up baseline {}", path.display()))?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    Ok(())
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1064,209 +771,27 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+pub fn validate_baseline_for_continuation(
+    baseline: &FollowUpBaseline,
+    directive_hash: &str,
+    directive_round: u32,
+    target_run_id: &str,
+) -> anyhow::Result<()> {
+    if baseline.directive_hash != directive_hash
+        || baseline.directive_round != directive_round
+        || baseline.directive_target_run_id != target_run_id
+    {
+        bail!("follow-up baseline does not match the confirmed continuation");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn file_entry(contents: &str) -> SnapshotEntry {
-        SnapshotEntry {
-            kind: "file".to_string(),
-            sha256: Some(format!("{:x}", Sha256::digest(contents.as_bytes()))),
-            link_target: None,
-            bytes: Some(contents.len() as u64),
-        }
-    }
-
     #[test]
-    fn diff_reports_added_deleted_modified_moved_kind_and_link_target_changes() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::create_dir_all(root.join("docs")).unwrap();
-        std::fs::write(root.join("src/main.py"), "print('one')\n").unwrap();
-        std::fs::write(root.join("src/old.py"), "print('same')\n").unwrap();
-        std::fs::write(root.join("docs/guide.md"), "guide\n").unwrap();
-        std::fs::write(root.join("kind.txt"), "plain\n").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("src/main.py", root.join("link")).unwrap();
-        let limits = SnapshotLimits::default();
-        let baseline = FollowUpBaseline {
-            schema_version: BASELINE_SCHEMA_VERSION,
-            directive_hash: format!("sha256:{}", "a".repeat(64)),
-            directive_round: 1,
-            directive_target_run_id: "run-001".to_string(),
-            scope: FollowUpScope::any_file(),
-            ignored_paths: Vec::new(),
-            entries: snapshot_workspace(root, &[], limits).unwrap().entries,
-            excluded_locations: Vec::new(),
-        };
-
-        std::fs::write(root.join("src/main.py"), "print('two')\n").unwrap();
-        std::fs::write(root.join("src/new.py"), "new\n").unwrap();
-        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
-        std::fs::rename(root.join("src/old.py"), root.join("src/moved.py")).unwrap();
-        #[cfg(unix)]
-        {
-            std::fs::remove_file(root.join("kind.txt")).unwrap();
-            std::os::unix::fs::symlink("src/main.py", root.join("kind.txt")).unwrap();
-            std::fs::remove_file(root.join("link")).unwrap();
-            std::os::unix::fs::symlink("src/moved.py", root.join("link")).unwrap();
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(root.join("kind.txt"), "plain two\n").unwrap();
-        }
-
-        let comparison = verify_workspace(root, &baseline, limits).unwrap();
-        let changes = comparison
-            .diff
-            .changes
-            .iter()
-            .map(|change| {
-                (
-                    change.path.as_str(),
-                    change.change,
-                    change.previous_path.as_deref(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(changes.contains(&("src/main.py", FollowUpChangeKind::Modified, None)));
-        assert!(changes.contains(&("src/new.py", FollowUpChangeKind::Added, None)));
-        assert!(changes.contains(&("docs/guide.md", FollowUpChangeKind::Deleted, None)));
-        assert!(changes.contains(&(
-            "src/moved.py",
-            FollowUpChangeKind::Moved,
-            Some("src/old.py")
-        )));
-        #[cfg(unix)]
-        {
-            assert!(changes.contains(&("kind.txt", FollowUpChangeKind::KindChanged, None)));
-            assert!(changes.contains(&("link", FollowUpChangeKind::LinkTargetChanged, None)));
-        }
-        assert!(comparison.diff.out_of_target_files.is_empty());
-    }
-
-    #[test]
-    fn generated_output_is_excluded_by_path_shape_but_gitignored_files_are_not() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        std::fs::write(root.join(".gitignore"), "ignored-only.txt\n").unwrap();
-        std::fs::write(root.join("README.md"), "doc\n").unwrap();
-        let baseline = FollowUpBaseline {
-            schema_version: BASELINE_SCHEMA_VERSION,
-            directive_hash: format!("sha256:{}", "b".repeat(64)),
-            directive_round: 1,
-            directive_target_run_id: "run-001".to_string(),
-            scope: FollowUpScope::any_file(),
-            ignored_paths: Vec::new(),
-            entries: snapshot_workspace(root, &[], SnapshotLimits::default())
-                .unwrap()
-                .entries,
-            excluded_locations: Vec::new(),
-        };
-
-        std::fs::create_dir_all(root.join("src/__pycache__")).unwrap();
-        std::fs::write(root.join("src/__pycache__/main.pyc"), "cache").unwrap();
-        std::fs::create_dir_all(root.join(".pytest_cache")).unwrap();
-        std::fs::write(root.join(".pytest_cache/state"), "cache").unwrap();
-        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
-        std::fs::write(root.join("node_modules/pkg/index.js"), "dep").unwrap();
-        std::fs::create_dir_all(root.join("build")).unwrap();
-        std::fs::write(root.join("build/out.txt"), "build").unwrap();
-        std::fs::write(root.join("ignored-only.txt"), "created\n").unwrap();
-
-        let comparison = verify_workspace(root, &baseline, SnapshotLimits::default()).unwrap();
-        assert_eq!(
-            comparison.diff.changed_files,
-            vec!["ignored-only.txt".to_string()]
-        );
-        assert_eq!(comparison.diff.changes[0].change, FollowUpChangeKind::Added);
-        assert_eq!(
-            comparison.excluded_locations,
-            vec![
-                ".pytest_cache".to_string(),
-                "build".to_string(),
-                "node_modules".to_string(),
-                "src/__pycache__".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn only_these_files_marks_out_of_target_changes() {
-        let before = BTreeMap::from([
-            ("README.md".to_string(), file_entry("doc")),
-            ("src/greet/main.py".to_string(), file_entry("before")),
-        ]);
-        let after = BTreeMap::from([
-            ("README.md".to_string(), file_entry("doc\nmore")),
-            ("src/greet/main.py".to_string(), file_entry("after")),
-        ]);
-        let scope = FollowUpScope::only_these_files(["README.md".to_string()]).unwrap();
-        let diff = diff_snapshots(&before, &after, &scope);
-        assert_eq!(
-            diff.out_of_target_files,
-            vec!["src/greet/main.py".to_string()]
-        );
-        let message = out_of_target_message(&diff);
-        assert!(
-            message.contains("src/greet/main.py [out-of-target]"),
-            "{message}"
-        );
-        assert!(message.contains("README.md"), "{message}");
-    }
-
-    #[test]
-    fn snapshot_limits_stop_before_a_partial_snapshot_is_used() {
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        for index in 0..3 {
-            std::fs::write(root.join(format!("file-{index}.txt")), "content\n").unwrap();
-        }
-        let too_many = SnapshotLimits {
-            max_files: 2,
-            max_total_bytes: 1024,
-        };
-        let error = snapshot_workspace(root, &[], too_many).unwrap_err();
-        assert!(
-            error.to_string().contains("file count limit of 2"),
-            "{error}"
-        );
-        let too_large = SnapshotLimits {
-            max_files: 10,
-            max_total_bytes: 10,
-        };
-        let error = snapshot_workspace(root, &[], too_large).unwrap_err();
-        assert!(
-            error.to_string().contains("total size limit of 10 bytes"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn snapshot_does_not_follow_links_outside_the_work_folder() {
-        let outer = tempfile::tempdir().unwrap();
-        let outside = outer.path().join("outside.txt");
-        std::fs::write(&outside, "outside\n").unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let root = workspace.path();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside, root.join("outside-link")).unwrap();
-            std::os::unix::fs::symlink(outer.path(), root.join("outside-dir")).unwrap();
-        }
-        let snapshot = snapshot_workspace(root, &[], SnapshotLimits::default()).unwrap();
-        assert!(!snapshot.entries.contains_key("outside.txt"));
-        #[cfg(unix)]
-        {
-            assert_eq!(snapshot.entries.len(), 2);
-            assert_eq!(snapshot.entries["outside-link"].kind, "link");
-            assert_eq!(snapshot.entries["outside-dir"].kind, "link");
-        }
-    }
-
-    #[test]
-    fn host_verdict_projection_distinguishes_pending_passed_and_failed() {
+    fn host_verdict_projection_requires_verdict_and_end_records() {
         let marker = json!({
             "event": "human_directive_continuation_started",
             "directive_hash": "sha256:abc",
@@ -1282,6 +807,34 @@ mod tests {
             "final_acceptance_status": "full_success",
             "effective_profile": "python-cli",
         });
+        let end_ok = json!({
+            "event": "human_directive_continuation_stopped",
+            "directive_hash": "sha256:abc",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": true,
+        });
+        let verdict = json!({
+            "event": "follow_up_host_verdict",
+            "directive_hash": "sha256:abc",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": true,
+            "verdict": "passed",
+            "confirmed": true,
+            "inspection_incomplete": false,
+            "stop_reason": "completed",
+            "changed_files": ["README.md"],
+            "changed_file_count": 1,
+            "changes": [{"path": "README.md", "change": "modified"}],
+            "out_of_target_files": [],
+            "out_of_target_count": 0,
+            "excluded_locations": [],
+            "permission": "any_file",
+            "targets": [],
+            "check_results": [{"id": "verify:python3 check.py", "result": "passed"}],
+            "frozen_check_ids": ["C1"],
+        });
         let running = vec![marker.clone()];
         assert_eq!(
             project_follow_up(&running).unwrap().state,
@@ -1292,63 +845,215 @@ mod tests {
             project_follow_up(&pending).unwrap().state,
             FollowUpVerdictState::Pending
         );
-        let verdict = json!({
-            "event": "follow_up_host_verdict",
-            "directive_hash": "sha256:abc",
-            "directive_round": 1,
-            "directive_target_run_id": "run-001",
-            "ok": true,
-            "verdict": "passed",
-            "stop_reason": "completed",
-            "changed_files": ["README.md"],
-            "changes": [{"path": "README.md", "change": "modified"}],
-            "out_of_target_files": [],
-            "excluded_locations": [],
-            "permission": "any_file",
-            "targets": [],
-            "check_results": [{"id": "C1", "result": "passed"}],
-        });
-        let passed = vec![marker.clone(), child_full, verdict.clone()];
+        let missing_end = vec![marker.clone(), child_full.clone(), verdict.clone()];
+        assert_eq!(
+            project_follow_up(&missing_end).unwrap().state,
+            FollowUpVerdictState::Pending
+        );
+        let passed = vec![
+            marker.clone(),
+            child_full.clone(),
+            verdict.clone(),
+            end_ok.clone(),
+        ];
         let projection = project_follow_up(&passed).unwrap();
         assert_eq!(projection.state, FollowUpVerdictState::Passed);
         assert_eq!(projection.changed_files, vec!["README.md".to_string()]);
-        assert_eq!(projection.check_results[0].result, "passed");
+        assert_eq!(projection.changed_file_count, 1);
+        assert_eq!(projection.check_results[0].id, "verify:python3 check.py");
 
-        let missing_child = vec![marker.clone(), verdict.clone()];
+        let missing_child = vec![marker.clone(), verdict.clone(), end_ok.clone()];
         assert_eq!(
             project_follow_up(&missing_child).unwrap().state,
             FollowUpVerdictState::Failed
         );
-        let failed_verdict = json!({
-            "event": "follow_up_host_verdict",
+        let failed_end = json!({
+            "event": "human_directive_continuation_stopped",
             "directive_hash": "sha256:abc",
             "directive_round": 1,
             "directive_target_run_id": "run-001",
             "ok": false,
-            "verdict": "failed",
-            "stop_reason": "follow-up changed files outside the confirmed targets",
-            "changed_files": ["src/main.py"],
-            "changes": [],
-            "out_of_target_files": ["src/main.py"],
-            "excluded_locations": [],
-            "permission": "only_these_files",
-            "targets": ["README.md"],
-            "check_results": [],
         });
         let failed = vec![
-            marker,
-            json!({
-                "event": "tui_command_stop",
-                "ok": true,
-                "status": "completed",
-                "assurance_level": "full",
-                "final_acceptance_status": "full_success",
-            }),
-            failed_verdict,
+            marker.clone(),
+            child_full.clone(),
+            verdict.clone(),
+            failed_end,
         ];
         assert_eq!(
             project_follow_up(&failed).unwrap().state,
             FollowUpVerdictState::Failed
+        );
+        let missing_run_id = json!({
+            "event": "human_directive_continuation_started",
+            "directive_hash": "sha256:abc",
+            "directive_round": 1,
+            "host_verdict_required": true,
+        });
+        assert_eq!(
+            project_follow_up(&[missing_run_id, child_full])
+                .unwrap()
+                .state,
+            FollowUpVerdictState::Failed
+        );
+    }
+
+    #[test]
+    fn malformed_event_stream_is_not_success() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        std::fs::write(
+            &path,
+            "{\"event\":\"human_directive_continuation_started\",\"directive_hash\":\"sha256:abc\",\"directive_round\":1,\"directive_target_run_id\":\"run-001\",\"host_verdict_required\":true}\n{broken\n",
+        )
+        .unwrap();
+        let projection = project_follow_up_from_path(Some(&path)).unwrap();
+        assert_eq!(projection.state, FollowUpVerdictState::Failed);
+        assert!(projection.inspection_incomplete);
+        assert!(
+            projection
+                .stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("could not confirm")),
+            "{projection:?}"
+        );
+    }
+
+    #[test]
+    fn host_check_failure_is_recorded_per_item() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join(".commandagent")).unwrap();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        std::fs::write(root.join("verify_check.py"), "raise SystemExit(1)\n").unwrap();
+        let contract_path = ".commandagent/contract.json";
+        std::fs::write(
+            root.join(contract_path),
+            json!({
+                "required_paths": ["README.md"],
+                "verify_commands": ["python3 verify_check.py"],
+                "goal": "fixture"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let contract: CompletionContract =
+            serde_json::from_str(&std::fs::read_to_string(root.join(contract_path)).unwrap())
+                .unwrap();
+        let contract = contract.validate(root).unwrap();
+        let pinned = PinnedContractChecks {
+            contract: Some(contract),
+            contract_path: Some(contract_path.to_string()),
+            contract_sha256: Some(sha256_hex(
+                &std::fs::read(root.join(contract_path)).unwrap(),
+            )),
+            deliverables: vec!["README.md".to_string()],
+            check_file_hashes: BTreeMap::from([(
+                "verify_check.py".to_string(),
+                sha256_hex(&std::fs::read(root.join("verify_check.py")).unwrap()),
+            )]),
+            pin_error: None,
+        };
+        let baseline = capture_baseline(
+            root,
+            &root.join("state"),
+            &format!("sha256:{}", "d".repeat(64)),
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            None,
+        )
+        .unwrap();
+        let verdict = evaluate_host_verdict(
+            root,
+            &baseline,
+            &pinned,
+            true,
+            Some("ok".to_string()),
+            None,
+            None,
+            Ok(()),
+            &["C1".to_string()],
+            SnapshotLimits::default(),
+        );
+        assert!(!verdict.passed);
+        assert!(verdict.confirmed);
+        assert!(verdict.check_results.iter().any(|item| {
+            item.id == "verify:python3 verify_check.py" && item.result == "failed"
+        }));
+        assert!(
+            verdict
+                .stop_reason
+                .contains("pinned completion contract checks failed"),
+            "{}",
+            verdict.stop_reason
+        );
+    }
+
+    #[test]
+    fn pinned_check_file_change_is_not_success() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join(".commandagent")).unwrap();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        std::fs::write(root.join("verify_check.py"), "print('ok')\n").unwrap();
+        let contract_path = ".commandagent/contract.json";
+        std::fs::write(
+            root.join(contract_path),
+            json!({
+                "required_paths": ["README.md"],
+                "verify_commands": ["python3 verify_check.py"],
+                "goal": "fixture"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let contract: CompletionContract =
+            serde_json::from_str(&std::fs::read_to_string(root.join(contract_path)).unwrap())
+                .unwrap();
+        let contract = contract.validate(root).unwrap();
+        let pinned = PinnedContractChecks {
+            contract: Some(contract),
+            contract_path: Some(contract_path.to_string()),
+            contract_sha256: None,
+            deliverables: vec!["README.md".to_string()],
+            check_file_hashes: BTreeMap::from([(
+                "verify_check.py".to_string(),
+                "0000".to_string(),
+            )]),
+            pin_error: None,
+        };
+        let baseline = capture_baseline(
+            root,
+            &root.join("state"),
+            &format!("sha256:{}", "e".repeat(64)),
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            None,
+        )
+        .unwrap();
+        let verdict = evaluate_host_verdict(
+            root,
+            &baseline,
+            &pinned,
+            true,
+            Some("ok".to_string()),
+            None,
+            None,
+            Ok(()),
+            &[],
+            SnapshotLimits::default(),
+        );
+        assert!(!verdict.passed);
+        assert!(!verdict.confirmed);
+        assert!(
+            verdict
+                .stop_reason
+                .contains("check file changed since it was pinned"),
+            "{}",
+            verdict.stop_reason
         );
     }
 }

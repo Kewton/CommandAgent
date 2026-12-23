@@ -651,8 +651,9 @@ impl BoundaryShell {
         match directive.artifact().issued_gate.as_str() {
             "gate_4" => directive::prepare_continuation(workspace, events_path, directive),
             "gate_3" => {
-                let freeze = directive_regression::freeze_from_full(
+                let freeze = directive_regression::freeze_from_full_with_workspace(
                     &self.regression_freeze_root,
+                    workspace,
                     events_path,
                     &directive.artifact().target_run_id,
                     &identity.profile,
@@ -717,6 +718,26 @@ impl BoundaryShell {
             bail!("directive identity changed; render the Gate 4 directive again");
         }
         revalidate(directive)?;
+        if directive.artifact().issued_gate == "gate_3"
+            && let Some(workspace) = self.workspace_root.as_deref()
+        {
+            let events_path = self.audit_events_path.as_deref().context(
+                "post-full directive requires an event stream for the follow-up baseline",
+            )?;
+            let state_root = self
+                .directive_root
+                .parent()
+                .context("follow-up state root is unavailable")?;
+            directive::follow_up_scope::capture_baseline(
+                workspace,
+                state_root,
+                directive.hash(),
+                directive.artifact().round,
+                &directive.artifact().target_run_id,
+                directive::follow_up_scope::FollowUpScope::any_file(),
+                Some(events_path),
+            )?;
+        }
         let card_hash = card_hash.clone();
         let confirmed = directive::confirm(&self.directive_confirmation_root, directive)?;
         crate::eval_events::emit(
@@ -816,10 +837,14 @@ impl BoundaryShell {
         });
         if follow_up.is_some() {
             started_event["host_verdict_required"] = json!(true);
+            started_event["follow_up_verdict_format"] = json!(2);
         }
-        crate::eval_events::emit(self.audit_events_path.as_deref(), started_event);
+        if let Some(events_path) = self.audit_events_path.as_deref() {
+            crate::eval_events::append_event_failsafe(Some(events_path), started_event)?;
+        }
         let child_result: anyhow::Result<String> = run();
-        let result = match (&follow_up, continuation.regression_freeze.as_ref()) {
+        let mut host_record: Option<(String, String)> = None;
+        let mut result = match (&follow_up, continuation.regression_freeze.as_ref()) {
             (Some((baseline, workspace)), Some(freeze)) => {
                 let events_path = self
                     .audit_events_path
@@ -841,6 +866,7 @@ impl BoundaryShell {
                 let verdict = directive::follow_up_scope::evaluate_host_verdict(
                     workspace,
                     baseline,
+                    &freeze.artifact().pinned,
                     child_ok,
                     child_output,
                     child_error.as_deref(),
@@ -849,7 +875,7 @@ impl BoundaryShell {
                     &freeze.artifact().check_ids,
                     directive::follow_up_scope::SnapshotLimits::default(),
                 );
-                directive::follow_up_scope::emit_host_verdict(
+                let verdict_write = directive::follow_up_scope::emit_host_verdict(
                     events_path,
                     &continuation.directive_hash,
                     continuation.directive_round,
@@ -857,7 +883,23 @@ impl BoundaryShell {
                     &baseline.scope,
                     &verdict,
                 );
-                if verdict.passed {
+                let verdict_write_error = verdict_write.err().map(|error| error.to_string());
+                let record_verdict = if verdict_write_error.is_none() && verdict.passed {
+                    "passed".to_string()
+                } else {
+                    "failed".to_string()
+                };
+                let record_stop_reason = if let Some(error) = &verdict_write_error {
+                    format!("could not confirm: failed to write the host verdict: {error}")
+                } else {
+                    verdict.stop_reason.clone()
+                };
+                host_record = Some((record_verdict, record_stop_reason));
+                if let Some(error) = verdict_write_error {
+                    Err(anyhow::anyhow!(format!(
+                        "could not confirm: failed to write the host verdict: {error}"
+                    )))
+                } else if verdict.passed {
                     Ok(verdict.output.unwrap_or_default())
                 } else {
                     Err(anyhow::anyhow!(verdict.error_message))
@@ -865,30 +907,81 @@ impl BoundaryShell {
             }
             _ => child_result,
         };
-        directive::persist_run_metadata(
+        if let Some((mut record_verdict, mut record_stop_reason)) = host_record {
+            if let Err(error) = directive::persist_run_metadata(
+                &self.directive_run_metadata_root,
+                continuation,
+                result.is_ok(),
+            ) {
+                if result.is_ok() {
+                    record_verdict = "failed".to_string();
+                    record_stop_reason = error.to_string();
+                }
+                result = Err(error);
+            }
+            if let Some(events_path) = self.audit_events_path.as_deref() {
+                if let Err(error) = directive_session::record_host_verdict_result(
+                    &self.directive_session_root,
+                    &continuation.target_run_id,
+                    continuation.directive_round,
+                    &record_verdict,
+                    &record_stop_reason,
+                    events_path,
+                    self.workspace_root.as_deref(),
+                ) {
+                    record_stop_reason = error.to_string();
+                    result = Err(error);
+                }
+            }
+            if let Some(events_path) = self.audit_events_path.as_deref() {
+                let end_event = json!({
+                    "event": "human_directive_continuation_stopped",
+                    "directive_hash": continuation.directive_hash,
+                    "directive_round": continuation.directive_round,
+                    "directive_target_run_id": continuation.target_run_id,
+                    "stop_reason": record_stop_reason,
+                    "ok": result.is_ok(),
+                });
+                if let Err(error) =
+                    crate::eval_events::append_event_failsafe(Some(events_path), end_event)
+                {
+                    result = Err(error);
+                }
+            }
+            return result;
+        }
+        if let Err(error) = directive::persist_run_metadata(
             &self.directive_run_metadata_root,
             continuation,
             result.is_ok(),
-        )?;
-        if let Some(events_path) = self.audit_events_path.as_deref() {
-            directive_session::record_latest_result(
+        ) {
+            result = Err(error);
+        }
+        if let Some(events_path) = self.audit_events_path.as_deref()
+            && let Err(error) = directive_session::record_latest_result(
                 &self.directive_session_root,
                 &continuation.target_run_id,
                 continuation.directive_round,
                 events_path,
                 self.workspace_root.as_deref(),
-            )?;
+            )
+        {
+            result = Err(error);
         }
-        crate::eval_events::emit(
-            self.audit_events_path.as_deref(),
-            json!({
+        if let Some(events_path) = self.audit_events_path.as_deref() {
+            let end_event = json!({
                 "event": "human_directive_continuation_stopped",
                 "directive_hash": continuation.directive_hash,
                 "directive_round": continuation.directive_round,
                 "directive_target_run_id": continuation.target_run_id,
                 "ok": result.is_ok(),
-            }),
-        );
+            });
+            if let Err(error) =
+                crate::eval_events::append_event_failsafe(Some(events_path), end_event)
+            {
+                result = Err(error);
+            }
+        }
         result
     }
 
@@ -1331,9 +1424,37 @@ mod tests {
     }
 
     fn write_full_stop_event(events: &Path) {
+        let workspace = events.parent().unwrap();
+        std::fs::create_dir_all(workspace.join(".commandagent")).unwrap();
+        std::fs::write(workspace.join("verify_check.py"), "print('ok')\n").unwrap();
+        std::fs::write(
+            workspace.join(".commandagent/follow-up-fixture-contract.json"),
+            json!({
+                "required_paths": ["events.jsonl"],
+                "verify_commands": ["python3 verify_check.py"],
+                "goal": "fixture"
+            })
+            .to_string(),
+        )
+        .unwrap();
         std::fs::write(
             events,
-            "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\",\"final_acceptance_status\":\"full_success\",\"effective_profile\":\"ingest\",\"profile\":\"ingest\"}\n",
+            json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "ingest",
+                "profile": "ingest",
+                "completion_contract_path": ".commandagent/follow-up-fixture-contract.json",
+                "completion_contract_verification_enabled": true,
+                "external_contract_checked": true,
+                "external_contract_ok": true,
+                "completion_contract_generated": true,
+            })
+            .to_string()
+                + "\n",
         )
         .unwrap();
     }
@@ -1508,6 +1629,7 @@ mod tests {
 
     #[test]
     fn gate_three_fake_result_before_executed_round_is_excluded_from_history() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         let (mut shell, _identity) = gate_three_shell(dir.path(), &events);
@@ -1580,6 +1702,7 @@ mod tests {
 
     #[test]
     fn gate_three_fake_result_after_executed_round_is_excluded_from_history() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         let (mut shell, identity) = gate_three_shell(dir.path(), &events);
@@ -1751,6 +1874,7 @@ mod tests {
 
     #[test]
     fn gate_three_regression_failure_records_run_and_stops_before_returning_error() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
         let dir = tempfile::tempdir().unwrap();
         let events = dir.path().join("events.jsonl");
         write_recovery_plan(dir.path());
@@ -1837,5 +1961,82 @@ mod tests {
             derived.contains("stop_reason: regression fixture failed"),
             "{derived}"
         );
+    }
+
+    #[test]
+    fn follow_up_host_records_are_written_after_the_provider_turn_finishes() {
+        let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+        let dir = tempfile::tempdir().unwrap();
+        let events = dir.path().join("events.jsonl");
+        let (mut shell, identity) = gate_three_shell(dir.path(), &events);
+        let directive = shell
+            .begin_directive("README.md を更新", "run-001", 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(directive.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(dir.path(), &events, &identity, &directive)
+            .unwrap();
+        let closure_events = events.clone();
+        shell
+            .dispatch_directive(&continuation, || {
+                let mut turn = crate::eval_events::provider_turn::ExecutionTelemetry::new(Some(
+                    closure_events.as_path(),
+                ));
+                crate::eval_events::emit(
+                    Some(&closure_events),
+                    json!({
+                        "event": "provider_turn_duration",
+                        "caller_scope": "executor",
+                        "tools": 0,
+                        "tool_calls_in_response": 0,
+                        "write_or_edit_succeeded": false,
+                        "eval_count": 12,
+                        "duration_ms": 10,
+                    }),
+                );
+                turn.finish().unwrap();
+                drop(turn);
+                crate::eval_events::emit(
+                    Some(&closure_events),
+                    json!({
+                        "event": "tui_command_stop",
+                        "ok": true,
+                        "status": "completed",
+                        "assurance_level": "full",
+                        "final_acceptance_status": "full_success",
+                        "effective_profile": "ingest",
+                        "profile": "ingest",
+                    }),
+                );
+                Ok("modified".to_string())
+            })
+            .unwrap();
+        let text = std::fs::read_to_string(&events).unwrap();
+        let names = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|event| event["event"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        let turn = names
+            .iter()
+            .position(|name| name == "provider_turn_duration")
+            .expect("provider turn record");
+        let started = names
+            .iter()
+            .position(|name| name == "human_directive_continuation_started")
+            .expect("start record");
+        let verdict = names
+            .iter()
+            .position(|name| name == "follow_up_host_verdict")
+            .expect("verdict record");
+        let stopped = names
+            .iter()
+            .position(|name| name == "human_directive_continuation_stopped")
+            .expect("end record");
+        assert!(started < turn, "{names:?}");
+        assert!(turn < verdict, "{names:?}");
+        assert!(verdict < stopped, "{names:?}");
+        assert!(text.contains("\"confirmed\":true"), "{text}");
     }
 }

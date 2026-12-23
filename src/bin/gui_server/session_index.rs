@@ -611,12 +611,24 @@ mod tests {
             "verdict": if ok { "passed" } else { "failed" },
             "stop_reason": if ok { "completed" } else { "src/main.py [out-of-target]" },
             "changed_files": ["src/main.py"],
+            "changed_file_count": 1,
             "changes": [{"path": "src/main.py", "change": "modified"}],
             "out_of_target_files": if ok { serde_json::json!([]) } else { serde_json::json!(["src/main.py"]) },
+            "out_of_target_count": if ok { 0 } else { 1 },
             "excluded_locations": [],
             "permission": "only_these_files",
             "targets": ["README.md"],
             "check_results": [],
+        })
+    }
+
+    fn end(ok: bool) -> Value {
+        serde_json::json!({
+            "event": "human_directive_continuation_stopped",
+            "directive_hash": "sha256:aaa",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": ok,
         })
     }
 
@@ -628,12 +640,24 @@ mod tests {
         assert_eq!(segments[1].status, "verdict_pending");
         assert_eq!(segments[1].gate, Some("gate_2"));
 
-        let passed = vec![initial_stop(), marker(), child_stop(), verdict(true)];
+        let passed = vec![
+            initial_stop(),
+            marker(),
+            child_stop(),
+            verdict(true),
+            end(true),
+        ];
         let segments = session_segments(&passed, false);
         assert_eq!(segments[1].status, "completed");
         assert_eq!(segments[1].gate, Some("gate_3"));
 
-        let failed = vec![initial_stop(), marker(), child_stop(), verdict(false)];
+        let failed = vec![
+            initial_stop(),
+            marker(),
+            child_stop(),
+            verdict(false),
+            end(false),
+        ];
         let segments = session_segments(&failed, false);
         assert_eq!(segments[1].status, "failed");
         assert_eq!(segments[1].gate, Some("gate_4"));
@@ -661,7 +685,13 @@ mod tests {
         assert_eq!(projection.gate, Some("gate_2"));
         assert!(projection.follow_up.is_some());
 
-        write(&[initial_stop(), marker(), child_stop(), verdict(false)]);
+        write(&[
+            initial_stop(),
+            marker(),
+            child_stop(),
+            verdict(false),
+            end(false),
+        ]);
         let projection = session_projection(&path, temp.path(), false).await;
         assert_eq!(projection.status, "failed");
         assert_eq!(projection.gate, Some("gate_4"));
@@ -671,6 +701,17 @@ mod tests {
         );
 
         write(&[initial_stop(), marker(), child_stop(), verdict(true)]);
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_eq!(projection.status, "verdict_pending");
+        assert_eq!(projection.gate, Some("gate_2"));
+
+        write(&[
+            initial_stop(),
+            marker(),
+            child_stop(),
+            verdict(true),
+            end(true),
+        ]);
         let projection = session_projection(&path, temp.path(), false).await;
         assert_eq!(projection.status, "completed");
         assert_eq!(projection.gate, Some("gate_3"));

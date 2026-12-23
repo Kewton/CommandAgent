@@ -117,17 +117,25 @@ pub fn record_latest_result(
     events_path: &Path,
     workspace_root: Option<&Path>,
 ) -> anyhow::Result<PersistedDirectiveSession> {
-    let persisted = load_for_target(sessions_root, target_run_id)?;
-    let mut session = persisted.session;
     let events = read_result_events(events_path)?;
-    let scrub =
-        |value: &str| crate::eval_events::final_sink(value, Some(events_path), workspace_root);
-    let follow_up =
-        super::directive::follow_up_scope::project_follow_up(&events).filter(|projection| {
-            projection.directive_round == round
-                && (projection.directive_target_run_id.is_empty()
-                    || projection.directive_target_run_id == target_run_id)
-        });
+    let projection = super::directive::follow_up_scope::project_follow_up(&events);
+    let follow_up = match projection {
+        Some(projection)
+            if projection.directive_round == round
+                && projection.directive_target_run_id == target_run_id =>
+        {
+            Some(projection)
+        }
+        Some(projection) if projection.inspection_incomplete => {
+            bail!(
+                "{}",
+                projection.stop_reason.unwrap_or_else(|| {
+                    "could not confirm: follow-up records are incomplete".to_string()
+                })
+            );
+        }
+        _ => None,
+    };
     let (verdict, stop_reason) = match follow_up.as_ref() {
         Some(projection) => (
             projection.state.as_str().to_string(),
@@ -154,9 +162,61 @@ pub fn record_latest_result(
             )
         }
     };
+    record_result_values(
+        sessions_root,
+        target_run_id,
+        round,
+        &verdict,
+        &stop_reason,
+        events_path,
+        workspace_root,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "round result fields are explicit at the sink"
+)]
+pub fn record_host_verdict_result(
+    sessions_root: &Path,
+    target_run_id: &str,
+    round: u32,
+    verdict: &str,
+    stop_reason: &str,
+    events_path: &Path,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<PersistedDirectiveSession> {
+    record_result_values(
+        sessions_root,
+        target_run_id,
+        round,
+        verdict,
+        stop_reason,
+        events_path,
+        workspace_root,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "round result fields are explicit at the sink"
+)]
+fn record_result_values(
+    sessions_root: &Path,
+    target_run_id: &str,
+    round: u32,
+    verdict: &str,
+    stop_reason: &str,
+    events_path: &Path,
+    workspace_root: Option<&Path>,
+) -> anyhow::Result<PersistedDirectiveSession> {
+    let persisted = load_for_target(sessions_root, target_run_id)?;
+    let mut session = persisted.session;
+    let scrub =
+        |value: &str| crate::eval_events::final_sink(value, Some(events_path), workspace_root);
     let result = DirectiveRoundResult {
-        verdict: scrub(&verdict),
-        stop_reason: scrub(&stop_reason),
+        verdict: scrub(verdict),
+        stop_reason: scrub(stop_reason),
         evidence_source: scrub(&events_path.display().to_string()),
     };
     let target = session

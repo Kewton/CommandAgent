@@ -64,7 +64,8 @@ pub async fn propose(
             "directive must not contain a configured secret",
         ));
     }
-    let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path));
+    let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path))
+        .with_workspace_root(paths.execution_workspace().to_path_buf());
     shell.restore_latest_terminal().map_err(bad_request)?;
     let round = shell.next_directive_round(&id).map_err(internal)?;
     let directive = shell
@@ -91,7 +92,8 @@ pub async fn confirm(
         .ok_or_else(|| not_found("session run was not found"))?;
     let events_path = paths.events_path();
     require_current_terminal(&events_path).await?;
-    let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path.clone()));
+    let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path.clone()))
+        .with_workspace_root(paths.execution_workspace().to_path_buf());
     let identity = shell
         .restore_latest_terminal()
         .map_err(bad_request)?

@@ -84,11 +84,15 @@ pub(super) struct FollowUpSummary {
     permission: String,
     targets: Vec<String>,
     changed_files: Vec<String>,
+    changed_file_count: usize,
     changes: Vec<FollowUpChangeSummary>,
     out_of_target_files: Vec<String>,
+    out_of_target_count: usize,
     excluded_locations: Vec<String>,
     check_results: Vec<CheckResultSummary>,
     stop_reason: Option<String>,
+    confirmed: bool,
+    inspection_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +128,7 @@ impl FollowUpSummary {
                 .iter()
                 .map(|value| redact(value))
                 .collect(),
+            changed_file_count: projection.changed_file_count,
             changes: projection
                 .changes
                 .iter()
@@ -138,6 +143,7 @@ impl FollowUpSummary {
                 .iter()
                 .map(|value| redact(value))
                 .collect(),
+            out_of_target_count: projection.out_of_target_count,
             excluded_locations: projection
                 .excluded_locations
                 .iter()
@@ -147,11 +153,13 @@ impl FollowUpSummary {
                 .check_results
                 .iter()
                 .map(|check| CheckResultSummary {
-                    id: check.id.clone(),
+                    id: redact(&check.id),
                     result: check.result.clone(),
                 })
                 .collect(),
             stop_reason: projection.stop_reason.as_deref().map(redact),
+            confirmed: projection.confirmed,
+            inspection_incomplete: projection.inspection_incomplete,
         }
     }
 }
@@ -1956,12 +1964,24 @@ mod tests {
             "verdict": if ok { "passed" } else { "failed" },
             "stop_reason": if ok { "completed" } else { "src/greet/main.py [out-of-target]" },
             "changed_files": ["src/greet/main.py"],
+            "changed_file_count": 1,
             "changes": [{"path": "src/greet/main.py", "change": "modified"}],
             "out_of_target_files": ["src/greet/main.py"],
+            "out_of_target_count": 1,
             "excluded_locations": [],
             "permission": "only_these_files",
             "targets": ["README.md"],
             "check_results": [{"id": "C1", "result": if ok { "passed" } else { "failed" }}],
+        })
+    }
+
+    fn follow_up_end(ok: bool) -> Value {
+        serde_json::json!({
+            "event": "human_directive_continuation_stopped",
+            "directive_hash": "sha256:aaa",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": ok,
         })
     }
 
@@ -1984,13 +2004,25 @@ mod tests {
             follow_up_marker(),
             follow_up_child_stop(),
             follow_up_verdict(true),
+            follow_up_end(true),
         ];
         assert_eq!(current_terminal_state(&passed), CurrentTerminalState::Ready);
+        let missing_end = vec![
+            initial.clone(),
+            follow_up_marker(),
+            follow_up_child_stop(),
+            follow_up_verdict(true),
+        ];
+        assert_eq!(
+            current_terminal_state(&missing_end),
+            CurrentTerminalState::VerdictPending
+        );
         let failed = vec![
             initial.clone(),
             follow_up_marker(),
             follow_up_child_stop(),
             follow_up_verdict(false),
+            follow_up_end(false),
         ];
         assert_eq!(current_terminal_state(&failed), CurrentTerminalState::Ready);
         let mut proposed = passed;
@@ -2031,6 +2063,7 @@ mod tests {
 
         let mut resolved = lines.to_vec();
         resolved.push(follow_up_verdict(true));
+        resolved.push(follow_up_end(true));
         std::fs::write(
             &path,
             resolved

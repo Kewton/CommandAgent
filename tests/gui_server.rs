@@ -4366,18 +4366,31 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
     std::fs::create_dir_all(workspace.join("cli")).unwrap();
     std::fs::write(workspace.join("cli/main.py"), "print('fixture')\n").unwrap();
     let cli = temp.path().join("fake-commandagent");
-    let fixture = include_str!("fixtures/gui_cli_events.jsonl");
+    let fixture = include_str!("fixtures/gui_cli_events.jsonl").replace('\'', "'\\''");
     let script = format!(
-        "#!/bin/sh\nenv | sort > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-env.txt\"\npwd -P > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-cwd.txt\"\nprintf '%s\\n' \"$@\" > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-args.txt\"\ncase \" $* \" in\n  *\" --run-ultra-plan \"*) sleep 1; printf '%s' '{}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n  *\" --ultra-plan-run \"*) sleep 1; printf '%s' '{}' > \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n  *) printf '%s' '{}' > \"$COMMANDAGENT_EVAL_EVENTS\" ;;\nesac\n",
-        fixture.replace('\'', "'\\''"),
-        fixture.replace('\'', "'\\''"),
-        fixture.replace('\'', "'\\''")
+        "#!/bin/sh\n\
+env | sort > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-env.txt\"\n\
+pwd -P > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-cwd.txt\"\n\
+printf '%s\\n' \"$@\" > \"${{COMMANDAGENT_EVAL_EVENTS%/*}}/delegated-args.txt\"\n\
+setup() {{\n\
+  mkdir -p .commandagent\n\
+  printf '%s\\n' '{{\"required_paths\":[],\"verify_commands\":[\"python3 verify_cli.py\"],\"goal\":\"fixture\"}}' > .commandagent/test-contract.json\n\
+  printf '%s\\n' 'print(\"ok\")' > verify_cli.py\n\
+  printf '%s\\n' '{{\"event\":\"plan_final_contract\",\"completion_contract_path\":\".commandagent/test-contract.json\",\"required_final_artifacts\":[],\"completion_contract_generated\":true}}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n\
+}}\n\
+case \" $* \" in\n\
+  *\" --run-ultra-plan \"*) sleep 1; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+  *\" --ultra-plan-run \"*) sleep 1; setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+  *) setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+esac\n"
     );
     exec_fixture::stage(&cli, Some(&script), "755");
 
     let direct_events = temp.path().join("direct-events.jsonl");
     let mut direct_command = Command::new(&cli);
-    direct_command.env("COMMANDAGENT_EVAL_EVENTS", &direct_events);
+    direct_command
+        .current_dir(temp.path())
+        .env("COMMANDAGENT_EVAL_EVENTS", &direct_events);
     assert!(direct_command.status().unwrap().success());
     let direct_bytes = std::fs::read(&direct_events).unwrap();
     let mut server = Server::start_with_delegate_env(

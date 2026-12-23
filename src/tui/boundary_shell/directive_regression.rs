@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -5,13 +6,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::directive::{
-    DEFAULT_MAX_RENDERED_BYTES, DirectiveContinuation, PersistedDirective,
-    follow_up_scope::{FollowUpScope, capture_baseline, state_root_from_directive_path},
-    render,
+use super::directive::follow_up_scope::{
+    FollowUpScope, PinnedContractChecks, capture_baseline, read_follow_up_events,
+    state_root_from_directive_path,
 };
+use super::directive::{
+    DEFAULT_MAX_RENDERED_BYTES, DirectiveContinuation, PersistedDirective, render,
+};
+use crate::minimal_loop::completion::CompletionContract;
 
 const REGRESSION_FREEZE_SCHEMA_VERSION: u8 = 1;
 
@@ -25,6 +30,8 @@ pub struct RegressionFreezeArtifact {
     pub frozen_at_epoch: u64,
     pub source_event: String,
     pub check_ids: Vec<String>,
+    #[serde(default)]
+    pub pinned: PinnedContractChecks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +71,50 @@ pub fn freeze_from_full(
     intent: &str,
     check_ids: &[String],
 ) -> anyhow::Result<PersistedRegressionFreeze> {
+    freeze_from_full_inner(
+        root,
+        None,
+        events_path,
+        target_run_id,
+        profile,
+        intent,
+        check_ids,
+    )
+}
+
+pub fn freeze_from_full_with_workspace(
+    root: &Path,
+    workspace: &Path,
+    events_path: &Path,
+    target_run_id: &str,
+    profile: &str,
+    intent: &str,
+    check_ids: &[String],
+) -> anyhow::Result<PersistedRegressionFreeze> {
+    freeze_from_full_inner(
+        root,
+        Some(workspace),
+        events_path,
+        target_run_id,
+        profile,
+        intent,
+        check_ids,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "freeze identity and the workspace pin source are explicit at the sink"
+)]
+fn freeze_from_full_inner(
+    root: &Path,
+    workspace: Option<&Path>,
+    events_path: &Path,
+    target_run_id: &str,
+    profile: &str,
+    intent: &str,
+    check_ids: &[String],
+) -> anyhow::Result<PersistedRegressionFreeze> {
     let event = latest_stop_event(events_path)?;
     if !is_full(&event) {
         bail!("post-full directive requires an immediately preceding full terminal");
@@ -84,6 +135,13 @@ pub fn freeze_from_full(
     if unique.len() != check_ids.len() || unique.iter().any(|check| check.trim().is_empty()) {
         bail!("regression freeze check IDs must be non-empty and unique");
     }
+    let pinned = match pin_verified_contract(workspace, events_path) {
+        Ok(pinned) => pinned,
+        Err(reason) => PinnedContractChecks {
+            pin_error: Some(reason),
+            ..PinnedContractChecks::default()
+        },
+    };
     let artifact = RegressionFreezeArtifact {
         schema_version: REGRESSION_FREEZE_SCHEMA_VERSION,
         target_run_id: target_run_id.to_string(),
@@ -95,6 +153,7 @@ pub fn freeze_from_full(
             .as_secs(),
         source_event: events_path.display().to_string(),
         check_ids: check_ids.to_vec(),
+        pinned,
     };
     validate_artifact(&artifact)?;
     let mut bytes = serde_json::to_vec_pretty(&artifact)?;
@@ -123,6 +182,146 @@ pub fn freeze_from_full(
     };
     persisted.validate()?;
     Ok(persisted)
+}
+
+fn pin_verified_contract(
+    workspace: Option<&Path>,
+    events_path: &Path,
+) -> Result<PinnedContractChecks, String> {
+    let workspace = workspace.ok_or_else(|| {
+        "the follow-up workspace was unavailable when the checks were pinned".to_string()
+    })?;
+    let events = read_follow_up_events(events_path).map_err(|error| error.to_string())?;
+    let stop_index = events
+        .iter()
+        .rposition(|event| string(event, "event") == Some("tui_command_stop"))
+        .ok_or_else(|| "the last successful interval has no stop record".to_string())?;
+    let stop = &events[stop_index];
+    let interval_start = events[..stop_index]
+        .iter()
+        .rposition(|event| {
+            matches!(
+                string(event, "event"),
+                Some("human_directive_continuation_started" | "run_start" | "tui_command_start")
+            )
+        })
+        .unwrap_or(0);
+    let interval = &events[interval_start..=stop_index];
+    let plan_final = interval
+        .iter()
+        .rev()
+        .find(|event| string(event, "event") == Some("plan_final_contract"));
+    let bound = interval
+        .iter()
+        .rev()
+        .find(|event| string(event, "event") == Some("completion_contract_bound"));
+    let contract_raw = non_empty(string(stop, "completion_contract_path"))
+        .or_else(|| {
+            plan_final.and_then(|event| non_empty(string(event, "completion_contract_path")))
+        })
+        .or_else(|| bound.and_then(|event| non_empty(string(event, "completion_contract_path"))))
+        .ok_or_else(|| {
+            "the last successful interval did not record a completion contract path".to_string()
+        })?;
+    let root = workspace
+        .canonicalize()
+        .map_err(|error| format!("the work folder is unavailable: {error}"))?;
+    let raw_path = Path::new(contract_raw);
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        root.join(raw_path)
+    };
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|error| format!("cannot read completion contract {contract_raw}: {error}"))?;
+    if !canonical.starts_with(&root) {
+        return Err(format!(
+            "completion contract escapes the work folder: {contract_raw}"
+        ));
+    }
+    let bytes = std::fs::read(&canonical)
+        .map_err(|error| format!("cannot read completion contract {contract_raw}: {error}"))?;
+    let contract_hash = sha256_hex(&bytes);
+    let parsed: CompletionContract = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("invalid completion contract {contract_raw}: {error}"))?;
+    let mut contract = parsed
+        .validate(&root)
+        .map_err(|error| format!("invalid completion contract {contract_raw}: {error}"))?;
+    let mut deliverables = BTreeSet::new();
+    let event_deliverables = plan_final
+        .map(|event| string_array(event, "required_final_artifacts"))
+        .unwrap_or_default()
+        .into_iter()
+        .chain(
+            bound
+                .map(|event| string_array(event, "required_paths"))
+                .unwrap_or_default(),
+        )
+        .chain(contract.required_paths.iter().cloned());
+    for path in event_deliverables {
+        crate::tools::path_guard::validate_workspace_relative(&path)
+            .map_err(|error| format!("invalid deliverable path {path}: {error}"))?;
+        deliverables.insert(path);
+    }
+    for path in &deliverables {
+        if !contract.required_paths.contains(path) {
+            contract.required_paths.push(path.clone());
+        }
+    }
+    contract.required_paths.sort();
+    contract.required_paths.dedup();
+    let relative_contract = canonical
+        .strip_prefix(&root)
+        .map_err(|_| format!("completion contract escapes the work folder: {contract_raw}"))?;
+    let relative_contract = relative_contract.to_string_lossy().replace('\\', "/");
+    let mut check_file_hashes = BTreeMap::new();
+    check_file_hashes.insert(relative_contract.clone(), contract_hash.clone());
+    let scripts = crate::planner::recovery_contract_authority::verifier_obligations::scripts(
+        &contract.verify_commands,
+    );
+    for script in scripts {
+        crate::tools::path_guard::validate_workspace_relative(&script)
+            .map_err(|error| format!("invalid check file path {script}: {error}"))?;
+        let script_path = root.join(&script);
+        let bytes = std::fs::read(&script_path)
+            .map_err(|error| format!("cannot pin check file {script}: {error}"))?;
+        check_file_hashes.insert(script, sha256_hex(&bytes));
+    }
+    Ok(PinnedContractChecks {
+        contract: Some(contract),
+        contract_path: Some(relative_contract),
+        contract_sha256: Some(contract_hash),
+        deliverables: deliverables.into_iter().collect(),
+        check_file_hashes,
+        pin_error: None,
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn non_empty<'a>(value: Option<&'a str>) -> Option<&'a str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn string_array(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn prepare_modification_continuation(
@@ -171,7 +370,7 @@ Frozen checks: {}",
     let confirmation_prompt = format!(
         "Re-run the frozen contract checks in the existing workspace and repair only regressions. Preserve every frozen contract check.\n\
 {scope_guidance}\n\
-If the first phase changed files outside the confirmed targets (see Created or changed paths in the prior ultra context), put those files back to their pre-follow-up content before re-running the checks. The host does not restore files for you.\n\
+If the first phase changed files outside the confirmed targets (see Created or changed paths in the prior ultra context), put those files back to their pre-follow-up content before re-running the checks. The list may be truncated. If you changed other out-of-target files, restore them too. The host does not restore files for you.\n\
 Regression freeze: {}\n\
 Frozen checks: {}",
         freeze.hash,

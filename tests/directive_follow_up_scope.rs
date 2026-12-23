@@ -2,14 +2,16 @@ use std::path::Path;
 
 use commandagent::planner::adjudication::contract::IntentId;
 use commandagent::planner::profile::ProfileId;
+use commandagent::planner::ultra_plan::parse_ultra_plan;
 use commandagent::tui::boundary_shell::ambiguity::{
     ClassifierProvenance, ProposalStatus, RouteProposal,
 };
 use commandagent::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
 use commandagent::tui::boundary_shell::directive::follow_up_scope::{
-    FollowUpPermission, FollowUpScope, FollowUpVerdictState, capture_baseline,
-    evaluate_host_verdict, verify_workspace,
+    FollowUpPermission, FollowUpScope, PinnedContractChecks, SnapshotLimits, capture_baseline,
+    emit_host_verdict, evaluate_host_verdict, verify_workspace,
 };
+use commandagent::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace;
 use commandagent::tui::boundary_shell::family_catalog::TaskFamilyId;
 use commandagent::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
 use commandagent::tui::boundary_shell::sheet;
@@ -56,10 +58,56 @@ fn pins() -> ExecutionPins {
     }
 }
 
+const CONTRACT_PATH: &str = ".commandagent/follow-up-contract.json";
+
+fn write_contract(
+    workspace: &Path,
+    required_paths: &[&str],
+    verify_command: &str,
+    script: Option<&str>,
+) {
+    std::fs::create_dir_all(workspace.join(".commandagent")).unwrap();
+    if let Some(script) = script {
+        std::fs::write(workspace.join("verify_check.py"), script).unwrap();
+    }
+    std::fs::write(
+        workspace.join(CONTRACT_PATH),
+        json!({
+            "required_paths": required_paths,
+            "verify_commands": [verify_command],
+            "goal": "create an ingest report",
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
 fn write_full_stop(events: &Path) {
+    let workspace = events.parent().unwrap();
+    write_contract(
+        workspace,
+        &[],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
     std::fs::write(
         events,
-        "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\",\"final_acceptance_status\":\"full_success\",\"effective_profile\":\"ingest\",\"profile\":\"ingest\"}\n",
+        json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+            "effective_profile": "ingest",
+            "profile": "ingest",
+            "completion_contract_path": CONTRACT_PATH,
+            "completion_contract_verification_enabled": true,
+            "external_contract_checked": true,
+            "external_contract_ok": true,
+            "completion_contract_generated": true,
+        })
+        .to_string()
+            + "\n",
     )
     .unwrap();
 }
@@ -90,7 +138,8 @@ fn gate_three_shell(
     let mut shell = BoundaryShell::new(
         root.join("boundary-confirmations"),
         Some(events.to_path_buf()),
-    );
+    )
+    .with_workspace_root(root.to_path_buf());
     let identity = shell
         .begin_gate_one(
             proposal(),
@@ -119,11 +168,25 @@ fn event_lines(events: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn event_index(events: &[Value], name: &str) -> usize {
+fn event_position(events: &[Value], name: &str) -> usize {
     events
         .iter()
         .position(|event| event.get("event").and_then(Value::as_str) == Some(name))
         .unwrap_or_else(|| panic!("missing event {name}"))
+}
+
+fn pinned_for(root: &Path, events: &Path) -> PinnedContractChecks {
+    let freeze = freeze_from_full_with_workspace(
+        &root.join("state/boundary-regression-freezes"),
+        root,
+        events,
+        "run-001",
+        "ingest",
+        "create",
+        &["N1".to_string()],
+    )
+    .unwrap();
+    freeze.artifact().pinned.clone()
 }
 
 #[test]
@@ -136,6 +199,12 @@ fn follow_up_host_verdict_lists_changed_files_before_the_existing_end_event() {
     std::fs::write(root.join("README.md"), "old example\n").unwrap();
     std::fs::write(root.join("src/greet/main.py"), "print('stable')\n").unwrap();
     let program_before = std::fs::read(root.join("src/greet/main.py")).unwrap();
+    write_contract(
+        root,
+        &["README.md", "src/greet/main.py"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
 
     let directive = shell
         .begin_directive(
@@ -150,6 +219,44 @@ fn follow_up_host_verdict_lists_changed_files_before_the_existing_end_event() {
     let continuation = shell
         .prepare_confirmed_continuation(root, &events, &identity, &directive)
         .unwrap();
+    let pinned = continuation
+        .regression_freeze
+        .as_ref()
+        .unwrap()
+        .artifact()
+        .pinned
+        .clone();
+    assert!(pinned.pin_error.is_none(), "{pinned:?}");
+    assert!(pinned.contract.is_some());
+    assert!(pinned.deliverables.contains(&"README.md".to_string()));
+    assert!(
+        pinned
+            .deliverables
+            .contains(&"src/greet/main.py".to_string())
+    );
+    assert!(pinned.check_file_hashes.contains_key("verify_check.py"));
+    assert!(
+        pinned
+            .check_file_hashes
+            .contains_key(CONTRACT_PATH.trim_start_matches("./"))
+    );
+
+    let plan_text = std::fs::read_to_string(&continuation.plan_path).unwrap();
+    let plan = parse_ultra_plan(&plan_text).unwrap();
+    assert!(
+        plan.phases[0]
+            .prompt
+            .contains("Follow-up permission: any file in the work folder may change"),
+        "{}",
+        plan.phases[0].prompt
+    );
+    assert!(
+        plan.phases[1].prompt.contains(
+            "The list may be truncated. If you changed other out-of-target files, restore them too."
+        ),
+        "{}",
+        plan.phases[1].prompt
+    );
 
     let closure_root = root.to_path_buf();
     let closure_events = events.clone();
@@ -167,34 +274,51 @@ fn follow_up_host_verdict_lists_changed_files_before_the_existing_end_event() {
     );
 
     let recorded = event_lines(&events);
-    let started = event_index(&recorded, "human_directive_continuation_started");
-    let verdict = event_index(&recorded, "follow_up_host_verdict");
-    let stopped = event_index(&recorded, "human_directive_continuation_stopped");
+    let started = event_position(&recorded, "human_directive_continuation_started");
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    let stopped = event_position(&recorded, "human_directive_continuation_stopped");
     assert_eq!(
         recorded[started]["host_verdict_required"],
         Value::Bool(true)
     );
+    assert_eq!(recorded[started]["follow_up_verdict_format"], 2);
     assert!(verdict > started && verdict < stopped, "{recorded:?}");
     assert_eq!(recorded[verdict]["ok"], Value::Bool(true));
     assert_eq!(
         recorded[verdict]["verdict"],
         Value::String("passed".to_string())
     );
+    assert_eq!(recorded[verdict]["confirmed"], Value::Bool(true));
     assert_eq!(recorded[verdict]["changed_files"], json!(["README.md"]));
+    assert_eq!(recorded[verdict]["changed_file_count"], 1);
     assert_eq!(recorded[verdict]["changes"][0]["change"], "modified");
-    let check_ids = identity.contract_checks.clone();
-    assert_eq!(
-        recorded[verdict]["check_results"].as_array().unwrap().len(),
-        check_ids.len()
+    assert!(
+        recorded[verdict]["check_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "path:README.md" && item["result"] == "passed"),
+        "{recorded:?}"
     );
     assert!(
         recorded[verdict]["check_results"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|check| check["result"] == "passed"),
+            .any(
+                |item| item["id"] == "verify:python3 verify_check.py" && item["result"] == "passed"
+            ),
         "{recorded:?}"
     );
+    assert!(
+        recorded[verdict]["check_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["result"] == "passed"),
+        "{recorded:?}"
+    );
+    assert_eq!(recorded[stopped]["ok"], Value::Bool(true));
 
     let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
     assert!(sheet.full);
@@ -233,6 +357,12 @@ fn follow_up_host_verdict_failure_lists_changed_files_and_never_reports_success(
     std::fs::create_dir_all(root.join("src/greet")).unwrap();
     std::fs::write(root.join("README.md"), "old\n").unwrap();
     std::fs::write(root.join("src/greet/main.py"), "print('one')\n").unwrap();
+    write_contract(
+        root,
+        &["README.md", "src/greet/main.py"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
     let directive = shell
         .begin_directive(
             "README.md に使い方の例を 1 つ追加してください。",
@@ -264,8 +394,8 @@ fn follow_up_host_verdict_failure_lists_changed_files_and_never_reports_success(
     );
 
     let recorded = event_lines(&events);
-    let verdict = event_index(&recorded, "follow_up_host_verdict");
-    let stopped = event_index(&recorded, "human_directive_continuation_stopped");
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    let stopped = event_position(&recorded, "human_directive_continuation_stopped");
     assert!(verdict < stopped);
     assert_eq!(recorded[verdict]["ok"], Value::Bool(false));
     assert_eq!(recorded[verdict]["verdict"], "failed");
@@ -308,6 +438,167 @@ fn follow_up_host_verdict_failure_lists_changed_files_and_never_reports_success(
 }
 
 #[test]
+fn pinned_contract_checks_are_rerun_on_the_final_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    write_contract(
+        root,
+        &["README.md"],
+        "python3 verify_check.py",
+        Some(
+            "from pathlib import Path\nimport sys\nif 'BROKEN' in Path('README.md').read_text():\n    sys.exit(1)\nprint('ok')\n",
+        ),
+    );
+    let directive = shell
+        .begin_directive("README.md を更新", "run-001", 1)
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    let closure_root = root.to_path_buf();
+    let closure_events = events.clone();
+    let error = shell
+        .dispatch_directive(&continuation, || {
+            std::fs::write(closure_root.join("README.md"), "BROKEN\n").unwrap();
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pinned completion contract checks failed"),
+        "{error:#}"
+    );
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(false));
+    assert!(
+        recorded[verdict]["check_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |item| item["id"] == "verify:python3 verify_check.py" && item["result"] == "failed"
+            ),
+        "{recorded:?}"
+    );
+    let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+    assert!(!sheet.full);
+}
+
+#[test]
+fn workspace_change_after_pinned_checks_is_not_success() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "before\n").unwrap();
+    write_contract(
+        root,
+        &["README.md"],
+        "python3 verify_check.py",
+        Some("from pathlib import Path\nPath('notes.txt').write_text('after the check')\n"),
+    );
+    let directive = shell
+        .begin_directive("README.md を更新", "run-001", 1)
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    let closure_events = events.clone();
+    let error = shell
+        .dispatch_directive(&continuation, || {
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("workspace changed while running the pinned checks"),
+        "{error:#}"
+    );
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(false));
+    assert!(
+        recorded[verdict]["check_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "workspace_after_check" && item["result"] == "failed"),
+        "{recorded:?}"
+    );
+    let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+    assert!(!sheet.full);
+}
+
+#[test]
+fn host_checks_that_create_generated_output_show_no_difference() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::write(
+        root.join("test_sample.py"),
+        "def test_sample():\n    assert 1 + 1 == 2\n",
+    )
+    .unwrap();
+    write_contract(root, &["test_sample.py"], "python3 -m pytest -q", None);
+    let directive = shell
+        .begin_directive("test_sample.py を確かめる", "run-001", 1)
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    let closure_events = events.clone();
+    let output = shell
+        .dispatch_directive(&continuation, || {
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap();
+    assert_eq!(output, "modified");
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(true), "{recorded:?}");
+    assert_eq!(recorded[verdict]["changed_file_count"], 0);
+    assert_eq!(recorded[verdict]["changed_files"], json!([]));
+    let excluded = recorded[verdict]["excluded_locations"].as_array().unwrap();
+    assert!(
+        excluded.iter().any(|value| value == ".pytest_cache")
+            || excluded.iter().any(|value| value == "__pycache__"),
+        "{recorded:?}"
+    );
+    let projection =
+        commandagent::tui::boundary_shell::directive::follow_up_scope::project_follow_up_from_path(
+            Some(&events),
+        )
+        .unwrap();
+    assert_eq!(
+        projection.state,
+        commandagent::tui::boundary_shell::directive::follow_up_scope::FollowUpVerdictState::Passed
+    );
+    assert!(
+        projection
+            .excluded_locations
+            .iter()
+            .any(|value| { value == ".pytest_cache" || value == "__pycache__" })
+    );
+}
+
+#[test]
 fn sheet_reports_verdict_pending_between_child_stop_and_host_verdict() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -323,6 +614,7 @@ fn sheet_reports_verdict_pending_between_child_stop_and_host_verdict() {
             "continuation_plan_path": ".commandagent/plans/directive-round-1-fixture.yaml",
             "same_workspace": true,
             "host_verdict_required": true,
+            "follow_up_verdict_format": 2,
         }),
     );
     emit_full_follow_up_stop(&events);
@@ -332,7 +624,10 @@ fn sheet_reports_verdict_pending_between_child_stop_and_host_verdict() {
             Some(&events),
         )
         .unwrap();
-    assert_eq!(projection.state, FollowUpVerdictState::Pending);
+    assert_eq!(
+        projection.state,
+        commandagent::tui::boundary_shell::directive::follow_up_scope::FollowUpVerdictState::Pending
+    );
     let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
     assert!(!sheet.full);
     assert!(sheet.markdown.contains("- Status: verdict_pending"));
@@ -340,20 +635,28 @@ fn sheet_reports_verdict_pending_between_child_stop_and_host_verdict() {
 }
 
 #[test]
-fn only_these_files_marks_out_of_target_changes_before_starting_the_follow_up() {
+fn only_these_files_marks_out_of_target_changes_and_reports_thirty_paths() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let state_root = root.join("state");
-    std::fs::create_dir_all(root.join("src/greet")).unwrap();
-    std::fs::write(root.join("README.md"), "old\n").unwrap();
-    std::fs::write(root.join("src/greet/main.py"), "print('one')\n").unwrap();
     let events = root.join("events.jsonl");
+    std::fs::write(root.join("README.md"), "old\n").unwrap();
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    for index in 0..30 {
+        std::fs::write(root.join(format!("out/file-{index:02}.txt")), "before\n").unwrap();
+    }
+    write_contract(
+        root,
+        &["README.md"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
     write_full_stop(&events);
+    let pinned = pinned_for(root, &events);
     let scope = FollowUpScope::only_these_files(["README.md".to_string()]).unwrap();
     let hash = format!("sha256:{}", "b".repeat(64));
     let baseline = capture_baseline(
         root,
-        &state_root,
+        &root.join("state"),
         &hash,
         1,
         "run-001",
@@ -361,72 +664,154 @@ fn only_these_files_marks_out_of_target_changes_before_starting_the_follow_up() 
         Some(&events),
     )
     .unwrap();
-    std::fs::write(root.join("README.md"), "new\n").unwrap();
-    std::fs::write(root.join("src/greet/main.py"), "print('rewritten')\n").unwrap();
+    for index in 0..30 {
+        std::fs::write(root.join(format!("out/file-{index:02}.txt")), "after\n").unwrap();
+    }
 
-    let comparison = verify_workspace(root, &baseline, Default::default()).unwrap();
-    assert_eq!(
-        comparison.diff.changed_files,
-        vec!["README.md".to_string(), "src/greet/main.py".to_string()]
-    );
-    assert_eq!(
-        comparison.diff.out_of_target_files,
-        vec!["src/greet/main.py".to_string()]
-    );
+    let comparison = verify_workspace(root, &baseline, SnapshotLimits::default()).unwrap();
+    assert_eq!(comparison.diff.out_of_target_count, 30);
+    assert_eq!(comparison.diff.out_of_target_files.len(), 30);
+    assert_eq!(comparison.diff.changed_files.len(), 30);
 
     let verdict = evaluate_host_verdict(
         root,
         &baseline,
+        &pinned,
         true,
         Some("modified".to_string()),
         None,
         None,
         Ok(()),
         &["N1".to_string()],
-        Default::default(),
+        SnapshotLimits::default(),
     );
     assert!(!verdict.passed);
-    assert_eq!(verdict.diff.out_of_target_files, vec!["src/greet/main.py"]);
+    assert_eq!(verdict.diff.out_of_target_count, 30);
+    for index in 0..30 {
+        let path = format!("out/file-{index:02}.txt");
+        assert!(verdict.diff.out_of_target_files.contains(&path));
+        assert!(
+            verdict.stop_reason.contains(&path),
+            "{}",
+            verdict.stop_reason
+        );
+        assert!(verdict.error_message.contains(&path));
+    }
     assert!(
         verdict
             .stop_reason
-            .contains("src/greet/main.py [out-of-target]")
+            .contains("out/file-00.txt [out-of-target]"),
+        "{}",
+        verdict.stop_reason
     );
-    assert!(
-        verdict
-            .error_message
-            .contains("src/greet/main.py [out-of-target]")
+
+    let event_root = tempfile::tempdir().unwrap();
+    let event_path = event_root.path().join("verdict-events.jsonl");
+    emit_host_verdict(&event_path, &hash, 1, "run-001", &scope, &verdict).unwrap();
+    let recorded = event_lines(&event_path);
+    assert_eq!(recorded[0]["changed_file_count"], 30);
+    assert_eq!(recorded[0]["out_of_target_count"], 30);
+    assert_eq!(recorded[0]["changed_files"].as_array().unwrap().len(), 30);
+    assert_eq!(
+        recorded[0]["out_of_target_files"].as_array().unwrap().len(),
+        30
     );
-    assert_eq!(verdict.check_results[0].result, "passed");
+
+    for index in 0..30 {
+        std::fs::write(root.join(format!("out/file-{index:02}.txt")), "before\n").unwrap();
+    }
+    let restored = evaluate_host_verdict(
+        root,
+        &baseline,
+        &pinned,
+        true,
+        Some("modified".to_string()),
+        None,
+        None,
+        Ok(()),
+        &["N1".to_string()],
+        SnapshotLimits::default(),
+    );
+    assert!(restored.passed, "{}", restored.error_message);
+    assert!(restored.diff.out_of_target_files.is_empty());
     assert_eq!(scope.permission, FollowUpPermission::OnlyTheseFiles);
 }
 
 #[test]
-fn prepare_refuses_before_starting_when_the_follow_up_snapshot_exceeds_the_file_limit() {
+fn could_not_confirm_when_the_pinned_contract_is_unavailable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let events = root.join("events.jsonl");
-    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    write_contract(
+        root,
+        &["README.md"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
+    write_full_stop(&events);
+    let baseline = capture_baseline(
+        root,
+        &root.join("state"),
+        &format!("sha256:{}", "f".repeat(64)),
+        1,
+        "run-001",
+        FollowUpScope::any_file(),
+        Some(&events),
+    )
+    .unwrap();
+    let verdict = evaluate_host_verdict(
+        root,
+        &baseline,
+        &PinnedContractChecks {
+            pin_error: Some("the previous verified contract was unavailable".to_string()),
+            ..PinnedContractChecks::default()
+        },
+        true,
+        Some("modified".to_string()),
+        None,
+        None,
+        Ok(()),
+        &["N1".to_string()],
+        SnapshotLimits::default(),
+    );
+    assert!(!verdict.passed);
+    assert!(!verdict.confirmed);
+    assert!(
+        verdict.stop_reason.contains("could not confirm"),
+        "{}",
+        verdict.stop_reason
+    );
+}
+
+#[test]
+fn confirm_refuses_at_the_size_limit_before_confirmed_and_allows_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, _identity) = gate_three_shell(root, &events);
     let directive = shell
         .begin_directive("README.md に使い方の例を追加", "run-001", 1)
         .unwrap()
         .clone();
-    shell.confirm_directive(directive.hash()).unwrap();
     let bulk = root.join("bulk");
     std::fs::create_dir_all(&bulk).unwrap();
     for index in 0..4097 {
         std::fs::write(bulk.join(format!("file-{index}.txt")), "").unwrap();
     }
-    let error = shell
-        .prepare_confirmed_continuation(root, &events, &identity, &directive)
-        .unwrap_err();
+    let error = shell.confirm_directive(directive.hash()).unwrap_err();
     assert!(
         error.to_string().contains("file count limit of 4096"),
         "{error}"
     );
-    let plan_path = root.join(".commandagent/plans").join(format!(
-        "directive-round-1-{}.yaml",
-        &directive.hash().trim_start_matches("sha256:")[..12]
+    assert!(matches!(
+        shell.state(),
+        BoundaryState::AwaitingDirectiveConfirmation { .. }
     ));
-    assert!(!plan_path.exists());
+    std::fs::remove_dir_all(&bulk).unwrap();
+    shell.confirm_directive(directive.hash()).unwrap();
+    assert!(matches!(
+        shell.state(),
+        BoundaryState::DirectiveConfirmed { .. }
+    ));
 }

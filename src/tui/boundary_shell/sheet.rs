@@ -317,18 +317,25 @@ fn follow_up_section(projection: &FollowUpProjection) -> String {
     format!(
         "\n\n## 6. Follow-up host verdict\n\n\
          - Verdict: {}\n\
+         - Confirmed: {}\n\
+         - Inspection incomplete: {}\n\
          - Permission: {}\n\
          - Targets: {}\n\
-         - Changed files: {}\n\
+         - Changed files ({}): {}\n\
          - Changes:\n{changes}\n\
-         - Out-of-target files: {}\n\
-         - Excluded locations: {}\n\
+         - Out-of-target files ({}): {}\n\
+         - Excluded locations ({}): {}\n\
          - Check results: {checks}\n",
         projection.state.as_str(),
+        projection.confirmed,
+        projection.inspection_incomplete,
         projection.permission.as_str(),
         list(&projection.targets),
+        projection.changed_file_count,
         list(&projection.changed_files),
+        projection.out_of_target_count,
         list(&projection.out_of_target_files),
+        projection.excluded_locations.len(),
         list(&projection.excluded_locations),
     )
 }
