@@ -5337,13 +5337,15 @@ fn check_again_api_failure_success_lock_release_and_verdict_record() {
     printf '%s\n' 'other' > other.txt
     printf '%s\n' '{stop}' >> "$COMMANDAGENT_EVAL_EVENTS""#
     );
-    let (mut slow_server, slow_id, _, _) = directive_gate3_fixture(&slow, &slow_continuation, &[]);
+    let (mut slow_server, slow_id, _, slow_execution) =
+        directive_gate3_fixture(&slow, &slow_continuation, &[]);
     let proposed = slow_server.request(
         "POST",
         &format!("/api/sessions/{slow_id}/directives"),
         Some(&serde_json::json!({
             "directive": "update README.md",
-            "permission": "any_file"
+            "permission": "only_these_files",
+            "targets": ["README.md"]
         })),
     );
     assert_eq!(proposed.status, 200, "{}", proposed.body);
@@ -5355,8 +5357,8 @@ fn check_again_api_failure_success_lock_release_and_verdict_record() {
         "POST",
         &format!("/api/sessions/{slow_id}/directives/{hash}"),
         Some(&serde_json::json!({
-            "permission": "any_file",
-            "targets": []
+            "permission": "only_these_files",
+            "targets": ["README.md"]
         })),
     );
     assert_eq!(confirmed.status, 202, "{}", confirmed.body);
@@ -5366,7 +5368,147 @@ fn check_again_api_failure_success_lock_release_and_verdict_record() {
         Some(&serde_json::json!({})),
     );
     assert_eq!(conflict.status, 409, "{}", conflict.body);
+    wait_for_session_gate(&slow_server, &slow_id, "gate_4", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&slow_server, gui_wait::IDLE_LEASE_TIMEOUT);
+    std::fs::write(slow_execution.join("slow-check"), "slow").unwrap();
+    let slow_server_ref = &slow_server;
+    let first = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            slow_server_ref.request(
+                "POST",
+                &format!("/api/sessions/{slow_id}/directives/check-again"),
+                Some(&serde_json::json!({})),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let lease = slow_server.request("GET", "/api/trial-workspace", None);
+            if lease.json()["status"] == "running" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "check-again never took the workspace lock: {}",
+                lease.body
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let second = slow_server.request(
+            "POST",
+            &format!("/api/sessions/{slow_id}/directives/check-again"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(second.status, 409, "{}", second.body);
+        handle.join().unwrap()
+    });
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["state"], "failed");
+    let lease = slow_server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle");
     slow_server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_four_directive_request_and_response_bytes_stay_legacy() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("gate-four-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+mkdir -p .commandagent/plans
+printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "create"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+printf '%s\n' '{"event":"tui_command_stop","ok":false,"status":"failed","assurance_level":"none","effective_profile":"python-cli","profile":"python-cli","stop_reason":"failed","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_session_gate(&server, &id, "gate_4", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let proposal = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({"directive": "repair README"})),
+    );
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let proposal_json = proposal.json();
+    let mut proposal_keys = proposal_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    proposal_keys.sort();
+    assert_eq!(
+        proposal_keys,
+        vec![
+            "confirmation_required",
+            "directive_hash",
+            "directive_round",
+            "issued_gate",
+            "scrubbed_directive",
+        ]
+    );
+    assert_eq!(proposal_json["issued_gate"], "gate_4");
+    assert_eq!(proposal_json["confirmation_required"], true);
+    assert_eq!(proposal_json["scrubbed_directive"], "repair README");
+    let hash = proposal_json["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let artifact = runs_dir(&workspace)
+        .join(&id)
+        .join("state/boundary-directives")
+        .join(format!("{}.json", hash.trim_start_matches("sha256:")));
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&artifact).unwrap()).unwrap();
+    let mut stored_keys = stored
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    stored_keys.sort();
+    assert_eq!(
+        stored_keys,
+        vec![
+            "epoch",
+            "issued_gate",
+            "raw",
+            "round",
+            "schema_version",
+            "target_run_id",
+        ]
+    );
+    assert_eq!(stored["issued_gate"], "gate_4");
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    let confirmed_json = confirmed.json();
+    let mut confirmed_keys = confirmed_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    confirmed_keys.sort();
+    assert_eq!(
+        confirmed_keys,
+        vec![
+            "continuation_plan",
+            "directive_hash",
+            "directive_round",
+            "process_generation",
+            "status",
+            "target_run_id",
+        ]
+    );
+    server.stop();
 }
 
 #[cfg(unix)]

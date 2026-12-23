@@ -144,11 +144,32 @@ impl BoundaryShell {
             }
             None => event.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
         };
-        let (generated, unmeasured_complete) = sheet::generate_with_outcome(
+        let (generated, unmeasured_complete) = match sheet::generate_with_outcome(
             confirmed.identity(),
             Some(events_path),
             command_succeeded,
-        )?;
+        ) {
+            Ok(generated) => generated,
+            Err(error)
+                if matches!(
+                    follow_up.as_ref().map(|projection| projection.state),
+                    Some(directive::follow_up_scope::FollowUpVerdictState::Failed)
+                ) =>
+            {
+                let reason = error.to_string();
+                (
+                    sheet::GeneratedSheet {
+                        markdown: format!(
+                            "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\n{reason}\n"
+                        ),
+                        full: false,
+                        section5: Some(reason),
+                    },
+                    false,
+                )
+            }
+            Err(error) => return Err(error),
+        };
         let mut terminal = TerminalPresentation::new(
             confirmed.card_hash().to_string(),
             generated.markdown,

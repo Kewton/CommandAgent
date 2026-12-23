@@ -1477,6 +1477,118 @@ fn gate_three_data_shell(
     (shell, identity)
 }
 
+fn missing_contract_proposal() -> RouteProposal {
+    RouteProposal {
+        selected: Some(RouteCandidate {
+            profile: ProfileId::PythonCli,
+            intent: IntentId::Create,
+            family: TaskFamilyId::Generic,
+            bases: vec![RouteBasis {
+                rule: "fixture",
+                observation: "cli".to_string(),
+            }],
+            contract_ref: "docs/cli-profile-contract.md",
+        }),
+        alternatives: Vec::new(),
+        classifier: ClassifierProvenance {
+            used: false,
+            provider: "ollama".to_string(),
+            model: "planner".to_string(),
+            prompt_version: "fixture",
+            candidate_keys: Vec::new(),
+            raw_response_hash: None,
+            parse_reason: "deterministic_unique".to_string(),
+        },
+        status: ProposalStatus::AwaitingConfirmation,
+        confirmation_required: true,
+    }
+}
+
+fn gate_three_missing_contract_shell(
+    root: &Path,
+    events: &Path,
+) -> (
+    BoundaryShell,
+    commandagent::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) {
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    std::fs::write(
+        events,
+        json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+            "effective_profile": "python-cli",
+            "profile": "python-cli",
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let mut shell = BoundaryShell::new(
+        root.join("boundary-confirmations"),
+        Some(events.to_path_buf()),
+    )
+    .with_workspace_root(root.to_path_buf());
+    let identity = shell
+        .begin_gate_one(
+            missing_contract_proposal(),
+            "create a Python CLI",
+            root,
+            pins(),
+            PackSelection::None,
+        )
+        .unwrap()
+        .clone();
+    let card_hash = identity.card_hash().unwrap();
+    shell.confirm(&card_hash).unwrap();
+    shell.dispatch(|_| Ok("full".to_string())).unwrap();
+    shell
+        .present_terminal("# full sheet".to_string(), true, None)
+        .unwrap();
+    (shell, identity)
+}
+
+fn remove_round_result(root: &Path, round: u32) {
+    let sessions = root.join("boundary-sessions");
+    let Ok(entries) = std::fs::read_dir(&sessions) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(rounds) = value.get_mut("rounds").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut changed = false;
+        for item in rounds {
+            if item.get("round").and_then(Value::as_u64) == Some(u64::from(round))
+                && item.get("result").is_some()
+            {
+                if let Some(object) = item.as_object_mut() {
+                    object.remove("result");
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let mut bytes = serde_json::to_vec_pretty(&value).unwrap();
+            bytes.push(b'\n');
+            std::fs::write(&path, bytes).unwrap();
+        }
+    }
+}
+
 #[test]
 fn child_exit_failure_through_dispatch_does_not_save_acceptance_snapshot() {
     let temp = tempfile::tempdir().unwrap();
@@ -1548,18 +1660,24 @@ fn child_exit_failure_through_dispatch_does_not_save_acceptance_snapshot() {
 fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
     let stop_points = [
         "normal",
+        "before_child_outcome_record",
         "after_child_end_before_verdict",
         "after_snapshot_before_verdict",
         "after_verdict_before_run_record",
-        "after_run_record_before_end_event",
+        "after_run_record_before_round_result",
+        "after_round_result_before_end_event",
     ];
     let child_results = [
         "success_full",
         "success_not_full",
         "exit_nonzero_after_full_stop",
         "no_end_record",
+        "normal_failure",
+        "no_end_record_nonzero",
+        "profile_mismatch",
+        "success_full_after_child_change",
     ];
-    let contracts = ["contract_present", "contract_absent"];
+    let contracts = ["contract_present", "contract_absent", "contract_missing"];
     for stop_point in stop_points {
         for child_result in child_results {
             for contract in contracts {
@@ -1567,17 +1685,21 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                 let temp = tempfile::tempdir().unwrap();
                 let root = temp.path();
                 let events = root.join("events.jsonl");
-                let (mut shell, identity) = if contract == "contract_present" {
-                    gate_three_shell(root, &events)
-                } else {
-                    gate_three_data_shell(root, &events)
+                let (mut shell, identity, profile) = match contract {
+                    "contract_present" => {
+                        let (shell, identity) = gate_three_shell(root, &events);
+                        (shell, identity, "ingest")
+                    }
+                    "contract_absent" => {
+                        let (shell, identity) = gate_three_data_shell(root, &events);
+                        (shell, identity, "data")
+                    }
+                    _ => {
+                        let (shell, identity) = gate_three_missing_contract_shell(root, &events);
+                        (shell, identity, "python-cli")
+                    }
                 };
                 std::fs::write(root.join("README.md"), "OK\n").unwrap();
-                let profile = if contract == "contract_present" {
-                    "ingest"
-                } else {
-                    "data"
-                };
                 let directive = shell
                     .begin_directive("update the file", "run-001", 1)
                     .unwrap()
@@ -1605,7 +1727,7 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                             );
                         };
                         match child_result {
-                            "success_full" => {
+                            "success_full" | "success_full_after_child_change" => {
                                 full_stop(&closure_events);
                                 Ok("completed".to_string())
                             }
@@ -1628,10 +1750,48 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                                 full_stop(&closure_events);
                                 Err(anyhow::Error::msg("child exited 1"))
                             }
+                            "normal_failure" => {
+                                commandagent::eval_events::emit(
+                                    Some(&closure_events),
+                                    json!({
+                                        "event": "tui_command_stop",
+                                        "ok": false,
+                                        "status": "failed",
+                                        "stop_reason": "child failed",
+                                        "effective_profile": profile,
+                                        "profile": profile,
+                                    }),
+                                );
+                                Err(anyhow::Error::msg("child exited 1"))
+                            }
+                            "no_end_record_nonzero" => Err(anyhow::Error::msg("child exited 1")),
+                            "profile_mismatch" => {
+                                let other = if profile == "data" {
+                                    "python-cli"
+                                } else {
+                                    "data"
+                                };
+                                commandagent::eval_events::emit(
+                                    Some(&closure_events),
+                                    json!({
+                                        "event": "tui_command_stop",
+                                        "ok": true,
+                                        "status": "completed",
+                                        "assurance_level": "full",
+                                        "final_acceptance_status": "full_success",
+                                        "effective_profile": other,
+                                        "profile": other,
+                                    }),
+                                );
+                                Ok("mismatch".to_string())
+                            }
                             _ => Ok("no end record".to_string()),
                         }
                     });
-                if child_result == "success_full" {
+                let expected_ok = (child_result == "success_full"
+                    || child_result == "success_full_after_child_change")
+                    && contract != "contract_missing";
+                if expected_ok {
                     assert!(dispatch_result.is_ok(), "{row}: {dispatch_result:?}");
                 } else {
                     assert!(dispatch_result.is_err(), "{row}: {dispatch_result:?}");
@@ -1653,6 +1813,7 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                     .unwrap_or_else(|| panic!("{row}: missing host verdict"));
                 let kept = match stop_point {
                     "normal" => recorded.len(),
+                    "before_child_outcome_record" => outcome_index,
                     "after_child_end_before_verdict" | "after_snapshot_before_verdict" => {
                         outcome_index + 1
                     }
@@ -1676,7 +1837,8 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                 ));
                 if matches!(
                     stop_point,
-                    "after_child_end_before_verdict"
+                    "before_child_outcome_record"
+                        | "after_child_end_before_verdict"
                         | "after_snapshot_before_verdict"
                         | "after_verdict_before_run_record"
                 ) && metadata.is_file()
@@ -1687,43 +1849,88 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                     "{}.json",
                     directive.hash().trim_start_matches("sha256:")
                 ));
-                if stop_point == "after_child_end_before_verdict" && snapshot_path.is_file() {
+                if matches!(
+                    stop_point,
+                    "before_child_outcome_record" | "after_child_end_before_verdict"
+                ) && snapshot_path.is_file()
+                {
                     std::fs::remove_file(&snapshot_path).unwrap();
                 }
                 if stop_point == "after_snapshot_before_verdict" {
                     assert_eq!(
                         snapshot_path.is_file(),
-                        child_result == "success_full" && contract == "contract_absent",
+                        matches!(
+                            child_result,
+                            "success_full" | "success_full_after_child_change"
+                        ) && contract == "contract_absent",
                         "{row}: snapshot boundary"
                     );
                 }
+                if !matches!(stop_point, "normal" | "after_round_result_before_end_event") {
+                    remove_round_result(root, 1);
+                }
+                if child_result == "success_full_after_child_change" {
+                    if contract == "contract_present" {
+                        std::fs::write(root.join("verify_check.py"), "raise SystemExit(1)\n")
+                            .unwrap();
+                    } else {
+                        std::fs::write(root.join("README.md"), "changed after child\n").unwrap();
+                    }
+                }
+                let must_pass = child_result == "success_full"
+                    && match contract {
+                        "contract_present" => matches!(
+                            stop_point,
+                            "after_child_end_before_verdict"
+                                | "after_snapshot_before_verdict"
+                                | "after_verdict_before_run_record"
+                                | "after_run_record_before_round_result"
+                                | "after_round_result_before_end_event"
+                        ),
+                        "contract_absent" => matches!(
+                            stop_point,
+                            "after_snapshot_before_verdict"
+                                | "after_verdict_before_run_record"
+                                | "after_run_record_before_round_result"
+                                | "after_round_result_before_end_event"
+                        ),
+                        _ => false,
+                    };
 
                 match load_check_again_records(root, root, &events) {
                     Ok(records) => {
                         let verdict =
                             run_check_again(root, &events, &records, SnapshotLimits::default())
                                 .unwrap();
-                        if child_result != "success_full" {
+                        if must_pass {
+                            assert!(
+                                verdict.passed,
+                                "{row}: unchanged pending must pass {}",
+                                verdict.stop_reason
+                            );
+                        } else {
                             assert!(
                                 !verdict.passed,
                                 "{row}: false success {}",
                                 verdict.stop_reason
                             );
                         }
-                        if verdict.passed {
-                            assert_eq!(child_result, "success_full", "{row}: false success");
-                            if contract == "contract_absent" {
-                                assert!(
-                                    records.acceptance_snapshot.is_some()
-                                        || verdict.confirmation_source.is_some(),
-                                    "{row}: contract-free success without pinned acceptance"
-                                );
-                            }
+                        if verdict.passed && contract == "contract_absent" {
+                            assert!(
+                                records.acceptance_snapshot.is_some()
+                                    || verdict.confirmation_source.is_some(),
+                                "{row}: contract-free success without pinned acceptance"
+                            );
                         }
                     }
                     Err(CheckAgainError::NotCheckable) => {
                         assert!(
-                            stop_point == "normal" && child_result == "success_full",
+                            stop_point == "normal"
+                                && matches!(
+                                    child_result,
+                                    "success_full" | "success_full_after_child_change"
+                                )
+                                && matches!(contract, "contract_present" | "contract_absent"),
                             "{row}: unexpectedly not checkable"
                         );
                     }

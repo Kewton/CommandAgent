@@ -79,10 +79,6 @@ pub async fn list(
 ) -> Result<Json<SessionIndex>, SessionError> {
     let workspace = require_trial(&state, &headers, false)?;
     let lease = state.trial_workspace.lease_snapshot().map_err(internal)?;
-    let running_session = match &lease {
-        LeaseSnapshot::Running { session_id } => Some(session_id.as_str()),
-        LeaseSnapshot::Idle | LeaseSnapshot::RecoveryRequired { .. } => None,
-    };
     let mut sessions = Vec::new();
     let mut seen = HashSet::new();
     for runs_root in commandagent::runtime_paths::run_read_dirs(&workspace) {
@@ -115,8 +111,8 @@ pub async fn list(
                 continue;
             }
             let events_path = path.join("events.jsonl");
-            let running_under_lease = running_session == Some(id.as_str())
-                && state.trial_processes.generation_for(&id).is_some();
+            let running_under_lease =
+                list_running_under_lease(&lease, &id, state.trial_processes.generation_for(&id));
             let projection =
                 session_projection(&events_path, &workspace, running_under_lease).await;
             let started_epoch_seconds = started_epoch_seconds(&id, &path, &events_path).await;
@@ -162,6 +158,17 @@ pub async fn list(
     });
     sessions.truncate(MAX_SESSIONS);
     Ok(Json(SessionIndex { sessions, lease }))
+}
+
+fn list_running_under_lease(
+    lease: &LeaseSnapshot,
+    session_id: &str,
+    process_generation: Option<String>,
+) -> bool {
+    matches!(
+        lease,
+        LeaseSnapshot::Running { session_id: active } if active == session_id
+    ) && process_generation.is_some()
 }
 
 fn confirmed_pack(identity: &ConfirmationIdentity) -> Option<SessionPack> {
@@ -741,6 +748,36 @@ mod tests {
         let projection = session_projection(&path, temp.path(), false).await;
         assert_eq!(projection.status, "completed");
         assert_eq!(projection.gate, Some("gate_3"));
+    }
+
+    #[test]
+    fn list_running_lease_requires_the_current_process_generation() {
+        let live = LeaseSnapshot::Running {
+            session_id: "session-a".to_string(),
+        };
+        assert!(list_running_under_lease(
+            &live,
+            "session-a",
+            Some("generation-a".to_string())
+        ));
+        assert!(!list_running_under_lease(&live, "session-a", None));
+        assert!(!list_running_under_lease(
+            &live,
+            "session-b",
+            Some("generation-b".to_string())
+        ));
+        assert!(!list_running_under_lease(
+            &LeaseSnapshot::RecoveryRequired {
+                session_id: "session-a".to_string(),
+            },
+            "session-a",
+            Some("generation-a".to_string())
+        ));
+        assert!(!list_running_under_lease(
+            &LeaseSnapshot::Idle,
+            "session-a",
+            Some("generation-a".to_string())
+        ));
     }
 
     #[tokio::test]

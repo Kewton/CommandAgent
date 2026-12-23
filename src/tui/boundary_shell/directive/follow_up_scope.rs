@@ -1193,9 +1193,7 @@ pub fn load_check_again_records(
         return Err(CheckAgainError::RecordsUnavailable);
     }
     let pinned = freeze.artifact().pinned.clone();
-    if projection.state != FollowUpVerdictState::Pending
-        && (pinned.pin_error.is_some() || (pinned.contract.is_none() && !pinned.contract_absent))
-    {
+    if pinned.pin_error.is_none() && pinned.contract.is_none() && !pinned.contract_absent {
         return Err(CheckAgainError::RecordsUnavailable);
     }
     let child_outcome = events
@@ -1271,10 +1269,8 @@ pub fn run_check_again(
                 && records.projection.child_succeeded
         }
     };
-    let force_unconfirmed_failure = !child_evidence_ok
-        || acceptance_snapshot_missing
-        || (records.projection.state == FollowUpVerdictState::Pending
-            && records.pinned.pin_error.is_some());
+    let force_unconfirmed_failure =
+        !child_evidence_ok || acceptance_snapshot_missing || records.pinned.pin_error.is_some();
     let verdict = evaluate_host_verdict_inner(
         workspace,
         &records.baseline,
