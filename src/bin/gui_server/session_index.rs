@@ -70,6 +70,10 @@ pub async fn list(
 ) -> Result<Json<SessionIndex>, SessionError> {
     let workspace = require_trial(&state, &headers, false)?;
     let lease = state.trial_workspace.lease_snapshot().map_err(internal)?;
+    let running_session = match &lease {
+        LeaseSnapshot::Running { session_id } => Some(session_id.as_str()),
+        LeaseSnapshot::Idle | LeaseSnapshot::RecoveryRequired { .. } => None,
+    };
     let mut sessions = Vec::new();
     let mut seen = HashSet::new();
     for runs_root in commandagent::runtime_paths::run_read_dirs(&workspace) {
@@ -102,7 +106,9 @@ pub async fn list(
                 continue;
             }
             let events_path = path.join("events.jsonl");
-            let projection = session_projection(&events_path, &workspace).await;
+            let running_under_lease = running_session == Some(id.as_str());
+            let projection =
+                session_projection(&events_path, &workspace, running_under_lease).await;
             let started_epoch_seconds = started_epoch_seconds(&id, &path, &events_path).await;
             let confirmed = load_latest_confirmation(&confirmation_root).ok().flatten();
             sessions.push(SessionSummary {
@@ -212,7 +218,11 @@ async fn metadata_modified(path: &Path) -> u64 {
         .unwrap_or_default()
 }
 
-async fn session_projection(events_path: &Path, execution_root: &Path) -> SessionProjection {
+async fn session_projection(
+    events_path: &Path,
+    execution_root: &Path,
+    running_under_lease: bool,
+) -> SessionProjection {
     let metadata = match tokio::fs::symlink_metadata(events_path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -272,7 +282,7 @@ async fn session_projection(events_path: &Path, execution_root: &Path) -> Sessio
             segments: Vec::new(),
         };
     }
-    let segments = session_segments(&events);
+    let segments = session_segments(&events, running_under_lease);
     let terminal_is_current = terminal
         .as_ref()
         .is_some_and(|(terminal_index, _, _)| *terminal_index >= interval_start);
@@ -314,7 +324,7 @@ fn unreadable_projection() -> SessionProjection {
     }
 }
 
-fn session_segments(events: &[Value]) -> Vec<SessionSegmentSummary> {
+fn session_segments(events: &[Value], running_under_lease: bool) -> Vec<SessionSegmentSummary> {
     let mut starts = vec![0usize];
     let mut terminal_since_boundary = false;
     for (index, event) in events.iter().enumerate() {
@@ -330,7 +340,7 @@ fn session_segments(events: &[Value]) -> Vec<SessionSegmentSummary> {
             terminal_since_boundary = true;
         }
     }
-    let mut segments = Vec::new();
+    let mut slices = Vec::new();
     for (position, start) in starts.iter().copied().enumerate() {
         let end = starts
             .get(position + 1)
@@ -342,9 +352,32 @@ fn session_segments(events: &[Value]) -> Vec<SessionSegmentSummary> {
         if slice.iter().all(is_boundary_marker) {
             continue;
         }
-        segments.push(segment_result(slice));
+        slices.push(slice);
     }
-    segments
+    let last = slices.len().checked_sub(1);
+    slices
+        .iter()
+        .enumerate()
+        .map(|(index, slice)| {
+            if running_under_lease
+                && Some(index) == last
+                && !slice.iter().any(is_segment_stop_event)
+            {
+                return SessionSegmentSummary {
+                    gate: Some("gate_2"),
+                    status: "running".to_string(),
+                };
+            }
+            segment_result(slice)
+        })
+        .collect()
+}
+
+fn is_segment_stop_event(event: &Value) -> bool {
+    matches!(
+        event.get("event").and_then(Value::as_str),
+        Some("tui_command_stop" | "gui_trial_stop_completed" | "run_stop")
+    )
 }
 
 fn is_boundary_marker(event: &Value) -> bool {
@@ -416,23 +449,21 @@ fn latest_run_stop_status(events: &[Value]) -> Option<String> {
 }
 
 fn segment_failure_status(event: &Value) -> Option<String> {
-    let name = event.get("event").and_then(Value::as_str).unwrap_or("");
     let status = recorded_status(event);
-    let failure_name = name.contains("error") || name.contains("failed") || name.contains("panic");
+    let terminal_status = event
+        .get("terminal_status")
+        .and_then(Value::as_str)
+        .filter(|status| is_failure_status(status))
+        .map(str::to_string);
     let ok_failed = event.get("ok").and_then(Value::as_bool) == Some(false);
-    let status_failed = status.as_deref().is_some_and(is_failure_status);
-    if !(failure_name || ok_failed || status_failed) {
+    let status_failed =
+        status.as_deref().is_some_and(is_failure_status) || terminal_status.is_some();
+    if !(ok_failed || status_failed) {
         return None;
     }
     Some(
         status
-            .or_else(|| {
-                event
-                    .get("terminal_status")
-                    .and_then(Value::as_str)
-                    .filter(|status| is_failure_status(status))
-                    .map(str::to_string)
-            })
+            .or(terminal_status)
             .unwrap_or_else(|| "failed".to_string()),
     )
 }

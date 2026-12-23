@@ -2667,6 +2667,8 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
     let failed_stop = "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"stop_reason\":\"planner_error: UltraPlan must have 2-8 phases\",\"effective_profile\":\"python-cli\"}\n";
     let failed_without_stop = "{\"event\":\"plan_step_failed\",\"ok\":false,\"terminal_status\":\"failed\",\"outcome\":\"verification_failed\"}\n";
     let run_stop_without_tui_stop = "{\"event\":\"run_stop\",\"ok\":false,\"status\":\"failed\"}\n";
+    let extracted_error_without_stop =
+        "{\"event\":\"compile_error_extraction\",\"status\":\"extracted\"}\n";
     let fixtures = [
         ("single", full_stop.to_string()),
         (
@@ -2680,6 +2682,10 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
         (
             "follow-up-run-stop-without-tui-stop",
             format!("{full_stop}{continuation_started}{run_stop_without_tui_stop}"),
+        ),
+        (
+            "follow-up-extracted-error-without-stop",
+            format!("{full_stop}{continuation_started}{extracted_error_without_stop}"),
         ),
     ];
     let mut ids = Vec::new();
@@ -2743,6 +2749,80 @@ fn session_index_reports_each_run_segment_after_a_follow_up() {
             "{name}"
         );
     }
+
+    let extracted = summary("follow-up-extracted-error-without-stop");
+    assert_eq!(extracted["gate"], "gate_2");
+    assert_eq!(extracted["status"], "running");
+    assert_eq!(
+        extracted["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn session_index_keeps_a_running_follow_up_at_running_with_mid_segment_failure_events() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("running-follow-up-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+printf '%s\n' \
+  '{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli"}' \
+  '{"event":"human_directive_continuation_started","directive_round":1}' \
+  '{"event":"plan_step_failed","ok":false,"terminal_status":"failed","outcome":"verification_failed"}' \
+  '{"event":"ultra_phase_start","phase_id":"confirm-regressions"}' > "$COMMANDAGENT_EVAL_EVENTS"
+trap 'printf "%s\n" "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"interrupted\",\"effective_profile\":\"python-cli\",\"assurance_level\":\"none\",\"stop_reason\":\"interrupted by user\"}" >> "$COMMANDAGENT_EVAL_EVENTS"; kill "$child" 2>/dev/null; wait "$child" 2>/dev/null; exit 130' INT
+tail -f /dev/null &
+child=$!
+wait "$child"
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    let generation = created["process_generation"].as_str().unwrap().to_string();
+    let events_path = runs_dir(&workspace).join(&id).join("events.jsonl");
+    wait_for_event(
+        &events_path,
+        "ultra_phase_start",
+        DELEGATED_ARTIFACT_TIMEOUT,
+    );
+
+    let response = server.request("GET", "/api/sessions", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(
+        response["lease"],
+        serde_json::json!({ "status": "running", "session_id": id })
+    );
+    let sessions = response["sessions"].as_array().unwrap();
+    let session = sessions
+        .iter()
+        .find(|session| session["id"] == id.as_str())
+        .expect("running follow-up session");
+    assert_eq!(session["gate"], "gate_2");
+    assert_eq!(session["status"], "running");
+    assert_eq!(
+        session["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_2", "status": "running" }
+        ])
+    );
+
+    let accepted = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(accepted.status, 202, "{}", accepted.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
     server.stop();
 }
 
