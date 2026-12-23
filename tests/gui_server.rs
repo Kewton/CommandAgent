@@ -5683,12 +5683,19 @@ fn check_again_without_end_record_keeps_recovery_required_and_blocks_next_reques
 #[cfg(unix)]
 #[test]
 fn follow_up_without_end_record_and_live_grandchild_keeps_recovery_required() {
-    for launch in [
-        "    sleep 30 &\n    echo $! > grandchild.pid\n    exit 1",
-        "    python3 -c 'import os,time; os.setsid(); time.sleep(30)' &\n    echo $! > grandchild.pid\n    exit 1",
+    for (case, code) in [
+        ("same_group", "import time; time.sleep(30)"),
+        ("setsid", "import os,time; os.setsid(); time.sleep(30)"),
     ] {
         let temp = tempfile::tempdir().unwrap();
-        let (mut server, id, _, execution) = directive_gate3_fixture(&temp, launch, &[]);
+        let marker = format!(
+            "grandchild-marker-{}-{case}",
+            temp.path().file_name().unwrap().to_string_lossy()
+        );
+        let launch = format!(
+            "    python3 -c '{code}; pass # {marker}' &\n    echo $! > grandchild.pid\n    exit 1"
+        );
+        let (mut server, id, _, execution) = directive_gate3_fixture(&temp, &launch, &[]);
         let proposed = server.request(
             "POST",
             &format!("/api/sessions/{id}/directives"),
@@ -5759,7 +5766,7 @@ fn follow_up_without_end_record_and_live_grandchild_keeps_recovery_required() {
             "{}",
             next_confirmed.body
         );
-        kill_recorded_grandchild(&execution.join("grandchild.pid"));
+        kill_recorded_grandchild(&execution.join("grandchild.pid"), &marker);
         server.stop();
     }
 }
@@ -9577,7 +9584,7 @@ fn assert_process_group_absent(process_group: i32) {
 }
 
 #[cfg(unix)]
-fn kill_recorded_grandchild(pid_file: &std::path::Path) {
+fn kill_recorded_grandchild(pid_file: &std::path::Path, marker: &str) {
     let pid: i32 = std::fs::read_to_string(pid_file)
         .expect("the fixture must record its grandchild PID")
         .trim()
@@ -9593,8 +9600,7 @@ fn kill_recorded_grandchild(pid_file: &std::path::Path) {
         .expect("inspect the recorded grandchild");
     let command = String::from_utf8_lossy(&inspection.stdout);
     assert!(
-        inspection.status.success()
-            && (command.contains("sleep 30") || command.contains("time.sleep(30)")),
+        inspection.status.success() && command.contains(marker),
         "refusing to signal PID {pid}; it is not this test's grandchild: {command}"
     );
     assert_eq!(signal_test_process(pid, libc::SIGKILL), 0);

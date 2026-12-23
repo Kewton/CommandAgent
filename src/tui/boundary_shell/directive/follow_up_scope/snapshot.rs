@@ -17,7 +17,8 @@ use crate::planner::side_effect_paths::UNAMBIGUOUS_SIDE_EFFECT_PATHS;
 
 const BASELINE_SCHEMA_VERSION: u8 = 2;
 const SNAPSHOT_HASH_BUFFER_BYTES: usize = 64 * 1024;
-const GIT_TIMEOUT: Duration = Duration::from_secs(3);
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_OUTPUT_CAP: usize = 8 * 1024 * 1024;
 const HOST_MANAGED_STATE_DIRECTORIES: &[&str] = &[
     "boundary-confirmations",
     "boundary-directives",
@@ -612,7 +613,7 @@ pub fn snapshot_workspace(
     host_managed_paths: &[String],
     limits: SnapshotLimits,
 ) -> anyhow::Result<WorkspaceSnapshot> {
-    let tracked = load_tracked_files(root);
+    let tracked = load_tracked_files(root)?;
     let mut entries = BTreeMap::new();
     let mut excluded_locations = BTreeSet::new();
     let mut total_bytes = 0u64;
@@ -909,6 +910,7 @@ fn validate_baseline(baseline: &FollowUpBaseline) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 struct TrackedFiles(BTreeSet<String>);
 
 impl TrackedFiles {
@@ -925,16 +927,25 @@ impl TrackedFiles {
     }
 }
 
-fn load_tracked_files(root: &Path) -> TrackedFiles {
-    let Some(top) = git_output(root, &["rev-parse", "--show-toplevel"]) else {
-        return TrackedFiles(BTreeSet::new());
+fn load_tracked_files(root: &Path) -> anyhow::Result<TrackedFiles> {
+    load_tracked_files_with(root, GIT_TIMEOUT, GIT_OUTPUT_CAP)
+}
+
+fn load_tracked_files_with(
+    root: &Path,
+    timeout: Duration,
+    output_cap: usize,
+) -> anyhow::Result<TrackedFiles> {
+    let Some(top) = git_output(root, &["rev-parse", "--show-toplevel"], timeout, output_cap)?
+    else {
+        return Ok(TrackedFiles(BTreeSet::new()));
     };
     let top = PathBuf::from(top.trim());
     let top = top.canonicalize().unwrap_or(top);
     let root_path = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let prefix = match root_path.strip_prefix(&top) {
         Ok(prefix) => path_string(prefix),
-        Err(_) => return TrackedFiles(BTreeSet::new()),
+        Err(_) => return Ok(TrackedFiles(BTreeSet::new())),
     };
     let mut command = Command::new("git");
     command.arg("-C").arg(&top).args(["ls-files", "-z", "--"]);
@@ -943,8 +954,8 @@ fn load_tracked_files(root: &Path) -> TrackedFiles {
     } else {
         command.arg(".");
     }
-    let Some(bytes) = run_git_bytes(&mut command) else {
-        return TrackedFiles(BTreeSet::new());
+    let Some(bytes) = run_git_bytes(&mut command, timeout, output_cap)? else {
+        bail!("inspection incomplete: git ls-files failed for work folder");
     };
     let mut files = BTreeSet::new();
     for raw in bytes.split(|byte| *byte == 0) {
@@ -966,26 +977,54 @@ fn load_tracked_files(root: &Path) -> TrackedFiles {
         }
         files.insert(relative.replace('\\', "/"));
     }
-    TrackedFiles(files)
+    Ok(TrackedFiles(files))
 }
 
-fn git_output(root: &Path, args: &[&str]) -> Option<String> {
+fn git_output(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    output_cap: usize,
+) -> anyhow::Result<Option<String>> {
     let mut command = Command::new("git");
     command.arg("-C").arg(root).args(args);
-    let bytes = run_git_bytes(&mut command)?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let Some(bytes) = run_git_bytes(&mut command, timeout, output_cap)? else {
+        return Ok(None);
+    };
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-fn run_git_bytes(command: &mut Command) -> Option<Vec<u8>> {
+fn run_git_bytes(
+    command: &mut Command,
+    timeout: Duration,
+    output_cap: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let outcome = crate::bounded_process::run_with_timeout(command, GIT_TIMEOUT).ok()?;
-    if !outcome.success() {
-        return None;
+    let options = crate::bounded_process::BoundedProcessOptions {
+        stream_limit_bytes: output_cap,
+        ..Default::default()
+    };
+    let outcome = crate::bounded_process::run_with_timeout_and_options(
+        command,
+        timeout,
+        || false,
+        || false,
+        options,
+    )
+    .map_err(|error| anyhow::anyhow!("inspection incomplete: git command failed: {error}"))?;
+    if outcome.kind != crate::bounded_process::BoundedProcessOutcomeKind::Exited {
+        bail!("inspection incomplete: git command did not exit within the time limit");
     }
-    Some(outcome.stdout)
+    if outcome.stdout_dropped_bytes > 0 || outcome.stdout.len() > output_cap {
+        bail!("inspection incomplete: git output exceeded the {output_cap}-byte cap");
+    }
+    if !outcome.status.is_some_and(|status| status.success()) {
+        return Ok(None);
+    }
+    Ok(Some(outcome.stdout))
 }
 
 fn file_sha256(path: &Path, relative: &str) -> anyhow::Result<String> {
@@ -1192,6 +1231,45 @@ mod tests {
         let snapshot = snapshot_workspace(root, &[], SnapshotLimits::default()).unwrap();
         assert!(snapshot.entries.contains_key("src/__pycache__/tracked.pyc"));
         assert!(!snapshot.entries.contains_key("src/__pycache__/hidden.pyc"));
+    }
+
+    #[test]
+    fn failed_ls_files_is_inspection_incomplete() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
+        let mut init = Command::new("git");
+        init.arg("-C").arg(root).args(["init", "--quiet"]);
+        assert!(init.status().unwrap().success());
+        let mut add = Command::new("git");
+        add.arg("-C").arg(root).args(["add", "tracked.txt"]);
+        assert!(add.status().unwrap().success());
+        std::fs::write(root.join(".git/index"), "corrupt").unwrap();
+        let error = snapshot_workspace(root, &[], SnapshotLimits::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("inspection incomplete"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn git_output_over_cap_is_inspection_incomplete() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("long-tracked-filename.txt"), "tracked\n").unwrap();
+        let mut init = Command::new("git");
+        init.arg("-C").arg(root).args(["init", "--quiet"]);
+        assert!(init.status().unwrap().success());
+        let mut add = Command::new("git");
+        add.arg("-C")
+            .arg(root)
+            .args(["add", "long-tracked-filename.txt"]);
+        assert!(add.status().unwrap().success());
+        let error = load_tracked_files_with(root, Duration::from_secs(2), 8).unwrap_err();
+        assert!(
+            error.to_string().contains("inspection incomplete"),
+            "{error}"
+        );
     }
 
     #[test]

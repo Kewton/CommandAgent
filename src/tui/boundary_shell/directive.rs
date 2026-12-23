@@ -1033,11 +1033,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let events = root.path().join("events.jsonl");
         std::fs::write(&events, "").unwrap();
-        let raw = "repair README.md";
+        let raw = "OPENAI_API_KEY=abc";
+        let scrubbed = scrub_preview(raw, Some(&events), Some(root.path())).unwrap();
         assert_eq!(
-            scrub_preview(raw, Some(&events), Some(root.path())).unwrap(),
+            scrubbed,
             crate::eval_events::final_sink(raw, Some(&events), Some(root.path()))
         );
+        assert!(!scrubbed.contains("abc"));
     }
 
     #[test]
