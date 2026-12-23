@@ -304,7 +304,7 @@ fn pin_verified_contract(
         }
         if runtime.requires_completion_contract(&profile_id, request_goal, &capabilities) {
             return Err(
-                "the last successful interval did not record a completion contract path"
+                "the last successful interval did not record a completion contract path. Start a new Trial."
                     .to_string(),
             );
         }

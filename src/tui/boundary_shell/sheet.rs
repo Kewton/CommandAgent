@@ -25,6 +25,31 @@ pub fn generate(
         .map(|(sheet, _unmeasured_complete)| sheet)
 }
 
+pub fn generate_or_failed_fallback(
+    identity: &ConfirmationIdentity,
+    events_path: Option<&Path>,
+    command_succeeded: bool,
+    allow_failed_fallback: bool,
+) -> anyhow::Result<(GeneratedSheet, bool)> {
+    match generate_with_outcome(identity, events_path, command_succeeded) {
+        Ok(generated) => Ok(generated),
+        Err(error) if allow_failed_fallback => {
+            let reason = error.to_string();
+            Ok((
+                GeneratedSheet {
+                    markdown: format!(
+                        "# D-3c acceptance sheet\n\n## 2. Terminal projection\n\n- Status: failed\n\n## 5. Stop reason\n\n{reason}\n"
+                    ),
+                    full: false,
+                    section5: Some(reason),
+                },
+                false,
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// [`generate`] plus the structured unmeasured-completion outcome, so callers
 /// never have to recover success by scanning untrusted sheet text.
 pub fn generate_with_outcome(

@@ -1936,6 +1936,9 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                     }
                     Err(error) => panic!("{row}: check-again records unavailable: {error:?}"),
                 }
+                if matches!(child_result, "no_end_record" | "no_end_record_nonzero") {
+                    continue;
+                }
 
                 let mut restored =
                     BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()))

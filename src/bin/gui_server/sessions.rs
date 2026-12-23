@@ -315,7 +315,15 @@ pub async fn status(
     };
     let mut generated = cli_terminal
         .filter(|_| terminal_seen)
-        .map(|_| sheet::generate(confirmed.identity(), Some(&events_path), command_succeeded))
+        .map(|_| {
+            sheet::generate_or_failed_fallback(
+                confirmed.identity(),
+                Some(&events_path),
+                command_succeeded,
+                follow_up_failed,
+            )
+            .map(|(sheet, _unmeasured_complete)| sheet)
+        })
         .transpose()
         .map_err(internal)?;
     if let Some(sheet) = &mut generated {

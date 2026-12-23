@@ -490,6 +490,9 @@ function translateStopReason(reason: string | null | undefined): string | null {
     return null;
   }
   if (reason === "interrupted by user") return "ユーザー操作により中断されました。";
+  if (reason.includes("did not record a completion contract path")) {
+    return "完了の契約記録がないため確認できません。新しい Trial を始めてください。";
+  }
   return `記録された停止理由: ${reason.split("\n", 1)[0]}`;
 }
 

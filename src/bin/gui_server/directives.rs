@@ -127,6 +127,20 @@ impl Drop for CheckAgainLeaseGuard {
     }
 }
 
+struct StartLeaseGuard {
+    lease: TrialWorkspace,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for StartLeaseGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.lease.cancel_start(&self.id);
+        }
+    }
+}
+
 fn selection_missing() -> SessionError {
     GuiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -490,8 +504,12 @@ pub async fn confirm(
         .trial_workspace
         .acquire(&id)
         .map_err(workspace_conflict)?;
+    let mut start_guard = StartLeaseGuard {
+        lease: state.trial_workspace.clone(),
+        id: id.clone(),
+        armed: true,
+    };
     if let Err(error) = shell.confirm_directive(&hash) {
-        state.trial_workspace.cancel_start(&id);
         return Err(bad_request(error));
     }
     let continuation = shell.prepare_confirmed_continuation(
@@ -502,10 +520,7 @@ pub async fn confirm(
     );
     let continuation = match continuation {
         Ok(continuation) => continuation,
-        Err(error) => {
-            state.trial_workspace.cancel_start(&id);
-            return Err(bad_request(error));
-        }
+        Err(error) => return Err(bad_request(error)),
     };
     let response = ConfirmedContinuation {
         directive_hash: continuation.directive_hash.clone(),
@@ -516,15 +531,11 @@ pub async fn confirm(
         status: "starting",
     };
     let process_generation = response.process_generation.clone();
-    let prior_event_count = read_events(&events_path)
-        .await?
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count();
     let (started_tx, started_rx) = mpsc::channel();
     let lease = state.trial_workspace.clone();
     let lease_id = id.clone();
     let lease_events = events_path.clone();
+    start_guard.armed = false;
     std::thread::spawn(move || {
         let mut process_tree_gone = false;
         let error_tx = started_tx.clone();
@@ -545,12 +556,7 @@ pub async fn confirm(
             }
             Ok("delegated directive completed".to_string())
         });
-        lease.complete_after_process_since(
-            &lease_id,
-            &lease_events,
-            process_tree_gone,
-            prior_event_count,
-        );
+        lease.complete_after_process(&lease_id, &lease_events, process_tree_gone);
         if let Err(error) = result {
             let _ = error_tx.send(Err(error.to_string()));
             eprintln!("GUI directive continuation failed: {error:#}");

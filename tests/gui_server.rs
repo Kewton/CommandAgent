@@ -5297,11 +5297,7 @@ fn check_again_api_failure_success_lock_release_and_verdict_record() {
             "targets": ["README.md"]
         })),
     );
-    assert!(
-        confirmed.status == 202 || confirmed.status == 409,
-        "{}",
-        confirmed.body
-    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
     wait_for_session_gate(&server, &id, "gate_4", SESSION_STATE_TIMEOUT);
     wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
 
@@ -5458,6 +5454,10 @@ printf '%s\n' '{"event":"tui_command_stop","ok":false,"status":"failed","assuran
         .as_str()
         .unwrap()
         .to_string();
+    assert_eq!(
+        proposal.body.replace(&hash, "<directive_hash>"),
+        r#"{"directive_hash":"<directive_hash>","directive_round":1,"issued_gate":"gate_4","scrubbed_directive":"repair README","confirmation_required":true}"#
+    );
     let artifact = runs_dir(&workspace)
         .join(&id)
         .join("state/boundary-directives")
@@ -5508,20 +5508,220 @@ printf '%s\n' '{"event":"tui_command_stop","ok":false,"status":"failed","assuran
             "target_run_id",
         ]
     );
+    let mut confirmed_normalized = confirmed.body.clone();
+    for (value, placeholder) in [
+        (hash.as_str(), "<directive_hash>"),
+        (
+            confirmed_json["target_run_id"].as_str().unwrap(),
+            "<target_run_id>",
+        ),
+        (
+            confirmed_json["continuation_plan"].as_str().unwrap(),
+            "<continuation_plan>",
+        ),
+        (
+            confirmed_json["process_generation"].as_str().unwrap(),
+            "<process_generation>",
+        ),
+    ] {
+        confirmed_normalized = confirmed_normalized.replace(value, placeholder);
+    }
+    assert_eq!(
+        confirmed_normalized,
+        r#"{"directive_hash":"<directive_hash>","directive_round":1,"target_run_id":"<target_run_id>","continuation_plan":"<continuation_plan>","process_generation":"<process_generation>","status":"starting"}"#
+    );
     server.stop();
 }
 
 #[cfg(unix)]
 #[test]
-fn check_again_without_end_record_releases_lock_and_next_request_prepares() {
+fn check_again_without_end_record_keeps_recovery_required_and_blocks_next_requests() {
+    for continuation in ["    :\n    exit 0", "    exit 1"] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut server, id, _, _) = directive_gate3_fixture(&temp, continuation, &[]);
+        let proposed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "update README.md",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(proposed.status, 200, "{}", proposed.body);
+        let hash = proposed.json()["directive_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+        wait_for_recovery_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+        let lease = server.request("GET", "/api/trial-workspace", None);
+        assert_eq!(
+            lease.json(),
+            serde_json::json!({
+                "status": "recovery_required",
+                "session_id": id,
+            }),
+            "{}",
+            lease.body
+        );
+        let failed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/check-again"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(failed.status, 409, "{}", failed.body);
+        assert_eq!(
+            failed.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            failed.body
+        );
+        let next = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "next request",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(next.status, 200, "{}", next.body);
+        let next_hash = next.json()["directive_hash"].as_str().unwrap().to_string();
+        let next_confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{next_hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(next_confirmed.status, 409, "{}", next_confirmed.body);
+        assert_eq!(
+            next_confirmed.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            next_confirmed.body
+        );
+        server.stop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_up_without_end_record_and_live_grandchild_keeps_recovery_required() {
+    for launch in [
+        "    sleep 30 &\n    echo $! > grandchild.pid\n    exit 1",
+        "    python3 -c 'import os,time; os.setsid(); time.sleep(30)' &\n    echo $! > grandchild.pid\n    exit 1",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut server, id, _, execution) = directive_gate3_fixture(&temp, launch, &[]);
+        let proposed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "update README.md",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(proposed.status, 200, "{}", proposed.body);
+        let hash = proposed.json()["directive_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+        wait_for_recovery_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+        let lease = server.request("GET", "/api/trial-workspace", None);
+        assert_eq!(
+            lease.json(),
+            serde_json::json!({
+                "status": "recovery_required",
+                "session_id": id,
+            }),
+            "{}",
+            lease.body
+        );
+        let checked = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/check-again"),
+            Some(&serde_json::json!({})),
+        );
+        assert_eq!(checked.status, 409, "{}", checked.body);
+        assert_eq!(
+            checked.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            checked.body
+        );
+        let next = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({
+                "directive": "next request",
+                "permission": "any_file"
+            })),
+        );
+        assert_eq!(next.status, 200, "{}", next.body);
+        let next_hash = next.json()["directive_hash"].as_str().unwrap().to_string();
+        let next_confirmed = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives/{next_hash}"),
+            Some(&serde_json::json!({
+                "permission": "any_file",
+                "targets": []
+            })),
+        );
+        assert_eq!(next_confirmed.status, 409, "{}", next_confirmed.body);
+        assert_eq!(
+            next_confirmed.json()["code"],
+            "trial_workspace_recovery_required",
+            "{}",
+            next_confirmed.body
+        );
+        let pid: i32 = std::fs::read_to_string(execution.join("grandchild.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the PID was recorded by the fixture's own grandchild.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        server.stop();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_up_profile_mismatch_detail_shows_failure_and_allows_check_again_and_next_request() {
     let temp = tempfile::tempdir().unwrap();
-    let (mut server, id, _, _) = directive_gate3_fixture(&temp, "    :", &[]);
+    let stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"data","profile":"data"}"#;
+    let continuation = format!(
+        r#"    printf '%s\n' 'other' > other.txt
+    printf '%s\n' '{stop}' >> "$COMMANDAGENT_EVAL_EVENTS""#
+    );
+    let (mut server, id, _, execution) = directive_gate3_fixture(&temp, &continuation, &[]);
     let proposed = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
         Some(&serde_json::json!({
             "directive": "update README.md",
-            "permission": "any_file"
+            "permission": "only_these_files",
+            "targets": ["README.md"]
         })),
     );
     assert_eq!(proposed.status, 200, "{}", proposed.body);
@@ -5533,29 +5733,29 @@ fn check_again_without_end_record_releases_lock_and_next_request_prepares() {
         "POST",
         &format!("/api/sessions/{id}/directives/{hash}"),
         Some(&serde_json::json!({
-            "permission": "any_file",
-            "targets": []
+            "permission": "only_these_files",
+            "targets": ["README.md"]
         })),
     );
-    assert!(
-        confirmed.status == 202 || confirmed.status == 409,
-        "{}",
-        confirmed.body
-    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
     wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
-    let lease = server.request("GET", "/api/trial-workspace", None);
-    assert_eq!(lease.json()["status"], "idle", "{}", lease.body);
-    let failed = server.request(
+    let detail = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    let detail_json = detail.json();
+    assert!(
+        detail_json["gate"] == "gate_4" || detail_json["gate"] == "failure",
+        "{}",
+        detail.body
+    );
+    assert!(detail.body.contains("failed"), "{}", detail.body);
+    let checked = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives/check-again"),
         Some(&serde_json::json!({})),
     );
-    assert_eq!(failed.status, 200, "{}", failed.body);
-    assert_eq!(failed.json()["state"], "failed");
-    assert_eq!(
-        failed.json()["stop_reason"],
-        "could not confirm. Make another follow-up request."
-    );
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    assert_eq!(checked.json()["state"], "failed");
+    std::fs::remove_file(execution.join("other.txt")).unwrap();
     let next = server.request(
         "POST",
         &format!("/api/sessions/{id}/directives"),
@@ -5575,6 +5775,83 @@ fn check_again_without_end_record_releases_lock_and_next_request_prepares() {
         })),
     );
     assert_eq!(next_confirmed.status, 202, "{}", next_confirmed.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn directive_confirmation_failure_after_lock_releases_it_for_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let stop = r#"{"event":"tui_command_stop","ok":true,"status":"completed","assurance_level":"full","final_acceptance_status":"full_success","effective_profile":"python-cli","profile":"python-cli"}"#;
+    let continuation = format!(
+        r#"    printf '%s\n' 'other' > other.txt
+    printf '%s\n' '{stop}' >> "$COMMANDAGENT_EVAL_EVENTS""#
+    );
+    let (mut server, id, workspace, _) = directive_gate3_fixture(&temp, &continuation, &[]);
+    let first = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first_hash = first.json()["directive_hash"].as_str().unwrap().to_string();
+    let first_confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{first_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(first_confirmed.status, 202, "{}", first_confirmed.body);
+    wait_for_session_gate(&server, &id, "gate_4", SESSION_STATE_TIMEOUT);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let second = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "second request",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(second.status, 200, "{}", second.body);
+    let second_hash = second.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let metadata = runs_dir(&workspace)
+        .join(&id)
+        .join("state")
+        .join("boundary-directive-runs")
+        .join(format!("{}.json", first_hash.trim_start_matches("sha256:")));
+    let metadata_bytes = std::fs::read(&metadata).unwrap();
+    std::fs::remove_file(&metadata).unwrap();
+    let failed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{second_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(failed.status, 400, "{}", failed.body);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle", "{}", lease.body);
+    std::fs::write(&metadata, metadata_bytes).unwrap();
+    let retried = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{second_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(retried.status, 202, "{}", retried.body);
     server.stop();
 }
 
@@ -9080,6 +9357,31 @@ fn wait_for_idle_lease(server: &Server, timeout: Duration) {
             }
             let status = lease.json()["status"].clone();
             if status == "idle" {
+                gui_wait::Poll::Ready(())
+            } else {
+                gui_wait::Poll::Pending(format!("the trial workspace lease is {status}"))
+            }
+        },
+    );
+}
+
+#[cfg(unix)]
+fn wait_for_recovery_lease(server: &Server, timeout: Duration) {
+    let clock = gui_wait::SystemClock::new();
+    gui_wait::wait_for(
+        &clock,
+        "the trial workspace lease to require recovery",
+        timeout,
+        || {
+            let lease = server.request("GET", "/api/trial-workspace", None);
+            if lease.status != 200 {
+                return gui_wait::Poll::Failed(format!(
+                    "the trial workspace probe failed with status {}",
+                    lease.status
+                ));
+            }
+            let status = lease.json()["status"].clone();
+            if status == "recovery_required" {
                 gui_wait::Poll::Ready(())
             } else {
                 gui_wait::Poll::Pending(format!("the trial workspace lease is {status}"))

@@ -200,10 +200,7 @@ impl TrialWorkspace {
         prior_event_count: usize,
     ) {
         let terminal = terminal_after(events_path, prior_event_count);
-        let follow_up_ended = !terminal
-            && process_tree_gone
-            && follow_up_started_after(events_path, prior_event_count);
-        self.complete_with_terminal(session_id, terminal || follow_up_ended, process_tree_gone);
+        self.complete_with_terminal(session_id, terminal, process_tree_gone);
     }
 
     fn complete_with_terminal(&self, session_id: &str, terminal: bool, process_tree_gone: bool) {
@@ -239,33 +236,6 @@ fn terminal_after(events_path: &Path, prior_event_count: usize) -> bool {
         }
     }
     terminal
-}
-
-fn follow_up_started_after(events_path: &Path, prior_event_count: usize) -> bool {
-    let Ok(text) = std::fs::read_to_string(events_path) else {
-        return false;
-    };
-    let mut follow_up_open = false;
-    for line in text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .skip(prior_event_count)
-    {
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
-        match event.get("event").and_then(Value::as_str) {
-            Some("human_directive_continuation_started") => {
-                follow_up_open =
-                    event.get("host_verdict_required").and_then(Value::as_bool) == Some(true);
-            }
-            Some("tui_command_stop" | "run_stop" | "gui_trial_stop_completed") => {
-                follow_up_open = false;
-            }
-            _ => {}
-        }
-    }
-    follow_up_open
 }
 
 fn configure_workspace(repository: &Path, requested: &Path) -> anyhow::Result<ConfiguredWorkspace> {
@@ -369,49 +339,6 @@ mod tests {
             })
             .unwrap();
         assert!(terminal_after(&events, 1));
-    }
-
-    #[test]
-    fn follow_up_without_end_record_releases_lock_only_when_process_tree_is_gone() {
-        let temp = tempfile::tempdir().unwrap();
-        let events = temp.path().join("events.jsonl");
-        std::fs::write(
-            &events,
-            "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\"}\n\
-             {\"event\":\"human_directive_continuation_started\",\"host_verdict_required\":true}\n\
-             {\"event\":\"follow_up_child_outcome\",\"ok\":true}\n",
-        )
-        .unwrap();
-        let workspace = TrialWorkspace {
-            configured: None,
-            lease: Arc::new(Mutex::new(LeaseState::Running("session-408".to_string()))),
-        };
-        workspace.complete_after_process_since("session-408", &events, true, 1);
-        assert_eq!(workspace.lease_snapshot().unwrap(), LeaseSnapshot::Idle);
-
-        let grandchild_alive = TrialWorkspace {
-            configured: None,
-            lease: Arc::new(Mutex::new(LeaseState::Running("session-408".to_string()))),
-        };
-        grandchild_alive.complete_after_process_since("session-408", &events, false, 1);
-        assert_eq!(
-            grandchild_alive.lease_snapshot().unwrap(),
-            LeaseSnapshot::RecoveryRequired {
-                session_id: "session-408".to_string(),
-            }
-        );
-
-        let other_session = TrialWorkspace {
-            configured: None,
-            lease: Arc::new(Mutex::new(LeaseState::Running("session-409".to_string()))),
-        };
-        other_session.complete_after_process_since("session-408", &events, true, 1);
-        assert_eq!(
-            other_session.lease_snapshot().unwrap(),
-            LeaseSnapshot::Running {
-                session_id: "session-409".to_string(),
-            }
-        );
     }
 
     #[test]
