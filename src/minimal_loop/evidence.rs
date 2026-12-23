@@ -226,14 +226,25 @@ struct SourceFile {
     scan_content: String,
     route_bound: bool,
     comment_stripping_supported: bool,
+    root: Option<PathBuf>,
 }
 
 impl SourceFile {
+    #[cfg(test)]
     fn new(rel: String, content: String) -> Self {
-        Self::new_with_route_bound(rel, content, true)
+        Self::build(rel, content, true, None)
     }
 
-    fn new_with_route_bound(rel: String, content: String, route_bound: bool) -> Self {
+    fn new_with_route_bound_at_root(
+        rel: String,
+        content: String,
+        route_bound: bool,
+        root: &Path,
+    ) -> Self {
+        Self::build(rel, content, route_bound, Some(root.to_path_buf()))
+    }
+
+    fn build(rel: String, content: String, route_bound: bool, root: Option<PathBuf>) -> Self {
         let comment_stripping_supported = uses_c_family_lexical_comments(&rel);
         let (comments_stripped_strings_preserved, scan_content) = source_scan_texts(&rel, &content);
         Self {
@@ -243,6 +254,7 @@ impl SourceFile {
             scan_content,
             route_bound,
             comment_stripping_supported,
+            root,
         }
     }
 
@@ -1159,7 +1171,8 @@ fn artifact_obligation_evidence_with_hints_and_scan_text(
         }
         let content = std::fs::read_to_string(&full).unwrap_or_default();
         let route_bound = route_bound_files.contains(Path::new(path));
-        let file = SourceFile::new_with_route_bound(path.clone(), content, route_bound);
+        let file =
+            SourceFile::new_with_route_bound_at_root(path.clone(), content, route_bound, root);
         let role = artifact_role_for_file(&file);
         let evidence_kinds = if extra_scan_text.trim().is_empty() {
             evidence_kinds_for_file(&file, evidence_hint_tokens)
@@ -1481,10 +1494,11 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
             let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let file = SourceFile::new_with_route_bound(
+            let file = SourceFile::new_with_route_bound_at_root(
                 rel.clone(),
                 content,
                 route_bound_files.contains(Path::new(&rel)),
+                root,
             );
             evidence.test_files.push(file.clone());
             continue;
@@ -1495,10 +1509,11 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let file = SourceFile::new_with_route_bound(
+        let file = SourceFile::new_with_route_bound_at_root(
             rel.clone(),
             content,
             route_bound_files.contains(Path::new(&rel)),
+            root,
         );
         evidence.source_files.push(file);
     }
@@ -1634,9 +1649,11 @@ fn has_implementation_artifact(
             })
             || nextjs_route_bound_closure(root).contains(Path::new(path))
                 && root.join(path).is_file()
-                && artifact_role_for_file(&SourceFile::new(
+                && artifact_role_for_file(&SourceFile::new_with_route_bound_at_root(
                     path.clone(),
                     std::fs::read_to_string(root.join(path)).unwrap_or_default(),
+                    true,
+                    root,
                 ))
                 .satisfies_implementation()
     }) || route_bound_source_files(workspace)
@@ -2277,13 +2294,7 @@ fn looks_like_style_path(lower_path: &str) -> bool {
 
 fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     let lower_path = file.rel.to_ascii_lowercase();
-    let scaffold_source = if lower_path.ends_with(".py") {
-        python_scaffold_text::non_documentation_text(&file.content)
-            .unwrap_or_else(|| file.content.clone())
-    } else {
-        file.content.clone()
-    };
-    let lower = scaffold_source.to_ascii_lowercase();
+    let lower = file.content.to_ascii_lowercase();
     if file.content.trim().is_empty() {
         return true;
     }
@@ -2293,7 +2304,7 @@ fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     if crate::planner::profiles::nextjs::is_engine_owned_scaffold_page(&file.rel, &file.content) {
         return true;
     }
-    let placeholder = [
+    let marker_words = [
         "todo",
         "placeholder",
         "coming soon",
@@ -2301,10 +2312,25 @@ fn looks_like_scaffold_file(file: &SourceFile) -> bool {
         "press any key",
         "start screen",
         "title screen",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    placeholder && !source_file_has_interactive_ui(file) && !source_file_has_non_static_screen(file)
+    ];
+    let placeholder = marker_words.iter().any(|needle| lower.contains(needle));
+    if !placeholder
+        || source_file_has_interactive_ui(file)
+        || source_file_has_non_static_screen(file)
+    {
+        return false;
+    }
+    if lower_path.ends_with(".py")
+        && let Some(root) = file.root.as_deref()
+        && python_scaffold_text::confirmed_documentation_only_marker(
+            &file.content,
+            root,
+            &marker_words,
+        )
+    {
+        return false;
+    }
+    true
 }
 
 fn evidence_kinds_for_file(

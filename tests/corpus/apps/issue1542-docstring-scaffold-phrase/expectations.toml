@@ -32,6 +32,18 @@ fixtures/working_with_help_example.py = [
   "hello world",
   "def filter_lines(lines, pattern):"
 ]
+fixtures/working_with_comment_usage.py = [
+  "hello world",
+  "def filter_lines(lines, pattern):"
+]
+fixtures/working_with_multiline_help_example.py = [
+  "hello world",
+  "def filter_lines(lines, pattern):"
+]
+fixtures/scaffold_multiline_help_only.py = [
+  "hello world",
+  "parser.parse_args()"
+]
 fixtures/fixed_print.py = ["print(\"hello world\")"]
 fixtures/fixed_print_with_documentation.py = [
   "Usage:",
