@@ -17,11 +17,12 @@ use commandagent::tui::boundary_shell::confirmation::{
 use commandagent::tui::boundary_shell::pack_catalog;
 use commandagent::tui::boundary_shell::presentation::render_gate_one_for_gui;
 use commandagent::tui::boundary_shell::route::{
-    DeterministicResolution, ExplicitRouteBinding, RouteRequest,
+    DeterministicResolution, DeterministicRouteResult, ExplicitRouteBinding, RouteRequest,
     deterministic_route_excluding_top_level,
 };
 use commandagent::tui::boundary_shell::unmeasured_route::{
-    candidate_for as unmeasured_candidate_for, is_unmeasured_identity,
+    candidate_for as unmeasured_candidate_for, is_supported_unmeasured_pair,
+    is_unmeasured_identity, supported_intents_for, supported_pairs_description,
 };
 use serde::{Deserialize, Serialize};
 
@@ -118,7 +119,7 @@ pub(super) fn gate_one(
             request: &spec.goal,
             workspace,
             explicit: ExplicitRouteBinding {
-                profile: Some(profile),
+                profile: Some(profile.clone()),
                 intent: spec.intent,
                 ..ExplicitRouteBinding::default()
             },
@@ -134,33 +135,7 @@ pub(super) fn gate_one(
     } else if let Some(candidate) = unmeasured_candidate_for(&deterministic) {
         candidate
     } else {
-        let candidates = deterministic
-            .candidates
-            .iter()
-            .map(|candidate| {
-                format!(
-                    "{} × {} × {}",
-                    candidate.profile,
-                    candidate.intent.as_str(),
-                    candidate.family
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let message =
-            format!("Gate 1 requires one deterministic registered route; candidates: {candidates}");
-        let multiple_intents = deterministic.candidates.first().is_some_and(|first| {
-            deterministic
-                .candidates
-                .iter()
-                .skip(1)
-                .any(|candidate| candidate.intent != first.intent)
-        });
-        return Err(if spec.intent.is_none() && multiple_intents {
-            ambiguous_intent(message)
-        } else {
-            unprocessable(message)
-        });
+        return Err(rejection(spec, &deterministic, profile.as_str()));
     };
     let locator =
         PackLocator::with_extension_root(&state.repository_root, state.extension_root.clone());
@@ -219,6 +194,84 @@ pub(super) fn gate_one(
         .clone();
     let card = render_gate_one_for_gui(&identity, &locator).map_err(internal)?;
     Ok((shell, identity, card))
+}
+
+fn rejection(
+    spec: &SessionSpec,
+    deterministic: &DeterministicRouteResult,
+    profile: &str,
+) -> SessionError {
+    let candidates = deterministic
+        .candidates
+        .iter()
+        .map(|candidate| {
+            format!(
+                "{} × {} × {}",
+                candidate.profile,
+                candidate.intent.as_str(),
+                candidate.family
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let multiple_intents = deterministic.candidates.first().is_some_and(|first| {
+        deterministic
+            .candidates
+            .iter()
+            .skip(1)
+            .any(|candidate| candidate.intent != first.intent)
+    });
+    if spec.intent.is_none() && multiple_intents {
+        return ambiguous_intent(format!(
+            "Gate 1 requires one deterministic registered route; candidates: {candidates}"
+        ));
+    }
+    if deterministic.resolution == DeterministicResolution::ContradictoryExplicitBinding {
+        return unprocessable(
+            "Gate 1 cannot use the explicit profile and intent because they conflict with the request wording; remove the conflicting wording or choose the matching profile and intent, then retry.",
+        );
+    }
+    if deterministic.candidates.is_empty() {
+        return unprocessable(empty_candidates_message(spec, profile));
+    }
+    let family_observed = deterministic.observations.iter().any(|basis| {
+        basis.rule == "explicit.family"
+            || basis.rule == "request.family"
+            || basis.rule.starts_with("material.family.")
+    });
+    let guidance = if family_observed {
+        "keep one family term or remove the family wording, then retry"
+    } else {
+        "choose one profile and intent, then retry"
+    };
+    unprocessable(format!(
+        "Gate 1 requires one deterministic registered route; candidates: {candidates}; {guidance}"
+    ))
+}
+
+fn empty_candidates_message(spec: &SessionSpec, profile: &str) -> String {
+    let profile_name = descriptor_for_name(profile)
+        .map(|descriptor| descriptor.canonical)
+        .unwrap_or(profile);
+    let supported = supported_intents_for(profile_name);
+    match spec.intent {
+        Some(intent) if !is_supported_unmeasured_pair(profile_name, intent) => format!(
+            "Gate 1 does not support profile `{profile_name}` with intent `{}`. Choose a supported profile × intent pair ({}) or a supported intent, then retry.",
+            intent.as_str(),
+            supported_pairs_description()
+        ),
+        Some(intent) => format!(
+            "Gate 1 found no registered family for `{profile_name}` × `{}`. Remove family terms that do not belong to this profile and intent, or choose another profile and intent, then retry.",
+            intent.as_str()
+        ),
+        None if supported.is_empty() => format!(
+            "Gate 1 has no registered route for profile `{profile_name}`. Choose a supported profile × intent pair ({}), then retry.",
+            supported_pairs_description()
+        ),
+        None => format!(
+            "Gate 1 found no deterministic route for profile `{profile_name}`. Select an execution intent (create, fix, or investigate) or include a registered family term, then retry."
+        ),
+    }
 }
 
 fn validate_spec(spec: &SessionSpec) -> Result<(), SessionError> {

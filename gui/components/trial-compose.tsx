@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 
 import type { TrialRunState } from "../hooks/use-trial-run";
+import { unsupportedPairGuidance } from "../hooks/use-trial-compose";
 import { apiPath } from "../lib/base-path";
 import type { OllamaThink, TrialIntent, TrialWorkspaceLease } from "../lib/types";
 
@@ -26,6 +27,7 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
   const ollamaRoleSelected = spec.provider === "ollama" || spec.planner_provider === "ollama";
   const packPreselectionWarning =
     requestedPack !== null && trialOptions !== null && spec.pack !== requestedPack;
+  const pairGuidance = unsupportedPairGuidance(trialOptions, spec.profile, spec.intent);
 
   useEffect(() => {
     setRequestedPack(new URLSearchParams(window.location.search).get("pack"));
@@ -176,6 +178,11 @@ export function TrialCompose({ run }: { run: TrialRunState }) {
           <small className="trial-field-hint">
             自動判定は依頼文から推論します。明示した目的は Gate 1 で固定されます。
           </small>
+          {pairGuidance !== null && (
+            <small className="trial-model-warning" data-testid="trial-pair-guidance" role="status">
+              {pairGuidance}
+            </small>
+          )}
         </label>
         <label>
           検証パック
