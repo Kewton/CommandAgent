@@ -911,3 +911,25 @@ fn issue1541_multi_paragraph_goal_keeps_a_name_after_a_blank_line() {
     assert!(reason.contains("src/linecount/main.py"), "{reason}");
     assert!(reason.contains("src/app/main.py"), "{reason}");
 }
+
+#[test]
+fn issue1541_shrunk_phase_goal_is_not_read_as_a_user_name() {
+    let root = workspace(&["src/app/main.py"]);
+    let long_context = "Carry forward context. ".repeat(300);
+    let prompt = format!(
+        "Original ultra goal: Build a CLI with filtering\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: implement-filtering\nPhase task: Implement filtering and add src/filter/main.py for it.\n\nPrior ultra context:\n- {long_context}"
+    );
+    assert!(prompt.chars().count() > 4_000);
+    let mut plan = feature_plan(&prompt, "src/app/main.py");
+    let report =
+        crate::planner::sanitizer::sanitize_step_plan_against_policy(&mut plan, Some(root.path()));
+    assert!(!report.goal_truncations.is_empty(), "{report:?}");
+    assert!(
+        !plan.goal.starts_with("Original ultra goal:"),
+        "{}",
+        plan.goal
+    );
+    assert!(plan.goal.contains("src/filter/main.py"), "{}", plan.goal);
+
+    assert_eq!(assess(root.path(), &plan), EntryIdentity::Admitted);
+}

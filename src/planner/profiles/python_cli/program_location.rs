@@ -7,7 +7,7 @@
 //! existing programs return a correction instead of choosing a winner.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Component, Path};
 
 pub(crate) const DEFAULT_PACKAGE: &str = "app";
 
@@ -178,6 +178,11 @@ pub fn phase_id(text: &str) -> Option<&str> {
 /// request names more than one different program.
 pub fn requested_package(request: &str) -> Result<Option<String>, CorrectionNeeded> {
     let goal = request_goal(request)?;
+    requested_package_in_goal(goal)
+}
+
+/// Packages named by an already-extracted goal slice.
+pub(crate) fn requested_package_in_goal(goal: &str) -> Result<Option<String>, CorrectionNeeded> {
     let packages = requested_packages(goal);
     match packages.as_slice() {
         [] => Ok(None),
@@ -213,6 +218,10 @@ fn requested_packages(goal: &str) -> Vec<String> {
 }
 
 fn package_from_python_path(token: &str) -> Option<String> {
+    let mut token = token;
+    while let Some(rest) = token.strip_prefix("./") {
+        token = rest;
+    }
     let token = token.trim_matches('.');
     if token.is_empty()
         || token.contains(['<', '>'])
@@ -231,15 +240,44 @@ fn package_from_python_path(token: &str) -> Option<String> {
     {
         return None;
     }
+    let file_name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if matches!(file_name.as_str(), "setup.py" | "conftest.py")
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.py")
+    {
+        return None;
+    }
+    let dirs = path_dirs(path)?;
+    if dirs.iter().any(|dir| dir.eq_ignore_ascii_case("tests")) {
+        return None;
+    }
     let stem = path.file_stem()?.to_str()?;
-    let candidate = if stem.eq_ignore_ascii_case("main") {
-        let parent = path.parent()?.file_name()?.to_str()?;
-        (!parent.eq_ignore_ascii_case("src")).then_some(parent)?
+    let candidate = if dirs
+        .first()
+        .is_some_and(|dir| dir.eq_ignore_ascii_case("src"))
+        && dirs.len() >= 2
+    {
+        dirs[1].as_str()
+    } else if stem.eq_ignore_ascii_case("main") {
+        let parent = dirs.last()?;
+        (!parent.eq_ignore_ascii_case("src")).then_some(parent.as_str())?
     } else {
         stem
     };
     let package = python_package_from_project_name(candidate);
     safe_python_package_name(&package).then_some(package)
+}
+
+fn path_dirs(path: &Path) -> Option<Vec<String>> {
+    let mut dirs = Vec::new();
+    for component in path.parent()?.components() {
+        match component {
+            Component::Normal(part) => dirs.push(part.to_str()?.to_string()),
+            Component::CurDir | Component::RootDir => {}
+            _ => return None,
+        }
+    }
+    Some(dirs)
 }
 
 /// Decides the program location from the user's request and the existing
@@ -294,7 +332,7 @@ pub fn multiple_entries_message(packages: &[String]) -> CorrectionNeeded {
     CorrectionNeeded::new(
         CorrectionKind::MultipleExistingEntries,
         format!(
-            "python-cli program location is ambiguous: the workspace has {} src/<package>/main.py entries ({entries}); ask for a correction instead of choosing one",
+            "python-cli program location is ambiguous: the workspace has {} src/<package>/main.py entries ({entries}). The host does not choose one or delete files. Keep one src/<package>/main.py, remove or rename the others, then rerun; ask for a correction if you want the host to keep a specific program.",
             packages.len()
         ),
     )

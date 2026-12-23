@@ -1209,6 +1209,28 @@ SyntaxError: invalid syntax
     }
 
     #[test]
+    fn before_phase_two_source_entries_lists_both_paths_and_next_step() {
+        let dir = tempfile::tempdir().unwrap();
+        for package in ["alpha", "beta"] {
+            std::fs::create_dir_all(dir.path().join("src").join(package)).unwrap();
+            std::fs::write(
+                dir.path().join("src").join(package).join("main.py"),
+                "print('ok')\n",
+            )
+            .unwrap();
+        }
+
+        let error = crate::planner::profile::profile_before_phase(dir.path(), "python-cli")
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("src/alpha/main.py"), "{error}");
+        assert!(error.contains("src/beta/main.py"), "{error}");
+        assert!(error.contains("Keep one src/<package>/main.py"), "{error}");
+        assert!(error.contains("remove or rename the others"), "{error}");
+    }
+
+    #[test]
     fn complete_scaffold_never_overwrites_python_cli_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("src/custom_app")).unwrap();

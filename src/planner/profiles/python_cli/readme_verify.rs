@@ -11,7 +11,7 @@ use super::program_location;
 
 pub(crate) const CHECK_COMMAND: &str = "anvil-cli-check:readme_structure";
 const VERIFY_INSTRUCTION: &str =
-    "Verify that README.md contains a structurally bound cli/main.py usage example.";
+    "Verify that README.md contains a structurally bound usage example for the Python CLI.";
 
 pub(crate) fn canonicalize_step_plan(
     plan: &mut StepPlan,

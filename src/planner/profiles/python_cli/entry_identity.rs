@@ -50,8 +50,14 @@ pub(crate) fn admit(config: &Config, phase: Option<&str>, plan: &StepPlan) -> an
 /// guidance) is not read as a request to change the entry.
 pub fn assess(root: &Path, plan: &StepPlan) -> EntryIdentity {
     let existing = existing_entries(root);
-    let requested = match program_location::requested_package(&plan.goal) {
-        Ok(requested) => requested,
+    let requested = match program_location::parse_request_text(&plan.goal) {
+        Ok(program_location::RequestText::Phase { goal, .. }) => {
+            match program_location::requested_package_in_goal(goal) {
+                Ok(requested) => requested,
+                Err(issue) => return EntryIdentity::Repairable(issue.reason().to_string()),
+            }
+        }
+        Ok(program_location::RequestText::Plain(_)) => None,
         Err(issue) => return EntryIdentity::Repairable(issue.reason().to_string()),
     };
     if let Some(requested) = requested.as_deref()
