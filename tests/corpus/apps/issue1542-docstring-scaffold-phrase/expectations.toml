@@ -24,6 +24,10 @@ contains = []
 expect = "not_checked"
 
 [fixture_contains]
+fixtures/real_greet_main.py = [
+  "hello world",
+  "re.compile(args.pattern, flags)"
+]
 fixtures/working_with_docstring_usage.py = [
   "<<< \"hello world\"",
   "def filter_lines(lines, pattern):"

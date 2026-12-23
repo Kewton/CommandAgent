@@ -1164,21 +1164,34 @@ fn artifact_obligation_evidence_with_hints_and_scan_text(
 ) -> Vec<ArtifactObligationEvidence> {
     let mut out = Vec::new();
     let route_bound_files = nextjs_route_bound_closure(root);
-    for path in required_paths {
-        let full = root.join(path);
-        if !full.is_file() {
-            continue;
-        }
-        let content = std::fs::read_to_string(&full).unwrap_or_default();
-        let route_bound = route_bound_files.contains(Path::new(path));
-        let file =
-            SourceFile::new_with_route_bound_at_root(path.clone(), content, route_bound, root);
-        let role = artifact_role_for_file(&file);
+    let files = required_paths
+        .iter()
+        .filter_map(|path| {
+            let full = root.join(path);
+            if !full.is_file() {
+                return None;
+            }
+            let content = std::fs::read_to_string(&full).unwrap_or_default();
+            let route_bound = route_bound_files.contains(Path::new(path));
+            let file =
+                SourceFile::new_with_route_bound_at_root(path.clone(), content, route_bound, root);
+            Some((path.clone(), file))
+        })
+        .collect::<Vec<_>>();
+    let candidates = files
+        .iter()
+        .filter(|(_, file)| python_hello_world_candidate(file))
+        .map(|(_, file)| file.content.as_str())
+        .collect::<Vec<_>>();
+    python_scaffold_text::prime_input_processing_batch(root, &candidates);
+    for (path, file) in &files {
+        let route_bound = file.route_bound;
+        let role = artifact_role_for_file(file);
         let evidence_kinds = if extra_scan_text.trim().is_empty() {
-            evidence_kinds_for_file(&file, evidence_hint_tokens)
+            evidence_kinds_for_file(file, evidence_hint_tokens)
         } else {
             evidence_kinds_for_file_with_extra_scan_text(
-                &file,
+                file,
                 evidence_hint_tokens,
                 extra_scan_text,
             )
@@ -1517,6 +1530,13 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
         );
         evidence.source_files.push(file);
     }
+    let candidates = evidence
+        .source_files
+        .iter()
+        .filter(|file| python_hello_world_candidate(file))
+        .map(|file| file.content.as_str())
+        .collect::<Vec<_>>();
+    python_scaffold_text::prime_input_processing_batch(root, &candidates);
     evidence
 }
 
@@ -2292,6 +2312,39 @@ fn looks_like_style_path(lower_path: &str) -> bool {
         || lower_path.ends_with(".less")
 }
 
+const SCAFFOLD_MARKER_WORDS: [&str; 7] = [
+    "todo",
+    "placeholder",
+    "coming soon",
+    "hello world",
+    "press any key",
+    "start screen",
+    "title screen",
+];
+
+fn has_other_scaffold_marker(lower: &str) -> bool {
+    SCAFFOLD_MARKER_WORDS
+        .iter()
+        .any(|marker| *marker != "hello world" && lower.contains(marker))
+}
+
+fn python_hello_world_candidate(file: &SourceFile) -> bool {
+    let lower_path = file.rel.to_ascii_lowercase();
+    if file.content.trim().is_empty()
+        || lower_path.ends_with("layout.tsx")
+        || lower_path.ends_with("layout.jsx")
+        || crate::planner::profiles::nextjs::is_engine_owned_scaffold_page(&file.rel, &file.content)
+        || !lower_path.ends_with(".py")
+    {
+        return false;
+    }
+    let lower = file.content.to_ascii_lowercase();
+    lower.contains("hello world")
+        && !has_other_scaffold_marker(&lower)
+        && !source_file_has_interactive_ui(file)
+        && !source_file_has_non_static_screen(file)
+}
+
 fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     let lower_path = file.rel.to_ascii_lowercase();
     let lower = file.content.to_ascii_lowercase();
@@ -2304,23 +2357,16 @@ fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     if crate::planner::profiles::nextjs::is_engine_owned_scaffold_page(&file.rel, &file.content) {
         return true;
     }
-    let marker_words = [
-        "todo",
-        "placeholder",
-        "coming soon",
-        "hello world",
-        "press any key",
-        "start screen",
-        "title screen",
-    ];
-    let placeholder = marker_words.iter().any(|needle| lower.contains(needle));
+    let placeholder = SCAFFOLD_MARKER_WORDS
+        .iter()
+        .any(|needle| lower.contains(needle));
     if !placeholder
         || source_file_has_interactive_ui(file)
         || source_file_has_non_static_screen(file)
     {
         return false;
     }
-    if lower_path.ends_with(".py")
+    if python_hello_world_candidate(file)
         && let Some(root) = file.root.as_deref()
         && python_scaffold_text::confirmed_input_processing(&file.content, root)
     {

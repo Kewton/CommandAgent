@@ -1,9 +1,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use commandagent::minimal_loop::evidence::{
-    artifact_obligation_evidence, verify_runtime_acceptance,
-};
+use commandagent::minimal_loop::evidence::verify_runtime_acceptance;
 
 const FIXTURES: &str = "tests/corpus/apps/issue1542-docstring-scaffold-phrase/fixtures";
 
@@ -1015,158 +1013,638 @@ print(any(sys.stdin))
     ),
 ];
 
+const ROUND3_SCAFFOLD_CASES: &[(&str, &str)] = &[
+    (
+        "r3 fixed usage template",
+        r##"# TODO: implement
+import sys
+if len(sys.argv) == 1:
+    print(f"Usage: {sys.argv[0]} FILE")
+else:
+    pass
+"##,
+    ),
+    (
+        "r3 concat usage fixed plus done",
+        r##"# TODO: implement
+import sys
+if len(sys.argv) == 1:
+    print("usage: " + sys.argv[0])
+else:
+    pass
+print("done")
+"##,
+    ),
+    (
+        "r3 usage to stderr",
+        r##"# TODO: implement
+import sys
+if len(sys.argv) == 1:
+    print(f"Usage: {sys.argv[0]} FILE", file=sys.stderr)
+else:
+    pass
+"##,
+    ),
+    (
+        "r3 unknown option stderr then ok",
+        r##"# TODO
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument("--x")
+a = p.parse_args()
+if not a.x:
+    print("unknown option", file=sys.stderr)
+else:
+    print("ok")
+"##,
+    ),
+    (
+        "r3 TODO in printed string",
+        r##"import argparse
+parser = argparse.ArgumentParser(description="hello world")
+args = parser.parse_args()
+print(f"TODO: process {args.path}")
+"##,
+    ),
+    (
+        "r3 TODO real work",
+        r##"# TODO: real work
+import argparse
+parser = argparse.ArgumentParser(description="hello world")
+args = parser.parse_args()
+print("Processing", args.path)
+print("Done")
+"##,
+    ),
+    (
+        "r3 TODO in filter function",
+        r##"import argparse
+def filter_lines(lines, pattern):  # TODO: implement filtering
+    return lines
+parser = argparse.ArgumentParser(description="hello world")
+parser.add_argument("--pattern")
+args = parser.parse_args()
+print(filter_lines(["a"], args.pattern))
+"##,
+    ),
+    (
+        "r3 TODO docstring in process function",
+        r##"import argparse
+def process(text):
+    """TODO: implement."""
+    return text
+parser = argparse.ArgumentParser(description="hello world")
+args = parser.parse_args()
+print(process(args.text))
+"##,
+    ),
+    (
+        "r3 TODO process return None",
+        r##"import argparse
+def process():
+    # TODO
+    return None
+parser = argparse.ArgumentParser(description="hello world")
+args = parser.parse_args()
+process()
+print("processed", args.path)
+"##,
+    ),
+    (
+        "r3 TODO list per command",
+        r##"import argparse
+parser = argparse.ArgumentParser(description="hello world")
+parser.add_argument("cmd")
+args = parser.parse_args()
+if args.cmd == "list":
+    print("TODO: list")
+else:
+    print("Unknown command:", args.path)
+"##,
+    ),
+    (
+        "r3 fixed print only",
+        r##"
+"""hello world"""
+print("fixed")
+"##,
+    ),
+    (
+        "r3 print sys.argv[0] fixed",
+        r##"
+"""hello world"""
+import sys
+print(sys.argv[0])
+"##,
+    ),
+    (
+        "r3 print len(sys.argv) fixed",
+        r##"
+"""hello world"""
+import sys
+print(len(sys.argv))
+"##,
+    ),
+    (
+        "r3 print __doc__ fixed",
+        r##"
+"""hello world"""
+print(__doc__)
+"##,
+    ),
+    (
+        "r3 usage expression fixed",
+        r##"
+"""hello world"""
+import sys
+usage = "usage: " + sys.argv[0]
+print(usage)
+"##,
+    ),
+    (
+        "r3 stderr print excluded",
+        r##"
+"""hello world"""
+import sys
+print(sys.stdin.read(), file=sys.stderr)
+"##,
+    ),
+    (
+        "r3 stderr alias excluded",
+        r##"
+"""hello world"""
+import sys
+err = sys.stderr
+err.write(sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 parser description fixed",
+        r##"import argparse
+p = argparse.ArgumentParser(description="hello world")
+print(p.description)
+"##,
+    ),
+    (
+        "r3 format help fixed",
+        r##"import argparse
+p = argparse.ArgumentParser(description="hello world")
+print(p.format_help())
+"##,
+    ),
+    (
+        "r3 print help is not output",
+        r##"import argparse
+p = argparse.ArgumentParser(description="hello world")
+p.print_help()
+"##,
+    ),
+    (
+        "r3 if False output unreachable",
+        r##"
+"""hello world"""
+import sys
+if False:
+    print(sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 output after return",
+        r##"
+"""hello world"""
+import sys
+def main():
+    return
+    print(sys.stdin.read())
+main()
+"##,
+    ),
+    (
+        "r3 output after raise",
+        r##"
+"""hello world"""
+import sys
+def main():
+    raise RuntimeError("x")
+    print(sys.stdin.read())
+main()
+"##,
+    ),
+    (
+        "r3 reachable NotImplementedError",
+        r##"
+"""hello world"""
+import sys
+def main():
+    if len(sys.argv) < 2:
+        raise NotImplementedError
+    print(sys.argv[1])
+main()
+"##,
+    ),
+    (
+        "r3 marker outside documentation",
+        r##"
+"""hello world"""
+import sys
+print("hello world", sys.argv[1])
+"##,
+    ),
+    (
+        "r3 marker in variable",
+        r##"
+"""hello world"""
+import sys
+msg = "hello world"
+print(sys.argv[1])
+"##,
+    ),
+    (
+        "r3 marker in default value",
+        r##"
+"""hello world"""
+import sys
+def f(x="hello world"):
+    print(sys.argv[1])
+"##,
+    ),
+    (
+        "r3 fake parser help marker",
+        r##"
+"""hello world"""
+import sys
+class Parser:
+    def add_argument(self, *a, **kw):
+        pass
+p = Parser()
+p.add_argument("--x", help="hello world")
+print(sys.argv[1])
+"##,
+    ),
+    (
+        "r3 other marker placeholder",
+        r##"
+"""hello world placeholder"""
+import sys
+print(sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 other marker coming soon",
+        r##"
+"""hello world"""
+# coming soon
+import sys
+print(sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 other marker press any key",
+        r##"
+"""hello world"""
+import sys
+print("press any key", sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 other marker start screen",
+        r##"
+"""hello world"""
+import sys
+print("start screen", sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 other marker title screen",
+        r##"
+"""hello world"""
+import sys
+print("title screen", sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 other marker todo in docstring",
+        r##"
+"""hello world
+todo: later
+"""
+import sys
+print(sys.stdin.read())
+"##,
+    ),
+];
+
+const ROUND3_CORRECT_CASES: &[(&str, &str)] = &[
+    (
+        "r3 not implemented yet dynamic output",
+        r##"
+"""hello world"""
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("--path")
+args = parser.parse_args()
+print(f"Not implemented yet: {args.path}")
+"##,
+    ),
+    (
+        "r3 echo stdin lines",
+        r##"
+"""hello world"""
+import sys
+for line in sys.stdin:
+    print(line)
+"##,
+    ),
+    (
+        "r3 echo file unchanged",
+        r##"
+"""hello world"""
+import sys
+data = sys.stdin.read()
+open("out.txt", "w").write(data)
+"##,
+    ),
+    (
+        "r3 echo args",
+        r##"
+"""hello world"""
+import argparse
+p = argparse.ArgumentParser()
+a = p.parse_args()
+print(a)
+"##,
+    ),
+    (
+        "r3 echo greeting",
+        r##"
+"""hello world"""
+name = input()
+print(f"Hello, {name}!")
+"##,
+    ),
+    (
+        "r3 try except",
+        r##"
+"""hello world"""
+import sys
+try:
+    data = sys.stdin.read()
+except Exception:
+    data = ""
+print(data)
+"##,
+    ),
+    (
+        "r3 json",
+        r##"
+"""hello world"""
+import json
+import sys
+data = json.load(sys.stdin)
+print(json.dumps(data))
+"##,
+    ),
+    (
+        "r3 future annotations parse_args argv",
+        r##"
+"""hello world"""
+from __future__ import annotations
+import argparse
+def main(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--pattern")
+    a = p.parse_args(argv)
+    print(a.pattern)
+if __name__ == "__main__":
+    main()
+"##,
+    ),
+    (
+        "r3 list then for print",
+        r##"
+"""hello world"""
+import sys
+lines = []
+for line in sys.stdin:
+    lines.append(line.strip())
+for line in lines:
+    print(line)
+"##,
+    ),
+    (
+        "r3 count lines and words",
+        r##"
+"""hello world"""
+import sys
+text = sys.stdin.read()
+print(len(text.splitlines()), len(text.split()))
+"##,
+    ),
+    (
+        "r3 dedent help example",
+        r##"import argparse
+import sys
+import textwrap
+p = argparse.ArgumentParser(
+    description=textwrap.dedent(
+        """
+        hello world filter
+        """
+    )
+)
+p.add_argument("--pattern", required=True)
+a = p.parse_args()
+print(a.pattern)
+"##,
+    ),
+    (
+        "r3 add_parser help example",
+        r##"
+"""hello world"""
+import argparse
+import sys
+p = argparse.ArgumentParser()
+sub = p.add_subparsers()
+sp = sub.add_parser("run", help="hello world")
+a = p.parse_args()
+print(sys.argv[1])
+"##,
+    ),
+    (
+        "r3 function docstring marker",
+        r##"def process(x):
+    """hello world usage"""
+    return x
+print(process(input()))
+"##,
+    ),
+    (
+        "r3 comment marker",
+        r##"# hello world usage
+import sys
+print(sys.stdin.read())
+"##,
+    ),
+    (
+        "r3 multiline help marker",
+        r##"import argparse
+p = argparse.ArgumentParser(
+    description=(
+        "filter example: "
+        "hello world"
+    )
+)
+p.add_argument("--pattern", required=True, help="e.g. hello world")
+a = p.parse_args()
+print(a.pattern)
+"##,
+    ),
+];
+
+struct Case {
+    name: String,
+    target: &'static str,
+    source: String,
+}
+
+fn case(name: &str, source: &str, target: &'static str) -> Case {
+    Case {
+        name: name.to_string(),
+        target,
+        source: source.to_string(),
+    }
+}
+
+fn fixture_case(name: &str, target: &'static str) -> Case {
+    let source = std::fs::read_to_string(Path::new(FIXTURES).join(name)).unwrap();
+    case(name, &source, target)
+}
+
+fn static_cases(cases: &'static [(&'static str, &'static str)], target: &'static str) -> Vec<Case> {
+    cases
+        .iter()
+        .map(|(name, source)| case(name, source, target))
+        .collect()
+}
+
 #[derive(Debug)]
-struct Judgment {
-    role: String,
-    satisfies_implementation: bool,
+struct BatchOutcome {
     passed: bool,
     weak_evidence: Vec<String>,
+    roles: std::collections::BTreeMap<String, String>,
+    satisfies: std::collections::BTreeMap<String, bool>,
 }
 
-fn fixture_path(name: &str) -> std::path::PathBuf {
-    Path::new(FIXTURES).join(name)
-}
-
-fn judge_file(fixture: &str, target: &str) -> Judgment {
-    let source = std::fs::read_to_string(fixture_path(fixture)).unwrap();
-    judge_source(&source, target)
-}
-
-fn judge_source(source: &str, target: &str) -> Judgment {
+fn judge_batch(cases: &[Case]) -> BatchOutcome {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(target), source).unwrap();
-    let obligations = artifact_obligation_evidence(dir.path(), &[target.to_string()], &[]);
+    let mut paths = Vec::new();
+    for (index, item) in cases.iter().enumerate() {
+        let rel = format!("case{index:04}/{}", item.target);
+        let full = dir.path().join(&rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, &item.source).unwrap();
+        paths.push(rel);
+    }
     let report = verify_runtime_acceptance(
         dir.path(),
-        &[target.to_string()],
+        &paths,
         &[],
         &[],
         &["implementation_artifact".to_string()],
         &[],
         &[],
     );
-    Judgment {
-        role: obligations[0].role.clone(),
-        satisfies_implementation: obligations[0].satisfies_implementation,
+    assert_eq!(report.artifact_obligations.len(), cases.len());
+    let roles = report
+        .artifact_obligations
+        .iter()
+        .map(|item| (item.path.clone(), item.role.clone()))
+        .collect();
+    let satisfies = report
+        .artifact_obligations
+        .iter()
+        .map(|item| (item.path.clone(), item.satisfies_implementation))
+        .collect();
+    BatchOutcome {
         passed: report.passed,
         weak_evidence: report.weak_evidence,
+        roles,
+        satisfies,
     }
 }
 
-fn assert_implementation(fixture: &str) {
-    let judged = judge_file(fixture, "cli.py");
-    assert_eq!(judged.role, "implementation", "{fixture}: {judged:?}");
-    assert!(judged.satisfies_implementation, "{fixture}: {judged:?}");
-    assert!(judged.passed, "{fixture}: {judged:?}");
-}
-
-fn assert_scaffold(source: &str, name: &str) {
-    let judged = judge_source(source, "cli.py");
-    assert_eq!(judged.role, "scaffold", "{name}: {judged:?}");
-    assert!(!judged.satisfies_implementation, "{name}: {judged:?}");
-    assert!(!judged.passed, "{name}: {judged:?}");
-    assert!(
-        judged
-            .weak_evidence
-            .contains(&"non_implementation_obligation_only:scaffold".to_string()),
-        "{name}: {judged:?}"
-    );
-}
-
-fn python_working_program_with_hello_world_docstring_is_implementation() {
-    assert_implementation("working_with_docstring_usage.py");
-}
-
-fn python_working_program_with_hello_world_help_example_is_implementation() {
-    assert_implementation("working_with_help_example.py");
-}
-
-fn python_working_program_with_hello_world_comment_is_implementation() {
-    assert_implementation("working_with_comment_usage.py");
-}
-
-fn python_working_program_with_multiline_help_marker_is_implementation() {
-    assert_implementation("working_with_multiline_help_example.py");
-}
-
-fn python_fixed_print_program_stays_scaffold_with_and_without_documentation() {
-    for fixture in ["fixed_print.py", "fixed_print_with_documentation.py"] {
-        let judged = judge_file(fixture, "cli.py");
-        assert_eq!(judged.role, "scaffold", "{fixture}: {judged:?}");
-        assert!(!judged.satisfies_implementation, "{fixture}: {judged:?}");
-        assert!(!judged.passed, "{fixture}: {judged:?}");
-    }
-}
-
-fn correct_programs_with_input_processing_pass() {
-    for (name, source) in CORRECT_CASES {
-        let judged = judge_source(source, "cli.py");
-        assert_eq!(judged.role, "implementation", "{name}: {judged:?}");
-        assert!(judged.satisfies_implementation, "{name}: {judged:?}");
-        assert!(judged.passed, "{name}: {judged:?}");
-    }
-}
-
-fn python_scaffold_cases_without_real_processing_stay_scaffold() {
-    let mut false_passes = 0;
-    for (name, source) in STILL_SCAFFOLD_CASES {
-        let judged = judge_source(source, "cli.py");
-        if judged.passed {
-            false_passes += 1;
-        }
-        assert_eq!(judged.role, "scaffold", "{name}: {judged:?}");
-        assert!(!judged.satisfies_implementation, "{name}: {judged:?}");
-        assert!(!judged.passed, "{name}: {judged:?}");
-        assert!(
-            judged
-                .weak_evidence
-                .contains(&"non_implementation_obligation_only:scaffold".to_string()),
-            "{name}: {judged:?}"
+fn assert_batch_roles(cases: &[Case], outcome: &BatchOutcome, role: &str, satisfies: bool) {
+    for (index, item) in cases.iter().enumerate() {
+        let path = format!("case{index:04}/{}", item.target);
+        assert_eq!(
+            outcome.roles.get(&path).map(String::as_str),
+            Some(role),
+            "{}: {:?}",
+            item.name,
+            outcome
+        );
+        assert_eq!(
+            outcome.satisfies.get(&path).copied(),
+            Some(satisfies),
+            "{}: {:?}",
+            item.name,
+            outcome
         );
     }
-    assert_eq!(false_passes, 0);
-}
-
-fn python_syntax_error_sources_stay_scaffold() {
-    for (name, source) in SYNTAX_ERROR_CASES {
-        assert_scaffold(source, name);
-    }
-}
-
-fn python_unanalyzable_file_keeps_the_stricter_scaffold_result() {
-    let judged = judge_file("unanalyzable_unterminated_documentation.py", "cli.py");
-    assert_scaffold(
-        &std::fs::read_to_string(fixture_path("unanalyzable_unterminated_documentation.py"))
-            .unwrap(),
-        "unterminated docstring fixture",
-    );
-    assert_eq!(judged.role, "scaffold", "{judged:?}");
-    assert!(!judged.passed, "{judged:?}");
-}
-
-fn other_language_results_do_not_change() {
-    let judged = judge_file("other_language_comment.js", "cli.js");
-    assert_eq!(judged.role, "scaffold", "{judged:?}");
-    assert!(!judged.satisfies_implementation, "{judged:?}");
-    assert!(!judged.passed, "{judged:?}");
 }
 
 #[test]
-fn issue1542_python_scaffold_policy() {
-    python_working_program_with_hello_world_docstring_is_implementation();
-    python_working_program_with_hello_world_help_example_is_implementation();
-    python_working_program_with_hello_world_comment_is_implementation();
-    python_working_program_with_multiline_help_marker_is_implementation();
-    python_fixed_print_program_stays_scaffold_with_and_without_documentation();
-    correct_programs_with_input_processing_pass();
-    python_scaffold_cases_without_real_processing_stay_scaffold();
-    python_syntax_error_sources_stay_scaffold();
-    python_unanalyzable_file_keeps_the_stricter_scaffold_result();
-    other_language_results_do_not_change();
-    hostile_python_sources_do_not_hang_and_keep_the_old_judgment();
+fn correct_programs_become_implementation() {
+    let mut cases = static_cases(CORRECT_CASES, "cli.py");
+    for name in [
+        "working_with_docstring_usage.py",
+        "working_with_help_example.py",
+        "working_with_comment_usage.py",
+        "working_with_multiline_help_example.py",
+    ] {
+        cases.push(fixture_case(name, "cli.py"));
+    }
+    cases.extend(static_cases(ROUND3_CORRECT_CASES, "cli.py"));
+    let outcome = judge_batch(&cases);
+    assert_batch_roles(&cases, &outcome, "implementation", true);
+    assert!(outcome.passed, "{outcome:?}");
 }
 
-fn hostile_python_sources_do_not_hang_and_keep_the_old_judgment() {
+#[test]
+fn real_greet_program_becomes_implementation() {
+    let cases = vec![fixture_case("real_greet_main.py", "cli.py")];
+    let outcome = judge_batch(&cases);
+    assert_batch_roles(&cases, &outcome, "implementation", true);
+    assert!(outcome.passed, "{outcome:?}");
+}
+
+#[test]
+fn scaffold_programs_stay_scaffold() {
+    let mut cases = static_cases(STILL_SCAFFOLD_CASES, "cli.py");
+    cases.extend(static_cases(SYNTAX_ERROR_CASES, "cli.py"));
+    cases.extend(static_cases(ROUND3_SCAFFOLD_CASES, "cli.py"));
+    for name in [
+        "fixed_print.py",
+        "fixed_print_with_documentation.py",
+        "scaffold_multiline_help_only.py",
+        "unanalyzable_unterminated_documentation.py",
+    ] {
+        cases.push(fixture_case(name, "cli.py"));
+    }
+    cases.push(fixture_case("other_language_comment.js", "cli.js"));
+    let outcome = judge_batch(&cases);
+    assert_batch_roles(&cases, &outcome, "scaffold", false);
+    assert!(!outcome.passed, "{outcome:?}");
+    assert!(
+        outcome
+            .weak_evidence
+            .contains(&"non_implementation_obligation_only:scaffold".to_string()),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn hostile_python_sources_do_not_hang_and_keep_old_judgment() {
     let deep = format!(
         "\"\"\"hello world\"\"\"\nx = {}1{}\n",
         "(".repeat(5_000),
@@ -1177,18 +1655,17 @@ fn hostile_python_sources_do_not_hang_and_keep_the_old_judgment() {
         "a".repeat(300 * 1024)
     );
     let nul = "\"\"\"hello world\"\"\"\nprint(\"x\")\0\n".to_string();
-    for (name, source) in [
-        ("deep nesting", deep),
-        ("huge string", huge),
-        ("NUL bytes", nul),
-    ] {
-        let started = Instant::now();
-        let judged = judge_source(&source, "cli.py");
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "{name} took too long"
-        );
-        assert_eq!(judged.role, "scaffold", "{name}: {judged:?}");
-        assert!(!judged.passed, "{name}: {judged:?}");
-    }
+    let cases = vec![
+        case("deep nesting", &deep, "cli.py"),
+        case("huge string", &huge, "cli.py"),
+        case("NUL bytes", &nul, "cli.py"),
+    ];
+    let started = Instant::now();
+    let outcome = judge_batch(&cases);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "hostile batch took too long"
+    );
+    assert_batch_roles(&cases, &outcome, "scaffold", false);
+    assert!(!outcome.passed, "{outcome:?}");
 }
