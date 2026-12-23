@@ -121,10 +121,10 @@ fn normalize_target(raw: &str) -> anyhow::Result<String> {
 }
 
 pub fn validate_target_path(workspace: &Path, raw: &str) -> anyhow::Result<String> {
-    if raw.is_empty() || raw.trim() != raw {
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
         bail!("follow-up target path is not allowed");
     }
-    if raw.contains(['*', '?', '[', ']', '{', '}']) {
+    if raw.contains(['*', '?', '{', '}']) {
         bail!("follow-up target may not contain wildcards");
     }
     if raw.ends_with('/') {
@@ -142,6 +142,12 @@ pub fn validate_target_path(workspace: &Path, raw: &str) -> anyhow::Result<Strin
         .canonicalize()
         .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
     let candidate = workspace.join(&normalized);
+    if raw.contains(['[', ']'])
+        && !std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+    {
+        bail!("follow-up target may not contain wildcards");
+    }
     match std::fs::symlink_metadata(&candidate) {
         Ok(metadata) => {
             if metadata.file_type().is_dir() {
@@ -149,6 +155,9 @@ pub fn validate_target_path(workspace: &Path, raw: &str) -> anyhow::Result<Strin
             }
             if !metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
                 bail!("follow-up target path is not allowed");
+            }
+            if raw.contains(['[', ']']) && !metadata.file_type().is_file() {
+                bail!("follow-up target may not contain wildcards");
             }
             let resolved = crate::tools::path_guard::resolve_existing(workspace, &normalized)
                 .map_err(|_| anyhow::anyhow!("follow-up target path is not allowed"))?;
@@ -248,4 +257,70 @@ pub fn suggested_existing_targets(workspace: &Path, directive: &str) -> Vec<Stri
 fn forbidden_target_relative(relative: &str) -> bool {
     crate::tools::sensitive_path::relative_path_is_sensitive(Path::new(relative))
         || super::snapshot::relative_path_is_host_managed_target(relative)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_rules_allow_new_files_and_existing_bracket_paths_only() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::create_dir_all(root.join("src/app/[id]")).unwrap();
+        std::fs::create_dir_all(root.join("src/app/i")).unwrap();
+        std::fs::write(root.join("src/app/[id]/page.tsx"), "id\n").unwrap();
+        std::fs::write(root.join("src/app/i/page.tsx"), "i\n").unwrap();
+        std::fs::write(root.join("src/main.tsx"), "main\n").unwrap();
+
+        assert_eq!(
+            validate_target_path(root, "README.md").unwrap(),
+            "README.md"
+        );
+        assert_eq!(
+            validate_target_path(root, "src/app/[id]/page.tsx").unwrap(),
+            "src/app/[id]/page.tsx"
+        );
+        let suggestions = suggested_existing_targets(root, "change src/app/[id]/page.tsx only");
+        assert_eq!(
+            suggestions,
+            vec!["src/app/[id]/page.tsx".to_string()],
+            "{suggestions:?}"
+        );
+        let scope = FollowUpScope::only_these_files(["src/app/[id]/page.tsx".to_string()]).unwrap();
+        assert!(scope.allows("src/app/[id]/page.tsx"));
+        assert!(!scope.allows("src/app/i/page.tsx"));
+
+        for refused in [
+            "docs/new/[id]/page.tsx",
+            "src/*.tsx",
+            "src/?.tsx",
+            "bad\nname.md",
+            ".",
+            ".env",
+            ".git/config",
+            "../escape.md",
+        ] {
+            assert!(
+                validate_target_path(root, refused).is_err(),
+                "{refused:?} unexpectedly accepted"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outward_symlink_target_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.md"), "outside\n").unwrap();
+        symlink(
+            outside.path().join("secret.md"),
+            workspace.path().join("link.md"),
+        )
+        .unwrap();
+        assert!(validate_target_path(workspace.path(), "link.md").is_err());
+    }
 }

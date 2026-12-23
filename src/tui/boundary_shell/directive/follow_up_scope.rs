@@ -246,8 +246,8 @@ pub fn evaluate_host_verdict(
     check_ids: &[String],
     limits: SnapshotLimits,
 ) -> HostVerdict {
-    evaluate_host_verdict_with_capture(
-        workspace, baseline, pinned, child, check_ids, limits, None, None,
+    evaluate_host_verdict_inner(
+        workspace, baseline, pinned, child, check_ids, limits, None, None, false,
     )
 }
 
@@ -264,6 +264,34 @@ pub fn evaluate_host_verdict_with_capture(
     limits: SnapshotLimits,
     captured: Option<anyhow::Result<CapturedWorkspace>>,
     pinned_acceptance: Option<&FollowUpAcceptanceSnapshot>,
+) -> HostVerdict {
+    evaluate_host_verdict_inner(
+        workspace,
+        baseline,
+        pinned,
+        child,
+        check_ids,
+        limits,
+        captured,
+        pinned_acceptance.map(|snapshot| &snapshot.entries),
+        false,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "captured snapshot and pinned acceptance are explicit host verdict inputs"
+)]
+fn evaluate_host_verdict_inner(
+    workspace: &Path,
+    baseline: &FollowUpBaseline,
+    pinned: &PinnedContractChecks,
+    child: HostChildOutcome<'_>,
+    check_ids: &[String],
+    limits: SnapshotLimits,
+    captured: Option<anyhow::Result<CapturedWorkspace>>,
+    pinned_acceptance: Option<&BTreeMap<String, SnapshotEntry>>,
+    acceptance_snapshot_missing: bool,
 ) -> HostVerdict {
     let HostChildOutcome {
         ok: child_ok,
@@ -306,7 +334,8 @@ pub fn evaluate_host_verdict_with_capture(
             limits,
             &mut inspection_incomplete,
             acceptance_ok,
-            pinned_acceptance.map(|snapshot| &snapshot.entries),
+            acceptance_snapshot_missing,
+            pinned_acceptance,
         );
         if !run.excluded_locations.is_empty() {
             let mut merged = excluded_locations
@@ -423,6 +452,7 @@ fn run_pinned_checks(
     limits: SnapshotLimits,
     inspection_incomplete: &mut bool,
     acceptance_ok: bool,
+    acceptance_snapshot_missing: bool,
     pinned_acceptance: Option<&BTreeMap<String, SnapshotEntry>>,
 ) -> PinnedCheckRun {
     if let Some(error) = pinned.pin_error.as_deref() {
@@ -437,6 +467,23 @@ fn run_pinned_checks(
         };
     }
     if pinned.contract_absent && pinned.contract.is_none() {
+        if acceptance_snapshot_missing {
+            return PinnedCheckRun {
+                confirmed: false,
+                results: vec![
+                    CheckResult {
+                        id: "child_last_acceptance".to_string(),
+                        result: "not run".to_string(),
+                    },
+                    CheckResult {
+                        id: "workspace_after_check".to_string(),
+                        result: "not run".to_string(),
+                    },
+                ],
+                failure_reason: Some(ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()),
+                excluded_locations: Vec::new(),
+            };
+        }
         if let Some(pinned_entries) = pinned_acceptance
             && pre_entries != pinned_entries
         {
@@ -925,6 +972,11 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
     });
     let end_ok = end_event.and_then(|event| event.get("ok").and_then(Value::as_bool));
     let plan_workspace_path = string(marker, "continuation_plan_path").map(str::to_string);
+    let marker_permission = match string(marker, "follow_up_permission") {
+        Some("only_these_files") => FollowUpPermission::OnlyTheseFiles,
+        _ => FollowUpPermission::AnyFile,
+    };
+    let marker_targets = string_list(marker.get("follow_up_targets"));
     let mut projection = FollowUpProjection {
         state,
         directive_hash,
@@ -937,8 +989,8 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
         out_of_target_count: 0,
         excluded_locations: Vec::new(),
         check_results: Vec::new(),
-        permission: FollowUpPermission::AnyFile,
-        targets: Vec::new(),
+        permission: marker_permission,
+        targets: marker_targets,
         stop_reason: None,
         confirmed: false,
         inspection_incomplete: false,
@@ -1074,10 +1126,12 @@ impl CheckAgainError {
 }
 
 pub struct CheckAgainRecords {
+    pub state_root: PathBuf,
     pub projection: FollowUpProjection,
     pub baseline: FollowUpBaseline,
     pub pinned: PinnedContractChecks,
     pub check_ids: Vec<String>,
+    pub freeze_hash: String,
     pub acceptance_snapshot: Option<FollowUpAcceptanceSnapshot>,
 }
 
@@ -1136,15 +1190,20 @@ pub fn load_check_again_records(
             &projection.directive_target_run_id,
         )
         .map_err(|_| CheckAgainError::RecordsUnavailable)?;
-        Some(snapshot.ok_or(CheckAgainError::RecordsUnavailable)?)
+        if snapshot.is_none() && projection.state != FollowUpVerdictState::Pending {
+            return Err(CheckAgainError::RecordsUnavailable);
+        }
+        snapshot
     } else {
         None
     };
     Ok(CheckAgainRecords {
+        state_root: state_root.to_path_buf(),
         projection,
         baseline,
         pinned,
         check_ids: freeze.artifact().check_ids.clone(),
+        freeze_hash,
         acceptance_snapshot,
     })
 }
@@ -1170,7 +1229,10 @@ pub fn run_check_again(
     records: &CheckAgainRecords,
     limits: SnapshotLimits,
 ) -> anyhow::Result<HostVerdict> {
-    let verdict = evaluate_host_verdict_with_capture(
+    let acceptance_snapshot_missing = records.pinned.contract_absent
+        && records.pinned.contract.is_none()
+        && records.acceptance_snapshot.is_none();
+    let verdict = evaluate_host_verdict_inner(
         workspace,
         &records.baseline,
         &records.pinned,
@@ -1184,7 +1246,11 @@ pub fn run_check_again(
         &records.check_ids,
         limits,
         None,
-        records.acceptance_snapshot.as_ref(),
+        records
+            .acceptance_snapshot
+            .as_ref()
+            .map(|snapshot| &snapshot.entries),
+        acceptance_snapshot_missing,
     );
     emit_host_verdict(
         events_path,
@@ -1193,6 +1259,20 @@ pub fn run_check_again(
         &records.projection.directive_target_run_id,
         &records.baseline.scope,
         &verdict,
+    )?;
+    super::ensure_run_metadata_for_check_again(
+        &records.state_root.join("boundary-directive-runs"),
+        &records.projection.directive_hash,
+        records.projection.directive_round,
+        &records.projection.directive_target_run_id,
+        records
+            .projection
+            .plan_workspace_path
+            .as_deref()
+            .unwrap_or_default(),
+        &records.freeze_hash,
+        &records.check_ids,
+        verdict.passed,
     )?;
     crate::eval_events::append_event_failsafe(
         Some(events_path),
@@ -2157,5 +2237,297 @@ mod tests {
                 .iter()
                 .any(|item| { item.id == "workspace_after_check" && item.result == "failed" })
         );
+    }
+
+    fn contract_free_check_again_fixture(
+        workspace: &Path,
+        state_root: &Path,
+        events: &Path,
+        hash: &str,
+        pending: bool,
+        child_profile: &str,
+        write_metadata: bool,
+    ) -> String {
+        std::fs::write(workspace.join("README.md"), "doc\n").unwrap();
+        std::fs::write(
+            events,
+            format!(
+                "{}\n",
+                json!({
+                    "event": "tui_command_stop",
+                    "ok": true,
+                    "status": "completed",
+                    "assurance_level": "full",
+                    "final_acceptance_status": "full_success",
+                    "effective_profile": "data",
+                    "profile": "data",
+                })
+            ),
+        )
+        .unwrap();
+        let freeze =
+            crate::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace_request(
+                &state_root.join("boundary-regression-freezes"),
+                workspace,
+                events,
+                "run-001",
+                "data",
+                "inspect",
+                "analyze sales CSV",
+                &["C1".to_string()],
+            )
+            .unwrap();
+        assert!(freeze.artifact().pinned.contract_absent);
+        let plan_relative = ".commandagent/plans/round1.yaml";
+        let plan_path = workspace.join(plan_relative);
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_path,
+            format!("regression_freeze_hash: \"{}\"\n", freeze.hash()),
+        )
+        .unwrap();
+        capture_baseline(
+            workspace,
+            state_root,
+            hash,
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            Some(events),
+        )
+        .unwrap();
+        if write_metadata {
+            crate::tui::boundary_shell::directive::ensure_run_metadata_for_check_again(
+                &state_root.join("boundary-directive-runs"),
+                hash,
+                1,
+                "run-001",
+                plan_relative,
+                freeze.hash(),
+                &freeze.artifact().check_ids,
+                false,
+            )
+            .unwrap();
+        }
+        crate::eval_events::emit(
+            Some(events),
+            json!({
+                "event": "human_directive_continuation_started",
+                "directive_hash": hash,
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "host_verdict_required": true,
+                "follow_up_verdict_format": 2,
+                "continuation_plan_path": plan_relative,
+                "same_workspace": true,
+                "follow_up_permission": "any_file",
+                "follow_up_targets": [],
+            }),
+        );
+        crate::eval_events::emit(
+            Some(events),
+            json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": child_profile,
+                "profile": child_profile,
+            }),
+        );
+        if !pending {
+            crate::eval_events::emit(
+                Some(events),
+                json!({
+                    "event": "follow_up_host_verdict",
+                    "directive_hash": hash,
+                    "directive_round": 1,
+                    "directive_target_run_id": "run-001",
+                    "ok": false,
+                    "verdict": "failed",
+                    "confirmed": false,
+                    "inspection_incomplete": false,
+                    "stop_reason": "child failed",
+                    "changed_files": [],
+                    "changed_file_count": 0,
+                    "changes": [],
+                    "out_of_target_files": [],
+                    "out_of_target_count": 0,
+                    "excluded_locations": [],
+                    "permission": "any_file",
+                    "targets": [],
+                    "check_results": [],
+                    "frozen_check_ids": ["C1"],
+                }),
+            );
+            crate::eval_events::emit(
+                Some(events),
+                json!({
+                    "event": "human_directive_continuation_stopped",
+                    "directive_hash": hash,
+                    "directive_round": 1,
+                    "directive_target_run_id": "run-001",
+                    "ok": false,
+                    "stop_reason": "child failed",
+                }),
+            );
+        }
+        freeze.hash().to_string()
+    }
+
+    #[test]
+    fn check_again_with_existing_failure_and_no_snapshot_never_succeeds() {
+        for child_profile in ["data", "python-cli"] {
+            let workspace = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let events = state.path().join("events.jsonl");
+            let hash = format!("sha256:{}", "f".repeat(64));
+            contract_free_check_again_fixture(
+                workspace.path(),
+                state.path(),
+                &events,
+                &hash,
+                false,
+                child_profile,
+                true,
+            );
+            let result = load_check_again_records(state.path(), workspace.path(), &events);
+            assert!(
+                matches!(result, Err(CheckAgainError::RecordsUnavailable)),
+                "{child_profile}: {:?}",
+                result.map(|_| ())
+            );
+        }
+    }
+
+    #[test]
+    fn check_again_pending_without_snapshot_records_failed_and_writes_run_metadata() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let events = state.path().join("events.jsonl");
+        let hash = format!("sha256:{}", "1".repeat(64));
+        let freeze_hash = contract_free_check_again_fixture(
+            workspace.path(),
+            state.path(),
+            &events,
+            &hash,
+            true,
+            "data",
+            false,
+        );
+        let records = load_check_again_records(state.path(), workspace.path(), &events).unwrap();
+        assert!(records.acceptance_snapshot.is_none());
+        let verdict = run_check_again(
+            workspace.path(),
+            &events,
+            &records,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        assert!(!verdict.passed);
+        assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+        assert!(verdict.confirmation_source.is_none());
+        assert!(
+            verdict
+                .check_results
+                .iter()
+                .any(|item| { item.id == "child_last_acceptance" && item.result == "not run" })
+        );
+        assert_eq!(
+            crate::tui::boundary_shell::directive::regression_freeze_hash_for(
+                &state.path().join("boundary-directive-runs"),
+                &hash
+            )
+            .unwrap()
+            .as_deref(),
+            Some(freeze_hash.as_str())
+        );
+        assert!(matches!(
+            load_check_again_records(state.path(), workspace.path(), &events),
+            Err(CheckAgainError::RecordsUnavailable)
+        ));
+    }
+
+    #[test]
+    fn run_check_again_contract_free_requires_pinned_acceptance_snapshot() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let events = state.path().join("events.jsonl");
+        let hash = format!("sha256:{}", "2".repeat(64));
+        contract_free_check_again_fixture(
+            workspace.path(),
+            state.path(),
+            &events,
+            &hash,
+            true,
+            "data",
+            false,
+        );
+        let baseline = load_baseline(state.path(), &hash).unwrap();
+        let captured =
+            capture_against_baseline(workspace.path(), &baseline, SnapshotLimits::default())
+                .unwrap();
+        persist_acceptance_snapshot(state.path(), &hash, 1, "run-001", &captured.entries).unwrap();
+
+        let records = load_check_again_records(state.path(), workspace.path(), &events).unwrap();
+        let unchanged = run_check_again(
+            workspace.path(),
+            &events,
+            &records,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        assert!(unchanged.passed, "{}", unchanged.stop_reason);
+        assert_eq!(
+            unchanged.confirmation_source.as_deref(),
+            Some("confirmed by the child's last acceptance")
+        );
+
+        let changed_workspace = tempfile::tempdir().unwrap();
+        let changed_state = tempfile::tempdir().unwrap();
+        let changed_events = changed_state.path().join("events.jsonl");
+        let changed_hash = format!("sha256:{}", "3".repeat(64));
+        contract_free_check_again_fixture(
+            changed_workspace.path(),
+            changed_state.path(),
+            &changed_events,
+            &changed_hash,
+            true,
+            "data",
+            false,
+        );
+        let baseline = load_baseline(changed_state.path(), &changed_hash).unwrap();
+        let captured = capture_against_baseline(
+            changed_workspace.path(),
+            &baseline,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        persist_acceptance_snapshot(
+            changed_state.path(),
+            &changed_hash,
+            1,
+            "run-001",
+            &captured.entries,
+        )
+        .unwrap();
+        std::fs::write(changed_workspace.path().join("README.md"), "changed\n").unwrap();
+        let records = load_check_again_records(
+            changed_state.path(),
+            changed_workspace.path(),
+            &changed_events,
+        )
+        .unwrap();
+        let changed = run_check_again(
+            changed_workspace.path(),
+            &changed_events,
+            &records,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        assert!(!changed.passed);
+        assert_eq!(changed.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+        assert!(changed.confirmation_source.is_none());
     }
 }

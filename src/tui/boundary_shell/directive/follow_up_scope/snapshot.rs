@@ -26,6 +26,7 @@ const HOST_MANAGED_STATE_DIRECTORIES: &[&str] = &[
     "boundary-sheets",
     "boundary-recovery-run-confirmations",
     "boundary-follow-up-scopes",
+    "boundary-follow-up-acceptance",
 ];
 const HOST_MANAGED_WORKSPACE_DIRECTORIES: &[&str] = &[
     ".commandagent",

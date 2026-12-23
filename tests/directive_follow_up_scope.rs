@@ -1146,3 +1146,85 @@ fn follow_up_dead_ends_continue_as_gate_three_with_last_success_checks_and_basel
         assert_eq!(carried.scope, baseline.scope, "{mode}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn incomplete_follow_up_comparison_continues_after_the_cause_is_fixed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::write(root.join("README.md"), "OK\n").unwrap();
+    write_contract(
+        root,
+        &["README.md"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
+    let directive = shell
+        .begin_directive("first follow-up", "run-001", 1)
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    let freeze_hash = continuation
+        .regression_freeze
+        .as_ref()
+        .unwrap()
+        .hash()
+        .to_string();
+    let baseline = load_baseline(root, directive.hash()).unwrap();
+    let blocked = root.join("blocked.txt");
+    std::fs::write(&blocked, "blocked\n").unwrap();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let closure_events = events.clone();
+    let closure_root = root.to_path_buf();
+    let result = shell.dispatch_directive(&continuation, || -> anyhow::Result<String> {
+        std::fs::write(closure_root.join("README.md"), "updated\n").unwrap();
+        emit_full_follow_up_stop(&closure_events);
+        Ok("modified".to_string())
+    });
+    assert!(result.is_err(), "{result:?}");
+    let recorded = event_lines(&events);
+    let verdict = recorded
+        .iter()
+        .find(|event| {
+            event.get("event").and_then(Value::as_str) == Some("follow_up_host_verdict")
+                && event.get("directive_hash").and_then(Value::as_str) == Some(directive.hash())
+        })
+        .expect("follow-up verdict");
+    assert_eq!(verdict["ok"], Value::Bool(false), "{verdict:?}");
+    assert_eq!(
+        verdict["inspection_incomplete"],
+        Value::Bool(true),
+        "{verdict:?}"
+    );
+
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::remove_file(&blocked).unwrap();
+    let mut restored =
+        BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()))
+            .with_workspace_root(root.to_path_buf());
+    let restored_identity = restored.restore_latest_terminal().unwrap().unwrap();
+    assert!(matches!(restored.state(), BoundaryState::FailureReady(_)));
+    let round = restored.next_directive_round("run-001").unwrap();
+    let directive2 = restored
+        .begin_directive("second follow-up", "run-001", round)
+        .unwrap()
+        .clone();
+    assert_eq!(directive2.artifact().issued_gate, "gate_3");
+    restored.confirm_directive(directive2.hash()).unwrap();
+    let continuation2 = restored
+        .prepare_confirmed_continuation(root, &events, &restored_identity, &directive2)
+        .unwrap();
+    let freeze = continuation2.regression_freeze.as_ref().unwrap();
+    assert_eq!(freeze.hash(), freeze_hash);
+    let carried = load_baseline(root, directive2.hash()).unwrap();
+    assert_eq!(carried.entries, baseline.entries);
+    assert_eq!(carried.scope, baseline.scope);
+}

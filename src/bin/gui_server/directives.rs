@@ -187,6 +187,7 @@ fn parse_selection_scope(
     workspace: &FsPath,
     permission_raw: &str,
     targets: Option<&[String]>,
+    allow_missing_any_file_targets: bool,
 ) -> Result<FollowUpScope, SessionError> {
     let Some(permission) = FollowUpPermission::parse(permission_raw) else {
         return Err(selection_invalid());
@@ -194,6 +195,9 @@ fn parse_selection_scope(
     match permission {
         FollowUpPermission::AnyFile => {
             let Some(targets) = targets else {
+                if allow_missing_any_file_targets {
+                    return Ok(FollowUpScope::any_file());
+                }
                 return Err(selection_missing());
             };
             if !targets.is_empty() {
@@ -210,6 +214,9 @@ fn parse_selection_scope(
             }
             let mut normalized = std::collections::BTreeSet::new();
             for raw in targets {
+                if super::public_projection::text(raw.as_str(), workspace) != raw.as_str() {
+                    return Err(selection_invalid());
+                }
                 let target =
                     validate_target_path(workspace, raw).map_err(|_| selection_invalid())?;
                 if !normalized.insert(target) {
@@ -228,7 +235,7 @@ fn parse_proposal_selection(
     let Some(permission) = request.permission.as_deref() else {
         return Ok(None);
     };
-    parse_selection_scope(workspace, permission, request.targets.as_deref()).map(Some)
+    parse_selection_scope(workspace, permission, request.targets.as_deref(), true).map(Some)
 }
 
 fn parse_confirm_selection(
@@ -238,7 +245,7 @@ fn parse_confirm_selection(
     let Some(permission) = request.permission.as_deref() else {
         return Err(selection_missing());
     };
-    parse_selection_scope(workspace, permission, request.targets.as_deref())
+    parse_selection_scope(workspace, permission, request.targets.as_deref(), false)
 }
 
 fn event_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -417,6 +424,7 @@ pub async fn confirm(
     if rejection_too_large {
         return Err(payload_too_large());
     }
+    let malformed_body = body.as_ref().err().is_some();
     let request_body = body.ok().map(|Json(request)| request);
     let paths = SessionPaths::existing(&workspace, &id)
         .map_err(|_| not_found("session run path is not safely readable"))?
@@ -443,6 +451,11 @@ pub async fn confirm(
         ));
     }
     if expected_gate == "gate_3" {
+        if malformed_body {
+            return Err(unprocessable(
+                "confirmation request body must be a valid JSON object",
+            ));
+        }
         if directive_loaded.artifact().proposal_version != Some(2)
             || directive_loaded.artifact().follow_up_scope.is_none()
         {
@@ -700,4 +713,110 @@ pub async fn check_again(
             .collect(),
         check_results,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(
+        directive: &str,
+        permission: Option<&str>,
+        targets: Option<Vec<&str>>,
+    ) -> DirectiveRequest {
+        DirectiveRequest {
+            directive: directive.to_string(),
+            permission: permission.map(str::to_string),
+            targets: targets.map(|values| values.into_iter().map(str::to_string).collect()),
+        }
+    }
+
+    #[test]
+    fn any_file_proposal_accepts_omitted_targets_but_confirmation_requires_them() {
+        let workspace = tempfile::tempdir().unwrap();
+        let proposal_request = request("update it", Some("any_file"), None);
+        let proposal = parse_proposal_selection(workspace.path(), &proposal_request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(proposal.permission, FollowUpPermission::AnyFile);
+        assert!(proposal.targets.is_empty());
+
+        let explicit_empty = request("update it", Some("any_file"), Some(Vec::new()));
+        assert!(
+            parse_proposal_selection(workspace.path(), &explicit_empty)
+                .unwrap()
+                .is_some()
+        );
+
+        let confirm = DirectiveConfirmRequest {
+            permission: Some("any_file".to_string()),
+            targets: None,
+        };
+        let error = parse_confirm_selection(workspace.path(), &confirm).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("trial_directive_selection_missing"),
+            "{error:?}"
+        );
+        let confirm_empty = DirectiveConfirmRequest {
+            permission: Some("any_file".to_string()),
+            targets: Some(Vec::new()),
+        };
+        assert_eq!(
+            parse_confirm_selection(workspace.path(), &confirm_empty).unwrap(),
+            FollowUpScope::any_file()
+        );
+    }
+
+    #[test]
+    fn selection_validation_refuses_redacted_or_missing_or_control_targets() {
+        let workspace = tempfile::tempdir().unwrap();
+        let canonical = workspace.path().canonicalize().unwrap();
+        let redacted_target = format!("notes-{}.md", canonical.display());
+        let error = parse_selection_scope(
+            &canonical,
+            "only_these_files",
+            Some(&[redacted_target.clone()]),
+            false,
+        )
+        .unwrap_err();
+        let rendered = format!("{error:?}");
+        assert!(
+            rendered.contains("trial_directive_selection_invalid"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(&canonical.to_string_lossy().to_string()),
+            "{rendered}"
+        );
+
+        std::fs::write(canonical.join("README.md"), "doc\n").unwrap();
+        for (permission, targets, expected_code) in [
+            (
+                "only_these_files",
+                None::<Vec<String>>,
+                "trial_directive_selection_missing",
+            ),
+            (
+                "only_these_files",
+                Some(vec![]),
+                "trial_directive_selection_invalid",
+            ),
+            (
+                "only_these_files",
+                Some(vec!["bad\nname.md".to_string()]),
+                "trial_directive_selection_invalid",
+            ),
+            ("unknown", Some(vec![]), "trial_directive_selection_invalid"),
+            (
+                "any_file",
+                Some(vec!["README.md".to_string()]),
+                "trial_directive_selection_invalid",
+            ),
+        ] {
+            let error = parse_selection_scope(&canonical, permission, targets.as_deref(), false)
+                .unwrap_err();
+            let rendered = format!("{error:?}");
+            assert!(rendered.contains(expected_code), "{permission}: {rendered}");
+        }
+    }
 }

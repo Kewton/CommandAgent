@@ -643,6 +643,58 @@ pub fn prepare_continuation(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "check-again metadata carries the pinned freeze and round identity explicitly"
+)]
+pub fn ensure_run_metadata_for_check_again(
+    root: &Path,
+    directive_hash: &str,
+    directive_round: u32,
+    target_run_id: &str,
+    continuation_plan_path: &str,
+    regression_freeze_hash: &str,
+    regression_check_ids: &[String],
+    ok: bool,
+) -> anyhow::Result<PathBuf> {
+    let suffix = directive_hash_suffix(directive_hash)?;
+    let path = root.join(format!("{suffix}.json"));
+    if let Some(existing) = load_run_metadata(root, directive_hash)? {
+        if existing.directive_round != directive_round
+            || existing.target_run_id != target_run_id
+            || existing.regression_freeze_hash.as_deref() != Some(regression_freeze_hash)
+            || existing.regression_check_ids.as_deref() != Some(regression_check_ids)
+        {
+            bail!("existing directive run metadata pins different follow-up records");
+        }
+        return Ok(path);
+    }
+    let metadata = DirectiveRunMetadata {
+        schema_version: DIRECTIVE_SCHEMA_VERSION,
+        directive_round,
+        directive_hash: directive_hash.to_string(),
+        target_run_id: target_run_id.to_string(),
+        continuation_plan_path: continuation_plan_path.to_string(),
+        same_workspace: true,
+        ok,
+        regression_freeze_hash: Some(regression_freeze_hash.to_string()),
+        regression_check_ids: Some(regression_check_ids.to_vec()),
+    };
+    validate_run_metadata(&metadata)?;
+    let mut bytes = serde_json::to_vec_pretty(&metadata)?;
+    bytes.push(b'\n');
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create directive run metadata directory {}", root.display()))?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("create directive run metadata {}", path.display()))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(path)
+}
+
 pub fn persist_run_metadata(
     root: &Path,
     continuation: &DirectiveContinuation,

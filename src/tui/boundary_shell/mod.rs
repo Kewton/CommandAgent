@@ -982,6 +982,10 @@ impl BoundaryShell {
             started_event["host_verdict_required"] = json!(true);
             started_event["follow_up_verdict_format"] = json!(2);
         }
+        if let Some((baseline, _, _)) = &follow_up {
+            started_event["follow_up_permission"] = json!(baseline.scope.permission.as_str());
+            started_event["follow_up_targets"] = json!(baseline.scope.targets);
+        }
         if let Some(events_path) = self.audit_events_path.as_deref() {
             crate::eval_events::append_event_failsafe(Some(events_path), started_event)?;
         }
@@ -1016,20 +1020,12 @@ impl BoundaryShell {
                 let limits = directive::follow_up_scope::SnapshotLimits::default();
                 let contract_absent = freeze.artifact().pinned.contract_absent
                     && freeze.artifact().pinned.contract.is_none();
-                let captured = match directive::follow_up_scope::capture_against_baseline(
+                let captured = directive::follow_up_scope::capture_against_baseline(
                     workspace, baseline, limits,
-                ) {
-                    Ok(captured) if contract_absent => {
-                        directive::follow_up_scope::persist_acceptance_snapshot(
-                            state_root,
-                            &continuation.directive_hash,
-                            continuation.directive_round,
-                            &continuation.target_run_id,
-                            &captured.entries,
-                        )
-                        .map(|()| captured)
-                    }
-                    captured => captured,
+                );
+                let captured_entries = match &captured {
+                    Ok(captured) => Some(captured.entries.clone()),
+                    Err(_) => None,
                 };
                 let verdict = directive::follow_up_scope::evaluate_host_verdict_with_capture(
                     workspace,
@@ -1041,14 +1037,32 @@ impl BoundaryShell {
                     Some(captured),
                     None,
                 );
-                let verdict_write = directive::follow_up_scope::emit_host_verdict(
-                    events_path,
-                    &continuation.directive_hash,
-                    continuation.directive_round,
-                    &continuation.target_run_id,
-                    &baseline.scope,
-                    &verdict,
-                );
+                let snapshot_write = if contract_absent
+                    && child_ok
+                    && verdict.confirmation_source.is_some()
+                    && let Some(entries) = captured_entries.as_ref()
+                {
+                    directive::follow_up_scope::persist_acceptance_snapshot(
+                        state_root,
+                        &continuation.directive_hash,
+                        continuation.directive_round,
+                        &continuation.target_run_id,
+                        entries,
+                    )
+                } else {
+                    Ok(())
+                };
+                let verdict_write = match snapshot_write {
+                    Ok(()) => directive::follow_up_scope::emit_host_verdict(
+                        events_path,
+                        &continuation.directive_hash,
+                        continuation.directive_round,
+                        &continuation.target_run_id,
+                        &baseline.scope,
+                        &verdict,
+                    ),
+                    Err(error) => Err(error),
+                };
                 let verdict_write_error = verdict_write.err().map(|error| error.to_string());
                 let record_verdict = if verdict_write_error.is_none() && verdict.passed {
                     "passed".to_string()

@@ -292,12 +292,7 @@ async fn session_projection(
         .as_ref()
         .map(|projection| FollowUpSummary::from_projection(projection, execution_root));
     let segments = session_segments(&events, running_under_lease);
-    if running_under_lease
-        && follow_up_state == Some(FollowUpVerdictState::Failed)
-        && follow_up
-            .as_ref()
-            .is_some_and(|projection| !projection.later_run_started)
-    {
+    if running_under_lease && follow_up_state == Some(FollowUpVerdictState::Failed) {
         return SessionProjection {
             gate: Some("gate_2"),
             status: "running".to_string(),
@@ -825,20 +820,21 @@ mod tests {
             "stop_reason": "completed",
         }));
         write(&succeeded);
-        for running_under_lease in [false, true] {
-            let projection = session_projection(&path, temp.path(), running_under_lease).await;
-            assert_ne!(projection.status, "completed");
-            assert_eq!(projection.status, "failed");
-            assert_eq!(projection.gate, Some("gate_4"));
-            assert!(
-                projection
-                    .failure_diagnostics
-                    .stop_reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("follow-up confirmation still pending")),
-                "{:?}",
-                projection.failure_diagnostics
-            );
-        }
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_ne!(projection.status, "completed");
+        assert_eq!(projection.status, "failed");
+        assert_eq!(projection.gate, Some("gate_4"));
+        assert!(
+            projection
+                .failure_diagnostics
+                .stop_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("follow-up confirmation still pending")),
+            "{:?}",
+            projection.failure_diagnostics
+        );
+        let projection = session_projection(&path, temp.path(), true).await;
+        assert_eq!(projection.status, "running");
+        assert_eq!(projection.gate, Some("gate_2"));
     }
 }

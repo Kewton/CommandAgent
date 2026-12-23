@@ -3855,6 +3855,27 @@ fn session_index_requires_authentication_tracks_directories_and_caps_results() {
 
 #[cfg(unix)]
 #[test]
+fn check_again_route_is_not_captured_by_the_directive_hash_route() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut server = Server::start(
+        &workspace,
+        std::path::Path::new(env!("CARGO_BIN_EXE_commandagent")),
+    );
+    let id = uuid::Uuid::from_u128(9001).to_string();
+    let response = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({"unexpected": true})),
+    );
+    assert_eq!(response.status, 422, "{}", response.body);
+    assert_eq!(response.json()["code"], "trial_request_invalid");
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn session_index_reports_each_run_segment_after_a_follow_up() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
