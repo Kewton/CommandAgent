@@ -66,17 +66,8 @@ impl DomainProfile for PythonCliProfile {
 
     fn before_phase(&self, root: &Path) -> anyhow::Result<ProfileSnapshot> {
         let packages = program_location::existing_src_packages(root);
-        match packages.as_slice() {
-            [] => {}
-            [package] => {
-                let _ = write_absent(&root.join("pyproject.toml"), &canonical_pyproject(package))?;
-            }
-            many => {
-                return Err(anyhow::anyhow!(
-                    "{}",
-                    program_location::multiple_entries_message(many)
-                ));
-            }
+        if let [package] = packages.as_slice() {
+            let _ = write_absent(&root.join("pyproject.toml"), &canonical_pyproject(package))?;
         }
         Ok(ProfileSnapshot::None)
     }
@@ -631,10 +622,24 @@ fn compile_report(root: &Path) -> VerificationReport {
 }
 
 fn make_entrypoint_executable(root: &Path, goal: Option<&str>) -> anyhow::Result<bool> {
-    let Some(entrypoint) = entrypoint_path(root, goal) else {
-        return Ok(false);
-    };
-    make_path_executable(&entrypoint)
+    match program_location::resolve(root, goal.unwrap_or("")) {
+        Ok(location) => {
+            let path = root.join(location.entrypoint);
+            if !path.is_file() {
+                return Ok(false);
+            }
+            make_path_executable(&path)
+        }
+        Err(issue) if issue.is_multiple_existing_entries() => {
+            let mut changed = false;
+            for package in program_location::existing_src_packages(root) {
+                let path = root.join("src").join(package).join("main.py");
+                changed |= make_path_executable(&path)?;
+            }
+            Ok(changed)
+        }
+        Err(_) => Ok(false),
+    }
 }
 
 fn make_path_executable(path: &Path) -> anyhow::Result<bool> {
@@ -1209,7 +1214,7 @@ SyntaxError: invalid syntax
     }
 
     #[test]
-    fn before_phase_two_source_entries_lists_both_paths_and_next_step() {
+    fn before_phase_two_source_entries_continues_without_creating_pyproject() {
         let dir = tempfile::tempdir().unwrap();
         for package in ["alpha", "beta"] {
             std::fs::create_dir_all(dir.path().join("src").join(package)).unwrap();
@@ -1220,14 +1225,27 @@ SyntaxError: invalid syntax
             .unwrap();
         }
 
-        let error = crate::planner::profile::profile_before_phase(dir.path(), "python-cli")
-            .unwrap_err()
-            .to_string();
+        let snapshot = crate::planner::profile::profile_before_phase(dir.path(), "python-cli")
+            .expect("two entries must not stop before the phase");
 
-        assert!(error.contains("src/alpha/main.py"), "{error}");
-        assert!(error.contains("src/beta/main.py"), "{error}");
-        assert!(error.contains("Keep one src/<package>/main.py"), "{error}");
-        assert!(error.contains("remove or rename the others"), "{error}");
+        assert!(matches!(snapshot, ProfileSnapshot::None));
+        assert!(!dir.path().join("pyproject.toml").exists());
+        assert!(dir.path().join("src/alpha/main.py").is_file());
+        assert!(dir.path().join("src/beta/main.py").is_file());
+
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"app\"\n",
+        )
+        .unwrap();
+        let report = PythonCliProfile.verify_final(dir.path(), "Build a CLI");
+        let reason = report.primary_reason();
+        assert!(reason.contains("src/alpha/main.py"), "{reason}");
+        assert!(reason.contains("src/beta/main.py"), "{reason}");
+        assert!(
+            reason.contains("must have exactly one src/<package>/main.py"),
+            "{reason}"
+        );
     }
 
     #[test]
