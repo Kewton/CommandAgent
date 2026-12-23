@@ -516,6 +516,11 @@ pub async fn confirm(
         status: "starting",
     };
     let process_generation = response.process_generation.clone();
+    let prior_event_count = read_events(&events_path)
+        .await?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
     let (started_tx, started_rx) = mpsc::channel();
     let lease = state.trial_workspace.clone();
     let lease_id = id.clone();
@@ -540,7 +545,12 @@ pub async fn confirm(
             }
             Ok("delegated directive completed".to_string())
         });
-        lease.complete_after_process(&lease_id, &lease_events, process_tree_gone);
+        lease.complete_after_process_since(
+            &lease_id,
+            &lease_events,
+            process_tree_gone,
+            prior_event_count,
+        );
         if let Err(error) = result {
             let _ = error_tx.send(Err(error.to_string()));
             eprintln!("GUI directive continuation failed: {error:#}");
@@ -601,7 +611,9 @@ pub async fn check_again(
         id: id.clone(),
     };
     let events = parse_events(&read_events(&events_path).await?)?;
+    let process_alive = state.trial_processes.generation_for(&id).is_some();
     match current_terminal_state(&events) {
+        CurrentTerminalState::Running if !process_alive => {}
         CurrentTerminalState::Running => {
             return Err(session_conflict(
                 "the current execution interval is still running",

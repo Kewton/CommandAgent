@@ -1158,7 +1158,9 @@ pub fn load_check_again_records(
     let projection = project_follow_up(&events).ok_or(CheckAgainError::NotCheckable)?;
     if !matches!(
         projection.state,
-        FollowUpVerdictState::Pending | FollowUpVerdictState::Failed
+        FollowUpVerdictState::Running
+            | FollowUpVerdictState::Pending
+            | FollowUpVerdictState::Failed
     ) || projection.directive_hash.is_empty()
     {
         return Err(CheckAgainError::NotCheckable);
@@ -1191,7 +1193,9 @@ pub fn load_check_again_records(
         return Err(CheckAgainError::RecordsUnavailable);
     }
     let pinned = freeze.artifact().pinned.clone();
-    if pinned.pin_error.is_some() || (pinned.contract.is_none() && !pinned.contract_absent) {
+    if projection.state != FollowUpVerdictState::Pending
+        && (pinned.pin_error.is_some() || (pinned.contract.is_none() && !pinned.contract_absent))
+    {
         return Err(CheckAgainError::RecordsUnavailable);
     }
     let child_outcome = events
@@ -1267,7 +1271,10 @@ pub fn run_check_again(
                 && records.projection.child_succeeded
         }
     };
-    let force_unconfirmed_failure = !child_evidence_ok || acceptance_snapshot_missing;
+    let force_unconfirmed_failure = !child_evidence_ok
+        || acceptance_snapshot_missing
+        || (records.projection.state == FollowUpVerdictState::Pending
+            && records.pinned.pin_error.is_some());
     let verdict = evaluate_host_verdict_inner(
         workspace,
         &records.baseline,
@@ -2598,5 +2605,154 @@ mod tests {
         assert!(!changed.passed);
         assert_eq!(changed.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
         assert!(changed.confirmation_source.is_none());
+    }
+
+    #[test]
+    fn check_again_orphaned_running_state_records_failed_instead_of_refusing() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let events = state.path().join("events.jsonl");
+        let hash = format!("sha256:{}", "4".repeat(64));
+        contract_free_check_again_fixture(
+            workspace.path(),
+            state.path(),
+            &events,
+            &hash,
+            true,
+            "data",
+            true,
+        );
+        let recorded = std::fs::read_to_string(&events).unwrap();
+        let lines = recorded.lines().collect::<Vec<_>>();
+        std::fs::write(&events, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
+        let records = load_check_again_records(state.path(), workspace.path(), &events).unwrap();
+        assert_eq!(records.projection.state, FollowUpVerdictState::Running);
+        let verdict = run_check_again(
+            workspace.path(),
+            &events,
+            &records,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        assert!(!verdict.passed);
+        assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+        assert!(verdict.confirmation_source.is_none());
+    }
+
+    #[test]
+    fn check_again_pending_contract_missing_records_failed_without_running_checks() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let events = state.path().join("events.jsonl");
+        let hash = format!("sha256:{}", "5".repeat(64));
+        std::fs::write(workspace.path().join("README.md"), "doc\n").unwrap();
+        std::fs::write(
+            &events,
+            format!(
+                "{}\n",
+                json!({
+                    "event": "tui_command_stop",
+                    "ok": true,
+                    "status": "completed",
+                    "assurance_level": "full",
+                    "final_acceptance_status": "full_success",
+                    "effective_profile": "python-cli",
+                    "profile": "python-cli",
+                })
+            ),
+        )
+        .unwrap();
+        let freeze =
+            crate::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace_request(
+                &state.path().join("boundary-regression-freezes"),
+                workspace.path(),
+                &events,
+                "run-001",
+                "python-cli",
+                "create",
+                "create a Python CLI",
+                &["C1".to_string()],
+            )
+            .unwrap();
+        assert!(freeze.artifact().pinned.pin_error.is_some());
+        assert!(!freeze.artifact().pinned.contract_absent);
+        let plan_relative = ".commandagent/plans/round1.yaml";
+        let plan_path = workspace.path().join(plan_relative);
+        std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &plan_path,
+            format!("regression_freeze_hash: \"{}\"\n", freeze.hash()),
+        )
+        .unwrap();
+        capture_baseline(
+            workspace.path(),
+            state.path(),
+            &hash,
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            Some(&events),
+        )
+        .unwrap();
+        crate::eval_events::emit(
+            Some(&events),
+            json!({
+                "event": "human_directive_continuation_started",
+                "directive_hash": hash,
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "host_verdict_required": true,
+                "follow_up_verdict_format": 2,
+                "continuation_plan_path": plan_relative,
+                "same_workspace": true,
+                "follow_up_permission": "any_file",
+                "follow_up_targets": [],
+            }),
+        );
+        crate::eval_events::emit(
+            Some(&events),
+            json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "python-cli",
+                "profile": "python-cli",
+            }),
+        );
+        crate::eval_events::emit(
+            Some(&events),
+            json!({
+                "event": "follow_up_child_outcome",
+                "directive_hash": hash,
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": true,
+                "verification_ok": true,
+            }),
+        );
+        let records = load_check_again_records(state.path(), workspace.path(), &events).unwrap();
+        assert_eq!(records.projection.state, FollowUpVerdictState::Pending);
+        assert!(records.pinned.pin_error.is_some());
+        let verdict = run_check_again(
+            workspace.path(),
+            &events,
+            &records,
+            SnapshotLimits::default(),
+        )
+        .unwrap();
+        assert!(!verdict.passed);
+        assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+        assert!(verdict.confirmation_source.is_none());
+        assert_eq!(
+            crate::tui::boundary_shell::directive::regression_freeze_hash_for(
+                &state.path().join("boundary-directive-runs"),
+                &hash
+            )
+            .unwrap()
+            .as_deref(),
+            Some(freeze.hash())
+        );
     }
 }
