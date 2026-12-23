@@ -9,6 +9,9 @@ use commandagent::planner::pack::catalog::PackSource;
 use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, PackSelection, load_latest_confirmation,
 };
+use commandagent::tui::boundary_shell::directive::follow_up_scope::{
+    FollowUpVerdictState, project_follow_up,
+};
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,7 +19,8 @@ use uuid::Uuid;
 use super::AppState;
 use super::session_diagnostics::{FailureDiagnostics, project as project_diagnostics};
 use super::sessions::{
-    SessionError, display_event_interval, internal, require_trial, started_epoch_seconds,
+    FollowUpSummary, SessionError, display_event_interval, internal, require_trial,
+    started_epoch_seconds,
 };
 use super::workspace_policy::LeaseSnapshot;
 
@@ -41,6 +45,8 @@ struct SessionSummary {
     failure_diagnostics: FailureDiagnostics,
     pack: Option<SessionPack>,
     segments: Vec<SessionSegmentSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follow_up: Option<FollowUpSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,6 +70,7 @@ struct SessionProjection {
     status: String,
     failure_diagnostics: FailureDiagnostics,
     segments: Vec<SessionSegmentSummary>,
+    follow_up: Option<FollowUpSummary>,
 }
 
 pub async fn list(
@@ -130,6 +137,7 @@ pub async fn list(
                     .as_ref()
                     .and_then(|record| confirmed_pack(record.identity())),
                 segments: projection.segments,
+                follow_up: projection.follow_up,
             });
         }
     }
@@ -233,6 +241,7 @@ async fn session_projection(
                 status: "starting".to_string(),
                 failure_diagnostics: FailureDiagnostics::default(),
                 segments: Vec::new(),
+                follow_up: None,
             };
         }
         Err(_) => return unreadable_projection(),
@@ -272,16 +281,49 @@ async fn session_projection(
             status: "starting".to_string(),
             failure_diagnostics: FailureDiagnostics::default(),
             segments: Vec::new(),
+            follow_up: None,
         };
     }
     let (interval_start, _) = display_event_interval(&events);
+    let current_events = &events[interval_start..];
+    let follow_up = project_follow_up(&events);
+    let follow_up_state = follow_up.as_ref().map(|projection| projection.state);
+    let follow_up_summary = follow_up
+        .as_ref()
+        .map(|projection| FollowUpSummary::from_projection(projection, execution_root));
     let segments = session_segments(&events, running_under_lease);
-    if running_under_lease {
+    if follow_up_state == Some(FollowUpVerdictState::Pending) {
+        return SessionProjection {
+            gate: Some("gate_2"),
+            status: "verdict_pending".to_string(),
+            failure_diagnostics: FailureDiagnostics::default(),
+            segments,
+            follow_up: follow_up_summary,
+        };
+    }
+    if follow_up_state == Some(FollowUpVerdictState::Failed) {
+        let mut failure_diagnostics = project_diagnostics(current_events);
+        failure_diagnostics.stop_reason = follow_up
+            .as_ref()
+            .and_then(|projection| projection.stop_reason.as_deref())
+            .map(|value| super::public_projection::text(value, execution_root));
+        failure_diagnostics.redact_execution_root(execution_root);
+        return SessionProjection {
+            gate: Some("gate_4"),
+            status: "failed".to_string(),
+            failure_diagnostics,
+            segments,
+            follow_up: follow_up_summary,
+        };
+    }
+    let passed_follow_up = follow_up_state == Some(FollowUpVerdictState::Passed);
+    if running_under_lease && !passed_follow_up {
         return SessionProjection {
             gate: Some("gate_2"),
             status: "running".to_string(),
             failure_diagnostics: FailureDiagnostics::default(),
             segments,
+            follow_up: follow_up_summary,
         };
     }
     let terminal_is_current = terminal
@@ -293,10 +335,10 @@ async fn session_projection(
             status: "running".to_string(),
             failure_diagnostics: FailureDiagnostics::default(),
             segments,
+            follow_up: follow_up_summary,
         };
     }
     let full = terminal.as_ref().is_some_and(|(_, _, full)| *full);
-    let current_events = &events[interval_start..];
     let run_stop_status = current_events
         .iter()
         .rev()
@@ -313,6 +355,7 @@ async fn session_projection(
         status,
         failure_diagnostics,
         segments,
+        follow_up: follow_up_summary,
     }
 }
 
@@ -322,6 +365,7 @@ fn unreadable_projection() -> SessionProjection {
         status: "unreadable".to_string(),
         failure_diagnostics: FailureDiagnostics::default(),
         segments: Vec::new(),
+        follow_up: None,
     }
 }
 
@@ -331,7 +375,7 @@ fn session_segments(events: &[Value], running_under_lease: bool) -> Vec<SessionS
     for (index, event) in events.iter().enumerate() {
         let name = event.get("event").and_then(Value::as_str);
         if name == Some("human_directive_continuation_started") {
-            starts.push(index + 1);
+            starts.push(index);
             terminal_since_boundary = false;
         } else if matches!(name, Some("run_start" | "tui_command_start")) && terminal_since_boundary
         {
@@ -380,7 +424,9 @@ fn session_segments(events: &[Value], running_under_lease: bool) -> Vec<SessionS
 fn is_segment_stop_event(event: &Value) -> bool {
     matches!(
         event.get("event").and_then(Value::as_str),
-        Some("tui_command_stop" | "gui_trial_stop_completed" | "run_stop")
+        Some(
+            "tui_command_stop" | "gui_trial_stop_completed" | "run_stop" | "follow_up_host_verdict"
+        )
     )
 }
 
@@ -392,6 +438,23 @@ fn is_boundary_marker(event: &Value) -> bool {
 }
 
 fn segment_result(events: &[Value]) -> SessionSegmentSummary {
+    if let Some(projection) = project_follow_up(events) {
+        match projection.state {
+            FollowUpVerdictState::Pending => {
+                return SessionSegmentSummary {
+                    gate: Some("gate_2"),
+                    status: "verdict_pending".to_string(),
+                };
+            }
+            FollowUpVerdictState::Failed => {
+                return SessionSegmentSummary {
+                    gate: Some("gate_4"),
+                    status: "failed".to_string(),
+                };
+            }
+            FollowUpVerdictState::Passed | FollowUpVerdictState::Running => {}
+        }
+    }
     if let Some(event) = events.iter().rev().find(|event| {
         matches!(
             event.get("event").and_then(Value::as_str),
@@ -501,4 +564,115 @@ fn recorded_status(event: &Value) -> Option<String> {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         })
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn initial_stop() -> Value {
+        serde_json::json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+        })
+    }
+
+    fn marker() -> Value {
+        serde_json::json!({
+            "event": "human_directive_continuation_started",
+            "directive_hash": "sha256:aaa",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "host_verdict_required": true,
+        })
+    }
+
+    fn child_stop() -> Value {
+        serde_json::json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+            "effective_profile": "python-cli",
+        })
+    }
+
+    fn verdict(ok: bool) -> Value {
+        serde_json::json!({
+            "event": "follow_up_host_verdict",
+            "directive_hash": "sha256:aaa",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": ok,
+            "verdict": if ok { "passed" } else { "failed" },
+            "stop_reason": if ok { "completed" } else { "src/main.py [out-of-target]" },
+            "changed_files": ["src/main.py"],
+            "changes": [{"path": "src/main.py", "change": "modified"}],
+            "out_of_target_files": if ok { serde_json::json!([]) } else { serde_json::json!(["src/main.py"]) },
+            "excluded_locations": [],
+            "permission": "only_these_files",
+            "targets": ["README.md"],
+            "check_results": [],
+        })
+    }
+
+    #[test]
+    fn session_segments_use_the_follow_up_host_verdict() {
+        let pending = vec![initial_stop(), marker(), child_stop()];
+        let segments = session_segments(&pending, false);
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].status, "verdict_pending");
+        assert_eq!(segments[1].gate, Some("gate_2"));
+
+        let passed = vec![initial_stop(), marker(), child_stop(), verdict(true)];
+        let segments = session_segments(&passed, false);
+        assert_eq!(segments[1].status, "completed");
+        assert_eq!(segments[1].gate, Some("gate_3"));
+
+        let failed = vec![initial_stop(), marker(), child_stop(), verdict(false)];
+        let segments = session_segments(&failed, false);
+        assert_eq!(segments[1].status, "failed");
+        assert_eq!(segments[1].gate, Some("gate_4"));
+    }
+
+    #[tokio::test]
+    async fn session_projection_uses_the_follow_up_host_verdict_for_each_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        let write = |events: &[Value]| {
+            std::fs::write(
+                &path,
+                events
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n",
+            )
+            .unwrap();
+        };
+        write(&[initial_stop(), marker(), child_stop()]);
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_eq!(projection.status, "verdict_pending");
+        assert_eq!(projection.gate, Some("gate_2"));
+        assert!(projection.follow_up.is_some());
+
+        write(&[initial_stop(), marker(), child_stop(), verdict(false)]);
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_eq!(projection.status, "failed");
+        assert_eq!(projection.gate, Some("gate_4"));
+        assert_eq!(
+            projection.failure_diagnostics.stop_reason.as_deref(),
+            Some("src/main.py [out-of-target]")
+        );
+
+        write(&[initial_stop(), marker(), child_stop(), verdict(true)]);
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_eq!(projection.status, "completed");
+        assert_eq!(projection.gate, Some("gate_3"));
+    }
 }

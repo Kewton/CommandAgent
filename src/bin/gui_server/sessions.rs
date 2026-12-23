@@ -12,6 +12,9 @@ use commandagent::eval_events::failure_explanation::{
 use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, load_latest_confirmation,
 };
+use commandagent::tui::boundary_shell::directive::follow_up_scope::{
+    FollowUpProjection, FollowUpVerdictState, project_follow_up,
+};
 use commandagent::tui::boundary_shell::sheet;
 use commandagent::tui::boundary_shell::{BoundaryShell, BoundaryState};
 use serde::Serialize;
@@ -71,6 +74,86 @@ pub struct PolledSession {
     recovery_auto_run: RecoveryAutoRunStatus,
     recovery_manual_run: RecoveryManualRunStatus,
     recovery_plan: RecoveryPlanStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follow_up: Option<FollowUpSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct FollowUpSummary {
+    state: &'static str,
+    permission: String,
+    targets: Vec<String>,
+    changed_files: Vec<String>,
+    changes: Vec<FollowUpChangeSummary>,
+    out_of_target_files: Vec<String>,
+    excluded_locations: Vec<String>,
+    check_results: Vec<CheckResultSummary>,
+    stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FollowUpChangeSummary {
+    path: String,
+    change: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CheckResultSummary {
+    id: String,
+    result: String,
+}
+
+impl FollowUpSummary {
+    pub(super) fn from_projection(
+        projection: &FollowUpProjection,
+        execution_root: &FilePath,
+    ) -> Self {
+        let redact = |value: &str| super::public_projection::text(value, execution_root);
+        Self {
+            state: projection.state.as_str(),
+            permission: projection.permission.as_str().to_string(),
+            targets: projection
+                .targets
+                .iter()
+                .map(|value| redact(value))
+                .collect(),
+            changed_files: projection
+                .changed_files
+                .iter()
+                .map(|value| redact(value))
+                .collect(),
+            changes: projection
+                .changes
+                .iter()
+                .map(|change| FollowUpChangeSummary {
+                    path: redact(&change.path),
+                    change: change.change.as_str(),
+                    previous_path: change.previous_path.as_deref().map(redact),
+                })
+                .collect(),
+            out_of_target_files: projection
+                .out_of_target_files
+                .iter()
+                .map(|value| redact(value))
+                .collect(),
+            excluded_locations: projection
+                .excluded_locations
+                .iter()
+                .map(|value| redact(value))
+                .collect(),
+            check_results: projection
+                .check_results
+                .iter()
+                .map(|check| CheckResultSummary {
+                    id: check.id.clone(),
+                    result: check.result.clone(),
+                })
+                .collect(),
+            stop_reason: projection.stop_reason.as_deref().map(redact),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -140,6 +223,11 @@ pub async fn status(
     }
     let text = read_events(&events_path).await?;
     let events = parse_events(&text)?;
+    let follow_up = project_follow_up(&events);
+    let follow_up_state = follow_up.as_ref().map(|projection| projection.state);
+    let follow_up_pending = follow_up_state == Some(FollowUpVerdictState::Pending);
+    let follow_up_running = follow_up_state == Some(FollowUpVerdictState::Running);
+    let follow_up_failed = follow_up_state == Some(FollowUpVerdictState::Failed);
     let (current_event_start, interval_index) = display_event_interval(&events);
     let continuation_index = current_event_start.checked_sub(1);
     let current_events = &events[current_event_start..];
@@ -147,7 +235,7 @@ pub async fn status(
     let terminal = latest_terminal_event(current_events);
     let run_stop = latest_event(current_events, "run_stop");
     let terminal_is_current = terminal.is_some() && process_generation.is_none();
-    let terminal_seen = terminal_is_current;
+    let terminal_seen = terminal_is_current && !follow_up_pending && !follow_up_running;
     let mut terminal_details = current_terminal_details(&events, continuation_index, terminal_seen);
     redact_terminal_details(&mut terminal_details, &workspace);
     let mut failure_diagnostics = if terminal_seen {
@@ -155,6 +243,12 @@ pub async fn status(
     } else {
         FailureDiagnostics::default()
     };
+    if follow_up_failed && let Some(projection) = &follow_up {
+        failure_diagnostics.stop_reason = projection
+            .stop_reason
+            .as_deref()
+            .map(|value| super::public_projection::text(value, &workspace));
+    }
     failure_diagnostics.redact_execution_root(&workspace);
     let workspace_state = match paths.execution_workspace_state() {
         Ok(WorkingDirectoryState::Available) => WorkspaceState::Available,
@@ -176,18 +270,31 @@ pub async fn status(
         current_event_start,
         &workspace,
     );
-    let stop_reason = failure_diagnostics
+    let mut stop_reason = failure_diagnostics
         .stop_reason
         .as_ref()
         .filter(|reason| reason.as_str() != "completed")
         .cloned()
         .or(terminal_details.stop_reason);
-    let command_succeeded = cli_terminal
-        .and_then(|event| event.get("ok"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    if follow_up_pending {
+        stop_reason = Some("verdict_pending".to_string());
+    } else if follow_up_failed {
+        stop_reason = follow_up
+            .as_ref()
+            .and_then(|projection| projection.stop_reason.clone())
+            .map(|value| super::public_projection::text(&value, &workspace))
+            .or(stop_reason);
+    }
+    let command_succeeded = if follow_up_pending || follow_up_running || follow_up_failed {
+        false
+    } else {
+        cli_terminal
+            .and_then(|event| event.get("ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
     let mut generated = cli_terminal
-        .filter(|_| terminal_is_current)
+        .filter(|_| terminal_seen)
         .map(|_| sheet::generate(confirmed.identity(), Some(&events_path), command_succeeded))
         .transpose()
         .map_err(internal)?;
@@ -198,27 +305,40 @@ pub async fn status(
             .take()
             .map(|section| super::public_projection::text(section, &workspace));
     }
-    let verdict = failure_explanation
+    let mut verdict = failure_explanation
         .as_ref()
         .and_then(FailureExplanation::effective_final_acceptance_status)
         .or_else(|| {
-            terminal_is_current
+            terminal_seen
                 .then(|| project_verdict(current_events))
                 .flatten()
         })
         .or_else(|| terminal.and_then(|event| string(event, "assurance_level")))
         .map(str::to_string);
-    let assurance = cli_terminal
-        .filter(|_| terminal_is_current)
+    let mut assurance = cli_terminal
+        .filter(|_| terminal_seen)
         .and_then(|event| string(event, "assurance_level"))
         .map(str::to_string);
-    let gate = match generated.as_ref() {
+    if follow_up_pending || follow_up_running {
+        verdict = None;
+        assurance = None;
+        terminal_details.assurance_reason = None;
+    } else if follow_up_failed {
+        verdict = Some("failed".to_string());
+        assurance = Some("failed".to_string());
+    }
+    let mut gate = match generated.as_ref() {
         Some(sheet) if sheet.full => "gate_3",
         Some(_) => "gate_4",
         None if terminal_seen => "gate_4",
         None => "gate_2",
     };
-    let status = if terminal_is_current {
+    if follow_up_pending || follow_up_running {
+        gate = "gate_2";
+    } else if follow_up_failed {
+        gate = "gate_4";
+    }
+    let mut status = if terminal_is_current && !follow_up_pending && !follow_up_running {
         terminal
             .and_then(|event| string(event, "status"))
             .or_else(|| run_stop.and_then(|event| string(event, "status")))
@@ -228,6 +348,11 @@ pub async fn status(
     } else {
         "running"
     };
+    if follow_up_pending {
+        status = "verdict_pending";
+    } else if follow_up_failed {
+        status = "failed";
+    }
     let started_epoch_seconds = started_epoch_seconds(&id, paths.run_root(), &events_path).await;
     let average_duration_seconds =
         super::gate_one::average_duration_seconds(&state.repository_root, confirmed.identity())
@@ -265,6 +390,9 @@ pub async fn status(
         recovery_auto_run: recovery_auto_run_status(current_events, confirmed.identity()),
         recovery_manual_run,
         recovery_plan,
+        follow_up: follow_up
+            .as_ref()
+            .map(|projection| FollowUpSummary::from_projection(projection, &workspace)),
     };
     let mut response = Json(session).into_response();
     insert_status_headers(&mut response, &etag);
@@ -960,6 +1088,7 @@ async fn metadata_created(path: &FilePath) -> u64 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CurrentTerminalState {
     Running,
+    VerdictPending,
     PendingDirective,
     Ready,
 }
@@ -967,6 +1096,27 @@ pub(super) enum CurrentTerminalState {
 pub(super) fn current_terminal_state(events: &[Value]) -> CurrentTerminalState {
     let (start, _) = current_event_interval(events);
     let current = &events[start..];
+    if let Some(projection) = project_follow_up(events) {
+        match projection.state {
+            FollowUpVerdictState::Running => return CurrentTerminalState::Running,
+            FollowUpVerdictState::Pending => return CurrentTerminalState::VerdictPending,
+            FollowUpVerdictState::Passed | FollowUpVerdictState::Failed => {
+                if let Some(terminal) = current.iter().rposition(|event| {
+                    matches!(
+                        string(event, "event"),
+                        Some("tui_command_stop" | "follow_up_host_verdict")
+                    )
+                }) && current
+                    .iter()
+                    .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
+                    .is_some_and(|proposal| proposal > terminal)
+                {
+                    return CurrentTerminalState::PendingDirective;
+                }
+                return CurrentTerminalState::Ready;
+            }
+        }
+    }
     let Some(terminal) = current
         .iter()
         .rposition(|event| string(event, "event") == Some("tui_command_stop"))
@@ -985,11 +1135,14 @@ pub(super) fn current_terminal_state(events: &[Value]) -> CurrentTerminalState {
 
 pub(super) async fn require_current_terminal(path: &FilePath) -> Result<(), SessionError> {
     let events = parse_events(&read_events(path).await?)?;
-    if matches!(
-        current_terminal_state(&events),
-        CurrentTerminalState::Running
-    ) {
-        return Err(conflict("the current execution interval is still running"));
+    match current_terminal_state(&events) {
+        CurrentTerminalState::Running => {
+            return Err(conflict("the current execution interval is still running"));
+        }
+        CurrentTerminalState::VerdictPending => {
+            return Err(conflict("the follow-up host verdict is pending"));
+        }
+        CurrentTerminalState::PendingDirective | CurrentTerminalState::Ready => {}
     }
     Ok(())
 }
@@ -1007,6 +1160,9 @@ pub(super) async fn require_no_pending_directive(path: &FilePath) -> Result<(), 
     let events = parse_events(&read_events(path).await?)?;
     match current_terminal_state(&events) {
         CurrentTerminalState::Running => Err(conflict("session has not reached Gate 3 or Gate 4")),
+        CurrentTerminalState::VerdictPending => {
+            Err(conflict("the follow-up host verdict is pending"))
+        }
         CurrentTerminalState::PendingDirective => Err(conflict(
             "the current terminal already has a pending directive proposal",
         )),
@@ -1767,5 +1923,125 @@ mod tests {
             serde_json::json!({"event": "verify_repair_progress", "verdict": "degraded"}),
         ];
         assert_eq!(project_verdict(&legacy_only), Some("full"));
+    }
+
+    fn follow_up_marker() -> Value {
+        serde_json::json!({
+            "event": "human_directive_continuation_started",
+            "directive_hash": "sha256:aaa",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "host_verdict_required": true,
+        })
+    }
+
+    fn follow_up_child_stop() -> Value {
+        serde_json::json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+            "effective_profile": "python-cli",
+        })
+    }
+
+    fn follow_up_verdict(ok: bool) -> Value {
+        serde_json::json!({
+            "event": "follow_up_host_verdict",
+            "directive_hash": "sha256:aaa",
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "ok": ok,
+            "verdict": if ok { "passed" } else { "failed" },
+            "stop_reason": if ok { "completed" } else { "src/greet/main.py [out-of-target]" },
+            "changed_files": ["src/greet/main.py"],
+            "changes": [{"path": "src/greet/main.py", "change": "modified"}],
+            "out_of_target_files": ["src/greet/main.py"],
+            "excluded_locations": [],
+            "permission": "only_these_files",
+            "targets": ["README.md"],
+            "check_results": [{"id": "C1", "result": if ok { "passed" } else { "failed" }}],
+        })
+    }
+
+    #[test]
+    fn pending_follow_up_verdict_blocks_next_request_and_recovery_until_the_verdict() {
+        let initial = serde_json::json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+        });
+        let pending = vec![initial.clone(), follow_up_marker(), follow_up_child_stop()];
+        assert_eq!(
+            current_terminal_state(&pending),
+            CurrentTerminalState::VerdictPending
+        );
+        let passed = vec![
+            initial.clone(),
+            follow_up_marker(),
+            follow_up_child_stop(),
+            follow_up_verdict(true),
+        ];
+        assert_eq!(current_terminal_state(&passed), CurrentTerminalState::Ready);
+        let failed = vec![
+            initial.clone(),
+            follow_up_marker(),
+            follow_up_child_stop(),
+            follow_up_verdict(false),
+        ];
+        assert_eq!(current_terminal_state(&failed), CurrentTerminalState::Ready);
+        let mut proposed = passed;
+        proposed.push(serde_json::json!({"event": "human_directive_proposed"}));
+        assert_eq!(
+            current_terminal_state(&proposed),
+            CurrentTerminalState::PendingDirective
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_follow_up_verdict_rejects_a_new_directive_and_a_recovery_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("events.jsonl");
+        let lines = [
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+            }),
+            follow_up_marker(),
+            follow_up_child_stop(),
+        ];
+        std::fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        assert!(require_current_terminal(&path).await.is_err());
+        assert!(require_no_pending_directive(&path).await.is_err());
+
+        let mut resolved = lines.to_vec();
+        resolved.push(follow_up_verdict(true));
+        std::fs::write(
+            &path,
+            resolved
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        require_current_terminal(&path).await.unwrap();
+        require_no_pending_directive(&path).await.unwrap();
     }
 }

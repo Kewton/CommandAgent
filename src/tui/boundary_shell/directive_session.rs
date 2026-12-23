@@ -119,24 +119,44 @@ pub fn record_latest_result(
 ) -> anyhow::Result<PersistedDirectiveSession> {
     let persisted = load_for_target(sessions_root, target_run_id)?;
     let mut session = persisted.session;
-    let event = latest_stop_event(events_path)?;
+    let events = read_result_events(events_path)?;
     let scrub =
         |value: &str| crate::eval_events::final_sink(value, Some(events_path), workspace_root);
+    let follow_up =
+        super::directive::follow_up_scope::project_follow_up(&events).filter(|projection| {
+            projection.directive_round == round
+                && (projection.directive_target_run_id.is_empty()
+                    || projection.directive_target_run_id == target_run_id)
+        });
+    let (verdict, stop_reason) = match follow_up.as_ref() {
+        Some(projection) => (
+            projection.state.as_str().to_string(),
+            projection
+                .stop_reason
+                .clone()
+                .unwrap_or_else(|| "not_recorded".to_string()),
+        ),
+        None => {
+            let event = latest_stop_event(&events)?;
+            (
+                event
+                    .get("verdict")
+                    .or_else(|| event.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                event
+                    .get("stop_reason")
+                    .or_else(|| event.get("primary_reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("not_recorded")
+                    .to_string(),
+            )
+        }
+    };
     let result = DirectiveRoundResult {
-        verdict: scrub(
-            event
-                .get("verdict")
-                .or_else(|| event.get("status"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown"),
-        ),
-        stop_reason: scrub(
-            event
-                .get("stop_reason")
-                .or_else(|| event.get("primary_reason"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("not_recorded"),
-        ),
+        verdict: scrub(&verdict),
+        stop_reason: scrub(&stop_reason),
         evidence_source: scrub(&events_path.display().to_string()),
     };
     let target = session
@@ -480,19 +500,29 @@ fn same_directive_identity(left: &DirectiveSessionRound, right: &DirectiveSessio
         && left.issued_gate == right.issued_gate
 }
 
-fn latest_stop_event(path: &Path) -> anyhow::Result<serde_json::Value> {
+fn read_result_events(path: &Path) -> anyhow::Result<Vec<serde_json::Value>> {
     let file = std::fs::File::open(path)
         .with_context(|| format!("open directive result evidence {}", path.display()))?;
-    let mut latest = None;
+    let mut events = Vec::new();
     for line in BufReader::new(file).lines() {
         let line = line?;
-        let value: serde_json::Value = serde_json::from_str(&line)
-            .with_context(|| format!("parse directive result evidence {}", path.display()))?;
-        if value.get("event").and_then(serde_json::Value::as_str) == Some("tui_command_stop") {
-            latest = Some(value);
-        }
+        events.push(
+            serde_json::from_str(&line)
+                .with_context(|| format!("parse directive result evidence {}", path.display()))?,
+        );
     }
-    latest.context("directive result requires tui_command_stop evidence")
+    Ok(events)
+}
+
+fn latest_stop_event(events: &[serde_json::Value]) -> anyhow::Result<serde_json::Value> {
+    events
+        .iter()
+        .rev()
+        .find(|value| {
+            value.get("event").and_then(serde_json::Value::as_str) == Some("tui_command_stop")
+        })
+        .cloned()
+        .context("directive result requires tui_command_stop evidence")
 }
 
 fn bounded(value: &str) -> String {

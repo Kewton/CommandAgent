@@ -123,9 +123,27 @@ impl BoundaryShell {
             .audit_events_path
             .as_deref()
             .context("persisted boundary session requires an event stream")?;
+        let follow_up = directive::follow_up_scope::project_follow_up_from_path(Some(events_path));
+        if follow_up.as_ref().is_some_and(|projection| {
+            matches!(
+                projection.state,
+                directive::follow_up_scope::FollowUpVerdictState::Running
+                    | directive::follow_up_scope::FollowUpVerdictState::Pending
+            )
+        }) {
+            return Ok(None);
+        }
         let event = crate::eval_events::latest_tui_command_stop_event(Some(events_path))
             .context("persisted boundary session has no terminal evidence")?;
-        let command_succeeded = event.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+        let command_succeeded = match follow_up.as_ref() {
+            Some(projection) => {
+                matches!(
+                    projection.state,
+                    directive::follow_up_scope::FollowUpVerdictState::Passed
+                )
+            }
+            None => event.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
+        };
         let (generated, unmeasured_complete) = sheet::generate_with_outcome(
             confirmed.identity(),
             Some(events_path),

@@ -2,16 +2,18 @@ use std::path::Path;
 
 use commandagent::planner::adjudication::contract::IntentId;
 use commandagent::planner::profile::ProfileId;
-use commandagent::tui::boundary_shell::BoundaryShell;
 use commandagent::tui::boundary_shell::ambiguity::{
     ClassifierProvenance, ProposalStatus, RouteProposal,
 };
 use commandagent::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
 use commandagent::tui::boundary_shell::directive::follow_up_scope::{
-    FollowUpPermission, FollowUpScope, capture_baseline, evaluate_host_verdict, verify_workspace,
+    FollowUpPermission, FollowUpScope, FollowUpVerdictState, capture_baseline,
+    evaluate_host_verdict, verify_workspace,
 };
 use commandagent::tui::boundary_shell::family_catalog::TaskFamilyId;
 use commandagent::tui::boundary_shell::route::{RouteBasis, RouteCandidate};
+use commandagent::tui::boundary_shell::sheet;
+use commandagent::tui::boundary_shell::{BoundaryShell, BoundaryState};
 use serde_json::{Value, json};
 
 fn proposal() -> RouteProposal {
@@ -193,6 +195,33 @@ fn follow_up_host_verdict_lists_changed_files_before_the_existing_end_event() {
             .all(|check| check["result"] == "passed"),
         "{recorded:?}"
     );
+
+    let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+    assert!(sheet.full);
+    assert!(sheet.markdown.contains("## 6. Follow-up host verdict"));
+    assert!(sheet.markdown.contains("README.md"));
+    assert!(sheet.markdown.contains("modified"));
+
+    let session = commandagent::tui::boundary_shell::directive_session::load_for_target(
+        &root.join("boundary-sessions"),
+        "run-001",
+    )
+    .unwrap();
+    let result = session.session().rounds[0]
+        .result
+        .as_ref()
+        .expect("recorded result");
+    assert_eq!(result.verdict, "passed");
+    assert_eq!(result.stop_reason, "completed");
+
+    let mut restored =
+        BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()));
+    let restored_identity = restored.restore_latest_terminal().unwrap().unwrap();
+    assert_eq!(restored_identity.profile, identity.profile);
+    assert!(matches!(
+        restored.state(),
+        BoundaryState::AcceptanceReady(_)
+    ));
 }
 
 #[test]
@@ -245,6 +274,69 @@ fn follow_up_host_verdict_failure_lists_changed_files_and_never_reports_success(
         json!(["src/greet/main.py"])
     );
     assert_eq!(recorded[stopped]["ok"], Value::Bool(false));
+
+    let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+    assert!(!sheet.full);
+    assert!(sheet.markdown.contains("- Status: failed"));
+    assert!(
+        sheet
+            .section5
+            .as_deref()
+            .is_some_and(|reason| reason.contains("src/greet/main.py")),
+        "{sheet:?}"
+    );
+
+    let session = commandagent::tui::boundary_shell::directive_session::load_for_target(
+        &root.join("boundary-sessions"),
+        "run-001",
+    )
+    .unwrap();
+    let result = session.session().rounds[0]
+        .result
+        .as_ref()
+        .expect("recorded result");
+    assert_eq!(result.verdict, "failed");
+    assert!(
+        result.stop_reason.contains("src/greet/main.py"),
+        "{result:?}"
+    );
+
+    let mut restored =
+        BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()));
+    restored.restore_latest_terminal().unwrap().unwrap();
+    assert!(matches!(restored.state(), BoundaryState::FailureReady(_)));
+}
+
+#[test]
+fn sheet_reports_verdict_pending_between_child_stop_and_host_verdict() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (_shell, identity) = gate_three_shell(root, &events);
+    commandagent::eval_events::emit(
+        Some(&events),
+        json!({
+            "event": "human_directive_continuation_started",
+            "directive_hash": format!("sha256:{}", "a".repeat(64)),
+            "directive_round": 1,
+            "directive_target_run_id": "run-001",
+            "continuation_plan_path": ".commandagent/plans/directive-round-1-fixture.yaml",
+            "same_workspace": true,
+            "host_verdict_required": true,
+        }),
+    );
+    emit_full_follow_up_stop(&events);
+
+    let projection =
+        commandagent::tui::boundary_shell::directive::follow_up_scope::project_follow_up_from_path(
+            Some(&events),
+        )
+        .unwrap();
+    assert_eq!(projection.state, FollowUpVerdictState::Pending);
+    let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+    assert!(!sheet.full);
+    assert!(sheet.markdown.contains("- Status: verdict_pending"));
+    assert_eq!(sheet.section5.as_deref(), Some("verdict_pending"));
 }
 
 #[test]
