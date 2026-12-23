@@ -10,6 +10,8 @@ pub(crate) mod command_diagnosis;
 #[path = "evidence/weak_sources.rs"]
 mod weak_sources;
 pub use weak_sources::WeakEvidenceSource;
+#[path = "evidence/python_scaffold_text.rs"]
+mod python_scaffold_text;
 #[path = "evidence/runtime_verdict.rs"]
 mod runtime_verdict;
 #[path = "evidence/verification_repair_path.rs"]
@@ -224,14 +226,26 @@ struct SourceFile {
     scan_content: String,
     route_bound: bool,
     comment_stripping_supported: bool,
+    root: Option<PathBuf>,
+    python_input_processing: Option<bool>,
 }
 
 impl SourceFile {
+    #[cfg(test)]
     fn new(rel: String, content: String) -> Self {
-        Self::new_with_route_bound(rel, content, true)
+        Self::build(rel, content, true, None)
     }
 
-    fn new_with_route_bound(rel: String, content: String, route_bound: bool) -> Self {
+    fn new_with_route_bound_at_root(
+        rel: String,
+        content: String,
+        route_bound: bool,
+        root: &Path,
+    ) -> Self {
+        Self::build(rel, content, route_bound, Some(root.to_path_buf()))
+    }
+
+    fn build(rel: String, content: String, route_bound: bool, root: Option<PathBuf>) -> Self {
         let comment_stripping_supported = uses_c_family_lexical_comments(&rel);
         let (comments_stripped_strings_preserved, scan_content) = source_scan_texts(&rel, &content);
         Self {
@@ -241,6 +255,8 @@ impl SourceFile {
             scan_content,
             route_bound,
             comment_stripping_supported,
+            root,
+            python_input_processing: None,
         }
     }
 
@@ -1150,20 +1166,29 @@ fn artifact_obligation_evidence_with_hints_and_scan_text(
 ) -> Vec<ArtifactObligationEvidence> {
     let mut out = Vec::new();
     let route_bound_files = nextjs_route_bound_closure(root);
-    for path in required_paths {
-        let full = root.join(path);
-        if !full.is_file() {
-            continue;
-        }
-        let content = std::fs::read_to_string(&full).unwrap_or_default();
-        let route_bound = route_bound_files.contains(Path::new(path));
-        let file = SourceFile::new_with_route_bound(path.clone(), content, route_bound);
-        let role = artifact_role_for_file(&file);
+    let mut files = required_paths
+        .iter()
+        .filter_map(|path| {
+            let full = root.join(path);
+            if !full.is_file() {
+                return None;
+            }
+            let content = std::fs::read_to_string(&full).unwrap_or_default();
+            let route_bound = route_bound_files.contains(Path::new(path));
+            let file =
+                SourceFile::new_with_route_bound_at_root(path.clone(), content, route_bound, root);
+            Some((path.clone(), file))
+        })
+        .collect::<Vec<_>>();
+    python_scaffold_text::prime_files(&mut files, root);
+    for (path, file) in &files {
+        let route_bound = file.route_bound;
+        let role = artifact_role_for_file(file);
         let evidence_kinds = if extra_scan_text.trim().is_empty() {
-            evidence_kinds_for_file(&file, evidence_hint_tokens)
+            evidence_kinds_for_file(file, evidence_hint_tokens)
         } else {
             evidence_kinds_for_file_with_extra_scan_text(
-                &file,
+                file,
                 evidence_hint_tokens,
                 extra_scan_text,
             )
@@ -1479,10 +1504,11 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
             let Ok(content) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let file = SourceFile::new_with_route_bound(
+            let file = SourceFile::new_with_route_bound_at_root(
                 rel.clone(),
                 content,
                 route_bound_files.contains(Path::new(&rel)),
+                root,
             );
             evidence.test_files.push(file.clone());
             continue;
@@ -1493,13 +1519,15 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let file = SourceFile::new_with_route_bound(
+        let file = SourceFile::new_with_route_bound_at_root(
             rel.clone(),
             content,
             route_bound_files.contains(Path::new(&rel)),
+            root,
         );
         evidence.source_files.push(file);
     }
+    python_scaffold_text::prime_workspace(&mut evidence, root);
     evidence
 }
 
@@ -1632,11 +1660,7 @@ fn has_implementation_artifact(
             })
             || nextjs_route_bound_closure(root).contains(Path::new(path))
                 && root.join(path).is_file()
-                && artifact_role_for_file(&SourceFile::new(
-                    path.clone(),
-                    std::fs::read_to_string(root.join(path)).unwrap_or_default(),
-                ))
-                .satisfies_implementation()
+                && python_scaffold_text::fallback_implementation(root, path, workspace)
     }) || route_bound_source_files(workspace)
         .any(|file| artifact_role_for_file(file).satisfies_implementation())
 }
@@ -2285,18 +2309,24 @@ fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     if crate::planner::profiles::nextjs::is_engine_owned_scaffold_page(&file.rel, &file.content) {
         return true;
     }
-    let placeholder = [
-        "todo",
-        "placeholder",
-        "coming soon",
-        "hello world",
-        "press any key",
-        "start screen",
-        "title screen",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    placeholder && !source_file_has_interactive_ui(file) && !source_file_has_non_static_screen(file)
+    let placeholder = python_scaffold_text::has_scaffold_marker(&lower);
+    if !placeholder
+        || source_file_has_interactive_ui(file)
+        || source_file_has_non_static_screen(file)
+    {
+        return false;
+    }
+    if python_scaffold_text::hello_world_candidate(file) {
+        let confirmed = file.python_input_processing.unwrap_or_else(|| {
+            file.root.as_deref().is_some_and(|root| {
+                python_scaffold_text::confirmed_input_processing(&file.content, root)
+            })
+        });
+        if confirmed {
+            return false;
+        }
+    }
+    true
 }
 
 fn evidence_kinds_for_file(

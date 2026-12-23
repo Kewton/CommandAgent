@@ -58,6 +58,8 @@ fn pins() -> ExecutionPins {
         executor_model: "executor".to_string(),
         preset: "profile".to_string(),
         think: None,
+        openai_compatible_base_url: None,
+        openai_compatible_context_budget: None,
     }
 }
 
