@@ -280,3 +280,61 @@ fn readme_pattern_is_never_a_value_source() {
     let value = evidence(dir.path(), &report);
     assert!(value["details"].get("mode").is_none(), "{value}");
 }
+
+#[test]
+fn cli_printing_non_matching_lines_with_prefix_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+parser.add_argument("--pattern", required=True)
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    for line in handle:
+        text = line.rstrip("\n")
+        if args.pattern in text:
+            print(text)
+        else:
+            print("skip: " + text)
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("printed_non_matching_line")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn working_numbered_output_cli_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+parser.add_argument("--pattern", required=True)
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    for index, line in enumerate(handle, 1):
+        if args.pattern in line:
+            print(f"{index}: {line.rstrip("\n")}")
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}

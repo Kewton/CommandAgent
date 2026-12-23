@@ -210,9 +210,8 @@ fn check_filtered_output(
     value: &str,
     reasons: &mut Vec<String>,
 ) {
-    let output_lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
     for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let present = output_lines.contains(&line);
+        let present = stdout.contains(line);
         if line.contains(value) {
             if !present {
                 reasons.push(format!(
