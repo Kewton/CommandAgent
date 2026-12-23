@@ -1,0 +1,51 @@
+case_id = "issue1541-program-location"
+source = "Issue #1541 python-cli program location resolved from the request and existing project only"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = ["python-cli", "program location"]
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/cases.json = [
+  "\"id\": \"no-name-guidance-example-legacy\"",
+  "\"id\": \"no-name-guidance-example-stable\"",
+  "\"id\": \"existing-single-package\"",
+  "\"id\": \"japanese-name\"",
+  "\"id\": \"multi-paragraph-later-paragraph-name\"",
+  "\"id\": \"embedded-partial-header\"",
+  "\"id\": \"competing-headers\"",
+  "\"id\": \"existing-multiple-entries-no-name\"",
+  "\"id\": \"other-py-wc-with-test-file\"",
+  "\"id\": \"other-py-wc-and-root-test-file\"",
+  "\"id\": \"other-py-same-src-package\"",
+  "\"id\": \"other-py-packaging-setup\"",
+  "\"id\": \"other-py-existing-main-and-test-file\"",
+  "\"id\": \"other-py-request-with-test-file-is-admitted\"",
+  "\"id\": \"two-programs\"",
+  "\"expect_entrypoint\": \"src/wc/main.py\"",
+  "\"expect_entrypoint\": \"src/app/main.py\"",
+  "\"expect_correction_contains\": [\"ambiguous\", \"ask for a correction\"]",
+  "\"expect_contains\": \"must have exactly one src/<package>/main.py; found 2\""
+]
+README.md = [
+  "One function decides the python-cli",
+  "Host guidance text (phase task,"
+]
