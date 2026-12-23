@@ -127,7 +127,7 @@ fn observe_help_option(
     })
 }
 
-fn extract_options(text: &str) -> Vec<String> {
+pub(super) fn extract_options(text: &str) -> Vec<String> {
     text.split_whitespace()
         .filter_map(|word| {
             let option = word
