@@ -468,6 +468,17 @@ fn run_pinned_checks(inputs: PinnedCheckInputs<'_>) -> PinnedCheckRun {
         force_unconfirmed_failure,
         pinned_acceptance,
     } = inputs;
+    if let Some(error) = pinned.pin_error.as_deref() {
+        return PinnedCheckRun {
+            confirmed: false,
+            results: vec![CheckResult {
+                id: "pinned_contract".to_string(),
+                result: "could not confirm".to_string(),
+            }],
+            failure_reason: Some(format!("could not confirm: {error}")),
+            excluded_locations: Vec::new(),
+        };
+    }
     if force_unconfirmed_failure {
         return PinnedCheckRun {
             confirmed: false,
@@ -482,17 +493,6 @@ fn run_pinned_checks(inputs: PinnedCheckInputs<'_>) -> PinnedCheckRun {
                 },
             ],
             failure_reason: Some(ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()),
-            excluded_locations: Vec::new(),
-        };
-    }
-    if let Some(error) = pinned.pin_error.as_deref() {
-        return PinnedCheckRun {
-            confirmed: false,
-            results: vec![CheckResult {
-                id: "pinned_contract".to_string(),
-                result: "could not confirm".to_string(),
-            }],
-            failure_reason: Some(format!("could not confirm: {error}")),
             excluded_locations: Vec::new(),
         };
     }
@@ -2756,7 +2756,14 @@ mod tests {
         )
         .unwrap();
         assert!(!verdict.passed);
-        assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+        assert_eq!(
+            verdict.stop_reason,
+            format!(
+                "could not confirm: {}",
+                records.pinned.pin_error.as_deref().unwrap()
+            )
+        );
+        assert!(verdict.stop_reason.contains("Start a new Trial."));
         assert!(verdict.confirmation_source.is_none());
         assert_eq!(
             crate::tui::boundary_shell::directive::regression_freeze_hash_for(

@@ -5857,6 +5857,60 @@ fn directive_confirmation_failure_after_lock_releases_it_for_retry() {
 
 #[cfg(unix)]
 #[test]
+fn directive_confirmation_start_failure_releases_lock_for_next_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, _, _) = directive_gate3_fixture(&temp, "    :", &[]);
+    let first = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first_hash = first.json()["directive_hash"].as_str().unwrap().to_string();
+    let cli = temp.path().join("directive-commandagent");
+    let backup = temp.path().join("directive-commandagent.bak");
+    std::fs::rename(&cli, &backup).unwrap();
+    let failed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{first_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(failed.status, 500, "{}", failed.body);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(lease.json()["status"], "idle", "{}", lease.body);
+    std::fs::rename(&backup, &cli).unwrap();
+    let next = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "next request",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(next.status, 200, "{}", next.body);
+    let next_hash = next.json()["directive_hash"].as_str().unwrap().to_string();
+    let next_confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{next_hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(next_confirmed.status, 202, "{}", next_confirmed.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn selected_working_directory_is_hash_bound_persisted_and_reused_after_restart() {
     use std::os::unix::fs::symlink;
 

@@ -1936,6 +1936,10 @@ fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
                     Err(error) => panic!("{row}: check-again records unavailable: {error:?}"),
                 }
                 if matches!(child_result, "no_end_record" | "no_end_record_nonzero") {
+                    // These rows keep RecoveryRequired in the server lock; the
+                    // check_again_without_end_record_keeps_recovery_required_and_blocks_next_requests
+                    // and follow_up_without_end_record_and_live_grandchild_keeps_recovery_required
+                    // API tests assert the 409 and its recovery code for exit 0 and exit 1.
                     continue;
                 }
 

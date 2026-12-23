@@ -274,6 +274,7 @@ pub(super) fn spawn_cli_continuation(
     continuation: &commandagent::tui::boundary_shell::directive::DirectiveContinuation,
     session_id: &str,
     generation: &str,
+    on_spawned: &mut dyn FnMut(),
 ) -> anyhow::Result<(super::trial_process::ProcessIdentity, Child)> {
     let mut command =
         delegated_cli_command(state, paths, identity, CONTINUATION_WORKSPACE_CHANGED)?;
@@ -282,6 +283,7 @@ pub(super) fn spawn_cli_continuation(
         .arg("--run-ultra-plan")
         .arg(&continuation.plan_path)
         .spawn()?;
+    on_spawned();
     state
         .trial_processes
         .register(session_id, generation, child, &paths.events_path())

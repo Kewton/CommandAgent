@@ -504,7 +504,7 @@ pub async fn confirm(
         .trial_workspace
         .acquire(&id)
         .map_err(workspace_conflict)?;
-    let mut start_guard = StartLeaseGuard {
+    let start_guard = StartLeaseGuard {
         lease: state.trial_workspace.clone(),
         id: id.clone(),
         armed: true,
@@ -535,9 +535,10 @@ pub async fn confirm(
     let lease = state.trial_workspace.clone();
     let lease_id = id.clone();
     let lease_events = events_path.clone();
-    start_guard.armed = false;
     std::thread::spawn(move || {
+        let mut start_guard = start_guard;
         let mut process_tree_gone = false;
+        let mut child_started = false;
         let error_tx = started_tx.clone();
         let result = shell.dispatch_directive(&continuation, || {
             let (process, child) = spawn_cli_continuation(
@@ -547,6 +548,7 @@ pub async fn confirm(
                 &continuation,
                 &lease_id,
                 &process_generation,
+                &mut || child_started = true,
             )?;
             let _ = started_tx.send(Ok(()));
             let completion = state.trial_processes.wait(&process, child)?;
@@ -556,6 +558,10 @@ pub async fn confirm(
             }
             Ok("delegated directive completed".to_string())
         });
+        if child_started {
+            start_guard.armed = false;
+        }
+        drop(start_guard);
         lease.complete_after_process(&lease_id, &lease_events, process_tree_gone);
         if let Err(error) = result {
             let _ = error_tx.send(Err(error.to_string()));
