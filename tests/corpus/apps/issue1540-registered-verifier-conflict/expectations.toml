@@ -19,6 +19,12 @@ phase1-plan.json = [
   "\"smoke-check.js\"",
   "\"node smoke-check.js\""
 ]
+phase2-mixed-plan.json = [
+  "\"update-app-and-smoke-check\"",
+  "\"script.js\"",
+  "\"smoke-check.js\"",
+  "\"node smoke-check.js\""
+]
 phase2-conflict-plan.json = [
   "\"update-smoke-check\"",
   "\"smoke-check.js\"",

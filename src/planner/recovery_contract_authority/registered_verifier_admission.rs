@@ -53,14 +53,20 @@ fn conflict(config: &Config, plan: &StepPlan) -> anyhow::Result<Option<String>> 
         if step.step_kind() != StepKind::Implement {
             continue;
         }
-        if !step
-            .expected_paths
-            .iter()
-            .any(|path| verifier_obligations::normalized(path).is_ok_and(|p| scripts.contains(&p)))
-        {
+        let mut normalized_paths = BTreeSet::new();
+        let mut dangerous_path = false;
+        for path in &step.expected_paths {
+            match verifier_obligations::normalized(path) {
+                Ok(path) => {
+                    normalized_paths.insert(path);
+                }
+                Err(_) => dangerous_path = true,
+            }
+        }
+        if dangerous_path {
             continue;
         }
-        if verifier_obligations::validate_producer(config, &extended, step).is_err() {
+        if !normalized_paths.iter().any(|path| scripts.contains(path)) {
             continue;
         }
         if registered.contains(step) {
@@ -109,7 +115,7 @@ fn conflict_message(contract: &CompletionContract, old: &PlanStep, proposed: &Pl
         reruns = old.verify.clone();
     }
     format!(
-        "registered verifier conflict: step \"{}\" proposes output(s) {} for registered check path(s) {} already created by registered step \"{}\". The registered check is kept unchanged and its admitted rerun command ({}) must still pass. Do not create, overwrite or replace a registered check path; reuse the registered check by running its admitted rerun command in a standalone Verify step with no expected_paths, or put a new check in a new script path in its own Implement/pass step and run both the earlier check and the new check. Keep every other original requirement, output and expected result.",
+        "registered verifier conflict: step \"{}\" proposes output(s) {} for registered check path(s) {} already created by registered step \"{}\". The registered check is kept unchanged and its admitted rerun command ({}) must still pass. This registered check path is excluded from \"keep all original outputs\"; steps unrelated to the conflict stay as they are. Do not create, overwrite or replace a registered check path; remove it from the proposed output paths, reuse the registered check by running its admitted rerun command in a standalone Verify step with no expected_paths, or put a new check in a new script path in its own Implement/pass step and run both the earlier check and the new check. Keep every other original requirement, output and expected result.",
         proposed.id,
         quoted(&proposed_raw),
         quoted(&paths),
@@ -343,6 +349,8 @@ mod tests {
             "update-smoke-check",
             "node smoke-check.js",
             "new script path",
+            "excluded from \"keep all original outputs\"",
+            "steps unrelated to the conflict stay as they are",
         ] {
             assert!(
                 feedback.contains(needle),
@@ -350,6 +358,76 @@ mod tests {
             );
         }
         assert_eq!(registered_steps(&scope.config), phase1().steps);
+    }
+
+    #[test]
+    fn mixed_app_and_registered_check_step_conflicts_without_freezing_its_path() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope::new(root.path());
+        verifier_obligations::register(&scope.config, &phase1()).unwrap();
+        let mut admission = Admission::default();
+        let mixed = StepPlan {
+            goal: "Implement the memo logic".into(),
+            steps: vec![step(
+                "update-app-and-smoke-check",
+                "implement",
+                &["script.js", "smoke-check.js"],
+                &["node smoke-check.js"],
+                "Update the app and rewrite the registered smoke check in one step.",
+            )],
+        };
+        let Decision::Retry(feedback) = check(&scope.config, &mut admission, &mixed, 1).unwrap()
+        else {
+            panic!("mixed step with a registered check path must conflict");
+        };
+        for needle in [
+            "registered verifier conflict",
+            "smoke-check.js",
+            "create-smoke-check",
+            "update-app-and-smoke-check",
+            "excluded from \"keep all original outputs\"",
+            "steps unrelated to the conflict stay as they are",
+        ] {
+            assert!(
+                feedback.contains(needle),
+                "{needle:?} missing from {feedback}"
+            );
+        }
+        let corrected = corrected_proposal();
+        assert!(matches!(
+            check(&scope.config, &mut admission, &corrected, 2).unwrap(),
+            Decision::Ready(_)
+        ));
+        verifier_obligations::register(&scope.config, &corrected).unwrap();
+        assert_eq!(registered_steps(&scope.config).len(), 2);
+    }
+
+    #[test]
+    fn dangerous_path_step_stays_with_form_instead_of_conflict_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = Scope::new(root.path());
+        verifier_obligations::register(&scope.config, &phase1()).unwrap();
+        let mut admission = Admission::default();
+        let dangerous = StepPlan {
+            goal: "Implement the memo logic".into(),
+            steps: vec![step(
+                "update-outside-check",
+                "implement",
+                &["../escape.js", "smoke-check.js"],
+                &["node smoke-check.js"],
+                "Write outside the workspace.",
+            )],
+        };
+        let error = match check(&scope.config, &mut admission, &dangerous, 1) {
+            Err(error) => error,
+            Ok(_) => panic!("dangerous path step must be rejected by form"),
+        };
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("registered verifier conflict"),
+            "{message}"
+        );
+        assert!(message.contains("verifier plan admission"), "{message}");
     }
 
     #[test]
@@ -506,7 +584,7 @@ mod tests {
             "create-smoke-check",
             "do not create, overwrite or replace",
             "standalone Verify step",
-            "new check script at a new path",
+            "path that is not yet used",
         ] {
             assert!(text.contains(needle), "{needle:?} missing from {text}");
         }

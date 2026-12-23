@@ -1,7 +1,8 @@
 //! Issue #1540: a later phase that rewrites a registered check script is sent
 //! back for correction within the existing attempt budget instead of ending the
 //! run at once. The corpus plans reproduce the conflict.
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -85,7 +86,7 @@ fn fixture(name: &str) -> StepPlan {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn config(root: PathBuf) -> Config {
+fn config(root: std::path::PathBuf) -> Config {
     let state_dir = root.join("state");
     let eval_events_path = root.join(".commandagent/runs/issue1540/events.jsonl");
     std::fs::create_dir_all(eval_events_path.parent().unwrap()).unwrap();
@@ -144,8 +145,7 @@ fn joined(messages: &[ConversationMessage]) -> String {
 #[derive(Clone)]
 struct Planner {
     phase1: StepPlan,
-    conflict: StepPlan,
-    corrected: StepPlan,
+    phase2: Arc<Mutex<VecDeque<StepPlan>>>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -171,14 +171,20 @@ impl ChatClient for Planner {
     ) -> anyhow::Result<AssistantReply> {
         let text = joined(messages);
         self.requests.lock().unwrap().push(text.clone());
-        let plan = if text.contains("registered verifier conflict") {
-            &self.corrected
-        } else if text.contains("Phase id: phase-2") {
-            &self.conflict
+        let plan = if text.contains("Phase id: phase-2")
+            || text.contains("registered verifier conflict")
+        {
+            let mut queue = self.phase2.lock().unwrap();
+            if queue.len() > 1 {
+                queue.pop_front()
+            } else {
+                queue.front().cloned()
+            }
+            .expect("phase2 reply")
         } else {
-            &self.phase1
+            self.phase1.clone()
         };
-        Ok(AssistantReply::text(serde_json::to_string(plan)?))
+        Ok(AssistantReply::text(serde_json::to_string(&plan)?))
     }
 }
 
@@ -270,18 +276,41 @@ fn events(config: &Config) -> Vec<Value> {
         .collect()
 }
 
-#[test]
-fn issue1540_later_phase_conflict_is_replanned_and_both_checks_pass() {
+struct Flow {
+    root: tempfile::TempDir,
+    cfg: Config,
+    requests: Vec<String>,
+    result: anyhow::Result<String>,
+}
+
+fn run_flow(phase2_plans: Vec<StepPlan>) -> Flow {
     let root = tempfile::tempdir().unwrap();
     let cfg = config(root.path().to_path_buf());
+    let requests = Arc::new(Mutex::new(Vec::new()));
     let mut planner = Planner {
         phase1: fixture("phase1-plan.json"),
-        conflict: fixture("phase2-conflict-plan.json"),
-        corrected: fixture("phase2-corrected-plan.json"),
-        requests: Arc::new(Mutex::new(Vec::new())),
+        phase2: Arc::new(Mutex::new(phase2_plans.into())),
+        requests: Arc::clone(&requests),
     };
     let mut execution = Execution::default();
-    let plan = UltraPlan {
+    let result = run_ultra_plan_with_ui(
+        &mut planner,
+        &mut execution,
+        &ultra_plan(),
+        &cfg,
+        &QuietUi::default(),
+    );
+    let requests = requests.lock().unwrap().clone();
+    Flow {
+        root,
+        cfg,
+        requests,
+        result,
+    }
+}
+
+fn ultra_plan() -> UltraPlan {
+    UltraPlan {
         goal: "Create a simple memo app".into(),
         profile: "generic".into(),
         style: "default".into(),
@@ -296,71 +325,16 @@ fn issue1540_later_phase_conflict_is_replanned_and_both_checks_pass() {
                 prompt: "Implement the memo behavior and its checks.".into(),
             },
         ],
-    };
-
-    let result = run_ultra_plan_with_ui(
-        &mut planner,
-        &mut execution,
-        &plan,
-        &cfg,
-        &QuietUi::default(),
-    )
-    .unwrap_or_else(|error| panic!("issue1540 flow failed: {error:#}"));
-    assert!(result.contains("complete"), "{result}");
-
-    let requests = planner.requests.lock().unwrap().clone();
-    let phase2_request = requests
-        .iter()
-        .find(|request| {
-            request.contains("Phase id: phase-2")
-                && !request.contains("registered verifier conflict")
-        })
-        .expect("phase 2 planning request");
-    for needle in [
-        "Registered verifier checks from earlier phases",
-        "smoke-check.js",
-        "node smoke-check.js",
-        "create-smoke-check",
-        "do not create, overwrite or replace",
-    ] {
-        assert!(phase2_request.contains(needle), "{needle:?} missing");
     }
+}
 
-    let log = events(&cfg);
-    assert!(
-        log.iter().any(|event| {
-            event["event"] == "speculative_phase_plan_adopted"
-                && event["next_phase_id"] == "phase-2"
-        }),
-        "the speculative prefetch must be adopted with the registered-check guidance"
-    );
-    let admissions: Vec<_> = log
-        .iter()
+fn conflict_admissions(log: &[Value]) -> Vec<&Value> {
+    log.iter()
         .filter(|event| event["event"] == "recovery_verifier_plan_admission")
-        .collect();
-    assert_eq!(admissions.len(), 1, "{admissions:?}");
-    assert_eq!(admissions[0]["phase_id"], "phase-2");
-    assert_eq!(admissions[0]["planner_attempt"], 1);
-    assert_eq!(admissions[0]["status"], "retry");
-    assert_eq!(admissions[0]["retry_allowed"], true);
-    assert_eq!(admissions[0]["recovery_budget_changed"], false);
-    let reason = admissions[0]["reason"].as_str().unwrap_or_default();
-    for needle in [
-        "registered verifier conflict",
-        "smoke-check.js",
-        "create-smoke-check",
-        "update-smoke-check",
-    ] {
-        assert!(reason.contains(needle), "{needle:?} missing from {reason}");
-    }
-    assert!(
-        requests
-            .iter()
-            .any(|request| request.contains("registered verifier conflict")
-                && request.contains("attempt 1/3")),
-        "the conflicting plan was sent back for correction"
-    );
+        .collect()
+}
 
+fn assert_both_checks_and_unchanged_smoke(root: &Path, cfg: &Config) {
     let contract_path = cfg
         .eval_events_path
         .as_ref()
@@ -382,9 +356,12 @@ fn issue1540_later_phase_conflict_is_replanned_and_both_checks_pass() {
         );
     }
     assert_eq!(
-        std::fs::read_to_string(root.path().join("smoke-check.js")).unwrap(),
+        std::fs::read_to_string(root.join("smoke-check.js")).unwrap(),
         SMOKE_CHECK
     );
+}
+
+fn assert_no_conflict_handoff(log: &[Value]) {
     assert!(
         log.iter().all(|event| {
             event.get("recovery_handoff_kind").and_then(Value::as_str)
@@ -392,4 +369,163 @@ fn issue1540_later_phase_conflict_is_replanned_and_both_checks_pass() {
         }),
         "the corrected phase must not stop with a verifier obligation conflict"
     );
+}
+
+#[test]
+fn issue1540_later_phase_conflict_is_replanned_and_both_checks_pass() {
+    let Flow {
+        root,
+        cfg,
+        requests,
+        result,
+    } = run_flow(vec![
+        fixture("phase2-conflict-plan.json"),
+        fixture("phase2-corrected-plan.json"),
+    ]);
+    let result = result.unwrap_or_else(|error| panic!("issue1540 flow failed: {error:#}"));
+    assert!(result.contains("complete"), "{result}");
+
+    let phase2_request = requests
+        .iter()
+        .find(|request| {
+            request.contains("Phase id: phase-2")
+                && !request.contains("registered verifier conflict")
+        })
+        .expect("phase 2 planning request");
+    for needle in [
+        "Registered verifier checks from earlier phases",
+        "smoke-check.js",
+        "node smoke-check.js",
+        "create-smoke-check",
+        "do not create, overwrite or replace",
+        "path that is not yet used",
+    ] {
+        assert!(phase2_request.contains(needle), "{needle:?} missing");
+    }
+
+    let log = events(&cfg);
+    assert!(
+        log.iter().any(|event| {
+            event["event"] == "speculative_phase_plan_adopted"
+                && event["next_phase_id"] == "phase-2"
+        }),
+        "the speculative prefetch must be adopted with the registered-check guidance"
+    );
+    let admissions = conflict_admissions(&log);
+    assert_eq!(admissions.len(), 1, "{admissions:?}");
+    assert_eq!(admissions[0]["phase_id"], "phase-2");
+    assert_eq!(admissions[0]["planner_attempt"], 1);
+    assert_eq!(admissions[0]["status"], "retry");
+    assert_eq!(admissions[0]["retry_allowed"], true);
+    assert_eq!(admissions[0]["recovery_budget_changed"], false);
+    let reason = admissions[0]["reason"].as_str().unwrap_or_default();
+    for needle in [
+        "registered verifier conflict",
+        "smoke-check.js",
+        "create-smoke-check",
+        "update-smoke-check",
+        "excluded from \"keep all original outputs\"",
+        "steps unrelated to the conflict stay as they are",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} missing from {reason}");
+    }
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("registered verifier conflict")
+                && request.contains("attempt 1/3")),
+        "the conflicting plan was sent back for correction"
+    );
+
+    assert_both_checks_and_unchanged_smoke(root.path(), &cfg);
+    assert_no_conflict_handoff(&log);
+}
+
+#[test]
+fn issue1540_mixed_step_then_correct_plan_is_replanned_and_passes() {
+    let Flow {
+        root,
+        cfg,
+        requests,
+        result,
+    } = run_flow(vec![
+        fixture("phase2-mixed-plan.json"),
+        fixture("phase2-corrected-plan.json"),
+    ]);
+    let result = result.unwrap_or_else(|error| panic!("issue1540 mixed flow failed: {error:#}"));
+    assert!(result.contains("complete"), "{result}");
+
+    let log = events(&cfg);
+    let admissions = conflict_admissions(&log);
+    assert_eq!(admissions.len(), 1, "{admissions:?}");
+    assert_eq!(admissions[0]["planner_attempt"], 1);
+    assert_eq!(admissions[0]["status"], "retry");
+    let reason = admissions[0]["reason"].as_str().unwrap_or_default();
+    for needle in [
+        "registered verifier conflict",
+        "smoke-check.js",
+        "create-smoke-check",
+        "update-app-and-smoke-check",
+        "excluded from \"keep all original outputs\"",
+        "steps unrelated to the conflict stay as they are",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} missing from {reason}");
+    }
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("registered verifier conflict")
+                && request.contains("attempt 1/3")),
+        "the mixed plan was sent back for correction"
+    );
+    assert_both_checks_and_unchanged_smoke(root.path(), &cfg);
+    assert_no_conflict_handoff(&log);
+}
+
+#[test]
+fn issue1540_mixed_then_conflict_then_correct_plan_uses_attempt_three_and_passes() {
+    let Flow {
+        root,
+        cfg,
+        requests,
+        result,
+    } = run_flow(vec![
+        fixture("phase2-mixed-plan.json"),
+        fixture("phase2-conflict-plan.json"),
+        fixture("phase2-corrected-plan.json"),
+    ]);
+    let result =
+        result.unwrap_or_else(|error| panic!("issue1540 attempt-three flow failed: {error:#}"));
+    assert!(result.contains("complete"), "{result}");
+
+    let log = events(&cfg);
+    let admissions = conflict_admissions(&log);
+    assert_eq!(admissions.len(), 2, "{admissions:?}");
+    assert_eq!(admissions[0]["planner_attempt"], 1);
+    assert_eq!(admissions[0]["status"], "retry");
+    assert_eq!(admissions[1]["planner_attempt"], 2);
+    assert_eq!(admissions[1]["status"], "retry");
+    let first = admissions[0]["reason"].as_str().unwrap_or_default();
+    for needle in [
+        "registered verifier conflict",
+        "update-app-and-smoke-check",
+        "excluded from \"keep all original outputs\"",
+        "steps unrelated to the conflict stay as they are",
+    ] {
+        assert!(first.contains(needle), "{needle:?} missing from {first}");
+    }
+    let second = admissions[1]["reason"].as_str().unwrap_or_default();
+    assert!(second.contains("update-smoke-check"), "{second}");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("attempt 1/3"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("attempt 2/3"))
+    );
+    assert_both_checks_and_unchanged_smoke(root.path(), &cfg);
+    assert_no_conflict_handoff(&log);
 }
