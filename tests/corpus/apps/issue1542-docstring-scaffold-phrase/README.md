@@ -1,16 +1,17 @@
 # Python docstring scaffold phrase (#1542)
 
 A working Python program was judged a scaffold because a usage example in its
-docstring contained "hello world". The scaffold phrase check lowercased the
-whole file, documentation included.
+docstring contained "hello world". A Python source turns from scaffold to pass
+only when a trace from a real input source to an output sink is confirmed in the
+syntax tree and the reachable path has no stub or `NotImplementedError`.
 
 ## What the fixtures pin
 
 - `fixtures/working_with_docstring_usage.py`: a working line filter whose
   module docstring shows `<<< "hello world"`. It is judged an implementation.
-- `fixtures/working_with_help_example.py`: a working line filter whose docstring
-  is clean and whose argparse `description`, `epilog` and `help` texts show the
-  same example. It is judged an implementation.
+- `fixtures/working_with_help_example.py`: a working line filter whose
+  docstring is clean and whose argparse `description`, `epilog` and `help` texts
+  show the same example. It is judged an implementation.
 - `fixtures/working_with_comment_usage.py`: a working line filter with the
   example only in a comment. It is judged an implementation.
 - `fixtures/working_with_multiline_help_example.py`: the argparse help texts are
@@ -26,13 +27,15 @@ whole file, documentation included.
   scaffold result.
 - `fixtures/other_language_comment.js`: a JavaScript comment with the phrase and
   working code. It stays a scaffold, unchanged from the base.
+- `fixtures/fake_python3.sh`: a fake `python3` that would write a sentinel and
+  print `PASS`. A unit test puts it in `<workspace>/node_modules/.bin/python3`
+  and asserts it is never chosen or run.
 
 `tests/issue1542_docstring_scaffold_phrase.rs` writes each source into a
 temporary directory and asserts the role and acceptance report produced by the
-public evidence API. The Python check is done with `python3` and its standard
-`ast` module, passing the source on standard input without executing it. When
-the check cannot confirm input-dependent processing, the old whole-file
-judgment remains.
+public evidence API. The Python check parses the source with `python3` and its
+standard `ast` module on standard input without executing it. Any uncertainty
+keeps the old whole-file judgment.
 
 ## Provenance
 

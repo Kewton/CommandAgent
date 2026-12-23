@@ -2322,11 +2322,7 @@ fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     }
     if lower_path.ends_with(".py")
         && let Some(root) = file.root.as_deref()
-        && python_scaffold_text::confirmed_documentation_only_marker(
-            &file.content,
-            root,
-            &marker_words,
-        )
+        && python_scaffold_text::confirmed_input_processing(&file.content, root)
     {
         return false;
     }

@@ -57,3 +57,7 @@ fixtures/other_language_comment.js = [
   "// Usage: node cli.js",
   "line.includes(\"foo\")"
 ]
+fixtures/fake_python3.sh = [
+  "python3_ran",
+  "printf 'PASS"
+]
