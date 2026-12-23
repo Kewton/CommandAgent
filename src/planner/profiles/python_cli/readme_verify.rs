@@ -3,12 +3,15 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::eval_events;
+use crate::planner::profile::canonical_profile_name;
 use crate::planner::step_plan::{PlanStep, StepKind, StepPlan};
 use crate::planner::verify::VerificationReport;
 
+use super::program_location;
+
 pub(crate) const CHECK_COMMAND: &str = "anvil-cli-check:readme_structure";
 const VERIFY_INSTRUCTION: &str =
-    "Verify that README.md contains a structurally bound cli/main.py usage example.";
+    "Verify that README.md contains a structurally bound usage example for the Python CLI.";
 
 pub(crate) fn canonicalize_step_plan(
     plan: &mut StepPlan,
@@ -32,6 +35,7 @@ pub(crate) fn is_check_command(command: &str) -> bool {
 pub(crate) fn run_step_check(
     root: &Path,
     profile: Option<&str>,
+    goal: Option<&str>,
     step: &PlanStep,
     report: &mut VerificationReport,
 ) {
@@ -45,7 +49,7 @@ pub(crate) fn run_step_check(
         );
         return;
     }
-    for reason in verify_readme_structure(root) {
+    for reason in verify_readme_structure(root, profile, goal) {
         report.push_profile_failure(reason);
     }
 }
@@ -127,7 +131,11 @@ fn canonicalize_step(step: &mut PlanStep, eval_events_path: Option<&Path>) -> us
 // This phase gate is intentionally structural: goal-derived natural-language
 // literals and README output values are forbidden here. Acceptance C3 owns
 // comparison of documented output claims with observed CLI output.
-fn verify_readme_structure(root: &Path) -> Vec<String> {
+fn verify_readme_structure(root: &Path, profile: Option<&str>, goal: Option<&str>) -> Vec<String> {
+    let programs = match allowed_programs(root, profile, goal) {
+        Ok(programs) => programs,
+        Err(reason) => return vec![format!("cli_readme_structure:program_location:{reason}")],
+    };
     let Ok(readme) = std::fs::read_to_string(root.join("README.md")) else {
         return vec!["cli_readme_structure:readme_missing".to_string()];
     };
@@ -145,7 +153,7 @@ fn verify_readme_structure(root: &Path) -> Vec<String> {
             fenced = !fenced;
             continue;
         }
-        if cli_invocation(trimmed, fenced) {
+        if cli_invocation(trimmed, fenced, &programs) {
             invocation_found = true;
             section_invocation_found |= in_section;
         }
@@ -160,27 +168,60 @@ fn verify_readme_structure(root: &Path) -> Vec<String> {
     }
 }
 
+fn allowed_programs(
+    root: &Path,
+    profile: Option<&str>,
+    goal: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if profile.is_some_and(is_manifest_cli_profile) {
+        return Ok(vec!["cli/main.py".to_string()]);
+    }
+    let mut programs = Vec::new();
+    if let Some(goal) = goal {
+        let location =
+            program_location::resolve(root, goal).map_err(|issue| issue.reason().to_string())?;
+        programs.push(location.entrypoint);
+    }
+    if root.join("cli/main.py").is_file() && !programs.iter().any(|path| path == "cli/main.py") {
+        programs.push("cli/main.py".to_string());
+    }
+    if programs.is_empty() {
+        let location =
+            program_location::resolve(root, "").map_err(|issue| issue.reason().to_string())?;
+        programs.push(location.entrypoint);
+    }
+    Ok(programs)
+}
+
 fn markdown_heading_level(line: &str) -> Option<usize> {
     let level = line.chars().take_while(|ch| *ch == '#').count();
     (level > 0 && level <= 6 && line.chars().nth(level).is_some_and(char::is_whitespace))
         .then_some(level)
 }
 
-fn cli_invocation(line: &str, fenced: bool) -> bool {
+fn cli_invocation(line: &str, fenced: bool, programs: &[String]) -> bool {
     let command = line.strip_prefix("$ ").unwrap_or(line);
     let words = command.split_whitespace().collect::<Vec<_>>();
-    let command_line = fenced
-        || line.starts_with("$ ")
-        || words
-            .first()
-            .is_some_and(|program| matches!(*program, "python" | "python3"));
-    command_line
-        && words
-            .first()
-            .is_some_and(|program| matches!(*program, "python" | "python3"))
-        && words.iter().skip(1).any(|word| {
-            word.trim_matches(['`', '\'', '"']).trim_start_matches("./") == "cli/main.py"
-        })
+    let Some(first) = words.first().copied() else {
+        return false;
+    };
+    let interpreter = matches!(first, "python" | "python3");
+    let command_line = fenced || line.starts_with("$ ") || interpreter;
+    if !command_line || !interpreter {
+        return false;
+    }
+    let Some(program) = words.iter().skip(1).find(|word| !word.starts_with('-')) else {
+        return false;
+    };
+    let normalized = program
+        .trim_matches(['`', '\'', '"'])
+        .trim_start_matches("./")
+        .replace('\\', "/");
+    programs.iter().any(|path| path == &normalized)
+}
+
+fn is_manifest_cli_profile(profile: &str) -> bool {
+    canonical_profile_name(profile) == "cli"
 }
 
 fn is_cli_profile(profile: &str) -> bool {
@@ -251,11 +292,12 @@ mod tests {
         let dir = tempdir().unwrap();
         write_readme(dir.path(), ENGLISH_README);
         assert!(!ENGLISH_README.contains("合計"));
-        assert!(verify_readme_structure(dir.path()).is_empty());
+        assert!(verify_readme_structure(dir.path(), Some("cli"), None).is_empty());
         let mut report = VerificationReport::pass();
         run_step_check(
             dir.path(),
             Some("cli"),
+            None,
             &verify_step(CHECK_COMMAND),
             &mut report,
         );
@@ -266,12 +308,12 @@ mod tests {
     fn missing_readme_and_missing_invocation_fail() {
         let dir = tempdir().unwrap();
         assert_eq!(
-            verify_readme_structure(dir.path()),
+            verify_readme_structure(dir.path(), Some("cli"), None),
             ["cli_readme_structure:readme_missing"]
         );
         write_readme(dir.path(), "# Tool\n\n## Usage\n\nSee the source.\n");
         assert_eq!(
-            verify_readme_structure(dir.path()),
+            verify_readme_structure(dir.path(), Some("cli"), None),
             ["cli_readme_structure:cli_invocation_missing"]
         );
     }
@@ -283,16 +325,90 @@ mod tests {
             dir.path(),
             "# Tool\n\n## Beispiel\n\npython3 cli/main.py --help\n",
         );
-        assert!(verify_readme_structure(dir.path()).is_empty());
+        assert!(verify_readme_structure(dir.path(), Some("cli"), None).is_empty());
 
         write_readme(
             dir.path(),
             "# Tool\n\n```bash\npython3 cli/main.py --help\n```\n",
         );
         assert_eq!(
-            verify_readme_structure(dir.path()),
+            verify_readme_structure(dir.path(), Some("cli"), None),
             ["cli_readme_structure:usage_section_missing"]
         );
+    }
+
+    #[test]
+    fn python_cli_readme_requires_the_resolved_program() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src/app/main.py");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "print('ok')\n").unwrap();
+
+        write_readme(
+            dir.path(),
+            "# Tool\n\n## Usage\n\n```bash\npython3 src/app/main.py --help\n```\n",
+        );
+        assert!(
+            verify_readme_structure(dir.path(), Some("python-cli"), Some("Build a CLI")).is_empty()
+        );
+
+        write_readme(
+            dir.path(),
+            "# Tool\n\n## Usage\n\n```bash\npython3 src/other/main.py --help\n```\n",
+        );
+        assert_eq!(
+            verify_readme_structure(dir.path(), Some("python-cli"), Some("Build a CLI")),
+            ["cli_readme_structure:cli_invocation_missing"]
+        );
+
+        write_readme(
+            dir.path(),
+            "# Tool\n\n## Usage\n\n```bash\npython3 runner.py src/app/main.py\n```\n",
+        );
+        assert_eq!(
+            verify_readme_structure(dir.path(), Some("python-cli"), Some("Build a CLI")),
+            ["cli_readme_structure:cli_invocation_missing"]
+        );
+    }
+
+    #[test]
+    fn python_cli_readme_keeps_an_existing_cli_layout_when_it_is_the_real_layout() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("cli/main.py");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(&cli, "print('ok')\n").unwrap();
+        write_readme(
+            dir.path(),
+            "# Tool\n\n## Usage\n\n```bash\npython3 cli/main.py --help\n```\n",
+        );
+
+        assert!(verify_readme_structure(dir.path(), Some("cli"), Some("Build a CLI")).is_empty());
+        assert!(
+            verify_readme_structure(dir.path(), Some("python-cli"), Some("Build a CLI")).is_empty()
+        );
+    }
+
+    #[test]
+    fn step_checks_forwards_the_goal_to_the_readme_check() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("src/app/main.py");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "print('ok')\n").unwrap();
+        write_readme(
+            dir.path(),
+            "# Tool\n\n## Usage\n\n```bash\npython3 src/app/main.py --help\n```\n",
+        );
+        let step = verify_step(CHECK_COMMAND);
+        let (report, _) = crate::planner::verify::verify_step_with_context(
+            dir.path(),
+            &step,
+            Some("python-cli"),
+            Some("Build a CLI"),
+            crate::minimal_loop::dependency_setup::NodeDependencySetupAuthority::None,
+            true,
+            None,
+        );
+        assert!(report.is_pass(), "{report:?}");
     }
 
     #[test]

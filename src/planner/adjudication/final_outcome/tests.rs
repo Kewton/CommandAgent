@@ -280,3 +280,187 @@ fn failed_final_report_reports_incomplete_status_not_full_success() {
     assert_ne!(event["assurance_level"], "full");
     assert_ne!(event["release_quality_completion"], "release_ready");
 }
+
+fn two_program_workspace(dir: &Path) {
+    std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+    for package in ["app", "second_pkg"] {
+        std::fs::create_dir_all(dir.join("src").join(package)).unwrap();
+        std::fs::write(
+            dir.join("src").join(package).join("main.py"),
+            "print('value=7')\n",
+        )
+        .unwrap();
+    }
+}
+
+fn default_two_phase_plan() -> UltraPlan {
+    UltraPlan {
+        goal: "Create a command line tool".to_string(),
+        profile: "python-cli".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: ["first", "final"]
+            .map(|id| UltraPhase {
+                id: id.to_string(),
+                prompt: "Create the tool".to_string(),
+            })
+            .to_vec(),
+    }
+}
+
+fn events_in(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn assert_final_acceptance_reports_both_paths(events: &[Value]) {
+    let event = events
+        .iter()
+        .rev()
+        .find(|event| event["event"] == "ultra_final_acceptance")
+        .expect("a final acceptance event");
+    let reason = event["primary_reason"].as_str().unwrap_or_default();
+    for needle in [
+        "src/app/main.py",
+        "src/second_pkg/main.py",
+        "must have exactly one src/<package>/main.py",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason}");
+    }
+    assert_ne!(event["final_acceptance_status"], "full_success");
+    assert_ne!(event["assurance_level"], "full");
+    assert_ne!(event["release_quality_completion"], "release_ready");
+}
+
+fn app_step_plan() -> String {
+    serde_json::to_string(&StepPlan {
+        goal: "Create a command line tool".to_string(),
+        steps: vec![PlanStep {
+            id: "write".to_string(),
+            kind: "implement".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: "Create src/app/main.py.".to_string(),
+            expected_paths: vec!["src/app/main.py".to_string()],
+            verify: Vec::new(),
+        }],
+    })
+    .unwrap()
+}
+
+fn run_app_plan(dir: &Path, execution: Vec<AssistantReply>) -> anyhow::Result<String> {
+    let step_plan = app_step_plan();
+    run_ultra_plan(
+        &mut Scripted(vec![
+            reply(&step_plan, Vec::new()),
+            reply(&step_plan, Vec::new()),
+        ]),
+        &mut Scripted(execution),
+        &default_two_phase_plan(),
+        &config(dir, "python-cli"),
+    )
+}
+
+#[test]
+fn two_programs_from_start_continue_and_final_acceptance_reports_both_paths() {
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+    two_program_workspace(dir.path());
+    let write_main = ToolCall::new(
+        "Write",
+        serde_json::json!({"path": "src/app/main.py", "content": "print('value=7')\n"}),
+    );
+
+    let result = run_app_plan(
+        dir.path(),
+        vec![
+            reply("", vec![write_main.clone()]),
+            reply("", vec![write_main]),
+        ],
+    );
+
+    assert!(result.is_err(), "{result:?}");
+    let events = events_in(dir.path());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "plan_step_started" && event["phase_id"] == "final")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"] == "ultra_plan_complete")
+    );
+    assert_final_acceptance_reports_both_paths(&events);
+}
+
+#[test]
+fn two_programs_from_start_continue_without_creating_pyproject() {
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+    for package in ["app", "second_pkg"] {
+        std::fs::create_dir_all(dir.path().join("src").join(package)).unwrap();
+        std::fs::write(
+            dir.path().join("src").join(package).join("main.py"),
+            "print('value=7')\n",
+        )
+        .unwrap();
+    }
+    let write_main = ToolCall::new(
+        "Write",
+        serde_json::json!({"path": "src/app/main.py", "content": "print('value=7')\n"}),
+    );
+
+    let result = run_app_plan(dir.path(), vec![reply("", vec![write_main])]);
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(!dir.path().join("pyproject.toml").exists());
+    let events = events_in(dir.path());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "plan_step_started" && event["phase_id"] == "first")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"] == "ultra_plan_complete")
+    );
+}
+
+#[test]
+fn middle_phase_second_program_does_not_stop_and_final_acceptance_reports_both_paths() {
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"app\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    crate::exec_fixture::stage(
+        &dir.path().join("src/app/main.py"),
+        Some("print('value=7')\n"),
+        "755",
+    );
+    let write_second = ToolCall::new(
+        "Write",
+        serde_json::json!({"path": "src/second_pkg/main.py", "content": "print('value=7')\n"}),
+    );
+
+    let result = run_app_plan(dir.path(), vec![reply("", vec![write_second])]);
+
+    assert!(dir.path().join("src/second_pkg/main.py").is_file());
+    assert!(result.is_err(), "{result:?}");
+    let events = events_in(dir.path());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "plan_step_started" && event["phase_id"] == "final")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"] == "ultra_plan_complete")
+    );
+    assert_final_acceptance_reports_both_paths(&events);
+}

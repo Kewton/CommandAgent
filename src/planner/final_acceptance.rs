@@ -18,6 +18,9 @@ mod surface_fit;
 
 #[path = "runner/recovery_probe_context.rs"]
 mod recovery_probe_context;
+
+#[path = "final_acceptance/issue1541_program_location_tests.rs"]
+mod issue1541_program_location_tests;
 use super::{
     BTreeMap, BTreeSet, Cell, ChatClient, CompileError, CompletionContract, Config, Duration,
     InteractionUi, PROFILE_REPAIR_FILE_EXCERPT_MAX_CHARS, Path, PathBuf, PromptLayout,
