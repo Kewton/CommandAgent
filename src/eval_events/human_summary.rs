@@ -162,11 +162,7 @@ fn render_document(
         format!(
             "- {}: {}",
             language.changed_files_label(),
-            if report.changed_files_recorded {
-                report.changed_files.len().to_string()
-            } else {
-                language.not_recorded().to_string()
-            }
+            changed_files_summary(language, report)
         ),
         format!(
             "- {}: {verification_summary}",
@@ -201,6 +197,16 @@ fn render_document(
         lines.push(machine_body.trim().to_string());
     }
     lines.join("\n")
+}
+
+fn changed_files_summary(language: SummaryLanguage, report: &TerminalReport) -> String {
+    if !report.changed_files_recorded {
+        return language.not_recorded().to_string();
+    }
+    if report.changed_files_truncated {
+        return language.changed_files_lower_bound(report.changed_files.len());
+    }
+    report.changed_files.len().to_string()
 }
 
 fn machine_value(body: &str, prefixes: &[&str]) -> Option<String> {
@@ -294,6 +300,7 @@ mod tests {
             next_action: Some("fix_command_failure".to_string()),
             changed_files: vec!["src/main.rs".to_string()],
             changed_files_recorded: true,
+            changed_files_truncated: false,
             verifications: vec![
                 VerificationObservation {
                     command: "cargo test --test focused".to_string(),
@@ -605,5 +612,25 @@ mod tests {
         let japanese = render_document("", SummaryLanguage::Japanese, &report);
         assert!(japanese.contains("- 変更ファイル: 0"), "{japanese}");
         assert!(japanese.contains("## 変更ファイル\n\n- なし"), "{japanese}");
+    }
+
+    #[test]
+    fn truncated_event_changed_files_are_a_lower_bound() {
+        let mut report = report();
+        report.changed_files = (1..=16)
+            .map(|index| format!("src/file-{index}.rs"))
+            .collect();
+        report.changed_files_truncated = true;
+
+        let japanese = render_document("", SummaryLanguage::Japanese, &report);
+        assert!(japanese.contains("- 変更ファイル: 16 件以上"), "{japanese}");
+        assert!(!japanese.contains("- 変更ファイル: 16\n"), "{japanese}");
+
+        let english = render_document("", SummaryLanguage::English, &report);
+        assert!(
+            english.contains("- Changed files: at least 16"),
+            "{english}"
+        );
+        assert!(!english.contains("- Changed files: 16\n"), "{english}");
     }
 }

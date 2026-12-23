@@ -80,6 +80,7 @@ pub(crate) struct TerminalReport {
     pub(crate) next_action: Option<String>,
     pub(crate) changed_files: Vec<String>,
     pub(crate) changed_files_recorded: bool,
+    pub(crate) changed_files_truncated: bool,
     pub(crate) verifications: Vec<VerificationObservation>,
     pub(crate) exit_code: Option<i32>,
 }
@@ -137,12 +138,18 @@ pub(crate) fn project(
     // refuses it and the display can keep it as-is: the acceptance-unverified
     // decision compares exactly what the report shows.
     let next_action = mask_projected(context.as_ref(), next_action, CLOSED_NEXT_ACTION);
-    let changed_files = match workspace.as_deref() {
+    let (changed_files, changed_files_truncated) = match workspace.as_deref() {
         Some(workspace) => match git_changed_files(workspace) {
-            Some(paths) => Some(paths),
-            None => changed_paths_from_events(events),
+            Some(paths) => (Some(paths), false),
+            None => match changed_paths_from_events(events) {
+                Some(collected) => (Some(collected.paths), collected.truncated),
+                None => (None, false),
+            },
         },
-        None => Some(changed_paths_from_events(events).unwrap_or_default()),
+        None => match changed_paths_from_events(events) {
+            Some(collected) => (Some(collected.paths), collected.truncated),
+            None => (Some(Vec::new()), false),
+        },
     };
     let changed_files_recorded = changed_files.is_some();
     let changed_files = changed_files
@@ -160,6 +167,7 @@ pub(crate) fn project(
         next_action,
         changed_files,
         changed_files_recorded,
+        changed_files_truncated,
         verifications,
         exit_code,
     }
@@ -344,10 +352,23 @@ fn git_changed_files(workspace: &Path) -> Option<Vec<String>> {
     Some(changed_files_from_output(&output))
 }
 
-fn changed_paths_from_events(events: &[Value]) -> Option<Vec<String>> {
+struct EventChangedPaths {
+    paths: Vec<String>,
+    truncated: bool,
+}
+
+fn changed_paths_from_events(events: &[Value]) -> Option<EventChangedPaths> {
     let mut recorded = false;
+    let mut truncated = false;
     let mut paths = Vec::new();
     for event in events {
+        if event
+            .get("changed_paths_truncated")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            truncated = true;
+        }
         let Some(changed) = event.get("changed_paths").and_then(Value::as_array) else {
             continue;
         };
@@ -358,10 +379,10 @@ fn changed_paths_from_events(events: &[Value]) -> Option<Vec<String>> {
             }
         }
     }
-    if recorded {
+    if recorded || truncated {
         paths.sort();
         paths.dedup();
-        Some(paths)
+        Some(EventChangedPaths { paths, truncated })
     } else {
         None
     }
@@ -1371,6 +1392,52 @@ mod tests {
             report.changed_files
         );
         crate::sensitive_data::set_current(None);
+    }
+
+    #[test]
+    fn truncated_event_changed_paths_are_a_lower_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let paths = (1..=16)
+            .map(|index| format!("src/file-{index}.rs"))
+            .collect::<Vec<_>>();
+        let events = vec![json!({
+            "event": "plan_step_completed",
+            "changed_paths": paths,
+            "changed_path_count": 20,
+            "changed_paths_truncated": true,
+        })];
+
+        let report = project(&events, None, Some(&workspace), None, None);
+
+        assert!(report.changed_files_recorded);
+        assert!(report.changed_files_truncated);
+        assert_eq!(report.changed_files.len(), 16);
+    }
+
+    #[test]
+    fn gui_run_record_standard_events_path_always_derives_a_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        for state_dir in [".commandagent", ".anvil"] {
+            let events_path = workspace
+                .join(state_dir)
+                .join("runs")
+                .join("session-id")
+                .join("events.jsonl");
+            assert_eq!(
+                workspace_from_standard_events_path(&events_path),
+                Some(workspace.clone()),
+                "{state_dir}"
+            );
+            let events = vec![json!({
+                "event": "tui_command_stop", "ok": true, "status": "completed"
+            })];
+            let report = project(&events, Some(&events_path), None, None, None);
+            assert!(!report.changed_files_recorded, "{state_dir}");
+            assert!(report.changed_files.is_empty(), "{state_dir}");
+        }
     }
 
     #[test]

@@ -491,9 +491,10 @@ async function probeLifecycle(browser, origin, basePath) {
       .locator("[data-testid='terminal-assurance-summary']")
       .innerText();
     const probeFailureExplained =
-      terminalAssurance.includes("独立した CLI 動作プローブは実行され") &&
+      terminalAssurance.includes("独立した動作プローブは実行され") &&
       terminalAssurance.includes("失敗しました") &&
       terminalAssurance.includes("unavailable pack source") &&
+      !terminalAssurance.includes("CLI 動作プローブは実行され") &&
       !terminalAssurance.includes("実行されていません");
     assert(probeFailureExplained, `probe failure was hidden: ${terminalAssurance}`);
     const manualRecovery = page.locator("[data-testid='trial-run-identity-recovery-manual']");
@@ -1162,6 +1163,45 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
     },
     task_progress: { status: "unsupported", executions: [] },
   };
+  const probePartialPayload = {
+    ...passingPayload,
+    gate: "gate_4",
+    status: "failed",
+    verdict: "partial",
+    assurance: "partial",
+    assurance_reason: null,
+    stop_reason: null,
+    next_action: "none",
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "partial",
+          reasons: ["partial behavior evidence"],
+          evidence_path: ".commandagent/evidence/cli-probe.json",
+        },
+      ],
+    },
+  };
+  const probeStaticPayload = {
+    ...probePartialPayload,
+    verdict: "static",
+    assurance: "static",
+    failure_diagnostics: {
+      stop_reason: null,
+      release_gate_reasons: [],
+      probe_findings: [
+        {
+          name: "profile_behavior_probe",
+          status: "static",
+          reasons: ["static behavior evidence"],
+          evidence_path: ".commandagent/evidence/cli-probe.json",
+        },
+      ],
+    },
+  };
   let payload = passingPayload;
   try {
     await page.route("**/api/**", async (route) => {
@@ -1256,13 +1296,40 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
       "独立した CLI 動作プローブは実行されていません。",
     );
 
+    payload = probePartialPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const partialAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const partialWordingKept =
+      partialAssurance.includes("必要な実行証跡の一部だけが記録されています。") &&
+      !partialAssurance.includes("実行され、失敗しました");
+
+    payload = probeStaticPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const staticAssurance = await page
+      .locator("[data-testid='terminal-assurance-summary']")
+      .innerText();
+    const staticWordingKept =
+      staticAssurance.includes("実行検証は完了しておらず、静的な証跡だけが記録されています。") &&
+      !staticAssurance.includes("実行され、失敗しました");
+
     return {
       verification_passing_state: passingState,
       verification_failing_state: failingState,
       verification_colours: verificationColours,
       manual_recovery_apart: manualRecoveryApart,
       not_run_text_kept: notRunTextKept,
-      ok: verificationColours && manualRecoveryApart && notRunTextKept,
+      partial_wording_kept: partialWordingKept,
+      static_wording_kept: staticWordingKept,
+      ok:
+        verificationColours &&
+        manualRecoveryApart &&
+        notRunTextKept &&
+        partialWordingKept &&
+        staticWordingKept,
     };
   } finally {
     await page.close();

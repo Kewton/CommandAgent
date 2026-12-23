@@ -150,6 +150,13 @@ impl SummaryLanguage {
         }
     }
 
+    pub(crate) fn changed_files_lower_bound(self, count: usize) -> String {
+        match self {
+            Self::English => format!("at least {count}"),
+            Self::Japanese => format!("{count} 件以上"),
+        }
+    }
+
     pub(crate) fn unavailable(self) -> &'static str {
         match self {
             Self::English => "unavailable",

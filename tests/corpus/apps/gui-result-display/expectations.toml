@@ -1,0 +1,32 @@
+case_id = "gui-result-display"
+source = "GUI Trial result display timing and changed-file contract"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+fixtures/events.jsonl = [
+  "\"event\":\"run_start\"",
+  "\"occurred_at_epoch_ms\":1000",
+  "\"event\":\"gui_trial_stop_completed\"",
+  "\"occurred_at_epoch_ms\":9000"
+]

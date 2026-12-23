@@ -4599,6 +4599,134 @@ fn gate_four_recovery_run_requires_confirmation_and_executes_exact_frozen_identi
 
 #[cfg(unix)]
 #[test]
+fn manual_recovery_run_start_keeps_recovery_proposal_and_follow_up_available_after_force_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("recovery-run-start-force-stop-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+case " $* " in
+  *" --run-ultra-plan "*)
+    printf '%s\n' '{"event":"run_start"}' >> "$COMMANDAGENT_EVAL_EVENTS"
+    trap '' INT
+    sleep 30 &
+    child=$!
+    printf '%s\n' "$child" > "${COMMANDAGENT_EVAL_EVENTS%/*}/recovery-run.pid"
+    wait "$child"
+    ;;
+  *)
+    mkdir -p .commandagent/plans
+    printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "recover"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+esac
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    let generation = confirmed.json()["process_generation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_root = runs_dir(&workspace).join(&id);
+    let events_path = run_root.join("events.jsonl");
+    wait_for_event(&events_path, "run_start", DELEGATED_ARTIFACT_TIMEOUT);
+    wait_for_path(
+        &run_root.join("recovery-run.pid"),
+        gui_wait::DESCENDANT_READY_TIMEOUT,
+    );
+
+    let stopped = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/stop"),
+        Some(&serde_json::json!({ "generation": generation })),
+    );
+    assert_eq!(stopped.status, 202, "{}", stopped.body);
+    let events_log = gui_wait::wait_for_stop_evidence(
+        &gui_wait::SystemClock::new(),
+        &events_path,
+        &id,
+        &generation,
+        gui_wait::STOP_EVIDENCE_TIMEOUT,
+    )
+    .events_log;
+    let parsed = parse_json_lines(&events_log);
+    let run_start = parsed
+        .iter()
+        .position(|event| event["event"] == "run_start")
+        .expect("recovery run_start event");
+    assert!(
+        parsed
+            .iter()
+            .skip(run_start + 1)
+            .all(|event| event["event"] != "tui_command_stop"),
+        "force stop left a tui_command_stop after run_start"
+    );
+    let stop_completed = parsed
+        .iter()
+        .find(|event| event["event"] == "gui_trial_stop_completed")
+        .expect("gui_trial_stop_completed event");
+    assert_eq!(stop_completed["forced"], true);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let recovery_proposal =
+        server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(recovery_proposal.status, 200, "{}", recovery_proposal.body);
+    let follow_up = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({ "directive": "Retry with a narrower change" })),
+    );
+    assert_eq!(follow_up.status, 200, "{}", follow_up.body);
+    server.stop();
+}
+
+#[test]
+fn gui_run_record_summary_uses_the_known_workspace_and_reports_unrecorded_changed_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let events_path = runs_dir(&workspace)
+        .join("0198b9c8-fab8-7000-8000-000000000150")
+        .join("events.jsonl");
+    std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &events_path,
+        "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\"}\n",
+    )
+    .unwrap();
+
+    commandagent::eval_events::write_run_summary(Some(&events_path), "Status: completed");
+
+    let summary =
+        std::fs::read_to_string(events_path.parent().unwrap().join("summary.md")).unwrap();
+    let unrecorded = summary.contains("- 変更ファイル: 未記録")
+        || summary.contains("- Changed files: not recorded");
+    assert!(unrecorded, "{summary}");
+    assert!(!summary.contains("- 変更ファイル: 0"), "{summary}");
+    assert!(!summary.contains("- Changed files: 0"), "{summary}");
+}
+
+#[cfg(unix)]
+#[test]
 fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");

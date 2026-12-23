@@ -119,7 +119,7 @@ pub async fn status(
     }
     let text = read_events(&events_path).await?;
     let events = parse_events(&text)?;
-    let (current_event_start, interval_index) = current_event_interval(&events);
+    let (current_event_start, interval_index) = display_event_interval(&events);
     let continuation_index = current_event_start.checked_sub(1);
     let current_events = &events[current_event_start..];
     let cli_terminal = latest_event(current_events, "tui_command_stop");
@@ -302,11 +302,33 @@ pub(super) fn current_event_interval(events: &[Value]) -> (usize, usize) {
             interval_index += 1;
             start = index + 1;
             terminal_since_boundary = false;
-        } else if name == Some("run_start") && terminal_since_boundary {
+        } else if name == Some("tui_command_start") && terminal_since_boundary {
             interval_index += 1;
             start = index;
             terminal_since_boundary = false;
-        } else if name == Some("tui_command_start") && terminal_since_boundary {
+        }
+        if matches!(
+            name,
+            Some("tui_command_stop" | "run_stop" | "gui_trial_stop_completed")
+        ) {
+            terminal_since_boundary = true;
+        }
+    }
+    (start, interval_index)
+}
+
+pub(super) fn display_event_interval(events: &[Value]) -> (usize, usize) {
+    let mut interval_index = 1usize;
+    let mut start = 0usize;
+    let mut terminal_since_boundary = false;
+    for (index, event) in events.iter().enumerate() {
+        let name = string(event, "event");
+        if name == Some("human_directive_continuation_started") {
+            interval_index += 1;
+            start = index + 1;
+            terminal_since_boundary = false;
+        } else if matches!(name, Some("run_start" | "tui_command_start")) && terminal_since_boundary
+        {
             interval_index += 1;
             start = index;
             terminal_since_boundary = false;
@@ -966,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn current_interval_starts_at_a_run_start_after_a_terminal() {
+    fn current_interval_keeps_the_execution_boundary_for_a_run_start_after_a_terminal() {
         let events = vec![
             serde_json::json!({"event": "run_start"}),
             serde_json::json!({"event": "tui_command_stop", "ok": false, "status": "failed"}),
@@ -974,7 +996,38 @@ mod tests {
             serde_json::json!({"event": "ultra_phase_start", "phase_id": "recovery"}),
         ];
 
-        assert_eq!(current_event_interval(&events), (2, 2));
+        assert_eq!(current_event_interval(&events), (0, 1));
+    }
+
+    #[test]
+    fn display_interval_starts_at_a_run_start_after_a_terminal() {
+        let events = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "tui_command_stop", "ok": false, "status": "failed"}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "ultra_phase_start", "phase_id": "recovery"}),
+        ];
+
+        assert_eq!(display_event_interval(&events), (2, 2));
+    }
+
+    #[test]
+    fn gui_result_display_fixture_carries_timed_run_start_and_stop_completion() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/apps/gui-result-display/fixtures/events.jsonl");
+        let events = parse_events(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let started = events
+            .iter()
+            .find(|event| string(event, "event") == Some("run_start"))
+            .unwrap();
+        let stopped = events
+            .iter()
+            .find(|event| string(event, "event") == Some("gui_trial_stop_completed"))
+            .unwrap();
+
+        assert_eq!(event_epoch_ms(started), Some(1_000));
+        assert_eq!(event_epoch_ms(stopped), Some(9_000));
+        assert_eq!(wall_duration_ms(&events), Some(8_000));
     }
 
     #[test]

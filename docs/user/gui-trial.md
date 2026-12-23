@@ -218,13 +218,15 @@ visible.
 
 Passing probe results in 検証結果 use a success or neutral style, while any
 failing probe among the results keeps the failure style. When a
-`profile_behavior_probe` ran and failed, the result cause says it ran, failed,
-and why, instead of claiming the CLI probe did not run. The text
+`profile_behavior_probe` has `failed` status, the result cause says the probe
+ran, failed, and why, instead of claiming the CLI probe did not run; `partial`
+and `static` keep their existing wording. The text
 **独立した CLI 動作プローブは実行されていません。** remains for a probe that
 really did not run. Changed files come from Git when it is readable, otherwise
 from recorded `changed_paths` events; when neither exists the summary says
-**未記録**, while a successful Git check with no files keeps `0`. Collected paths
-still pass the existing redaction.
+**未記録**, while a successful Git check with no files keeps `0`. When an event
+marks `changed_paths_truncated`, the count is shown as a lower bound such as
+**16 件以上**. Collected paths still pass the existing redaction.
 
 The result detail lists every task represented by a typed lifecycle interval.
 `completed`, `short-circuited`, `FAILED`, and `interrupted` each have a symbol

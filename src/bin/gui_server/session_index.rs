@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use super::AppState;
 use super::session_diagnostics::{FailureDiagnostics, project as project_diagnostics};
-use super::sessions::{SessionError, internal, require_trial, started_epoch_seconds};
+use super::sessions::{
+    SessionError, display_event_interval, internal, require_trial, started_epoch_seconds,
+};
 use super::workspace_policy::LeaseSnapshot;
 
 const MAX_SESSIONS: usize = 100;
@@ -243,8 +245,6 @@ async fn session_projection(
     };
     let mut saw_event = false;
     let mut terminal = None;
-    let mut interval_start = 0;
-    let mut terminal_since_boundary = false;
     let mut events = Vec::new();
     for (index, line) in text
         .lines()
@@ -256,16 +256,6 @@ async fn session_projection(
         };
         saw_event = true;
         let name = event.get("event").and_then(Value::as_str);
-        if name == Some("human_directive_continuation_started") {
-            interval_start = index + 1;
-            terminal_since_boundary = false;
-        } else if name == Some("run_start") && terminal_since_boundary {
-            interval_start = index;
-            terminal_since_boundary = false;
-        } else if name == Some("tui_command_start") && terminal_since_boundary {
-            interval_start = index;
-            terminal_since_boundary = false;
-        }
         if let Some("tui_command_stop" | "gui_trial_stop_completed") = name {
             let status = recorded_status(&event);
             terminal = Some((
@@ -273,9 +263,6 @@ async fn session_projection(
                 status.clone(),
                 full_terminal_without_sheet(&event, status.as_deref()),
             ));
-            terminal_since_boundary = true;
-        } else if name == Some("run_stop") {
-            terminal_since_boundary = true;
         }
         events.push(event);
     }
@@ -287,6 +274,7 @@ async fn session_projection(
             segments: Vec::new(),
         };
     }
+    let (interval_start, _) = display_event_interval(&events);
     let segments = session_segments(&events, running_under_lease);
     if running_under_lease {
         return SessionProjection {

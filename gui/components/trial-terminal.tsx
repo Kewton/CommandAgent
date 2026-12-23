@@ -329,20 +329,14 @@ function failedProfileBehaviorProbe(
 }
 
 function isFailedProbeStatus(status: string | null): boolean {
-  if (status === null) return false;
-  const normalized = status.trim().toLowerCase();
-  if (normalized === "") return false;
-  return ![
-    "ok", "pass", "passed", "ready", "completed", "full", "full_success",
-    "not_applicable", "not_required",
-  ].includes(normalized);
+  return status !== null && status.trim().toLowerCase() === "failed";
 }
 
 function profileBehaviorProbeFailureReason(finding: ProbeFinding): string {
   const reasons = finding.reasons.map((reason) => reason.trim()).filter((reason) => reason !== "");
   const why = reasons.length > 0 ? reasons.join(" / ") : "理由は記録されていません";
   const evidence = finding.evidence_path?.trim();
-  return `独立した CLI 動作プローブは実行され、失敗しました。理由: ${why}${evidence ? `（証跡: ${evidence}）` : ""}`;
+  return `独立した動作プローブは実行され、失敗しました。理由: ${why}${evidence ? `（証跡: ${evidence}）` : ""}`;
 }
 
 function assuranceSummary(assurance: string | null): string {
