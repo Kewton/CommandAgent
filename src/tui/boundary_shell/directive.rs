@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::planner::pack::AssistSource;
 
+pub mod follow_up_scope;
+
 const DIRECTIVE_SCHEMA_VERSION: u8 = 1;
 const MAX_DIRECTIVE_BYTES: usize = 8 * 1024;
 pub const DEFAULT_MAX_RENDERED_BYTES: usize = 24_000;

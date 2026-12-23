@@ -753,6 +753,34 @@ impl BoundaryShell {
         if let Some(freeze) = &continuation.regression_freeze {
             freeze.validate()?;
         }
+        let follow_up = match continuation.regression_freeze.as_ref() {
+            Some(_) => {
+                self.audit_events_path
+                    .as_deref()
+                    .context("post-full regression verification requires an event stream")?;
+                let state_root = self
+                    .directive_root
+                    .parent()
+                    .context("follow-up state root is unavailable")?
+                    .to_path_buf();
+                let baseline = directive::follow_up_scope::load_baseline(
+                    &state_root,
+                    &continuation.directive_hash,
+                )?;
+                if baseline.directive_hash != continuation.directive_hash
+                    || baseline.directive_round != continuation.directive_round
+                    || baseline.directive_target_run_id != continuation.target_run_id
+                {
+                    bail!("follow-up baseline does not match the confirmed continuation");
+                }
+                let workspace =
+                    directive::follow_up_scope::workspace_from_plan_path(&continuation.plan_path)
+                        .or_else(|| self.workspace_root.clone())
+                        .context("follow-up workspace is unavailable for the host verdict")?;
+                Some((baseline, workspace))
+            }
+            None => None,
+        };
         let card_hash = card_hash.clone();
         self.state = BoundaryState::DirectiveRunning {
             card_hash,
@@ -760,28 +788,64 @@ impl BoundaryShell {
             directive_round: continuation.directive_round,
             target_run_id: continuation.target_run_id.clone(),
         };
-        crate::eval_events::emit(
-            self.audit_events_path.as_deref(),
-            json!({
-                "event": "human_directive_continuation_started",
-                "directive_hash": continuation.directive_hash,
-                "directive_round": continuation.directive_round,
-                "directive_target_run_id": continuation.target_run_id,
-                "continuation_plan_path": continuation.plan_workspace_path,
-                "same_workspace": true,
-            }),
-        );
-        let result: anyhow::Result<String> = run();
-        let result = match (result, continuation.regression_freeze.as_ref()) {
-            (Ok(output), Some(freeze)) => self
-                .audit_events_path
-                .as_deref()
-                .context("post-full regression verification requires an event stream")
-                .and_then(|events_path| {
+        let mut started_event = json!({
+            "event": "human_directive_continuation_started",
+            "directive_hash": continuation.directive_hash,
+            "directive_round": continuation.directive_round,
+            "directive_target_run_id": continuation.target_run_id,
+            "continuation_plan_path": continuation.plan_workspace_path,
+            "same_workspace": true,
+        });
+        if follow_up.is_some() {
+            started_event["host_verdict_required"] = json!(true);
+        }
+        crate::eval_events::emit(self.audit_events_path.as_deref(), started_event);
+        let child_result: anyhow::Result<String> = run();
+        let result = match (&follow_up, continuation.regression_freeze.as_ref()) {
+            (Some((baseline, workspace)), Some(freeze)) => {
+                let events_path = self
+                    .audit_events_path
+                    .as_deref()
+                    .context("post-full regression verification requires an event stream")?;
+                let child_ok = child_result.is_ok();
+                let (child_output, child_error) = match &child_result {
+                    Ok(output) => (Some(output.clone()), None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                let verification = if child_ok {
                     directive_regression::verify_preserved_full(freeze, events_path)
-                })
-                .map(|()| output),
-            (result, _) => result,
+                        .map_err(|error| error.to_string())
+                } else {
+                    Ok(())
+                };
+                let child_stop_reason =
+                    directive::follow_up_scope::pending_child_failure_reason(Some(events_path));
+                let verdict = directive::follow_up_scope::evaluate_host_verdict(
+                    workspace,
+                    baseline,
+                    child_ok,
+                    child_output,
+                    child_error.as_deref(),
+                    child_stop_reason.as_deref(),
+                    verification,
+                    &freeze.artifact().check_ids,
+                    directive::follow_up_scope::SnapshotLimits::default(),
+                );
+                directive::follow_up_scope::emit_host_verdict(
+                    events_path,
+                    &continuation.directive_hash,
+                    continuation.directive_round,
+                    &continuation.target_run_id,
+                    &baseline.scope,
+                    &verdict,
+                );
+                if verdict.passed {
+                    Ok(verdict.output.unwrap_or_default())
+                } else {
+                    Err(anyhow::anyhow!(verdict.error_message))
+                }
+            }
+            _ => child_result,
         };
         directive::persist_run_metadata(
             &self.directive_run_metadata_root,

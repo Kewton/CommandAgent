@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::directive::{
-    DEFAULT_MAX_RENDERED_BYTES, DirectiveContinuation, PersistedDirective, render,
+    DEFAULT_MAX_RENDERED_BYTES, DirectiveContinuation, PersistedDirective,
+    follow_up_scope::{FollowUpScope, capture_baseline, state_root_from_directive_path},
+    render,
 };
 
 const REGRESSION_FREEZE_SCHEMA_VERSION: u8 = 1;
@@ -138,9 +140,23 @@ pub fn prepare_modification_continuation(
     if directive.artifact().target_run_id != freeze.artifact.target_run_id {
         bail!("directive and regression freeze target different lineages");
     }
+    let scope = FollowUpScope::any_file();
+    let state_root = state_root_from_directive_path(directive.path())?;
+    capture_baseline(
+        workspace,
+        &state_root,
+        directive.hash(),
+        directive.artifact().round,
+        &directive.artifact().target_run_id,
+        scope.clone(),
+        Some(Path::new(&freeze.artifact().source_event)),
+    )?;
+    let scope_guidance = scope.phase_guidance();
     let rendered_directive = render(directive, DEFAULT_MAX_RENDERED_BYTES)?;
     let mut prompt = format!(
-        "Apply the confirmed post-full modification in the existing workspace. Preserve every frozen contract check.\n\
+        "Apply the confirmed post-full modification in the existing workspace, starting from the deliverables it already holds. Preserve every frozen contract check.\n\
+{scope_guidance}\n\
+The follow-up request is the confirmed human directive below. Start from the existing files; do not recreate the project. A step that rewrites an existing file must be needed by the confirmed request; leave every file outside the confirmed targets unchanged.\n\
 Regression freeze: {}\n\
 Frozen checks: {}",
         freeze.hash,
@@ -153,7 +169,9 @@ Frozen checks: {}",
     prompt.push_str("\n\n");
     prompt.push_str(&rendered_directive);
     let confirmation_prompt = format!(
-        "Re-run the frozen contract checks in the existing workspace and repair only regressions.\n\
+        "Re-run the frozen contract checks in the existing workspace and repair only regressions. Preserve every frozen contract check.\n\
+{scope_guidance}\n\
+If the first phase changed files outside the confirmed targets (see Created or changed paths in the prior ultra context), put those files back to their pre-follow-up content before re-running the checks. The host does not restore files for you.\n\
 Regression freeze: {}\n\
 Frozen checks: {}",
         freeze.hash,
