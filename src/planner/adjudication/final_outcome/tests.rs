@@ -221,7 +221,7 @@ fn failed_final_report_reports_incomplete_status_not_full_success() {
     let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
     std::fs::write(
         dir.path().join("pyproject.toml"),
-        "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\napp = \"other.main:main\"\n",
+        "[project]\nname = \"app\"\n",
     )
     .unwrap();
     std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
@@ -242,16 +242,16 @@ fn failed_final_report_reports_incomplete_status_not_full_success() {
         }],
     })
     .unwrap();
-    let write_main = ToolCall::new(
+    let write_second = ToolCall::new(
         "Write",
-        serde_json::json!({"path": "src/app/main.py", "content": "print('value=7')\n"}),
+        serde_json::json!({"path": "src/second_pkg/main.py", "content": "print('value=7')\n"}),
     );
     let plan = UltraPlan {
         goal: "Create a command line tool".to_string(),
         profile: "python-cli".to_string(),
         style: "default".to_string(),
         intent: "create".to_string(),
-        phases: ["first", "final"]
+        phases: ["cli-scaffold", "final"]
             .map(|id| UltraPhase {
                 id: id.to_string(),
                 prompt: "Create the tool".to_string(),
@@ -261,14 +261,8 @@ fn failed_final_report_reports_incomplete_status_not_full_success() {
     let cfg = config(dir.path(), "python-cli");
 
     let result = run_ultra_plan(
-        &mut Scripted(vec![
-            reply(&step_plan, Vec::new()),
-            reply(&step_plan, Vec::new()),
-        ]),
-        &mut Scripted(vec![
-            reply("", vec![write_main.clone()]),
-            reply("", vec![write_main]),
-        ]),
+        &mut Scripted(vec![reply(&step_plan, Vec::new())]),
+        &mut Scripted(vec![reply("", vec![write_second])]),
         &plan,
         &cfg,
     );
@@ -280,4 +274,145 @@ fn failed_final_report_reports_incomplete_status_not_full_success() {
     assert_eq!(event["final_acceptance_status"], "incomplete");
     assert_ne!(event["assurance_level"], "full");
     assert_ne!(event["release_quality_completion"], "release_ready");
+}
+
+fn two_program_workspace(dir: &Path) {
+    std::fs::write(dir.join("pyproject.toml"), "[project]\nname = \"app\"\n").unwrap();
+    for package in ["app", "second_pkg"] {
+        std::fs::create_dir_all(dir.join("src").join(package)).unwrap();
+        std::fs::write(
+            dir.join("src").join(package).join("main.py"),
+            "print('value=7')\n",
+        )
+        .unwrap();
+    }
+}
+
+fn default_two_phase_plan() -> UltraPlan {
+    UltraPlan {
+        goal: "Create a command line tool".to_string(),
+        profile: "python-cli".to_string(),
+        style: "default".to_string(),
+        intent: "create".to_string(),
+        phases: ["first", "final"]
+            .map(|id| UltraPhase {
+                id: id.to_string(),
+                prompt: "Create the tool".to_string(),
+            })
+            .to_vec(),
+    }
+}
+
+fn assert_two_entry_correction_reason(reason: &str) {
+    for needle in [
+        "src/app/main.py",
+        "src/second_pkg/main.py",
+        "Keep one src/<package>/main.py",
+        "remove or rename the others",
+    ] {
+        assert!(reason.contains(needle), "{needle:?} not in {reason}");
+    }
+}
+
+fn emit_stop_records(cfg: &Config, result: &anyhow::Result<String>) {
+    crate::tui::slash::emit_tui_command_stop(cfg, "/ultra-plan-run", result);
+    let unit = result
+        .as_ref()
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("{error:#}"));
+    crate::emit_run_stop(cfg, &unit);
+}
+
+fn assert_not_success_and_reason_kept(cfg: &Config, result: &anyhow::Result<String>) {
+    assert!(result.is_err(), "{result:?}");
+    let error = format!("{:#}", result.as_ref().unwrap_err());
+    assert_two_entry_correction_reason(&error);
+    assert_two_entry_correction_reason(&crate::eval_events::render_stop_reason_text(&error));
+
+    emit_stop_records(cfg, result);
+    let run_stop = latest_event(&cfg.workspace_root, "run_stop");
+    assert_eq!(run_stop["ok"], false, "{run_stop}");
+    assert_two_entry_correction_reason(run_stop["stop_reason"].as_str().unwrap());
+    let tui_stop = latest_event(&cfg.workspace_root, "tui_command_stop");
+    assert_eq!(tui_stop["ok"], false, "{tui_stop}");
+    assert_two_entry_correction_reason(tui_stop["stop_reason"].as_str().unwrap());
+
+    let events = std::fs::read_to_string(cfg.eval_events_path.as_ref().unwrap()).unwrap();
+    assert!(!events.contains("\"event\":\"ultra_plan_complete\""));
+}
+
+#[test]
+fn two_programs_from_start_stop_before_phase_with_actionable_reason() {
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+    two_program_workspace(dir.path());
+    let cfg = config(dir.path(), "python-cli");
+
+    let result = run_ultra_plan(
+        &mut Scripted(Vec::new()),
+        &mut Scripted(Vec::new()),
+        &default_two_phase_plan(),
+        &cfg,
+    );
+
+    assert_not_success_and_reason_kept(&cfg, &result);
+    let events = std::fs::read_to_string(cfg.eval_events_path.as_ref().unwrap()).unwrap();
+    assert!(!events.contains("\"event\":\"plan_step_started\""));
+}
+
+#[test]
+fn middle_phase_second_program_stops_before_next_phase_not_success() {
+    let (_sandbox, dir) = crate::tools::os_sandbox::sandbox_guard_and_tempdir();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"app\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+    crate::exec_fixture::stage(
+        &dir.path().join("src/app/main.py"),
+        Some("print('value=7')\n"),
+        "755",
+    );
+    let step_plan = serde_json::to_string(&StepPlan {
+        goal: "Create a command line tool".to_string(),
+        steps: vec![PlanStep {
+            id: "write".to_string(),
+            kind: "implement".to_string(),
+            expected_result: "pass".to_string(),
+            instruction: "Create src/app/main.py.".to_string(),
+            expected_paths: vec!["src/app/main.py".to_string()],
+            verify: Vec::new(),
+        }],
+    })
+    .unwrap();
+    let write_second = ToolCall::new(
+        "Write",
+        serde_json::json!({"path": "src/second_pkg/main.py", "content": "print('value=7')\n"}),
+    );
+    let cfg = config(dir.path(), "python-cli");
+
+    let result = run_ultra_plan(
+        &mut Scripted(vec![reply(&step_plan, Vec::new())]),
+        &mut Scripted(vec![reply("", vec![write_second])]),
+        &default_two_phase_plan(),
+        &cfg,
+    );
+
+    assert!(dir.path().join("src/second_pkg/main.py").is_file());
+    assert_not_success_and_reason_kept(&cfg, &result);
+    let events = std::fs::read_to_string(cfg.eval_events_path.as_ref().unwrap()).unwrap();
+    let events = events
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect::<Vec<_>>();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["event"] == "ultra_phase_start" && event["phase_id"] == "final")
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["event"] == "plan_step_started" && event["phase_id"] == "final")
+    );
 }

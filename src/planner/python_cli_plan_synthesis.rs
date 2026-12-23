@@ -279,6 +279,30 @@ mod tests {
     }
 
     #[test]
+    fn partial_phase_headers_decide_the_role_without_reading_phase_task_names() {
+        let root = tempfile::tempdir().unwrap();
+        let partial =
+            "Phase id: cli-scaffold\nPhase task: Create src/greet/main.py for: Build a CLI";
+
+        assert_eq!(phase_role(partial), Some(PhaseRole::Setup));
+        let plan = deterministic_step_plan(partial, root.path(), "Build a CLI")
+            .expect("partial phase headers still decide the setup role")
+            .plan;
+        assert_eq!(
+            plan.steps[0].expected_paths,
+            ["pyproject.toml", "src/app/main.py"]
+        );
+        assert!(
+            !plan.steps[0]
+                .expected_paths
+                .iter()
+                .any(|path| path.contains("greet")),
+            "{:?}",
+            plan.steps[0].expected_paths
+        );
+    }
+
+    #[test]
     fn profile_generates_setup_and_verify_while_implementation_stays_model_owned() {
         let root = tempfile::tempdir().unwrap();
         let preset = manifest::preset_ultra_plan("Build greet.py", "default", "create").unwrap();
