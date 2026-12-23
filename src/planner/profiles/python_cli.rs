@@ -32,6 +32,9 @@ pub mod entry_identity;
 pub mod help_binding;
 pub mod manifest;
 pub(crate) mod readme_verify;
+mod required_option_probe;
+#[cfg(test)]
+mod required_option_probe_tests;
 pub mod runtime;
 
 const DEFAULT_PACKAGE: &str = "app";
@@ -263,6 +266,9 @@ impl DomainProfile for PythonCliProfile {
         };
         if goal_requests_csv_file_probe(goal) {
             return run_csv_file_behavior_probe(root, &entrypoint);
+        }
+        if let Some(report) = required_option_probe::probe(root, &entrypoint, goal)? {
+            return Ok(report);
         }
         let first = run_cli(root, &entrypoint, &[], "anvil\n")?;
         let second = run_cli(root, &entrypoint, &[], "profile\n")?;

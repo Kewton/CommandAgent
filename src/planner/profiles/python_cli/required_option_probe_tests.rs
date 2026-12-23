@@ -1,0 +1,282 @@
+use std::path::Path;
+
+use crate::planner::profile::{DomainProfile, ProfileBehaviorProbeReport};
+
+use super::PythonCliProfile;
+use super::required_option_probe;
+
+const GOAL: &str = "--pattern で行を絞り込む CLI コマンドを作ってください";
+const FIXTURES: &str = "tests/corpus/apps/python-cli-required-option-probe/fixtures";
+
+fn stage_fixture(dir: &Path, fixture: &str) {
+    let target = dir.join("src/app/main.py");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(FIXTURES)
+        .join(fixture);
+    let content = std::fs::read_to_string(source).unwrap();
+    std::fs::write(target, content).unwrap();
+}
+
+fn stage_script(dir: &Path, script: &str) {
+    let target = dir.join("src/app/main.py");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(target, script).unwrap();
+}
+
+fn run_probe(dir: &Path, goal: &str) -> ProfileBehaviorProbeReport {
+    PythonCliProfile
+        .behavior_probe(dir, goal, &[], false)
+        .unwrap()
+}
+
+fn evidence(dir: &Path, report: &ProfileBehaviorProbeReport) -> serde_json::Value {
+    let path = report.evidence_path.as_deref().unwrap();
+    serde_json::from_str(&std::fs::read_to_string(dir.join(path)).unwrap()).unwrap()
+}
+
+#[test]
+fn working_required_option_cli_passes_with_built_in_pattern_goal() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_fixture(dir.path(), "working_cli.py");
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["status"], "pass");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["reasons"], serde_json::json!([]));
+    let details = &value["details"];
+    assert_eq!(details["mode"], "required_option_pattern");
+    assert_eq!(details["option"], "--pattern");
+    assert_eq!(details["positional_file_required"], true);
+    assert_eq!(details["first_exit_code"], 0);
+    assert_eq!(details["second_exit_code"], 0);
+    assert_eq!(details["third_exit_code"], 0);
+    assert_eq!(details["unknown_exit_code"], 2);
+    assert_eq!(details["changed_by_input"], true);
+    assert_eq!(details["changed_by_value"], true);
+    assert!(details.get("entrypoint").is_some(), "{details}");
+    assert!(details.get("first_stdout").is_some(), "{details}");
+    assert!(details.get("second_stdout").is_some(), "{details}");
+    assert!(details.get("first_stderr").is_some(), "{details}");
+    assert!(details.get("second_stderr").is_some(), "{details}");
+    let file = details["first_fixture_file"].as_str().unwrap();
+    assert!(dir.path().join(file).is_file(), "{file}");
+    assert!(
+        std::fs::read_to_string(dir.path().join(file))
+            .unwrap()
+            .contains("alpha one"),
+        "{file}"
+    );
+}
+
+#[test]
+fn working_stdin_only_required_option_cli_passes_without_positional_file() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern", required=True)
+args = parser.parse_args()
+for line in sys.stdin:
+    if args.pattern in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["positional_file_required"], false);
+    assert!(value["details"]["first_fixture_file"].is_null());
+}
+
+#[test]
+fn cli_that_ignores_pattern_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_fixture(dir.path(), "ignores_pattern_cli.py");
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
+        "{:?}",
+        report.reasons
+    );
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("printed_non_matching_line")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn broken_required_option_cli_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_fixture(dir.path(), "broken_cli.py");
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("first_exit_code:Some(1)")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn required_option_not_named_in_request_is_not_guessed() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_fixture(dir.path(), "working_cli.py");
+
+    let report = run_probe(dir.path(), "Create a CLI that filters lines");
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("first_exit_code:Some(2)")),
+        "{:?}",
+        report.reasons
+    );
+    let value = evidence(dir.path(), &report);
+    assert!(value["details"].get("mode").is_none(), "{value}");
+}
+
+#[test]
+fn help_without_the_named_option_falls_back_to_current_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import sys
+
+if "--help" in sys.argv:
+    print("usage: tool")
+    raise SystemExit(0)
+raise SystemExit(2)
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("first_exit_code:Some(2)")),
+        "{:?}",
+        report.reasons
+    );
+    let value = evidence(dir.path(), &report);
+    assert!(value["details"].get("mode").is_none(), "{value}");
+}
+
+#[test]
+fn nonzero_help_falls_back_to_unchanged_current_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import sys
+
+if "--help" in sys.argv:
+    print("usage: tool --pattern PATTERN", file=sys.stderr)
+    raise SystemExit(1)
+data = sys.stdin.read().strip()
+print("out:" + data)
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert!(value["details"].get("mode").is_none(), "{value}");
+    assert_eq!(value["details"]["changed_by_input"], true);
+}
+
+#[test]
+fn cli_accepting_unknown_option_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("file")
+parser.add_argument("--pattern", required=True)
+args, _ = parser.parse_known_args()
+with open(args.file, encoding="utf-8") as handle:
+    for line in handle:
+        if args.pattern in line:
+            print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("unknown_option_exit_code")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn probe_returns_none_when_request_names_no_pattern_option() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_fixture(dir.path(), "working_cli.py");
+    let entrypoint = dir.path().join("src/app/main.py");
+
+    let result = required_option_probe::probe(dir.path(), &entrypoint, "Create a CLI").unwrap();
+
+    assert!(result.is_none());
+}
+
+#[test]
+fn readme_pattern_is_never_a_value_source() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_fixture(dir.path(), "working_cli.py");
+    std::fs::write(
+        dir.path().join("README.md"),
+        "Use --pattern to filter lines:\n\n```bash\npython3 src/app/main.py data.txt --pattern default\n```\n",
+    )
+    .unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI that filters lines");
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("first_exit_code:Some(2)")),
+        "{:?}",
+        report.reasons
+    );
+    let value = evidence(dir.path(), &report);
+    assert!(value["details"].get("mode").is_none(), "{value}");
+}
