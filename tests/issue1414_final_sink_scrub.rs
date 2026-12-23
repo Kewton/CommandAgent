@@ -51,6 +51,8 @@ fn identity(root: &Path) -> ConfirmationIdentity {
             executor_model: "executor".to_string(),
             preset: "profile".to_string(),
             think: None,
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
         },
         PackSelection::None,
     )
@@ -124,6 +126,8 @@ fn fixture_pins() -> ExecutionPins {
         executor_model: "executor".to_string(),
         preset: "profile".to_string(),
         think: None,
+        openai_compatible_base_url: None,
+        openai_compatible_context_budget: None,
     }
 }
 
@@ -330,6 +334,8 @@ fn directive_record_persist_masks_raw_with_the_scope_report_catalog() {
                 executor_model: "executor".to_string(),
                 preset: "profile".to_string(),
                 think: None,
+                openai_compatible_base_url: None,
+                openai_compatible_context_budget: None,
             },
             PackSelection::None,
         )
@@ -614,6 +620,8 @@ fn gate_one_render_uses_the_events_path_report_catalog() {
             executor_model: "executor".to_string(),
             preset: "profile".to_string(),
             think: None,
+            openai_compatible_base_url: None,
+            openai_compatible_context_budget: None,
         },
         PackSelection::None,
     )
