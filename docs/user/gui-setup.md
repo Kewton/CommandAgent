@@ -76,11 +76,13 @@ cargo run --features gui --bin gui_server -- \
   query, or a fragment; a trailing `/` and optional `/v1` are normalized.
 - `--openai-compatible-api-key-env <NAME>` names an optional server-process
   environment variable. It must be a well-formed variable name with a non-empty
-  value in the server's environment. The CLI's control and inherited
+  value in the server's environment. The name must be at least 8 characters and
+  must not be a reserved or fixed identifier. The CLI's control and inherited
   key-variable rules refuse names such as `PATH`, `HOME`, or `NODE_OPTIONS`;
   `GUI_TRIAL_TOKEN`, `GUI_TRIAL_ALLOWED_ORIGINS`, and the non-key
   `DELEGATE_PARENT_ENV_ALLOWLIST` names such as `USER`, `LOGNAME`, `TZ`, and
-  `LANG` are refused too.
+  `LANG` are refused too. The normalized base URL must not contain the key's
+  variable name or value.
 - `--openai-compatible-context-budget <N>` is optional and must be greater than
   zero; when omitted, the CLI default is pinned.
 

@@ -1034,6 +1034,68 @@ fn openai_compatible_startup_validation_refuses_unsafe_or_incomplete_configurati
 
 #[cfg(unix)]
 #[test]
+fn openai_compatible_short_key_variable_name_refuses_startup() {
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            "http://127.0.0.1:9",
+            "--openai-compatible-api-key-env",
+            "KEY",
+        ],
+        &[("KEY", "issue1137-long-key-value-123456")],
+    );
+    assert!(
+        stderr.contains("--openai-compatible-api-key-env"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("at least 8 characters"), "{stderr}");
+    assert!(
+        !stderr.contains("issue1137-long-key-value-123456"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("KEY"), "variable name echoed: {stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_startup_refuses_base_url_containing_key_material() {
+    let name = "ISSUE1137_URL_NAME_KEY";
+    let value = "issue1137-url-name-value-123456";
+    let base_url = format!("http://127.0.0.1:9/{name}");
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            &base_url,
+            "--openai-compatible-api-key-env",
+            name,
+        ],
+        &[(name, value)],
+    );
+    assert!(stderr.contains("--openai-compatible-base-url"), "{stderr}");
+    assert!(!stderr.contains(name), "{stderr}");
+    assert!(!stderr.contains(value), "{stderr}");
+    assert!(!stderr.contains("127.0.0.1:9"), "{stderr}");
+
+    let name = "ISSUE1137_URL_VALUE_KEY";
+    let value = "issue1137-url-secret-9876543210";
+    let base_url = format!("http://127.0.0.1:9/{value}");
+    let (_, stderr) = gui_server_rejected(
+        &[
+            "--openai-compatible-base-url",
+            &base_url,
+            "--openai-compatible-api-key-env",
+            name,
+        ],
+        &[(name, value)],
+    );
+    assert!(stderr.contains("--openai-compatible-base-url"), "{stderr}");
+    assert!(!stderr.contains(name), "{stderr}");
+    assert!(!stderr.contains(value), "{stderr}");
+    assert!(!stderr.contains("127.0.0.1:9"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
 fn openai_compatible_is_reported_only_when_configured_without_contacting_the_endpoint() {
     let repository = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1390,6 +1452,14 @@ fn all_files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(unix)]
+fn snapshot_files(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    all_files_under(root)
+        .into_iter()
+        .filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
+        .collect()
+}
+
+#[cfg(unix)]
 #[test]
 fn openai_compatible_rejects_inputs_containing_registered_secrets_without_records() {
     let temp = tempfile::tempdir().unwrap();
@@ -1439,6 +1509,151 @@ fn openai_compatible_rejects_inputs_containing_registered_secrets_without_record
     }
     let files = all_files_under(&workspace);
     assert!(files.is_empty(), "{files:?}");
+    server.stop();
+}
+
+#[cfg(unix)]
+fn assert_ollama_trial_succeeds(
+    dotenv: Option<&str>,
+    environment: &[(&str, &str)],
+    goal: Option<&str>,
+    model: Option<&str>,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    if let Some(dotenv) = dotenv {
+        std::fs::write(workspace.join(".env"), dotenv).unwrap();
+    }
+    let cli = temp.path().join("ollama-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_delegate_env(&workspace, &cli, environment);
+    let runtime = server.request_without_access("GET", "/api/runtime-status", None);
+    assert_eq!(runtime.status, 200, "{}", runtime.body);
+    let options = server.request_without_access("GET", "/api/trial-options", None);
+    assert_eq!(options.status, 200, "{}", options.body);
+    let mut spec = session_spec();
+    if let Some(goal) = goal {
+        spec["goal"] = serde_json::json!(goal);
+    }
+    if let Some(model) = model {
+        spec["model"] = serde_json::json!(model);
+        spec["planner_model"] = serde_json::json!(model);
+    }
+    let proposal = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal.json()["card_hash"].clone();
+    let created = server.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn ollama_trials_succeed_with_short_builtin_key_and_dotenv_values() {
+    assert_ollama_trial_succeeds(None, &[("OPENAI_API_KEY", "dummy")], None, None);
+    assert_ollama_trial_succeeds(
+        Some("OLLAMA_MODEL=qwen3-coder:30b\n"),
+        &[],
+        None,
+        Some("qwen3-coder:30b"),
+    );
+    assert_ollama_trial_succeeds(
+        Some("APP_NAME=memo-board\n"),
+        &[],
+        Some("Create a CLI --pattern filter command for memo-board"),
+        None,
+    );
+    assert_ollama_trial_succeeds(
+        Some("BASE_URL=http://localhost:3000\n"),
+        &[],
+        Some("Create a CLI --pattern filter command for http://localhost:3000"),
+        None,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_refuses_registered_provider_key_values_in_inputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("registered-provider-key-commandagent");
+    write_openai_compatible_cli(&cli);
+    let provider_key = "issue1137-registered-provider-key-1234567890";
+    let mut server =
+        Server::start_with_delegate_env(&workspace, &cli, &[("OPENAI_API_KEY", provider_key)]);
+    let mut spec = session_spec();
+    spec["goal"] = serde_json::json!(format!(
+        "Create a CLI --pattern filter command for {provider_key}"
+    ));
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    assert_eq!(response.json()["code"], "trial_request_invalid");
+    assert!(!response.body.contains(provider_key), "{}", response.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_models_unsupported_error_text_is_fixed_and_does_not_echo_input() {
+    let repository = tempfile::tempdir().unwrap();
+    let mut server = Server::start_dashboard_only_at_repository_root(repository.path());
+    for provider in ["openai-compatible", "issue1137-echoed-provider"] {
+        let response = server.request_without_access(
+            "GET",
+            &format!("/api/provider-models?provider={provider}"),
+            None,
+        );
+        assert_eq!(response.status, 422, "{}", response.body);
+        assert_eq!(response.json()["code"], "provider_models_unsupported");
+        assert_eq!(
+            response.json()["error"],
+            "provider does not support local model discovery"
+        );
+        assert!(!response.body.contains(provider), "{}", response.body);
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_rejects_directive_containing_provider_key_without_saving() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("openai-compatible-directive-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    let id = launch_openai_compatible_fixture_session(&server);
+    for needle in [OPENAI_COMPATIBLE_KEY_VALUE, OPENAI_COMPATIBLE_KEY_ENV] {
+        let before = snapshot_files(&workspace);
+        let response = server.request(
+            "POST",
+            &format!("/api/sessions/{id}/directives"),
+            Some(&serde_json::json!({ "directive": format!("Preserve {needle} behavior") })),
+        );
+        assert_eq!(response.status, 422, "{}", response.body);
+        assert_eq!(response.json()["code"], "trial_request_invalid");
+        assert!(!response.body.contains(needle), "{}", response.body);
+        assert!(
+            !response.body.contains("scrubbed_directive"),
+            "{}",
+            response.body
+        );
+        assert_eq!(snapshot_files(&workspace), before);
+    }
     server.stop();
 }
 

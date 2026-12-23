@@ -136,7 +136,9 @@ OpenAI-compatible endpoint is configured and the confirmed executor or planner
 role is `openai-compatible`, the child also receives `--base-url`, the bound
 `--context-budget`, and, when configured, `--api-key-env`; only that named key
 variable is added from the server environment. Other provider sessions and the
-`--version` check receive neither the URL nor that key. Extension lifecycle routes
+`--version` check receive neither the URL nor that key. Follow-up directive text
+that contains a configured key value or variable name is refused before
+anything is saved. Extension lifecycle routes
 are listed separately in [GUI extensions](gui-extensions.md#extension-supply-api).
 
 ## Error responses and recovery

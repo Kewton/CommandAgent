@@ -59,6 +59,11 @@ pub async fn propose(
     let events_path = paths.events_path();
     require_current_terminal(&events_path).await?;
     require_no_pending_directive(&events_path).await?;
+    if super::public_projection::contains_provider_key_secret(&request.directive) {
+        return Err(unprocessable(
+            "directive must not contain a configured secret",
+        ));
+    }
     let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path));
     shell.restore_latest_terminal().map_err(bad_request)?;
     let round = shell.next_directive_round(&id).map_err(internal)?;

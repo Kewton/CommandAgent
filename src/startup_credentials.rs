@@ -95,6 +95,25 @@ pub fn is_registrable_secret(name: &str) -> bool {
         .is_ok()
 }
 
+/// Whether `name` can itself be registered by the GUI's secret catalog as a redacted value.
+pub fn is_registrable_name(name: &str) -> bool {
+    let mut catalog = crate::sensitive_data::SecretCatalog::new();
+    catalog
+        .register_credential("configured key variable name", name)
+        .is_ok()
+}
+
+/// Whether the received value for `name` occurs in `text`. Never returns the value.
+pub fn value_occurs_in(name: &str, text: &str) -> bool {
+    var(name)
+        .ok()
+        .map(|value| {
+            let value = value.trim();
+            !value.is_empty() && text.contains(value)
+        })
+        .unwrap_or(false)
+}
+
 /// The value of the variable named by the GUI's operator-pinned openai-compatible
 /// configuration, for the one delegated child that needs it. A received value is read
 /// from the start-up store; otherwise the plain environment read is returned.

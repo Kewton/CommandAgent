@@ -97,10 +97,7 @@ pub async fn get_provider_models(
         GuiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "provider_models_unsupported",
-            format!(
-                "provider `{}` does not support local model discovery",
-                requested
-            ),
+            "provider does not support local model discovery",
         )
     })?;
     let models = discover_models(&state, provider).await.unwrap_or_default();

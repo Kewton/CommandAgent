@@ -555,11 +555,26 @@ fn openai_compatible_endpoint(
             {
                 bail!("--openai-compatible-api-key-env is not an allowed provider key variable");
             }
+            if !commandagent::startup_credentials::is_registrable_name(&name) {
+                bail!(
+                    "--openai-compatible-api-key-env variable name must be at least 8 characters and must not be a reserved or fixed identifier"
+                );
+            }
+            if base_url.contains(&name) {
+                bail!(
+                    "--openai-compatible-base-url must not contain the configured API key variable name or value"
+                );
+            }
             if !commandagent::startup_credentials::is_present(&name) {
                 bail!("--openai-compatible-api-key-env has no value in the server environment");
             }
             if !commandagent::startup_credentials::is_registrable_secret(&name) {
                 bail!("--openai-compatible-api-key-env has a value the GUI secret catalog refuses");
+            }
+            if commandagent::startup_credentials::value_occurs_in(&name, &base_url) {
+                bail!(
+                    "--openai-compatible-base-url must not contain the configured API key variable name or value"
+                );
             }
             Some(name)
         }

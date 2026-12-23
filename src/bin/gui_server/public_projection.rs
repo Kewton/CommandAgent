@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -12,6 +12,26 @@ static OPENAI_COMPATIBLE_KEY_ENV: OnceLock<Option<String>> = OnceLock::new();
 /// process so its exact value joins every GUI response's redaction catalog.
 pub(super) fn configure_openai_compatible_key_env(name: Option<String>) {
     let _ = OPENAI_COMPATIBLE_KEY_ENV.set(name);
+    let mut catalog = SecretCatalog::new();
+    for name in BUILT_IN_PROVIDER_KEYS {
+        if let Ok(value) = commandagent::config::load_process_api_key(name)
+            && catalog.register_credential(name, &value).is_err()
+        {
+            warn_unregistrable_provider_key(name);
+        }
+    }
+}
+
+fn warn_unregistrable_provider_key(name: &str) {
+    static WARNED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(BTreeSet::new()));
+    let mut warned = warned
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if warned.insert(name.to_string()) {
+        drop(warned);
+        eprintln!("warning: provider key variable {name} cannot be registered for GUI redaction");
+    }
 }
 
 pub(super) const EXECUTION_ROOT_LABEL: &str = "<execution-root>";
@@ -265,10 +285,8 @@ fn build_catalog_with_configured(
             catalog
                 .register_credential("configured key variable name", name)
                 .map_err(|_| Withheld)?;
-        } else {
-            catalog
-                .register_credential(name, value)
-                .map_err(|_| Withheld)?;
+        } else if catalog.register_credential(name, value).is_err() {
+            warn_unregistrable_provider_key(name);
         }
     }
     if configured_key_env.is_some() && !configured_seen {
@@ -290,12 +308,24 @@ fn build_catalog_with_configured(
     Ok(catalog)
 }
 
-/// Whether `value` contains a secret registered in the GUI's context for `root`.
-pub(super) fn contains_registered_secret(value: &str, root: &Path) -> bool {
-    match projection(root) {
-        Projection::Withheld => true,
-        Projection::Scrub(context) => !context.is_empty() && context.scrub_text(value) != value,
+fn provider_key_redaction_catalog() -> SecretCatalog {
+    let mut catalog = SecretCatalog::new();
+    if let Some(name) = configured_key_env_name() {
+        let _ = catalog.register_credential("configured key variable name", name);
     }
+    for (name, value) in process_provider_keys() {
+        if catalog.register_credential(&name, &value).is_err() {
+            warn_unregistrable_provider_key(&name);
+        }
+    }
+    catalog
+}
+
+/// Whether `value` contains the configured key's value or variable name, or a
+/// registered provider-key value. Ordinary workspace `.env` values are not included.
+pub(super) fn contains_provider_key_secret(value: &str) -> bool {
+    let catalog = provider_key_redaction_catalog();
+    !catalog.is_empty() && catalog.scrub(value) != value
 }
 
 /// Replace the execution root and scrub every registered secret from free text
@@ -739,10 +769,16 @@ mod tests {
             Err(Withheld)
         ));
         let built_in_short = vec![("OPENAI_API_KEY".to_string(), "short".to_string())];
-        assert!(matches!(
-            build_catalog_with_configured(root.path(), &built_in_short, &StoreState::Absent, None,),
-            Err(Withheld)
-        ));
+        let catalog = match build_catalog_with_configured(
+            root.path(),
+            &built_in_short,
+            &StoreState::Absent,
+            None,
+        ) {
+            Ok(catalog) => catalog,
+            Err(_) => panic!("an unregistrable built-in provider key must not withhold"),
+        };
+        assert!(!catalog.values().iter().any(|value| value == "short"));
         let short_name = vec![(
             "KEY".to_string(),
             "long-secret-value-1234567890".to_string(),
