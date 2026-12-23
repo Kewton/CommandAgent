@@ -10,6 +10,8 @@ pub(crate) mod command_diagnosis;
 #[path = "evidence/weak_sources.rs"]
 mod weak_sources;
 pub use weak_sources::WeakEvidenceSource;
+#[path = "evidence/python_scaffold_text.rs"]
+mod python_scaffold_text;
 #[path = "evidence/runtime_verdict.rs"]
 mod runtime_verdict;
 #[path = "evidence/verification_repair_path.rs"]
@@ -2275,7 +2277,13 @@ fn looks_like_style_path(lower_path: &str) -> bool {
 
 fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     let lower_path = file.rel.to_ascii_lowercase();
-    let lower = file.content.to_ascii_lowercase();
+    let scaffold_source = if lower_path.ends_with(".py") {
+        python_scaffold_text::non_documentation_text(&file.content)
+            .unwrap_or_else(|| file.content.clone())
+    } else {
+        file.content.clone()
+    };
+    let lower = scaffold_source.to_ascii_lowercase();
     if file.content.trim().is_empty() {
         return true;
     }

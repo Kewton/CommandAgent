@@ -1,0 +1,11 @@
+{
+  "issue": "#1542",
+  "kind": "synthetic",
+  "owner": "src/minimal_loop/evidence/python_scaffold_text.rs, src/minimal_loop/evidence.rs (looks_like_scaffold_file wiring)",
+  "base_sha": "edb685714ae56155fea45f7b1e424dbd33977af0",
+  "base_note": "develop edb68571 is the base where a Python docstring usage example containing \"hello world\" marked a working program as a scaffold",
+  "recorded_source": null,
+  "derived_fixture": "fixtures/ contains small hand-authored Python and JavaScript sources: a working Python program whose docstring (and, separately, argparse help text) has a \"hello world\" usage example, fixed-print programs without and with documentation, an unterminated docstring that cannot be analyzed reliably, and a JavaScript comment with the same phrase. tests/issue1542_docstring_scaffold_phrase.rs writes these sources into temporary directories and reads the role each file gets from the public evidence API.",
+  "regenerate_digests": "none",
+  "fixture_sha256": {}
+}
