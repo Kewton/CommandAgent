@@ -4869,6 +4869,17 @@ fn recovery_plan_runnable_matches_recovery_proposal_api_for_each_state() {
             200,
         ),
         (
+            "follow_up_failed_without_new_plan",
+            vec![
+                recovery_prompt,
+                failed_stop,
+                continuation_started,
+                failed_stop_no_plan,
+            ],
+            valid_plan.to_vec(),
+            200,
+        ),
+        (
             "adoption_pending",
             vec![recovery_prompt, auto_start, failed_stop],
             valid_plan.to_vec(),
@@ -4895,6 +4906,18 @@ fn recovery_plan_runnable_matches_recovery_proposal_api_for_each_state() {
         (
             "follow_up_running",
             vec![recovery_prompt, failed_stop],
+            valid_plan.to_vec(),
+            409,
+        ),
+        (
+            "follow_up_force_stopped",
+            vec![
+                recovery_prompt,
+                failed_stop,
+                continuation_started,
+                tui_start,
+                gui_stop,
+            ],
             valid_plan.to_vec(),
             409,
         ),
@@ -4927,6 +4950,12 @@ fn recovery_plan_runnable_matches_recovery_proposal_api_for_each_state() {
             "invalid_plan",
             vec![recovery_prompt, failed_stop],
             vec!["not a valid plan"],
+            422,
+        ),
+        (
+            "no_phase",
+            vec![recovery_prompt, failed_stop],
+            vec![r#"goal: "recover""#, r#"profile: "python-cli""#],
             422,
         ),
     ];

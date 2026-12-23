@@ -357,25 +357,32 @@ fn recovery_plan_status(
     let (permission_start, _) = current_event_interval(events);
     let permission_events = &events[permission_start..];
     let terminal_ready = matches!(current_terminal_state(events), CurrentTerminalState::Ready);
+    // Original: src/tui/boundary_shell/recovery_run.rs::require_treatment_allows_run; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let treatment_ready = recovery_treatment_allows_run(permission_events);
     let latest_stop = commandagent::eval_events::latest_tui_command_stop_event(Some(events_path));
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan (failed terminal check); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let latest_failed = latest_stop
         .as_ref()
         .and_then(|event| event.get("ok").and_then(Value::as_bool))
         == Some(false);
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan (plan path lookup); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let raw_plan_path = latest_stop
         .as_ref()
         .and_then(|event| string(event, "recovery_ultra_plan_path"))
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    // Original: src/bin/gui_server/recovery_runs.rs::propose (execution workspace check); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let execution_workspace = paths.require_execution_workspace().ok();
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan and propose/validate_proposal; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let plan_exists = raw_plan_path.as_deref().is_some_and(|raw| {
         execution_workspace
             .as_deref()
             .is_some_and(|workspace| runnable_recovery_plan_exists(raw, workspace))
     });
+    // Original: src/bin/gui_server/recovery_runs.rs::gate_four_identity via restore_latest_terminal; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let failure_ready = gate_four_ready(paths, events_path);
+    // Original: src/bin/gui_server/recovery_runs.rs::propose gate combination; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let runnable =
         terminal_ready && treatment_ready && latest_failed && failure_ready && plan_exists;
     let from_previous_run = raw_plan_path.as_deref().is_some_and(|path| {
@@ -400,12 +407,14 @@ fn recovery_plan_status(
     }
 }
 
+// Original: src/bin/gui_server/recovery_runs.rs::gate_four_identity; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
 fn gate_four_ready(paths: &SessionPaths, events_path: &FilePath) -> bool {
     let mut shell = BoundaryShell::new(paths.confirmation_root(), Some(events_path.to_path_buf()));
     shell.restore_latest_terminal().ok().flatten().is_some()
         && matches!(shell.state(), BoundaryState::FailureReady(_))
 }
 
+// Original: src/tui/boundary_shell/recovery_run.rs::require_treatment_allows_run; parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
 fn recovery_treatment_allows_run(events: &[Value]) -> bool {
     enum TreatmentState {
         Ready,
@@ -430,6 +439,7 @@ fn recovery_treatment_allows_run(events: &[Value]) -> bool {
 }
 
 fn runnable_recovery_plan_exists(raw: &str, execution_workspace: &FilePath) -> bool {
+    // Original: src/tui/boundary_shell/recovery_run.rs::current_plan (workspace plan resolution); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let Ok(canonical) = execution_workspace.canonicalize() else {
         return false;
     };
@@ -453,6 +463,7 @@ fn runnable_recovery_plan_exists(raw: &str, execution_workspace: &FilePath) -> b
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
     };
+    // Original: src/tui/boundary_shell/recovery_run.rs::propose and validate_proposal (plan parse and phases); parity: recovery_plan_runnable_matches_recovery_proposal_api_for_each_state.
     let Ok(plan) = commandagent::planner::ultra_plan::parse_ultra_plan(text) else {
         return false;
     };
