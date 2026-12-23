@@ -1,7 +1,12 @@
 use std::path::Path;
 
+#[cfg(test)]
+use serde_json::json;
+
 use crate::planner::profile::{ProfileDeterministicStepPlan, ProfileQualityExpectations};
 use crate::planner::profiles::python_cli::{self, manifest};
+#[cfg(test)]
+use crate::planner::step_plan::StepKind;
 use crate::planner::step_plan::{PlanStep, StepPlan};
 
 mod shaping_owners;
@@ -62,6 +67,28 @@ pub(crate) fn implementation_only_guidance(goal: &str) -> Option<&'static str> {
     )
 }
 
+pub(crate) fn append_profile_contract(
+    prompt: &mut String,
+    goal: &str,
+    profile: &str,
+    python_cli_only: bool,
+) {
+    if python_cli_only
+        && crate::planner::profile::canonical_profile_name(profile)
+            != crate::planner::profile_descriptor::PYTHON_CLI_PROFILE_ID
+    {
+        return;
+    }
+    if let Some(guidance) = crate::planner::profile::resolve_profile_runtime(profile).guidance(goal)
+    {
+        prompt.push_str("\n\nProfile contract:\n");
+        prompt.push_str(&guidance);
+        prompt.push_str(
+            "\nInclude expected_paths on the final step so deterministic verification can catch missing artifacts.",
+        );
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn canonicalize_implementation_plan(
     plan: &mut StepPlan,
@@ -70,7 +97,61 @@ pub(crate) fn canonicalize_implementation_plan(
     create_intent: bool,
     eval_events_path: Option<&Path>,
 ) -> usize {
-    shape_implementation_plan(plan, root, profile, create_intent, eval_events_path).changes
+    if !create_intent
+        || crate::planner::profile::canonical_profile_name(profile)
+            != crate::planner::profile_descriptor::PYTHON_CLI_PROFILE_ID
+        || phase_role(&plan.goal) != Some(PhaseRole::Implementation)
+    {
+        return 0;
+    }
+
+    let original_step_count = plan.steps.len();
+    plan.steps
+        .retain(|step| step.step_kind() == StepKind::Implement);
+    let removed_step_count = original_step_count.saturating_sub(plan.steps.len());
+    let setup_paths = project_setup_paths(root, &plan.goal);
+    let mut cleared_verify_count = 0usize;
+    let mut removed_setup_path_count = 0usize;
+    for step in &mut plan.steps {
+        if !step.verify.is_empty() {
+            step.verify.clear();
+            cleared_verify_count += 1;
+        }
+        let before = step.expected_paths.len();
+        step.expected_paths
+            .retain(|path| !setup_paths.contains(path));
+        removed_setup_path_count += before.saturating_sub(step.expected_paths.len());
+    }
+
+    let required_paths = implementation_paths(root, &plan.goal);
+    let injected_paths = required_paths
+        .into_iter()
+        .filter(|path| {
+            !plan
+                .steps
+                .iter()
+                .any(|step| step.expected_paths.contains(path))
+        })
+        .collect::<Vec<_>>();
+    if let Some(target) = plan.steps.last_mut() {
+        target.expected_paths.extend(injected_paths.iter().cloned());
+    }
+
+    let changes =
+        removed_step_count + cleared_verify_count + removed_setup_path_count + injected_paths.len();
+    if changes > 0 {
+        crate::eval_events::emit(
+            eval_events_path,
+            json!({
+                "event": "python_cli_implementation_plan_canonicalized",
+                "removed_non_implement_steps": removed_step_count,
+                "cleared_model_verify_steps": cleared_verify_count,
+                "removed_setup_paths": removed_setup_path_count,
+                "injected_implementation_paths": injected_paths,
+            }),
+        );
+    }
+    changes
 }
 
 pub(crate) const ENTRYPOINT_PLACEMENT_LINT_CATEGORY: &str = "python_cli_entrypoint_placement";
@@ -476,6 +557,39 @@ mod tests {
 
         assert_eq!(appended, 0);
         assert!(report.is_pass(), "{report:?}");
+    }
+
+    #[test]
+    fn profile_contract_append_is_python_cli_only_for_lint_retries() {
+        use clap::Parser;
+
+        let goal = "Phase id: cli-implementation\nPhase task: Implement the CLI";
+        let config = |profile: &str| {
+            let mut config = crate::config::Config::from_cli(crate::cli::Cli::parse_from([
+                "commandagent",
+                "--ux-demo",
+            ]))
+            .unwrap();
+            config.profile = profile.to_string();
+            config
+        };
+
+        for profile in ["nextjs", "generic", "data", "ingest"] {
+            let mut prompt = "base retry prompt".to_string();
+            append_profile_contract(&mut prompt, goal, &config(profile).profile, true);
+            assert_eq!(
+                prompt, "base retry prompt",
+                "{profile} lint retry prompt changed by a byte"
+            );
+        }
+        let mut prompt = "base retry prompt".to_string();
+        append_profile_contract(&mut prompt, goal, &config("python-cli").profile, true);
+        assert!(prompt.contains("\n\nProfile contract:\n"), "{prompt}");
+        assert!(prompt.contains("Return implement steps only."), "{prompt}");
+
+        let mut initial = "initial prompt".to_string();
+        append_profile_contract(&mut initial, goal, &config("nextjs").profile, false);
+        assert!(initial.contains("\n\nProfile contract:\n"), "{initial}");
     }
 
     #[test]

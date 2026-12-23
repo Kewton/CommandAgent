@@ -1,66 +1,69 @@
 {
-  "bounded_repair_proof": null,
-  "classification": "proposal_repairable",
-  "event": "recovery_verifier_plan_admission",
-  "host_augmented_proposal": {
-    "goal": "Original ultra goal: --pattern で行を絞り込む CLI コマンドを作ってください\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-implementation\nPhase task: Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: --pattern で行を絞り込む CLI コマンドを作ってください. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error.",
-    "steps": [
-      {
-        "expected_paths": [
-          "src/app/main.py",
-          "README.md"
-        ],
-        "expected_result": "pass",
-        "id": "implement-pattern-filter",
-        "instruction": "Implement the CLI in src/app/main.py so --pattern filters lines from stdin and prints matching lines.",
-        "kind": "implement",
-        "verify": []
-      },
-      {
-        "expected_paths": [
-          "pyproject.toml"
-        ],
-        "expected_result": "pass",
-        "id": "setup-pyproject",
-        "instruction": "Create pyproject.toml for the CLI package identity.\n\nProfile contract:\nThis step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
-        "kind": "setup",
-        "verify": []
-      }
-    ]
-  },
-  "model_proposal": {
-    "goal": "Original ultra goal: --pattern で行を絞り込む CLI コマンドを作ってください\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-implementation\nPhase task: Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: --pattern で行を絞り込む CLI コマンドを作ってください. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error.",
-    "steps": [
-      {
-        "expected_paths": [
-          "src/app/main.py",
-          "README.md"
-        ],
-        "expected_result": "pass",
-        "id": "implement-pattern-filter",
-        "instruction": "Implement the CLI in src/app/main.py so --pattern filters lines from stdin and prints matching lines.",
-        "kind": "implement",
-        "verify": []
-      },
-      {
-        "expected_paths": [
-          "pyproject.toml"
-        ],
-        "expected_result": "pass",
-        "id": "setup-pyproject",
-        "instruction": "Create pyproject.toml for the CLI package identity.",
-        "kind": "setup",
-        "verify": []
-      }
-    ]
-  },
+  "source": "model_proposal of planner attempt 2 from a real-model run on edb68571; personal paths removed",
   "planner_attempt": 2,
-  "reason": "Recovery verifier binding ProposalRepairable: profile instruction provenance lost host guidance owner setup-pyproject before sanitization",
-  "recovery_budget_changed": false,
-  "remaining_planner_attempts": 1,
-  "retry_allowed": true,
-  "schema_version": "1",
-  "stage": "preclosure_formation",
-  "status": "retry",
-  "terminal_reason": null
+  "phase_id": "cli-implementation",
+  "recorded_error": "profile instruction provenance lost host guidance owner setup-pyproject before sanitization",
+  "model_proposal": {
+    "goal": "Original ultra goal: --pattern で行を絞り込む CLI コマンドを作ってください\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: cli-implementation\nPhase task: Implement the requested deterministic Python 3 CLI in the single goal-derived src/<package>/main.py entrypoint for: --pattern で行を絞り込む CLI コマンドを作ってください. Use argparse or an equivalent standard parser, return zero for the documented normal invocation, and reject invalid options with a non-zero unrecognized-option error.\n\nWorkspace snapshot:\n- pyproject.toml\n- src\n\nPrior ultra context:\n- Completed phases:\n  - cli-scaffold (1/1)\n- Created or changed paths:\n  - pyproject.toml\n  - src/greet/main.py\n- Pending final artifacts:\n  - src/app/main.py\n\nUnmet final requirements from earlier phases:\n- none\n\nRequested features not yet detected:\n- actual\n- amount\n- because\n- becomes\n- before\n- binding\n- … and 77 more\n\nProfile generation rules:\n- Profile python-cli: create pyproject.toml plus exactly one src/<package>/main.py. Derive <package> from an explicit requested .py filename; otherwise preserve the existing project identity or use app. Never create a second fallback package. Prefer stdlib-only code unless dependencies are explicitly required. Use python3 -m compileall -q src for verification. Do not put pip install in verify commands; dependency setup belongs in setup phases only. The CLI should read stdin or argv and print changed output for changed input.\n\nProfile runtime contract:\n- Preserve pyproject.toml and src/<package>/main.py.\n- Keep dependency setup separate from deterministic verification.\n- Verify syntax with python3 -m compileall -q src.\n- The CLI must exit 0 and print non-empty output that changes when stdin or args change.\nPre-provisioned scaffold note:\n- Required scaffold files are authored before phase 1 when absent; verify or extend the scaffold rather than re-planning file creation.\nDeterministic verification preference:\n- python3 -m compileall -q src\n\n\nRequired final artifacts:\n- pyproject.toml\n- src/greet/main.py\n\nRequired final capabilities:\n- input_output_contract\n\nRequired final evidence:\n- implementation_artifact",
+    "steps": [
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "inspect-workspace",
+        "instruction": "Read pyproject.toml and src/greet/main.py to confirm the existing scaffold state: current build backend, package discovery config, entry point declaration, and what the current main.py does. Confirm the preserved project identity is the greet package (do not add a second fallback package such as src/app). Record any missing pieces that the setup and implement steps must fill.",
+        "kind": "inspect",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "pyproject.toml"
+        ],
+        "expected_result": "pass",
+        "id": "setup-pyproject",
+        "instruction": "Update pyproject.toml so it is a stdlib-only src-layout project that owns the greet package: keep [project] metadata (name, version, requires-python >= 3.8), add a console script entry point mapping the CLI command to greet.main:main, and configure [tool.setuptools] with package-dir = \"src\" and packages = [\"greet\"] so src/greet is discovered. Do not add third-party dependencies and do not run pip install, build, or test commands in this step.",
+        "kind": "setup",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/greet/main.py"
+        ],
+        "expected_result": "pass",
+        "id": "implement-pattern-cli",
+        "instruction": "Author src/greet/main.py as the single entrypoint implementing the --pattern line-filter CLI with argparse and stdlib only: define a build_parser() that accepts --pattern (a regular expression string, default matching every line), optional positional INPUT arguments treated as literal input lines, and an optional --ignore-case flag; define main(argv=None) that reads input lines from positional arguments when any are given and otherwise from stdin, keeps only lines matching --pattern, prints each kept line unchanged in order, and returns exit code 0. Unrecognized or missing-value options must be rejected by argparse with a non-zero error exit (argparse default of 2), and the file must expose a module-level main plus an if __name__ == \"__main__\" guard calling raise SystemExit(main()). Include a concise module docstring documenting the usage contract.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-byte-compile",
+        "instruction": "Compile all sources under src to confirm src/greet/main.py is syntactically valid, without modifying any file.",
+        "kind": "verify",
+        "verify": [
+          "python3 -m compileall -q src"
+        ]
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-cli-help",
+        "instruction": "Run the CLI's --help invocation from the repository root and confirm it exits 0 while printing a non-empty usage message that documents the --pattern option, without modifying any file.",
+        "kind": "verify",
+        "verify": [
+          "python3 src/greet/main.py --help"
+        ]
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-pattern-filter-output",
+        "instruction": "Run the CLI with argv-provided input lines and confirm the filtering contract: matching lines are printed in order and non-matching lines are dropped, and the output changes when the --pattern value changes, all while exiting 0 and without modifying any file.",
+        "kind": "verify",
+        "verify": [
+          "python3 src/greet/main.py --pattern ell hello world"
+        ]
+      }
+    ]
+  }
 }

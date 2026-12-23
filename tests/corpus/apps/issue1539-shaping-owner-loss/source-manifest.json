@@ -1,8 +1,8 @@
 {
-  "source": "Issue #1539 recorded python-cli cli-implementation planner admission rejections (planner_attempt 2 and 3); model_proposal is the model's StepPlan, host_augmented_proposal the host's plan after guidance assignment",
+  "source": "Model StepPlan proposals of planner attempts 2 and 3 from a real-model run on edb68571 (cli-implementation phase; personal paths removed)",
   "fixture_sha256": {
-    "recorded/admission-attempt-2.json": "e8c9a3b3e76b20689881b00a4dcc7ccee1c635d31d975f779e96c1517b4473f1",
-    "recorded/admission-attempt-3.json": "4280221f64f6151be29c4263c3b790a6b88108cc3f6527b6a9259321397be966"
+    "recorded/admission-attempt-2.json": "20abda6e7afa62a2718dcd7fa8ac86ab893c56368ae3ab19a70d4aa1bb15c503",
+    "recorded/admission-attempt-3.json": "f85d4567de2c752c8403a30dab173632f91a06cd510d3b3e97f315a6e886b6e4"
   },
   "replay": "tests/issue1539_shaping_owner_loss.rs replays the recorded model_proposal values through generate_step_plan_with_ui with a deterministic ChatClient",
   "capture": "offline replay with no live model; no host path or secret is stored"

@@ -23,6 +23,7 @@ use super::{
     scan_relative_imports, signals, step_plan_quality_report, step_plan_quality_warnings,
     ultra_plan_phase_signal_text, workspace_relative_handoff_path,
 };
+use crate::planner::python_cli_plan_synthesis::append_profile_contract;
 
 pub(super) const STEP_TURN_MAX_ITERATIONS: usize = 8;
 pub(super) const STEP_REPAIR_MAX_ITERATIONS: usize = 6;
@@ -388,7 +389,7 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
         return Ok(plan);
     }
     let mut prompt = build_step_plan_user_prompt(goal, config);
-    append_profile_contract(&mut prompt, goal, config);
+    append_profile_contract(&mut prompt, goal, &config.profile, false);
     let mut last_error = None;
     let mut last_lint_report = None;
     let mut last_valid_plan: Option<StepPlan> = None;
@@ -602,13 +603,9 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     for err in &lint_report.errors {
                         lint_categories_seen.insert(err.category.clone());
                     }
-                    prompt = build_lint_retry_prompt_for_config(
-                        goal,
-                        &lint_report,
-                        attempt,
-                        &lint_categories_seen,
-                        config,
-                    );
+                    prompt =
+                        build_lint_retry_prompt(goal, &lint_report, attempt, &lint_categories_seen);
+                    append_profile_contract(&mut prompt, goal, &config.profile, true);
                     admission.append_retry_context(&mut prompt)?;
                     session_mode = PlannerSessionMode::Standard;
                     continue;
@@ -620,13 +617,9 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                 for err in &lint_report.errors {
                     lint_categories_seen.insert(err.category.clone());
                 }
-                prompt = build_lint_retry_prompt_for_config(
-                    goal,
-                    &lint_report,
-                    attempt,
-                    &lint_categories_seen,
-                    config,
-                );
+                prompt =
+                    build_lint_retry_prompt(goal, &lint_report, attempt, &lint_categories_seen);
+                append_profile_contract(&mut prompt, goal, &config.profile, true);
                 admission.append_retry_context(&mut prompt)?;
                 session_mode = PlannerSessionMode::Standard;
             }
@@ -2315,28 +2308,6 @@ Rules:\n\
 - Keep paths workspace-relative and verify commands deterministic.\n\n\
 Minimal phase context:\n{minimal_context}"
     )
-}
-
-pub(super) fn build_lint_retry_prompt_for_config(
-    goal: &str,
-    report: &PlanLintReport,
-    attempt: usize,
-    categories_seen: &BTreeSet<String>,
-    config: &Config,
-) -> String {
-    let mut prompt = build_lint_retry_prompt(goal, report, attempt, categories_seen);
-    append_profile_contract(&mut prompt, goal, config);
-    prompt
-}
-
-pub(super) fn append_profile_contract(prompt: &mut String, goal: &str, config: &Config) {
-    if let Some(guidance) = resolve_profile_runtime(&config.profile).guidance(goal) {
-        prompt.push_str("\n\nProfile contract:\n");
-        prompt.push_str(&guidance);
-        prompt.push_str(
-            "\nInclude expected_paths on the final step so deterministic verification can catch missing artifacts.",
-        );
-    }
 }
 
 pub(super) fn build_lint_retry_prompt(

@@ -1,12 +1,14 @@
 //! Shape a python-cli implementation plan before the host assigns guidance.
 //!
-//! The profile owns setup and verification for the implementation phase, so
-//! every non-implement step is removed. A removed step can still carry a real
-//! change or check: its required outputs, its non-profile checks and its
-//! instruction are either carried by a suitable implement step or reported as
-//! a loss that names the path, the step and the reason. The project setup path
-//! is never dropped on file existence alone; an implement step keeps it when
-//! the step declares a change to that file.
+//! The profile owns verification for the implementation phase: Verify, Inspect
+//! and Report steps are removed as before, and their checks stay with
+//! cli-validation and final acceptance. Their removed commands are recorded as
+//! added fields on the existing canonicalization event. A Setup step keeps its
+//! change and output ownership: its instruction, outputs and checks move to a
+//! suitable implement step, or the Setup step itself becomes an implement step
+//! in its original position when the merged instruction would exceed the limit.
+//! A step listing pyproject.toml is a declared change by that path alone; no
+//! rule reads words from the text.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -17,6 +19,9 @@ use crate::planner::profile::canonical_profile_name;
 use crate::planner::profile_descriptor::PYTHON_CLI_PROFILE_ID;
 use crate::planner::sanitizer::STEP_PLAN_INSTRUCTION_LINT_LIMIT_CHARS;
 use crate::planner::step_plan::{ExpectedResult, PlanStep, StepKind, StepPlan};
+
+const VERIFICATION_ONLY_INSTRUCTION: &str =
+    "Run the listed deterministic verification commands without changing files.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShapingOwnerLoss {
@@ -29,14 +34,6 @@ pub(crate) struct ShapingOwnerLoss {
 pub(crate) struct ShapingOutcome {
     pub(crate) changes: usize,
     pub(crate) losses: Vec<ShapingOwnerLoss>,
-}
-
-struct RemovedDuty {
-    step_id: String,
-    instruction: String,
-    paths: Vec<String>,
-    checks: Vec<String>,
-    label: String,
 }
 
 pub(crate) fn shape_implementation_plan(
@@ -53,216 +50,147 @@ pub(crate) fn shape_implementation_plan(
         return ShapingOutcome::default();
     }
 
-    let original_step_count = plan.steps.len();
-    let setup_paths = super::project_setup_paths(root, &plan.goal);
-    let profile_verify = super::profile_verify_commands();
+    let original_steps = plan.steps.clone();
+    let original_first_step_id = original_steps
+        .first()
+        .map(|step| step.id.clone())
+        .unwrap_or_else(|| "plan".to_string());
+    let mut working = original_steps
+        .into_iter()
+        .map(Some)
+        .collect::<Vec<Option<PlanStep>>>();
 
-    let removed_steps = plan
-        .steps
-        .iter()
-        .filter(|step| step.step_kind() != StepKind::Implement)
-        .cloned()
-        .collect::<Vec<_>>();
-    plan.steps
-        .retain(|step| step.step_kind() == StepKind::Implement);
-    let removed_step_count = original_step_count.saturating_sub(plan.steps.len());
-
-    let mut losses = Vec::new();
-    let mut duties = Vec::new();
-    let mut carried_paths = BTreeSet::new();
-    for removed in &removed_steps {
-        let non_profile_checks = removed
-            .verify
-            .iter()
-            .filter(|command| !profile_verify.contains(command))
-            .cloned()
-            .collect::<Vec<_>>();
-        let project_paths = removed
-            .expected_paths
-            .iter()
-            .filter(|path| setup_paths.contains(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        let other_paths = removed
-            .expected_paths
-            .iter()
-            .filter(|path| !setup_paths.contains(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        let project_change = removed.step_kind() != StepKind::Setup
-            || !non_profile_checks.is_empty()
-            || mentions_any_path(&removed.instruction, &project_paths);
-        let mut paths = other_paths;
-        if project_change {
-            paths.extend(project_paths);
-        }
-        if paths.is_empty() && non_profile_checks.is_empty() {
-            continue;
-        }
-        let label = paths
-            .first()
-            .cloned()
-            .or_else(|| {
-                non_profile_checks
-                    .first()
-                    .map(|command| check_path_label(command))
-            })
-            .unwrap_or_else(|| removed.id.clone());
-        if removed.expected_result_kind() != ExpectedResult::Pass {
-            losses.push(ShapingOwnerLoss {
-                path: label,
-                step_id: removed.id.clone(),
-                reason: format!(
-                    "expected_result {:?} cannot be carried to an implement step",
-                    removed.expected_result
-                ),
-            });
-            continue;
-        }
-        carried_paths.extend(paths.iter().cloned());
-        duties.push(RemovedDuty {
-            step_id: removed.id.clone(),
-            instruction: removed.instruction.trim().to_string(),
-            paths,
-            checks: non_profile_checks,
-            label,
-        });
-    }
-
-    let declares_project_change = plan
-        .steps
-        .iter()
-        .map(|step| step_declares_file_change(step, &setup_paths))
-        .collect::<Vec<_>>();
+    let original_implement = implement_step_indices(&working);
     let mut cleared_verify_count = 0usize;
-    for step in &mut plan.steps {
-        if !step.verify.is_empty() {
+    for index in original_implement {
+        if let Some(step) = working[index].as_mut()
+            && !step.verify.is_empty()
+        {
             step.verify.clear();
             cleared_verify_count += 1;
         }
     }
-    let mut removed_setup_path_count = 0usize;
-    for (step, declares_change) in plan.steps.iter_mut().zip(declares_project_change) {
-        let before = step.expected_paths.len();
-        if !declares_change {
-            step.expected_paths
-                .retain(|path| !setup_paths.contains(path) || carried_paths.contains(path));
-        }
-        removed_setup_path_count += before.saturating_sub(step.expected_paths.len());
-    }
 
-    for duty in &duties {
-        let mut targets = Vec::new();
-        for path in &duty.paths {
-            if let Some(index) = plan
-                .steps
-                .iter()
-                .position(|step| step.expected_paths.contains(path))
-            {
-                targets.push(index);
-                continue;
-            }
-            match suitable_step_index(&plan.steps, Some(path), None) {
-                Some(index) => {
-                    plan.steps[index].expected_paths.push(path.clone());
-                    targets.push(index);
-                }
-                None => losses.push(ShapingOwnerLoss {
-                    path: path.clone(),
-                    step_id: duty.step_id.clone(),
-                    reason: "no implement step remains to own the required output".to_string(),
-                }),
-            }
-        }
-        for command in &duty.checks {
-            if let Some(index) = plan
-                .steps
-                .iter()
-                .position(|step| step.verify.contains(command))
-            {
-                targets.push(index);
-                continue;
-            }
-            match suitable_step_index(&plan.steps, None, Some(command)) {
-                Some(index) => {
-                    plan.steps[index].verify.push(command.clone());
-                    targets.push(index);
-                }
-                None => losses.push(ShapingOwnerLoss {
-                    path: check_path_label(command),
-                    step_id: duty.step_id.clone(),
-                    reason: format!(
-                        "no implement step remains to run the required check `{command}`"
-                    ),
-                }),
-            }
-        }
-        if duty.instruction.is_empty() {
-            continue;
-        }
-        let target_index = targets
-            .first()
-            .copied()
-            .or_else(|| suitable_step_index(&plan.steps, None, None));
-        let Some(index) = target_index else {
+    let mut losses = Vec::new();
+    let mut removed_checks = Vec::new();
+    let mut removed_step_count = 0usize;
+
+    for index in 0..working.len() {
+        let Some(step) = working[index].clone() else {
             continue;
         };
-        let target = &mut plan.steps[index];
-        if target.instruction.contains(&duty.instruction) {
-            continue;
+        match step.step_kind() {
+            StepKind::Implement => {}
+            StepKind::Setup => {
+                removed_step_count += 1;
+                if step.expected_result_kind() != ExpectedResult::Pass {
+                    losses.push(ShapingOwnerLoss {
+                        path: setup_label(&step),
+                        step_id: step.id.clone(),
+                        reason: format!(
+                            "expected_result {:?} cannot be carried to an implement step",
+                            step.expected_result
+                        ),
+                    });
+                    working[index] = None;
+                    continue;
+                }
+                if step.expected_paths.is_empty() && step.verify.is_empty() {
+                    losses.push(ShapingOwnerLoss {
+                        path: "(no declared expected path)".to_string(),
+                        step_id: step.id.clone(),
+                        reason: "setup step has no owned output path or check and cannot be kept as a valid implement step".to_string(),
+                    });
+                    working[index] = None;
+                    continue;
+                }
+                let target_index = setup_target_index(&working, &step);
+                let fits = target_index.is_some_and(|target_index| {
+                    working[target_index].as_ref().is_some_and(|target| {
+                        instruction_merge_fits(&target.instruction, &step.instruction)
+                    })
+                });
+                if let (Some(target_index), true) = (target_index, fits) {
+                    let owned_paths = working
+                        .iter()
+                        .filter_map(|entry| entry.as_ref())
+                        .filter(|step| step.step_kind() == StepKind::Implement)
+                        .flat_map(|step| step.expected_paths.iter().cloned())
+                        .collect::<BTreeSet<_>>();
+                    let target = working[target_index]
+                        .as_mut()
+                        .expect("setup target is a present implement step");
+                    for path in &step.expected_paths {
+                        if !owned_paths.contains(path) && !target.expected_paths.contains(path) {
+                            target.expected_paths.push(path.clone());
+                        }
+                    }
+                    for command in &step.verify {
+                        if !target.verify.contains(command) {
+                            target.verify.push(command.clone());
+                        }
+                    }
+                    let incoming =
+                        mergeable_instruction_text(&target.instruction, &step.instruction)
+                            .map(str::to_string);
+                    if let Some(incoming) = incoming {
+                        target.instruction.push_str("\n\n");
+                        target.instruction.push_str(&incoming);
+                    }
+                    working[index] = None;
+                } else if step.expected_paths.is_empty() {
+                    losses.push(ShapingOwnerLoss {
+                        path: setup_label(&step),
+                        step_id: step.id.clone(),
+                        reason: "setup step has no owned output path and its instruction cannot be merged into an implement step".to_string(),
+                    });
+                    working[index] = None;
+                } else {
+                    let mut converted = step;
+                    converted.kind = "implement".to_string();
+                    working[index] = Some(converted);
+                }
+            }
+            StepKind::Verify | StepKind::Inspect | StepKind::Report | StepKind::Unknown(_) => {
+                removed_step_count += 1;
+                for command in &step.verify {
+                    removed_checks.push(json!({
+                        "command": command,
+                        "step_id": step.id,
+                        "reason": "non-implement step removed by python-cli shaping; the check stays with cli-validation and final acceptance",
+                    }));
+                }
+                working[index] = None;
+            }
         }
-        let merged_chars = target.instruction.chars().count()
-            + "\n\n".chars().count()
-            + duty.instruction.chars().count();
-        if merged_chars > STEP_PLAN_INSTRUCTION_LINT_LIMIT_CHARS {
-            losses.push(ShapingOwnerLoss {
-                path: duty.label.clone(),
-                step_id: duty.step_id.clone(),
-                reason: format!(
-                    "combined instruction would exceed {STEP_PLAN_INSTRUCTION_LINT_LIMIT_CHARS} characters"
-                ),
-            });
-            continue;
-        }
-        target.instruction.push_str("\n\n");
-        target.instruction.push_str(&duty.instruction);
     }
 
+    let mut steps = working.into_iter().flatten().collect::<Vec<_>>();
     let required_paths = super::implementation_paths(root, &plan.goal);
     let injected_paths = required_paths
         .iter()
-        .filter(|path| {
-            !plan
-                .steps
-                .iter()
-                .any(|step| step.expected_paths.contains(*path))
-        })
+        .filter(|path| !steps.iter().any(|step| step.expected_paths.contains(*path)))
         .cloned()
         .collect::<Vec<_>>();
     let injected_count = injected_paths.len();
-    if let Some(target) = plan.steps.last_mut() {
+    if let Some(target) = steps.last_mut() {
         target.expected_paths.extend(injected_paths.iter().cloned());
     } else {
         for path in &injected_paths {
-            let recorded = losses.iter().any(|loss| loss.path == *path);
-            if recorded {
+            if losses.iter().any(|loss| loss.path == *path) {
                 continue;
             }
-            let step_id = removed_steps
-                .first()
-                .map(|step| step.id.clone())
-                .unwrap_or_else(|| "plan".to_string());
             losses.push(ShapingOwnerLoss {
                 path: path.clone(),
-                step_id,
+                step_id: original_first_step_id.clone(),
                 reason: "no implement step remains to own the required implementation output"
                     .to_string(),
             });
         }
     }
+    plan.steps = steps;
 
-    let changes =
-        removed_step_count + cleared_verify_count + removed_setup_path_count + injected_count;
+    let changes = removed_step_count + cleared_verify_count + injected_count;
     if changes > 0 {
         crate::eval_events::emit(
             eval_events_path,
@@ -270,72 +198,97 @@ pub(crate) fn shape_implementation_plan(
                 "event": "python_cli_implementation_plan_canonicalized",
                 "removed_non_implement_steps": removed_step_count,
                 "cleared_model_verify_steps": cleared_verify_count,
-                "removed_setup_paths": removed_setup_path_count,
+                "removed_setup_paths": 0,
                 "injected_implementation_paths": injected_paths,
+                "removed_checks": removed_checks,
             }),
         );
     }
     ShapingOutcome { changes, losses }
 }
 
-fn step_declares_file_change(step: &PlanStep, setup_paths: &[String]) -> bool {
-    if setup_paths.is_empty() {
-        return false;
-    }
-    step.expected_result_kind() != ExpectedResult::Pass
-        || mentions_any_path(&step.instruction, setup_paths)
-        || step
-            .verify
-            .iter()
-            .any(|command| mentions_any_path(command, setup_paths))
+fn implement_step_indices(steps: &[Option<PlanStep>]) -> Vec<usize> {
+    steps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| {
+            step.as_ref()
+                .is_some_and(|step| step.step_kind() == StepKind::Implement)
+                .then_some(index)
+        })
+        .collect()
 }
 
-fn mentions_any_path(text: &str, paths: &[String]) -> bool {
-    if paths.is_empty() {
-        return false;
+fn setup_target_index(steps: &[Option<PlanStep>], setup: &PlanStep) -> Option<usize> {
+    let implement = implement_step_indices(steps);
+    let last = *implement.last()?;
+    for path in &setup.expected_paths {
+        if let Some(index) = implement.iter().copied().find(|index| {
+            steps[*index]
+                .as_ref()
+                .is_some_and(|step| step.expected_paths.contains(path))
+        }) {
+            return Some(index);
+        }
     }
-    let lower = text.to_ascii_lowercase();
-    paths.iter().any(|path| {
-        let normalized = path.replace('\\', "/").to_ascii_lowercase();
-        !normalized.is_empty() && lower.contains(&normalized)
-    })
+    if let Some(path) = setup.expected_paths.first() {
+        let parent = parent_dir(path);
+        if let Some(index) = implement.iter().copied().find(|index| {
+            steps[*index].as_ref().is_some_and(|step| {
+                step.expected_paths
+                    .iter()
+                    .any(|owned| parent_dir(owned) == parent)
+            })
+        }) {
+            return Some(index);
+        }
+        return Some(last);
+    }
+    if let Some(command) = setup.verify.first() {
+        let lower = command.to_ascii_lowercase();
+        if let Some(index) = implement.iter().copied().find(|index| {
+            steps[*index].as_ref().is_some_and(|step| {
+                step.expected_paths
+                    .iter()
+                    .any(|owned| lower.contains(&owned.to_ascii_lowercase()))
+            })
+        }) {
+            return Some(index);
+        }
+    }
+    Some(last)
 }
 
-fn suitable_step_index(
-    steps: &[PlanStep],
-    path: Option<&str>,
-    command: Option<&str>,
-) -> Option<usize> {
-    if steps.is_empty() {
+fn setup_label(step: &PlanStep) -> String {
+    if let Some(path) = step.expected_paths.first() {
+        return path.to_string();
+    }
+    if let Some(command) = step.verify.first() {
+        return check_path_label(command);
+    }
+    "(no declared expected path)".to_string()
+}
+
+fn is_verification_only_instruction(instruction: &str) -> bool {
+    instruction.trim() == VERIFICATION_ONLY_INSTRUCTION
+}
+
+fn mergeable_instruction_text<'a>(target: &str, incoming: &'a str) -> Option<&'a str> {
+    let incoming = incoming.trim();
+    if incoming.is_empty()
+        || is_verification_only_instruction(incoming)
+        || target.contains(incoming)
+    {
         return None;
     }
-    if let Some(path) = path {
-        if let Some(index) = steps
-            .iter()
-            .position(|step| step.expected_paths.iter().any(|owned| owned == path))
-        {
-            return Some(index);
-        }
-        let parent = parent_dir(path);
-        if let Some(index) = steps.iter().position(|step| {
-            step.expected_paths
-                .iter()
-                .any(|owned| parent_dir(owned) == parent)
-        }) {
-            return Some(index);
-        }
-    }
-    if let Some(command) = command {
-        let lower = command.to_ascii_lowercase();
-        if let Some(index) = steps.iter().position(|step| {
-            step.expected_paths
-                .iter()
-                .any(|owned| lower.contains(&owned.to_ascii_lowercase()))
-        }) {
-            return Some(index);
-        }
-    }
-    Some(steps.len() - 1)
+    Some(incoming)
+}
+
+fn instruction_merge_fits(target: &str, incoming: &str) -> bool {
+    mergeable_instruction_text(target, incoming).is_none_or(|incoming| {
+        let merged = target.chars().count() + "\n\n".chars().count() + incoming.chars().count();
+        merged <= STEP_PLAN_INSTRUCTION_LINT_LIMIT_CHARS
+    })
 }
 
 fn parent_dir(path: &str) -> String {
