@@ -12,6 +12,7 @@ mod local_script;
 #[path = "recovery_contract_authority/provenance.rs"]
 mod provenance;
 pub(crate) use local_script::local_script_path;
+pub(crate) mod registered_verifier_admission;
 pub(crate) mod verifier_obligations;
 pub(crate) use provenance::{RunAuthorityGuard, begin_run, enter_run, record_generated_contract};
 

@@ -38,6 +38,12 @@ pub(crate) fn system_prompt() -> String {
     .join("\n")
 }
 
+pub(crate) fn registered_check_guidance(listing: &str) -> String {
+    format!(
+        "Registered verifier checks from earlier phases are kept unchanged; do not create, overwrite or replace these check paths:\n{listing}\nReuse a registered check by running its admitted rerun command in a standalone Verify step with no expected_paths. If this phase needs an additional check, create a new check script at a new path in its own Implement/pass step and run both the earlier check and the new check."
+    )
+}
+
 /// Renders the owner split that `admission::preserve` already accepts for the
 /// frozen original scope: a role-limiting sentence followed by the complete
 /// original instruction, with outputs, expected results and checks in order.

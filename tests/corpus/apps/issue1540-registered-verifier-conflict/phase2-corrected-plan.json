@@ -1,0 +1,40 @@
+{
+  "goal": "Implement the memo behavior and its checks.",
+  "steps": [
+    {
+      "id": "implement-memo",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Extend script.js so saving notes stores them in localStorage and updates the visible list.",
+      "expected_paths": [
+        "script.js"
+      ],
+      "verify": [
+        "grep -q \"localStorage\" script.js"
+      ]
+    },
+    {
+      "id": "create-memo-check",
+      "kind": "implement",
+      "expected_result": "pass",
+      "instruction": "Create memo-check.js as a separate check for the memo behavior.",
+      "expected_paths": [
+        "memo-check.js"
+      ],
+      "verify": [
+        "node memo-check.js"
+      ]
+    },
+    {
+      "id": "verify-both-checks",
+      "kind": "verify",
+      "expected_result": "pass",
+      "instruction": "Run both the registered smoke check and the new memo check.",
+      "expected_paths": [],
+      "verify": [
+        "node smoke-check.js",
+        "node memo-check.js"
+      ]
+    }
+  ]
+}

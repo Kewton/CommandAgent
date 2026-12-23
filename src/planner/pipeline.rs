@@ -306,6 +306,11 @@ impl PhasePlanPipeline {
         else {
             return;
         };
+        let phase_prompt =
+            crate::planner::recovery_contract_authority::registered_verifier_admission::append_phase_prompt(
+                phase_prompt,
+                config,
+            );
         self.start(
             planner,
             config,
