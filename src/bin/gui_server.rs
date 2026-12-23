@@ -408,6 +408,37 @@ async fn require_allowed_host(
     next.run(request).await
 }
 
+async fn rewrite_stale_endpoint_refusal(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response.status() != StatusCode::INTERNAL_SERVER_ERROR {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1024 * 1024).await else {
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    let stale = value.get("code").and_then(serde_json::Value::as_str)
+        == Some("trial_internal_error")
+        && value
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|error| error.contains(delegate::CONFIRMED_ENDPOINT_STALE));
+    if !stale {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let mut value = value;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "code".to_string(),
+            serde_json::Value::String("trial_confirmation_stale".to_string()),
+        );
+    }
+    (StatusCode::PRECONDITION_FAILED, axum::Json(value)).into_response()
+}
+
 fn dashboard_router() -> Router<AppState> {
     Router::new()
         .route("/", get(static_files::serve))
@@ -487,12 +518,12 @@ fn dashboard_router() -> Router<AppState> {
         )
         .route(
             "/api/sessions/{id}/recovery-runs/{hash}",
-            post(recovery_runs::confirm),
+            post(recovery_runs::confirm).layer(middleware::from_fn(rewrite_stale_endpoint_refusal)),
         )
         .route("/api/sessions/{id}/directives", post(directives::propose))
         .route(
             "/api/sessions/{id}/directives/{hash}",
-            post(directives::confirm),
+            post(directives::confirm).layer(middleware::from_fn(rewrite_stale_endpoint_refusal)),
         )
         .fallback(static_files::serve)
 }
@@ -505,6 +536,11 @@ fn openai_compatible_endpoint(
     };
     let base_url = commandagent::config::normalize_openai_compatible_base_url(base_url)
         .map_err(|error| anyhow::anyhow!("--openai-compatible-base-url: {error}"))?;
+    let normalized_again = commandagent::config::normalize_openai_compatible_base_url(&base_url)
+        .map_err(|error| anyhow::anyhow!("--openai-compatible-base-url: {error}"))?;
+    if normalized_again != base_url {
+        bail!("--openai-compatible-base-url must not contain more than one trailing /v1");
+    }
     let context_budget = match arguments.openai_compatible_context_budget {
         Some(0) => bail!("--openai-compatible-context-budget must be greater than 0"),
         Some(value) => value,
@@ -521,6 +557,9 @@ fn openai_compatible_endpoint(
             }
             if !commandagent::startup_credentials::is_present(&name) {
                 bail!("--openai-compatible-api-key-env has no value in the server environment");
+            }
+            if !commandagent::startup_credentials::is_registrable_secret(&name) {
+                bail!("--openai-compatible-api-key-env has a value the GUI secret catalog refuses");
             }
             Some(name)
         }

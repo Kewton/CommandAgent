@@ -83,6 +83,18 @@ pub fn is_present(name: &str) -> bool {
     }
 }
 
+/// Whether the value received for `name` can be registered by the GUI's secret catalog.
+/// A short, reserved, or fixed-identifier value is refused without returning it.
+pub fn is_registrable_secret(name: &str) -> bool {
+    let Ok(value) = var(name) else {
+        return false;
+    };
+    let mut catalog = crate::sensitive_data::SecretCatalog::new();
+    catalog
+        .register_credential("configured provider key", &value)
+        .is_ok()
+}
+
 /// The value of the variable named by the GUI's operator-pinned openai-compatible
 /// configuration, for the one delegated child that needs it. A received value is read
 /// from the start-up store; otherwise the plain environment read is returned.

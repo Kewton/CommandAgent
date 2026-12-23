@@ -43,6 +43,8 @@ pub(super) fn is_refused_key_env_name(name: &str) -> bool {
 const DELEGATION_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before CLI delegation";
 const CONTINUATION_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before CLI continuation";
 const RECOVERY_WORKSPACE_CHANGED: &str = "Gate 1 workspace changed before Recovery Run";
+pub(super) const CONFIRMED_ENDPOINT_STALE: &str =
+    "openai-compatible endpoint changed since Gate 1 confirmation";
 pub(super) const DELEGATE_PERMISSION_POLICY: &str = "read,write,bash:verify";
 /// Fixed flags every delegated CLI invocation starts with. `--sandbox required`
 /// (issue #656, decision 4) makes a delegated run fail honestly with
@@ -393,7 +395,7 @@ fn confirmed_openai_compatible_endpoint<'a>(
     }
     let endpoint = state.openai_compatible.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
-            "confirmed openai-compatible session requires the server to run with --openai-compatible-base-url"
+            "{CONFIRMED_ENDPOINT_STALE}: --openai-compatible-base-url is not configured"
         )
     })?;
     let confirmed_base_url = identity
@@ -401,11 +403,11 @@ fn confirmed_openai_compatible_endpoint<'a>(
         .openai_compatible_base_url
         .as_deref()
         .ok_or_else(|| {
-            anyhow::anyhow!("confirmed Gate 1 card does not pin an openai-compatible base URL")
+            anyhow::anyhow!("{CONFIRMED_ENDPOINT_STALE}: confirmed card does not pin a base URL")
         })?;
     if confirmed_base_url != endpoint.base_url {
         anyhow::bail!(
-            "confirmed openai-compatible base URL differs from the server configuration; request and confirm a new Gate 1 card"
+            "{CONFIRMED_ENDPOINT_STALE}: confirmed base URL differs from the server configuration; request and confirm a new Gate 1 card"
         );
     }
     let confirmed_budget = identity
@@ -413,12 +415,12 @@ fn confirmed_openai_compatible_endpoint<'a>(
         .openai_compatible_context_budget
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "confirmed Gate 1 card does not pin an openai-compatible context budget"
+                "{CONFIRMED_ENDPOINT_STALE}: confirmed card does not pin a context budget"
             )
         })?;
     if confirmed_budget != endpoint.context_budget {
         anyhow::bail!(
-            "confirmed openai-compatible context budget differs from the server configuration; request and confirm a new Gate 1 card"
+            "{CONFIRMED_ENDPOINT_STALE}: confirmed context budget differs from the server configuration; request and confirm a new Gate 1 card"
         );
     }
     Ok(Some(endpoint))

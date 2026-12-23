@@ -886,7 +886,8 @@ run_directory=${COMMANDAGENT_EVAL_EVENTS%/*}
 key_value="${ISSUE1137_VLLM_API_KEY-}"
 printf '%s\n' "$@" > "$run_directory/delegated-args.txt"
 printf 'marker:%s:tail\n' "$key_value" > "$run_directory/leak.txt"
-printf '{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"full","note":"marker:%s:tail"}\n' "$key_value" > "$COMMANDAGENT_EVAL_EVENTS"
+printf 'name:ISSUE1137_VLLM_API_KEY\n' > "$run_directory/leak-name.txt"
+printf '{"event":"tui_command_stop","ok":true,"status":"completed","effective_profile":"python-cli","assurance_level":"full","note":"marker:%s:tail","env_name":"ISSUE1137_VLLM_API_KEY"}\n' "$key_value" > "$COMMANDAGENT_EVAL_EVENTS"
 "#,
         ),
         "755",
@@ -921,6 +922,8 @@ fn openai_compatible_startup_validation_refuses_unsafe_or_incomplete_configurati
         "http://user:S3CR3TURLPASS@example.test",
         "http://example.test/?token=QUERYTOKEN1137",
         "http://example.test/#fragment1137",
+        "http://example.test/v1/v1",
+        "http://example.test/v1/v1/",
         "   ",
     ] {
         let (stdout, stderr) =
@@ -974,6 +977,27 @@ fn openai_compatible_startup_validation_refuses_unsafe_or_incomplete_configurati
         "{stderr}"
     );
     assert!(!stderr.contains("ISSUE1137_MISSING_KEY_ABSENT"), "{stderr}");
+
+    for (env_name, value) in [
+        ("ISSUE1137_SHORT_KEY", "short"),
+        ("ISSUE1137_RESERVED_KEY", "<redacted>"),
+    ] {
+        let (_, stderr) = gui_server_rejected(
+            &[
+                "--openai-compatible-base-url",
+                "http://127.0.0.1:9",
+                "--openai-compatible-api-key-env",
+                env_name,
+            ],
+            &[(env_name, value)],
+        );
+        assert!(
+            stderr.contains("--openai-compatible-api-key-env"),
+            "{env_name}: {stderr}"
+        );
+        assert!(!stderr.contains(value), "{env_name}: {stderr}");
+        assert!(!stderr.contains(env_name), "{env_name}: {stderr}");
+    }
 
     for name in [
         "1BAD",
@@ -1265,6 +1289,18 @@ fn openai_compatible_gate_one_binds_endpoint_and_delegates_least_privilege() {
         );
     }
     assert!(!delegated_args.contains(&OPENAI_COMPATIBLE_KEY_VALUE));
+    let cli_base_url = delegated_args
+        .windows(2)
+        .find(|pair| pair[0] == "--base-url")
+        .map(|pair| pair[1])
+        .expect("delegated CLI must receive --base-url");
+    assert_eq!(cli_base_url, "http://127.0.0.1:9");
+    assert_eq!(
+        commandagent::config::normalize_openai_compatible_base_url(cli_base_url).unwrap(),
+        proposal_json["identity"]["pins"]["openai_compatible_base_url"]
+            .as_str()
+            .unwrap()
+    );
     let env_names = std::fs::read_to_string(run_root.join("delegated-env-names.txt")).unwrap();
     assert!(
         env_names
@@ -1334,6 +1370,79 @@ fn openai_compatible_gate_one_binds_endpoint_and_delegates_least_privilege() {
 }
 
 #[cfg(unix)]
+fn all_files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+#[cfg(unix)]
+#[test]
+fn openai_compatible_rejects_inputs_containing_registered_secrets_without_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp
+        .path()
+        .join("openai-compatible-secret-input-commandagent");
+    write_openai_compatible_cli(&cli);
+    let mut server = Server::start_with_openai_compatible(
+        &workspace,
+        &cli,
+        OpenAiCompatibleHosts {
+            base_url: "http://127.0.0.1:9",
+            api_key_env: Some(OPENAI_COMPATIBLE_KEY_ENV),
+            context_budget: Some("1000"),
+        },
+        &[(OPENAI_COMPATIBLE_KEY_ENV, OPENAI_COMPATIBLE_KEY_VALUE)],
+    );
+    for (field, needle) in [
+        ("goal", OPENAI_COMPATIBLE_KEY_VALUE),
+        ("model", OPENAI_COMPATIBLE_KEY_VALUE),
+        ("provider", OPENAI_COMPATIBLE_KEY_VALUE),
+        ("goal", OPENAI_COMPATIBLE_KEY_ENV),
+        ("planner_model", OPENAI_COMPATIBLE_KEY_ENV),
+    ] {
+        let mut spec = openai_compatible_session_spec();
+        spec[field] = serde_json::json!(format!("before-{needle}-after"));
+        let response = server.request("POST", "/api/session-proposals", Some(&spec));
+        assert_eq!(response.status, 422, "{field}: {}", response.body);
+        assert_eq!(response.json()["code"], "trial_request_invalid");
+        assert!(
+            !response.body.contains(needle),
+            "{field}: {}",
+            response.body
+        );
+        let mut create = spec;
+        create["confirmation_hash"] = serde_json::json!(format!("sha256:{}", "0".repeat(64)));
+        let response = server.request("POST", "/api/sessions", Some(&create));
+        assert_eq!(response.status, 422, "{field}: {}", response.body);
+        assert_eq!(response.json()["code"], "trial_request_invalid");
+        assert!(
+            !response.body.contains(needle),
+            "{field}: {}",
+            response.body
+        );
+    }
+    let files = all_files_under(&workspace);
+    assert!(files.is_empty(), "{files:?}");
+    server.stop();
+}
+
+#[cfg(unix)]
 #[test]
 fn openai_compatible_key_value_is_scrubbed_from_responses() {
     let temp = tempfile::tempdir().unwrap();
@@ -1367,6 +1476,11 @@ fn openai_compatible_key_value_is_scrubbed_from_responses() {
         "{}",
         events.body
     );
+    assert!(
+        !events.body.contains(OPENAI_COMPATIBLE_KEY_ENV),
+        "{}",
+        events.body
+    );
     assert!(events.body.contains("<redacted>"), "{}", events.body);
     let artifact = server.request(
         "GET",
@@ -1380,10 +1494,31 @@ fn openai_compatible_key_value_is_scrubbed_from_responses() {
         artifact.body
     );
     assert!(artifact.body.contains("<redacted>"), "{}", artifact.body);
+    let name_artifact = server.request(
+        "GET",
+        &format!("/api/sessions/{id}/artifacts?path=leak-name.txt"),
+        None,
+    );
+    assert_eq!(name_artifact.status, 200, "{}", name_artifact.body);
+    assert!(
+        !name_artifact.body.contains(OPENAI_COMPATIBLE_KEY_ENV),
+        "{}",
+        name_artifact.body
+    );
+    assert!(
+        name_artifact.body.contains("<redacted>"),
+        "{}",
+        name_artifact.body
+    );
     let status = server.request("GET", &format!("/api/sessions/{id}"), None);
     assert_eq!(status.status, 200, "{}", status.body);
     assert!(
         !status.body.contains(OPENAI_COMPATIBLE_KEY_VALUE),
+        "{}",
+        status.body
+    );
+    assert!(
+        !status.body.contains(OPENAI_COMPATIBLE_KEY_ENV),
         "{}",
         status.body
     );
@@ -1456,11 +1591,12 @@ fn openai_compatible_continuation_refuses_a_changed_base_url() {
         &format!("/api/sessions/{id}/directives/{hash}"),
         None,
     );
-    assert!(
-        confirmed.status >= 400,
-        "stale endpoint continuation was accepted: {}",
+    assert_eq!(
+        confirmed.status, 412,
+        "stale endpoint continuation must be a 4xx: {}",
         confirmed.body
     );
+    assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
     assert!(!run_root.join("recovery-started").exists());
     second.stop();
 }
@@ -1511,11 +1647,12 @@ fn openai_compatible_recovery_run_refuses_a_changed_context_budget() {
         &format!("/api/sessions/{id}/recovery-runs/{hash}"),
         Some(&serde_json::json!({ "acknowledged": true })),
     );
-    assert!(
-        confirmed.status >= 400,
-        "stale endpoint Recovery Run was accepted: {}",
+    assert_eq!(
+        confirmed.status, 412,
+        "stale endpoint Recovery Run must be a 4xx: {}",
         confirmed.body
     );
+    assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
     assert!(!run_root.join("recovery-started").exists());
     second.stop();
 }
@@ -1627,11 +1764,12 @@ fn openai_compatible_recovery_run_refuses_an_unconfigured_restart() {
         &format!("/api/sessions/{id}/recovery-runs/{hash}"),
         Some(&serde_json::json!({ "acknowledged": true })),
     );
-    assert!(
-        confirmed.status >= 400,
-        "unconfigured restart accepted Recovery Run: {}",
+    assert_eq!(
+        confirmed.status, 412,
+        "unconfigured restart Recovery Run must be a 4xx: {}",
         confirmed.body
     );
+    assert_eq!(confirmed.json()["code"], "trial_confirmation_stale");
     assert!(!run_root.join("recovery-started").exists());
     second.stop();
 }

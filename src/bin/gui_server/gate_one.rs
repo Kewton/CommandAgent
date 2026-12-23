@@ -113,6 +113,7 @@ pub(super) fn gate_one(
     workspace: &Path,
     confirmation_root: PathBuf,
 ) -> Result<(BoundaryShell, ConfirmationIdentity, String), SessionError> {
+    refuse_registered_secret_fields(spec, state)?;
     validate_spec(spec, state.openai_compatible.is_some())?;
     let descriptor = descriptor_for_name(&spec.profile)
         .ok_or_else(|| unprocessable(format!("profile `{}` is not registered", spec.profile)))?;
@@ -355,6 +356,37 @@ fn canonical_profile_name(profile: &str) -> &str {
     descriptor_for_name(profile)
         .map(|descriptor| descriptor.canonical)
         .unwrap_or(profile)
+}
+
+fn refuse_registered_secret_fields(
+    spec: &SessionSpec,
+    state: &AppState,
+) -> Result<(), SessionError> {
+    let root = state
+        .trial_workspace
+        .require_current()
+        .map_err(unprocessable)?;
+    let root = Path::new(&root);
+    for value in [
+        Some(spec.goal.as_str()),
+        spec.working_directory.as_deref(),
+        Some(spec.profile.as_str()),
+        Some(spec.provider.as_str()),
+        Some(spec.model.as_str()),
+        Some(spec.planner_provider.as_str()),
+        Some(spec.planner_model.as_str()),
+        spec.pack.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if super::public_projection::contains_registered_secret(value, root) {
+            return Err(unprocessable(
+                "session input must not contain a configured secret",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_spec(
