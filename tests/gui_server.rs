@@ -2652,6 +2652,102 @@ fn session_index_requires_authentication_tracks_directories_and_caps_results() {
 
 #[cfg(unix)]
 #[test]
+fn session_index_reports_each_run_segment_after_a_follow_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut server = Server::start(
+        &workspace,
+        std::path::Path::new(env!("CARGO_BIN_EXE_commandagent")),
+    );
+    let runs_root = runs_dir(&workspace);
+    let full_stop = "{\"event\":\"tui_command_stop\",\"ok\":true,\"status\":\"completed\",\"assurance_level\":\"full\",\"final_acceptance_status\":\"full_success\",\"effective_profile\":\"python-cli\"}\n";
+    let continuation_started =
+        "{\"event\":\"human_directive_continuation_started\",\"directive_round\":1}\n";
+    let failed_stop = "{\"event\":\"tui_command_stop\",\"ok\":false,\"status\":\"failed\",\"stop_reason\":\"planner_error: UltraPlan must have 2-8 phases\",\"effective_profile\":\"python-cli\"}\n";
+    let failed_without_stop = "{\"event\":\"plan_step_failed\",\"ok\":false,\"terminal_status\":\"failed\",\"outcome\":\"verification_failed\"}\n";
+    let run_stop_without_tui_stop = "{\"event\":\"run_stop\",\"ok\":false,\"status\":\"failed\"}\n";
+    let fixtures = [
+        ("single", full_stop.to_string()),
+        (
+            "follow-up-failed",
+            format!("{full_stop}{continuation_started}{failed_stop}"),
+        ),
+        (
+            "follow-up-failed-without-stop",
+            format!("{full_stop}{continuation_started}{failed_without_stop}"),
+        ),
+        (
+            "follow-up-run-stop-without-tui-stop",
+            format!("{full_stop}{continuation_started}{run_stop_without_tui_stop}"),
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (name, events) in fixtures {
+        let id = uuid::Uuid::from_u128(1000 + ids.len() as u128).to_string();
+        let run_root = runs_root.join(&id);
+        let confirmations = run_root.join("state/boundary-confirmations");
+        std::fs::create_dir_all(&confirmations).unwrap();
+        std::fs::write(confirmations.join("fixture.json"), "{}\n").unwrap();
+        std::fs::write(run_root.join("events.jsonl"), events).unwrap();
+        ids.push((name, id));
+    }
+
+    let response = server.request("GET", "/api/sessions", None);
+    assert_eq!(response.status, 200, "{}", response.body);
+    let response: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    let sessions = response["sessions"].as_array().unwrap();
+    let summary = |name: &str| {
+        let (_, id) = ids
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .unwrap();
+        sessions
+            .iter()
+            .find(|session| session["id"] == id.as_str())
+            .unwrap_or_else(|| panic!("missing session {name}"))
+    };
+
+    let single = summary("single");
+    assert_eq!(single["gate"], "gate_3");
+    assert_eq!(single["status"], "completed");
+    assert_eq!(
+        single["segments"],
+        serde_json::json!([{ "gate": "gate_3", "status": "completed" }])
+    );
+
+    let failed = summary("follow-up-failed");
+    assert_eq!(failed["gate"], "gate_4");
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        failed["segments"],
+        serde_json::json!([
+            { "gate": "gate_3", "status": "completed" },
+            { "gate": "gate_4", "status": "failed" }
+        ])
+    );
+
+    for name in [
+        "follow-up-failed-without-stop",
+        "follow-up-run-stop-without-tui-stop",
+    ] {
+        let summary = summary(name);
+        assert_eq!(summary["gate"], "gate_2", "{name}");
+        assert_eq!(summary["status"], "running", "{name}");
+        assert_eq!(
+            summary["segments"],
+            serde_json::json!([
+                { "gate": "gate_3", "status": "completed" },
+                { "gate": "gate_4", "status": "failed" }
+            ]),
+            "{name}"
+        );
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
 fn failed_session_projects_exact_interval_and_reads_only_current_recovery_documents() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");

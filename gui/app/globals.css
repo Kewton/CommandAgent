@@ -3171,6 +3171,40 @@ a.runtime-badge:focus-visible {
   color: var(--danger);
 }
 
+.session-list .session-segments {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 0.85rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-list .session-segment {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  padding: 0;
+  border-bottom: 0;
+  color: var(--muted);
+  font-size: 0.62rem;
+}
+
+.session-segment-label {
+  color: var(--muted-strong);
+  font-weight: 650;
+}
+
+.session-list .session-segment.completed {
+  color: var(--success);
+}
+
+.session-list .session-segment.failed,
+.session-list .session-segment.unreadable {
+  color: var(--danger);
+}
+
 .session-list a {
   color: var(--accent);
   font-size: 0.68rem;

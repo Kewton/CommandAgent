@@ -697,6 +697,17 @@ async function probeLifecycle(browser, origin, basePath) {
     );
     const terminalText = await launchedRow.innerText();
     assertIncludes(terminalText, "GATE 4（要対応） / 失敗", "terminal history state");
+    const segmentTexts = await launchedRow
+      .locator("[data-testid='session-segment']")
+      .allInnerTexts();
+    const segmentHistoryExplicit =
+      segmentTexts.length === 2 &&
+      includesAll(segmentTexts[0], ["初回", "Gate 3（完了） / 完了"]) &&
+      includesAll(segmentTexts[1], ["追加依頼 1", "Gate 4（要対応） / 失敗"]);
+    assert(
+      segmentHistoryExplicit,
+      `history row did not expose per-segment results: ${JSON.stringify(segmentTexts)}`,
+    );
 
     assert(
       new URL(page.url()).hash === `#trial-session-${createdSessionId}`,
@@ -884,6 +895,8 @@ async function probeLifecycle(browser, origin, basePath) {
       no_periodic_index_polling: noPeriodicIndexPolling,
       optimistic_starting_text: startingText,
       terminal_text: terminalText,
+      segment_history_explicit: segmentHistoryExplicit,
+      segment_texts: segmentTexts,
       runtime_live_region: runtimeLiveRegion,
       terminal_row_targeted: terminalRowSelection.targeted,
       terminal_row_compact: terminalDiagnosticsCount === 0,
@@ -970,6 +983,8 @@ async function probeLifecycle(browser, origin, basePath) {
         terminalRuntimeRefreshedWithinOneSecond &&
         runtimeLiveRegionIsPoliteAtomic &&
         terminalRowSelection.targeted &&
+        terminalRowSelection.terminal === "true" &&
+        segmentHistoryExplicit &&
         terminalDiagnosticsCount === 0 &&
         unmeasuredPriceVisible &&
         launchNavigatedToStatus &&
@@ -1343,9 +1358,9 @@ async function probeSourceMatrix(browser, origin, basePath) {
   };
   const scenarios = [
     { id: "repository-only", repositoryRuns: [repositoryRun], trialSessions: [], authenticated: true },
-    { id: "trial-only", repositoryRuns: [], trialSessions: [terminalSummary(existingSessionId)], authenticated: true },
-    { id: "both", repositoryRuns: [repositoryRun], trialSessions: [terminalSummary(existingSessionId)], authenticated: true },
-    { id: "trial-unauthenticated", repositoryRuns: [repositoryRun], trialSessions: [terminalSummary(existingSessionId)], authenticated: false },
+    { id: "trial-only", repositoryRuns: [], trialSessions: [singleSegmentTerminalSummary(existingSessionId)], authenticated: true },
+    { id: "both", repositoryRuns: [repositoryRun], trialSessions: [singleSegmentTerminalSummary(existingSessionId)], authenticated: true },
+    { id: "trial-unauthenticated", repositoryRuns: [repositoryRun], trialSessions: [singleSegmentTerminalSummary(existingSessionId)], authenticated: false },
   ];
   const results = [];
 
@@ -1406,16 +1421,23 @@ async function probeSourceMatrix(browser, origin, basePath) {
       const trialText = await page.locator("[data-testid='trial-session-index']").innerText();
       const expectedRepositoryCount = scenario.repositoryRuns.length;
       const expectedTrialCount = scenario.authenticated ? scenario.trialSessions.length : 0;
+      const segmentBreakdownCount = await page.locator("[data-testid='session-segments']").count();
+      const singleSegmentDisplay =
+        !scenario.authenticated ||
+        expectedTrialCount === 0 ||
+        (segmentBreakdownCount === 0 && trialText.includes("GATE 4（要対応） / 失敗"));
       const stateOk =
         repositoryCount === expectedRepositoryCount &&
         trialCount === expectedTrialCount &&
         (expectedRepositoryCount > 0 || repositoryEmpty.includes("リポジトリ実行記録なし")) &&
-        (scenario.authenticated || (indexCalls === 0 && trialText.includes("認証待ち")));
+        (scenario.authenticated || (indexCalls === 0 && trialText.includes("認証待ち"))) &&
+        singleSegmentDisplay;
       results.push({
         id: scenario.id,
         repository_count: repositoryCount,
         trial_count: trialCount,
         trial_index_calls: indexCalls,
+        single_segment_display: singleSegmentDisplay,
         state_ok: stateOk,
       });
     } finally {
@@ -1574,6 +1596,17 @@ function terminalSummary(id) {
       source: "admitted",
       source_label: "承認済み",
     },
+    segments: [
+      { gate: "gate_3", status: "completed" },
+      { gate: "gate_4", status: "failed" },
+    ],
+  };
+}
+
+function singleSegmentTerminalSummary(id) {
+  return {
+    ...terminalSummary(id),
+    segments: [{ gate: "gate_4", status: "failed" }],
   };
 }
 
@@ -1587,6 +1620,7 @@ function runningSummary(id) {
     profile: "python-cli",
     intent: "create",
     pack: null,
+    segments: [{ gate: "gate_2", status: "running" }],
   };
 }
 
@@ -1977,6 +2011,10 @@ function assert(condition, message) {
 
 function assertIncludes(value, expected, label) {
   assert(value.includes(expected), `${label} did not include ${JSON.stringify(expected)}: ${value}`);
+}
+
+function includesAll(value, expectedValues) {
+  return expectedValues.every((expected) => value.includes(expected));
 }
 
 function displayBasePath(basePath) {
