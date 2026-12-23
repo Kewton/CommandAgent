@@ -1,0 +1,704 @@
+{
+  "bounded_repair_proof": null,
+  "classification": "proposal_repairable",
+  "event": "recovery_verifier_plan_admission",
+  "host_augmented_proposal": {
+    "goal": "Wire controls and data-anvil observability.",
+    "steps": [
+      {
+        "expected_paths": [
+          "package.json"
+        ],
+        "expected_result": "pass",
+        "id": "inspect-workspace",
+        "instruction": "Verify the profile-owned package_manifest contract by running every declared check and report any exact failure.",
+        "kind": "verify",
+        "verify": [
+          "anvil-nextjs-check:package_script_port:dev:3011",
+          "anvil-nextjs-check:package_script_port:start:3011",
+          "anvil-nextjs-check:build_script"
+        ]
+      },
+      {
+        "expected_paths": [
+          "package.json",
+          "postcss.config.js",
+          "tailwind.config.ts"
+        ],
+        "expected_result": "pass",
+        "id": "setup-toolchain",
+        "instruction": "Verify the profile-owned package_manifest contract by running every declared check and report any exact failure.",
+        "kind": "verify",
+        "verify": [
+          "anvil-nextjs-check:package_script_port:dev:3011",
+          "anvil-nextjs-check:package_script_port:start:3011",
+          "anvil-nextjs-check:build_script"
+        ]
+      },
+      {
+        "expected_paths": [
+          "src/lib/types.ts",
+          "src/lib/store.ts"
+        ],
+        "expected_result": "pass",
+        "id": "implement-domain-types-store",
+        "instruction": "Author src/lib/types.ts and src/lib/store.ts as the shared domain layer. src/lib/types.ts must export the Task type (id, title, completed, createdAt) plus request/response types with one decided JSON shape per operation: a list response {items: Task[]}, a mutation response {item: Task} or {error: string, details?: string[]}, and a TaskInput type. Export every function/type consumed elsewhere. src/lib/store.ts must export in-memory or file-backed helpers used by the route: listTasks, createTask, toggleTask, resetTasks, plus validation helpers that reject empty, non-string or over-long titles and return {error, details?}. All helpers must be exported and imported by the other modules.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/app/api/tasks/route.ts"
+        ],
+        "expected_result": "pass",
+        "id": "implement-tasks-api-route",
+        "instruction": "Author src/app/api/tasks/route.ts as the persistence boundary for the single todo route. Implement GET returning {items: Task[]}, POST creating a task and returning {item: Task}, and PATCH/POST-style completion toggle returning {item: Task}; validation failures return {error, details?} with a 4xx status and unexpected failures return 5xx. Import the Task and response types from src/lib/types.ts and the helpers from src/lib/store.ts so no duplicate shapes exist. Ensure committed mutations are reflected on the next read so the UI can reload the persisted state.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/app/page.tsx",
+          "src/app/layout.tsx",
+          "src/app/globals.css",
+          "src/app/global.d.ts",
+          "tsconfig.json"
+        ],
+        "expected_result": "pass",
+        "id": "implement-route-ui",
+        "instruction": "Author the route-bound interactive UI and app shell, replacing any scaffold placeholder content. src/app/layout.tsx must import globals.css and render html/body with Japanese metadata. src/app/globals.css must contain the Tailwind @tailwind directives plus the small amount of custom CSS used. src/app/global.d.ts must declare the module typings needed by the app router setup. src/app/page.tsx must be a client component implementing add-task and toggle-complete against /api/tasks: check response.ok before accepting a mutation, render {error, details?} messages in the UI, and reload the committed list from the API after each mutation. Preserve and complete the data-anvil contract on route-bound UI: data-anvil-action=\"primary\" on the main add/submit control, data-anvil-action=\"input\" on the main text entry surface, data-anvil-state with a JSON snapshot stringified after each render that includes at least one input-reactive dimension (the current draft title value and the current filter selection) plus task counts, and data-anvil-action=\"restart\" on every restart affordance including the always-visible reset control reachable during active use, a keyboard shortcut restart handler, and any terminal or completed-list state control.\n\nProfile contract:\nThis step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "smoke-check.js"
+        ],
+        "expected_result": "pass",
+        "id": "implement-contract-smoke-check",
+        "instruction": "Author smoke-check.js as a deterministic content assertion script that reads source files with Node fs and exits non-zero with a message on any violation. It must assert: package.json declares next, react and react-dom, scripts.build is exactly \"next build\", and scripts.dev and scripts.start each reference port 3011; postcss.config.js source text contains both tailwindcss and autoprefixer; tailwind.config.ts declares content globs; src/app/layout.tsx imports globals.css; src/app/page.tsx is a client component importing from src/lib and calling the /api/tasks API and checking response.ok; src/app/page.tsx contains data-anvil-action=\"primary\", data-anvil-action=\"input\", data-anvil-action=\"restart\" (more than one occurrence covering the active-use restart affordance), and data-anvil-state with JSON.stringify of a snapshot that includes an input-reactive dimension; and src/app/api/tasks/route.ts imports the shared types. Print a single PASS line when all assertions hold.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-contract-content",
+        "instruction": "Run the listed deterministic verification commands without changing files.",
+        "kind": "verify",
+        "verify": [
+          "node smoke-check.js"
+        ]
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-next-build",
+        "instruction": "Run the deterministic Next.js production build only, with no file changes. Confirm the route-bound page and the API route type-check and compile; if dependencies were missing and the build cannot run, do not claim success.",
+        "kind": "verify",
+        "verify": [
+          "npm run build"
+        ]
+      }
+    ]
+  },
+  "marker_capture_error": null,
+  "marker_obligations": [],
+  "model_proposal": {
+    "goal": "Original ultra goal: タスクの追加と完了ができるシンプルな ToDo アプリを作ってください。\nProfile: nextjs\nStyle: default\nIntent: create\nPhase id: contract-wiring\nPhase task: Wire controls and data-anvil observability. Preserve or add data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state. The data-anvil-state snapshot must include at least one dimension that immediately responds to input, such as the current selection or edited value. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification.\n\nWorkspace snapshot:\n- .next\n- next-env.d.ts\n- node_modules\n- package-lock.json\n- package.json\n- postcss.config.js\n- src\n- tailwind.config.ts\n- tsconfig.json\n\nPrior ultra context:\n- Completed phases:\n  - project-setup (2/2)\n  - core-implementation (7/7)\n- Created or changed paths:\n  - src/lib/types.ts\n  - src/lib/store.ts\n  - src/app/api/tasks/route.ts\n  - src/app/page.tsx\n- Recent repair changed paths:\n  - src/app/api/tasks/route.ts\n- Unresolved repair targets:\n  - implementation\n  - unknown\n\nUnmet final requirements from earlier phases:\n- none\n\nRequested features not yet detected:\n- accepting\n- active\n- affordance\n- alone\n- another\n- apps\n- … and 90 more\n\nProfile generation rules:\n- Profile nextjs/create: preserve a real Next.js app contract. Include next/react/react-dom dependencies, keep scripts.build as next build, and end with a build verification phase. Put dependency setup before any npm run build verification when node_modules is not already present; setup instructions may install dependencies, but verify must not contain npm install. If dependency setup is not allowed or cannot run, stop with dependency_missing instead of claiming build success. Keep a single route-bound implementation; do not leave capability components unimported. For interactive UI, implement the requested interface, replacing unrelated scaffold content, and preserve data-anvil-* attributes on route-bound UI: data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial). If you use Tailwind utility classes or @tailwind directives, include tailwindcss/postcss/autoprefixer and create tailwind.config.* plus postcss.config.*; postcss.config plugins must include BOTH tailwindcss and autoprefixer. Otherwise use plain CSS and do not write Tailwind utility classes. Keep scripts.dev and scripts.start on the explicit requested port when the goal or plan requests one; otherwise use port 3011 with next dev/start -p 3011 or --port 3011.\n- For TypeScript apps, put shared domain and request/response types in src/lib/types.ts and import the same types from page and route modules. Use imported helpers and export every function consumed by another module. Decide one JSON response shape per operation (bare array, {items}, or {item}) and make the UI read exactly what the route returns. Check Response.ok before accepting a mutation; return errors as {error, details?} and display them in the UI. Connect each requested UI action through its API to persistence and reload the committed result.\n- For server-side file persistence, initialize only a missing file (ENOENT); distinguish valid empty data from missing data. Parse errors, directory replacement and other read or write I/O failures must return 5xx without overwriting any existing or related data. Serialize the complete read-modify-write transaction across all writers (including multiple processes), or use generation checks with conflict handling; write to a temporary file and atomically rename it. Atomic rename alone does not prevent lost updates.\n- Validate the complete proposed state before committing: aggregate quantities by entity key before checking availability, scope totals to the requested period, define rejection/cascade/reassignment for referenced parent deletion, and match strict/inclusive comparisons to the goal wording. Reject non-finite or invalid quantities and amounts at the API boundary.\n\nProfile runtime contract:\n- Preserve the workspace as a real Next.js app.\n- Keep next/react/react-dom dependencies in package.json.\n- Keep scripts.build as next build; do not replace it with echo/skip/no-op commands.\n- If npm run build cannot run because dependencies are not installed, report dependency_missing or use an explicit setup step; do not fake success.\n- No explicit port was requested; keep scripts.dev and scripts.start on port 3011: next dev/start -p 3011 or --port 3011.\n- If using Tailwind utility classes or @tailwind directives, keep the Tailwind toolchain complete: tailwindcss/postcss/autoprefixer dependencies, tailwind.config.*, and postcss.config plugins with BOTH tailwindcss and autoprefixer. Otherwise use plain CSS.\n- Keep TypeScript and app router configuration coherent.\n- Keep a single route-bound implementation; do not leave capability components unimported.\n- For interactive UI, expose data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial).\n- Do not treat scaffold-only, package-only, or build-only output as complete.\nRoute-bound implementation constraint:\n- Keep a single route-bound implementation; do not leave capability components unimported.\n\nPre-provisioned scaffold note:\n- Required scaffold files are authored before phase 1 when absent; verify or extend the scaffold rather than re-planning file creation.\nDeterministic verification preference:\n- npm run build\n\n\nRequired final artifacts:\n- package.json\n- tsconfig.json\n- postcss.config.js\n- tailwind.config.ts\n- src/app/layout.tsx\n- src/app/page.tsx\n- src/app/globals.css\n- src/app/global.d.ts\n\nRequired final capabilities:\n- stateful_interaction\n- user_input_or_action\n- visible_state_change\n\nRequired final evidence:\n- nextjs_route_evidence\n- build_command_or_dependency_missing_boundary\n- implementation_artifact\n- visible_interactive_surface_evidence\n- user_input_handler_evidence\n- stateful_update_evidence\n- interactive_ui_source_evidence\n- non_static_screen_evidence",
+    "steps": [
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "inspect-workspace",
+        "instruction": "Read the existing Next.js scaffold and prior phase output without modifying anything: package.json, tsconfig.json, postcss.config.js, tailwind.config.ts, src/app/layout.tsx, src/app/page.tsx, src/app/globals.css, src/app/global.d.ts, src/lib/types.ts, src/lib/store.ts and src/app/api/tasks/route.ts. Record how the todo add/complete flow is currently wired, whether Tailwind is actually used, whether data-anvil-action/data-anvil-state attributes already exist on the route UI, and whether any restart affordance is present. Note which required artifacts are missing so later steps can author or extend them.",
+        "kind": "inspect",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "package.json",
+          "postcss.config.js",
+          "tailwind.config.ts"
+        ],
+        "expected_result": "pass",
+        "id": "setup-toolchain",
+        "instruction": "Author the toolchain and manifest files for the Next.js app. package.json must declare next, react and react-dom dependencies, devDependencies with typescript, @types/react, @types/node, tailwindcss, postcss and autoprefixer, and scripts where build is exactly \"next build\", dev is \"next dev -p 3011\" and start is \"next start -p 3011\". postcss.config.js must export plugins containing BOTH tailwindcss and autoprefixer. tailwind.config.ts must set content globs covering src/**/*.{ts,tsx} and extend no required styles. Do not add npm install side effects to any verify step; node_modules is already present.",
+        "kind": "setup",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/lib/types.ts",
+          "src/lib/store.ts"
+        ],
+        "expected_result": "pass",
+        "id": "implement-domain-types-store",
+        "instruction": "Author src/lib/types.ts and src/lib/store.ts as the shared domain layer. src/lib/types.ts must export the Task type (id, title, completed, createdAt) plus request/response types with one decided JSON shape per operation: a list response {items: Task[]}, a mutation response {item: Task} or {error: string, details?: string[]}, and a TaskInput type. Export every function/type consumed elsewhere. src/lib/store.ts must export in-memory or file-backed helpers used by the route: listTasks, createTask, toggleTask, resetTasks, plus validation helpers that reject empty, non-string or over-long titles and return {error, details?}. All helpers must be exported and imported by the other modules.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/app/api/tasks/route.ts"
+        ],
+        "expected_result": "pass",
+        "id": "implement-tasks-api-route",
+        "instruction": "Author src/app/api/tasks/route.ts as the persistence boundary for the single todo route. Implement GET returning {items: Task[]}, POST creating a task and returning {item: Task}, and PATCH/POST-style completion toggle returning {item: Task}; validation failures return {error, details?} with a 4xx status and unexpected failures return 5xx. Import the Task and response types from src/lib/types.ts and the helpers from src/lib/store.ts so no duplicate shapes exist. Ensure committed mutations are reflected on the next read so the UI can reload the persisted state.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/app/page.tsx",
+          "src/app/layout.tsx",
+          "src/app/globals.css",
+          "src/app/global.d.ts",
+          "tsconfig.json"
+        ],
+        "expected_result": "pass",
+        "id": "implement-route-ui",
+        "instruction": "Author the route-bound interactive UI and app shell, replacing any scaffold placeholder content. src/app/layout.tsx must import globals.css and render html/body with Japanese metadata. src/app/globals.css must contain the Tailwind @tailwind directives plus the small amount of custom CSS used. src/app/global.d.ts must declare the module typings needed by the app router setup. src/app/page.tsx must be a client component implementing add-task and toggle-complete against /api/tasks: check response.ok before accepting a mutation, render {error, details?} messages in the UI, and reload the committed list from the API after each mutation. Preserve and complete the data-anvil contract on route-bound UI: data-anvil-action=\"primary\" on the main add/submit control, data-anvil-action=\"input\" on the main text entry surface, data-anvil-state with a JSON snapshot stringified after each render that includes at least one input-reactive dimension (the current draft title value and the current filter selection) plus task counts, and data-anvil-action=\"restart\" on every restart affordance including the always-visible reset control reachable during active use, a keyboard shortcut restart handler, and any terminal or completed-list state control.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "smoke-check.js"
+        ],
+        "expected_result": "pass",
+        "id": "implement-contract-smoke-check",
+        "instruction": "Author smoke-check.js as a deterministic content assertion script that reads source files with Node fs and exits non-zero with a message on any violation. It must assert: package.json declares next, react and react-dom, scripts.build is exactly \"next build\", and scripts.dev and scripts.start each reference port 3011; postcss.config.js source text contains both tailwindcss and autoprefixer; tailwind.config.ts declares content globs; src/app/layout.tsx imports globals.css; src/app/page.tsx is a client component importing from src/lib and calling the /api/tasks API and checking response.ok; src/app/page.tsx contains data-anvil-action=\"primary\", data-anvil-action=\"input\", data-anvil-action=\"restart\" (more than one occurrence covering the active-use restart affordance), and data-anvil-state with JSON.stringify of a snapshot that includes an input-reactive dimension; and src/app/api/tasks/route.ts imports the shared types. Print a single PASS line when all assertions hold.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-contract-content",
+        "instruction": "Run the authored contract assertion script only. Do not modify any file; if it exits non-zero, treat the run as a failed verification and report the offending assertion.",
+        "kind": "verify",
+        "verify": [
+          "node smoke-check.js"
+        ]
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-next-build",
+        "instruction": "Run the deterministic Next.js production build only, with no file changes. Confirm the route-bound page and the API route type-check and compile; if dependencies were missing and the build cannot run, do not claim success.",
+        "kind": "verify",
+        "verify": [
+          "npm run build"
+        ]
+      }
+    ]
+  },
+  "original_obligation_sources": {
+    "host": {
+      "goal": "Original ultra goal: タスクの追加と完了ができるシンプルな ToDo アプリを作ってください。\nProfile: nextjs\nStyle: default\nIntent: create\nPhase id: contract-wiring\nPhase task: Wire controls and data-anvil observability. Preserve or add data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state. The data-anvil-state snapshot must include at least one dimension that immediately responds to input, such as the current selection or edited value. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification.\n\nWorkspace snapshot:\n- .next\n- next-env.d.ts\n- node_modules\n- package-lock.json\n- package.json\n- postcss.config.js\n- src\n- tailwind.config.ts\n- tsconfig.json\n\nPrior ultra context:\n- Completed phases:\n  - project-setup (2/2)\n  - core-implementation (7/7)\n- Created or changed paths:\n  - src/lib/types.ts\n  - src/lib/store.ts\n  - src/app/api/tasks/route.ts\n  - src/app/page.tsx\n- Recent repair changed paths:\n  - src/app/api/tasks/route.ts\n- Unresolved repair targets:\n  - implementation\n  - unknown\n\nUnmet final requirements from earlier phases:\n- none\n\nRequested features not yet detected:\n- accepting\n- active\n- affordance\n- alone\n- another\n- apps\n- … and 90 more\n\nProfile generation rules:\n- Profile nextjs/create: preserve a real Next.js app contract. Include next/react/react-dom dependencies, keep scripts.build as next build, and end with a build verification phase. Put dependency setup before any npm run build verification when node_modules is not already present; setup instructions may install dependencies, but verify must not contain npm install. If dependency setup is not allowed or cannot run, stop with dependency_missing instead of claiming build success. Keep a single route-bound implementation; do not leave capability components unimported. For interactive UI, implement the requested interface, replacing unrelated scaffold content, and preserve data-anvil-* attributes on route-bound UI: data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial). If you use Tailwind utility classes or @tailwind directives, include tailwindcss/postcss/autoprefixer and create tailwind.config.* plus postcss.config.*; postcss.config plugins must include BOTH tailwindcss and autoprefixer. Otherwise use plain CSS and do not write Tailwind utility classes. Keep scripts.dev and scripts.start on the explicit requested port when the goal or plan requests one; otherwise use port 3011 with next dev/start -p 3011 or --port 3011.\n- For TypeScript apps, put shared domain and request/response types in src/lib/types.ts and import the same types from page and route modules. Use imported helpers and export every function consumed by another module. Decide one JSON response shape per operation (bare array, {items}, or {item}) and make the UI read exactly what the route returns. Check Response.ok before accepting a mutation; return errors as {error, details?} and display them in the UI. Connect each requested UI action through its API to persistence and reload the committed result.\n- For server-side file persistence, initialize only a missing file (ENOENT); distinguish valid empty data from missing data. Parse errors, directory replacement and other read or write I/O failures must return 5xx without overwriting any existing or related data. Serialize the complete read-modify-write transaction across all writers (including multiple processes), or use generation checks with conflict handling; write to a temporary file and atomically rename it. Atomic rename alone does not prevent lost updates.\n- Validate the complete proposed state before committing: aggregate quantities by entity key before checking availability, scope totals to the requested period, define rejection/cascade/reassignment for referenced parent deletion, and match strict/inclusive comparisons to the goal wording. Reject non-finite or invalid quantities and amounts at the API boundary.\n\nProfile runtime contract:\n- Preserve the workspace as a real Next.js app.\n- Keep next/react/react-dom dependencies in package.json.\n- Keep scripts.build as next build; do not replace it with echo/skip/no-op commands.\n- If npm run build cannot run because dependencies are not installed, report dependency_missing or use an explicit setup step; do not fake success.\n- No explicit port was requested; keep scripts.dev and scripts.start on port 3011: next dev/start -p 3011 or --port 3011.\n- If using Tailwind utility classes or @tailwind directives, keep the Tailwind toolchain complete: tailwindcss/postcss/autoprefixer dependencies, tailwind.config.*, and postcss.config plugins with BOTH tailwindcss and autoprefixer. Otherwise use plain CSS.\n- Keep TypeScript and app router configuration coherent.\n- Keep a single route-bound implementation; do not leave capability components unimported.\n- For interactive UI, expose data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial).\n- Do not treat scaffold-only, package-only, or build-only output as complete.\nRoute-bound implementation constraint:\n- Keep a single route-bound implementation; do not leave capability components unimported.\n\nPre-provisioned scaffold note:\n- Required scaffold files are authored before phase 1 when absent; verify or extend the scaffold rather than re-planning file creation.\nDeterministic verification preference:\n- npm run build\n\n\nRequired final artifacts:\n- package.json\n- tsconfig.json\n- postcss.config.js\n- tailwind.config.ts\n- src/app/layout.tsx\n- src/app/page.tsx\n- src/app/globals.css\n- src/app/global.d.ts\n\nRequired final capabilities:\n- stateful_interaction\n- user_input_or_action\n- visible_state_change\n\nRequired final evidence:\n- nextjs_route_evidence\n- build_command_or_dependency_missing_boundary\n- implementation_artifact\n- visible_interactive_surface_evidence\n- user_input_handler_evidence\n- stateful_update_evidence\n- interactive_ui_source_evidence\n- non_static_screen_evidence",
+      "steps": [
+        {
+          "expected_paths": [
+            "package.json"
+          ],
+          "expected_result": "pass",
+          "id": "implement-route-ui",
+          "instruction": "This step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
+          "kind": "implement",
+          "verify": []
+        }
+      ]
+    },
+    "model": {
+      "goal": "Original ultra goal: タスクの追加と完了ができるシンプルな ToDo アプリを作ってください。\nProfile: nextjs\nStyle: default\nIntent: create\nPhase id: contract-wiring\nPhase task: Wire controls and data-anvil observability. Preserve or add data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state. The data-anvil-state snapshot must include at least one dimension that immediately responds to input, such as the current selection or edited value. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification.\n\nWorkspace snapshot:\n- .next\n- next-env.d.ts\n- node_modules\n- package-lock.json\n- package.json\n- postcss.config.js\n- src\n- tailwind.config.ts\n- tsconfig.json\n\nPrior ultra context:\n- Completed phases:\n  - project-setup (2/2)\n  - core-implementation (7/7)\n- Created or changed paths:\n  - src/lib/types.ts\n  - src/lib/store.ts\n  - src/app/api/tasks/route.ts\n  - src/app/page.tsx\n- Recent repair changed paths:\n  - src/app/api/tasks/route.ts\n- Unresolved repair targets:\n  - implementation\n  - unknown\n\nUnmet final requirements from earlier phases:\n- none\n\nRequested features not yet detected:\n- accepting\n- active\n- affordance\n- alone\n- another\n- apps\n- … and 90 more\n\nProfile generation rules:\n- Profile nextjs/create: preserve a real Next.js app contract. Include next/react/react-dom dependencies, keep scripts.build as next build, and end with a build verification phase. Put dependency setup before any npm run build verification when node_modules is not already present; setup instructions may install dependencies, but verify must not contain npm install. If dependency setup is not allowed or cannot run, stop with dependency_missing instead of claiming build success. Keep a single route-bound implementation; do not leave capability components unimported. For interactive UI, implement the requested interface, replacing unrelated scaffold content, and preserve data-anvil-* attributes on route-bound UI: data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial). If you use Tailwind utility classes or @tailwind directives, include tailwindcss/postcss/autoprefixer and create tailwind.config.* plus postcss.config.*; postcss.config plugins must include BOTH tailwindcss and autoprefixer. Otherwise use plain CSS and do not write Tailwind utility classes. Keep scripts.dev and scripts.start on the explicit requested port when the goal or plan requests one; otherwise use port 3011 with next dev/start -p 3011 or --port 3011.\n- For TypeScript apps, put shared domain and request/response types in src/lib/types.ts and import the same types from page and route modules. Use imported helpers and export every function consumed by another module. Decide one JSON response shape per operation (bare array, {items}, or {item}) and make the UI read exactly what the route returns. Check Response.ok before accepting a mutation; return errors as {error, details?} and display them in the UI. Connect each requested UI action through its API to persistence and reload the committed result.\n- For server-side file persistence, initialize only a missing file (ENOENT); distinguish valid empty data from missing data. Parse errors, directory replacement and other read or write I/O failures must return 5xx without overwriting any existing or related data. Serialize the complete read-modify-write transaction across all writers (including multiple processes), or use generation checks with conflict handling; write to a temporary file and atomically rename it. Atomic rename alone does not prevent lost updates.\n- Validate the complete proposed state before committing: aggregate quantities by entity key before checking availability, scope totals to the requested period, define rejection/cascade/reassignment for referenced parent deletion, and match strict/inclusive comparisons to the goal wording. Reject non-finite or invalid quantities and amounts at the API boundary.\n\nProfile runtime contract:\n- Preserve the workspace as a real Next.js app.\n- Keep next/react/react-dom dependencies in package.json.\n- Keep scripts.build as next build; do not replace it with echo/skip/no-op commands.\n- If npm run build cannot run because dependencies are not installed, report dependency_missing or use an explicit setup step; do not fake success.\n- No explicit port was requested; keep scripts.dev and scripts.start on port 3011: next dev/start -p 3011 or --port 3011.\n- If using Tailwind utility classes or @tailwind directives, keep the Tailwind toolchain complete: tailwindcss/postcss/autoprefixer dependencies, tailwind.config.*, and postcss.config plugins with BOTH tailwindcss and autoprefixer. Otherwise use plain CSS.\n- Keep TypeScript and app router configuration coherent.\n- Keep a single route-bound implementation; do not leave capability components unimported.\n- For interactive UI, expose data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial).\n- Do not treat scaffold-only, package-only, or build-only output as complete.\nRoute-bound implementation constraint:\n- Keep a single route-bound implementation; do not leave capability components unimported.\n\nPre-provisioned scaffold note:\n- Required scaffold files are authored before phase 1 when absent; verify or extend the scaffold rather than re-planning file creation.\nDeterministic verification preference:\n- npm run build\n\n\nRequired final artifacts:\n- package.json\n- tsconfig.json\n- postcss.config.js\n- tailwind.config.ts\n- src/app/layout.tsx\n- src/app/page.tsx\n- src/app/globals.css\n- src/app/global.d.ts\n\nRequired final capabilities:\n- stateful_interaction\n- user_input_or_action\n- visible_state_change\n\nRequired final evidence:\n- nextjs_route_evidence\n- build_command_or_dependency_missing_boundary\n- implementation_artifact\n- visible_interactive_surface_evidence\n- user_input_handler_evidence\n- stateful_update_evidence\n- interactive_ui_source_evidence\n- non_static_screen_evidence",
+      "steps": [
+        {
+          "expected_paths": [],
+          "expected_result": "pass",
+          "id": "inspect-workspace",
+          "instruction": "Read the existing Next.js scaffold and prior phase output without modifying anything: package.json, tsconfig.json, postcss.config.js, tailwind.config.ts, src/app/layout.tsx, src/app/page.tsx, src/app/globals.css, src/app/global.d.ts, src/lib/types.ts, src/lib/store.ts and src/app/api/tasks/route.ts. Record how the todo add/complete flow is currently wired, whether Tailwind is actually used, whether data-anvil-action/data-anvil-state attributes already exist on the route UI, and whether any restart affordance is present. Note which required artifacts are missing so later steps can author or extend them.",
+          "kind": "inspect",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "package.json",
+            "postcss.config.js",
+            "tailwind.config.ts"
+          ],
+          "expected_result": "pass",
+          "id": "setup-toolchain",
+          "instruction": "Author the toolchain and manifest files for the Next.js app. package.json must declare next, react and react-dom dependencies, devDependencies with typescript, @types/react, @types/node, tailwindcss, postcss and autoprefixer, and scripts where build is exactly \"next build\", dev is \"next dev -p 3011\" and start is \"next start -p 3011\". postcss.config.js must export plugins containing BOTH tailwindcss and autoprefixer. tailwind.config.ts must set content globs covering src/**/*.{ts,tsx} and extend no required styles. Do not add npm install side effects to any verify step; node_modules is already present.",
+          "kind": "setup",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "src/lib/types.ts",
+            "src/lib/store.ts"
+          ],
+          "expected_result": "pass",
+          "id": "implement-domain-types-store",
+          "instruction": "Author src/lib/types.ts and src/lib/store.ts as the shared domain layer. src/lib/types.ts must export the Task type (id, title, completed, createdAt) plus request/response types with one decided JSON shape per operation: a list response {items: Task[]}, a mutation response {item: Task} or {error: string, details?: string[]}, and a TaskInput type. Export every function/type consumed elsewhere. src/lib/store.ts must export in-memory or file-backed helpers used by the route: listTasks, createTask, toggleTask, resetTasks, plus validation helpers that reject empty, non-string or over-long titles and return {error, details?}. All helpers must be exported and imported by the other modules.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "src/app/api/tasks/route.ts"
+          ],
+          "expected_result": "pass",
+          "id": "implement-tasks-api-route",
+          "instruction": "Author src/app/api/tasks/route.ts as the persistence boundary for the single todo route. Implement GET returning {items: Task[]}, POST creating a task and returning {item: Task}, and PATCH/POST-style completion toggle returning {item: Task}; validation failures return {error, details?} with a 4xx status and unexpected failures return 5xx. Import the Task and response types from src/lib/types.ts and the helpers from src/lib/store.ts so no duplicate shapes exist. Ensure committed mutations are reflected on the next read so the UI can reload the persisted state.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "src/app/page.tsx",
+            "src/app/layout.tsx",
+            "src/app/globals.css",
+            "src/app/global.d.ts",
+            "tsconfig.json"
+          ],
+          "expected_result": "pass",
+          "id": "implement-route-ui",
+          "instruction": "Author the route-bound interactive UI and app shell, replacing any scaffold placeholder content. src/app/layout.tsx must import globals.css and render html/body with Japanese metadata. src/app/globals.css must contain the Tailwind @tailwind directives plus the small amount of custom CSS used. src/app/global.d.ts must declare the module typings needed by the app router setup. src/app/page.tsx must be a client component implementing add-task and toggle-complete against /api/tasks: check response.ok before accepting a mutation, render {error, details?} messages in the UI, and reload the committed list from the API after each mutation. Preserve and complete the data-anvil contract on route-bound UI: data-anvil-action=\"primary\" on the main add/submit control, data-anvil-action=\"input\" on the main text entry surface, data-anvil-state with a JSON snapshot stringified after each render that includes at least one input-reactive dimension (the current draft title value and the current filter selection) plus task counts, and data-anvil-action=\"restart\" on every restart affordance including the always-visible reset control reachable during active use, a keyboard shortcut restart handler, and any terminal or completed-list state control.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "smoke-check.js"
+          ],
+          "expected_result": "pass",
+          "id": "implement-contract-smoke-check",
+          "instruction": "Author smoke-check.js as a deterministic content assertion script that reads source files with Node fs and exits non-zero with a message on any violation. It must assert: package.json declares next, react and react-dom, scripts.build is exactly \"next build\", and scripts.dev and scripts.start each reference port 3011; postcss.config.js source text contains both tailwindcss and autoprefixer; tailwind.config.ts declares content globs; src/app/layout.tsx imports globals.css; src/app/page.tsx is a client component importing from src/lib and calling the /api/tasks API and checking response.ok; src/app/page.tsx contains data-anvil-action=\"primary\", data-anvil-action=\"input\", data-anvil-action=\"restart\" (more than one occurrence covering the active-use restart affordance), and data-anvil-state with JSON.stringify of a snapshot that includes an input-reactive dimension; and src/app/api/tasks/route.ts imports the shared types. Print a single PASS line when all assertions hold.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [],
+          "expected_result": "pass",
+          "id": "verify-contract-content",
+          "instruction": "Run the listed deterministic verification commands without changing files.",
+          "kind": "verify",
+          "verify": [
+            "node smoke-check.js"
+          ]
+        },
+        {
+          "expected_paths": [],
+          "expected_result": "pass",
+          "id": "verify-next-build",
+          "instruction": "Run the deterministic Next.js production build only, with no file changes. Confirm the route-bound page and the API route type-check and compile; if dependencies were missing and the build cannot run, do not claim success.",
+          "kind": "verify",
+          "verify": [
+            "npm run build"
+          ]
+        }
+      ]
+    }
+  },
+  "original_scope": {
+    "goal": "Wire controls and data-anvil observability.",
+    "steps": [
+      {
+        "expected_paths": [
+          "package.json"
+        ],
+        "expected_result": "pass",
+        "id": "inspect-workspace",
+        "instruction": "Verify the profile-owned package_manifest contract by running every declared check and report any exact failure.",
+        "kind": "verify",
+        "verify": [
+          "anvil-nextjs-check:package_script_port:dev:3011",
+          "anvil-nextjs-check:package_script_port:start:3011",
+          "anvil-nextjs-check:build_script"
+        ]
+      },
+      {
+        "expected_paths": [
+          "package.json",
+          "postcss.config.js",
+          "tailwind.config.ts"
+        ],
+        "expected_result": "pass",
+        "id": "setup-toolchain",
+        "instruction": "Verify the profile-owned package_manifest contract by running every declared check and report any exact failure.",
+        "kind": "verify",
+        "verify": [
+          "anvil-nextjs-check:package_script_port:dev:3011",
+          "anvil-nextjs-check:package_script_port:start:3011",
+          "anvil-nextjs-check:build_script"
+        ]
+      },
+      {
+        "expected_paths": [
+          "src/lib/types.ts",
+          "src/lib/store.ts"
+        ],
+        "expected_result": "pass",
+        "id": "implement-domain-types-store",
+        "instruction": "Author src/lib/types.ts and src/lib/store.ts as the shared domain layer. src/lib/types.ts must export the Task type (id, title, completed, createdAt) plus request/response types with one decided JSON shape per operation: a list response {items: Task[]}, a mutation response {item: Task} or {error: string, details?: string[]}, and a TaskInput type. Export every function/type consumed elsewhere. src/lib/store.ts must export in-memory or file-backed helpers used by the route: listTasks, createTask, toggleTask, resetTasks, plus validation helpers that reject empty, non-string or over-long titles and return {error, details?}. All helpers must be exported and imported by the other modules.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/app/api/tasks/route.ts"
+        ],
+        "expected_result": "pass",
+        "id": "implement-tasks-api-route",
+        "instruction": "Author src/app/api/tasks/route.ts as the persistence boundary for the single todo route. Implement GET returning {items: Task[]}, POST creating a task and returning {item: Task}, and PATCH/POST-style completion toggle returning {item: Task}; validation failures return {error, details?} with a 4xx status and unexpected failures return 5xx. Import the Task and response types from src/lib/types.ts and the helpers from src/lib/store.ts so no duplicate shapes exist. Ensure committed mutations are reflected on the next read so the UI can reload the persisted state.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "src/app/page.tsx",
+          "src/app/layout.tsx",
+          "src/app/globals.css",
+          "src/app/global.d.ts",
+          "tsconfig.json"
+        ],
+        "expected_result": "pass",
+        "id": "implement-route-ui",
+        "instruction": "Author the route-bound interactive UI and app shell, replacing any scaffold placeholder content. src/app/layout.tsx must import globals.css and render html/body with Japanese metadata. src/app/globals.css must contain the Tailwind @tailwind directives plus the small amount of custom CSS used. src/app/global.d.ts must declare the module typings needed by the app router setup. src/app/page.tsx must be a client component implementing add-task and toggle-complete against /api/tasks: check response.ok before accepting a mutation, render {error, details?} messages in the UI, and reload the committed list from the API after each mutation. Preserve and complete the data-anvil contract on route-bound UI: data-anvil-action=\"primary\" on the main add/submit control, data-anvil-action=\"input\" on the main text entry surface, data-anvil-state with a JSON snapshot stringified after each render that includes at least one input-reactive dimension (the current draft title value and the current filter selection) plus task counts, and data-anvil-action=\"restart\" on every restart affordance including the always-visible reset control reachable during active use, a keyboard shortcut restart handler, and any terminal or completed-list state control.\n\nProfile contract:\nThis step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [
+          "smoke-check.js"
+        ],
+        "expected_result": "pass",
+        "id": "implement-contract-smoke-check",
+        "instruction": "Author smoke-check.js as a deterministic content assertion script that reads source files with Node fs and exits non-zero with a message on any violation. It must assert: package.json declares next, react and react-dom, scripts.build is exactly \"next build\", and scripts.dev and scripts.start each reference port 3011; postcss.config.js source text contains both tailwindcss and autoprefixer; tailwind.config.ts declares content globs; src/app/layout.tsx imports globals.css; src/app/page.tsx is a client component importing from src/lib and calling the /api/tasks API and checking response.ok; src/app/page.tsx contains data-anvil-action=\"primary\", data-anvil-action=\"input\", data-anvil-action=\"restart\" (more than one occurrence covering the active-use restart affordance), and data-anvil-state with JSON.stringify of a snapshot that includes an input-reactive dimension; and src/app/api/tasks/route.ts imports the shared types. Print a single PASS line when all assertions hold.",
+        "kind": "implement",
+        "verify": []
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-contract-content",
+        "instruction": "Run the listed deterministic verification commands without changing files.",
+        "kind": "verify",
+        "verify": [
+          "node smoke-check.js"
+        ]
+      },
+      {
+        "expected_paths": [],
+        "expected_result": "pass",
+        "id": "verify-next-build",
+        "instruction": "Run the deterministic Next.js production build only, with no file changes. Confirm the route-bound page and the API route type-check and compile; if dependencies were missing and the build cannot run, do not claim success.",
+        "kind": "verify",
+        "verify": [
+          "npm run build"
+        ]
+      }
+    ]
+  },
+  "package_script_formation": {
+    "obligations": [],
+    "original_verify_commands": [
+      "anvil-nextjs-check:package_script_port:dev:3011",
+      "anvil-nextjs-check:package_script_port:start:3011",
+      "anvil-nextjs-check:build_script",
+      "anvil-nextjs-check:package_script_port:dev:3011",
+      "anvil-nextjs-check:package_script_port:start:3011",
+      "anvil-nextjs-check:build_script",
+      "node smoke-check.js",
+      "npm run build"
+    ],
+    "refusals": [],
+    "registered_contract": {
+      "deferred_verify_requirements": [],
+      "deterministic_oracles": [],
+      "evidence_hint_tokens": [
+        "todo",
+        "タスク",
+        "シンプル"
+      ],
+      "goal": "タスクの追加と完了ができるシンプルな ToDo アプリを作ってください。",
+      "profile": "nextjs",
+      "protected_paths": [],
+      "required_capabilities": [
+        "stateful_interaction",
+        "user_input_or_action",
+        "visible_state_change"
+      ],
+      "required_evidence": [
+        "nextjs_route_evidence",
+        "build_command_or_dependency_missing_boundary",
+        "implementation_artifact",
+        "visible_interactive_surface_evidence",
+        "user_input_handler_evidence",
+        "stateful_update_evidence",
+        "interactive_ui_source_evidence",
+        "non_static_screen_evidence"
+      ],
+      "required_obligations": [
+        "implementation"
+      ],
+      "required_paths": [
+        "package.json",
+        "tsconfig.json",
+        "postcss.config.js",
+        "tailwind.config.ts",
+        "src/app/layout.tsx",
+        "src/app/page.tsx",
+        "src/app/globals.css",
+        "src/app/global.d.ts"
+      ],
+      "verify_commands": [
+        "npm run build",
+        "grep -q -e 'data-anvil-action=\"primary\"' -e 'data-anvil-state' -e '/api/tasks' src/app/page.tsx"
+      ],
+      "verify_repair_cap": 2
+    },
+    "registered_contract_sha256": "129cff9cc310fee251f49f0c421261f87aeade49eca989815ced854c84bc85d4",
+    "sources": {
+      "acquisition_stage": "profile_augmentation_before_sanitization",
+      "host_sha256": "e960d69a3aae786c7a70a441e0661632ed263b679541e05962693679109935c1",
+      "model_sha256": "317f903686c0380d0493c2f8c4a6c51816e0f9fa13d611e6f6b78d746f4a0892",
+      "plans": {
+        "host": {
+          "goal": "Original ultra goal: タスクの追加と完了ができるシンプルな ToDo アプリを作ってください。\nProfile: nextjs\nStyle: default\nIntent: create\nPhase id: contract-wiring\nPhase task: Wire controls and data-anvil observability. Preserve or add data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state. The data-anvil-state snapshot must include at least one dimension that immediately responds to input, such as the current selection or edited value. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification.\n\nWorkspace snapshot:\n- .next\n- next-env.d.ts\n- node_modules\n- package-lock.json\n- package.json\n- postcss.config.js\n- src\n- tailwind.config.ts\n- tsconfig.json\n\nPrior ultra context:\n- Completed phases:\n  - project-setup (2/2)\n  - core-implementation (7/7)\n- Created or changed paths:\n  - src/lib/types.ts\n  - src/lib/store.ts\n  - src/app/api/tasks/route.ts\n  - src/app/page.tsx\n- Recent repair changed paths:\n  - src/app/api/tasks/route.ts\n- Unresolved repair targets:\n  - implementation\n  - unknown\n\nUnmet final requirements from earlier phases:\n- none\n\nRequested features not yet detected:\n- accepting\n- active\n- affordance\n- alone\n- another\n- apps\n- … and 90 more\n\nProfile generation rules:\n- Profile nextjs/create: preserve a real Next.js app contract. Include next/react/react-dom dependencies, keep scripts.build as next build, and end with a build verification phase. Put dependency setup before any npm run build verification when node_modules is not already present; setup instructions may install dependencies, but verify must not contain npm install. If dependency setup is not allowed or cannot run, stop with dependency_missing instead of claiming build success. Keep a single route-bound implementation; do not leave capability components unimported. For interactive UI, implement the requested interface, replacing unrelated scaffold content, and preserve data-anvil-* attributes on route-bound UI: data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial). If you use Tailwind utility classes or @tailwind directives, include tailwindcss/postcss/autoprefixer and create tailwind.config.* plus postcss.config.*; postcss.config plugins must include BOTH tailwindcss and autoprefixer. Otherwise use plain CSS and do not write Tailwind utility classes. Keep scripts.dev and scripts.start on the explicit requested port when the goal or plan requests one; otherwise use port 3011 with next dev/start -p 3011 or --port 3011.\n- For TypeScript apps, put shared domain and request/response types in src/lib/types.ts and import the same types from page and route modules. Use imported helpers and export every function consumed by another module. Decide one JSON response shape per operation (bare array, {items}, or {item}) and make the UI read exactly what the route returns. Check Response.ok before accepting a mutation; return errors as {error, details?} and display them in the UI. Connect each requested UI action through its API to persistence and reload the committed result.\n- For server-side file persistence, initialize only a missing file (ENOENT); distinguish valid empty data from missing data. Parse errors, directory replacement and other read or write I/O failures must return 5xx without overwriting any existing or related data. Serialize the complete read-modify-write transaction across all writers (including multiple processes), or use generation checks with conflict handling; write to a temporary file and atomically rename it. Atomic rename alone does not prevent lost updates.\n- Validate the complete proposed state before committing: aggregate quantities by entity key before checking availability, scope totals to the requested period, define rejection/cascade/reassignment for referenced parent deletion, and match strict/inclusive comparisons to the goal wording. Reject non-finite or invalid quantities and amounts at the API boundary.\n\nProfile runtime contract:\n- Preserve the workspace as a real Next.js app.\n- Keep next/react/react-dom dependencies in package.json.\n- Keep scripts.build as next build; do not replace it with echo/skip/no-op commands.\n- If npm run build cannot run because dependencies are not installed, report dependency_missing or use an explicit setup step; do not fake success.\n- No explicit port was requested; keep scripts.dev and scripts.start on port 3011: next dev/start -p 3011 or --port 3011.\n- If using Tailwind utility classes or @tailwind directives, keep the Tailwind toolchain complete: tailwindcss/postcss/autoprefixer dependencies, tailwind.config.*, and postcss.config plugins with BOTH tailwindcss and autoprefixer. Otherwise use plain CSS.\n- Keep TypeScript and app router configuration coherent.\n- Keep a single route-bound implementation; do not leave capability components unimported.\n- For interactive UI, expose data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial).\n- Do not treat scaffold-only, package-only, or build-only output as complete.\nRoute-bound implementation constraint:\n- Keep a single route-bound implementation; do not leave capability components unimported.\n\nPre-provisioned scaffold note:\n- Required scaffold files are authored before phase 1 when absent; verify or extend the scaffold rather than re-planning file creation.\nDeterministic verification preference:\n- npm run build\n\n\nRequired final artifacts:\n- package.json\n- tsconfig.json\n- postcss.config.js\n- tailwind.config.ts\n- src/app/layout.tsx\n- src/app/page.tsx\n- src/app/globals.css\n- src/app/global.d.ts\n\nRequired final capabilities:\n- stateful_interaction\n- user_input_or_action\n- visible_state_change\n\nRequired final evidence:\n- nextjs_route_evidence\n- build_command_or_dependency_missing_boundary\n- implementation_artifact\n- visible_interactive_surface_evidence\n- user_input_handler_evidence\n- stateful_update_evidence\n- interactive_ui_source_evidence\n- non_static_screen_evidence",
+          "steps": [
+            {
+              "expected_paths": [
+                "package.json"
+              ],
+              "expected_result": "pass",
+              "id": "implement-route-ui",
+              "instruction": "This step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
+              "kind": "implement",
+              "verify": []
+            }
+          ]
+        },
+        "model": {
+          "goal": "Original ultra goal: タスクの追加と完了ができるシンプルな ToDo アプリを作ってください。\nProfile: nextjs\nStyle: default\nIntent: create\nPhase id: contract-wiring\nPhase task: Wire controls and data-anvil observability. Preserve or add data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state. The data-anvil-state snapshot must include at least one dimension that immediately responds to input, such as the current selection or edited value. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification.\n\nWorkspace snapshot:\n- .next\n- next-env.d.ts\n- node_modules\n- package-lock.json\n- package.json\n- postcss.config.js\n- src\n- tailwind.config.ts\n- tsconfig.json\n\nPrior ultra context:\n- Completed phases:\n  - project-setup (2/2)\n  - core-implementation (7/7)\n- Created or changed paths:\n  - src/lib/types.ts\n  - src/lib/store.ts\n  - src/app/api/tasks/route.ts\n  - src/app/page.tsx\n- Recent repair changed paths:\n  - src/app/api/tasks/route.ts\n- Unresolved repair targets:\n  - implementation\n  - unknown\n\nUnmet final requirements from earlier phases:\n- none\n\nRequested features not yet detected:\n- accepting\n- active\n- affordance\n- alone\n- another\n- apps\n- … and 90 more\n\nProfile generation rules:\n- Profile nextjs/create: preserve a real Next.js app contract. Include next/react/react-dom dependencies, keep scripts.build as next build, and end with a build verification phase. Put dependency setup before any npm run build verification when node_modules is not already present; setup instructions may install dependencies, but verify must not contain npm install. If dependency setup is not allowed or cannot run, stop with dependency_missing instead of claiming build success. Keep a single route-bound implementation; do not leave capability components unimported. For interactive UI, implement the requested interface, replacing unrelated scaffold content, and preserve data-anvil-* attributes on route-bound UI: data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial). If you use Tailwind utility classes or @tailwind directives, include tailwindcss/postcss/autoprefixer and create tailwind.config.* plus postcss.config.*; postcss.config plugins must include BOTH tailwindcss and autoprefixer. Otherwise use plain CSS and do not write Tailwind utility classes. Keep scripts.dev and scripts.start on the explicit requested port when the goal or plan requests one; otherwise use port 3011 with next dev/start -p 3011 or --port 3011.\n- For TypeScript apps, put shared domain and request/response types in src/lib/types.ts and import the same types from page and route modules. Use imported helpers and export every function consumed by another module. Decide one JSON response shape per operation (bare array, {items}, or {item}) and make the UI read exactly what the route returns. Check Response.ok before accepting a mutation; return errors as {error, details?} and display them in the UI. Connect each requested UI action through its API to persistence and reload the committed result.\n- For server-side file persistence, initialize only a missing file (ENOENT); distinguish valid empty data from missing data. Parse errors, directory replacement and other read or write I/O failures must return 5xx without overwriting any existing or related data. Serialize the complete read-modify-write transaction across all writers (including multiple processes), or use generation checks with conflict handling; write to a temporary file and atomically rename it. Atomic rename alone does not prevent lost updates.\n- Validate the complete proposed state before committing: aggregate quantities by entity key before checking availability, scope totals to the requested period, define rejection/cascade/reassignment for referenced parent deletion, and match strict/inclusive comparisons to the goal wording. Reject non-finite or invalid quantities and amounts at the API boundary.\n\nProfile runtime contract:\n- Preserve the workspace as a real Next.js app.\n- Keep next/react/react-dom dependencies in package.json.\n- Keep scripts.build as next build; do not replace it with echo/skip/no-op commands.\n- If npm run build cannot run because dependencies are not installed, report dependency_missing or use an explicit setup step; do not fake success.\n- No explicit port was requested; keep scripts.dev and scripts.start on port 3011: next dev/start -p 3011 or --port 3011.\n- If using Tailwind utility classes or @tailwind directives, keep the Tailwind toolchain complete: tailwindcss/postcss/autoprefixer dependencies, tailwind.config.*, and postcss.config plugins with BOTH tailwindcss and autoprefixer. Otherwise use plain CSS.\n- Keep TypeScript and app router configuration coherent.\n- Keep a single route-bound implementation; do not leave capability components unimported.\n- For interactive UI, expose data-anvil-action=\"primary\" on the main start/submit/action control, data-anvil-action=\"input\" on the main text entry surface when one exists, and data-anvil-state with a JSON snapshot of meaningful visible state after each render. When the contract includes start_or_restart_flow, every restart affordance (including terminal and active states when present) should carry data-anvil-action=\"restart\"; the initial primary action alone cannot satisfy recovery verification. A restart reachable during active use (hook or keyboard shortcut) allows behavioral verification, while an overlay-only restart may verify as unverified:terminal_state_not_reached (partial).\n- Do not treat scaffold-only, package-only, or build-only output as complete.\nRoute-bound implementation constraint:\n- Keep a single route-bound implementation; do not leave capability components unimported.\n\nPre-provisioned scaffold note:\n- Required scaffold files are authored before phase 1 when absent; verify or extend the scaffold rather than re-planning file creation.\nDeterministic verification preference:\n- npm run build\n\n\nRequired final artifacts:\n- package.json\n- tsconfig.json\n- postcss.config.js\n- tailwind.config.ts\n- src/app/layout.tsx\n- src/app/page.tsx\n- src/app/globals.css\n- src/app/global.d.ts\n\nRequired final capabilities:\n- stateful_interaction\n- user_input_or_action\n- visible_state_change\n\nRequired final evidence:\n- nextjs_route_evidence\n- build_command_or_dependency_missing_boundary\n- implementation_artifact\n- visible_interactive_surface_evidence\n- user_input_handler_evidence\n- stateful_update_evidence\n- interactive_ui_source_evidence\n- non_static_screen_evidence",
+          "steps": [
+            {
+              "expected_paths": [],
+              "expected_result": "pass",
+              "id": "inspect-workspace",
+              "instruction": "Read the existing Next.js scaffold and prior phase output without modifying anything: package.json, tsconfig.json, postcss.config.js, tailwind.config.ts, src/app/layout.tsx, src/app/page.tsx, src/app/globals.css, src/app/global.d.ts, src/lib/types.ts, src/lib/store.ts and src/app/api/tasks/route.ts. Record how the todo add/complete flow is currently wired, whether Tailwind is actually used, whether data-anvil-action/data-anvil-state attributes already exist on the route UI, and whether any restart affordance is present. Note which required artifacts are missing so later steps can author or extend them.",
+              "kind": "inspect",
+              "verify": []
+            },
+            {
+              "expected_paths": [
+                "package.json",
+                "postcss.config.js",
+                "tailwind.config.ts"
+              ],
+              "expected_result": "pass",
+              "id": "setup-toolchain",
+              "instruction": "Author the toolchain and manifest files for the Next.js app. package.json must declare next, react and react-dom dependencies, devDependencies with typescript, @types/react, @types/node, tailwindcss, postcss and autoprefixer, and scripts where build is exactly \"next build\", dev is \"next dev -p 3011\" and start is \"next start -p 3011\". postcss.config.js must export plugins containing BOTH tailwindcss and autoprefixer. tailwind.config.ts must set content globs covering src/**/*.{ts,tsx} and extend no required styles. Do not add npm install side effects to any verify step; node_modules is already present.",
+              "kind": "setup",
+              "verify": []
+            },
+            {
+              "expected_paths": [
+                "src/lib/types.ts",
+                "src/lib/store.ts"
+              ],
+              "expected_result": "pass",
+              "id": "implement-domain-types-store",
+              "instruction": "Author src/lib/types.ts and src/lib/store.ts as the shared domain layer. src/lib/types.ts must export the Task type (id, title, completed, createdAt) plus request/response types with one decided JSON shape per operation: a list response {items: Task[]}, a mutation response {item: Task} or {error: string, details?: string[]}, and a TaskInput type. Export every function/type consumed elsewhere. src/lib/store.ts must export in-memory or file-backed helpers used by the route: listTasks, createTask, toggleTask, resetTasks, plus validation helpers that reject empty, non-string or over-long titles and return {error, details?}. All helpers must be exported and imported by the other modules.",
+              "kind": "implement",
+              "verify": []
+            },
+            {
+              "expected_paths": [
+                "src/app/api/tasks/route.ts"
+              ],
+              "expected_result": "pass",
+              "id": "implement-tasks-api-route",
+              "instruction": "Author src/app/api/tasks/route.ts as the persistence boundary for the single todo route. Implement GET returning {items: Task[]}, POST creating a task and returning {item: Task}, and PATCH/POST-style completion toggle returning {item: Task}; validation failures return {error, details?} with a 4xx status and unexpected failures return 5xx. Import the Task and response types from src/lib/types.ts and the helpers from src/lib/store.ts so no duplicate shapes exist. Ensure committed mutations are reflected on the next read so the UI can reload the persisted state.",
+              "kind": "implement",
+              "verify": []
+            },
+            {
+              "expected_paths": [
+                "src/app/page.tsx",
+                "src/app/layout.tsx",
+                "src/app/globals.css",
+                "src/app/global.d.ts",
+                "tsconfig.json"
+              ],
+              "expected_result": "pass",
+              "id": "implement-route-ui",
+              "instruction": "Author the route-bound interactive UI and app shell, replacing any scaffold placeholder content. src/app/layout.tsx must import globals.css and render html/body with Japanese metadata. src/app/globals.css must contain the Tailwind @tailwind directives plus the small amount of custom CSS used. src/app/global.d.ts must declare the module typings needed by the app router setup. src/app/page.tsx must be a client component implementing add-task and toggle-complete against /api/tasks: check response.ok before accepting a mutation, render {error, details?} messages in the UI, and reload the committed list from the API after each mutation. Preserve and complete the data-anvil contract on route-bound UI: data-anvil-action=\"primary\" on the main add/submit control, data-anvil-action=\"input\" on the main text entry surface, data-anvil-state with a JSON snapshot stringified after each render that includes at least one input-reactive dimension (the current draft title value and the current filter selection) plus task counts, and data-anvil-action=\"restart\" on every restart affordance including the always-visible reset control reachable during active use, a keyboard shortcut restart handler, and any terminal or completed-list state control.",
+              "kind": "implement",
+              "verify": []
+            },
+            {
+              "expected_paths": [
+                "smoke-check.js"
+              ],
+              "expected_result": "pass",
+              "id": "implement-contract-smoke-check",
+              "instruction": "Author smoke-check.js as a deterministic content assertion script that reads source files with Node fs and exits non-zero with a message on any violation. It must assert: package.json declares next, react and react-dom, scripts.build is exactly \"next build\", and scripts.dev and scripts.start each reference port 3011; postcss.config.js source text contains both tailwindcss and autoprefixer; tailwind.config.ts declares content globs; src/app/layout.tsx imports globals.css; src/app/page.tsx is a client component importing from src/lib and calling the /api/tasks API and checking response.ok; src/app/page.tsx contains data-anvil-action=\"primary\", data-anvil-action=\"input\", data-anvil-action=\"restart\" (more than one occurrence covering the active-use restart affordance), and data-anvil-state with JSON.stringify of a snapshot that includes an input-reactive dimension; and src/app/api/tasks/route.ts imports the shared types. Print a single PASS line when all assertions hold.",
+              "kind": "implement",
+              "verify": []
+            },
+            {
+              "expected_paths": [],
+              "expected_result": "pass",
+              "id": "verify-contract-content",
+              "instruction": "Run the listed deterministic verification commands without changing files.",
+              "kind": "verify",
+              "verify": [
+                "node smoke-check.js"
+              ]
+            },
+            {
+              "expected_paths": [],
+              "expected_result": "pass",
+              "id": "verify-next-build",
+              "instruction": "Run the deterministic Next.js production build only, with no file changes. Confirm the route-bound page and the API route type-check and compile; if dependencies were missing and the build cannot run, do not claim success.",
+              "kind": "verify",
+              "verify": [
+                "npm run build"
+              ]
+            }
+          ]
+        }
+      },
+      "source_file": "<run>/events.jsonl"
+    }
+  },
+  "phase_id": "contract-wiring",
+  "planner_attempt": 2,
+  "preservation_sources": {
+    "host": {
+      "goal": "Wire controls and data-anvil observability.",
+      "steps": [
+        {
+          "expected_paths": [
+            "package.json"
+          ],
+          "expected_result": "pass",
+          "id": "implement-route-ui",
+          "instruction": "This step owns the active profile contract, which is given in full under Profile guidance in the system prompt; satisfy every requirement in it.",
+          "kind": "implement",
+          "verify": []
+        }
+      ]
+    },
+    "model": {
+      "goal": "Wire controls and data-anvil observability.",
+      "steps": [
+        {
+          "expected_paths": [
+            "package.json"
+          ],
+          "expected_result": "pass",
+          "id": "inspect-workspace",
+          "instruction": "Verify the profile-owned package_manifest contract by running every declared check and report any exact failure.",
+          "kind": "verify",
+          "verify": [
+            "anvil-nextjs-check:package_script_port:dev:3011",
+            "anvil-nextjs-check:package_script_port:start:3011",
+            "anvil-nextjs-check:build_script"
+          ]
+        },
+        {
+          "expected_paths": [
+            "package.json",
+            "postcss.config.js",
+            "tailwind.config.ts"
+          ],
+          "expected_result": "pass",
+          "id": "setup-toolchain",
+          "instruction": "Verify the profile-owned package_manifest contract by running every declared check and report any exact failure.",
+          "kind": "verify",
+          "verify": [
+            "anvil-nextjs-check:package_script_port:dev:3011",
+            "anvil-nextjs-check:package_script_port:start:3011",
+            "anvil-nextjs-check:build_script"
+          ]
+        },
+        {
+          "expected_paths": [
+            "src/lib/types.ts",
+            "src/lib/store.ts"
+          ],
+          "expected_result": "pass",
+          "id": "implement-domain-types-store",
+          "instruction": "Author src/lib/types.ts and src/lib/store.ts as the shared domain layer. src/lib/types.ts must export the Task type (id, title, completed, createdAt) plus request/response types with one decided JSON shape per operation: a list response {items: Task[]}, a mutation response {item: Task} or {error: string, details?: string[]}, and a TaskInput type. Export every function/type consumed elsewhere. src/lib/store.ts must export in-memory or file-backed helpers used by the route: listTasks, createTask, toggleTask, resetTasks, plus validation helpers that reject empty, non-string or over-long titles and return {error, details?}. All helpers must be exported and imported by the other modules.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "src/app/api/tasks/route.ts"
+          ],
+          "expected_result": "pass",
+          "id": "implement-tasks-api-route",
+          "instruction": "Author src/app/api/tasks/route.ts as the persistence boundary for the single todo route. Implement GET returning {items: Task[]}, POST creating a task and returning {item: Task}, and PATCH/POST-style completion toggle returning {item: Task}; validation failures return {error, details?} with a 4xx status and unexpected failures return 5xx. Import the Task and response types from src/lib/types.ts and the helpers from src/lib/store.ts so no duplicate shapes exist. Ensure committed mutations are reflected on the next read so the UI can reload the persisted state.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "src/app/page.tsx",
+            "src/app/layout.tsx",
+            "src/app/globals.css",
+            "src/app/global.d.ts",
+            "tsconfig.json"
+          ],
+          "expected_result": "pass",
+          "id": "implement-route-ui",
+          "instruction": "Author the route-bound interactive UI and app shell, replacing any scaffold placeholder content. src/app/layout.tsx must import globals.css and render html/body with Japanese metadata. src/app/globals.css must contain the Tailwind @tailwind directives plus the small amount of custom CSS used. src/app/global.d.ts must declare the module typings needed by the app router setup. src/app/page.tsx must be a client component implementing add-task and toggle-complete against /api/tasks: check response.ok before accepting a mutation, render {error, details?} messages in the UI, and reload the committed list from the API after each mutation. Preserve and complete the data-anvil contract on route-bound UI: data-anvil-action=\"primary\" on the main add/submit control, data-anvil-action=\"input\" on the main text entry surface, data-anvil-state with a JSON snapshot stringified after each render that includes at least one input-reactive dimension (the current draft title value and the current filter selection) plus task counts, and data-anvil-action=\"restart\" on every restart affordance including the always-visible reset control reachable during active use, a keyboard shortcut restart handler, and any terminal or completed-list state control.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [
+            "smoke-check.js"
+          ],
+          "expected_result": "pass",
+          "id": "implement-contract-smoke-check",
+          "instruction": "Author smoke-check.js as a deterministic content assertion script that reads source files with Node fs and exits non-zero with a message on any violation. It must assert: package.json declares next, react and react-dom, scripts.build is exactly \"next build\", and scripts.dev and scripts.start each reference port 3011; postcss.config.js source text contains both tailwindcss and autoprefixer; tailwind.config.ts declares content globs; src/app/layout.tsx imports globals.css; src/app/page.tsx is a client component importing from src/lib and calling the /api/tasks API and checking response.ok; src/app/page.tsx contains data-anvil-action=\"primary\", data-anvil-action=\"input\", data-anvil-action=\"restart\" (more than one occurrence covering the active-use restart affordance), and data-anvil-state with JSON.stringify of a snapshot that includes an input-reactive dimension; and src/app/api/tasks/route.ts imports the shared types. Print a single PASS line when all assertions hold.",
+          "kind": "implement",
+          "verify": []
+        },
+        {
+          "expected_paths": [],
+          "expected_result": "pass",
+          "id": "verify-contract-content",
+          "instruction": "Run the listed deterministic verification commands without changing files.",
+          "kind": "verify",
+          "verify": [
+            "node smoke-check.js"
+          ]
+        },
+        {
+          "expected_paths": [],
+          "expected_result": "pass",
+          "id": "verify-next-build",
+          "instruction": "Run the deterministic Next.js production build only, with no file changes. Confirm the route-bound page and the API route type-check and compile; if dependencies were missing and the build cannot run, do not claim success.",
+          "kind": "verify",
+          "verify": [
+            "npm run build"
+          ]
+        }
+      ]
+    }
+  },
+  "reason": "Recovery verifier binding ProposalRepairable: formation dropped original required output owner package.json",
+  "recovery_budget_changed": false,
+  "remaining_planner_attempts": 1,
+  "retry_allowed": true,
+  "schema_version": "1",
+  "stage": "preclosure_formation",
+  "status": "retry",
+  "terminal_reason": null
+}

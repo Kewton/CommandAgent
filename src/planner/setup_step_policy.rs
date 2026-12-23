@@ -7,6 +7,7 @@ use crate::planner::step_plan::{PlanStep, StepKind, StepPlan};
 
 mod implementation_duties;
 use implementation_duties::{carries_profile_implementation, retain_implementation_checks};
+mod conversion_scope;
 mod preset_conversion;
 pub(crate) use preset_conversion::convert_preset_phase_setup_steps;
 #[cfg(test)]

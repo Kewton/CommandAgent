@@ -11,6 +11,8 @@ const CONTRACT_VERIFY_STEP_ID: &str = "recovery-contract-verify";
 pub(crate) mod admission;
 pub(crate) mod formation_scope;
 #[cfg(test)]
+mod issue1504_tests;
+#[cfg(test)]
 mod issue466_tests;
 #[cfg(test)]
 mod issue817_tests;

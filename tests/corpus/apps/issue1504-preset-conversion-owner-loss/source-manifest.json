@@ -1,0 +1,9 @@
+{
+  "source": "Issue #1504 recorded recovery_verifier_plan_admission events (planner_attempt 2 and 3) from a Next.js ToDo trial; model_proposal is the model's StepPlan, host_augmented_proposal the host's post-conversion plan",
+  "fixture_sha256": {
+    "recorded/admission-attempt-2.json": "f7365b45b2948637f1a7b202a54f9407a165adb8146760f9be136b783703f8c4",
+    "recorded/admission-attempt-3.json": "9eca087cd491c7bd2db46474c5c685d8428fea1540d3c025171ca744ab9874d2"
+  },
+  "replay": "src/planner/recovery_step_plan_binding/issue1504_tests.rs replays the recorded model_proposal values through the product Runner with a deterministic ChatClient",
+  "capture": "offline replay with no live model; no host path or secret is stored"
+}
