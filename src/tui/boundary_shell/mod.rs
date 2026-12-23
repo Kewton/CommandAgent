@@ -1008,6 +1008,7 @@ impl BoundaryShell {
                 } else {
                     Ok(())
                 };
+                let verification_ok = verification.is_ok();
                 let child_stop_reason =
                     directive::follow_up_scope::pending_child_failure_reason(Some(events_path));
                 let child = directive::follow_up_scope::HostChildOutcome {
@@ -1017,6 +1018,17 @@ impl BoundaryShell {
                     stop_reason: child_stop_reason.as_deref(),
                     verification,
                 };
+                crate::eval_events::append_event_failsafe(
+                    Some(events_path),
+                    json!({
+                        "event": "follow_up_child_outcome",
+                        "directive_hash": continuation.directive_hash,
+                        "directive_round": continuation.directive_round,
+                        "directive_target_run_id": continuation.target_run_id,
+                        "ok": child_ok,
+                        "verification_ok": verification_ok,
+                    }),
+                )?;
                 let limits = directive::follow_up_scope::SnapshotLimits::default();
                 let contract_absent = freeze.artifact().pinned.contract_absent
                     && freeze.artifact().pinned.contract.is_none();

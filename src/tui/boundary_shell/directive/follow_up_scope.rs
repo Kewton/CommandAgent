@@ -291,7 +291,7 @@ fn evaluate_host_verdict_inner(
     limits: SnapshotLimits,
     captured: Option<anyhow::Result<CapturedWorkspace>>,
     pinned_acceptance: Option<&BTreeMap<String, SnapshotEntry>>,
-    acceptance_snapshot_missing: bool,
+    force_unconfirmed_failure: bool,
 ) -> HostVerdict {
     let HostChildOutcome {
         ok: child_ok,
@@ -334,7 +334,7 @@ fn evaluate_host_verdict_inner(
             limits,
             &mut inspection_incomplete,
             acceptance_ok,
-            acceptance_snapshot_missing,
+            force_unconfirmed_failure,
             pinned_acceptance,
         );
         if !run.excluded_locations.is_empty() {
@@ -452,9 +452,26 @@ fn run_pinned_checks(
     limits: SnapshotLimits,
     inspection_incomplete: &mut bool,
     acceptance_ok: bool,
-    acceptance_snapshot_missing: bool,
+    force_unconfirmed_failure: bool,
     pinned_acceptance: Option<&BTreeMap<String, SnapshotEntry>>,
 ) -> PinnedCheckRun {
+    if force_unconfirmed_failure {
+        return PinnedCheckRun {
+            confirmed: false,
+            results: vec![
+                CheckResult {
+                    id: "child_last_acceptance".to_string(),
+                    result: "not run".to_string(),
+                },
+                CheckResult {
+                    id: "workspace_after_check".to_string(),
+                    result: "not run".to_string(),
+                },
+            ],
+            failure_reason: Some(ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()),
+            excluded_locations: Vec::new(),
+        };
+    }
     if let Some(error) = pinned.pin_error.as_deref() {
         return PinnedCheckRun {
             confirmed: false,
@@ -467,23 +484,6 @@ fn run_pinned_checks(
         };
     }
     if pinned.contract_absent && pinned.contract.is_none() {
-        if acceptance_snapshot_missing {
-            return PinnedCheckRun {
-                confirmed: false,
-                results: vec![
-                    CheckResult {
-                        id: "child_last_acceptance".to_string(),
-                        result: "not run".to_string(),
-                    },
-                    CheckResult {
-                        id: "workspace_after_check".to_string(),
-                        result: "not run".to_string(),
-                    },
-                ],
-                failure_reason: Some(ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()),
-                excluded_locations: Vec::new(),
-            };
-        }
         if let Some(pinned_entries) = pinned_acceptance
             && pre_entries != pinned_entries
         {
@@ -961,7 +961,13 @@ pub fn project_follow_up(events: &[Value]) -> Option<FollowUpProjection> {
         string(event, "event") == Some("human_directive_continuation_stopped")
             && matches_identity(event)
     });
+    let child_outcome_event = full_slice.iter().rev().find(|event| {
+        string(event, "event") == Some("follow_up_child_outcome") && matches_identity(event)
+    });
     let mut state = follow_up_state(child_stop, verdict_event, end_event);
+    if state == FollowUpVerdictState::Running && child_outcome_event.is_some() {
+        state = FollowUpVerdictState::Pending;
+    }
     if later_run_running {
         state = FollowUpVerdictState::Running;
     }
@@ -1132,7 +1138,14 @@ pub struct CheckAgainRecords {
     pub pinned: PinnedContractChecks,
     pub check_ids: Vec<String>,
     pub freeze_hash: String,
+    pub child_outcome: Option<RecordedChildOutcome>,
     pub acceptance_snapshot: Option<FollowUpAcceptanceSnapshot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedChildOutcome {
+    pub ok: bool,
+    pub verification_ok: bool,
 }
 
 pub fn load_check_again_records(
@@ -1146,8 +1159,7 @@ pub fn load_check_again_records(
     if !matches!(
         projection.state,
         FollowUpVerdictState::Pending | FollowUpVerdictState::Failed
-    ) || !projection.child_succeeded
-        || projection.directive_hash.is_empty()
+    ) || projection.directive_hash.is_empty()
     {
         return Err(CheckAgainError::NotCheckable);
     }
@@ -1182,18 +1194,29 @@ pub fn load_check_again_records(
     if pinned.pin_error.is_some() || (pinned.contract.is_none() && !pinned.contract_absent) {
         return Err(CheckAgainError::RecordsUnavailable);
     }
+    let child_outcome = events
+        .iter()
+        .rev()
+        .find(|event| {
+            string(event, "event") == Some("follow_up_child_outcome")
+                && string(event, "directive_hash") == Some(projection.directive_hash.as_str())
+                && event.get("directive_round").and_then(Value::as_u64)
+                    == Some(u64::from(projection.directive_round))
+                && string(event, "directive_target_run_id")
+                    == Some(projection.directive_target_run_id.as_str())
+        })
+        .map(|event| RecordedChildOutcome {
+            ok: event.get("ok").and_then(Value::as_bool) == Some(true),
+            verification_ok: event.get("verification_ok").and_then(Value::as_bool) == Some(true),
+        });
     let acceptance_snapshot = if pinned.contract_absent && pinned.contract.is_none() {
-        let snapshot = load_acceptance_snapshot(
+        load_acceptance_snapshot(
             state_root,
             &projection.directive_hash,
             projection.directive_round,
             &projection.directive_target_run_id,
         )
-        .map_err(|_| CheckAgainError::RecordsUnavailable)?;
-        if snapshot.is_none() && projection.state != FollowUpVerdictState::Pending {
-            return Err(CheckAgainError::RecordsUnavailable);
-        }
-        snapshot
+        .map_err(|_| CheckAgainError::RecordsUnavailable)?
     } else {
         None
     };
@@ -1204,6 +1227,7 @@ pub fn load_check_again_records(
         pinned,
         check_ids: freeze.artifact().check_ids.clone(),
         freeze_hash,
+        child_outcome,
         acceptance_snapshot,
     })
 }
@@ -1232,6 +1256,18 @@ pub fn run_check_again(
     let acceptance_snapshot_missing = records.pinned.contract_absent
         && records.pinned.contract.is_none()
         && records.acceptance_snapshot.is_none();
+    let child_evidence_ok = match &records.child_outcome {
+        Some(outcome) => {
+            outcome.ok && outcome.verification_ok && records.projection.child_succeeded
+        }
+        None => {
+            records.pinned.contract_absent
+                && records.pinned.contract.is_none()
+                && records.acceptance_snapshot.is_some()
+                && records.projection.child_succeeded
+        }
+    };
+    let force_unconfirmed_failure = !child_evidence_ok || acceptance_snapshot_missing;
     let verdict = evaluate_host_verdict_inner(
         workspace,
         &records.baseline,
@@ -1250,7 +1286,7 @@ pub fn run_check_again(
             .acceptance_snapshot
             .as_ref()
             .map(|snapshot| &snapshot.entries),
-        acceptance_snapshot_missing,
+        force_unconfirmed_failure,
     );
     emit_host_verdict(
         events_path,
@@ -1274,6 +1310,18 @@ pub fn run_check_again(
         &records.check_ids,
         verdict.passed,
     )?;
+    let sessions_root = records.state_root.join("boundary-sessions");
+    if sessions_root.is_dir() {
+        crate::tui::boundary_shell::directive_session::record_check_again_result(
+            &sessions_root,
+            &records.projection.directive_target_run_id,
+            records.projection.directive_round,
+            if verdict.passed { "passed" } else { "failed" },
+            &verdict.stop_reason,
+            events_path,
+            Some(workspace),
+        )?;
+    }
     crate::eval_events::append_event_failsafe(
         Some(events_path),
         json!({
@@ -2336,6 +2384,17 @@ mod tests {
                 "profile": child_profile,
             }),
         );
+        crate::eval_events::emit(
+            Some(events),
+            json!({
+                "event": "follow_up_child_outcome",
+                "directive_hash": hash,
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": true,
+                "verification_ok": child_profile == "data",
+            }),
+        );
         if !pending {
             crate::eval_events::emit(
                 Some(events),
@@ -2392,12 +2451,23 @@ mod tests {
                 child_profile,
                 true,
             );
-            let result = load_check_again_records(state.path(), workspace.path(), &events);
+            let records =
+                load_check_again_records(state.path(), workspace.path(), &events).unwrap();
+            assert!(records.acceptance_snapshot.is_none());
+            let verdict = run_check_again(
+                workspace.path(),
+                &events,
+                &records,
+                SnapshotLimits::default(),
+            )
+            .unwrap();
             assert!(
-                matches!(result, Err(CheckAgainError::RecordsUnavailable)),
+                !verdict.passed,
                 "{child_profile}: {:?}",
-                result.map(|_| ())
+                verdict.stop_reason
             );
+            assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+            assert!(verdict.confirmation_source.is_none());
         }
     }
 
@@ -2443,10 +2513,9 @@ mod tests {
             .as_deref(),
             Some(freeze_hash.as_str())
         );
-        assert!(matches!(
-            load_check_again_records(state.path(), workspace.path(), &events),
-            Err(CheckAgainError::RecordsUnavailable)
-        ));
+        let follow = load_check_again_records(state.path(), workspace.path(), &events).unwrap();
+        assert_eq!(follow.projection.state, FollowUpVerdictState::Failed);
+        assert!(follow.acceptance_snapshot.is_none());
     }
 
     #[test]

@@ -451,15 +451,15 @@ pub async fn confirm(
         ));
     }
     if expected_gate == "gate_3" {
-        if malformed_body {
-            return Err(unprocessable(
-                "confirmation request body must be a valid JSON object",
-            ));
-        }
         if directive_loaded.artifact().proposal_version != Some(2)
             || directive_loaded.artifact().follow_up_scope.is_none()
         {
             return Err(previous_version_proposal());
+        }
+        if malformed_body {
+            return Err(unprocessable(
+                "confirmation request body must be a valid JSON object",
+            ));
         }
         let events = parse_events(&read_events(&events_path).await?)?;
         let Some(marker) = latest_proposal_marker(&events) else {

@@ -115,7 +115,8 @@ pub async fn list(
                 continue;
             }
             let events_path = path.join("events.jsonl");
-            let running_under_lease = running_session == Some(id.as_str());
+            let running_under_lease = running_session == Some(id.as_str())
+                && state.trial_processes.generation_for(&id).is_some();
             let projection =
                 session_projection(&events_path, &workspace, running_under_lease).await;
             let started_epoch_seconds = started_epoch_seconds(&id, &path, &events_path).await;

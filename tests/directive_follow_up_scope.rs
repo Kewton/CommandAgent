@@ -8,8 +8,10 @@ use commandagent::tui::boundary_shell::ambiguity::{
 };
 use commandagent::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
 use commandagent::tui::boundary_shell::directive::follow_up_scope::{
-    FollowUpPermission, FollowUpScope, HostChildOutcome, PinnedContractChecks, SnapshotLimits,
-    capture_baseline, emit_host_verdict, evaluate_host_verdict, load_baseline, verify_workspace,
+    ACCEPTANCE_SNAPSHOT_MISMATCH_REASON, CheckAgainError, FollowUpPermission, FollowUpScope,
+    HostChildOutcome, PinnedContractChecks, SnapshotLimits, capture_baseline, emit_host_verdict,
+    evaluate_host_verdict, load_baseline, load_check_again_records, run_check_again,
+    verify_workspace,
 };
 use commandagent::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace;
 use commandagent::tui::boundary_shell::family_catalog::TaskFamilyId;
@@ -1227,4 +1229,526 @@ fn incomplete_follow_up_comparison_continues_after_the_cause_is_fixed() {
     let carried = load_baseline(root, directive2.hash()).unwrap();
     assert_eq!(carried.entries, baseline.entries);
     assert_eq!(carried.scope, baseline.scope);
+}
+
+#[test]
+fn failed_child_check_again_never_succeeds_and_next_request_prepares() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::write(root.join("README.md"), "OK\n").unwrap();
+    write_contract(
+        root,
+        &["README.md"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
+    let directive = shell
+        .begin_directive("first follow-up", "run-001", 1)
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    let freeze_hash = continuation
+        .regression_freeze
+        .as_ref()
+        .unwrap()
+        .hash()
+        .to_string();
+    let baseline = load_baseline(root, directive.hash()).unwrap();
+    let closure_events = events.clone();
+    let result = shell.dispatch_directive(&continuation, || -> anyhow::Result<String> {
+        std::fs::write(root.join("README.md"), "updated\n").unwrap();
+        emit_full_follow_up_stop(&closure_events);
+        Err(anyhow::Error::msg("child exited 1"))
+    });
+    assert!(result.is_err(), "{result:?}");
+
+    let records = load_check_again_records(root, root, &events).unwrap();
+    let verdict = run_check_again(root, &events, &records, SnapshotLimits::default()).unwrap();
+    assert!(!verdict.passed);
+    assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+    assert!(verdict.confirmation_source.is_none());
+
+    let mut restored =
+        BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()))
+            .with_workspace_root(root.to_path_buf());
+    let restored_identity = restored.restore_latest_terminal().unwrap().unwrap();
+    assert!(matches!(restored.state(), BoundaryState::FailureReady(_)));
+    let round = restored.next_directive_round("run-001").unwrap();
+    let directive2 = restored
+        .begin_directive("second follow-up", "run-001", round)
+        .unwrap()
+        .clone();
+    assert_eq!(directive2.artifact().issued_gate, "gate_3");
+    restored.confirm_directive(directive2.hash()).unwrap();
+    let continuation2 = restored
+        .prepare_confirmed_continuation(root, &events, &restored_identity, &directive2)
+        .unwrap();
+    assert_eq!(
+        continuation2.regression_freeze.as_ref().unwrap().hash(),
+        freeze_hash
+    );
+    let carried = load_baseline(root, directive2.hash()).unwrap();
+    assert_eq!(carried.entries, baseline.entries);
+    assert_eq!(carried.scope, baseline.scope);
+}
+
+#[test]
+fn failed_child_stop_points_check_again_and_next_request_recover() {
+    for stop_point in ["before_verdict", "after_verdict_before_metadata"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let events = root.join("events.jsonl");
+        let (mut shell, identity) = gate_three_shell(root, &events);
+        std::fs::write(root.join("README.md"), "OK\n").unwrap();
+        write_contract(
+            root,
+            &["README.md"],
+            "python3 verify_check.py",
+            Some("print('ok')\n"),
+        );
+        let directive = shell
+            .begin_directive("first follow-up", "run-001", 1)
+            .unwrap()
+            .clone();
+        shell.confirm_directive(directive.hash()).unwrap();
+        let continuation = shell
+            .prepare_confirmed_continuation(root, &events, &identity, &directive)
+            .unwrap();
+        let freeze_hash = continuation
+            .regression_freeze
+            .as_ref()
+            .unwrap()
+            .hash()
+            .to_string();
+        let baseline = load_baseline(root, directive.hash()).unwrap();
+        let closure_events = events.clone();
+        let result = shell.dispatch_directive(&continuation, || -> anyhow::Result<String> {
+            commandagent::eval_events::emit(
+                Some(&closure_events),
+                json!({
+                    "event": "tui_command_stop",
+                    "ok": false,
+                    "status": "failed",
+                    "stop_reason": "child failed",
+                    "effective_profile": "ingest",
+                }),
+            );
+            Err(anyhow::Error::msg("child exited 1"))
+        });
+        assert!(result.is_err(), "{stop_point}: {result:?}");
+
+        let metadata = root.join("boundary-directive-runs").join(format!(
+            "{}.json",
+            directive.hash().trim_start_matches("sha256:")
+        ));
+        assert!(metadata.is_file(), "{stop_point}");
+        std::fs::remove_file(&metadata).unwrap();
+        if stop_point == "before_verdict" {
+            let recorded = event_lines(&events);
+            let outcome = recorded
+                .iter()
+                .position(|event| {
+                    event.get("event").and_then(Value::as_str) == Some("follow_up_child_outcome")
+                })
+                .unwrap();
+            std::fs::write(
+                &events,
+                recorded[..=outcome]
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n",
+            )
+            .unwrap();
+        }
+
+        let records = load_check_again_records(root, root, &events).unwrap();
+        let verdict = run_check_again(root, &events, &records, SnapshotLimits::default()).unwrap();
+        assert!(!verdict.passed, "{stop_point}");
+        assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+        assert!(verdict.confirmation_source.is_none());
+
+        let mut restored =
+            BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()))
+                .with_workspace_root(root.to_path_buf());
+        let restored_identity = restored.restore_latest_terminal().unwrap().unwrap();
+        assert!(
+            matches!(restored.state(), BoundaryState::FailureReady(_)),
+            "{stop_point}"
+        );
+        let round = restored.next_directive_round("run-001").unwrap();
+        let directive2 = restored
+            .begin_directive("second follow-up", "run-001", round)
+            .unwrap()
+            .clone();
+        assert_eq!(directive2.artifact().issued_gate, "gate_3", "{stop_point}");
+        restored.confirm_directive(directive2.hash()).unwrap();
+        let continuation2 = restored
+            .prepare_confirmed_continuation(root, &events, &restored_identity, &directive2)
+            .unwrap();
+        assert_eq!(
+            continuation2.regression_freeze.as_ref().unwrap().hash(),
+            freeze_hash,
+            "{stop_point}"
+        );
+        let carried = load_baseline(root, directive2.hash()).unwrap();
+        assert_eq!(carried.entries, baseline.entries, "{stop_point}");
+        assert_eq!(carried.scope, baseline.scope, "{stop_point}");
+    }
+}
+
+fn data_proposal() -> RouteProposal {
+    RouteProposal {
+        selected: Some(RouteCandidate {
+            profile: ProfileId::Data,
+            intent: IntentId::Create,
+            family: TaskFamilyId::Aggregation,
+            bases: vec![RouteBasis {
+                rule: "fixture",
+                observation: "aggregation".to_string(),
+            }],
+            contract_ref: "docs/data-profile-contract.md",
+        }),
+        alternatives: Vec::new(),
+        classifier: ClassifierProvenance {
+            used: false,
+            provider: "ollama".to_string(),
+            model: "planner".to_string(),
+            prompt_version: "fixture",
+            candidate_keys: Vec::new(),
+            raw_response_hash: None,
+            parse_reason: "deterministic_unique".to_string(),
+        },
+        status: ProposalStatus::AwaitingConfirmation,
+        confirmation_required: true,
+    }
+}
+
+fn gate_three_data_shell(
+    root: &Path,
+    events: &Path,
+) -> (
+    BoundaryShell,
+    commandagent::tui::boundary_shell::confirmation::ConfirmationIdentity,
+) {
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    std::fs::write(
+        events,
+        json!({
+            "event": "tui_command_stop",
+            "ok": true,
+            "status": "completed",
+            "assurance_level": "full",
+            "final_acceptance_status": "full_success",
+            "effective_profile": "data",
+            "profile": "data",
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let mut shell = BoundaryShell::new(
+        root.join("boundary-confirmations"),
+        Some(events.to_path_buf()),
+    )
+    .with_workspace_root(root.to_path_buf());
+    let identity = shell
+        .begin_gate_one(
+            data_proposal(),
+            "analyze sales CSV",
+            root,
+            pins(),
+            PackSelection::None,
+        )
+        .unwrap()
+        .clone();
+    let card_hash = identity.card_hash().unwrap();
+    shell.confirm(&card_hash).unwrap();
+    shell.dispatch(|_| Ok("full".to_string())).unwrap();
+    shell
+        .present_terminal("# full sheet".to_string(), true, None)
+        .unwrap();
+    (shell, identity)
+}
+
+#[test]
+fn child_exit_failure_through_dispatch_does_not_save_acceptance_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_data_shell(root, &events);
+    let directive = shell
+        .begin_directive("update the report", "run-001", 1)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        directive
+            .artifact()
+            .follow_up_scope
+            .as_ref()
+            .unwrap()
+            .permission,
+        FollowUpPermission::AnyFile
+    );
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+    assert!(
+        continuation
+            .regression_freeze
+            .as_ref()
+            .unwrap()
+            .artifact()
+            .pinned
+            .contract_absent
+    );
+    let closure_events = events.clone();
+    let result = shell.dispatch_directive(&continuation, || -> anyhow::Result<String> {
+        std::fs::write(root.join("README.md"), "updated\n").unwrap();
+        commandagent::eval_events::emit(
+            Some(&closure_events),
+            json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "data",
+                "profile": "data",
+            }),
+        );
+        Err(anyhow::Error::msg("child exited 1"))
+    });
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        commandagent::tui::boundary_shell::directive::follow_up_scope::load_acceptance_snapshot(
+            root,
+            directive.hash(),
+            1,
+            "run-001",
+        )
+        .unwrap()
+        .is_none()
+    );
+    let records = load_check_again_records(root, root, &events).unwrap();
+    assert!(records.acceptance_snapshot.is_none());
+    let verdict = run_check_again(root, &events, &records, SnapshotLimits::default()).unwrap();
+    assert!(!verdict.passed);
+    assert_eq!(verdict.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+}
+
+#[test]
+fn stop_point_child_result_contract_matrix_recovers_without_false_success() {
+    let stop_points = [
+        "normal",
+        "after_child_end_before_verdict",
+        "after_snapshot_before_verdict",
+        "after_verdict_before_run_record",
+        "after_run_record_before_end_event",
+    ];
+    let child_results = [
+        "success_full",
+        "success_not_full",
+        "exit_nonzero_after_full_stop",
+        "no_end_record",
+    ];
+    let contracts = ["contract_present", "contract_absent"];
+    for stop_point in stop_points {
+        for child_result in child_results {
+            for contract in contracts {
+                let row = format!("{stop_point}/{child_result}/{contract}");
+                let temp = tempfile::tempdir().unwrap();
+                let root = temp.path();
+                let events = root.join("events.jsonl");
+                let (mut shell, identity) = if contract == "contract_present" {
+                    gate_three_shell(root, &events)
+                } else {
+                    gate_three_data_shell(root, &events)
+                };
+                std::fs::write(root.join("README.md"), "OK\n").unwrap();
+                let profile = if contract == "contract_present" {
+                    "ingest"
+                } else {
+                    "data"
+                };
+                let directive = shell
+                    .begin_directive("update the file", "run-001", 1)
+                    .unwrap()
+                    .clone();
+                shell.confirm_directive(directive.hash()).unwrap();
+                let continuation = shell
+                    .prepare_confirmed_continuation(root, &events, &identity, &directive)
+                    .unwrap();
+                let closure_events = events.clone();
+                let dispatch_result =
+                    shell.dispatch_directive(&continuation, || -> anyhow::Result<String> {
+                        std::fs::write(root.join("README.md"), "updated\n").unwrap();
+                        let full_stop = |events: &Path| {
+                            commandagent::eval_events::emit(
+                                Some(events),
+                                json!({
+                                    "event": "tui_command_stop",
+                                    "ok": true,
+                                    "status": "completed",
+                                    "assurance_level": "full",
+                                    "final_acceptance_status": "full_success",
+                                    "effective_profile": profile,
+                                    "profile": profile,
+                                }),
+                            );
+                        };
+                        match child_result {
+                            "success_full" => {
+                                full_stop(&closure_events);
+                                Ok("completed".to_string())
+                            }
+                            "success_not_full" => {
+                                commandagent::eval_events::emit(
+                                    Some(&closure_events),
+                                    json!({
+                                        "event": "tui_command_stop",
+                                        "ok": true,
+                                        "status": "completed",
+                                        "assurance_level": "static",
+                                        "final_acceptance_status": "static",
+                                        "effective_profile": profile,
+                                        "profile": profile,
+                                    }),
+                                );
+                                Ok("static".to_string())
+                            }
+                            "exit_nonzero_after_full_stop" => {
+                                full_stop(&closure_events);
+                                Err(anyhow::Error::msg("child exited 1"))
+                            }
+                            _ => Ok("no end record".to_string()),
+                        }
+                    });
+                if child_result == "success_full" {
+                    assert!(dispatch_result.is_ok(), "{row}: {dispatch_result:?}");
+                } else {
+                    assert!(dispatch_result.is_err(), "{row}: {dispatch_result:?}");
+                }
+
+                let recorded = event_lines(&events);
+                let outcome_index = recorded
+                    .iter()
+                    .rposition(|event| {
+                        event.get("event").and_then(Value::as_str)
+                            == Some("follow_up_child_outcome")
+                    })
+                    .unwrap_or_else(|| panic!("{row}: missing child outcome"));
+                let verdict_index = recorded
+                    .iter()
+                    .rposition(|event| {
+                        event.get("event").and_then(Value::as_str) == Some("follow_up_host_verdict")
+                    })
+                    .unwrap_or_else(|| panic!("{row}: missing host verdict"));
+                let kept = match stop_point {
+                    "normal" => recorded.len(),
+                    "after_child_end_before_verdict" | "after_snapshot_before_verdict" => {
+                        outcome_index + 1
+                    }
+                    _ => verdict_index + 1,
+                };
+                if stop_point != "normal" {
+                    std::fs::write(
+                        &events,
+                        recorded[..kept]
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            + "\n",
+                    )
+                    .unwrap();
+                }
+                let metadata = root.join("boundary-directive-runs").join(format!(
+                    "{}.json",
+                    directive.hash().trim_start_matches("sha256:")
+                ));
+                if matches!(
+                    stop_point,
+                    "after_child_end_before_verdict"
+                        | "after_snapshot_before_verdict"
+                        | "after_verdict_before_run_record"
+                ) && metadata.is_file()
+                {
+                    std::fs::remove_file(&metadata).unwrap();
+                }
+                let snapshot_path = root.join("boundary-follow-up-acceptance").join(format!(
+                    "{}.json",
+                    directive.hash().trim_start_matches("sha256:")
+                ));
+                if stop_point == "after_child_end_before_verdict" && snapshot_path.is_file() {
+                    std::fs::remove_file(&snapshot_path).unwrap();
+                }
+                if stop_point == "after_snapshot_before_verdict" {
+                    assert_eq!(
+                        snapshot_path.is_file(),
+                        child_result == "success_full" && contract == "contract_absent",
+                        "{row}: snapshot boundary"
+                    );
+                }
+
+                match load_check_again_records(root, root, &events) {
+                    Ok(records) => {
+                        let verdict =
+                            run_check_again(root, &events, &records, SnapshotLimits::default())
+                                .unwrap();
+                        if child_result != "success_full" {
+                            assert!(
+                                !verdict.passed,
+                                "{row}: false success {}",
+                                verdict.stop_reason
+                            );
+                        }
+                        if verdict.passed {
+                            assert_eq!(child_result, "success_full", "{row}: false success");
+                            if contract == "contract_absent" {
+                                assert!(
+                                    records.acceptance_snapshot.is_some()
+                                        || verdict.confirmation_source.is_some(),
+                                    "{row}: contract-free success without pinned acceptance"
+                                );
+                            }
+                        }
+                    }
+                    Err(CheckAgainError::NotCheckable) => {
+                        assert!(
+                            stop_point == "normal" && child_result == "success_full",
+                            "{row}: unexpectedly not checkable"
+                        );
+                    }
+                    Err(error) => panic!("{row}: check-again records unavailable: {error:?}"),
+                }
+
+                let mut restored =
+                    BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()))
+                        .with_workspace_root(root.to_path_buf());
+                let restored_identity = restored
+                    .restore_latest_terminal()
+                    .unwrap_or_else(|error| panic!("{row}: restore failed: {error:#}"))
+                    .unwrap_or_else(|| panic!("{row}: restore returned no terminal"));
+                let round = restored.next_directive_round("run-001").unwrap();
+                let next = restored
+                    .begin_directive("next request", "run-001", round)
+                    .unwrap_or_else(|error| panic!("{row}: begin failed: {error:#}"))
+                    .clone();
+                restored
+                    .confirm_directive(next.hash())
+                    .unwrap_or_else(|error| panic!("{row}: confirm failed: {error:#}"));
+                restored
+                    .prepare_confirmed_continuation(root, &events, &restored_identity, &next)
+                    .unwrap_or_else(|error| panic!("{row}: prepare failed: {error:#}"));
+            }
+        }
+    }
 }
