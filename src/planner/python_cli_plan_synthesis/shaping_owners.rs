@@ -15,6 +15,7 @@ use std::path::Path;
 
 use serde_json::json;
 
+use crate::planner::lint::PlanLintReport;
 use crate::planner::profile::canonical_profile_name;
 use crate::planner::profile_descriptor::PYTHON_CLI_PROFILE_ID;
 use crate::planner::sanitizer::STEP_PLAN_INSTRUCTION_LINT_LIMIT_CHARS;
@@ -22,6 +23,22 @@ use crate::planner::step_plan::{ExpectedResult, PlanStep, StepKind, StepPlan};
 
 const VERIFICATION_ONLY_INSTRUCTION: &str =
     "Run the listed deterministic verification commands without changing files.";
+
+pub(crate) const SHAPING_OWNER_LOSS_CATEGORY: &str = "shaping_owner_loss";
+
+pub(crate) fn push_shaping_owner_loss(
+    report: &mut PlanLintReport,
+    step_id: &str,
+    path: &str,
+    reason: &str,
+) {
+    report.push(
+        SHAPING_OWNER_LOSS_CATEGORY,
+        format!(
+            "step {step_id} lost required output {path} while shaping the python-cli implementation plan: {reason}"
+        ),
+    );
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShapingOwnerLoss {

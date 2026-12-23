@@ -10,7 +10,9 @@ use crate::planner::step_plan::StepKind;
 use crate::planner::step_plan::{PlanStep, StepPlan};
 
 mod shaping_owners;
-pub(crate) use shaping_owners::shape_implementation_plan;
+pub(crate) use shaping_owners::{
+    SHAPING_OWNER_LOSS_CATEGORY, push_shaping_owner_loss, shape_implementation_plan,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhaseRole {

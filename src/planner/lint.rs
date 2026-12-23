@@ -111,18 +111,7 @@ impl PlanLintReport {
     pub fn has_category(&self, category: &str) -> bool {
         self.errors.iter().any(|err| err.category == category)
     }
-
-    pub(crate) fn push_shaping_owner_loss(&mut self, step_id: &str, path: &str, reason: &str) {
-        self.push(
-            SHAPING_OWNER_LOSS_CATEGORY,
-            format!(
-                "step {step_id} lost required output {path} while shaping the python-cli implementation plan: {reason}"
-            ),
-        );
-    }
 }
-
-pub(crate) const SHAPING_OWNER_LOSS_CATEGORY: &str = "shaping_owner_loss";
 
 impl PlanQualityReport {
     pub fn pass() -> Self {

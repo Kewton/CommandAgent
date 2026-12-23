@@ -23,7 +23,9 @@ use super::{
     scan_relative_imports, signals, step_plan_quality_report, step_plan_quality_warnings,
     ultra_plan_phase_signal_text, workspace_relative_handoff_path,
 };
-use crate::planner::python_cli_plan_synthesis::append_profile_contract;
+use crate::planner::python_cli_plan_synthesis::{
+    SHAPING_OWNER_LOSS_CATEGORY, append_profile_contract, push_shaping_owner_loss,
+};
 
 pub(super) const STEP_TURN_MAX_ITERATIONS: usize = 8;
 pub(super) const STEP_REPAIR_MAX_ITERATIONS: usize = 6;
@@ -540,7 +542,12 @@ pub(crate) fn generate_step_plan_with_ui_for_phase(
                     config.resolved_run_intent() == IntentId::Create,
                 );
                 for loss in &python_cli_shaping.losses {
-                    lint_report.push_shaping_owner_loss(&loss.step_id, &loss.path, &loss.reason);
+                    push_shaping_owner_loss(
+                        &mut lint_report,
+                        &loss.step_id,
+                        &loss.path,
+                        &loss.reason,
+                    );
                 }
                 if lint_report.is_pass() {
                     let quality_context = plan_quality_context(config, goal);
@@ -2415,7 +2422,7 @@ pub(super) fn lint_retry_hard_constraints(
     if categories.contains("path_ownership") {
         out.push("- Do not duplicate expected_paths across steps; move shared validation into verify commands instead.");
     }
-    if categories.contains(crate::planner::lint::SHAPING_OWNER_LOSS_CATEGORY) {
+    if categories.contains(SHAPING_OWNER_LOSS_CATEGORY) {
         out.push("- Keep every required output, change and needed check from a removed non-implement step on an implement step; do not drop them when returning implement steps only.");
     }
     if categories.contains("dependency_order") {
