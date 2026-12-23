@@ -3566,6 +3566,7 @@ fn confirmed_session_delegates_with_cli_event_bytes_unchanged() {
             "next_action",
             "recovery_auto_run",
             "recovery_manual_run",
+            "recovery_plan",
             "section5",
             "started_epoch_seconds",
             "status",
@@ -4620,7 +4621,7 @@ case " $* " in
   *)
     mkdir -p .commandagent/plans
     printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "recover"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
-    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","stop_reason":"initial failure cause","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
     ;;
 esac
 "#;
@@ -4687,6 +4688,45 @@ esac
     assert_eq!(stop_completed["forced"], true);
     wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
 
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let status_json = status.json();
+    let explanation = &status_json["failure_explanation"];
+    assert!(explanation.is_object(), "{status_json}");
+    assert_eq!(explanation["category"], "interrupted");
+    let primary_summary = explanation["primary"]["summary"]["value"].as_str().unwrap();
+    assert!(
+        !primary_summary.contains("initial failure cause"),
+        "previous failure cause was shown: {primary_summary}"
+    );
+    assert!(
+        primary_summary.contains("GUI stop grace period expired"),
+        "{primary_summary}"
+    );
+    assert_eq!(
+        explanation["technical"]["machine_codes"]["items"][0]["value"],
+        "gui_trial_stop_completed"
+    );
+    assert!(explanation["recovery"]["recovery_plan_path"].is_null());
+    assert_eq!(status_json["recovery_plan"]["runnable"], true);
+    assert_eq!(status_json["recovery_plan"]["from_previous_run"], true);
+    assert_eq!(
+        status_json["recovery_plan"]["path"]["value"],
+        ".commandagent/plans/recovery.yaml"
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["ja"]
+            .as_str()
+            .unwrap()
+            .contains("前回の実行")
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["en"]
+            .as_str()
+            .unwrap()
+            .contains("previous execution")
+    );
+
     let recovery_proposal =
         server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
     assert_eq!(recovery_proposal.status, 200, "{}", recovery_proposal.body);
@@ -4696,6 +4736,74 @@ esac
         Some(&serde_json::json!({ "directive": "Retry with a narrower change" })),
     );
     assert_eq!(follow_up.status, 200, "{}", follow_up.body);
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_failure_without_a_new_plan_keeps_the_previous_runnable_plan_but_shows_the_current_cause()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("recovery-no-new-plan-commandagent");
+    let script = r#"#!/bin/sh
+if [ "${1-}" = "--version" ]; then printf 'commandagent 0.1.0 test\n'; exit 0; fi
+case " $* " in
+  *" --run-ultra-plan "*)
+    printf '%s\n' '{"event":"run_start"}' '{"event":"tui_command_stop","ok":false,"status":"failed","effective_profile":"python-cli","assurance_level":"none","stop_reason":"recovery attempt failed"}' >> "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+  *)
+    mkdir -p .commandagent/plans
+    printf '%s\n' 'goal: "recover"' 'profile: "python-cli"' 'style: "recovery"' 'intent: "recover"' 'phases:' '  - id: "repair"' '    prompt: "repair"' '  - id: "verify"' '    prompt: "verify"' > .commandagent/plans/recovery.yaml
+    printf '%s\n' '{"event":"recovery_prompt_saved","effective_profile":"python-cli","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml","recovery_yaml_exists":true,"recovery_yaml_parse_ok":true,"recovery_command_targets_valid":true}' '{"event":"tui_command_stop","ok":false,"status":"failed","stop_reason":"initial failure cause","effective_profile":"python-cli","assurance_level":"none","recovery_ultra_plan_path":".commandagent/plans/recovery.yaml"}' > "$COMMANDAGENT_EVAL_EVENTS"
+    ;;
+esac
+"#;
+    exec_fixture::stage(&cli, Some(script), "755");
+    let mut server = Server::start(&workspace, &cli);
+    let created = launch_fixture_session(&server);
+    let id = created["id"].as_str().unwrap().to_string();
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let proposal = server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let hash = proposal.json()["confirmation_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/recovery-runs/{hash}"),
+        Some(&serde_json::json!({ "acknowledged": true })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    wait_for_idle_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+
+    let status = server.request("GET", &format!("/api/sessions/{id}"), None);
+    assert_eq!(status.status, 200, "{}", status.body);
+    let status_json = status.json();
+    let explanation = &status_json["failure_explanation"];
+    assert!(explanation.is_object(), "{status_json}");
+    let primary_summary = explanation["primary"]["summary"]["value"].as_str().unwrap();
+    assert_eq!(primary_summary, "recovery attempt failed");
+    assert!(!primary_summary.contains("initial failure cause"));
+    assert!(explanation["recovery"]["recovery_plan_path"].is_null());
+    assert_eq!(status_json["recovery_plan"]["runnable"], true);
+    assert_eq!(status_json["recovery_plan"]["from_previous_run"], true);
+    assert_eq!(
+        status_json["recovery_plan"]["path"]["value"],
+        ".commandagent/plans/recovery.yaml"
+    );
+    assert!(
+        status_json["recovery_plan"]["previous_run_notice"]["ja"]
+            .as_str()
+            .unwrap()
+            .contains("前回の実行")
+    );
+    let recovery_proposal =
+        server.request("POST", &format!("/api/sessions/{id}/recovery-runs"), None);
+    assert_eq!(recovery_proposal.status, 200, "{}", recovery_proposal.body);
     server.stop();
 }
 
@@ -4828,7 +4936,8 @@ fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() 
     drop(file);
     let treatment_status = server.request("GET", &format!("/api/sessions/{treatment_id}"), None);
     assert_eq!(treatment_status.status, 200, "{}", treatment_status.body);
-    let resolution = &treatment_status.json()["failure_explanation"]["recovery"]["resolution"];
+    let treatment_json = treatment_status.json();
+    let resolution = &treatment_json["failure_explanation"]["recovery"]["resolution"];
     assert_eq!(resolution["treatment_promotion_status"], "rejected");
     assert_eq!(
         resolution["treatment_rejection_reason"]["value"],
@@ -4836,6 +4945,7 @@ fn recovery_run_rejects_stale_drift_pending_directive_and_treatment_rejection() 
     );
     assert_eq!(resolution["control_retained"], true);
     assert_eq!(resolution["effective_artifact_source"], "control");
+    assert_eq!(treatment_json["recovery_plan"]["runnable"], false);
     let treatment_rejected = server.request(
         "POST",
         &format!("/api/sessions/{treatment_id}/recovery-runs"),

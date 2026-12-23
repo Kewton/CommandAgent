@@ -410,6 +410,15 @@ export type PolledSession = {
   recovery_manual_run?: {
     count: number;
   };
+  recovery_plan?: {
+    runnable: boolean;
+    path: BoundedText | null;
+    from_previous_run: boolean;
+    previous_run_notice: {
+      ja: string;
+      en: string;
+    } | null;
+  };
 };
 
 export type DirectiveProposal = {

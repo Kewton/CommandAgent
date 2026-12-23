@@ -226,7 +226,9 @@ really did not run. Changed files come from Git when it is readable, otherwise
 from recorded `changed_paths` events; when neither exists the summary says
 **未記録**, while a successful Git check with no files keeps `0`. When an event
 marks `changed_paths_truncated`, the count is shown as a lower bound such as
-**16 件以上**. Collected paths still pass the existing redaction.
+**16 件以上**, and the changed-files list ends with **他にも変更ファイルがあります。**
+(English: **There are more changed files.**). Collected paths still pass the
+existing redaction.
 
 The result detail lists every task represented by a typed lifecycle interval.
 `completed`, `short-circuited`, `FAILED`, and `interrupted` each have a symbol
@@ -307,6 +309,13 @@ the previous terminal's phases or failed Gate 4 result, and the status response
 ETag includes the process generation. The manual Recovery run count is read from
 the existing Recovery Run confirmation records and shown apart from the
 automatic Recovery count.
+
+The failure explanation, phase, state, and timing stay on that display segment.
+Runnable Recovery Plan information comes from the interval used by the Recovery
+permission checks. When the runnable plan comes from an earlier execution, the
+status keeps the current failure cause and shows both
+**この Recovery Plan は前回の実行で記録されたものです。** and
+**This Recovery Plan was recorded by a previous execution, not the current execution interval.**
 
 Inspect `summary.md`, the event tail, and acceptance-related text artifacts.
 You may **追加の依頼を確認用に準備**; the directive is credential-scrubbed,

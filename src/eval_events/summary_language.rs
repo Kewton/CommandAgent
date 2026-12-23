@@ -157,6 +157,13 @@ impl SummaryLanguage {
         }
     }
 
+    pub(crate) fn changed_files_more(self) -> &'static str {
+        match self {
+            Self::English => "There are more changed files.",
+            Self::Japanese => "他にも変更ファイルがあります。",
+        }
+    }
+
     pub(crate) fn unavailable(self) -> &'static str {
         match self {
             Self::English => "unavailable",

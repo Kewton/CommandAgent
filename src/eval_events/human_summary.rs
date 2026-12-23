@@ -175,6 +175,9 @@ fn render_document(
     ];
     if report.changed_files_recorded {
         push_list(&mut lines, &report.changed_files, language.none());
+        if report.changed_files_truncated {
+            lines.push(format!("- {}", language.changed_files_more()));
+        }
     } else {
         lines.push(format!("- {}", language.not_recorded()));
     }
@@ -625,6 +628,15 @@ mod tests {
         let japanese = render_document("", SummaryLanguage::Japanese, &report);
         assert!(japanese.contains("- 変更ファイル: 16 件以上"), "{japanese}");
         assert!(!japanese.contains("- 変更ファイル: 16\n"), "{japanese}");
+        assert!(
+            japanese.contains("- 他にも変更ファイルがあります。"),
+            "{japanese}"
+        );
+        assert!(
+            japanese.find("src/file-1.rs").unwrap()
+                < japanese.find("- 他にも変更ファイルがあります。").unwrap(),
+            "{japanese}"
+        );
 
         let english = render_document("", SummaryLanguage::English, &report);
         assert!(
@@ -632,5 +644,14 @@ mod tests {
             "{english}"
         );
         assert!(!english.contains("- Changed files: 16\n"), "{english}");
+        assert!(
+            english.contains("- There are more changed files."),
+            "{english}"
+        );
+        assert!(
+            english.find("src/file-1.rs").unwrap()
+                < english.find("- There are more changed files.").unwrap(),
+            "{english}"
+        );
     }
 }

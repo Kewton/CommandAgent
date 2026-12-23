@@ -1202,6 +1202,76 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
       ],
     },
   };
+  const previousPlanNotice = {
+    ja: "この Recovery Plan は前回の実行で記録されたものです。",
+    en: "This Recovery Plan was recorded by a previous execution, not the current execution interval.",
+  };
+  const previousRunRecoveryPlan = (runnable) => ({
+    runnable,
+    path: bounded(".commandagent/plans/recovery.yaml"),
+    from_previous_run: true,
+    previous_run_notice: previousPlanNotice,
+  });
+  const forceStoppedRecoveryPayload = {
+    ...base,
+    gate: "gate_4",
+    status: "interrupted",
+    verdict: null,
+    assurance: null,
+    assurance_reason: null,
+    stop_reason: "GUI stop grace period expired; the delegated process group was forcibly terminated",
+    next_action: null,
+    failure_diagnostics: { stop_reason: null, release_gate_reasons: [], probe_findings: [] },
+    failure_explanation: failureExplanationWithCurrentCause(
+      "GUI stop grace period expired; the delegated process group was forcibly terminated",
+      "interrupted",
+    ),
+    recovery_plan: previousRunRecoveryPlan(true),
+  };
+  const noNewPlanFailurePayload = {
+    ...base,
+    gate: "gate_4",
+    status: "failed",
+    verdict: "incomplete",
+    assurance: "partial",
+    assurance_reason: null,
+    stop_reason: "recovery attempt failed",
+    next_action: "fix_command_failure",
+    failure_diagnostics: {
+      stop_reason: "recovery attempt failed",
+      release_gate_reasons: [],
+      probe_findings: [],
+    },
+    failure_explanation: failureExplanationWithCurrentCause(
+      "recovery attempt failed",
+      "verification",
+    ),
+    recovery_plan: previousRunRecoveryPlan(true),
+  };
+  const refusedExplanation = supportedFailureExplanation();
+  const refusedRecoveryPayload = {
+    ...base,
+    failure_explanation: {
+      ...refusedExplanation,
+      recovery: {
+        ...refusedExplanation.recovery,
+        recovery_plan_path: bounded(".commandagent/plans/recovery.yaml"),
+        resolution: {
+          ...refusedExplanation.recovery.resolution,
+          treatment_promotion_status: "not_attempted",
+          treatment_rejection_reason: null,
+          control_retained: false,
+          effective_artifact_source: "control",
+        },
+      },
+    },
+    recovery_plan: {
+      runnable: false,
+      path: bounded(".commandagent/plans/recovery.yaml"),
+      from_previous_run: false,
+      previous_run_notice: null,
+    },
+  };
   let payload = passingPayload;
   try {
     await page.route("**/api/**", async (route) => {
@@ -1316,6 +1386,54 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
       staticAssurance.includes("実行検証は完了しておらず、静的な証跡だけが記録されています。") &&
       !staticAssurance.includes("実行され、失敗しました");
 
+    payload = forceStoppedRecoveryPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const forceStoppedCard = page.locator("[data-testid='terminal-failure-explanation']");
+    await forceStoppedCard.waitFor();
+    const forceStoppedButton = forceStoppedCard.locator("[data-testid='propose-recovery-run']");
+    const forceStoppedRecoveryButton =
+      (await forceStoppedButton.count()) === 1 &&
+      (await forceStoppedButton.isVisible()) &&
+      !(await forceStoppedButton.isDisabled());
+    const forceStoppedNoticeNode = page.locator("[data-testid='recovery-plan-previous-run']");
+    const forceStoppedNotice = (await forceStoppedNoticeNode.count()) === 1
+      ? await forceStoppedNoticeNode.innerText()
+      : "";
+    const forceStoppedRecoveryNotice =
+      forceStoppedNotice.includes(previousPlanNotice.ja) &&
+      forceStoppedNotice.includes(previousPlanNotice.en);
+
+    payload = noNewPlanFailurePayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const noNewPlanCard = page.locator("[data-testid='terminal-failure-explanation']");
+    await noNewPlanCard.waitFor();
+    const noNewPlanButton = noNewPlanCard.locator("[data-testid='propose-recovery-run']");
+    const noNewPlanRecoveryButton =
+      (await noNewPlanButton.count()) === 1 &&
+      (await noNewPlanButton.isVisible()) &&
+      !(await noNewPlanButton.isDisabled());
+    const noNewPlanPrimary = await noNewPlanCard
+      .locator("[data-testid='failure-primary-summary']")
+      .innerText();
+    const noNewPlanNoticeNode = page.locator("[data-testid='recovery-plan-previous-run']");
+    const noNewPlanNotice = (await noNewPlanNoticeNode.count()) === 1
+      ? await noNewPlanNoticeNode.innerText()
+      : "";
+    const noNewPlanRecoveryNotice = !noNewPlanPrimary.includes("initial failure cause") &&
+      noNewPlanNotice.includes(previousPlanNotice.ja) &&
+      noNewPlanNotice.includes(previousPlanNotice.en);
+
+    payload = refusedRecoveryPayload;
+    await page.reload({ waitUntil: "networkidle" });
+    await page.locator("[data-testid='terminal-gate']").waitFor();
+    const refusedCard = page.locator("[data-testid='terminal-failure-explanation']");
+    await refusedCard.waitFor();
+    const refusedButton = refusedCard.locator("[data-testid='propose-recovery-run']");
+    const refusedRecoveryButtonDisabled =
+      (await refusedButton.count()) === 1 && (await refusedButton.isDisabled());
+
     return {
       verification_passing_state: passingState,
       verification_failing_state: failingState,
@@ -1324,12 +1442,22 @@ async function probeTrialResultDisplays(browser, origin, basePath) {
       not_run_text_kept: notRunTextKept,
       partial_wording_kept: partialWordingKept,
       static_wording_kept: staticWordingKept,
+      force_stopped_recovery_button: forceStoppedRecoveryButton,
+      force_stopped_recovery_notice: forceStoppedRecoveryNotice,
+      no_new_plan_recovery_button: noNewPlanRecoveryButton,
+      no_new_plan_recovery_notice: noNewPlanRecoveryNotice,
+      refused_recovery_button_disabled: refusedRecoveryButtonDisabled,
       ok:
         verificationColours &&
         manualRecoveryApart &&
         notRunTextKept &&
         partialWordingKept &&
-        staticWordingKept,
+        staticWordingKept &&
+        forceStoppedRecoveryButton &&
+        forceStoppedRecoveryNotice &&
+        noNewPlanRecoveryButton &&
+        noNewPlanRecoveryNotice &&
+        refusedRecoveryButtonDisabled,
     };
   } finally {
     await page.close();
@@ -2100,6 +2228,37 @@ function fallbackFailureExplanation() {
       suggested_yaml_command: null,
       continuation_eligible: false,
       continuation_reason: bounded("no_structured_recovery"),
+    },
+  };
+}
+
+function failureExplanationWithCurrentCause(summary, category) {
+  const explanation = fallbackFailureExplanation();
+  return {
+    ...explanation,
+    category,
+    primary: {
+      ...explanation.primary,
+      summary: bounded(summary),
+      failure_kind: null,
+      reason_code: null,
+    },
+    recovery: {
+      ...explanation.recovery,
+      recovery_plan_path: null,
+      repair_prompt_path: null,
+      suggested_command: null,
+      suggested_yaml_command: null,
+      viable_actions: boundedList([]),
+      continuation_eligible: false,
+      continuation_reason: bounded("no_structured_recovery"),
+      resolution: {
+        ...explanation.recovery.resolution,
+        treatment_promotion_status: "not_attempted",
+        treatment_rejection_reason: null,
+        control_retained: false,
+        effective_artifact_source: "control",
+      },
     },
   };
 }

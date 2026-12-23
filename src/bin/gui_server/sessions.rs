@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use commandagent::eval_events::failure_explanation::{
-    FailureExplanation, ProjectionContext, WorkspaceState, project as project_failure,
+    BoundedText, FailureExplanation, ProjectionContext, WorkspaceState, project as project_failure,
 };
 use commandagent::tui::boundary_shell::confirmation::{
     ConfirmationIdentity, load_latest_confirmation,
@@ -24,7 +24,12 @@ use super::session_paths::{SessionPaths, WorkingDirectoryState, relative_path};
 use super::trial_access::AccessError;
 
 const MAX_EVENTS_BYTES: u64 = 4 * 1024 * 1024;
+const RECOVERY_PLAN_PATH_MAX_CHARS: usize = 512;
 const STATUS_PROJECTION_REVISION: &str = "2026-08-25-phase-timing-v1";
+const PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_JA: &str =
+    "この Recovery Plan は前回の実行で記録されたものです。";
+const PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_EN: &str =
+    "This Recovery Plan was recorded by a previous execution, not the current execution interval.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PhaseStatus {
@@ -64,6 +69,7 @@ pub struct PolledSession {
     identity: ConfirmationIdentity,
     recovery_auto_run: RecoveryAutoRunStatus,
     recovery_manual_run: RecoveryManualRunStatus,
+    recovery_plan: RecoveryPlanStatus,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -77,6 +83,20 @@ struct RecoveryAutoRunStatus {
 #[derive(Debug, Default, Serialize)]
 struct RecoveryManualRunStatus {
     count: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct RecoveryPlanStatus {
+    runnable: bool,
+    path: Option<BoundedText>,
+    from_previous_run: bool,
+    previous_run_notice: Option<RecoveryPlanNotice>,
+}
+
+#[derive(Debug, Serialize)]
+struct RecoveryPlanNotice {
+    ja: &'static str,
+    en: &'static str,
 }
 
 pub type SessionError = GuiError;
@@ -140,17 +160,22 @@ pub async fn status(
         Ok(WorkingDirectoryState::Missing) => WorkspaceState::Missing,
         Err(_) => WorkspaceState::Unknown,
     };
-    let mut failure_explanation = terminal_seen
-        .then(|| {
-            project_failure(
-                current_events,
-                ProjectionContext::new(interval_index, workspace_state),
-            )
-        })
-        .flatten();
+    let mut failure_explanation = if terminal_seen {
+        display_failure_explanation(current_events, interval_index, workspace_state)
+    } else {
+        None
+    };
     if let Some(explanation) = &mut failure_explanation {
         explanation.transform_text(|value| super::public_projection::text(value, &workspace));
     }
+    let recovery_plan = recovery_plan_status(
+        &paths,
+        &events,
+        &events_path,
+        confirmed.identity(),
+        current_event_start,
+        &workspace,
+    );
     let stop_reason = failure_diagnostics
         .stop_reason
         .as_ref()
@@ -239,6 +264,7 @@ pub async fn status(
         identity: super::public_projection::identity(confirmed.identity(), &workspace),
         recovery_auto_run: recovery_auto_run_status(current_events, confirmed.identity()),
         recovery_manual_run,
+        recovery_plan,
     };
     let mut response = Json(session).into_response();
     insert_status_headers(&mut response, &etag);
@@ -290,6 +316,181 @@ async fn manual_recovery_run_count(state_root: &FilePath) -> u64 {
         }
     }
     count
+}
+
+fn display_failure_explanation(
+    events: &[Value],
+    interval_index: usize,
+    workspace_state: WorkspaceState,
+) -> Option<FailureExplanation> {
+    let context = ProjectionContext::new(interval_index, workspace_state);
+    if let Some(explanation) = project_failure(events, context) {
+        return Some(explanation);
+    }
+    let index = events
+        .iter()
+        .rposition(|event| string(event, "event") == Some("gui_trial_stop_completed"))?;
+    let mut projected = events.to_vec();
+    let Value::Object(object) = &mut projected[index] else {
+        return None;
+    };
+    object.insert(
+        "event".to_string(),
+        Value::String("tui_command_stop".to_string()),
+    );
+    let mut explanation = project_failure(&projected, context)?;
+    if let Some(terminal_code) = explanation.technical.machine_codes.items.first_mut()
+        && terminal_code.value == "tui_command_stop"
+    {
+        terminal_code.value = "gui_trial_stop_completed".to_string();
+    }
+    Some(explanation)
+}
+
+fn recovery_plan_status(
+    paths: &SessionPaths,
+    events: &[Value],
+    events_path: &FilePath,
+    identity: &ConfirmationIdentity,
+    display_event_start: usize,
+    execution_root: &FilePath,
+) -> RecoveryPlanStatus {
+    let (permission_start, _) = current_event_interval(events);
+    let permission_events = &events[permission_start..];
+    let has_current_terminal = latest_event(permission_events, "tui_command_stop").is_some();
+    let pending_directive = pending_directive_blocks_recovery(permission_events);
+    let treatment_ready = recovery_treatment_allows_run(permission_events);
+    let latest_stop = commandagent::eval_events::latest_tui_command_stop_event(Some(events_path));
+    let latest_failed = latest_stop
+        .as_ref()
+        .and_then(|event| event.get("ok").and_then(Value::as_bool))
+        == Some(false);
+    let raw_plan_path = latest_stop
+        .as_ref()
+        .and_then(|event| string(event, "recovery_ultra_plan_path"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let execution_workspace = paths.require_execution_workspace().ok();
+    let plan_exists = raw_plan_path.as_deref().is_some_and(|raw| {
+        execution_workspace
+            .as_deref()
+            .is_some_and(|workspace| runnable_recovery_plan_exists(raw, workspace))
+    });
+    let failure_ready = latest_stop.as_ref().is_some_and(|event| {
+        let command_succeeded = event.get("ok").and_then(Value::as_bool) == Some(true);
+        sheet::generate_with_outcome(identity, Some(events_path), command_succeeded)
+            .is_ok_and(|(generated, unmeasured_complete)| !generated.full && !unmeasured_complete)
+    });
+    let runnable = has_current_terminal
+        && !pending_directive
+        && treatment_ready
+        && latest_failed
+        && failure_ready
+        && plan_exists;
+    let from_previous_run = raw_plan_path.as_deref().is_some_and(|path| {
+        !events[display_event_start..].iter().any(|event| {
+            string(event, "recovery_ultra_plan_path")
+                .map(str::trim)
+                .is_some_and(|value| value == path || value.ends_with(path))
+        })
+    });
+    let path = raw_plan_path
+        .as_deref()
+        .map(|raw| bounded_recovery_plan_path(raw, execution_root));
+    let previous_run_notice = (from_previous_run && path.is_some()).then_some(RecoveryPlanNotice {
+        ja: PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_JA,
+        en: PREVIOUS_RUN_RECOVERY_PLAN_NOTICE_EN,
+    });
+    RecoveryPlanStatus {
+        runnable,
+        path,
+        from_previous_run,
+        previous_run_notice,
+    }
+}
+
+fn pending_directive_blocks_recovery(events: &[Value]) -> bool {
+    let Some(terminal) = events
+        .iter()
+        .rposition(|event| string(event, "event") == Some("tui_command_stop"))
+    else {
+        return true;
+    };
+    events
+        .iter()
+        .rposition(|event| string(event, "event") == Some("human_directive_proposed"))
+        .is_some_and(|proposal| proposal > terminal)
+}
+
+fn recovery_treatment_allows_run(events: &[Value]) -> bool {
+    enum TreatmentState {
+        Ready,
+        Pending,
+        Rejected,
+    }
+    let mut state = TreatmentState::Ready;
+    for event in events {
+        match string(event, "event") {
+            Some("recovery_plan_auto_run_start") => state = TreatmentState::Pending,
+            Some("recovery_treatment_promoted") => state = TreatmentState::Ready,
+            Some("recovery_control_retained") => state = TreatmentState::Rejected,
+            Some("recovery_promotion_decision") => match string(event, "decision") {
+                Some("promoted") => state = TreatmentState::Ready,
+                Some("rejected") => state = TreatmentState::Rejected,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    matches!(state, TreatmentState::Ready)
+}
+
+fn runnable_recovery_plan_exists(raw: &str, execution_workspace: &FilePath) -> bool {
+    let Ok(canonical) = execution_workspace.canonicalize() else {
+        return false;
+    };
+    let resolved = if FilePath::new(raw).is_absolute() {
+        match FilePath::new(raw).canonicalize() {
+            Ok(path) => path,
+            Err(_) => return false,
+        }
+    } else {
+        match commandagent::tools::path_guard::resolve_existing(&canonical, raw) {
+            Ok(path) => path,
+            Err(_) => return false,
+        }
+    };
+    if !resolved.starts_with(&canonical) {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Ok(plan) = commandagent::planner::ultra_plan::parse_ultra_plan(text) else {
+        return false;
+    };
+    if plan.phases.is_empty() || plan.phases.iter().any(|phase| phase.id.trim().is_empty()) {
+        return false;
+    }
+    let Ok(relative) = resolved.strip_prefix(&canonical) else {
+        return false;
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    commandagent::tools::path_guard::validate_workspace_relative(&relative).is_ok()
+}
+
+fn bounded_recovery_plan_path(raw: &str, execution_root: &FilePath) -> BoundedText {
+    let redacted = super::public_projection::text(raw, execution_root);
+    let trimmed = redacted.trim();
+    let truncated = trimmed.chars().count() > RECOVERY_PLAN_PATH_MAX_CHARS;
+    BoundedText {
+        value: trimmed.chars().take(RECOVERY_PLAN_PATH_MAX_CHARS).collect(),
+        truncated,
+    }
 }
 
 pub(super) fn current_event_interval(events: &[Value]) -> (usize, usize) {

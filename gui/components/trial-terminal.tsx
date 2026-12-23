@@ -6,7 +6,12 @@ import { useEffect, useRef } from "react";
 import type { TrialRunState } from "../hooks/use-trial-run";
 import { trialRoutePath } from "../lib/base-path";
 import { byteLabel, trialGateLabel } from "../lib/format";
-import type { FailureDiagnostics, PolledSession } from "../lib/types";
+import type {
+  BoundedText,
+  FailureDiagnostics,
+  FailureExplanation,
+  PolledSession,
+} from "../lib/types";
 import { DocumentViewer } from "./document-viewer";
 import { TrialFailureExplanation } from "./trial-failure-explanation";
 import { TrialPhaseTiming } from "./trial-phase-timing";
@@ -27,6 +32,10 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
     setRecoveryRunAcknowledged, setStage, stage, startNewRun, terminalRef,
   } = run;
   const evidenceViewerRef = useRef<HTMLDivElement>(null);
+  const displayedFailureExplanation = session === null
+    ? null
+    : visibleFailureExplanation(session);
+  const previousRunNotice = session?.recovery_plan?.previous_run_notice ?? null;
 
   useEffect(() => {
     if (evidenceDocument === null || evidenceLoading) return;
@@ -68,11 +77,11 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
                 <dd data-testid="terminal-status-summary">{nextActionSummary(session)}</dd>
               </div>
             </dl>
-            {session.gate === "gate_4" && session.failure_explanation != null && (
+            {session.gate === "gate_4" && displayedFailureExplanation !== null && (
               <TrialFailureExplanation
                 busy={busy}
                 evidenceLoading={evidenceLoading}
-                explanation={session.failure_explanation}
+                explanation={displayedFailureExplanation}
                 onConfirmRecoveryRun={confirmRecoveryRun}
                 onApplyToContinuation={(value) => {
                   setDirectiveText(value);
@@ -87,7 +96,17 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
                 setRecoveryRunAcknowledged={setRecoveryRunAcknowledged}
               />
             )}
-            {(session.gate === "gate_4" && session.failure_explanation == null &&
+            {session.gate === "gate_4" && displayedFailureExplanation !== null &&
+              previousRunNotice !== null && (
+                <div
+                  className="source-note recovery-plan-previous-run"
+                  data-testid="recovery-plan-previous-run"
+                >
+                  <p>{previousRunNotice.ja}</p>
+                  <p lang="en">{previousRunNotice.en}</p>
+                </div>
+              )}
+            {(session.gate === "gate_4" && displayedFailureExplanation == null &&
               (session.status === "failed" ||
               hasFailureDiagnostics(session.failure_diagnostics, session.stop_reason))) && (
               <TrialFailureDiagnostics
@@ -265,6 +284,99 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
       )}
     </>
   );
+}
+
+function visibleFailureExplanation(session: PolledSession): FailureExplanation | null {
+  const explanation = session.failure_explanation ?? null;
+  const recoveryPlan = session.recovery_plan;
+  if (explanation === null) {
+    if (recoveryPlan === undefined || !recoveryPlan.runnable || recoveryPlan.path === null) {
+      return null;
+    }
+    return recoveryOnlyFailureExplanation(session, recoveryPlan.path);
+  }
+  if (recoveryPlan === undefined) return explanation;
+  return {
+    ...explanation,
+    recovery: {
+      ...explanation.recovery,
+      recovery_plan_path:
+        recoveryPlan.runnable && recoveryPlan.path !== null ? recoveryPlan.path : null,
+    },
+  };
+}
+
+function recoveryOnlyFailureExplanation(
+  session: PolledSession,
+  path: BoundedText,
+): FailureExplanation {
+  const emptyList = { items: [], total_count: 0, truncated: false };
+  const totalPhases = Math.max(0, ...session.phases.map((phase) => phase.total));
+  return {
+    projection_status: "fallback",
+    category: session.status === "interrupted" ? "interrupted" : "unknown",
+    location: {
+      interval_index: 1,
+      plan_execution_id: null,
+      phase: null,
+      step: null,
+    },
+    primary: {
+      summary: {
+        value: session.stop_reason ?? "現在の実行区間は中断されました。",
+        truncated: false,
+      },
+      failure_kind: null,
+      reason_code: null,
+    },
+    evidence: {
+      command: null,
+      exit_code: null,
+      stdout: null,
+      stderr: null,
+      verification_status: null,
+      acceptance_status: null,
+      release_gate_status: null,
+      observations: [],
+      observation_count: 0,
+      observations_truncated: false,
+      missing_paths: emptyList,
+      changed_paths: emptyList,
+      evidence_paths: emptyList,
+    },
+    progress: {
+      completed_phases: session.phases.length,
+      total_phases: totalPhases,
+      completed_tasks: 0,
+      total_tasks: 0,
+      repair_attempts: 0,
+      workspace_state: "unknown",
+      partial_artifact_state: "unknown",
+    },
+    recovery: {
+      next_action_code: null,
+      explanation: {
+        value: "Review the recorded execution and the runnable Recovery Plan.",
+        truncated: false,
+      },
+      viable_actions: emptyList,
+      repair_prompt_path: null,
+      recovery_plan_path: path,
+      suggested_command: null,
+      suggested_yaml_command: null,
+      continuation_eligible: false,
+      continuation_reason: { value: "no_structured_recovery", truncated: false },
+      resolution: {
+        control_final_acceptance_status: null,
+        treatment_final_acceptance_status: null,
+        treatment_promotion_status: "not_attempted",
+        treatment_rejection_reason: null,
+        control_retained: false,
+        effective_artifact_source: "control",
+      },
+    },
+    technical: { machine_codes: emptyList },
+  };
 }
 
 export function terminalHeading(session: PolledSession): string {
