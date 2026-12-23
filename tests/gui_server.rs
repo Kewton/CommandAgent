@@ -712,6 +712,33 @@ fn trial_options_match_admitted_profiles_without_trial_access() {
             && option["status"] == "admitted"
             && option["manifest_hash"].is_null()
     }));
+    let supported_intents = body["supported_intents"]
+        .as_object()
+        .expect("trial-options must publish supported_intents");
+    assert_eq!(
+        supported_intents.get("nextjs"),
+        Some(&serde_json::json!(["create", "fix"]))
+    );
+    assert_eq!(
+        supported_intents.get("data"),
+        Some(&serde_json::json!(["create", "investigate"]))
+    );
+    assert_eq!(
+        supported_intents.get("python-cli"),
+        Some(&serde_json::json!(["create"]))
+    );
+    assert_eq!(
+        supported_intents.get("ingest"),
+        Some(&serde_json::json!(["create"]))
+    );
+    assert_eq!(
+        supported_intents.get("generic"),
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(
+        supported_intents.get("community-mini-app"),
+        Some(&serde_json::json!([]))
+    );
 
     let providers = body["providers"].as_array().unwrap();
     assert_eq!(
@@ -4113,9 +4140,28 @@ fn unclassified_nextjs_create_is_unmeasured_confirmed_and_delegated() {
         "workspace/management/runs/band_summary.md"
     );
 
+    let mut cli_tool = spec.clone();
+    cli_tool["profile"] = serde_json::json!("python-cli");
+    cli_tool["goal"] = serde_json::json!("Create a CLI tool");
+    let accepted = server.request("POST", "/api/session-proposals", Some(&cli_tool));
+    assert_eq!(accepted.status, 200, "{}", accepted.body);
+    let accepted = accepted.json();
+    assert_eq!(accepted["identity"]["profile"], "python-cli");
+    assert_eq!(accepted["identity"]["intent"], "create");
+    assert_eq!(accepted["identity"]["task_family"], "unknown");
+    assert_eq!(accepted["identity"]["band_denominator"], 0);
+    assert_eq!(accepted["identity"]["band_rate"], "未計測");
+    assert_eq!(
+        accepted["identity"]["contract_ref"],
+        "docs/cli-profile-contract.md"
+    );
+
     for (profile, goal) in [
         ("nextjs", "Create a Quiz and Breakout game"),
-        ("python-cli", "Create a CLI tool"),
+        (
+            "python-cli",
+            "Create a CLI with 件数・合計・平均 and --pattern",
+        ),
         ("nextjs", "Create a schema explorer"),
     ] {
         let mut rejected = spec.clone();
@@ -4133,7 +4179,327 @@ fn unclassified_nextjs_create_is_unmeasured_confirmed_and_delegated() {
             "{profile} / {goal}: {}",
             response.body
         );
+        let message = response.json()["error"].as_str().unwrap().to_string();
+        assert!(
+            !message.trim_end().ends_with("candidates:"),
+            "{profile} / {goal}: {message}"
+        );
+        assert!(message.contains("retry"), "{profile} / {goal}: {message}");
     }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_admits_only_the_supported_unmeasured_pairs_and_explains_rejections() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("unmeasured-pairs-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let accepted = [
+        (
+            "python-cli",
+            "create",
+            "名前を表示する CLI",
+            "unknown",
+            "docs/cli-profile-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "python-cli",
+            "create",
+            "件数・合計・平均を表示する CLI",
+            "generic",
+            "docs/cli-profile-contract.md",
+            3,
+            "0%",
+        ),
+        (
+            "data",
+            "create",
+            "CSV を読んで売上を集計してください",
+            "unknown",
+            "docs/dev/data-profile-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "data",
+            "create",
+            "sales.csv の移動平均を計算してください",
+            "timeseries",
+            "docs/dev/data-profile-contract.md",
+            6,
+            "0%",
+        ),
+        (
+            "data",
+            "investigate",
+            "売上の数字が合わない原因を調査してください",
+            "unknown",
+            "docs/investigation-intent-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "nextjs",
+            "fix",
+            "ボタンの色が反映されない不具合を修正してください",
+            "unknown",
+            "docs/fix-intent-contract.md",
+            0,
+            "未計測",
+        ),
+        (
+            "nextjs",
+            "fix",
+            "コンパイルエラーを修正してください",
+            "compile_error_fix",
+            "docs/fix-intent-contract.md",
+            3,
+            "0%",
+        ),
+        (
+            "nextjs",
+            "create",
+            "家計簿アプリを作ってください",
+            "unknown",
+            "docs/nextjs-profile-contract.md",
+            0,
+            "未計測",
+        ),
+    ];
+    for (profile, intent, goal, family, contract_ref, denominator, rate) in accepted {
+        let spec = serde_json::json!({
+            "goal": goal,
+            "profile": profile,
+            "intent": intent,
+            "provider": "ollama",
+            "model": "fixture-executor",
+            "planner_provider": "ollama",
+            "planner_model": "fixture-planner"
+        });
+        let response = server.request("POST", "/api/session-proposals", Some(&spec));
+        assert_eq!(
+            response.status, 200,
+            "{profile} × {intent} / {goal}: {}",
+            response.body
+        );
+        let proposal = response.json();
+        assert_eq!(
+            proposal["identity"]["profile"], profile,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["intent"], intent,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["task_family"], family,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["contract_ref"], contract_ref,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["band_denominator"], denominator,
+            "{profile} × {intent}"
+        );
+        assert_eq!(
+            proposal["identity"]["band_rate"], rate,
+            "{profile} × {intent}"
+        );
+        if family == "unknown" {
+            assert_eq!(proposal["identity"]["band_full"], 0, "{profile} × {intent}");
+            for field in ["band_arm", "band_measurement", "band_source"] {
+                assert_eq!(
+                    proposal["identity"][field], "未計測",
+                    "{profile} × {intent}: {field}"
+                );
+            }
+            assert_eq!(
+                proposal["price"]["source"], "未計測",
+                "{profile} × {intent}"
+            );
+            assert!(
+                proposal["card_markdown"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown (unknown)"),
+                "{profile} × {intent}: {}",
+                proposal["card_markdown"]
+            );
+        }
+    }
+
+    for (profile, intent, goal) in [
+        (
+            "python-cli",
+            "fix",
+            "wordcount CLI の数え方を修正してください",
+        ),
+        ("data", "fix", "CSV の読み込みを修正してください"),
+        ("generic", "create", "Create a helper script"),
+        (
+            "community-mini-app",
+            "create",
+            "Create a small community app",
+        ),
+        ("nextjs", "investigate", "不具合の原因を調査してください"),
+        ("nextjs", "create", "Create a Quiz and Breakout game"),
+        (
+            "python-cli",
+            "create",
+            "Create a CLI with 件数・合計・平均 and --pattern",
+        ),
+    ] {
+        let spec = serde_json::json!({
+            "goal": goal,
+            "profile": profile,
+            "intent": intent,
+            "provider": "ollama",
+            "model": "fixture-executor",
+            "planner_provider": "ollama",
+            "planner_model": "fixture-planner"
+        });
+        let response = server.request("POST", "/api/session-proposals", Some(&spec));
+        assert_eq!(
+            response.status, 422,
+            "{profile} × {intent} / {goal}: {}",
+            response.body
+        );
+        let rejected = response.json();
+        assert_eq!(
+            rejected["code"], "trial_request_invalid",
+            "{profile} × {intent} / {goal}: {}",
+            response.body
+        );
+        let message = rejected["error"].as_str().unwrap();
+        assert!(
+            !message.trim_end().ends_with("candidates:"),
+            "{profile} × {intent} / {goal}: {message}"
+        );
+        assert!(
+            !message.contains("candidates: ;"),
+            "{profile} × {intent} / {goal}: {message}"
+        );
+        assert!(
+            message.contains("retry"),
+            "{profile} × {intent} / {goal}: {message}"
+        );
+    }
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_auto_intent_rejection_names_the_supported_pairs() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cli = temp.path().join("auto-intent-rejection-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let spec = serde_json::json!({
+        "goal": "wordcount CLI の数え方を修正してください",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "nextjs × create, nextjs × fix, data × create, data × investigate, python-cli × create, ingest × create"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.contains("change the execution intent to one this profile supports (create)"),
+        "{message}"
+    );
+
+    let family_spec = serde_json::json!({
+        "goal": "Create a CLI schema tool",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&family_spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "Gate 1 found no registered family for `python-cli` × `create`. Remove family terms that do not belong to this profile and intent"
+        ),
+        "{message}"
+    );
+    server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_one_workspace_profile_conflict_names_the_work_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("app")).unwrap();
+    std::fs::write(workspace.join("package.json"), "{}").unwrap();
+    std::fs::write(
+        workspace.join("app/page.tsx"),
+        "export default function Page() {}",
+    )
+    .unwrap();
+    let cli = temp.path().join("workspace-conflict-commandagent");
+    write_terminal_cli(&cli);
+    let mut server = Server::start(&workspace, &cli);
+
+    let spec = serde_json::json!({
+        "goal": "Create a CLI tool",
+        "profile": "python-cli",
+        "provider": "ollama",
+        "model": "fixture-executor",
+        "planner_provider": "ollama",
+        "planner_model": "fixture-planner"
+    });
+    let response = server.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(response.status, 422, "{}", response.body);
+    let rejected = response.json();
+    assert_eq!(
+        rejected["code"], "trial_request_invalid",
+        "{}",
+        response.body
+    );
+    let message = rejected["error"].as_str().unwrap();
+    assert!(message.contains("work folder"), "{message}");
+    assert!(
+        message.contains("Choose another work folder or the matching profile `nextjs`"),
+        "{message}"
+    );
+    assert!(message.contains("`python-cli`"), "{message}");
+    assert!(!message.contains("request wording"), "{message}");
     server.stop();
 }
 

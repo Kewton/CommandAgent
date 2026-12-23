@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use axum::Json;
@@ -9,6 +9,7 @@ use commandagent::planner::pack::catalog::{PackLocator, PackSource, admitted_pac
 use commandagent::planner::profile::ProfileId;
 use commandagent::planner::profile_descriptor::descriptor;
 use commandagent::tui::boundary_shell::route::admitted_profiles;
+use commandagent::tui::boundary_shell::unmeasured_route::supported_intents_for;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +29,7 @@ const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct TrialOptions {
     profiles: Vec<ProfileOption>,
     providers: Vec<ProviderOption>,
+    supported_intents: BTreeMap<String, Vec<&'static str>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +308,14 @@ fn options() -> TrialOptions {
                 id: provider.as_str(),
                 label: provider.display_name(),
                 model_hint: provider_model_hint(provider),
+            })
+            .collect(),
+        supported_intents: admitted_profiles()
+            .into_iter()
+            .map(|profile| {
+                let id = profile.to_string();
+                let intents = supported_intents_for(&id);
+                (id, intents)
             })
             .collect(),
     }

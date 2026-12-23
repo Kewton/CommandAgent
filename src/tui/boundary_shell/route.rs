@@ -246,7 +246,7 @@ fn deterministic_route_with_top_level_exclusions(
     }
 }
 
-fn contract_ref(profile: &str, intent: IntentId) -> &'static str {
+pub(super) fn contract_ref(profile: &str, intent: IntentId) -> &'static str {
     if intent != IntentId::Create {
         return intent_contract(intent.as_str())
             .expect("typed intent must have a contract")

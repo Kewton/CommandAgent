@@ -99,13 +99,38 @@ exposed by the server. The delegate uses the CLI's host option and inherits
    until this explicit action, and the API independently requires the exact
    card hash. An accepted launch moves to that session's **実行状況** page.
 
-For the admitted Next.js profile with the effective `create` intent, a request
-that contains no recognized family term is still eligible for Gate 1. Its
-family is shown as `unknown`, and both comparable-run results and the estimate
-are labeled **未計測**; confirmation still launches the CLI with
-`--profile nextjs --intent create`. A recognized family such as `Quiz` keeps
-its measured family band. Multiple family terms and other ambiguous or typed
-unknown routes continue to be rejected rather than guessed.
+For the six registered profile × intent pairs with real acceptance checks,
+a request that contains no recognized family term is still eligible for
+Gate 1. Its family is shown as `unknown (unknown)`, and both comparable-run
+results and the estimate are labeled **未計測**:
+
+- Next.js × 作成 (`nextjs × create`)
+- Next.js × 修正 (`nextjs × fix`)
+- 表形式データパイプライン × 作成 (`data × create`)
+- 表形式データパイプライン × 調査 (`data × investigate`)
+- Python CLI × 作成 (`python-cli × create`)
+- スナップショット取り込みパイプライン × 作成 (`ingest × create`)
+
+**未計測** means no comparable measured run exists yet for that
+profile × intent × `unknown` band: the card shows `0件中0件 (未計測)` rather
+than inventing a rate, mean, or cost. Confirmation still launches the CLI
+with the selected profile and intent (for example
+`--profile nextjs --intent create`). A recognized family term such as `Quiz`
+or `移動平均` keeps its measured family band, and that band can itself be
+unmeasured when its recorded sample denominator is zero.
+
+The other pairs are not admitted as `unknown` and stay as before: examples
+include `python-cli × fix`, `data × fix`, `generic`, and `community-mini-app`.
+`GET api/trial-options` publishes the supported intents
+per registered profile in its additive `supported_intents` field. The form
+keeps all four intent choices (自動判定, 作成, 修正, 調査) selectable, shows
+plain guidance before submission when the selected profile and intent pair is
+unsupported, and does not send the proposal. Multiple family terms, for
+example a request that names two families, are still rejected rather than
+guessed. A rejected proposal now explains in plain words how to change the
+request or the selection and never ends with an empty `candidates:` list; the
+rejection code `trial_request_invalid` and the `trial_intent_ambiguous`
+message are unchanged.
 
 GUI confirmation never lowers, replaces, or satisfies a required check.
 

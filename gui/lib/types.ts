@@ -101,6 +101,7 @@ export type TrialOptions = {
     label: string;
     model_hint: string;
   }>;
+  supported_intents?: Record<string, TrialIntent[]>;
 };
 
 export type ConfirmationIdentity = {
