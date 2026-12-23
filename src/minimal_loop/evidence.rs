@@ -1180,23 +1180,7 @@ fn artifact_obligation_evidence_with_hints_and_scan_text(
             Some((path.clone(), file))
         })
         .collect::<Vec<_>>();
-    let (candidate_indices, verdicts) = {
-        let indices = files
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, file))| python_scaffold_text::hello_world_candidate(file))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let sources = indices
-            .iter()
-            .map(|index| files[*index].1.content.as_str())
-            .collect::<Vec<_>>();
-        let verdicts = python_scaffold_text::prime_input_processing_batch(root, &sources);
-        (indices, verdicts)
-    };
-    for (index, verdict) in candidate_indices.iter().zip(verdicts) {
-        files[*index].1.python_input_processing = Some(verdict.unwrap_or(false));
-    }
+    python_scaffold_text::prime_files(&mut files, root);
     for (path, file) in &files {
         let route_bound = file.route_bound;
         let role = artifact_role_for_file(file);
@@ -1543,24 +1527,7 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
         );
         evidence.source_files.push(file);
     }
-    let (candidate_indices, verdicts) = {
-        let indices = evidence
-            .source_files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| python_scaffold_text::hello_world_candidate(file))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let sources = indices
-            .iter()
-            .map(|index| evidence.source_files[*index].content.as_str())
-            .collect::<Vec<_>>();
-        let verdicts = python_scaffold_text::prime_input_processing_batch(root, &sources);
-        (indices, verdicts)
-    };
-    for (index, verdict) in candidate_indices.iter().zip(verdicts) {
-        evidence.source_files[*index].python_input_processing = Some(verdict.unwrap_or(false));
-    }
+    python_scaffold_text::prime_workspace(&mut evidence, root);
     evidence
 }
 
@@ -1693,13 +1660,7 @@ fn has_implementation_artifact(
             })
             || nextjs_route_bound_closure(root).contains(Path::new(path))
                 && root.join(path).is_file()
-                && artifact_role_for_file(&SourceFile::new_with_route_bound_at_root(
-                    path.clone(),
-                    std::fs::read_to_string(root.join(path)).unwrap_or_default(),
-                    true,
-                    root,
-                ))
-                .satisfies_implementation()
+                && python_scaffold_text::fallback_implementation(root, path, workspace)
     }) || route_bound_source_files(workspace)
         .any(|file| artifact_role_for_file(file).satisfies_implementation())
 }

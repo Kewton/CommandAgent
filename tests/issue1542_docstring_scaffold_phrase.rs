@@ -1399,6 +1399,47 @@ import sys
 print(os.path.basename(sys.argv[0]))
 "##,
     ),
+    (
+        "r5 fixed dict print with parse_args input",
+        r##"
+"""hello world"""
+import argparse
+parser = argparse.ArgumentParser()
+parser.parse_args()
+print({"status": "ok"})
+"##,
+    ),
+    (
+        "r5 fixed dict variable with parse_args input",
+        r##"
+"""hello world"""
+import argparse
+parser = argparse.ArgumentParser()
+parser.parse_args()
+R = {"status": "ok"}
+print(R)
+"##,
+    ),
+    (
+        "r5 fixed set with parse_args input",
+        r##"
+"""hello world"""
+import argparse
+parser = argparse.ArgumentParser()
+parser.parse_args()
+print({1, 2})
+"##,
+    ),
+    (
+        "r5 fixed slice with parse_args input",
+        r##"
+"""hello world"""
+import argparse
+parser = argparse.ArgumentParser()
+parser.parse_args()
+print("abcdef"[0:3])
+"##,
+    ),
 ];
 
 const ROUND3_CORRECT_CASES: &[(&str, &str)] = &[

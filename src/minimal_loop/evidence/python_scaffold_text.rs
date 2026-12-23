@@ -16,11 +16,14 @@ const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 const PYTHON_ANALYZER_SCRIPT: &str = r#"
-M = "hello world"; OTHER = ("todo", "placeholder", "coming soon", "press any key", "start screen", "title screen"); KEYS = {"help", "description", "epilog", "usage"}
+M = "hello world"
+OTHER = ("todo", "placeholder", "coming soon", "press any key", "start screen", "title screen")
+KEYS = {"help", "description", "epilog", "usage"}
 PRET = {"add_argument_group", "add_mutually_exclusive_group", "add_subparsers", "add_parser"}
 LOW = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 import ast, io, json, sys, tokenize
-def low(s): return s.translate(LOW)
+def low(s):
+    return s.translate(LOW)
 def tnames(t):
     if isinstance(t, ast.Name): return [t.id]
     if isinstance(t, (ast.Tuple, ast.List)): return [n for e in t.elts for n in tnames(e)]
@@ -73,9 +76,13 @@ def analyze(source):
     try: tree = ast.parse(source)
     except BaseException: return False
     ctor, pexpr, sysm, argv, out, err, pv, stdin_names, fi_mods, fi_names = structure(tree)
-    is_err = lambda x: (isinstance(x, ast.Name) and x.id in err) or (isinstance(x, ast.Attribute) and x.attr == "stderr" and isinstance(x.value, ast.Name) and x.value.id in sysm); is_argv = lambda x: (isinstance(x, ast.Name) and x.id in argv) or (isinstance(x, ast.Attribute) and x.attr == "argv" and isinstance(x.value, ast.Name) and x.value.id in sysm); is_stdin = lambda x: (isinstance(x, ast.Name) and x.id in stdin_names) or (isinstance(x, ast.Attribute) and x.attr == "stdin" and isinstance(x.value, ast.Name) and x.value.id in sysm)
+    is_err = lambda x: (isinstance(x, ast.Name) and x.id in err) or (isinstance(x, ast.Attribute) and x.attr == "stderr" and isinstance(x.value, ast.Name) and x.value.id in sysm)
+    is_argv = lambda x: (isinstance(x, ast.Name) and x.id in argv) or (isinstance(x, ast.Attribute) and x.attr == "argv" and isinstance(x.value, ast.Name) and x.value.id in sysm)
+    is_stdin = lambda x: (isinstance(x, ast.Name) and x.id in stdin_names) or (isinstance(x, ast.Attribute) and x.attr == "stdin" and isinstance(x.value, ast.Name) and x.value.id in sysm)
     lines = source.splitlines(keepends=True)
-    starts = [0] + [i + 1 for i, c in enumerate(source) if c == "\n"]; off = lambda ln, col: starts[ln - 1] + len(lines[ln - 1].encode("utf-8")[:col].decode("utf-8", "replace")); span = lambda n: (off(n.lineno, n.col_offset), off(n.end_lineno, n.end_col_offset))
+    starts = [0] + [i + 1 for i, c in enumerate(source) if c == "\n"]
+    off = lambda ln, col: starts[ln - 1] + len(lines[ln - 1].encode("utf-8")[:col].decode("utf-8", "replace"))
+    span = lambda n: (off(n.lineno, n.col_offset), off(n.end_lineno, n.end_col_offset))
     ranges = []
     for n in ast.walk(tree):
         if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body:
@@ -130,13 +137,19 @@ def analyze(source):
         if isinstance(x, (ast.BinOp, ast.BoolOp, ast.Compare, ast.IfExp)):
             kids = [x.left, x.right] if isinstance(x, ast.BinOp) else list(x.values) if isinstance(x, ast.BoolOp) else [x.left] + list(x.comparators) if isinstance(x, ast.Compare) else [x.test, x.body, x.orelse]
             return all(fixed(v, sc, st) for v in kids)
-        if isinstance(x, (ast.Tuple, ast.List)): return all(fixed(e, sc, st) for e in x.elts)
+        if isinstance(x, (ast.Tuple, ast.List, ast.Set)): return all(fixed(e, sc, st) for e in x.elts)
+        if isinstance(x, ast.Dict): return all(k is not None and fixed(k, sc, st) and fixed(v, sc, st) for k, v in zip(x.keys, x.values))
+        if isinstance(x, ast.Slice): return all(fixed(v, sc, st) for v in (x.lower, x.upper, x.step))
         return False
-    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}; st = {"out": False, "bad": False, "input": False, "reach": set(), "done": set()}
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    st = {"out": False, "bad": False, "input": False, "reach": set(), "done": set()}
     def notimpl(x):
         while isinstance(x, ast.Call): x = x.func
         return (isinstance(x, ast.Name) and x.id == "NotImplementedError") or (isinstance(x, ast.Attribute) and x.attr == "NotImplementedError")
-    def open_reads(c): i = 0 if isinstance(c.func, ast.Attribute) else 1; m = c.args[i] if len(c.args) > i else next((kw.value for kw in c.keywords if kw.arg == "mode"), None); return m is None or (isinstance(m, ast.Constant) and isinstance(m.value, str) and ("r" in m.value or "+" in m.value))
+    def open_reads(c):
+        index = 0 if isinstance(c.func, ast.Attribute) else 1
+        mode = c.args[index] if len(c.args) > index else next((kw.value for kw in c.keywords if kw.arg == "mode"), None)
+        return mode is None or (isinstance(mode, ast.Constant) and isinstance(mode.value, str) and ("r" in mode.value or "+" in mode.value))
     def expr(n, sc):
         if n is None or isinstance(n, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)): return
         if isinstance(n, ast.Call):
@@ -264,9 +277,87 @@ pub(super) fn confirmed_input_processing(source: &str, root: &Path) -> bool {
     confirmed_with_path(source, root, path_var.as_deref())
 }
 
-pub(super) fn prime_input_processing_batch(root: &Path, sources: &[&str]) -> Vec<Option<bool>> {
+pub(super) fn prime_workspace(workspace: &mut super::WorkspaceEvidence, root: &Path) {
     let path_var = std::env::var_os("PATH");
-    prime_with_path(sources, root, path_var.as_deref())
+    prime_workspace_with(workspace, root, path_var.as_deref(), TIMEOUT);
+}
+
+fn prime_workspace_with(
+    workspace: &mut super::WorkspaceEvidence,
+    root: &Path,
+    path_var: Option<&OsStr>,
+    timeout: Duration,
+) {
+    let (indices, verdicts) = {
+        let indices = workspace
+            .source_files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| hello_world_candidate(file))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let sources = indices
+            .iter()
+            .map(|index| workspace.source_files[*index].content.as_str())
+            .collect::<Vec<_>>();
+        let verdicts = prime_with_path(&sources, root, path_var, timeout);
+        (indices, verdicts)
+    };
+    for (index, verdict) in indices.iter().zip(verdicts) {
+        workspace.source_files[*index].python_input_processing = Some(verdict.unwrap_or(false));
+    }
+}
+
+pub(super) fn prime_files(files: &mut [(String, super::SourceFile)], root: &Path) {
+    let path_var = std::env::var_os("PATH");
+    prime_files_with(files, root, path_var.as_deref(), TIMEOUT);
+}
+
+fn prime_files_with(
+    files: &mut [(String, super::SourceFile)],
+    root: &Path,
+    path_var: Option<&OsStr>,
+    timeout: Duration,
+) {
+    let (indices, verdicts) = {
+        let indices = files
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, file))| hello_world_candidate(file))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let sources = indices
+            .iter()
+            .map(|index| files[*index].1.content.as_str())
+            .collect::<Vec<_>>();
+        let verdicts = prime_with_path(&sources, root, path_var, timeout);
+        (indices, verdicts)
+    };
+    for (index, verdict) in indices.iter().zip(verdicts) {
+        files[*index].1.python_input_processing = Some(verdict.unwrap_or(false));
+    }
+}
+
+pub(super) fn fallback_implementation(
+    root: &Path,
+    path: &str,
+    workspace: &super::WorkspaceEvidence,
+) -> bool {
+    let mut file = super::SourceFile::new_with_route_bound_at_root(
+        path.to_string(),
+        std::fs::read_to_string(root.join(path)).unwrap_or_default(),
+        true,
+        root,
+    );
+    file.python_input_processing = Some(
+        workspace
+            .source_files
+            .iter()
+            .find(|source| source.rel == path)
+            .and_then(|source| source.python_input_processing)
+            .unwrap_or(false),
+    );
+    super::artifact_role_for_file(&file).satisfies_implementation()
 }
 
 fn cache_get(key: &CacheKey) -> Option<bool> {
@@ -289,7 +380,7 @@ fn confirmed_with_path(source: &str, root: &Path, path_var: Option<&OsStr>) -> b
     if let Some(cached) = cache_get(&key) {
         return cached;
     }
-    match run_python_batch(&[source], root, &python, &entries) {
+    match run_python_batch(&[source], root, &python, &entries, TIMEOUT) {
         BatchAnalysis::Values(values) if values.len() == 1 => {
             let result = values[0];
             cache_store(key, result);
@@ -299,7 +390,12 @@ fn confirmed_with_path(source: &str, root: &Path, path_var: Option<&OsStr>) -> b
     }
 }
 
-fn prime_with_path(sources: &[&str], root: &Path, path_var: Option<&OsStr>) -> Vec<Option<bool>> {
+fn prime_with_path(
+    sources: &[&str],
+    root: &Path,
+    path_var: Option<&OsStr>,
+    timeout: Duration,
+) -> Vec<Option<bool>> {
     let mut verdicts = vec![None; sources.len()];
     if sources.is_empty() {
         return verdicts;
@@ -339,7 +435,7 @@ fn prime_with_path(sources: &[&str], root: &Path, path_var: Option<&OsStr>) -> V
         }
         let chunk = &pending[start..end];
         let chunk_sources: Vec<&str> = chunk.iter().map(|(_, source, _)| *source).collect();
-        match run_python_batch(&chunk_sources, root, &python, &entries) {
+        match run_python_batch(&chunk_sources, root, &python, &entries, timeout) {
             BatchAnalysis::Values(values) if values.len() == chunk.len() => {
                 for ((key, _, indices), value) in chunk.iter().zip(values) {
                     cache_store(key.clone(), value);
@@ -352,7 +448,7 @@ fn prime_with_path(sources: &[&str], root: &Path, path_var: Option<&OsStr>) -> V
             BatchAnalysis::Values(_) | BatchAnalysis::ContentFailure => {
                 for (key, source, indices) in chunk {
                     if let BatchAnalysis::Values(values) =
-                        run_python_batch(&[*source], root, &python, &entries)
+                        run_python_batch(&[*source], root, &python, &entries, timeout)
                         && values.len() == 1
                     {
                         let value = values[0];
@@ -443,7 +539,7 @@ fn find_python3_in_entries(entries: &[PathBuf], root: &Path) -> Option<PathBuf> 
         if !is_executable(&resolved) {
             continue;
         }
-        return Some(resolved);
+        return Some(candidate);
     }
     None
 }
@@ -497,6 +593,7 @@ fn run_python_batch(
     root: &Path,
     python: &Path,
     path_entries: &[PathBuf],
+    timeout: Duration,
 ) -> BatchAnalysis {
     if sources.is_empty() {
         return BatchAnalysis::Values(Vec::new());
@@ -540,7 +637,7 @@ fn run_python_batch(
         ..BoundedProcessOptions::default()
     };
     let output =
-        bounded_process::wait_with_timeout_and_options(child, TIMEOUT, || false, || false, options);
+        bounded_process::wait_with_timeout_and_options(child, timeout, || false, || false, options);
     let _ = writer.join();
     let Ok(output) = output else {
         return BatchAnalysis::Unclear;
@@ -548,8 +645,10 @@ fn run_python_batch(
     if output.kind != BoundedProcessOutcomeKind::Exited {
         return BatchAnalysis::Unclear;
     }
-    if !output.status.is_some_and(|status| status.success())
-        || output.stdout_dropped_bytes != 0
+    if !output.status.is_some_and(|status| status.success()) {
+        return BatchAnalysis::Unclear;
+    }
+    if output.stdout_dropped_bytes != 0
         || output.stderr_dropped_bytes != 0
         || !output.stderr.is_empty()
         || !output.stdout.ends_with(b"\n")
@@ -621,6 +720,12 @@ mod tests {
             .join("tests/corpus/apps/issue1542-docstring-scaffold-phrase/fixtures/fake_python3.sh")
     }
 
+    fn hanging_python_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/corpus/apps/issue1542-docstring-scaffold-phrase/fixtures/hanging_python3.sh",
+        )
+    }
+
     const WORKING_SOURCE: &str =
         "\"\"\"hello world\"\"\"\nimport sys\nprint(sys.argv[1].upper())\n";
 
@@ -664,5 +769,54 @@ mod tests {
         let path = std::env::join_paths([outside.path()]).unwrap();
         let entries = safe_path_entries(Some(path.as_os_str()), root.path());
         assert!(find_python3_in_entries(&entries, root.path()).is_none());
+    }
+
+    #[test]
+    fn python_timeout_does_not_grow_launches_with_files() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        symlink(hanging_python_fixture(), outside.path().join("python3")).unwrap();
+        let path = std::env::join_paths([outside.path()]).unwrap();
+        let mut workspace = super::super::WorkspaceEvidence::default();
+        let mut required = Vec::new();
+        for index in 0..6 {
+            let rel = format!("case{index}/cli.py");
+            let full = root.path().join(&rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, WORKING_SOURCE).unwrap();
+            let file = super::super::SourceFile::new_with_route_bound_at_root(
+                rel.clone(),
+                WORKING_SOURCE.to_string(),
+                true,
+                root.path(),
+            );
+            workspace.source_files.push(file);
+            required.push(rel);
+        }
+        prime_workspace_with(
+            &mut workspace,
+            root.path(),
+            Some(path.as_os_str()),
+            Duration::from_millis(500),
+        );
+        let launches = || {
+            std::fs::read_to_string(outside.path().join("launches"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert_eq!(launches(), 1);
+        assert!(
+            workspace
+                .source_files
+                .iter()
+                .all(|file| file.python_input_processing == Some(false))
+        );
+        assert!(!super::super::has_implementation_artifact(
+            root.path(),
+            &required,
+            &workspace,
+        ));
+        assert_eq!(launches(), 1);
     }
 }
