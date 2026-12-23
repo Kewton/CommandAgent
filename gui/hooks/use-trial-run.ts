@@ -32,6 +32,7 @@ export function useTrialRun(
   });
   const terminal = useTrialTerminal({
     created: monitor.created,
+    reconnectExisting: monitor.reconnectExisting,
     recordError: compose.recordError,
     rejectTrialToken: compose.rejectTrialToken,
     resumeForDirective: monitor.resumeForDirective,

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
-import { describeError } from "../lib/errors";
+import { describeError, GuiRequestError } from "../lib/errors";
 import { elapsedLabel } from "../lib/format";
 import {
   checkAgainDirective as checkSessionAgain,
@@ -30,6 +30,7 @@ import type { ScreenStage } from "./use-trial-compose";
 
 type UseTrialTerminalProps = {
   created: CreatedSession | null;
+  reconnectExisting: (requestedId?: string) => Promise<boolean>;
   recordError: (reason: unknown) => void;
   rejectTrialToken: (reason: unknown, rejectedValue: string) => boolean;
   resumeForDirective: (processGeneration: string) => void;
@@ -46,8 +47,8 @@ type UseTrialTerminalProps = {
 
 export function useTrialTerminal(props: UseTrialTerminalProps) {
   const {
-    created, recordError, rejectTrialToken, resumeForDirective, session, setBusy,
-    setError, setErrorReconnectSessionId, setStage, setWorkspaceLease, stage,
+    created, reconnectExisting, recordError, rejectTrialToken, resumeForDirective, session,
+    setBusy, setError, setErrorReconnectSessionId, setStage, setWorkspaceLease, stage,
     terminalHeading, trialToken,
   } = props;
   const terminalRef = useRef<HTMLElement>(null);
@@ -92,7 +93,9 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
       return;
     }
     const heading = terminalHeading(session);
-    const marker = session.gate === "gate_3" ? "✔" : "✗";
+    const marker = session.status === "verdict_pending"
+      ? "!"
+      : session.gate === "gate_3" ? "✔" : "✗";
     const previousTitle = preTerminalTitleRef.current ?? document.title;
     document.title = `${marker} ${heading} | CommandAgent`;
 
@@ -198,6 +201,14 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
       setWorkspaceLease(null);
       resumeForDirective(continuation.process_generation);
     } catch (reason) {
+      if (
+        reason instanceof GuiRequestError &&
+        (reason.code === "trial_confirmation_stale" || reason.status === 412)
+      ) {
+        setDirective(null);
+        setDirectivePermission(null);
+        setDirectiveTargets([]);
+      }
       recordError(reason);
     } finally {
       setBusy(false);
@@ -210,7 +221,11 @@ export function useTrialTerminal(props: UseTrialTerminalProps) {
     setError(null);
     setErrorReconnectSessionId(null);
     try {
-      setCheckAgainResult(await checkSessionAgain(trialToken, created.id));
+      const result = await checkSessionAgain(trialToken, created.id);
+      setCheckAgainResult(result);
+      if (result.state === "passed") {
+        await reconnectExisting(created.id);
+      }
     } catch (reason) {
       recordError(reason);
     } finally {

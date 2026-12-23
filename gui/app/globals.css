@@ -3171,6 +3171,16 @@ a.runtime-badge:focus-visible {
   color: var(--danger);
 }
 
+.session-status.verdict_pending {
+  background: color-mix(in srgb, var(--warning) 14%, var(--surface));
+  color: var(--warning);
+}
+
+.session-status.verdict_pending::before,
+.session-list .session-segment.verdict_pending::before {
+  content: "! ";
+}
+
 .session-list .session-segments {
   grid-column: 1 / -1;
   display: flex;
@@ -3203,6 +3213,10 @@ a.runtime-badge:focus-visible {
 .session-list .session-segment.failed,
 .session-list .session-segment.unreadable {
   color: var(--danger);
+}
+
+.session-list .session-segment.verdict_pending {
+  color: var(--warning);
 }
 
 .session-list a {
@@ -3713,6 +3727,10 @@ a.runtime-badge:focus-visible {
 
 .verdict-card {
   grid-area: verdict;
+}
+
+.verdict-card[data-status="verdict_pending"] h2 {
+  color: var(--warning);
 }
 
 .next-action-card {

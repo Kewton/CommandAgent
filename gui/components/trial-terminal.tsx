@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 
 import type { TrialRunState } from "../hooks/use-trial-run";
 import { trialRoutePath } from "../lib/base-path";
-import { byteLabel, trialGateLabel } from "../lib/format";
+import { byteLabel, trialGateLabel, trialStatusLabel } from "../lib/format";
 import type {
   BoundedText,
   FailureDiagnostics,
@@ -44,7 +44,9 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
     directive !== null && directive.selection_required === true && directive.directive_hash === null;
   const selectionReady =
     directivePermission === "any_file" ||
-    (directivePermission === "only_these_files" && directiveTargets.length > 0);
+    (directivePermission === "only_these_files" &&
+      directiveTargets.length > 0 &&
+      targetDraft.trim() === "");
   const receiptConfirmReady =
     directive !== null &&
     directive.directive_hash !== null &&
@@ -77,7 +79,7 @@ export function TrialTerminal({ run }: { run: TrialRunState }) {
           ref={terminalRef}
           tabIndex={-1}
         >
-          <article className="panel verdict-card">
+          <article className="panel verdict-card" data-status={session.status}>
             <span className="panel-index">
               実行結果 / {session.gate === "gate_3" ? "Gate 3" : "Gate 4"}
             </span>
@@ -668,6 +670,7 @@ function statusSummary(status: string): string {
     case "interrupted": return "実行は中断されました。";
     case "starting": return "実行を開始しています。";
     case "running": return "実行中です。";
+    case "verdict_pending": return `${trialStatusLabel(status)}です。`;
     default: return "詳しい状態は下の受入シートで確認してください。";
   }
 }
