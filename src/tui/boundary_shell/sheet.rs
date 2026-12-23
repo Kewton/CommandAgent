@@ -317,12 +317,13 @@ fn follow_up_section(projection: &FollowUpProjection) -> String {
     let confirmation_source = projection
         .confirmation_source
         .as_deref()
-        .unwrap_or("not recorded");
+        .map(|source| format!("- Confirmation source: {source}\n"))
+        .unwrap_or_default();
     format!(
         "\n\n## 6. Follow-up host verdict\n\n\
          - Verdict: {}\n\
          - Confirmed: {}\n\
-         - Confirmation source: {confirmation_source}\n\
+         {confirmation_source}\
          - Inspection incomplete: {}\n\
          - Permission: {}\n\
          - Targets: {}\n\

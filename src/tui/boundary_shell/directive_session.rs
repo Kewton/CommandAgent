@@ -124,19 +124,7 @@ pub fn record_latest_result(
     let projection = super::directive::follow_up_scope::project_follow_up(&events);
     let follow_up = match projection {
         Some(projection)
-            if projection.inspection_incomplete && projection.directive_hash.is_empty() =>
-        {
-            bail!(
-                "{}",
-                projection.stop_reason.unwrap_or_else(|| {
-                    "could not confirm: follow-up records are incomplete".to_string()
-                })
-            );
-        }
-        Some(projection)
-            if projection.inspection_incomplete
-                && projection.directive_round == round
-                && projection.directive_target_run_id == target_run_id =>
+            if super::directive::directive_hash_suffix(&projection.directive_hash).is_err() =>
         {
             bail!(
                 "{}",
@@ -169,7 +157,12 @@ pub fn record_latest_result(
                     }
                 })
                 .unwrap_or_else(|| "not_recorded".to_string());
-            (projection.state.as_str().to_string(), stop_reason)
+            let verdict = if projection.inspection_incomplete {
+                "failed".to_string()
+            } else {
+                projection.state.as_str().to_string()
+            };
+            (verdict, stop_reason)
         }
         None => {
             let event = latest_stop_event(&events)?;
@@ -1299,5 +1292,80 @@ mod tests {
         let persisted = record_latest_result(&sessions, "run-001", 2, &events, None).unwrap();
         let result = persisted.session().rounds[1].result.as_ref().unwrap();
         assert_eq!(result.verdict, "completed");
+    }
+
+    #[test]
+    fn matching_round_incomplete_comparison_records_failed_not_success() {
+        let root = tempfile::tempdir().unwrap();
+        let artifacts = root.path().join("boundary-directives");
+        let sessions = root.path().join("boundary-sessions");
+        let first = super::super::directive::persist_at_epoch_for_test(
+            &artifacts,
+            "first instruction",
+            "run-001",
+            1,
+            10,
+        )
+        .unwrap();
+        record_directive(&sessions, &artifacts, &first).unwrap();
+        let events = root.path().join("events.jsonl");
+        let lines = [
+            serde_json::json!({
+                "event": "human_directive_continuation_started",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "host_verdict_required": true,
+            }),
+            serde_json::json!({
+                "event": "tui_command_stop",
+                "ok": true,
+                "status": "completed",
+                "assurance_level": "full",
+                "final_acceptance_status": "full_success",
+                "effective_profile": "python-cli",
+            }),
+            serde_json::json!({
+                "event": "follow_up_host_verdict",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": false,
+                "verdict": "failed",
+                "inspection_incomplete": true,
+                "stop_reason": "could not confirm: inspection incomplete",
+                "changed_files": [],
+                "changed_file_count": 0,
+                "changes": [],
+                "out_of_target_files": [],
+                "out_of_target_count": 0,
+                "excluded_locations": [],
+                "permission": "any_file",
+                "targets": [],
+                "check_results": [],
+            }),
+            serde_json::json!({
+                "event": "human_directive_continuation_stopped",
+                "directive_hash": first.hash(),
+                "directive_round": 1,
+                "directive_target_run_id": "run-001",
+                "ok": false,
+                "stop_reason": "could not confirm: inspection incomplete",
+            }),
+        ];
+        std::fs::write(
+            &events,
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let persisted = record_latest_result(&sessions, "run-001", 1, &events, None).unwrap();
+        let result = persisted.session().rounds[0].result.as_ref().unwrap();
+        assert_eq!(result.verdict, "failed");
+        assert!(result.stop_reason.contains("could not confirm"));
     }
 }

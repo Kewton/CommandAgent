@@ -236,9 +236,9 @@ pub async fn status(
     let events = parse_events(&text)?;
     let follow_up = project_follow_up(&events);
     let follow_up_state = follow_up.as_ref().map(|projection| projection.state);
-    let follow_up_pending = follow_up_state == Some(FollowUpVerdictState::Pending);
-    let follow_up_running = follow_up_state == Some(FollowUpVerdictState::Running);
-    let follow_up_failed = follow_up_state == Some(FollowUpVerdictState::Failed);
+    let process_alive_current = process_generation.is_some();
+    let (follow_up_pending, follow_up_running, follow_up_failed) =
+        follow_up_visibility(follow_up_state, process_alive_current);
     let (current_event_start, interval_index) = display_event_interval(&events);
     let continuation_index = current_event_start.checked_sub(1);
     let current_events = &events[current_event_start..];
@@ -1113,6 +1113,21 @@ pub(super) enum CurrentTerminalState {
     Ready,
 }
 
+fn follow_up_visibility(
+    state: Option<FollowUpVerdictState>,
+    process_alive: bool,
+) -> (bool, bool, bool) {
+    let pending = state == Some(FollowUpVerdictState::Pending) && !process_alive;
+    let running = state == Some(FollowUpVerdictState::Running)
+        || (process_alive
+            && matches!(
+                state,
+                Some(FollowUpVerdictState::Pending | FollowUpVerdictState::Failed)
+            ));
+    let failed = state == Some(FollowUpVerdictState::Failed) && !process_alive;
+    (pending, running, failed)
+}
+
 pub(super) fn terminal_failed_event(event: &Value) -> bool {
     event.get("ok").and_then(Value::as_bool) == Some(false)
         || matches!(
@@ -1419,6 +1434,31 @@ mod tests {
         ];
 
         assert_eq!(display_event_interval(&events), (2, 2));
+    }
+
+    #[test]
+    fn follow_up_state_is_running_while_the_current_process_is_alive() {
+        assert_eq!(
+            follow_up_visibility(Some(FollowUpVerdictState::Failed), true),
+            (false, true, false)
+        );
+        assert_eq!(
+            follow_up_visibility(Some(FollowUpVerdictState::Failed), false),
+            (false, false, true)
+        );
+        assert_eq!(
+            follow_up_visibility(Some(FollowUpVerdictState::Pending), true),
+            (false, true, false)
+        );
+        assert_eq!(
+            follow_up_visibility(Some(FollowUpVerdictState::Pending), false),
+            (true, false, false)
+        );
+        assert_eq!(
+            follow_up_visibility(Some(FollowUpVerdictState::Running), false),
+            (false, true, false)
+        );
+        assert_eq!(follow_up_visibility(None, true), (false, false, false));
     }
 
     #[test]

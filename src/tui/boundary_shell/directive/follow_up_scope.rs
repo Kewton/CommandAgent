@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -56,6 +58,114 @@ fn is_false(value: &bool) -> bool {
 
 fn map_is_empty(map: &BTreeMap<String, String>) -> bool {
     map.is_empty()
+}
+
+pub const ACCEPTANCE_SNAPSHOT_MISMATCH_REASON: &str =
+    "could not confirm. Make another follow-up request.";
+const ACCEPTANCE_SNAPSHOT_SCHEMA_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUpAcceptanceSnapshot {
+    schema_version: u8,
+    pub directive_hash: String,
+    pub directive_round: u32,
+    pub directive_target_run_id: String,
+    pub entries: BTreeMap<String, SnapshotEntry>,
+}
+
+fn acceptance_snapshot_path(state_root: &Path, directive_hash: &str) -> anyhow::Result<PathBuf> {
+    let suffix = super::directive_hash_suffix(directive_hash)?;
+    Ok(state_root
+        .join("boundary-follow-up-acceptance")
+        .join(format!("{suffix}.json")))
+}
+
+pub fn persist_acceptance_snapshot(
+    state_root: &Path,
+    directive_hash: &str,
+    directive_round: u32,
+    directive_target_run_id: &str,
+    entries: &BTreeMap<String, SnapshotEntry>,
+) -> anyhow::Result<()> {
+    let snapshot = FollowUpAcceptanceSnapshot {
+        schema_version: ACCEPTANCE_SNAPSHOT_SCHEMA_VERSION,
+        directive_hash: directive_hash.to_string(),
+        directive_round,
+        directive_target_run_id: directive_target_run_id.to_string(),
+        entries: entries.clone(),
+    };
+    validate_acceptance_snapshot(
+        &snapshot,
+        directive_hash,
+        directive_round,
+        directive_target_run_id,
+    )?;
+    let path = acceptance_snapshot_path(state_root, directive_hash)?;
+    let mut bytes = serde_json::to_vec_pretty(&snapshot)?;
+    bytes.push(b'\n');
+    std::fs::create_dir_all(
+        path.parent()
+            .context("acceptance snapshot parent is unavailable")?,
+    )?;
+    if path.is_file() {
+        let existing = std::fs::read(&path)
+            .with_context(|| format!("read follow-up acceptance snapshot {}", path.display()))?;
+        if existing != bytes {
+            bail!("follow-up acceptance snapshot collision or stale snapshot");
+        }
+    } else {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("create follow-up acceptance snapshot {}", path.display()))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+pub fn load_acceptance_snapshot(
+    state_root: &Path,
+    directive_hash: &str,
+    directive_round: u32,
+    directive_target_run_id: &str,
+) -> anyhow::Result<Option<FollowUpAcceptanceSnapshot>> {
+    let path = acceptance_snapshot_path(state_root, directive_hash)?;
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read follow-up acceptance snapshot {}", path.display()));
+        }
+    };
+    let snapshot: FollowUpAcceptanceSnapshot = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse follow-up acceptance snapshot {}", path.display()))?;
+    validate_acceptance_snapshot(
+        &snapshot,
+        directive_hash,
+        directive_round,
+        directive_target_run_id,
+    )?;
+    Ok(Some(snapshot))
+}
+
+fn validate_acceptance_snapshot(
+    snapshot: &FollowUpAcceptanceSnapshot,
+    directive_hash: &str,
+    directive_round: u32,
+    directive_target_run_id: &str,
+) -> anyhow::Result<()> {
+    if snapshot.schema_version != ACCEPTANCE_SNAPSHOT_SCHEMA_VERSION
+        || snapshot.directive_hash != directive_hash
+        || snapshot.directive_round != directive_round
+        || snapshot.directive_target_run_id != directive_target_run_id
+    {
+        bail!("follow-up acceptance snapshot identity is invalid");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +246,25 @@ pub fn evaluate_host_verdict(
     check_ids: &[String],
     limits: SnapshotLimits,
 ) -> HostVerdict {
+    evaluate_host_verdict_with_capture(
+        workspace, baseline, pinned, child, check_ids, limits, None, None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "captured snapshot and pinned acceptance are explicit host verdict inputs"
+)]
+pub fn evaluate_host_verdict_with_capture(
+    workspace: &Path,
+    baseline: &FollowUpBaseline,
+    pinned: &PinnedContractChecks,
+    child: HostChildOutcome<'_>,
+    check_ids: &[String],
+    limits: SnapshotLimits,
+    captured: Option<anyhow::Result<CapturedWorkspace>>,
+    pinned_acceptance: Option<&FollowUpAcceptanceSnapshot>,
+) -> HostVerdict {
     let HostChildOutcome {
         ok: child_ok,
         output: child_output,
@@ -145,13 +274,21 @@ pub fn evaluate_host_verdict(
     } = child;
     let child_verification_error = child_verification.err();
     let child_verification_ok = child_verification_error.is_none();
+    let acceptance_ok = child_ok && child_verification_ok;
     let mut inspection_incomplete = false;
-    let (pre, comparison_error) = match capture_against_baseline(workspace, baseline, limits) {
-        Ok(captured) => (Some(captured), None),
-        Err(error) => {
+    let (pre, comparison_error) = match captured {
+        Some(Ok(captured)) => (Some(captured), None),
+        Some(Err(error)) => {
             inspection_incomplete = true;
             (None, Some(error.to_string()))
         }
+        None => match capture_against_baseline(workspace, baseline, limits) {
+            Ok(captured) => (Some(captured), None),
+            Err(error) => {
+                inspection_incomplete = true;
+                (None, Some(error.to_string()))
+            }
+        },
     };
     let (diff, mut excluded_locations) = match &pre {
         Some(captured) => (captured.diff.clone(), captured.excluded_locations.clone()),
@@ -168,6 +305,8 @@ pub fn evaluate_host_verdict(
             &captured.entries,
             limits,
             &mut inspection_incomplete,
+            acceptance_ok,
+            pinned_acceptance.map(|snapshot| &snapshot.entries),
         );
         if !run.excluded_locations.is_empty() {
             let mut merged = excluded_locations
@@ -188,6 +327,7 @@ pub fn evaluate_host_verdict(
             result: "could not confirm".to_string(),
         });
     }
+    let acceptance_mismatch = check_failure.as_deref() == Some(ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
     let scope_ok = comparison_error.is_none() && diff.out_of_target_files.is_empty();
     let passed = child_ok
         && child_verification_ok
@@ -210,6 +350,8 @@ pub fn evaluate_host_verdict(
         .or_else(|| child_error.map(str::to_string));
     let error_message = if passed {
         "completed".to_string()
+    } else if acceptance_mismatch {
+        ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()
     } else if !diff.out_of_target_files.is_empty() {
         let scope_message = out_of_target_message(&diff);
         match base_error {
@@ -223,6 +365,8 @@ pub fn evaluate_host_verdict(
     };
     let stop_reason = if passed {
         "completed".to_string()
+    } else if acceptance_mismatch {
+        ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()
     } else if let Some(error) = comparison_error.as_deref() {
         append_changed_files(error, &diff)
     } else if let Some(reason) = child_stop_reason {
@@ -233,6 +377,7 @@ pub fn evaluate_host_verdict(
     let confirmation_source = if pinned.contract_absent
         && pinned.contract.is_none()
         && pinned.pin_error.is_none()
+        && acceptance_ok
         && confirmed
         && check_failure.is_none()
         && !inspection_incomplete
@@ -277,6 +422,8 @@ fn run_pinned_checks(
     pre_entries: &BTreeMap<String, SnapshotEntry>,
     limits: SnapshotLimits,
     inspection_incomplete: &mut bool,
+    acceptance_ok: bool,
+    pinned_acceptance: Option<&BTreeMap<String, SnapshotEntry>>,
 ) -> PinnedCheckRun {
     if let Some(error) = pinned.pin_error.as_deref() {
         return PinnedCheckRun {
@@ -290,6 +437,42 @@ fn run_pinned_checks(
         };
     }
     if pinned.contract_absent && pinned.contract.is_none() {
+        if let Some(pinned_entries) = pinned_acceptance
+            && pre_entries != pinned_entries
+        {
+            return PinnedCheckRun {
+                confirmed: false,
+                results: vec![
+                    CheckResult {
+                        id: "child_last_acceptance".to_string(),
+                        result: "not run".to_string(),
+                    },
+                    CheckResult {
+                        id: "workspace_after_check".to_string(),
+                        result: "not run".to_string(),
+                    },
+                ],
+                failure_reason: Some(ACCEPTANCE_SNAPSHOT_MISMATCH_REASON.to_string()),
+                excluded_locations: Vec::new(),
+            };
+        }
+        if !acceptance_ok {
+            return PinnedCheckRun {
+                confirmed: false,
+                results: vec![
+                    CheckResult {
+                        id: "child_last_acceptance".to_string(),
+                        result: "not run".to_string(),
+                    },
+                    CheckResult {
+                        id: "workspace_after_check".to_string(),
+                        result: "not run".to_string(),
+                    },
+                ],
+                failure_reason: None,
+                excluded_locations: Vec::new(),
+            };
+        }
         return match capture_against_baseline(workspace, baseline, limits) {
             Ok(post) => {
                 let mut results = Vec::new();
@@ -895,6 +1078,7 @@ pub struct CheckAgainRecords {
     pub baseline: FollowUpBaseline,
     pub pinned: PinnedContractChecks,
     pub check_ids: Vec<String>,
+    pub acceptance_snapshot: Option<FollowUpAcceptanceSnapshot>,
 }
 
 pub fn load_check_again_records(
@@ -944,11 +1128,24 @@ pub fn load_check_again_records(
     if pinned.pin_error.is_some() || (pinned.contract.is_none() && !pinned.contract_absent) {
         return Err(CheckAgainError::RecordsUnavailable);
     }
+    let acceptance_snapshot = if pinned.contract_absent && pinned.contract.is_none() {
+        let snapshot = load_acceptance_snapshot(
+            state_root,
+            &projection.directive_hash,
+            projection.directive_round,
+            &projection.directive_target_run_id,
+        )
+        .map_err(|_| CheckAgainError::RecordsUnavailable)?;
+        Some(snapshot.ok_or(CheckAgainError::RecordsUnavailable)?)
+    } else {
+        None
+    };
     Ok(CheckAgainRecords {
         projection,
         baseline,
         pinned,
         check_ids: freeze.artifact().check_ids.clone(),
+        acceptance_snapshot,
     })
 }
 
@@ -973,7 +1170,7 @@ pub fn run_check_again(
     records: &CheckAgainRecords,
     limits: SnapshotLimits,
 ) -> anyhow::Result<HostVerdict> {
-    let verdict = evaluate_host_verdict(
+    let verdict = evaluate_host_verdict_with_capture(
         workspace,
         &records.baseline,
         &records.pinned,
@@ -986,6 +1183,8 @@ pub fn run_check_again(
         },
         &records.check_ids,
         limits,
+        None,
+        records.acceptance_snapshot.as_ref(),
     );
     emit_host_verdict(
         events_path,
@@ -1784,6 +1983,179 @@ mod tests {
                 .check_results
                 .iter()
                 .any(|item| { item.id == "child_last_acceptance" && item.result == "passed" })
+        );
+    }
+
+    #[test]
+    fn contract_absent_child_failure_is_not_run_without_source() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let baseline = capture_baseline(
+            root,
+            &root.join("state"),
+            &format!("sha256:{}", "b".repeat(64)),
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            None,
+        )
+        .unwrap();
+        let pinned = PinnedContractChecks {
+            contract_absent: true,
+            deliverables: vec!["README.md".to_string()],
+            ..PinnedContractChecks::default()
+        };
+        let verdict = evaluate_host_verdict(
+            root,
+            &baseline,
+            &pinned,
+            HostChildOutcome {
+                ok: true,
+                output: Some("done".to_string()),
+                error: None,
+                stop_reason: None,
+                verification: Err("not full".to_string()),
+            },
+            &["N1".to_string()],
+            SnapshotLimits::default(),
+        );
+        assert!(!verdict.passed);
+        assert!(!verdict.confirmed);
+        assert!(verdict.confirmation_source.is_none());
+        assert!(
+            verdict
+                .check_results
+                .iter()
+                .any(|item| { item.id == "child_last_acceptance" && item.result == "not run" })
+        );
+    }
+
+    #[test]
+    fn contract_absent_pinned_acceptance_rejects_later_changes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let state = tempfile::tempdir().unwrap();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let hash = format!("sha256:{}", "c".repeat(64));
+        let baseline = capture_baseline(
+            root,
+            state.path(),
+            &hash,
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            None,
+        )
+        .unwrap();
+        let pinned = PinnedContractChecks {
+            contract_absent: true,
+            deliverables: vec!["README.md".to_string()],
+            ..PinnedContractChecks::default()
+        };
+        let limits = SnapshotLimits::default();
+        let accepted = capture_against_baseline(root, &baseline, limits).unwrap();
+        persist_acceptance_snapshot(state.path(), &hash, 1, "run-001", &accepted.entries).unwrap();
+        let snapshot = load_acceptance_snapshot(state.path(), &hash, 1, "run-001")
+            .unwrap()
+            .unwrap();
+        let unchanged = evaluate_host_verdict_with_capture(
+            root,
+            &baseline,
+            &pinned,
+            HostChildOutcome {
+                ok: true,
+                output: Some("done".to_string()),
+                error: None,
+                stop_reason: None,
+                verification: Ok(()),
+            },
+            &["N1".to_string()],
+            limits,
+            None,
+            Some(&snapshot),
+        );
+        assert!(unchanged.passed, "{}", unchanged.stop_reason);
+        assert_eq!(
+            unchanged.confirmation_source.as_deref(),
+            Some("confirmed by the child's last acceptance")
+        );
+
+        std::fs::write(root.join("README.md"), "changed\n").unwrap();
+        let changed = evaluate_host_verdict_with_capture(
+            root,
+            &baseline,
+            &pinned,
+            HostChildOutcome {
+                ok: true,
+                output: Some("done".to_string()),
+                error: None,
+                stop_reason: None,
+                verification: Ok(()),
+            },
+            &["N1".to_string()],
+            limits,
+            None,
+            Some(&snapshot),
+        );
+        assert!(!changed.passed);
+        assert_eq!(changed.stop_reason, ACCEPTANCE_SNAPSHOT_MISMATCH_REASON);
+        assert!(changed.confirmation_source.is_none());
+        assert!(
+            changed
+                .check_results
+                .iter()
+                .any(|item| { item.id == "child_last_acceptance" && item.result == "not run" })
+        );
+    }
+
+    #[test]
+    fn contract_absent_change_between_snapshots_fails() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        std::fs::write(root.join("README.md"), "doc\n").unwrap();
+        let hash = format!("sha256:{}", "e".repeat(64));
+        let baseline = capture_baseline(
+            root,
+            &root.join("state"),
+            &hash,
+            1,
+            "run-001",
+            FollowUpScope::any_file(),
+            None,
+        )
+        .unwrap();
+        let pinned = PinnedContractChecks {
+            contract_absent: true,
+            deliverables: vec!["README.md".to_string()],
+            ..PinnedContractChecks::default()
+        };
+        let limits = SnapshotLimits::default();
+        let captured = capture_against_baseline(root, &baseline, limits).unwrap();
+        std::fs::write(root.join("README.md"), "changed\n").unwrap();
+        let verdict = evaluate_host_verdict_with_capture(
+            root,
+            &baseline,
+            &pinned,
+            HostChildOutcome {
+                ok: true,
+                output: Some("done".to_string()),
+                error: None,
+                stop_reason: None,
+                verification: Ok(()),
+            },
+            &["N1".to_string()],
+            limits,
+            Some(Ok(captured)),
+            None,
+        );
+        assert!(!verdict.passed);
+        assert!(verdict.confirmation_source.is_none());
+        assert!(
+            verdict
+                .check_results
+                .iter()
+                .any(|item| { item.id == "workspace_after_check" && item.result == "failed" })
         );
     }
 }

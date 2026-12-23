@@ -292,6 +292,20 @@ async fn session_projection(
         .as_ref()
         .map(|projection| FollowUpSummary::from_projection(projection, execution_root));
     let segments = session_segments(&events, running_under_lease);
+    if running_under_lease
+        && follow_up_state == Some(FollowUpVerdictState::Failed)
+        && follow_up
+            .as_ref()
+            .is_some_and(|projection| !projection.later_run_started)
+    {
+        return SessionProjection {
+            gate: Some("gate_2"),
+            status: "running".to_string(),
+            failure_diagnostics: FailureDiagnostics::default(),
+            segments,
+            follow_up: follow_up_summary,
+        };
+    }
     if follow_up_state == Some(FollowUpVerdictState::Pending) {
         return SessionProjection {
             gate: Some("gate_2"),
@@ -758,6 +772,13 @@ mod tests {
                 end(false),
             ]
         };
+        write(&unresolved());
+        let projection = session_projection(&path, temp.path(), true).await;
+        assert_eq!(projection.status, "running");
+        assert_eq!(projection.gate, Some("gate_2"));
+        let projection = session_projection(&path, temp.path(), false).await;
+        assert_eq!(projection.status, "failed");
+        assert_eq!(projection.gate, Some("gate_4"));
         let mut running = unresolved();
         running.push(serde_json::json!({"event": "run_start"}));
         write(&running);
@@ -804,18 +825,20 @@ mod tests {
             "stop_reason": "completed",
         }));
         write(&succeeded);
-        let projection = session_projection(&path, temp.path(), false).await;
-        assert_ne!(projection.status, "completed");
-        assert_eq!(projection.status, "failed");
-        assert_eq!(projection.gate, Some("gate_4"));
-        assert!(
-            projection
-                .failure_diagnostics
-                .stop_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains("follow-up confirmation still pending")),
-            "{:?}",
-            projection.failure_diagnostics
-        );
+        for running_under_lease in [false, true] {
+            let projection = session_projection(&path, temp.path(), running_under_lease).await;
+            assert_ne!(projection.status, "completed");
+            assert_eq!(projection.status, "failed");
+            assert_eq!(projection.gate, Some("gate_4"));
+            assert!(
+                projection
+                    .failure_diagnostics
+                    .stop_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("follow-up confirmation still pending")),
+                "{:?}",
+                projection.failure_diagnostics
+            );
+        }
     }
 }

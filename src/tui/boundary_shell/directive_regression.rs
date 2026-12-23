@@ -109,6 +109,7 @@ pub fn freeze_from_full(
         target_run_id,
         profile,
         intent,
+        "",
         check_ids,
     )
 }
@@ -129,6 +130,29 @@ pub fn freeze_from_full_with_workspace(
         target_run_id,
         profile,
         intent,
+        "",
+        check_ids,
+    )
+}
+
+pub fn freeze_from_full_with_workspace_request(
+    root: &Path,
+    workspace: &Path,
+    events_path: &Path,
+    target_run_id: &str,
+    profile: &str,
+    intent: &str,
+    request: &str,
+    check_ids: &[String],
+) -> anyhow::Result<PersistedRegressionFreeze> {
+    freeze_from_full_inner(
+        root,
+        Some(workspace),
+        events_path,
+        target_run_id,
+        profile,
+        intent,
+        request,
         check_ids,
     )
 }
@@ -144,6 +168,7 @@ fn freeze_from_full_inner(
     target_run_id: &str,
     profile: &str,
     intent: &str,
+    request: &str,
     check_ids: &[String],
 ) -> anyhow::Result<PersistedRegressionFreeze> {
     let event = latest_stop_event(events_path)?;
@@ -166,7 +191,7 @@ fn freeze_from_full_inner(
     if unique.len() != check_ids.len() || unique.iter().any(|check| check.trim().is_empty()) {
         bail!("regression freeze check IDs must be non-empty and unique");
     }
-    let pinned = match pin_verified_contract(workspace, events_path, profile) {
+    let pinned = match pin_verified_contract(workspace, events_path, profile, request) {
         Ok(pinned) => pinned,
         Err(reason) => PinnedContractChecks {
             pin_error: Some(reason),
@@ -219,6 +244,7 @@ fn pin_verified_contract(
     workspace: Option<&Path>,
     events_path: &Path,
     profile: &str,
+    request_goal: &str,
 ) -> Result<PinnedContractChecks, String> {
     let workspace = workspace.ok_or_else(|| {
         "the follow-up workspace was unavailable when the checks were pinned".to_string()
@@ -254,26 +280,25 @@ fn pin_verified_contract(
         .or_else(|| bound.and_then(|event| non_empty(string(event, "completion_contract_path"))));
     let Some(contract_raw) = contract_raw else {
         let profile_id = crate::planner::profile::ProfileId::parse(profile);
+        if matches!(profile_id, crate::planner::profile::ProfileId::Other(_)) {
+            return Err(
+                "the completion contract requirement for the confirmed profile could not be determined"
+                    .to_string(),
+            );
+        }
         let runtime = crate::planner::profile::resolve_profile_runtime(profile);
-        let goal = interval
-            .iter()
-            .rev()
-            .find(|event| string(event, "event") == Some("tui_command_start"))
-            .and_then(|event| string(event, "goal"))
-            .unwrap_or("");
-        let capabilities = interval
-            .iter()
-            .rev()
-            .find_map(|event| event.get("required_capabilities").and_then(Value::as_array))
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if runtime.requires_completion_contract(&profile_id, goal, &capabilities) {
+        let mut capabilities = runtime.required_capabilities(request_goal);
+        for event in interval {
+            let Some(items) = event.get("required_capabilities").and_then(Value::as_array) else {
+                continue;
+            };
+            for capability in items.iter().filter_map(Value::as_str) {
+                if !capabilities.iter().any(|existing| existing == capability) {
+                    capabilities.push(capability.to_string());
+                }
+            }
+        }
+        if runtime.requires_completion_contract(&profile_id, request_goal, &capabilities) {
             return Err(
                 "the last successful interval did not record a completion contract path"
                     .to_string(),
@@ -795,13 +820,14 @@ mod tests {
             })
         };
         std::fs::write(&events, format!("{}\n", stop("data"))).unwrap();
-        let freeze = freeze_from_full_with_workspace(
+        let freeze = freeze_from_full_with_workspace_request(
             &workspace.join("freezes"),
             workspace,
             &events,
             "run-001",
             "data",
             "inspect",
+            "analyze sales CSV",
             &["C1".to_string()],
         )
         .unwrap();
@@ -809,6 +835,29 @@ mod tests {
         assert!(pinned.contract_absent);
         assert!(pinned.contract.is_none());
         assert!(pinned.pin_error.is_none());
+
+        std::fs::write(&events, format!("{}\n", stop("python-cli"))).unwrap();
+        let freeze = freeze_from_full_with_workspace_request(
+            &workspace.join("freezes"),
+            workspace,
+            &events,
+            "run-001",
+            "python-cli",
+            "create",
+            "create a Python CLI",
+            &["C1".to_string()],
+        )
+        .unwrap();
+        let pinned = &freeze.artifact().pinned;
+        assert!(!pinned.contract_absent);
+        assert!(pinned.contract.is_none());
+        assert!(
+            pinned
+                .pin_error
+                .as_deref()
+                .is_some_and(|reason| reason.contains("completion contract path")),
+            "{pinned:?}"
+        );
 
         std::fs::write(&events, format!("{}\n", stop("nextjs"))).unwrap();
         let freeze = freeze_from_full_with_workspace(

@@ -765,13 +765,14 @@ impl BoundaryShell {
                     )?;
                     freeze
                 } else {
-                    directive_regression::freeze_from_full_with_workspace(
+                    directive_regression::freeze_from_full_with_workspace_request(
                         &self.regression_freeze_root,
                         workspace,
                         events_path,
                         &directive.artifact().target_run_id,
                         &identity.profile,
                         &identity.intent,
+                        &identity.request,
                         &identity.contract_checks,
                     )?
                 };
@@ -958,7 +959,7 @@ impl BoundaryShell {
                     directive::follow_up_scope::workspace_from_plan_path(&continuation.plan_path)
                         .or_else(|| self.workspace_root.clone())
                         .context("follow-up workspace is unavailable for the host verdict")?;
-                Some((baseline, workspace))
+                Some((baseline, workspace, state_root))
             }
             None => None,
         };
@@ -987,7 +988,7 @@ impl BoundaryShell {
         let child_result: anyhow::Result<String> = run();
         let mut host_record: Option<(String, String)> = None;
         let mut result = match (&follow_up, continuation.regression_freeze.as_ref()) {
-            (Some((baseline, workspace)), Some(freeze)) => {
+            (Some((baseline, workspace, state_root)), Some(freeze)) => {
                 let events_path = self
                     .audit_events_path
                     .as_deref()
@@ -1012,13 +1013,33 @@ impl BoundaryShell {
                     stop_reason: child_stop_reason.as_deref(),
                     verification,
                 };
-                let verdict = directive::follow_up_scope::evaluate_host_verdict(
+                let limits = directive::follow_up_scope::SnapshotLimits::default();
+                let contract_absent = freeze.artifact().pinned.contract_absent
+                    && freeze.artifact().pinned.contract.is_none();
+                let captured = match directive::follow_up_scope::capture_against_baseline(
+                    workspace, baseline, limits,
+                ) {
+                    Ok(captured) if contract_absent => {
+                        directive::follow_up_scope::persist_acceptance_snapshot(
+                            state_root,
+                            &continuation.directive_hash,
+                            continuation.directive_round,
+                            &continuation.target_run_id,
+                            &captured.entries,
+                        )
+                        .map(|()| captured)
+                    }
+                    captured => captured,
+                };
+                let verdict = directive::follow_up_scope::evaluate_host_verdict_with_capture(
                     workspace,
                     baseline,
                     &freeze.artifact().pinned,
                     child,
                     &freeze.artifact().check_ids,
-                    directive::follow_up_scope::SnapshotLimits::default(),
+                    limits,
+                    Some(captured),
+                    None,
                 );
                 let verdict_write = directive::follow_up_scope::emit_host_verdict(
                     events_path,
