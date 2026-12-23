@@ -26,6 +26,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `model`、`provider`、`context_budget`、`chat_timeout_secs`、`num_predict` | CLI > preset > 組み込み／プロバイダ依存の既定値 |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` 秒 |
 | `base_url`、`api_key_env` | CLI > preset。`openai-compatible` のみが使用し、base URL は必須 |
+| `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`。`ollama` の役割でのみ使用 |
 | `api` | `--api` > preset > `chat_completions`（OpenAI と LM Studio） |
 | `tool_protocol` | CLI > preset > プロバイダ能力の既定値 |
 | `planner_model`、`planner_provider` | CLI > preset > 実行役割から継承。異なるプロバイダには planner model が必要 |
@@ -35,7 +36,7 @@ CLI フラグ > 選択した preset のフィールド > トップレベル設�
 | `pack` | CLI `--pack` > 選択 preset。明示値が矛盾すると失敗 |
 | `extension_root` | CLI `--extension-root` > トップレベルキー > repository のみ探索 |
 | `default_preset` | `--no-preset` > `--preset` > 設定ファイル探索パスで最初に見つかったトップレベル `default_preset` > なし |
-| `ollama_host`、`think`、`lm_studio_host`、`max_iterations`、`chat_retries`、`style`、`state_dir`、その他の CLI 専用フィールド | CLI 値または CLI 宣言／組み込み既定値。設定ファイルでは受け付けない |
+| `think`、`lm_studio_host`、`max_iterations`、`chat_retries`、`style`、`state_dir`、その他の CLI 専用フィールド | CLI 値または CLI 宣言／組み込み既定値。設定ファイルでは受け付けない |
 
 timeout の既定値は、executor、planner、classifier のいずれかが Ollama または LM Studio なら `600` 秒、
 全役割がリモートなら `180` 秒です。
@@ -90,7 +91,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 ## Preset
 
 `--preset <name>` で preset を選択します。`--preset` を省略したときは、トップレベルの
-`default_preset` が preset を選びます。preset セクションでは、現在の 28 キーすべてを
+`default_preset` が preset を選びます。preset セクションでは、現在の 29 キーすべてを
 受け付けます。文字列／列挙値はダブルクォートで囲み、数値はクォートなしの整数で指定します。
 
 | Preset キー | 受け付ける値 | どの層にもない場合の実効 fallback |
@@ -100,6 +101,7 @@ platform の `commandagent` state directory に書き込み、既存 state の l
 | `model` | model ID 文字列 | `qwen3.6:27b-coding-nvfp4` |
 | `provider` | `"ollama"`、`"lm-studio"`、`"openai"`、`"openai-compatible"`、`"gemini"`、`"anthropic"` | `"ollama"` |
 | `base_url` | credential、query、fragment を含まない HTTP(S) URL | `openai-compatible` では必須 |
+| `ollama_host` | credential、query、fragment を含まない HTTP(S) URL。`ollama` の役割が無いときは無視 | `http://localhost:11434` |
 | `api_key_env` | プロセス環境変数名 | bearer 認証なし |
 | `api` | `"chat_completions"` または `"responses"` | `"chat_completions"` |
 | `tool_protocol` | `"native"` または `"text"` | プロバイダ能力の既定値 |
@@ -230,14 +232,14 @@ preset のマージは、`model`、`provider`、`planner_model`、`planner_provi
 `stream` の 11 フィールドが揃った時点で早期停止します。
 
 `prompt_layout`、`api`、`tool_protocol`、`pack`、`planner_think`、
-`classifier_model`、`classifier_provider`、`base_url`、`api_key_env`、
+`classifier_model`、`classifier_provider`、`base_url`、`ollama_host`、`api_key_env`、
 `openrouter_provider`、`classifier_disable_thinking`、`compatible_reasoning_replay`、
 `num_predict`、`extends` は受け付けるキーですが、
 この完全性判定には**含まれません**。優先度の高い preset が
 11 個の完全性フィールドをすでに持ちながら `prompt_layout` を省略している場合、探索が停止し、
 優先度の低いファイルにある同じ preset の `prompt_layout` は継承されません。`prompt_layout` を
 優先度の高い同じ preset に置くか、意図した下位層まで探索されるように完全性フィールドを残してください。
-受け付ける 27 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
+受け付ける 29 キーと、早期停止条件の 11 キーを同じものと仮定しないでください。
 
 ### 分類器の思考を無効化する
 

@@ -281,7 +281,7 @@ pub(crate) fn run_explicit_init(
         credentials_snapshot: &credentials_snapshot,
         create_ops: default_create_ops(),
         probe_deadline: detect::PROBE_DEADLINE,
-        ollama_host: Some(&cli.ollama_host),
+        ollama_host: cli.ollama_host.as_deref(),
         lm_studio_host: Some(&cli.lm_studio_host),
     };
     let mut terminal = SystemTerminal;
@@ -330,7 +330,7 @@ pub(crate) fn run_bare_prompt(
         credentials_snapshot: &credentials_snapshot,
         create_ops: default_create_ops(),
         probe_deadline: detect::PROBE_DEADLINE,
-        ollama_host: Some(&cli.ollama_host),
+        ollama_host: cli.ollama_host.as_deref(),
         lm_studio_host: Some(&cli.lm_studio_host),
     };
     run_bare_prompt_with(&mut terminal, &ctx, cli, provider_options, &|root| {
@@ -611,7 +611,7 @@ fn local_draft(
     kind: LocalKind,
     models: &[detect::ProbedModel],
     detection: &detect::Detection,
-) -> Option<write_config::PresetDraft> {
+) -> Option<(write_config::PresetDraft, Option<String>)> {
     let model = models.iter().find(|model| model.writable)?.id.clone();
     let (provider, base_url) = match kind {
         LocalKind::Ollama => (write_config::PresetProvider::Ollama, None),
@@ -638,14 +638,23 @@ fn local_draft(
             detection.vllm_base.clone(),
         ),
     };
+    let ollama_host = match kind {
+        LocalKind::Ollama => {
+            crate::config::ollama_host::non_default(detection.ollama_base.as_deref())
+        }
+        _ => None,
+    };
     if provider == write_config::PresetProvider::OpenAiCompatible && base_url.is_none() {
         return None;
     }
-    Some(write_config::PresetDraft {
-        provider,
-        base_url,
-        model,
-    })
+    Some((
+        write_config::PresetDraft {
+            provider,
+            base_url,
+            model,
+        },
+        ollama_host,
+    ))
 }
 
 enum KeyFlow {
@@ -828,8 +837,10 @@ fn apply_config(
     ctx: &Context,
     base: &Path,
     draft: &write_config::PresetDraft,
+    ollama_host: Option<&str>,
 ) -> anyhow::Result<ConfigResult> {
-    let outcome = write_config::write_config(base, draft, &ctx.create_ops)?;
+    let outcome =
+        write_config::write_config_with_ollama_host(base, draft, ollama_host, &ctx.create_ops)?;
     match outcome {
         write_config::ConfigOutcome::Written(path) => {
             terminal.print_line(&format!("Created config at {}.", path.display()));
@@ -848,7 +859,9 @@ fn apply_config(
                 "Could not write {} on this platform; add this fragment manually:",
                 path.display()
             ));
-            if let Some(fragment) = write_config::preset_toml("default", draft) {
+            if let Some(fragment) =
+                write_config::preset_toml_with_ollama_host("default", draft, ollama_host)
+            {
                 terminal.print_line(&fragment);
             }
             Ok(ConfigResult::Stopped)
@@ -903,12 +916,12 @@ fn run_wizard(
     let base = choose_config_base(ctx)?;
     match &choices[selected] {
         Choice::Local { kind, models } => {
-            let Some(draft) = local_draft(*kind, models, &detection) else {
+            let Some((draft, ollama_host)) = local_draft(*kind, models, &detection) else {
                 terminal.print_line("No usable model ID was detected for that provider.");
                 print_shortest_guidance(terminal, ctx.offline);
                 return Ok(WizardDisposition::Exit);
             };
-            let config = apply_config(terminal, ctx, &base, &draft)?;
+            let config = apply_config(terminal, ctx, &base, &draft, ollama_host.as_deref())?;
             Ok(match config {
                 ConfigResult::Written => WizardDisposition::ContinueRepl,
                 ConfigResult::Stopped => WizardDisposition::Exit,
@@ -925,7 +938,7 @@ fn run_wizard(
                 model,
             };
             let key_flow = handle_remote_key(terminal, ctx, *remote)?;
-            let config = apply_config(terminal, ctx, &base, &draft)?;
+            let config = apply_config(terminal, ctx, &base, &draft, None)?;
             Ok(match (config, key_flow) {
                 (ConfigResult::Stopped, _) => WizardDisposition::Exit,
                 (ConfigResult::Written, KeyFlow::Present) => WizardDisposition::ContinueRepl,

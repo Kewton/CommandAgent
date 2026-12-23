@@ -98,8 +98,12 @@ fn render_template(
 }
 
 fn probe_endpoints(cli: &Cli) -> anyhow::Result<detect::ProbeEndpoints> {
+    let ollama_host = cli
+        .ollama_host
+        .as_deref()
+        .unwrap_or(crate::config::ollama_host::DEFAULT_OLLAMA_HOST);
     Ok(detect::ProbeEndpoints {
-        ollama: host_url("--ollama-host", &cli.ollama_host)?,
+        ollama: host_url("--ollama-host", ollama_host)?,
         lm_studio: host_url("--lm-studio-host", &cli.lm_studio_host)?,
         commandinfer: None,
         vllm: None,
@@ -117,13 +121,15 @@ fn detected_preset(detection: &detect::Detection) -> Option<String> {
     if let Some(models) = detection.ollama.as_deref()
         && let Some(model) = first_writable(models)
     {
-        return write_config::preset_toml(
+        let ollama_host = crate::config::ollama_host::non_default(detection.ollama_base.as_deref());
+        return write_config::preset_toml_with_ollama_host(
             write_config::DEFAULT_PRESET_NAME,
             &write_config::PresetDraft {
                 provider: write_config::PresetProvider::Ollama,
                 base_url: None,
                 model,
             },
+            ollama_host.as_deref(),
         );
     }
     if let Some(models) = detection.lm_studio.as_deref()
@@ -160,6 +166,8 @@ fn first_writable(models: &[detect::ProbedModel]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use clap::Parser;
@@ -273,10 +281,91 @@ mod tests {
             Some("qwen-test:latest")
         );
         assert!(parsed["preset"]["default"].get("base_url").is_none());
+        assert!(parsed["preset"]["default"].get("ollama_host").is_none());
 
         let config = strict_parser(directory.path(), &[]);
         assert_eq!(config.provider, Provider::Ollama);
         assert_eq!(config.model, "qwen-test:latest");
+    }
+
+    const OLLAMA_HOST_CHILD_ENV: &str = "CLI_CONFIG_TEMPLATE_OLLAMA_HOST_CHILD";
+    const WORKSPACE_ENV: &str = "CLI_CONFIG_TEMPLATE_WORKSPACE";
+    const EXPECTED_OLLAMA_HOST_ENV: &str = "CLI_CONFIG_TEMPLATE_EXPECTED_OLLAMA_HOST";
+
+    fn run_child_test(test: &str, env: &[(&str, &str)]) {
+        let (_, module) = module_path!().split_once("::").expect("module path");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
+            .env_clear()
+            .env("TMPDIR", std::env::temp_dir())
+            .envs(env.iter().copied());
+        let output = command.output().expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn ollama_host_preset_child() {
+        if std::env::var_os(OLLAMA_HOST_CHILD_ENV).is_none() {
+            return;
+        }
+        let workspace = std::env::var_os(WORKSPACE_ENV).expect("workspace env");
+        let expected = std::env::var(EXPECTED_OLLAMA_HOST_ENV).expect("expected host");
+        let cli = Cli::parse_from([
+            "commandagent",
+            "--cwd",
+            Path::new(&workspace).to_str().expect("utf8"),
+        ]);
+        let config = Config::from_cli(cli).expect("generated preset resolves");
+        assert_eq!(config.provider, Provider::Ollama);
+        assert_eq!(config.ollama_host, expected);
+    }
+
+    #[test]
+    fn detected_ollama_on_custom_host_writes_ollama_host_and_resolves() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cli = parse_cli(directory.path());
+        let detection = Detection {
+            ollama: Some(vec![ProbedModel {
+                id: "qwen-test:latest".to_string(),
+                writable: true,
+            }]),
+            ollama_base: Some("http://127.0.0.1:18011".to_string()),
+            ..Detection::empty()
+        };
+
+        let path = create_with_detection(&cli, detection).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        let parsed = contents.parse::<toml::Value>().unwrap();
+        assert_eq!(
+            parsed["preset"]["default"]["provider"].as_str(),
+            Some("ollama")
+        );
+        assert_eq!(
+            parsed["preset"]["default"]["ollama_host"].as_str(),
+            Some("http://127.0.0.1:18011")
+        );
+        assert_eq!(
+            parsed["preset"]["default"]["model"].as_str(),
+            Some("qwen-test:latest")
+        );
+        assert!(parsed["preset"]["default"].get("base_url").is_none());
+
+        run_child_test(
+            "ollama_host_preset_child",
+            &[
+                (OLLAMA_HOST_CHILD_ENV, "1"),
+                ("HOME", home.path().to_str().unwrap()),
+                (WORKSPACE_ENV, directory.path().to_str().unwrap()),
+                (EXPECTED_OLLAMA_HOST_ENV, "http://127.0.0.1:18011"),
+            ],
+        );
     }
 
     #[test]
@@ -441,5 +530,83 @@ mod tests {
         assert!(error.contains("refusing to overwrite"), "{error}");
         assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_to_string(&path).unwrap(), "existing = true\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_config_has_0600_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let cli = parse_cli(directory.path());
+
+        let path = create_with_detection(&cli, Detection::empty()).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_is_refused_before_probing() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.toml");
+        fs::write(&target, "target = true\n").unwrap();
+        let path = directory.path().join(".commandagent/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&target, &path).unwrap();
+        let cli = parse_cli(directory.path());
+        let probe_calls = AtomicUsize::new(0);
+        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            Detection::empty()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "target = true\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_symlink_config_is_refused_before_probing() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("missing-target.toml");
+        let path = directory.path().join(".commandagent/config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&target, &path).unwrap();
+        let cli = parse_cli(directory.path());
+        let probe_calls = AtomicUsize::new(0);
+        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            Detection::empty()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_placed_before_write_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("missing-target.toml");
+        let path = directory.path().join(".commandagent/config.toml");
+        let cli = parse_cli(directory.path());
+        let probe_calls = AtomicUsize::new(0);
+        let error = create_with(&cli, &|_: &detect::ProbeEndpoints, _: Duration| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(&target, &path).unwrap();
+            Detection::empty()
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert!(!target.exists());
     }
 }

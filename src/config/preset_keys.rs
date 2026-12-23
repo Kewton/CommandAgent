@@ -131,6 +131,7 @@ pub const SUPPORTED_PRESET_KEYS: &[&str] = &[
     "model",
     "provider",
     "base_url",
+    "ollama_host",
     "api_key_env",
     "api",
     "tool_protocol",

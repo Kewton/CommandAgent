@@ -332,9 +332,13 @@ fn collect_report(
         dev_server_ports,
     ));
     add_interaction_probe_check(&mut checks, root);
-    if let Some(check) =
-        kev::check_for_cli(root, resolved, options.kev_enabled, options.request_pattern)
-    {
+    if let Some(check) = kev::check_for_cli(
+        root,
+        resolved,
+        options.kev_enabled,
+        options.request_pattern,
+        options.offline,
+    ) {
         checks.push(check);
     }
     checks.push(writable_directory_check(

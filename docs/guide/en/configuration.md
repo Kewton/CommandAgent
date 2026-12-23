@@ -26,6 +26,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `model`, `provider`, `context_budget`, `chat_timeout_secs`, `num_predict`, `stream_idle_timeout_secs`, `stream_total_timeout_secs` | CLI > preset > built-in/provider-dependent default |
 | `step_wall_clock_cap_secs` | `--step-wall-clock-cap-secs` > `COMMANDAGENT_STEP_WALL_CLOCK_CAP_MS` > preset > `900` seconds |
 | `base_url`, `api_key_env` | CLI > preset; used only by `openai-compatible`, whose base URL is required |
+| `ollama_host` | `--ollama-host` > preset > `http://localhost:11434`; used only by `ollama` roles |
 | `api` | `--api` > preset > `chat_completions` (OpenAI and LM Studio) |
 | `tool_protocol` | CLI > preset > provider capability default |
 | `planner_model`, `planner_provider` | CLI > preset > executor role inheritance; a different provider requires a planner model |
@@ -35,7 +36,7 @@ Resolution is field-by-field, and not every setting supports all four layers.
 | `pack` | CLI `--pack` > selected preset; contradictory explicit values fail |
 | `extension_root` | CLI `--extension-root` > top-level key > repository-only search |
 | `default_preset` | `--no-preset` > `--preset` > first top-level `default_preset` across the config search paths > none |
-| `ollama_host`, `think`, `lm_studio_host`, `max_iterations`, `chat_retries`, `style`, `state_dir`, and other CLI-only fields | CLI value or CLI-declared/built-in default; config files do not accept them |
+| `think`, `lm_studio_host`, `max_iterations`, `chat_retries`, `style`, `state_dir`, and other CLI-only fields | CLI value or CLI-declared/built-in default; config files do not accept them |
 
 The timeout default is `600` seconds if any executor, planner, or classifier
 role uses Ollama or LM Studio and `180` seconds when all roles are remote.
@@ -98,7 +99,7 @@ copying forward existing state.
 ## Presets
 
 Select a preset with `--preset <name>`, or rely on a top-level `default_preset`
-when `--preset` is omitted. A preset section accepts all 28 current keys below.
+when `--preset` is omitted. A preset section accepts all 29 current keys below.
 String/enumeration values must be double-quoted; numeric values are unquoted
 integers.
 
@@ -109,6 +110,7 @@ integers.
 | `model` | model ID string | `qwen3.6:27b-coding-nvfp4` |
 | `provider` | `"ollama"`, `"lm-studio"`, `"openai"`, `"openai-compatible"`, `"gemini"`, or `"anthropic"` | `"ollama"` |
 | `base_url` | HTTP(S) URL without credentials, query, or fragment | required for `openai-compatible` |
+| `ollama_host` | HTTP(S) URL without credentials, query, or fragment; ignored when no role uses `ollama` | `http://localhost:11434` |
 | `api_key_env` | process-environment variable name | no bearer authentication |
 | `api` | `"chat_completions"` or `"responses"` | `"chat_completions"` |
 | `tool_protocol` | `"native"` or `"text"` | provider capability default |
@@ -211,7 +213,7 @@ Preset merging stops early once these 11 fields are present: `model`,
 `stream`.
 
 `prompt_layout`, `api`, `tool_protocol`, `pack`, `planner_think`,
-`classifier_model`, `classifier_provider`, `base_url`, `api_key_env`,
+`classifier_model`, `classifier_provider`, `base_url`, `ollama_host`, `api_key_env`,
 `openrouter_provider`, `classifier_disable_thinking`, `compatible_reasoning_replay`,
 `num_predict`, and `extends` are
 accepted but are **not** part
@@ -220,7 +222,7 @@ higher-priority preset already has the 11 completeness fields but omits
 `prompt_layout`, CommandAgent stops searching and does not inherit that preset's
 `prompt_layout` from a lower-priority file. Put `prompt_layout` in the same
 higher-priority preset, or omit enough completeness fields for the intended
-lower layer to be visited. Do not assume the 27 accepted keys are the same as
+lower layer to be visited. Do not assume the 29 accepted keys are the same as
 the 11-key early-stop condition.
 
 ### Disabling thinking for the classifier

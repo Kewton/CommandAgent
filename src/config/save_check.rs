@@ -1698,4 +1698,70 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
+
+    #[test]
+    fn saves_anthropic_provider_into_the_owner_layer_and_preserves_other_lines() {
+        let workspace = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let original = "default_preset = \"work\"\n\n[preset.work]\nprovider = \"ollama\"\nmodel = \"claude-x\" # keep\nplanner_model = \"old\"\n\n[preset.other]\nprovider = \"ollama\"\nmodel = \"untouched\"\n";
+        let path = write_layer_in(workspace.path(), ".commandagent", original, 0o600);
+        let config = session(workspace.path(), "anthropic", "claude-x");
+        let (saved, _notes) = saved_path(save_setting(
+            workspace.path(),
+            Some(home.path()),
+            None,
+            false,
+            &config,
+            SettingKey::Provider,
+            "anthropic",
+        ));
+        assert_eq!(saved, path);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "default_preset = \"work\"\n\n[preset.work]\nprovider = \"anthropic\"\nmodel = \"claude-x\" # keep\nplanner_model = \"old\"\n\n[preset.other]\nprovider = \"ollama\"\nmodel = \"untouched\"\n"
+        );
+    }
+
+    #[test]
+    fn saves_every_existing_provider_value_into_the_owner_layer() {
+        let cases = [
+            ("ollama", "m", ""),
+            ("lm-studio", "m", ""),
+            (
+                "openai-compatible",
+                "m",
+                "base_url = \"http://127.0.0.1:9/v1\"\n",
+            ),
+            ("openai", "gpt-5.6-terra", ""),
+            ("gemini", "m", ""),
+        ];
+        for (provider, model, extra) in cases {
+            let workspace = tempfile::tempdir().unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let original = format!(
+                "default_preset = \"work\"\n\n[preset.work]\nprovider = \"ollama\"\n{extra}model = \"{model}\"\n\n[preset.other]\nmodel = \"untouched\"\n"
+            );
+            let path = write_layer_in(workspace.path(), ".commandagent", &original, 0o600);
+            let config = session(workspace.path(), "ollama", model);
+            let (saved, _notes) = saved_path(save_setting(
+                workspace.path(),
+                Some(home.path()),
+                None,
+                false,
+                &config,
+                SettingKey::Provider,
+                provider,
+            ));
+            assert_eq!(saved, path, "{provider}");
+            let expected = original.replace(
+                "provider = \"ollama\"",
+                &format!("provider = \"{provider}\""),
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                expected,
+                "{provider}"
+            );
+        }
+    }
 }

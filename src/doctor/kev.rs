@@ -80,12 +80,14 @@ pub(crate) fn check_for_cli(
     config: Option<&Config>,
     cli_enable_kev: bool,
     request_pattern_flag: Option<RequestPatternArg>,
+    offline: bool,
 ) -> Option<DoctorCheck> {
     gated_check(
         root,
         config,
         cli_enable_kev,
         request_pattern_flag,
+        offline,
         &|name| std::env::var(name).ok(),
     )
 }
@@ -97,10 +99,29 @@ pub(crate) fn check(
     request_pattern_flag: Option<RequestPatternArg>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<DoctorCheck> {
+    check_with_probe(
+        root,
+        cli_enable_kev,
+        request_pattern_flag,
+        false,
+        env,
+        &probe,
+    )
+}
+
+#[cfg(test)]
+fn check_with_probe(
+    root: &Path,
+    cli_enable_kev: bool,
+    request_pattern_flag: Option<RequestPatternArg>,
+    offline: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+    probe_fn: &dyn Fn(&Target) -> ProbeOutcome,
+) -> Option<DoctorCheck> {
     let activation = activation(root, cli_enable_kev, request_pattern_flag, env);
     activation
         .enabled()
-        .then(|| probe_check(root, &activation, env))
+        .then(|| probe_check_with(root, &activation, offline, env, probe_fn))
 }
 
 fn gated_check(
@@ -108,6 +129,7 @@ fn gated_check(
     config: Option<&Config>,
     cli_enable_kev: bool,
     request_pattern_flag: Option<RequestPatternArg>,
+    offline: bool,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<DoctorCheck> {
     let activation = activation(root, cli_enable_kev, request_pattern_flag, env);
@@ -118,7 +140,7 @@ fn gated_check(
     let controls =
         refuse_a_control_named_as_key(config).and_then(|()| refuse_a_control_the_start_takes());
     match (refuse(activation.unmetered()), controls) {
-        (Ok(()), Ok(())) => Some(probe_check(root, &activation, env)),
+        (Ok(()), Ok(())) => Some(probe_check(root, &activation, offline, env)),
         (Err(refusal), _) => Some(refused_check(
             activation,
             refusal,
@@ -160,17 +182,32 @@ fn truthy(value: &str) -> bool {
 fn probe_check(
     root: &Path,
     activation: &Activation,
+    offline: bool,
     env: &dyn Fn(&str) -> Option<String>,
+) -> DoctorCheck {
+    probe_check_with(root, activation, offline, env, &probe)
+}
+
+fn probe_check_with(
+    root: &Path,
+    activation: &Activation,
+    offline: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+    probe_fn: &dyn Fn(&Target) -> ProbeOutcome,
 ) -> DoctorCheck {
     if activation.request_pattern_jev {
         return match systemone_target(root) {
-            Ok(target) => reachability_check(&Target {
-                source: "request_pattern",
-                name: "request-pattern endpoint",
-                url: target.endpoint,
-                timeout: target.timeout,
-                no_proxy: false,
-            }),
+            Ok(target) => reachability_check_with(
+                &Target {
+                    source: "request_pattern",
+                    name: "request-pattern endpoint",
+                    url: target.endpoint,
+                    timeout: target.timeout,
+                    no_proxy: offline,
+                },
+                offline,
+                probe_fn,
+            ),
             Err(_) => configuration_error_check(),
         };
     }
@@ -178,13 +215,17 @@ fn probe_check(
         .map(|value| value.trim().trim_end_matches('/').to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_KEV_BASE_URL.to_string());
-    reachability_check(&Target {
-        source: "kev",
-        name: "CommandKev server",
-        url: base_url,
-        timeout: KEV_PROBE_TIMEOUT,
-        no_proxy: true,
-    })
+    reachability_check_with(
+        &Target {
+            source: "kev",
+            name: "CommandKev server",
+            url: base_url,
+            timeout: KEV_PROBE_TIMEOUT,
+            no_proxy: true,
+        },
+        offline,
+        probe_fn,
+    )
 }
 
 fn probe_timeout(timeout: Duration) -> Duration {
@@ -210,8 +251,47 @@ fn probe(target: &Target) -> ProbeOutcome {
     }
 }
 
-fn reachability_check(target: &Target) -> DoctorCheck {
-    match probe(target) {
+fn offline_target_allowed(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && crate::onboarding::detect::is_loopback(&parsed)
+}
+
+fn offline_skipped_check(target: &Target) -> DoctorCheck {
+    DoctorCheck::new(
+        CHECK_ID,
+        CATEGORY,
+        LABEL,
+        CheckStatus::Warn,
+        format!(
+            "{} reachability was not checked because the session is offline",
+            target.name
+        ),
+        Some(format!(
+            "rerun --doctor without --offline to check {} reachability",
+            target.name
+        )),
+        json!({
+            "enabled": true,
+            "source": target.source,
+            "reachable": null,
+            "status": null,
+            "checked": false,
+            "skipped_reason": "offline",
+        }),
+    )
+}
+
+fn reachability_check_with(
+    target: &Target,
+    offline: bool,
+    probe_fn: &dyn Fn(&Target) -> ProbeOutcome,
+) -> DoctorCheck {
+    if offline && !offline_target_allowed(&target.url) {
+        return offline_skipped_check(target);
+    }
+    match probe_fn(target) {
         ProbeOutcome::Response(status) if (200..500).contains(&status) => DoctorCheck::new(
             CHECK_ID,
             CATEGORY,
@@ -336,6 +416,10 @@ mod tests {
     }
 
     fn run_in_temp_home(name: &str) {
+        run_in_temp_home_with_env(name, &[]);
+    }
+
+    fn run_in_temp_home_with_env(name: &str, envs: &[(&str, &str)]) {
         let home = tempfile::tempdir().unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
@@ -348,6 +432,9 @@ mod tests {
             .env_clear()
             .env("HOME", home.path())
             .env(CHILD_MARKER, "1");
+        for (key, value) in envs {
+            command.env(key, value);
+        }
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -355,6 +442,38 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    fn resolved_config(root: &Path) -> Config {
+        let cwd = root.to_string_lossy().into_owned();
+        let state_dir = root.join("state").to_string_lossy().into_owned();
+        let cli = <crate::cli::Cli as clap::Parser>::parse_from([
+            "commandagent",
+            "--cwd",
+            &cwd,
+            "--state-dir",
+            &state_dir,
+        ]);
+        Config::from_cli(cli).unwrap()
+    }
+
+    fn assert_offline_skipped(check: &DoctorCheck, source: &str, secrets: &[&str]) {
+        assert_eq!(check.id, CHECK_ID);
+        assert_eq!(check.category, CATEGORY);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(check.details["enabled"], true);
+        assert_eq!(check.details["source"], source);
+        assert!(check.details["reachable"].is_null());
+        assert_eq!(check.details["status"], serde_json::Value::Null);
+        assert_eq!(check.details["checked"], false);
+        assert_eq!(check.details["skipped_reason"], "offline");
+        assert!(!check.message.contains("http"), "{}", check.message);
+        let rendered = serde_json::to_string(check).unwrap();
+        let remediation = check.remediation.as_deref().unwrap_or_default();
+        assert!(!remediation.contains("http"), "{remediation}");
+        for secret in secrets {
+            assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+        }
     }
 
     fn accept_until(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
@@ -374,7 +493,15 @@ mod tests {
     }
 
     fn mock_http(status: u16, body: &'static str) -> (String, std::thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        mock_http_on("127.0.0.1:0", status, body)
+    }
+
+    fn mock_http_on(
+        bind: &str,
+        status: u16,
+        body: &'static str,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(bind).unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
@@ -554,7 +681,7 @@ mod tests {
         write_config(root.path(), OFF_CONFIG);
         let env = |name: &str| (name == KEV_BASE_URL_ENV).then(|| "http://127.0.0.1:9".to_string());
         assert!(
-            gated_check(root.path(), None, true, None, &env).is_none(),
+            gated_check(root.path(), None, true, None, false, &env).is_none(),
             "configuration that did not resolve must not probe"
         );
     }
@@ -629,6 +756,278 @@ mod tests {
         assert_eq!(
             probe_timeout(Duration::from_secs(2)),
             Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn offline_non_loopback_targets_are_skipped_without_probing() {
+        if !is_child() {
+            return run_in_temp_home("offline_non_loopback_targets_are_skipped_without_probing");
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_config(root.path(), OFF_CONFIG);
+
+        let kev_url =
+            "http://user:issue1456-secret@192.0.2.10:18081/secret-path?token=issue1456-query";
+        let kev_env = move |name: &str| match name {
+            KEV_ENABLED_ENV => Some("1".to_string()),
+            KEV_BASE_URL_ENV => Some(kev_url.to_string()),
+            _ => None,
+        };
+        let calls = std::cell::Cell::new(0);
+        let probe_fn = |_target: &Target| {
+            calls.set(calls.get() + 1);
+            ProbeOutcome::Response(200)
+        };
+        let check =
+            check_with_probe(root.path(), false, None, true, &kev_env, &probe_fn).expect("enabled");
+        assert_eq!(
+            calls.get(),
+            0,
+            "offline must not probe a non-loopback KEV target"
+        );
+        assert_offline_skipped(
+            &check,
+            "kev",
+            &["192.0.2.10", "secret-path", "issue1456", "user:"],
+        );
+
+        let rp_root = tempfile::tempdir().unwrap();
+        write_config(
+            rp_root.path(),
+            "request_pattern = \"jev\"\nrequest_pattern_threshold = 0.8\nrequest_pattern_endpoint = \"http://192.0.2.11:8009/secret-systemone?token=issue1456-rp\"\n",
+        );
+        let calls = std::cell::Cell::new(0);
+        let probe_fn = |_target: &Target| {
+            calls.set(calls.get() + 1);
+            ProbeOutcome::Response(200)
+        };
+        let check = check_with_probe(rp_root.path(), false, None, true, &|_| None, &probe_fn)
+            .expect("enabled");
+        assert_eq!(
+            calls.get(),
+            0,
+            "offline must not probe a non-loopback endpoint"
+        );
+        assert_offline_skipped(
+            &check,
+            "request_pattern",
+            &["192.0.2.11", "secret-systemone", "issue1456"],
+        );
+
+        let default_root = tempfile::tempdir().unwrap();
+        write_config(
+            default_root.path(),
+            "request_pattern = \"jev\"\nrequest_pattern_threshold = 0.8\n",
+        );
+        let calls = std::cell::Cell::new(0);
+        let probe_fn = |_target: &Target| {
+            calls.set(calls.get() + 1);
+            ProbeOutcome::Response(200)
+        };
+        let check = check_with_probe(default_root.path(), false, None, true, &|_| None, &probe_fn)
+            .expect("enabled");
+        assert_eq!(
+            calls.get(),
+            0,
+            "offline must not probe the default endpoint"
+        );
+        assert_offline_skipped(&check, "request_pattern", &["http://", "https://"]);
+    }
+
+    #[test]
+    fn offline_unparseable_or_non_http_kev_base_url_is_skipped() {
+        if !is_child() {
+            return run_in_temp_home("offline_unparseable_or_non_http_kev_base_url_is_skipped");
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_config(root.path(), OFF_CONFIG);
+        for (url, secret) in [
+            ("not a url issue1456", "issue1456"),
+            ("ftp://192.0.2.20/secret-ftp", "192.0.2.20"),
+            ("http://", "http://"),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let probe_fn = |_target: &Target| {
+                calls.set(calls.get() + 1);
+                ProbeOutcome::Response(200)
+            };
+            let env = |name: &str| match name {
+                KEV_ENABLED_ENV => Some("1".to_string()),
+                KEV_BASE_URL_ENV => Some(url.to_string()),
+                _ => None,
+            };
+            let check =
+                check_with_probe(root.path(), false, None, true, &env, &probe_fn).expect("enabled");
+            assert_eq!(calls.get(), 0, "offline must not probe {url}");
+            assert_offline_skipped(&check, "kev", &[secret]);
+        }
+    }
+
+    #[test]
+    fn offline_loopback_targets_are_probed_and_pass() {
+        if !is_child() {
+            return run_in_temp_home("offline_loopback_targets_are_probed_and_pass");
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_config(root.path(), OFF_CONFIG);
+
+        let (url, server) = mock_http(200, "{}");
+        let env = move |name: &str| match name {
+            KEV_ENABLED_ENV => Some("1".to_string()),
+            KEV_BASE_URL_ENV => Some(url.clone()),
+            _ => None,
+        };
+        let check =
+            check_with_probe(root.path(), false, None, true, &env, &probe).expect("enabled");
+        server.join().unwrap();
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(check.details["source"], "kev");
+        assert_eq!(check.details["reachable"], true);
+
+        let (url, server) = mock_http_on("localhost:0", 200, "{}");
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        let localhost_url = format!("http://localhost:{port}");
+        let env = move |name: &str| match name {
+            KEV_ENABLED_ENV => Some("1".to_string()),
+            KEV_BASE_URL_ENV => Some(localhost_url.clone()),
+            _ => None,
+        };
+        let check =
+            check_with_probe(root.path(), false, None, true, &env, &probe).expect("enabled");
+        server.join().unwrap();
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(check.details["reachable"], true);
+
+        let rp_root = tempfile::tempdir().unwrap();
+        let (url, server) = mock_http(200, "{}");
+        write_config(
+            rp_root.path(),
+            &format!(
+                "request_pattern = \"jev\"\nrequest_pattern_threshold = 0.8\nrequest_pattern_endpoint = \"{url}/v1/systemone\"\n"
+            ),
+        );
+        let check = check_with_probe(rp_root.path(), false, None, true, &|_| None, &probe)
+            .expect("enabled");
+        server.join().unwrap();
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(check.details["source"], "request_pattern");
+        assert_eq!(check.details["reachable"], true);
+    }
+
+    #[test]
+    fn offline_loopback_probe_ignores_proxy_environment() {
+        if !is_child() {
+            let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+            run_in_temp_home_with_env(
+                "offline_loopback_probe_ignores_proxy_environment",
+                &[("HTTP_PROXY", &proxy_url)],
+            );
+            proxy.set_nonblocking(true).unwrap();
+            assert!(
+                accept_until(&proxy, Duration::from_millis(200)).is_none(),
+                "an offline loopback probe must not use HTTP_PROXY"
+            );
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_config(root.path(), OFF_CONFIG);
+
+        let (url, server) = mock_http(200, "{}");
+        let env = move |name: &str| match name {
+            KEV_ENABLED_ENV => Some("1".to_string()),
+            KEV_BASE_URL_ENV => Some(url.clone()),
+            _ => None,
+        };
+        let check =
+            check_with_probe(root.path(), false, None, true, &env, &probe).expect("enabled");
+        server.join().unwrap();
+        assert_eq!(check.status, CheckStatus::Pass);
+
+        let rp_root = tempfile::tempdir().unwrap();
+        let (url, server) = mock_http(200, "{}");
+        write_config(
+            rp_root.path(),
+            &format!(
+                "request_pattern = \"jev\"\nrequest_pattern_threshold = 0.8\nrequest_pattern_endpoint = \"{url}/v1/systemone\"\n"
+            ),
+        );
+        let check = check_with_probe(rp_root.path(), false, None, true, &|_| None, &probe)
+            .expect("enabled");
+        server.join().unwrap();
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(check.details["source"], "request_pattern");
+    }
+
+    #[test]
+    fn offline_keeps_the_request_pattern_configuration_error() {
+        if !is_child() {
+            return run_in_temp_home("offline_keeps_the_request_pattern_configuration_error");
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_config(
+            root.path(),
+            "request_pattern = \"jev\"\nrequest_pattern_threshold = 0.8\nrequest_pattern_endpoint = \"ftp://user:issue1456-secret@127.0.0.1:9/v1/systemone\"\n",
+        );
+        let check = check_with_probe(root.path(), false, None, true, &|_| None, &probe)
+            .expect("enabled by request_pattern");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(check.details["source"], "request_pattern");
+        assert!(check.details["reachable"].is_null());
+        assert_eq!(check.details["status"], serde_json::Value::Null);
+        assert!(check.details.get("skipped_reason").is_none());
+        assert!(
+            check.message.contains("could not be resolved"),
+            "{}",
+            check.message
+        );
+        let rendered = serde_json::to_string(&check).unwrap();
+        assert!(!rendered.contains("issue1456-secret"), "{rendered}");
+    }
+
+    #[test]
+    fn offline_keeps_the_run_budget_refusal_output() {
+        if !is_child() {
+            return run_in_temp_home_with_env(
+                "offline_keeps_the_run_budget_refusal_output",
+                &[("COMMANDAGENT_RUN_BUDGET", "wallet-1456")],
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_config(root.path(), OFF_CONFIG);
+        let config = resolved_config(root.path());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let env = move |name: &str| match name {
+            KEV_ENABLED_ENV => Some("1".to_string()),
+            KEV_BASE_URL_ENV => Some(url.clone()),
+            _ => None,
+        };
+
+        let offline =
+            gated_check(root.path(), Some(&config), false, None, true, &env).expect("enabled");
+        let online =
+            gated_check(root.path(), Some(&config), false, None, false, &env).expect("enabled");
+
+        assert!(
+            accept_until(&listener, Duration::from_millis(200)).is_none(),
+            "a budget refusal must not probe"
+        );
+        assert_eq!(offline.status, CheckStatus::Warn);
+        assert_eq!(offline.message, online.message);
+        assert_eq!(offline.remediation, online.remediation);
+        assert_eq!(offline.details, online.details);
+        assert_eq!(offline.details["checked"], false);
+        assert!(offline.details.get("skipped_reason").is_none());
+        assert!(
+            offline.details["refusal"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("run budget"),
+            "{}",
+            offline.details
         );
     }
 }
