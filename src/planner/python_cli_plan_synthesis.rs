@@ -271,7 +271,9 @@ fn profile_verify_commands() -> Vec<String> {
 }
 
 fn phase_role(phase_prompt: &str) -> Option<PhaseRole> {
-    let id = python_cli::program_location::phase_id(phase_prompt)?;
+    let id = python_cli::program_location::phase_id(phase_prompt)
+        .map(str::to_string)
+        .or_else(|| phase_field(phase_prompt, "Phase id:"))?;
     let phases = &manifest::get().plan.phases;
     if phases.first().is_some_and(|phase| phase.id == id) {
         Some(PhaseRole::Setup)
@@ -282,6 +284,14 @@ fn phase_role(phase_prompt: &str) -> Option<PhaseRole> {
     } else {
         None
     }
+}
+
+fn phase_field(phase_prompt: &str, prefix: &str) -> Option<String> {
+    phase_prompt.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix(prefix)
+            .map(|value| value.trim().to_string())
+    })
 }
 
 #[cfg(test)]
@@ -318,6 +328,30 @@ mod tests {
         format!(
             "Original ultra goal: {goal}\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: {phase_id}\nPhase task: {phase_task}"
         )
+    }
+
+    #[test]
+    fn partial_phase_headers_decide_the_role_without_reading_phase_task_names() {
+        let root = tempfile::tempdir().unwrap();
+        let partial =
+            "Phase id: cli-scaffold\nPhase task: Create src/greet/main.py for: Build a CLI";
+
+        assert_eq!(phase_role(partial), Some(PhaseRole::Setup));
+        let plan = deterministic_step_plan(partial, root.path(), "Build a CLI")
+            .expect("partial phase headers still decide the setup role")
+            .plan;
+        assert_eq!(
+            plan.steps[0].expected_paths,
+            ["pyproject.toml", "src/app/main.py"]
+        );
+        assert!(
+            !plan.steps[0]
+                .expected_paths
+                .iter()
+                .any(|path| path.contains("greet")),
+            "{:?}",
+            plan.steps[0].expected_paths
+        );
     }
 
     #[test]
