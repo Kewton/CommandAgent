@@ -393,6 +393,7 @@ export type PolledSession = {
   failure_explanation?: FailureExplanation | null;
   next_action: string | null;
   phases: PhaseStatus[];
+  /** Sum of the recorded processing breakdown; preserves its existing meaning. */
   total_processing_duration_ms?: number | null;
   task_progress: TaskProgress;
   event_count: number;
@@ -406,6 +407,7 @@ export type PolledSession = {
     limit: number;
     stop_reason: string | null;
   };
+  /** Wall time (from the first recorded point to the end) within the displayed segment; null when either timestamp is missing. */
   wall_duration_ms?: number | null;
   recovery_manual_run?: {
     count: number;

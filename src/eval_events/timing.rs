@@ -3,7 +3,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 const TIMED_EVENTS: &[&str] = &[
-    "run_start",
     "ultra_plan_generation_attempt",
     "ultra_plan_generation_succeeded",
     "ultra_plan_generation_failed",
@@ -67,11 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn stamps_run_start_and_stop_completion_boundaries() {
-        let mut started = json!({"event": "run_start"});
-        stamp_phase_boundary(&mut started);
-        assert!(started["occurred_at_epoch_ms"].as_u64().is_some());
-
+    fn stamps_stop_completion_boundary() {
         let mut stopped = json!({"event": "gui_trial_stop_completed"});
         stamp_phase_boundary(&mut stopped);
         assert!(stopped["occurred_at_epoch_ms"].as_u64().is_some());

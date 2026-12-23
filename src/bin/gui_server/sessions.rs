@@ -810,20 +810,23 @@ fn total_processing_duration_ms(events: &[Value], phases: &[PhaseStatus]) -> Opt
         })
 }
 
+fn is_terminal_stop_event(event: &Value) -> bool {
+    matches!(
+        string(event, "event"),
+        Some("tui_command_stop" | "run_stop" | "gui_trial_stop_completed")
+    )
+}
+
 fn wall_duration_ms(events: &[Value]) -> Option<u64> {
-    let started = events
+    let (end_index, end_event) = events
         .iter()
-        .filter(|event| string(event, "event") == Some("run_start"))
-        .find_map(event_epoch_ms)?;
-    let ended = events
-        .iter()
+        .enumerate()
         .rev()
-        .filter(|event| {
-            matches!(
-                string(event, "event"),
-                Some("tui_command_stop" | "run_stop" | "gui_trial_stop_completed")
-            )
-        })
+        .find(|(_, event)| is_terminal_stop_event(event))?;
+    let ended = event_epoch_ms(end_event)?;
+    let started = events[..end_index]
+        .iter()
+        .filter(|event| !is_terminal_stop_event(event))
         .find_map(event_epoch_ms)?;
     ended.checked_sub(started)
 }
@@ -1226,20 +1229,15 @@ mod tests {
     }
 
     #[test]
-    fn gui_result_display_fixture_carries_timed_run_start_and_stop_completion() {
+    fn gui_result_display_fixture_projects_recorded_wall_duration() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus/apps/gui-result-display/fixtures/events.jsonl");
         let events = parse_events(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let started = events
-            .iter()
-            .find(|event| string(event, "event") == Some("run_start"))
-            .unwrap();
         let stopped = events
             .iter()
             .find(|event| string(event, "event") == Some("gui_trial_stop_completed"))
             .unwrap();
 
-        assert_eq!(event_epoch_ms(started), Some(1_000));
         assert_eq!(event_epoch_ms(stopped), Some(9_000));
         assert_eq!(wall_duration_ms(&events), Some(8_000));
     }
@@ -1247,7 +1245,11 @@ mod tests {
     #[test]
     fn wall_duration_requires_recorded_start_and_end_times() {
         let recorded = vec![
-            serde_json::json!({"event": "run_start", "occurred_at_epoch_ms": 1_000}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "ultra_plan_generation_attempt",
+                "occurred_at_epoch_ms": 1_000
+            }),
             serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
         ];
         let missing_start = vec![
@@ -1255,13 +1257,51 @@ mod tests {
             serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
         ];
         let missing_end = vec![
-            serde_json::json!({"event": "run_start", "occurred_at_epoch_ms": 1_000}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({"event": "ultra_phase_start", "occurred_at_epoch_ms": 1_000}),
             serde_json::json!({"event": "tui_command_stop"}),
         ];
 
         assert_eq!(wall_duration_ms(&recorded), Some(46_000));
         assert_eq!(wall_duration_ms(&missing_start), None);
         assert_eq!(wall_duration_ms(&missing_end), None);
+    }
+
+    #[test]
+    fn wall_duration_starts_from_the_displayed_interval_first_recorded_time() {
+        let events = vec![
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "ultra_phase_start",
+                "phase_id": "previous",
+                "occurred_at_epoch_ms": 1_000
+            }),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 2_000}),
+            serde_json::json!({"event": "run_start"}),
+            serde_json::json!({
+                "event": "ultra_phase_start",
+                "phase_id": "follow_up",
+                "occurred_at_epoch_ms": 10_000
+            }),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 12_000}),
+        ];
+
+        let (start, _) = display_event_interval(&events);
+        assert_eq!(start, 3);
+        assert_eq!(wall_duration_ms(&events[start..]), Some(2_000));
+    }
+
+    #[test]
+    fn wall_duration_does_not_derive_a_start_from_the_run_id() {
+        let events = vec![
+            serde_json::json!({
+                "event": "run_start",
+                "run_id": "0198b9c8-fab8-7000-8000-000000000150"
+            }),
+            serde_json::json!({"event": "tui_command_stop", "occurred_at_epoch_ms": 47_000}),
+        ];
+
+        assert_eq!(wall_duration_ms(&events), None);
     }
 
     #[tokio::test]

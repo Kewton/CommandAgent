@@ -206,15 +206,19 @@ outcome remains bound to the execution it describes.
 
 The result card also shows a **フェーズ別タイムライン** with each recorded
 phase's start time, end time, and duration, plus the recorded wall time and the
-terminal command's total processing duration. Wall time is shown first and uses
-only recorded start and end timestamps; older sessions without either keep it as
-**未記録** rather than guessing. The processing total keeps its existing value
-and meaning and is labeled as the sum of the processing breakdown. Boundary
-timestamps are recorded for new runs. Older sessions keep unavailable boundary
-values as **未記録** rather than inferring times from file metadata or event
-order; their total is still shown when the terminal time profile recorded it.
-The timeline fits the result card at 1500 px so the duration column stays
-visible.
+terminal command's total processing duration. Wall time is shown first as
+**実時間（最初の記録から終了まで）** (English: **Wall time (from the first
+recorded point to the end)**). It starts at the first event inside the displayed
+segment that carries a recorded timestamp (the plan start or first phase start)
+and ends at the terminal stop, so it never reuses a timestamp from an earlier
+segment or derives one from the run ID. Older sessions without either timestamp
+keep it as **未記録** rather than guessing. The processing total keeps its
+existing value and meaning and is labeled as the sum of the processing
+breakdown. Boundary timestamps are recorded for new runs without changing the
+CLI `run_start` record shape. Older sessions keep unavailable boundary values
+as **未記録** rather than inferring times from file metadata or event order;
+their total is still shown when the terminal time profile recorded it. The
+timeline fits the result card at 1500 px so the duration column stays visible.
 
 Passing probe results in 検証結果 use a success or neutral style, while any
 failing probe among the results keeps the failure style. When a

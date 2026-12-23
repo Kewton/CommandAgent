@@ -26,7 +26,7 @@ export function TrialPhaseTiming({
         </div>
         <div className="trial-phase-timing-durations">
           <p data-testid="trial-wall-duration">
-            <span>実時間（開始から終了）</span>
+            <span>実時間（最初の記録から終了まで）</span>
             <strong>{durationLabel(wallDurationMs)}</strong>
           </p>
           <p data-testid="trial-total-processing-duration">
