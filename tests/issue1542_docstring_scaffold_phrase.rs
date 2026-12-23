@@ -1332,6 +1332,73 @@ import sys
 print(sys.stdin.read())
 "##,
     ),
+    (
+        "r4 doc strip fixed text",
+        r##"
+"""hello world"""
+def main():
+    print(__doc__.strip())
+main()
+"##,
+    ),
+    (
+        "r4 greet fixed return",
+        r##"
+"""hello world"""
+def greet():
+    return "Hello, World!"
+print(greet())
+"##,
+    ),
+    (
+        "r4 greet interpolation fixed",
+        r##"
+"""hello world"""
+def greet(name="World"):
+    return f"Hello, {name}!"
+print(greet())
+"##,
+    ),
+    (
+        "r4 show fixed argument",
+        r##"
+"""hello world"""
+def show(msg):
+    print(msg)
+show("Hello, World!")
+"##,
+    ),
+    (
+        "r4 for constant list",
+        r##"
+"""hello world"""
+for l in ["a", "b"]:
+    print(l)
+"##,
+    ),
+    (
+        "r4 upper constant",
+        r##"
+"""hello world"""
+print("greetings".upper())
+"##,
+    ),
+    (
+        "r4 format constant",
+        r##"
+"""hello world"""
+print("Hello, {}".format("World"))
+"##,
+    ),
+    (
+        "r4 argv0 basename only",
+        r##"
+"""hello world"""
+import os
+import sys
+print(os.path.basename(sys.argv[0]))
+"##,
+    ),
 ];
 
 const ROUND3_CORRECT_CASES: &[(&str, &str)] = &[
@@ -1497,6 +1564,34 @@ p = argparse.ArgumentParser(
 p.add_argument("--pattern", required=True, help="e.g. hello world")
 a = p.parse_args()
 print(a.pattern)
+"##,
+    ),
+    (
+        "r4 parse_known_args input",
+        r##"
+"""hello world"""
+import argparse
+p = argparse.ArgumentParser()
+p.add_argument("--pattern")
+a, rest = p.parse_known_args()
+print(a.pattern)
+"##,
+    ),
+    (
+        "r4 fileinput input",
+        r##"
+"""hello world"""
+import fileinput
+for line in fileinput.input():
+    print(line)
+"##,
+    ),
+    (
+        "r4 read_text input",
+        r##"
+"""hello world"""
+from pathlib import Path
+print(Path("input.txt").read_text())
 "##,
     ),
 ];

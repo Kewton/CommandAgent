@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -13,11 +13,11 @@ use crate::bounded_process::{self, BoundedProcessOptions, BoundedProcessOutcomeK
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_BATCH_SOURCES: usize = 256;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 const PYTHON_ANALYZER_SCRIPT: &str = r#"
 M = "hello world"; OTHER = ("todo", "placeholder", "coming soon", "press any key", "start screen", "title screen"); KEYS = {"help", "description", "epilog", "usage"}
-PRET = {"add_argument_group", "add_mutually_exclusive_group", "add_subparsers", "add_parser"}; MUT = {"append", "extend", "insert", "remove", "clear", "pop", "update", "setdefault", "sort", "reverse", "add", "discard"}
+PRET = {"add_argument_group", "add_mutually_exclusive_group", "add_subparsers", "add_parser"}
 LOW = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 import ast, io, json, sys, tokenize
 def low(s): return s.translate(LOW)
@@ -38,18 +38,18 @@ def scope_for(body, parent=None, params=()):
         elif isinstance(n, ast.ExceptHandler) and n.name: sc["n"].add(n.name)
         elif isinstance(n, (ast.Import, ast.ImportFrom)): [sc["n"].add(a.asname or a.name.split(".")[0]) for a in n.names]
         elif isinstance(n, ast.Delete): [sc["n"].update(tnames(t)) for t in n.targets]
-        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in MUT and isinstance(n.func.value, ast.Name): sc["n"].add(n.func.value.id)
         for c in ast.iter_child_nodes(n): visit(c)
     for s in body: visit(s)
     return sc
 def structure(tree):
-    sysm, argv, out, err, amod, actor = {"sys"}, set(), set(), set(), set(), set()
+    sysm, argv, out, err, stdin_names, fi_mods, fi_names = {"sys"}, set(), set(), set(), set(), set(), set()
+    amod, actor = set(), set()
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
-            [(sysm if a.name == "sys" else amod if a.name == "argparse" else set()).add(a.asname or a.name.split(".")[0]) for a in n.names]
+            [(sysm if a.name == "sys" else amod if a.name == "argparse" else fi_mods if a.name == "fileinput" else set()).add(a.asname or a.name.split(".")[0]) for a in n.names]
         elif isinstance(n, ast.ImportFrom):
-            [(argv if a.name == "argv" else out if a.name == "stdout" else err if a.name == "stderr" else set()).add(a.asname or a.name) for a in n.names if n.module == "sys"]
-            [actor.add(a.asname or a.name) for a in n.names if n.module == "argparse" and a.name == "ArgumentParser"]
+            [(argv if a.name == "argv" else stdin_names if a.name == "stdin" else out if a.name == "stdout" else err if a.name == "stderr" else set()).add(a.asname or a.name) for a in n.names if n.module == "sys"]
+            [actor.add(a.asname or a.name) for a in n.names if n.module == "argparse" and a.name == "ArgumentParser"]; [fi_names.add(a.asname or a.name) for a in n.names if n.module == "fileinput"]
     def ctor(x):
         f = x.func if isinstance(x, ast.Call) else None
         return f is not None and ((isinstance(f, ast.Name) and f.id in actor) or (isinstance(f, ast.Attribute) and f.attr == "ArgumentParser" and isinstance(f.value, ast.Name) and f.value.id in amod))
@@ -64,21 +64,18 @@ def structure(tree):
                 if isinstance(t, ast.Name) and pexpr(v) and t.id not in pv: pv.add(t.id); ch = True
     for n in ast.walk(tree):
         if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Attribute) and isinstance(n.value.value, ast.Name) and n.value.value.id in sysm:
-            (out if n.value.attr == "stdout" else err if n.value.attr == "stderr" else argv if n.value.attr == "argv" else set()).add(n.targets[0].id)
-    return ctor, pexpr, sysm, argv, out, err, pv
+            (out if n.value.attr == "stdout" else err if n.value.attr == "stderr" else argv if n.value.attr == "argv" else stdin_names if n.value.attr == "stdin" else set()).add(n.targets[0].id)
+    return ctor, pexpr, sysm, argv, out, err, pv, stdin_names, fi_mods, fi_names
 def analyze(source):
     if "\x00" in source: return False
     tl = low(source)
     if any(m in tl for m in OTHER): return False
     try: tree = ast.parse(source)
     except BaseException: return False
-    ctor, pexpr, sysm, argv, out, err, pv = structure(tree)
-    is_err = lambda x: (isinstance(x, ast.Name) and x.id in err) or (isinstance(x, ast.Attribute) and x.attr == "stderr" and isinstance(x.value, ast.Name) and x.value.id in sysm)
-    is_argv = lambda x: (isinstance(x, ast.Name) and x.id in argv) or (isinstance(x, ast.Attribute) and x.attr == "argv" and isinstance(x.value, ast.Name) and x.value.id in sysm)
+    ctor, pexpr, sysm, argv, out, err, pv, stdin_names, fi_mods, fi_names = structure(tree)
+    is_err = lambda x: (isinstance(x, ast.Name) and x.id in err) or (isinstance(x, ast.Attribute) and x.attr == "stderr" and isinstance(x.value, ast.Name) and x.value.id in sysm); is_argv = lambda x: (isinstance(x, ast.Name) and x.id in argv) or (isinstance(x, ast.Attribute) and x.attr == "argv" and isinstance(x.value, ast.Name) and x.value.id in sysm); is_stdin = lambda x: (isinstance(x, ast.Name) and x.id in stdin_names) or (isinstance(x, ast.Attribute) and x.attr == "stdin" and isinstance(x.value, ast.Name) and x.value.id in sysm)
     lines = source.splitlines(keepends=True)
-    starts = [0] + [i + 1 for i, c in enumerate(source) if c == "\n"]
-    off = lambda ln, col: starts[ln - 1] + len(lines[ln - 1].encode("utf-8")[:col].decode("utf-8", "replace"))
-    span = lambda n: (off(n.lineno, n.col_offset), off(n.end_lineno, n.end_col_offset))
+    starts = [0] + [i + 1 for i, c in enumerate(source) if c == "\n"]; off = lambda ln, col: starts[ln - 1] + len(lines[ln - 1].encode("utf-8")[:col].decode("utf-8", "replace")); span = lambda n: (off(n.lineno, n.col_offset), off(n.end_lineno, n.end_col_offset))
     ranges = []
     for n in ast.walk(tree):
         if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body:
@@ -133,15 +130,13 @@ def analyze(source):
         if isinstance(x, (ast.BinOp, ast.BoolOp, ast.Compare, ast.IfExp)):
             kids = [x.left, x.right] if isinstance(x, ast.BinOp) else list(x.values) if isinstance(x, ast.BoolOp) else [x.left] + list(x.comparators) if isinstance(x, ast.Compare) else [x.test, x.body, x.orelse]
             return all(fixed(v, sc, st) for v in kids)
-        if isinstance(x, (ast.Tuple, ast.List, ast.Set)): return all(fixed(e, sc, st) for e in x.elts)
-        if isinstance(x, ast.Dict): return all(k is not None and fixed(k, sc, st) and fixed(v, sc, st) for k, v in zip(x.keys, x.values))
-        if isinstance(x, ast.Slice): return all(fixed(v, sc, st) for v in (x.lower, x.upper, x.step))
+        if isinstance(x, (ast.Tuple, ast.List)): return all(fixed(e, sc, st) for e in x.elts)
         return False
-    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-    st = {"out": False, "bad": False, "reach": set(), "done": set()}
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}; st = {"out": False, "bad": False, "input": False, "reach": set(), "done": set()}
     def notimpl(x):
         while isinstance(x, ast.Call): x = x.func
         return (isinstance(x, ast.Name) and x.id == "NotImplementedError") or (isinstance(x, ast.Attribute) and x.attr == "NotImplementedError")
+    def open_reads(c): i = 0 if isinstance(c.func, ast.Attribute) else 1; m = c.args[i] if len(c.args) > i else next((kw.value for kw in c.keywords if kw.arg == "mode"), None); return m is None or (isinstance(m, ast.Constant) and isinstance(m.value, str) and ("r" in m.value or "+" in m.value))
     def expr(n, sc):
         if n is None or isinstance(n, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)): return
         if isinstance(n, ast.Call):
@@ -150,8 +145,13 @@ def analyze(source):
                     fk = next((kw.value for kw in n.keywords if kw.arg == "file"), None)
                     if (fk is None or not is_err(fk)) and any(not fixed(a, sc) for a in list(n.args) + [kw.value for kw in n.keywords if kw.arg != "file"]): st["out"] = True
                 elif n.func.id in funcs: st["reach"].add(n.func.id)
-            elif isinstance(n.func, ast.Attribute) and n.func.attr == "write" and not is_err(n.func.value):
-                if any(not fixed(a, sc) for a in list(n.args) + [kw.value for kw in n.keywords]): st["out"] = True
+                if n.func.id == "input" or n.func.id in fi_names or (n.func.id == "open" and open_reads(n)): st["input"] = True
+            elif isinstance(n.func, ast.Attribute):
+                if n.func.attr == "write" and not is_err(n.func.value) and any(not fixed(a, sc) for a in list(n.args) + [kw.value for kw in n.keywords]): st["out"] = True
+                if n.func.attr in ("parse_args", "parse_known_args", "read_text") or (n.func.attr == "open" and open_reads(n)) or (isinstance(n.func.value, ast.Name) and n.func.value.id in fi_mods): st["input"] = True
+            if isinstance(n.func, ast.Name) and n.func.id == "len" and len(n.args) == 1 and not n.keywords and is_argv(n.args[0]): return
+        if isinstance(n, ast.Subscript) and is_argv(n.value) and isinstance(n.slice, ast.Constant) and n.slice.value == 0: return
+        if is_argv(n) or is_stdin(n): st["input"] = True
         for c in ast.iter_child_nodes(n): expr(c, sc)
     def truth(x):
         if isinstance(x, ast.Constant): return bool(x.value)
@@ -200,7 +200,7 @@ def analyze(source):
             st["done"].add(nm)
             fn = funcs.get(nm)
             if fn is not None: block(fn.body, fscope(fn))
-    return st["out"] and not st["bad"]
+    return st["out"] and st["input"] and not st["bad"]
 def main():
     try: sources = json.load(sys.stdin)
     except BaseException: sys.stdout.write("KEEP\n"); return
@@ -212,16 +212,69 @@ def main():
 main()
 "#;
 
+const SCAFFOLD_MARKER_WORDS: [&str; 7] = [
+    "todo",
+    "placeholder",
+    "coming soon",
+    "hello world",
+    "press any key",
+    "start screen",
+    "title screen",
+];
+
+pub(super) fn has_scaffold_marker(lower: &str) -> bool {
+    SCAFFOLD_MARKER_WORDS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+fn has_other_scaffold_marker(lower: &str) -> bool {
+    SCAFFOLD_MARKER_WORDS
+        .iter()
+        .any(|marker| *marker != "hello world" && lower.contains(marker))
+}
+
+pub(super) fn hello_world_candidate(file: &super::SourceFile) -> bool {
+    let lower_path = file.rel.to_ascii_lowercase();
+    if file.content.trim().is_empty()
+        || lower_path.ends_with("layout.tsx")
+        || lower_path.ends_with("layout.jsx")
+        || crate::planner::profiles::nextjs::is_engine_owned_scaffold_page(&file.rel, &file.content)
+        || !lower_path.ends_with(".py")
+    {
+        return false;
+    }
+    let lower = file.content.to_ascii_lowercase();
+    lower.contains("hello world")
+        && !has_other_scaffold_marker(&lower)
+        && !super::source_file_has_interactive_ui(file)
+        && !super::source_file_has_non_static_screen(file)
+}
+
 type CacheKey = (PathBuf, [u8; 32]);
+
+enum BatchAnalysis {
+    Values(Vec<bool>),
+    ContentFailure,
+    Unclear,
+}
 
 pub(super) fn confirmed_input_processing(source: &str, root: &Path) -> bool {
     let path_var = std::env::var_os("PATH");
     confirmed_with_path(source, root, path_var.as_deref())
 }
 
-pub(super) fn prime_input_processing_batch(root: &Path, sources: &[&str]) {
+pub(super) fn prime_input_processing_batch(root: &Path, sources: &[&str]) -> Vec<Option<bool>> {
     let path_var = std::env::var_os("PATH");
-    prime_with_path(sources, root, path_var.as_deref());
+    prime_with_path(sources, root, path_var.as_deref())
+}
+
+fn cache_get(key: &CacheKey) -> Option<bool> {
+    cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .copied()
 }
 
 fn confirmed_with_path(source: &str, root: &Path, path_var: Option<&OsStr>) -> bool {
@@ -233,37 +286,44 @@ fn confirmed_with_path(source: &str, root: &Path, path_var: Option<&OsStr>) -> b
         return false;
     };
     let key: CacheKey = (python.clone(), analysis_key(source));
-    if let Some(cached) = cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-    {
-        return *cached;
+    if let Some(cached) = cache_get(&key) {
+        return cached;
     }
-    let result = run_python_batch(&[source], root, &python, &entries)
-        .and_then(|values| values.into_iter().next())
-        .unwrap_or(false);
-    cache_store(key, result);
-    result
+    match run_python_batch(&[source], root, &python, &entries) {
+        BatchAnalysis::Values(values) if values.len() == 1 => {
+            let result = values[0];
+            cache_store(key, result);
+            result
+        }
+        BatchAnalysis::Values(_) | BatchAnalysis::ContentFailure | BatchAnalysis::Unclear => false,
+    }
 }
 
-fn prime_with_path(sources: &[&str], root: &Path, path_var: Option<&OsStr>) {
+fn prime_with_path(sources: &[&str], root: &Path, path_var: Option<&OsStr>) -> Vec<Option<bool>> {
+    let mut verdicts = vec![None; sources.len()];
     if sources.is_empty() {
-        return;
+        return verdicts;
     }
     let entries = safe_path_entries(path_var, root);
     let Some(python) = find_python3_in_entries(&entries, root) else {
-        return;
+        return verdicts;
     };
-    let mut seen: HashSet<CacheKey> = HashSet::new();
-    let mut pending: Vec<(CacheKey, &str)> = Vec::new();
-    for &source in sources {
+    let mut seen: HashMap<CacheKey, usize> = HashMap::new();
+    let mut pending: Vec<(CacheKey, &str, Vec<usize>)> = Vec::new();
+    for (index, &source) in sources.iter().enumerate() {
         if source.len() > MAX_SOURCE_BYTES || source.as_bytes().contains(&0) {
             continue;
         }
         let key: CacheKey = (python.clone(), analysis_key(source));
-        if seen.insert(key.clone()) && !cache_contains(&key) {
-            pending.push((key, source));
+        if let Some(cached) = cache_get(&key) {
+            verdicts[index] = Some(cached);
+            continue;
+        }
+        if let Some(&slot) = seen.get(&key) {
+            pending[slot].2.push(index);
+        } else {
+            seen.insert(key.clone(), pending.len());
+            pending.push((key, source, vec![index]));
         }
     }
     let mut start = 0;
@@ -278,23 +338,35 @@ fn prime_with_path(sources: &[&str], root: &Path, path_var: Option<&OsStr>) {
             end += 1;
         }
         let chunk = &pending[start..end];
-        let chunk_sources: Vec<&str> = chunk.iter().map(|(_, source)| *source).collect();
-        let batched = run_python_batch(&chunk_sources, root, &python, &entries)
-            .filter(|values| values.len() == chunk.len());
-        if let Some(values) = batched {
-            for ((key, _), value) in chunk.iter().zip(values) {
-                cache_store(key.clone(), value);
+        let chunk_sources: Vec<&str> = chunk.iter().map(|(_, source, _)| *source).collect();
+        match run_python_batch(&chunk_sources, root, &python, &entries) {
+            BatchAnalysis::Values(values) if values.len() == chunk.len() => {
+                for ((key, _, indices), value) in chunk.iter().zip(values) {
+                    cache_store(key.clone(), value);
+                    for &index in indices {
+                        verdicts[index] = Some(value);
+                    }
+                }
             }
-        } else {
-            for (key, source) in chunk {
-                let value = run_python_batch(&[*source], root, &python, &entries)
-                    .and_then(|values| values.into_iter().next())
-                    .unwrap_or(false);
-                cache_store(key.clone(), value);
+            BatchAnalysis::Unclear => {}
+            BatchAnalysis::Values(_) | BatchAnalysis::ContentFailure => {
+                for (key, source, indices) in chunk {
+                    if let BatchAnalysis::Values(values) =
+                        run_python_batch(&[*source], root, &python, &entries)
+                        && values.len() == 1
+                    {
+                        let value = values[0];
+                        cache_store(key.clone(), value);
+                        for &index in indices {
+                            verdicts[index] = Some(value);
+                        }
+                    }
+                }
             }
         }
         start = end;
     }
+    verdicts
 }
 
 fn analysis_key(source: &str) -> [u8; 32] {
@@ -306,13 +378,6 @@ fn analysis_key(source: &str) -> [u8; 32] {
 fn cache() -> &'static Mutex<HashMap<CacheKey, bool>> {
     static CACHE: OnceLock<Mutex<HashMap<CacheKey, bool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cache_contains(key: &CacheKey) -> bool {
-    cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains_key(key)
 }
 
 fn cache_store(key: CacheKey, value: bool) {
@@ -432,11 +497,14 @@ fn run_python_batch(
     root: &Path,
     python: &Path,
     path_entries: &[PathBuf],
-) -> Option<Vec<bool>> {
+) -> BatchAnalysis {
     if sources.is_empty() {
-        return Some(Vec::new());
+        return BatchAnalysis::Values(Vec::new());
     }
-    let payload = serde_json::to_vec(sources).ok()?;
+    let payload = match serde_json::to_vec(sources) {
+        Ok(payload) => payload,
+        Err(_) => return BatchAnalysis::Unclear,
+    };
     let mut command = std::process::Command::new(python);
     command
         .arg("-I")
@@ -452,8 +520,17 @@ fn run_python_batch(
     if let Ok(path) = std::env::join_paths(path_entries) {
         command.env("PATH", path);
     }
-    let mut child = bounded_process::spawn_child(&mut command).ok()?;
-    let mut stdin = child.stdin.take()?;
+    let mut child = match bounded_process::spawn_child(&mut command) {
+        Ok(child) => child,
+        Err(_) => return BatchAnalysis::Unclear,
+    };
+    let mut stdin = match child.stdin.take() {
+        Some(stdin) => stdin,
+        None => {
+            let _ = child.kill();
+            return BatchAnalysis::Unclear;
+        }
+    };
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&payload);
         let _ = stdin.flush();
@@ -465,30 +542,36 @@ fn run_python_batch(
     let output =
         bounded_process::wait_with_timeout_and_options(child, TIMEOUT, || false, || false, options);
     let _ = writer.join();
-    let output = output.ok()?;
-    if output.kind != BoundedProcessOutcomeKind::Exited
-        || !output.status.is_some_and(|status| status.success())
+    let Ok(output) = output else {
+        return BatchAnalysis::Unclear;
+    };
+    if output.kind != BoundedProcessOutcomeKind::Exited {
+        return BatchAnalysis::Unclear;
+    }
+    if !output.status.is_some_and(|status| status.success())
         || output.stdout_dropped_bytes != 0
         || output.stderr_dropped_bytes != 0
         || !output.stderr.is_empty()
         || !output.stdout.ends_with(b"\n")
     {
-        return None;
+        return BatchAnalysis::ContentFailure;
     }
-    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        return BatchAnalysis::ContentFailure;
+    };
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() != sources.len() {
-        return None;
+        return BatchAnalysis::ContentFailure;
     }
     let mut values = Vec::with_capacity(lines.len());
     for line in lines {
         match line {
             "PASS" => values.push(true),
             "KEEP" => values.push(false),
-            _ => return None,
+            _ => return BatchAnalysis::ContentFailure,
         }
     }
-    Some(values)
+    BatchAnalysis::Values(values)
 }
 
 fn remove_non_minimal_env(command: &mut std::process::Command) {

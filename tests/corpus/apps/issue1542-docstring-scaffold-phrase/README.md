@@ -2,7 +2,9 @@
 
 A working Python program was judged a scaffold because a usage example in its
 docstring contained "hello world". The fix targets only that phrase and only
-when every occurrence is inside documentation.
+when every occurrence is inside documentation, reachable code reads one of the
+supported input sources, and reachable code has an output whose value is not
+fixed.
 
 ## What the fixtures pin
 

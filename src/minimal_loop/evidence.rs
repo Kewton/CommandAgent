@@ -227,6 +227,7 @@ struct SourceFile {
     route_bound: bool,
     comment_stripping_supported: bool,
     root: Option<PathBuf>,
+    python_input_processing: Option<bool>,
 }
 
 impl SourceFile {
@@ -255,6 +256,7 @@ impl SourceFile {
             route_bound,
             comment_stripping_supported,
             root,
+            python_input_processing: None,
         }
     }
 
@@ -1164,7 +1166,7 @@ fn artifact_obligation_evidence_with_hints_and_scan_text(
 ) -> Vec<ArtifactObligationEvidence> {
     let mut out = Vec::new();
     let route_bound_files = nextjs_route_bound_closure(root);
-    let files = required_paths
+    let mut files = required_paths
         .iter()
         .filter_map(|path| {
             let full = root.join(path);
@@ -1178,12 +1180,23 @@ fn artifact_obligation_evidence_with_hints_and_scan_text(
             Some((path.clone(), file))
         })
         .collect::<Vec<_>>();
-    let candidates = files
-        .iter()
-        .filter(|(_, file)| python_hello_world_candidate(file))
-        .map(|(_, file)| file.content.as_str())
-        .collect::<Vec<_>>();
-    python_scaffold_text::prime_input_processing_batch(root, &candidates);
+    let (candidate_indices, verdicts) = {
+        let indices = files
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, file))| python_scaffold_text::hello_world_candidate(file))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let sources = indices
+            .iter()
+            .map(|index| files[*index].1.content.as_str())
+            .collect::<Vec<_>>();
+        let verdicts = python_scaffold_text::prime_input_processing_batch(root, &sources);
+        (indices, verdicts)
+    };
+    for (index, verdict) in candidate_indices.iter().zip(verdicts) {
+        files[*index].1.python_input_processing = Some(verdict.unwrap_or(false));
+    }
     for (path, file) in &files {
         let route_bound = file.route_bound;
         let role = artifact_role_for_file(file);
@@ -1530,13 +1543,24 @@ fn collect_workspace_evidence(root: &Path) -> WorkspaceEvidence {
         );
         evidence.source_files.push(file);
     }
-    let candidates = evidence
-        .source_files
-        .iter()
-        .filter(|file| python_hello_world_candidate(file))
-        .map(|file| file.content.as_str())
-        .collect::<Vec<_>>();
-    python_scaffold_text::prime_input_processing_batch(root, &candidates);
+    let (candidate_indices, verdicts) = {
+        let indices = evidence
+            .source_files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| python_scaffold_text::hello_world_candidate(file))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let sources = indices
+            .iter()
+            .map(|index| evidence.source_files[*index].content.as_str())
+            .collect::<Vec<_>>();
+        let verdicts = python_scaffold_text::prime_input_processing_batch(root, &sources);
+        (indices, verdicts)
+    };
+    for (index, verdict) in candidate_indices.iter().zip(verdicts) {
+        evidence.source_files[*index].python_input_processing = Some(verdict.unwrap_or(false));
+    }
     evidence
 }
 
@@ -2312,39 +2336,6 @@ fn looks_like_style_path(lower_path: &str) -> bool {
         || lower_path.ends_with(".less")
 }
 
-const SCAFFOLD_MARKER_WORDS: [&str; 7] = [
-    "todo",
-    "placeholder",
-    "coming soon",
-    "hello world",
-    "press any key",
-    "start screen",
-    "title screen",
-];
-
-fn has_other_scaffold_marker(lower: &str) -> bool {
-    SCAFFOLD_MARKER_WORDS
-        .iter()
-        .any(|marker| *marker != "hello world" && lower.contains(marker))
-}
-
-fn python_hello_world_candidate(file: &SourceFile) -> bool {
-    let lower_path = file.rel.to_ascii_lowercase();
-    if file.content.trim().is_empty()
-        || lower_path.ends_with("layout.tsx")
-        || lower_path.ends_with("layout.jsx")
-        || crate::planner::profiles::nextjs::is_engine_owned_scaffold_page(&file.rel, &file.content)
-        || !lower_path.ends_with(".py")
-    {
-        return false;
-    }
-    let lower = file.content.to_ascii_lowercase();
-    lower.contains("hello world")
-        && !has_other_scaffold_marker(&lower)
-        && !source_file_has_interactive_ui(file)
-        && !source_file_has_non_static_screen(file)
-}
-
 fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     let lower_path = file.rel.to_ascii_lowercase();
     let lower = file.content.to_ascii_lowercase();
@@ -2357,20 +2348,22 @@ fn looks_like_scaffold_file(file: &SourceFile) -> bool {
     if crate::planner::profiles::nextjs::is_engine_owned_scaffold_page(&file.rel, &file.content) {
         return true;
     }
-    let placeholder = SCAFFOLD_MARKER_WORDS
-        .iter()
-        .any(|needle| lower.contains(needle));
+    let placeholder = python_scaffold_text::has_scaffold_marker(&lower);
     if !placeholder
         || source_file_has_interactive_ui(file)
         || source_file_has_non_static_screen(file)
     {
         return false;
     }
-    if python_hello_world_candidate(file)
-        && let Some(root) = file.root.as_deref()
-        && python_scaffold_text::confirmed_input_processing(&file.content, root)
-    {
-        return false;
+    if python_scaffold_text::hello_world_candidate(file) {
+        let confirmed = file.python_input_processing.unwrap_or_else(|| {
+            file.root.as_deref().is_some_and(|root| {
+                python_scaffold_text::confirmed_input_processing(&file.content, root)
+            })
+        });
+        if confirmed {
+            return false;
+        }
     }
     true
 }
