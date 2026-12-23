@@ -9,8 +9,8 @@ use crate::planner::profiles::data::step_policy::{
 use crate::planner::step_plan::StepPlan;
 
 use super::{
-    is_data_profile, is_implementation_phase, merge_unique_paths, profile_owns_declared_paths,
-    profile_setup_checks, references_template_owned_artifacts,
+    is_data_profile, is_implementation_phase, merge_unique_paths, profile_setup_checks,
+    references_template_owned_artifacts,
 };
 
 pub(crate) fn convert_preset_phase_setup_steps(
@@ -63,7 +63,7 @@ pub(crate) fn convert_preset_phase_setup_steps(
         let Some(checks) = profile_setup_checks(root, profile, goal, step, phase_id) else {
             continue;
         };
-        if !profile_owns_declared_paths(root, profile, step) {
+        if !super::conversion_scope::owns_declared_paths(root, profile, step, &checks) {
             continue;
         }
         step.kind = "verify".to_string();
