@@ -19,7 +19,6 @@ mod surface_fit;
 #[path = "runner/recovery_probe_context.rs"]
 mod recovery_probe_context;
 
-#[cfg(test)]
 #[path = "final_acceptance/issue1541_program_location_tests.rs"]
 mod issue1541_program_location_tests;
 use super::{
