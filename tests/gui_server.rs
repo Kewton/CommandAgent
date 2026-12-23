@@ -3684,7 +3684,7 @@ fn recovery_required_lease_is_exposed_by_an_authenticated_get() {
         serde_json::json!({
             "code": "trial_workspace_recovery_required",
             "error": format!(
-                "trial workspace requires recovery for non-terminal session {session_id}"
+                "trial workspace requires recovery for non-terminal session {session_id}: stop the server, confirm no process remains, move the run with the documented procedure, restart, then copy the artifacts and choose that folder in a new Trial (docs/user/gui-trial.md#workspace-lease-inspection-and-recovery)."
             ),
             "session_id": session_id,
         })
@@ -3702,6 +3702,134 @@ fn recovery_required_lease_is_exposed_by_an_authenticated_get() {
         "trial_workspace_recovery_required"
     );
     server.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn restart_recovery_copy_artifacts_into_new_trial_work_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut server, id, workspace, execution) = directive_gate3_fixture(&temp, "    exit 1", &[]);
+    let proposed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives"),
+        Some(&serde_json::json!({
+            "directive": "update README.md",
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(proposed.status, 200, "{}", proposed.body);
+    let hash = proposed.json()["directive_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let confirmed = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/{hash}"),
+        Some(&serde_json::json!({
+            "permission": "only_these_files",
+            "targets": ["README.md"]
+        })),
+    );
+    assert_eq!(confirmed.status, 202, "{}", confirmed.body);
+    wait_for_recovery_lease(&server, gui_wait::IDLE_LEASE_TIMEOUT);
+    let lease = server.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({
+            "status": "recovery_required",
+            "session_id": id,
+        }),
+        "{}",
+        lease.body
+    );
+    let checked = server.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(checked.status, 409, "{}", checked.body);
+    assert_eq!(
+        checked.json()["code"],
+        "trial_workspace_recovery_required",
+        "{}",
+        checked.body
+    );
+    server.stop();
+
+    let cli = temp.path().join("directive-commandagent");
+    let mut restarted = Server::start(&workspace, &cli);
+    let lease = restarted.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({
+            "status": "recovery_required",
+            "session_id": id,
+        }),
+        "{}",
+        lease.body
+    );
+    let before_move_spec = session_spec();
+    let before_move_proposal =
+        restarted.request("POST", "/api/session-proposals", Some(&before_move_spec));
+    assert_eq!(
+        before_move_proposal.status, 200,
+        "{}",
+        before_move_proposal.body
+    );
+    let mut before_move_confirmed = before_move_spec;
+    before_move_confirmed["confirmation_hash"] = before_move_proposal.json()["card_hash"].clone();
+    let blocked = restarted.request("POST", "/api/sessions", Some(&before_move_confirmed));
+    assert_eq!(blocked.status, 409, "{}", blocked.body);
+    assert_eq!(
+        blocked.json()["code"],
+        "trial_workspace_recovery_required",
+        "{}",
+        blocked.body
+    );
+    let checked_after_restart = restarted.request(
+        "POST",
+        &format!("/api/sessions/{id}/directives/check-again"),
+        Some(&serde_json::json!({})),
+    );
+    assert_eq!(
+        checked_after_restart.status, 409,
+        "{}",
+        checked_after_restart.body
+    );
+    restarted.stop();
+
+    let archive = temp.path().join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    let run = runs_dir(&workspace).join(&id);
+    std::fs::rename(&run, archive.join(&id)).unwrap();
+    let recovered_folder = format!("recovered-{id}");
+    copy_recovered_artifacts(&execution, &workspace.join(&recovered_folder));
+    assert!(execution.join("README.md").is_file());
+    assert!(
+        workspace
+            .join(&recovered_folder)
+            .join("README.md")
+            .is_file()
+    );
+
+    let mut recovered = Server::start(&workspace, &cli);
+    let lease = recovered.request("GET", "/api/trial-workspace", None);
+    assert_eq!(
+        lease.json(),
+        serde_json::json!({ "status": "idle" }),
+        "{}",
+        lease.body
+    );
+    let mut spec = session_spec();
+    spec["working_directory"] = serde_json::json!(recovered_folder);
+    let proposal = recovered.request("POST", "/api/session-proposals", Some(&spec));
+    assert_eq!(proposal.status, 200, "{}", proposal.body);
+    let mut confirmed = spec;
+    confirmed["confirmation_hash"] = proposal.json()["card_hash"].clone();
+    let created = recovered.request("POST", "/api/sessions", Some(&confirmed));
+    assert_eq!(created.status, 202, "{}", created.body);
+    recovered.stop();
 }
 
 #[cfg(unix)]
@@ -9539,6 +9667,24 @@ fn wait_for_session_gate(server: &Server, id: &str, expected: &str, timeout: Dur
             }
         },
     );
+}
+
+#[cfg(unix)]
+fn copy_recovered_artifacts(source: &std::path::Path, destination: &std::path::Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap().flatten() {
+        let name = entry.file_name();
+        if name == ".commandagent" || name == ".anvil" {
+            continue;
+        }
+        let from = entry.path();
+        let to = destination.join(name);
+        if from.is_dir() {
+            copy_recovered_artifacts(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
 }
 
 #[cfg(unix)]

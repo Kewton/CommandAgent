@@ -420,6 +420,12 @@ disappeared. Treat it as a possible live process:
 4. Restart with the same execution root, re-enter the token, and inspect the
    lease. It must report `Idle` before another Trial is launched. Repeat for
    any other exact unfinished session instead of bypassing the lease.
+5. To continue after the procedure, copy the artifacts of `sessions/<session-id>`
+   into an ordinary folder inside the execution root (for example
+   `recovered-<session-id>`), then choose that folder as the work folder of a
+   new Trial. Leave the original in place. Copy artifacts only: exclude
+   `.commandagent/` and the old-name host-managed `.anvil/` folder. Frozen
+   checks and the last-success snapshot do not carry over.
 
 The archive remains evidence for the incomplete run. Restoring it under
 `.commandagent/runs` intentionally makes startup require recovery again. A

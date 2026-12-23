@@ -85,7 +85,7 @@ export function describeError(reason: unknown): string {
     }
     case "trial_workspace_recovery_required":
       return withDetail(
-        "Trial ワークスペースの復旧が必要です。表示されたセッションのイベントと成果物を確認し、既存 CLI の復旧手順を完了してから再接続してください。",
+        "Trial ワークスペースの復旧が必要です。サーバーを停止し、プロセスが残っていないことを確認し、文書化された手順で実行を移動して再起動してください。続けるには成果物をコピーし、そのフォルダーを新しい Trial の作業フォルダーに選んでください（docs/user/gui-trial.md#workspace-lease-inspection-and-recovery）。",
         detail,
       );
     case "trial_workspace_conflict":

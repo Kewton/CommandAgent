@@ -1378,6 +1378,13 @@ pub(super) fn workspace_conflict(message: impl ToString) -> SessionError {
     let public_message = if code == "trial_workspace_conflict" {
         "trial workspace changed or became unavailable; verify --execution-root and restart"
             .to_string()
+    } else if code == "trial_workspace_recovery_required" {
+        match session_id.as_deref() {
+            Some(session_id) => format!(
+                "trial workspace requires recovery for non-terminal session {session_id}: stop the server, confirm no process remains, move the run with the documented procedure, restart, then copy the artifacts and choose that folder in a new Trial (docs/user/gui-trial.md#workspace-lease-inspection-and-recovery)."
+            ),
+            None => message,
+        }
     } else {
         message
     };
