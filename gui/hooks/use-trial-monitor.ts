@@ -21,6 +21,7 @@ import {
 import { describeError } from "../lib/errors";
 import { fetchSession, fetchSessionPoll, stopSession } from "../lib/trial-api";
 import type { CreatedSession, PolledSession } from "../lib/types";
+import type { TrialRoute } from "../lib/base-path";
 import type { ScreenStage } from "./use-trial-compose";
 
 type MonitorState = {
@@ -43,6 +44,7 @@ type UseTrialMonitorProps = {
   setReconnectSessionId: Dispatch<SetStateAction<string>>;
   setStage: Dispatch<SetStateAction<ScreenStage>>;
   stage: ScreenStage;
+  surface: TrialRoute;
   trialAccessReady: boolean;
   trialToken: string;
 };
@@ -59,13 +61,16 @@ const initialMonitor: MonitorState = {
 export function useTrialMonitor(props: UseTrialMonitorProps) {
   const {
     reconnectSessionId, rejectTrialToken, setBusy, setError,
-    setErrorReconnectSessionId, setReconnectSessionId, setStage, stage,
+    setErrorReconnectSessionId, setReconnectSessionId, setStage, stage, surface,
     trialAccessReady, trialToken,
   } = props;
   const executionRef = useRef<HTMLElement>(null);
   const automaticReconnectAttempt = useRef<string | null>(null);
   const [created, setCreated] = useState<CreatedSession | null>(null);
   const [session, setSession] = useState<PolledSession | null>(null);
+  const [reconnectEtag, setReconnectEtag] = useState<{ etag: string | null; id: string } | null>(
+    null,
+  );
   const [gateTwoStartedAt, setGateTwoStartedAt] = useState<number | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [monitor, setMonitor] = useState<MonitorState>(initialMonitor);
@@ -80,11 +85,13 @@ export function useTrialMonitor(props: UseTrialMonitorProps) {
 
   useEffect(() => {
     if (
-      created === null || !trialAccessReady || stage === "closed" || stage === "terminal"
+      created === null || !trialAccessReady || stage === "closed" || stage === "terminal" ||
+      (surface !== "status" && surface !== "detail")
     ) return;
     let cancelled = false;
     let attempt = 0;
-    let etag: string | null = null;
+    let etag: string | null =
+      reconnectEtag !== null && reconnectEtag.id === created.id ? reconnectEtag.etag : null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unchangedResponses = 0;
     const poll = async () => {
@@ -144,7 +151,7 @@ export function useTrialMonitor(props: UseTrialMonitorProps) {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [created, rejectTrialToken, setStage, stage, trialAccessReady, trialToken]);
+  }, [created, reconnectEtag, rejectTrialToken, setStage, stage, surface, trialAccessReady, trialToken]);
 
   useEffect(() => {
     if (gateTwoStartedAt === null || stage !== "gate_2") return;
@@ -184,6 +191,7 @@ export function useTrialMonitor(props: UseTrialMonitorProps) {
     setReconnectSessionId(value.id);
     replaceMonitoredSessionQuery(value.id);
     automaticReconnectAttempt.current = reconnectAttemptKey(value.id, trialToken);
+    setReconnectEtag(null);
     setSession(null);
     setMonitor(initialMonitor);
     setStopState("idle");
@@ -208,8 +216,9 @@ export function useTrialMonitor(props: UseTrialMonitorProps) {
     setBusy(true);
     setError(null);
     try {
-      const value = await fetchSession(id, trialToken);
+      const { etag, value } = await fetchSession(id, trialToken);
       const lastSuccessAt = new Date().toISOString();
+      setReconnectEtag({ etag, id: value.id });
       setSession(value);
       setCreated({
         id: value.id,
@@ -253,6 +262,7 @@ export function useTrialMonitor(props: UseTrialMonitorProps) {
       process_generation: processGeneration,
     });
     setSession(null);
+    setReconnectEtag(null);
     setStopState("idle");
     setStopError(null);
     setSessionIndexRevision((current) => current + 1);
@@ -262,6 +272,7 @@ export function useTrialMonitor(props: UseTrialMonitorProps) {
   function resetForNewRun() {
     setCreated(null);
     setSession(null);
+    setReconnectEtag(null);
     setGateTwoStartedAt(null);
     setElapsedSeconds(0);
     setStopState("idle");

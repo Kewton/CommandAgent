@@ -3072,35 +3072,55 @@ async function probeTenMinutePolling(browser, origin, basePath) {
         });
         return;
       }
+      if (pathname.endsWith(`/api/sessions/${sessionId}/paths`) && request.method() === "GET") {
+        await route.fulfill({
+          contentType: "application/json",
+          status: 200,
+          body: JSON.stringify({
+            id: sessionId,
+            working_directory: {
+              path: `/private/tmp/commandagent-gui-trial/sessions/${sessionId}`,
+              state: "available",
+            },
+            run_records: {
+              directory: `/private/tmp/commandagent-gui-trial/.anvil/runs/${sessionId}`,
+              events: `/private/tmp/commandagent-gui-trial/.anvil/runs/${sessionId}/events.jsonl`,
+              summary: `/private/tmp/commandagent-gui-trial/.anvil/runs/${sessionId}/summary.md`,
+            },
+          }),
+        });
+        return;
+      }
       if (pathname.endsWith(`/api/sessions/${sessionId}`) && request.method() === "GET") {
+        const ifNoneMatch = request.headers()["if-none-match"] ?? null;
         observedCalls.push({
           sequence: observedCalls.length + 1,
-          if_none_match: request.headers()["if-none-match"] ?? null,
+          if_none_match: ifNoneMatch,
         });
-        if (observedCalls.length === 1) {
-          await route.fulfill({
-            contentType: "application/json",
-            headers: { etag, "cache-control": "no-cache" },
-            status: 200,
-            body: JSON.stringify({
-              id: sessionId,
-              started_epoch_seconds: Date.parse("2026-08-16T00:00:00Z") / 1_000,
-              average_duration_seconds: null,
-              gate: "gate_2",
-              status: "running",
-              verdict: null,
-              assurance: null,
-              phases: [],
-              event_count: 0,
-              acceptance_sheet: null,
-              section5: null,
-              events_path: `.commandagent/runs/${sessionId}/events.jsonl`,
-              identity: syntheticProposal().identity,
-            }),
-          });
-        } else {
+        if (ifNoneMatch === etag) {
           await route.fulfill({ status: 304, headers: { etag, "cache-control": "no-cache" } });
+          return;
         }
+        await route.fulfill({
+          contentType: "application/json",
+          headers: { etag, "cache-control": "no-cache" },
+          status: 200,
+          body: JSON.stringify({
+            id: sessionId,
+            started_epoch_seconds: Date.parse("2026-08-16T00:00:00Z") / 1_000,
+            average_duration_seconds: null,
+            gate: "gate_2",
+            status: "running",
+            verdict: null,
+            assurance: null,
+            phases: [],
+            event_count: 0,
+            acceptance_sheet: null,
+            section5: null,
+            events_path: `.commandagent/runs/${sessionId}/events.jsonl`,
+            identity: syntheticProposal().identity,
+          }),
+        });
         return;
       }
       await route.continue();
@@ -3109,7 +3129,7 @@ async function probeTenMinutePolling(browser, origin, basePath) {
     const prefix = displayBasePath(basePath);
     await page.goto(new URL(`${prefix}try/`, origin).href, { waitUntil: "networkidle" });
     await page.locator("[data-testid='trial-goal']").fill("Synthetic ten-minute polling probe");
-    await page.locator("[data-testid='trial-token']").fill("synthetic-poll-token");
+    await page.locator("[data-testid='trial-token']").fill(trialCredential);
     await page.locator("[data-testid='trial-executor-model']").fill("synthetic-model");
     await page.locator("[data-testid='trial-planner-model']").fill("synthetic-model");
     await page.locator("[data-testid='check-contract']").click();

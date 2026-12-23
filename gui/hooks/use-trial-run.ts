@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { PolledSession } from "../lib/types";
-import { trialRoutePath, withBasePath } from "../lib/base-path";
+import { trialRoutePath, withBasePath, type TrialRoute } from "../lib/base-path";
 import { useTrialCompose, type ScreenStage } from "./use-trial-compose";
 import { useTrialMonitor } from "./use-trial-monitor";
 import { useTrialTerminal } from "./use-trial-terminal";
@@ -12,7 +12,7 @@ export type { ScreenStage } from "./use-trial-compose";
 
 export function useTrialRun(
   terminalHeading: (session: PolledSession) => string,
-  { loadComposeOptions = true }: { loadComposeOptions?: boolean } = {},
+  { loadComposeOptions = true, surface }: { loadComposeOptions?: boolean; surface: TrialRoute },
 ) {
   const [stage, setStage] = useState<ScreenStage>("compose");
   const priorStageRef = useRef<ScreenStage>(stage);
@@ -26,6 +26,7 @@ export function useTrialRun(
     setReconnectSessionId: compose.setReconnectSessionId,
     setStage,
     stage,
+    surface,
     trialAccessReady: compose.trialAccessReady,
     trialToken: compose.trialToken,
   });

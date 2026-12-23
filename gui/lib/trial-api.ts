@@ -236,17 +236,24 @@ export async function fetchSessionIndex(token: string): Promise<TrialSessionInde
   });
 }
 
-export async function fetchSession(id: string, token: string): Promise<PolledSession> {
+export type FetchedSession = {
+  etag: string | null;
+  value: PolledSession;
+};
+
+export async function fetchSession(id: string, token: string): Promise<FetchedSession> {
   const result = await fetchSessionPoll(id, token, null);
-  if (result.value !== null) return result.value;
-  throw {
-    status: 304,
-    code: "unexpected_not_modified",
-    guidance:
-      "監視が初回取得で304応答を受信しました。プロキシのキャッシュ設定を確認してから再接続してください。",
-    summary: "初回のセッション状態がありません",
-    terminal: true,
-  } satisfies MonitorFailure;
+  if (result.value === null) {
+    throw {
+      status: 304,
+      code: "unexpected_not_modified",
+      guidance:
+        "監視が初回取得で304応答を受信しました。プロキシのキャッシュ設定を確認してから再接続してください。",
+      summary: "初回のセッション状態がありません",
+      terminal: true,
+    } satisfies MonitorFailure;
+  }
+  return { etag: result.etag, value: result.value };
 }
 
 export async function fetchSessionPoll(
