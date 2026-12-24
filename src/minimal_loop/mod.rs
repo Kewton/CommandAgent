@@ -8,6 +8,7 @@ pub mod compile_repair_scope;
 pub mod completion;
 pub(crate) mod completion_obligation_review;
 pub(crate) mod completion_observations;
+pub(crate) mod declared_verify;
 pub mod dependency_setup;
 pub mod edit_anchor_recovery;
 pub mod evidence;

@@ -303,6 +303,8 @@ pub const FIXED_IDENTIFIERS: &[&str] = &[
     "cost_missing",
     "declarative_command_check_result",
     "declared_tariff_charge_usd_total",
+    "declared_verify_configured",
+    "declared_verify_result",
     "degraded",
     "dependency_build_lifecycle",
     "dependency_denial_guidance",

@@ -506,35 +506,28 @@ fn run_session_planned(
         client.supports_native_tools(&config.model),
         session.native_tools_disabled,
     );
-    let completion_contract =
-        if options.contract_runtime_enabled() || options.contract_path_merge_enabled() {
-            CompletionContract::load_for_config(config)?
-        } else {
-            None
-        };
+    let (completion_contract, combined_contract) =
+        super::declared_verify::load_contract_views(config, &options)?;
     let mut obligation_review = CompletionObligationReview::start(
         config,
         options.scope == RunSessionScope::MinimalLoop,
-        completion_contract.is_some(),
+        combined_contract.is_some(),
     )?;
-    let mut budget_closing = super::budget_closing::BudgetClosing::start(
-        config,
-        &options,
-        completion_contract.is_some(),
-    )?;
+    let mut budget_closing =
+        super::budget_closing::BudgetClosing::start(config, &options, combined_contract.is_some())?;
     // Issue #1265: default-on, guidance-only, and completely silent whenever
     // the #957 closing notice is active.
     let mut low_budget_wrap_up = low_budget_wrap_up::LowBudgetWrapUp::start(
         config,
         &options,
-        completion_contract.is_some(),
+        combined_contract.is_some(),
         budget_closing.is_enabled(),
         admission,
     )?;
     plan.start(
         config,
         &options,
-        completion_contract.is_some(),
+        combined_contract.is_some(),
         &session.messages,
         &*client,
     )?;
@@ -573,7 +566,7 @@ fn run_session_planned(
     let mut tool_call_count = 0usize;
     let contract_runtime_enabled = options.contract_runtime_enabled();
     let artifact_recovery_enabled =
-        explicit_required_paths || (contract_runtime_enabled && completion_contract.is_some());
+        explicit_required_paths || (contract_runtime_enabled && combined_contract.is_some());
     let mut artifact_non_edit_streak = 0usize;
     let mut artifact_recovery_state = ArtifactRecoveryState::default();
     let mut stage_boundary_tracker =
@@ -608,7 +601,7 @@ fn run_session_planned(
     let mut step_wall_clock =
         stage_wall_clock::StageWallClock::start(config, &options, Instant::now());
     let mut time_sinks: Vec<TimeSink> = Vec::new();
-    let iteration_limit = if contract_runtime_enabled && completion_contract.is_some() {
+    let iteration_limit = if contract_runtime_enabled && combined_contract.is_some() {
         config.max_iterations
             + ARTIFACT_RECOVERY_ATTEMPT_LIMIT.saturating_mul(required_paths.len().max(1))
             + 1
@@ -1318,7 +1311,7 @@ fn run_session_planned(
                 pending_feedback = Some(format_missing_import_feedback(&missing_imports));
                 continue;
             }
-            if let Some(contract) = completion_contract
+            if let Some(contract) = combined_contract
                 .as_ref()
                 .filter(|_| contract_runtime_enabled)
                 .filter(|contract| contract.has_verify())
@@ -2257,7 +2250,7 @@ fn run_session_planned(
         let missing_after_batch = missing_paths(&config.workspace_root, &required_paths);
         if options.scope == RunSessionScope::MinimalLoop
             && required_paths.is_empty()
-            && completion_contract.is_none()
+            && combined_contract.is_none()
             && !implementation_completion.stage_has_unmet_obligation()
             && let Some(evidence) = post_write_completion_tracker.observe_batch(
                 batch_all_read_tools,

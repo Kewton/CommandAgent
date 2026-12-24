@@ -243,12 +243,36 @@ impl CompletionContract {
         setup_authority: NodeDependencySetupAuthority,
         offline: bool,
     ) -> (VerificationReport, Vec<BuildVerifierLifecycleObservation>) {
+        let (report, lifecycles, _) = self.verify_with_goal_observed_inner(
+            root,
+            fallback_goal,
+            setup_authority,
+            Path::new("npm"),
+            offline,
+            None,
+        );
+        (report, lifecycles)
+    }
+
+    pub(crate) fn verify_with_goal_observed_with_setup_authority_and_declared(
+        &self,
+        root: &Path,
+        fallback_goal: &str,
+        setup_authority: NodeDependencySetupAuthority,
+        offline: bool,
+        declared: &[String],
+    ) -> (
+        VerificationReport,
+        Vec<BuildVerifierLifecycleObservation>,
+        Vec<crate::minimal_loop::declared_verify::CommandResult>,
+    ) {
         self.verify_with_goal_observed_inner(
             root,
             fallback_goal,
             setup_authority,
             Path::new("npm"),
             offline,
+            Some(declared),
         )
     }
 
@@ -261,13 +285,15 @@ impl CompletionContract {
         npm_program: &Path,
         offline: bool,
     ) -> (VerificationReport, Vec<BuildVerifierLifecycleObservation>) {
-        self.verify_with_goal_observed_inner(
+        let (report, lifecycles, _) = self.verify_with_goal_observed_inner(
             root,
             fallback_goal,
             setup_authority,
             npm_program,
             offline,
-        )
+            None,
+        );
+        (report, lifecycles)
     }
 
     fn verify_with_goal_observed_inner(
@@ -277,15 +303,24 @@ impl CompletionContract {
         setup_authority: NodeDependencySetupAuthority,
         npm_program: &Path,
         offline: bool,
-    ) -> (VerificationReport, Vec<BuildVerifierLifecycleObservation>) {
+        declared: Option<&[String]>,
+    ) -> (
+        VerificationReport,
+        Vec<BuildVerifierLifecycleObservation>,
+        Vec<crate::minimal_loop::declared_verify::CommandResult>,
+    ) {
         let mut report = VerificationReport::pass();
         let mut build_verifier_observations = Vec::new();
+        let mut declared_results = Vec::new();
         for path in &self.required_paths {
             if resolve_existing(root, path).is_err() {
                 report.push_missing_path(path.clone());
             }
         }
         for command in normalized_contract_verify_commands(&self.verify_commands, &mut report) {
+            let declared_command = declared.is_some_and(|commands| {
+                commands.iter().any(|entry| entry.trim() == command.trim())
+            });
             if let Some(build_requirement) = build_verifier::requirement_from_deferred(
                 &command,
                 self.active_profile(),
@@ -313,12 +348,32 @@ impl CompletionContract {
                     },
                 );
                 build_verifier_observations.push(lifecycle);
+                if declared_command {
+                    declared_results.push(crate::minimal_loop::declared_verify::result(
+                        &command,
+                        match observation.status {
+                            crate::minimal_loop::build_verifier::BuildVerifierStatus::Passed => {
+                                "passed"
+                            }
+                            crate::minimal_loop::build_verifier::BuildVerifierStatus::Failed => {
+                                "failed"
+                            }
+                            _ => "not_run",
+                        },
+                        None,
+                    ));
+                }
                 continue;
             }
             let normalized_command: NormalizedVerifyCommand =
                 match normalize_verify_command(&command) {
                     Ok(command) => command,
                     Err(err) => {
+                        if declared_command {
+                            declared_results.push(crate::minimal_loop::declared_verify::result(
+                                &command, "failed", None,
+                            ));
+                        }
                         report.push_command_failure(command.clone(), err.to_string());
                         continue;
                     }
@@ -328,30 +383,57 @@ impl CompletionContract {
                 root,
                 self.active_profile(),
             ) {
+                let failed = verdict.is_err();
+                if declared_command {
+                    declared_results.push(crate::minimal_loop::declared_verify::result(
+                        &command,
+                        if failed { "failed" } else { "passed" },
+                        None,
+                    ));
+                }
                 if let Err(reason) = verdict {
                     report.push_command_failure(command.clone(), reason);
                 }
                 continue;
             }
-            match crate::minimal_loop::verifier_env::run_checked(&normalized_command, root, offline)
-            {
+            let outcome: Result<String, String> = if declared_command {
+                crate::minimal_loop::declared_verify::execute_and_record(
+                    &normalized_command,
+                    normalized_command.as_str(),
+                    root,
+                    offline,
+                    &mut declared_results,
+                )
+            } else {
+                crate::minimal_loop::verifier_env::run_checked(&normalized_command, root, offline)
+                    .map_err(|err| err.to_string())
+            };
+            match outcome {
                 Ok(output) => {
-                    if command.contains("npm") && output.contains("0 tests") {
-                        report.push_command_failure(command.clone(), "Node 0 tests rejected");
-                    } else if let Some(reason) =
-                        classify_python_test_discovery_failure(root, &command, &output)
+                    let failure = if declared_command {
+                        None
+                    } else if command.contains("npm")
+                        && crate::minimal_loop::declared_verify::contains_zero_tests(&output)
                     {
+                        Some("Node 0 tests rejected".to_string())
+                    } else {
+                        classify_python_test_discovery_failure(root, &command, &output)
+                    };
+                    if let Some(reason) = failure {
                         report.push_command_failure(command.clone(), reason);
                     }
                 }
-                Err(err) if is_dependency_missing_error(&command, &err.to_string()) => {
-                    report.push_dependency_missing(command.clone());
-                }
                 Err(err) => {
-                    let reason = err.to_string();
-                    let reason = classify_python_test_discovery_failure(root, &command, &reason)
-                        .unwrap_or(reason);
-                    report.push_command_failure(command.clone(), reason);
+                    if is_dependency_missing_error(&command, &err) {
+                        if declared_command && let Some(last) = declared_results.last_mut() {
+                            last.status = "not_run".to_string();
+                        }
+                        report.push_dependency_missing(command.clone());
+                    } else {
+                        let reason = classify_python_test_discovery_failure(root, &command, &err)
+                            .unwrap_or(err);
+                        report.push_command_failure(command.clone(), reason);
+                    }
                 }
             }
         }
@@ -470,7 +552,7 @@ impl CompletionContract {
                 ));
             }
         }
-        (report, build_verifier_observations)
+        (report, build_verifier_observations, declared_results)
     }
 
     pub fn runtime_acceptance_report(&self, root: &Path) -> RuntimeAcceptanceReport {

@@ -349,10 +349,11 @@ fn run_config(
     }
     #[cfg(test)]
     cli_panic_boundary::inject_test_fault_if_requested();
-    let result = (|| -> anyhow::Result<()> {
+    let mut result = (|| -> anyhow::Result<()> {
         preflight::run_for_action(&config)?;
         direct_action_dispatch::run(&config, repl_pack_context)
     })();
+    crate::minimal_loop::declared_verify::finalize_run(&config, &mut result);
     if let Some(guard) = direct_command_guard.as_ref() {
         guard.finalize(&result);
     }

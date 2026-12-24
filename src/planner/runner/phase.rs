@@ -183,7 +183,8 @@ impl ProfilePromotionState {
         Self {
             eligible: !crate::planner::fix_runtime::applies(plan)
                 && ProfileId::parse(&plan.profile) == ProfileId::Generic
-                && !config.profile_explicit,
+                && !config.profile_explicit
+                && !config.field_sources.declared_verify.is_active(),
             promoted: false,
         }
     }

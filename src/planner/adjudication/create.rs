@@ -826,6 +826,7 @@ pub(super) fn ultra_final_acceptance_report_inner(
             );
         }
     }
+    crate::minimal_loop::declared_verify::apply_ultra_final_check(config, &mut report)?;
     let final_acceptance_status = final_acceptance_status_for_outcome(
         release_gate_final_acceptance_status(&release_gate),
         report.is_pass(),
