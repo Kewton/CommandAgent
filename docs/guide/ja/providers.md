@@ -476,7 +476,8 @@ cold_start_timeout_secs = 120
 - 起動時の `/v1/models` probe が server の warming 中に失敗し model が組み込み既定のまま
   だった場合、最初の chat call は送信前に同じ cold-start 上限の中で `/v1/models` を 1 回
   再読込みし、最初に書き込み可能な報告済み model を使います。preset や CLI で明示した
-  model は変更しません。
+  model は変更しません。この再読込みは model ID だけを補正し、その `max_model_len` は
+  この Issue では `context_budget` の変更に使いません。
 
 ## Ollama のホストとモデル
 

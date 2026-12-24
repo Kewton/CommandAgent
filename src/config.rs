@@ -974,7 +974,7 @@ impl Config {
             style: cli.style,
             action,
         };
-        let cold_start = cold_start::resolve(&workspace_root, selected_preset.as_deref(), &config)?;
+        let cold_start = cold_start::resolve(selected_preset.as_deref(), &config)?;
         config.field_sources.cold_start = cold_start;
         Ok(config)
     }

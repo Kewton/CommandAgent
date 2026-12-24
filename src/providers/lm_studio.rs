@@ -111,13 +111,11 @@ pub struct LmStudioClient {
     renegotiate_default_model: bool,
     negotiation: Arc<Mutex<NegotiationState>>,
     cold_start_progress: RefCell<ColdStartProgress>,
-    step_wall_clock_cap_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ColdStartProgress {
     started: Option<Instant>,
-    waited: Duration,
     attempts: usize,
 }
 
@@ -252,9 +250,7 @@ impl LmStudioClient {
         )?
         .with_stream_read_deadline(stream_read_deadline_secs(config))?;
         let mut client = client.with_reasoning_effort(reasoning_effort, role);
-        client.cold_start = config.field_sources.cold_start.clone();
-        client.step_wall_clock_cap_secs =
-            Some(config.field_sources.step_wall_clock_cap.cap.as_secs());
+        client.cold_start = cold_start::for_role(config, false);
         Ok(client)
     }
 
@@ -301,10 +297,9 @@ impl LmStudioClient {
                 && config.openai_api == OpenAiApi::ChatCompletions
                 && config.field_sources.run_budget.is_none()
                 && explicit_stream_opt_in(config);
-            client.cold_start = config.field_sources.cold_start.clone();
+            client.cold_start =
+                cold_start::for_role(config, crate::config::commandinfer::is_commandinfer(config));
             client.renegotiate_default_model = cold_start::renegotiate_default_model(config, role);
-            client.step_wall_clock_cap_secs =
-                Some(config.field_sources.step_wall_clock_cap.cap.as_secs());
             match &config.field_sources.run_budget {
                 Some(handle) => client.under_run_budget(handle, config.chat_timeout_secs),
                 None => Ok(client),
@@ -482,7 +477,6 @@ impl LmStudioClient {
             renegotiate_default_model: false,
             negotiation: Arc::new(Mutex::new(NegotiationState::Pending)),
             cold_start_progress: RefCell::new(ColdStartProgress::default()),
-            step_wall_clock_cap_secs: None,
         })
     }
 
@@ -884,17 +878,6 @@ impl LmStudioClient {
         };
     }
 
-    fn cold_start_ceiling_secs(&self) -> u64 {
-        let mut ceiling = self.cold_start.timeout_secs();
-        if self.timeout_secs > 0 {
-            ceiling = ceiling.min(self.timeout_secs);
-        }
-        if let Some(step) = self.step_wall_clock_cap_secs.filter(|secs| *secs > 0) {
-            ceiling = ceiling.min(step);
-        }
-        ceiling
-    }
-
     fn emit_cold_start_event(
         &self,
         event: &str,
@@ -915,15 +898,25 @@ impl LmStudioClient {
         );
     }
 
-    fn cold_start_exhausted_error(&self, model: &str, status: Option<u16>) -> anyhow::Error {
+    fn cold_start_exhausted_error(
+        &self,
+        model: &str,
+        status: Option<u16>,
+        waited_secs: u64,
+        ceiling_secs: u64,
+    ) -> anyhow::Error {
         let detail = match status {
             Some(code) => format!("last response was HTTP {code} for model `{model}`"),
             None => format!("the endpoint refused the connection for model `{model}`"),
         };
-        anyhow::anyhow!(
-            "{} cold start did not complete within the cold_start_timeout_secs window: {detail}\nHint: Wait for the backend to finish warming, raise cold_start_timeout_secs in the preset, then run `commandagent --doctor`.",
+        let outer = format!(
+            "{} cold start wait exhausted after {waited_secs}s: {detail}\nHint: Wait for the backend to finish warming, raise the cold-start ceiling in the preset, then run `commandagent --doctor`.",
             self.kind.display_name()
-        )
+        );
+        let inner = format!(
+            "cold_start_timeout_secs ceiling of {ceiling_secs}s reached; raise cold_start_timeout_secs in the preset if the backend needs longer"
+        );
+        anyhow::anyhow!(inner).context(outer)
     }
 
     fn wait_cold_start_retry(
@@ -937,17 +930,22 @@ impl LmStudioClient {
             return Err(super::streaming::aborted_by_user());
         }
         let configured_ceiling = self.cold_start.timeout_secs();
-        let effective_ceiling = self.cold_start_ceiling_secs();
         let mut progress = self.cold_start_progress.borrow_mut();
         let started = *progress.started.get_or_insert_with(Instant::now);
-        let elapsed_call_secs = started.elapsed().as_secs();
-        let call_remaining = self.timeout_secs.saturating_sub(elapsed_call_secs);
-        let cap_secs = effective_ceiling.min(call_remaining);
-        let waited_secs = progress.waited.as_secs();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(started);
+        let mut remaining = cold_start::remaining_wait(
+            Duration::from_secs(configured_ceiling),
+            Duration::from_secs(self.timeout_secs),
+            elapsed,
+        );
+        if let Some(stage_deadline) = self.cold_start.stage_deadline() {
+            remaining = remaining.min(stage_deadline.saturating_duration_since(now));
+        }
         progress.attempts = progress.attempts.saturating_add(1);
         let attempt = progress.attempts;
-        let remaining_secs = cap_secs.saturating_sub(waited_secs);
-        if remaining_secs == 0 {
+        let waited_secs = elapsed.as_secs();
+        if remaining.is_zero() {
             self.emit_cold_start_event(
                 "provider_cold_start_exhausted",
                 status.unwrap_or(0),
@@ -955,25 +953,28 @@ impl LmStudioClient {
                 attempt,
                 configured_ceiling,
             );
-            return Err(self.cold_start_exhausted_error(model, status));
+            return Err(self.cold_start_exhausted_error(
+                model,
+                status,
+                waited_secs,
+                configured_ceiling,
+            ));
         }
-        let requested = retry_after
-            .unwrap_or_else(|| cold_start::backoff_secs(attempt))
-            .max(1);
-        let wait_secs = requested.min(remaining_secs);
+        let requested = Duration::from_secs(
+            retry_after
+                .unwrap_or_else(|| cold_start::backoff_secs(attempt))
+                .max(1),
+        );
+        let wait = requested.min(remaining);
         self.emit_cold_start_event(
             "provider_cold_start_wait",
             status.unwrap_or(0),
-            waited_secs.saturating_add(wait_secs),
+            elapsed.saturating_add(wait).as_secs(),
             attempt,
             configured_ceiling,
         );
         drop(progress);
-        call.run(async { tokio::time::sleep(Duration::from_secs(wait_secs)).await })?;
-        let mut progress = self.cold_start_progress.borrow_mut();
-        progress.waited = progress
-            .waited
-            .saturating_add(Duration::from_secs(wait_secs));
+        call.run(async { tokio::time::sleep(wait).await })?;
         Ok(())
     }
 
@@ -1720,12 +1721,17 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
-fn is_connection_refused(error: &reqwest::Error) -> bool {
-    error.is_connect()
-        || error
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("connection refused")
+fn is_connection_refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        current = std::error::Error::source(error);
+    }
+    false
 }
 
 /// Issue #1251: the Cloudflare / RunPod reverse-proxy transient statuses the
@@ -1806,6 +1812,50 @@ mod tests {
 
     use super::*;
     use crate::tools::registry::ToolRegistry;
+
+    #[derive(Debug)]
+    struct SourceError(Option<Box<dyn std::error::Error + 'static>>);
+
+    impl std::fmt::Display for SourceError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "synthetic error")
+        }
+    }
+
+    impl std::error::Error for SourceError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.0.as_deref()
+        }
+    }
+
+    fn io_error_chain(kind: std::io::ErrorKind, message: &'static str) -> SourceError {
+        SourceError(Some(Box::new(std::io::Error::new(kind, message))))
+    }
+
+    #[test]
+    fn only_connection_refused_io_error_is_treated_as_refused() {
+        assert!(is_connection_refused(&io_error_chain(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused"
+        )));
+        assert!(is_connection_refused(&SourceError(Some(Box::new(
+            io_error_chain(std::io::ErrorKind::ConnectionRefused, "refused"),
+        )))));
+        for (kind, message) in [
+            (std::io::ErrorKind::TimedOut, "connect timeout"),
+            (
+                std::io::ErrorKind::Other,
+                "dns error: failed to lookup address",
+            ),
+            (std::io::ErrorKind::InvalidData, "tls handshake failure"),
+            (std::io::ErrorKind::ConnectionReset, "connection reset"),
+        ] {
+            assert!(
+                !is_connection_refused(&io_error_chain(kind, message)),
+                "{kind:?} / {message}"
+            );
+        }
+    }
 
     #[test]
     fn parses_openai_compatible_model_list() {

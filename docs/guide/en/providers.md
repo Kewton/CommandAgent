@@ -554,7 +554,8 @@ cold_start_timeout_secs = 120
   the model stayed at the built-in default, the first chat call re-reads
   `/v1/models` once before sending, within the same cold-start ceiling, and
   uses the first writable reported model. An explicit preset or CLI model is
-  never changed.
+  never changed. The re-read corrects only the model ID; its `max_model_len`
+  is not used to change `context_budget` in this Issue.
 
 ## Ollama host and models
 

@@ -503,9 +503,13 @@ pub fn publish_eval_projection(event: &Value) -> bool {
         | "ultra_plan_generation_retry" => publish_stage("planning quality retry"),
         "provider_turn_timeout_recovered" => publish_stage("provider timeout recovered"),
         "provider_cold_start_wait" => publish_cold_start_event(event),
-        "provider_cold_start_exhausted" | "provider_cold_start_permanent_failure" => {
-            publish_global(StatusEvent::ProviderColdStartEnded)
-        }
+        "provider_cold_start_exhausted"
+        | "provider_cold_start_permanent_failure"
+        | "provider_request"
+        | "provider_response"
+        | "provider_error"
+        | "provider_parse_error"
+        | "provider_turn_aborted_by_user" => publish_global(StatusEvent::ProviderColdStartEnded),
         "tool_args_path_normalized"
         | "tool_args_path_salvaged"
         | "verify_command_substituted"

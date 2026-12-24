@@ -75,6 +75,32 @@ fn cold_start_wait_is_visible_in_status_footer_and_activity_text() {
     assert!(activity.contains("HTTP 503"), "{activity}");
     assert!(!activity.contains("127.0.0.1"), "{activity}");
 
+    assert!(publish_eval_projection(&json!({
+        "event": "provider_response",
+        "provider": "openai-compatible",
+        "model": "served",
+    })));
+    let cleared = subscriber.snapshot();
+    assert_eq!(cleared.cold_start, None);
+    assert_eq!(cleared.stage, None);
+    let cleared_runtime = RuntimeStatus {
+        provider: runtime.provider.clone(),
+        cold_start: cleared.cold_start.clone(),
+        ..RuntimeStatus::default()
+    };
+    let cleared_footer = build_live_footer_lines(
+        &status,
+        &cleared_runtime,
+        StatusTime::from_secs(6),
+        140,
+        false,
+    )
+    .join("\n");
+    assert!(
+        !cleared_footer.contains("waiting for provider cold start"),
+        "{cleared_footer}"
+    );
+
     let exhausted = json!({
         "event": "provider_cold_start_exhausted",
         "provider": "openai-compatible",

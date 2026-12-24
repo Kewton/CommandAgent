@@ -6,9 +6,9 @@
 //! `--chat-retries 0` disables it: there is no separate cold-start budget.
 
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use super::default_preset;
 use super::{
     Config, ProviderRole, commandinfer, parse_string_value, parse_u64_value, strip_toml_comment,
 };
@@ -18,12 +18,63 @@ pub const PRESET_KEY: &str = "cold_start_timeout_secs";
 /// The ceiling used when CommandInfer is auto-enabled without the preset key.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
+const AUTO_SOURCE: &str = "default:commandinfer";
+
+#[derive(Debug, Clone)]
+struct StageDeadlineSlot {
+    inner: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Default for StageDeadlineSlot {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl StageDeadlineSlot {
+    fn get(&self) -> Option<Instant> {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set(&self, deadline: Option<Instant>) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = deadline;
+    }
+}
+
+/// Restores the previous stage deadline on drop (stage end, early return or
+/// panic) so a finished stage can never bound the next call.
+pub struct StageDeadlineGuard {
+    slot: StageDeadlineSlot,
+    previous: Option<Instant>,
+}
+
+impl StageDeadlineGuard {
+    pub fn update(&self, deadline: Instant) {
+        self.slot.set(Some(deadline));
+    }
+}
+
+impl Drop for StageDeadlineGuard {
+    fn drop(&mut self) {
+        self.slot.set(self.previous);
+    }
+}
+
 /// The resolved cold-start wait ceiling for one run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Resolved {
     enabled: bool,
     timeout_secs: u64,
     source: String,
+    stage_deadline: StageDeadlineSlot,
 }
 
 impl Default for Resolved {
@@ -32,9 +83,20 @@ impl Default for Resolved {
             enabled: false,
             timeout_secs: 0,
             source: "default".to_string(),
+            stage_deadline: StageDeadlineSlot::default(),
         }
     }
 }
+
+impl PartialEq for Resolved {
+    fn eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.timeout_secs == other.timeout_secs
+            && self.source == other.source
+    }
+}
+
+impl Eq for Resolved {}
 
 impl Resolved {
     pub fn enabled(&self) -> bool {
@@ -51,6 +113,50 @@ impl Resolved {
 
     pub fn ceiling(&self) -> Duration {
         Duration::from_secs(self.timeout_secs)
+    }
+
+    /// The absolute stage deadline currently active for this run, if any.
+    pub fn stage_deadline(&self) -> Option<Instant> {
+        self.stage_deadline.get()
+    }
+
+    /// Install the stage wall-clock end time. `None` for a stage with no
+    /// wall-clock limit; the returned guard restores the outer value on drop.
+    pub fn enter_stage_deadline(
+        &self,
+        now: Instant,
+        remaining: Duration,
+    ) -> Option<StageDeadlineGuard> {
+        if remaining.is_zero() || remaining == Duration::MAX {
+            return None;
+        }
+        let deadline = now.checked_add(remaining)?;
+        let guard = StageDeadlineGuard {
+            slot: self.stage_deadline.clone(),
+            previous: self.stage_deadline.get(),
+        };
+        guard.update(deadline);
+        Some(guard)
+    }
+}
+
+/// The remaining wait after spending `elapsed` of both budgets: the smaller of
+/// `ceiling - elapsed` and `call_timeout - elapsed`.
+pub fn remaining_wait(ceiling: Duration, call_timeout: Duration, elapsed: Duration) -> Duration {
+    ceiling
+        .saturating_sub(elapsed)
+        .min(call_timeout.saturating_sub(elapsed))
+}
+
+/// The cold-start resolution for one role. Auto-enabling for CommandInfer is
+/// not inherited by a non-CommandInfer role sharing the same run; an explicit
+/// preset key still applies to every role it covers.
+pub fn for_role(config: &Config, role_is_commandinfer: bool) -> Resolved {
+    let resolved = &config.field_sources.cold_start;
+    if resolved.source.as_str() == AUTO_SOURCE && !role_is_commandinfer {
+        Resolved::default()
+    } else {
+        resolved.clone()
     }
 }
 
@@ -73,22 +179,17 @@ pub(super) fn parse_preset_value(
     Ok(())
 }
 
-/// Resolve the cold-start ceiling from the selected preset, else auto-enable
-/// for CommandInfer, else keep cold-start off.
-pub(super) fn resolve(
-    workspace_root: &Path,
-    cli_preset: Option<&str>,
-    no_preset: bool,
-    config: &Config,
-) -> anyhow::Result<Resolved> {
+/// Resolve the cold-start ceiling from the already-resolved preset name, else
+/// auto-enable for CommandInfer, else keep cold-start off.
+pub(super) fn resolve(selected_preset: Option<&str>, config: &Config) -> anyhow::Result<Resolved> {
     if config.chat_retries == 0 {
         return Ok(Resolved::default());
     }
-    let explicit =
-        default_preset::resolve_effective_preset_name(workspace_root, cli_preset, no_preset)?
-            .map(|name| preset_timeout(workspace_root, &name, &mut Vec::new()))
-            .transpose()?
-            .flatten();
+    let workspace_root = &config.workspace_root;
+    let explicit = selected_preset
+        .map(|name| preset_timeout(workspace_root, name, &mut Vec::new()))
+        .transpose()?
+        .flatten();
     if let Some((timeout_secs, source)) = explicit {
         return Ok(Resolved {
             enabled: true,
@@ -100,7 +201,7 @@ pub(super) fn resolve(
         return Ok(Resolved {
             enabled: true,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
-            source: "default:commandinfer".to_string(),
+            source: AUTO_SOURCE.to_string(),
         });
     }
     Ok(Resolved::default())
