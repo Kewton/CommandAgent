@@ -314,6 +314,35 @@ fn fingerprint_entry(root: &Path, entry: &WorkspaceStatusEntry) -> Option<String
     fingerprint_entry_in(root, entry, ExclusionView::Legacy)
 }
 
+enum EntryWalk {
+    AncestorSymlink,
+    MissingAncestor(usize),
+    Final(std::fs::Metadata),
+    MissingFinal,
+}
+
+fn walk_entry(root: &Path, components: &[&str]) -> EntryWalk {
+    let Some(last) = components.len().checked_sub(1) else {
+        return EntryWalk::MissingFinal;
+    };
+    let mut current = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        current.push(component);
+        if index < last {
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() => return EntryWalk::AncestorSymlink,
+                Ok(_) => continue,
+                Err(_) => return EntryWalk::MissingAncestor(index),
+            }
+        }
+        return match std::fs::symlink_metadata(&current) {
+            Ok(meta) => EntryWalk::Final(meta),
+            Err(_) => EntryWalk::MissingFinal,
+        };
+    }
+    EntryWalk::MissingFinal
+}
+
 /// Fingerprint a dirty/untracked entry, or return `None` when the view excludes
 /// it. The path is walked one component at a time: an intermediate symlink
 /// stops the walk with a distinct fingerprint, so a file outside the workspace
@@ -335,42 +364,43 @@ fn fingerprint_entry_in(
         return None;
     }
 
-    let mut current = root.to_path_buf();
-    for (index, component) in components.iter().enumerate() {
-        current.push(component);
-        if index < last {
-            return match std::fs::symlink_metadata(&current) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    Some(format!("{}|ancestor-symlink", entry.status))
-                }
-                Ok(_) => continue,
-                Err(_) => Some(format!("{}|missing-ancestor:{index}", entry.status)),
-            };
-        }
-        return Some(match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = std::fs::read_link(&current)
-                    .map(|target| target.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                format!("{}|link:{target}", entry.status)
-            }
-            Ok(meta) if meta.is_dir() => {
-                if excludes_component(view, final_name, &entry.status) {
-                    return None;
-                }
-                format!("{}|dir", entry.status)
-            }
-            Ok(meta) if meta.is_file() => format!(
-                "{}|file:{}:{}",
-                entry.status,
-                meta.len(),
-                bounded_digest(&current)
-            ),
-            Ok(_) => format!("{}|special", entry.status),
-            Err(_) => format!("{}|missing", entry.status),
+    let full = components
+        .iter()
+        .fold(root.to_path_buf(), |mut path, component| {
+            path.push(component);
+            path
         });
-    }
-    None
+    let metadata = match walk_entry(root, &components) {
+        EntryWalk::AncestorSymlink => {
+            return Some(format!("{}|ancestor-symlink", entry.status));
+        }
+        EntryWalk::MissingAncestor(index) => {
+            return Some(format!("{}|missing-ancestor:{index}", entry.status));
+        }
+        EntryWalk::Final(metadata) => metadata,
+        EntryWalk::MissingFinal => return Some(format!("{}|missing", entry.status)),
+    };
+    Some(match metadata {
+        meta if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(&full)
+                .map(|target| target.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("{}|link:{target}", entry.status)
+        }
+        meta if meta.is_dir() => {
+            if excludes_component(view, final_name, &entry.status) {
+                return None;
+            }
+            format!("{}|dir", entry.status)
+        }
+        meta if meta.is_file() => format!(
+            "{}|file:{}:{}",
+            entry.status,
+            meta.len(),
+            bounded_digest(&full)
+        ),
+        _ => format!("{}|special", entry.status),
+    })
 }
 
 fn is_excluded_dir_component(component: &str) -> bool {
@@ -401,9 +431,10 @@ pub(super) fn path_is_excluded(root: &Path, path: &str) -> bool {
     if !is_excluded_dir_component(last) {
         return false;
     }
-    std::fs::symlink_metadata(root.join(&normalized))
-        .map(|meta| meta.is_dir())
-        .unwrap_or(false)
+    matches!(
+        walk_entry(root, &components),
+        EntryWalk::Final(metadata) if metadata.is_dir()
+    )
 }
 
 /// Issue #1328: component exclusion per view. The legacy view keeps its exact

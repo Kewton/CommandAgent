@@ -326,6 +326,19 @@ fn unbindable_bound_target_is_not_a_change() {
 }
 
 #[test]
+fn implementation_completion_reads_bound_targets_without_take_or_rebind() {
+    let source = include_str!("../implementation_completion.rs");
+    assert!(
+        !source.contains("take_repair_targets"),
+        "ImplementationCompletion must not take shared repair targets"
+    );
+    assert!(
+        !source.contains("bind_repair_targets"),
+        "ImplementationCompletion must not rebind shared repair targets"
+    );
+}
+
+#[test]
 fn path_rule_matches_workspace_progress_by_products() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -381,6 +394,26 @@ fn ordinary_file_named_venv_counts_but_file_under_venv_does_not() {
     assert!(path_counts_as_change(root, "src/venv"));
     assert!(!path_counts_as_change(root, "pkg/venv/main.py"));
     assert!(!path_counts_as_change(root, "pkg/venv"));
+}
+
+#[test]
+fn intermediate_symlink_drives_the_same_path_decision() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("pkg/venv")).unwrap();
+        std::fs::write(root.join("pkg/venv/main.py"), "x = 1\n").unwrap();
+        symlink(root.join("pkg"), root.join("alias")).unwrap();
+
+        assert!(
+            path_counts_as_change(root, "alias/venv"),
+            "an intermediate symlink stops the walk before the final directory name is checked"
+        );
+        assert!(!path_counts_as_change(root, "alias/venv/main.py"));
+        assert!(!path_counts_as_change(root, "pkg/venv/main.py"));
+    }
 }
 
 const REPAIR_REQUESTS: [&str; 14] = [
