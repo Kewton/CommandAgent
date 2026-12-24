@@ -196,14 +196,6 @@ pub fn is_exhausted(error: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<ColdStartExhausted>().is_some())
 }
 
-/// The remaining wait after spending `elapsed` of both budgets: the smaller of
-/// `ceiling - elapsed` and `call_timeout - elapsed`.
-pub fn remaining_wait(ceiling: Duration, call_timeout: Duration, elapsed: Duration) -> Duration {
-    ceiling
-        .saturating_sub(elapsed)
-        .min(call_timeout.saturating_sub(elapsed))
-}
-
 /// The remaining wait and the limit that produced it, including the absolute
 /// stage deadline when a stage wall clock is active.
 pub fn wait_budget(

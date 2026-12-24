@@ -910,8 +910,17 @@ impl LmStudioClient {
             Some(code) => format!("last response was HTTP {code}"),
             None => "the endpoint refused the connection".to_string(),
         };
+        let stop_reason = match limit {
+            cold_start::WaitLimit::Ceiling => {
+                "stopped by the cold-start ceiling (raise the cold-start ceiling in the preset)"
+            }
+            cold_start::WaitLimit::CallTimeout => {
+                "stopped by the request limit (raise the request limit in the preset)"
+            }
+            cold_start::WaitLimit::StageDeadline => "stopped by the stage limit",
+        };
         let outer = format!(
-            "{} cold start wait exhausted after {waited_secs}s: {detail}\nHint: Wait for the backend to finish warming, then review the active limit and run `commandagent --doctor`.",
+            "{} cold start wait exhausted after {waited_secs}s: {detail}; {stop_reason}\nHint: Wait for the backend to finish warming, then run `commandagent --doctor`.",
             self.kind.display_name()
         );
         let inner = match limit {

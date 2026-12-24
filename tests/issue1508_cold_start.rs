@@ -593,8 +593,14 @@ fn exceeds_cold_start_budget_with_typed_event() {
     let elapsed = started.elapsed();
     let err = outcome.result.unwrap_err();
     let outer = err.to_string();
+    assert!(
+        outer.contains("stopped by the cold-start ceiling"),
+        "{outer}"
+    );
     assert!(!outer.to_ascii_lowercase().contains("timeout"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("timed out"), "{outer}");
     assert!(!outer.contains("request failed:"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("parse"), "{outer}");
     let error = format!("{err:#}");
     assert!(error.contains("cold_start_timeout_secs"), "{error}");
     assert!(error.contains("raise cold_start_timeout_secs"), "{error}");
@@ -870,7 +876,16 @@ fn exhausted_cold_start_is_not_retried_by_minimal_loop() {
         &NOOP_UI,
     );
     let elapsed = started.elapsed();
-    assert!(result.is_err());
+    let err = result.expect_err("exhausted cold start ends the loop");
+    let outer = err.to_string();
+    assert!(
+        outer.contains("stopped by the cold-start ceiling"),
+        "{outer}"
+    );
+    assert!(!outer.to_ascii_lowercase().contains("timeout"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("timed out"), "{outer}");
+    assert!(!outer.contains("request failed:"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("parse"), "{outer}");
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     let all = events(&events_path);
     assert_eq!(
@@ -896,14 +911,15 @@ fn exhausted_cold_start_is_not_retried_by_minimal_loop() {
 
 #[test]
 fn cold_start_remaining_wait_avoids_double_subtraction() {
-    assert_eq!(
-        cold_start::remaining_wait(
-            Duration::from_secs(12),
-            Duration::from_secs(18),
-            Duration::from_millis(9_300)
-        ),
-        Duration::from_millis(2_700)
+    let (remaining, limit) = cold_start::wait_budget(
+        Duration::from_secs(12),
+        Duration::from_secs(18),
+        Duration::from_millis(9_300),
+        None,
+        Instant::now(),
     );
+    assert_eq!(remaining, Duration::from_millis(2_700));
+    assert_eq!(limit, cold_start::WaitLimit::Ceiling);
 
     let calls = Arc::new(Mutex::new(0usize));
     let calls_responder = calls.clone();
@@ -1285,8 +1301,11 @@ fn exhausted_error_names_stage_deadline_limit() {
     drop(guard);
     let err = outcome.result.unwrap_err();
     let outer = err.to_string();
+    assert!(outer.contains("stopped by the stage limit"), "{outer}");
     assert!(!outer.to_ascii_lowercase().contains("timeout"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("timed out"), "{outer}");
     assert!(!outer.contains("request failed:"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("parse"), "{outer}");
     let error = format!("{err:#}");
     assert!(error.contains("stage wall-clock deadline"), "{error}");
     assert!(error.contains("remaining step/run time"), "{error}");
@@ -1321,8 +1340,11 @@ fn exhausted_error_names_call_timeout_limit() {
         .expect_err("call timeout stops the wait");
     let elapsed = started.elapsed();
     let outer = err.to_string();
+    assert!(outer.contains("stopped by the request limit"), "{outer}");
     assert!(!outer.to_ascii_lowercase().contains("timeout"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("timed out"), "{outer}");
     assert!(!outer.contains("request failed:"), "{outer}");
+    assert!(!outer.to_ascii_lowercase().contains("parse"), "{outer}");
     let error = format!("{err:#}");
     assert!(error.contains("chat_timeout_secs call limit"), "{error}");
     assert!(!error.contains("raise cold_start_timeout_secs"), "{error}");
