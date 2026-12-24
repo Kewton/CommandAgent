@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::bail;
 
 use crate::cli::{Cli, IntentArg};
-use crate::planner::profile::{ProfileId, ProfileInference};
+use crate::planner::profile::{ProfileId, ProfileInference, infer_profile};
 
 use super::Action;
 
@@ -45,6 +45,41 @@ impl Resolved {
         } else {
             self.source.clone()
         }
+    }
+
+    /// Returns the profile inference this run should use, suppressing it and
+    /// recording what was suppressed when a declaration is active.
+    pub(crate) fn profile_inference(
+        &mut self,
+        profile_explicit: bool,
+        goal: Option<&str>,
+        workspace_root: &Path,
+    ) -> Option<ProfileInference> {
+        let inferred = if profile_explicit {
+            None
+        } else {
+            infer_profile(goal, workspace_root)
+        };
+        if self.is_active() {
+            self.suppressed_inference = inferred;
+            None
+        } else {
+            inferred
+        }
+    }
+
+    /// Applies the startup refusals only when a declaration is active.
+    pub(crate) fn refuse_if_active(
+        &self,
+        action: &Action,
+        profile: &str,
+        profile_explicit: bool,
+        intent: Option<IntentArg>,
+    ) -> anyhow::Result<()> {
+        if self.is_active() {
+            refuse_unsupported(action, self, profile, profile_explicit, intent)?;
+        }
+        Ok(())
     }
 }
 
