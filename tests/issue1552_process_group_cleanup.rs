@@ -1,16 +1,33 @@
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use commandagent::bounded_process::{
     BoundedProcessOutcomeKind, run_with_timeout, spawn_child, terminate_process_group_by_pid,
 };
 
-const LISTENER: &str = r#"
-import socket, sys, time
+static PORT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+struct ChildGroupGuard(Option<Child>);
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = terminate_process_group_by_pid(child.id());
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+const LISTENER: &str = r#"
+import signal, socket, sys, time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
 port = int(sys.argv[1])
 ready = sys.argv[2]
 listener = socket.socket()
@@ -80,6 +97,9 @@ fn command_leaving_listener_on_port(
 
 #[test]
 fn leftover_listening_grandchild_is_stopped_and_port_is_free() {
+    let _port_lock = PORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let script = write_listener(dir.path());
     let port = free_port_excluding(None);
@@ -97,6 +117,9 @@ fn leftover_listening_grandchild_is_stopped_and_port_is_free() {
 
 #[test]
 fn unrelated_process_listening_on_port_is_not_signalled() {
+    let _port_lock = PORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let script = write_listener(dir.path());
     let unrelated_port = free_port_excluding(None);
@@ -120,16 +143,12 @@ fn unrelated_process_listening_on_port_is_not_signalled() {
     let mut command = command_leaving_listener_on_port(&script, child_port, &child_ready, "exit 0");
     let output = run_with_timeout(&mut command, Duration::from_secs(30)).unwrap();
 
+    let unrelated_alive = unrelated.try_wait().unwrap().is_none();
+    let unrelated_accepting = TcpStream::connect(("127.0.0.1", unrelated_port)).is_ok();
+    let _unrelated_guard = ChildGroupGuard(Some(unrelated));
     assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
     assert!(output.success(), "{output:?}");
     assert_port_free(child_port);
-
-    let unrelated_alive = unrelated.try_wait().unwrap().is_none();
-    let unrelated_accepting = TcpStream::connect(("127.0.0.1", unrelated_port)).is_ok();
-    if unrelated_alive {
-        let _ = terminate_process_group_by_pid(unrelated.id());
-        let _ = unrelated.wait();
-    }
     assert!(unrelated_alive, "unrelated listener must not be signalled");
     assert!(
         unrelated_accepting,
