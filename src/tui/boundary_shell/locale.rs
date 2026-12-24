@@ -807,7 +807,7 @@ mod tests {
             GateOneLocale::En
         );
         assert_eq!(
-            GateOneLocale::resolve(None, None, Some(ja.unwrap()), None, None),
+            GateOneLocale::resolve(None, None, ja, None, None),
             GateOneLocale::Ja
         );
     }
