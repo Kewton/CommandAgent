@@ -722,6 +722,33 @@ impl GateOneLocale {
         }
     }
 
+    pub fn declared_verify_line(self, command: &str) -> String {
+        match self {
+            Self::En => format!("- User-declared verification command: {command}"),
+            Self::Ja => format!("- ユーザー宣言の検証コマンド: {command}"),
+        }
+    }
+
+    pub fn suppressed_profile_line(self, profile: &str) -> String {
+        match self {
+            Self::En => format!(
+                "- Suppressed profile inference: {profile} (that profile's checks are not run)"
+            ),
+            Self::Ja => format!(
+                "- 抑制されたプロファイル推論: {profile}（that profile's checks are not run）"
+            ),
+        }
+    }
+
+    pub fn declared_full_meaning(self) -> &'static str {
+        match self {
+            Self::En => "the declared command passed on the final tree",
+            Self::Ja => {
+                "宣言したコマンドが最終ツリーで合格していること（the declared command passed on the final tree）"
+            }
+        }
+    }
+
     pub fn generic_gate_one_notice(self) -> &'static str {
         match self {
             Self::En => {

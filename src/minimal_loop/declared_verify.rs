@@ -726,7 +726,7 @@ pub(crate) fn non_test_diff_hash(entries: &BTreeMap<String, String>) -> String {
 
 fn configured_event_present(eval_events_path: Option<&Path>) -> bool {
     let events = eval_events::terminal_report::read_events(eval_events_path);
-    let boundary = latest_boundary(&events, false);
+    let boundary = latest_boundary(&events, true);
     events[boundary..]
         .iter()
         .any(|event| event.get("event").and_then(Value::as_str) == Some(EVENT_CONFIGURED))
@@ -978,6 +978,28 @@ pub(crate) fn startup(config: &Config) {
     if latest_event_after_boundary(Some(path), EVENT_BASELINE, false).is_some() {
         return;
     }
+    record_baseline_event(config, path);
+}
+
+/// Runs the baseline once for a REPL request after Gate 1 approval and before
+/// the first provider call.
+pub(crate) fn run_repl_baseline(config: &Config) {
+    if !config.field_sources.declared_verify.is_active() {
+        return;
+    }
+    ensure_configured_event(config);
+    let Some(path) = config.eval_events_path.as_deref() else {
+        let _ = run_declared_commands(config);
+        return;
+    };
+    if latest_event_after_boundary(Some(path), EVENT_BASELINE, true).is_some() {
+        return;
+    }
+    record_baseline_event(config, path);
+}
+
+fn record_baseline_event(config: &Config, path: &Path) {
+    let declared = &config.field_sources.declared_verify;
     let (results, failures) = run_declared_commands(config);
     let commands_passed = failures.is_empty() && !results.is_empty();
     let state = workspace_progress::declared_tree_state(&config.workspace_root);

@@ -3,7 +3,7 @@ use crate::planner::pack::catalog::PackLocator;
 use super::confirmation::{ConfirmationIdentity, PackSelection};
 use super::locale::GateOneLocale;
 use super::pack_catalog;
-use super::presentation::{contract_check_description, work_type};
+use super::presentation::{contract_check_description, declaration_lines, work_type};
 
 pub fn render_gate_one_compact(
     identity: &ConfirmationIdentity,
@@ -51,6 +51,7 @@ pub(super) fn compact_card_body(
             compact_openai_compatible_suffix(identity, copy)
         ),
     ];
+    lines.extend(declaration_lines(identity, locale));
     lines.extend(identity.contract_checks.iter().map(|check| {
         format!(
             "{}{}",

@@ -522,6 +522,9 @@ pub fn handle_command(
             "goal": crate::eval_events::body_snippet(&parsed.goal),
         }),
     );
+    if command.kind == SlashCommandKind::UltraPlanRun {
+        crate::minimal_loop::declared_verify::run_repl_baseline(&config);
+    }
     let completion_guard = TuiCommandCompletionGuard::new(&config, &parsed.command);
     let panic_diagnostic = Arc::new(Mutex::new(None));
     let panic_hook_guard = install_panic_hook(Arc::clone(&panic_diagnostic));

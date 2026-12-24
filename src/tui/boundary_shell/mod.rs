@@ -80,6 +80,7 @@ pub struct BoundaryShell {
     audit_events_path: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     active_profile: Option<String>,
+    confirmed_declared_verify: Vec<String>,
 }
 
 impl BoundaryShell {
@@ -99,6 +100,7 @@ impl BoundaryShell {
             audit_events_path,
             workspace_root: None,
             active_profile: None,
+            confirmed_declared_verify: Vec::new(),
         }
     }
 
@@ -162,6 +164,7 @@ impl BoundaryShell {
         terminal.unmeasured_complete = unmeasured_complete;
         let identity = confirmed.identity().clone();
         self.active_profile = Some(identity.profile.clone());
+        self.confirmed_declared_verify = identity.declared_verify.clone();
         self.state = if terminal.full {
             BoundaryState::AcceptanceReady(terminal)
         } else if terminal.unmeasured_complete {
@@ -198,6 +201,8 @@ impl BoundaryShell {
                 locator: None,
                 recovery_plan_auto_runs: 0,
             },
+            Vec::new(),
+            String::new(),
         )
     }
 
@@ -220,6 +225,8 @@ impl BoundaryShell {
                 locator: Some(locator),
                 recovery_plan_auto_runs: 0,
             },
+            Vec::new(),
+            String::new(),
         )
     }
 
@@ -242,6 +249,8 @@ impl BoundaryShell {
                 locator: None,
                 recovery_plan_auto_runs,
             },
+            Vec::new(),
+            String::new(),
         )
     }
 
@@ -254,7 +263,39 @@ impl BoundaryShell {
         pack: PackSelection,
         options: GateOneOptions<'_>,
     ) -> anyhow::Result<&ConfirmationIdentity> {
-        self.begin_gate_one_inner(proposal, request.into(), workspace, pins, pack, options)
+        self.begin_gate_one_inner(
+            proposal,
+            request.into(),
+            workspace,
+            pins,
+            pack,
+            options,
+            Vec::new(),
+            String::new(),
+        )
+    }
+
+    pub fn begin_gate_one_with_locator_and_recovery_and_declaration(
+        &mut self,
+        proposal: RouteProposal,
+        request: impl Into<String>,
+        workspace: &Path,
+        pins: ExecutionPins,
+        pack: PackSelection,
+        options: GateOneOptions<'_>,
+        declared_verify: Vec<String>,
+        profile_inference_suppressed: String,
+    ) -> anyhow::Result<&ConfirmationIdentity> {
+        self.begin_gate_one_inner(
+            proposal,
+            request.into(),
+            workspace,
+            pins,
+            pack,
+            options,
+            declared_verify,
+            profile_inference_suppressed,
+        )
     }
 
     fn begin_gate_one_inner(
@@ -265,6 +306,8 @@ impl BoundaryShell {
         pins: ExecutionPins,
         pack: PackSelection,
         options: GateOneOptions<'_>,
+        declared_verify: Vec<String>,
+        profile_inference_suppressed: String,
     ) -> anyhow::Result<&ConfirmationIdentity> {
         if !matches!(
             self.state,
@@ -303,6 +346,11 @@ impl BoundaryShell {
             }
         };
         identity.recovery_plan_auto_runs = options.recovery_plan_auto_runs;
+        identity.declared_verify = declared_verify;
+        identity.profile_inference_suppressed = profile_inference_suppressed;
+        if !identity.declared_verify.is_empty() {
+            identity.full_meaning = generic_route::DECLARED_FULL_MEANING.to_string();
+        }
         if generic {
             if !matches!(&identity.pack, PackSelection::None) {
                 bail!("generic unmeasured route requires no pack selection");
@@ -312,19 +360,24 @@ impl BoundaryShell {
         }
         self.active_profile = Some(identity.profile.clone());
         let card_hash = identity.card_hash()?;
-        crate::eval_events::emit(
-            self.audit_events_path.as_deref(),
-            json!({
-                "event": "route_proposed",
-                "profile": identity.profile,
-                "intent": identity.intent,
-                "task_family": identity.task_family,
-                "card_hash": card_hash,
-                "confirmation_required": true,
-                "classifier_used": proposal.classifier.used,
-                "classifier_parse_reason": proposal.classifier.parse_reason,
-            }),
-        );
+        let mut route_proposed = json!({
+            "event": "route_proposed",
+            "profile": identity.profile,
+            "intent": identity.intent,
+            "task_family": identity.task_family,
+            "card_hash": card_hash,
+            "confirmation_required": true,
+            "classifier_used": proposal.classifier.used,
+            "classifier_parse_reason": proposal.classifier.parse_reason,
+        });
+        if !identity.declared_verify.is_empty() {
+            route_proposed["declared_verify_commands"] = json!(identity.declared_verify);
+        }
+        if !identity.profile_inference_suppressed.is_empty() {
+            route_proposed["profile_inference_suppressed"] =
+                json!(identity.profile_inference_suppressed);
+        }
+        crate::eval_events::emit(self.audit_events_path.as_deref(), route_proposed);
         self.state = BoundaryState::AwaitingConfirmation {
             identity,
             card_hash,
@@ -432,6 +485,7 @@ impl BoundaryShell {
             bail!("confirmation card identity changed; render Gate 1 again");
         }
         revalidate(identity)?;
+        let declared_verify = identity.declared_verify.clone();
         let confirmed =
             confirmation::persist_confirmation(&self.confirmation_root, identity, expected_hash)?;
         crate::eval_events::emit(
@@ -445,6 +499,7 @@ impl BoundaryShell {
                 "confirmation_record": confirmed.record_path(),
             }),
         );
+        self.confirmed_declared_verify = declared_verify;
         self.state = BoundaryState::Confirmed(confirmed);
         match &self.state {
             BoundaryState::Confirmed(confirmed) => Ok(confirmed),
@@ -505,7 +560,19 @@ impl BoundaryShell {
             .active_profile
             .as_deref()
             .is_some_and(generic_route::is_generic_profile);
-        if full && generic_profile {
+        let declared_full = !self.confirmed_declared_verify.is_empty()
+            && self
+                .audit_events_path
+                .as_deref()
+                .and_then(|path| crate::eval_events::latest_tui_command_stop_event(Some(path)))
+                .is_some_and(|event| {
+                    generic_route::declared_full_authorized_commands(
+                        &self.confirmed_declared_verify,
+                        &event,
+                        self.audit_events_path.as_deref(),
+                    )
+                });
+        if full && generic_profile && !declared_full {
             bail!("a generic run cannot be presented as a full acceptance");
         }
         let mut presentation =
