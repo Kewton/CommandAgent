@@ -9,7 +9,8 @@
 //! (`--width` on short lines), numbers that do not change the result (`--seed`,
 //! `--timeout`, `--retries`), choices that give the same result for the input
 //! (`--encoding` on ASCII input), a config-file option whose content does
-//! not affect the input, and subcommands (`{add,list}`) treated as choices.
+//! not affect the input, subcommands (`{add,list}`) treated as choices, and
+//! required mutually exclusive groups that are reported partial.
 
 use std::path::Path;
 
@@ -42,11 +43,19 @@ pub(super) fn probe(
         && help_binding::extract_options(&help_text)
             .iter()
             .any(|option| option == "--pattern");
-    let Some(declarations) =
-        required_option_values::parse_required_args(&help_text, legacy_pattern)
+    let Some(parsed) = required_option_values::parse_required_args(&help_text, legacy_pattern)
     else {
         return Ok(None);
     };
+    if parsed.undecided_group {
+        return Ok(Some(write_not_checked_report(
+            root,
+            entrypoint,
+            &parsed.declarations,
+            "mutually_exclusive_group",
+        )?));
+    }
+    let declarations = parsed.declarations;
     if declarations.is_empty() {
         return Ok(None);
     }

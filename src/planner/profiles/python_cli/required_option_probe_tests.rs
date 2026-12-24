@@ -891,3 +891,281 @@ print(lines[args.count - 1])
     assert!(content.contains("1 one"), "{content}");
     assert!(content.contains("4 four"), "{content}");
 }
+
+#[test]
+fn choice_matching_existing_directory_is_never_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--area", required=True, choices=["SRC", "DOCS"])
+args = parser.parse_args()
+for line in sys.stdin:
+    print(args.area + ":" + line.rstrip("\n"))
+"#,
+    );
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/user.txt"), "keep me").unwrap();
+
+    let report = run_probe(dir.path(), "Create a CLI that tags lines by area");
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("src/user.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[test]
+fn aliased_short_long_required_pattern_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("-p", "--pattern", required=True)
+args = parser.parse_args()
+for line in sys.stdin:
+    if args.pattern in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+    let value = evidence(dir.path(), &report);
+    assert_eq!(value["details"]["option"], "--pattern");
+}
+
+#[test]
+fn hand_written_help_without_usage_ignoring_pattern_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import sys
+
+if "--help" in sys.argv:
+    print("flags:\n  --pattern PATTERN")
+    raise SystemExit(0)
+for line in sys.stdin:
+    print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn hand_written_help_without_usage_working_pattern_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import sys
+
+if "--help" in sys.argv:
+    print("flags:\n  --pattern PATTERN")
+    raise SystemExit(0)
+argv = sys.argv[1:]
+pattern = ""
+index = 0
+while index < len(argv):
+    if argv[index] == "--pattern" and index + 1 < len(argv):
+        pattern = argv[index + 1]
+        index += 2
+    else:
+        print("unknown argument: " + argv[index], file=sys.stderr)
+        raise SystemExit(2)
+if not pattern:
+    print("missing --pattern", file=sys.stderr)
+    raise SystemExit(2)
+for line in sys.stdin:
+    if pattern in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}
+
+#[test]
+fn valueless_pattern_flag_with_required_file_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern", action="store_true")
+parser.add_argument("file")
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    print(handle.read(), end="")
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+}
+
+#[test]
+fn valueless_pattern_flag_only_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern", action="store_true")
+args = parser.parse_args()
+print("flag:" + str(args.pattern))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "failed", "{report:?}");
+}
+
+#[test]
+fn legacy_pattern_selected_when_request_names_field_and_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--field", required=True)
+parser.add_argument("--pattern", required=True)
+args = parser.parse_args()
+for line in sys.stdin:
+    if args.field in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(
+        dir.path(),
+        "Create a CLI that filters lines with --field and --pattern",
+    );
+
+    assert_eq!(report.status, "failed", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("stdout_not_changed_by_value")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn nargs_plus_required_pattern_with_file_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--pattern", required=True, nargs="+")
+parser.add_argument("file")
+args = parser.parse_args()
+with open(args.file, encoding="utf-8") as handle:
+    for line in handle:
+        if any(pattern in line for pattern in args.pattern):
+            print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(dir.path(), GOAL);
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}
+
+#[test]
+fn mutually_exclusive_group_not_named_is_partial() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+group = parser.add_mutually_exclusive_group(required=True)
+group.add_argument("--word")
+group.add_argument("--regex")
+args = parser.parse_args()
+value = args.word if args.word is not None else args.regex
+for line in sys.stdin:
+    if value in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(
+        dir.path(),
+        "Create a CLI that filters lines by word or regular expression",
+    );
+
+    assert_eq!(report.status, "partial", "{report:?}");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("python_cli_behavior_probe_not_checked:")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn mutually_exclusive_group_with_named_pattern_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    stage_script(
+        dir.path(),
+        r#"import argparse
+import sys
+
+parser = argparse.ArgumentParser()
+group = parser.add_mutually_exclusive_group(required=True)
+group.add_argument("--word")
+group.add_argument("--pattern")
+args = parser.parse_args()
+value = args.pattern if args.pattern is not None else args.word
+for line in sys.stdin:
+    if value in line:
+        print(line.rstrip("\n"))
+"#,
+    );
+
+    let report = run_probe(
+        dir.path(),
+        "Create a CLI that filters lines by --pattern or --word",
+    );
+
+    assert_eq!(report.status, "pass", "{report:?}");
+    assert!(report.reasons.is_empty(), "{report:?}");
+}

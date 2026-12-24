@@ -7,8 +7,7 @@
 //! supporting evidence for which declared option to vary, except the retained
 //! legacy entry point that selects a help-listed `--pattern` when requested.
 
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::{display_path, run_cli};
@@ -36,6 +35,8 @@ pub(super) struct RequiredArgDecl {
     pub(super) takes_value: bool,
     pub(super) shape: ValueShape,
     pub(super) required: bool,
+    pub(super) aliases: Vec<String>,
+    pub(super) legacy_pattern: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,32 +78,62 @@ pub(super) struct DerivedValues {
     pub(super) positional_fixture_a: Option<String>,
     pub(super) positional_fixture_b: Option<String>,
     pub(super) request_names_selected: bool,
+    pub(super) legacy_order: bool,
 }
 
 impl DerivedValues {
     pub(super) fn argv(&self, input_b: bool, value_b: bool) -> Vec<String> {
         let mut argv = Vec::new();
+        if self.legacy_order {
+            for (index, arg) in self.args.iter().enumerate() {
+                if !arg.decl.is_option {
+                    self.push_arg(&mut argv, index, arg, input_b, value_b, false);
+                }
+            }
+            for (index, arg) in self.args.iter().enumerate() {
+                if arg.decl.is_option && !arg.decl.legacy_pattern {
+                    self.push_arg(&mut argv, index, arg, input_b, value_b, true);
+                }
+            }
+            for (index, arg) in self.args.iter().enumerate() {
+                if arg.decl.is_option && arg.decl.legacy_pattern {
+                    self.push_arg(&mut argv, index, arg, input_b, value_b, true);
+                }
+            }
+            return argv;
+        }
         for (index, arg) in self.args.iter().enumerate() {
-            if arg.decl.is_option {
-                argv.push(arg.decl.name.clone());
-            }
-            if !arg.decl.takes_value {
-                continue;
-            }
-            let positional_file = !arg.decl.is_option && arg.kind == Some(ValueKind::File);
-            let use_b = if index == self.selected {
-                value_b || (input_b && positional_file)
-            } else {
-                input_b && positional_file
-            };
-            let value = if use_b {
-                arg.value_b.clone()
-            } else {
-                arg.value_a.clone()
-            };
-            argv.push(value);
+            self.push_arg(&mut argv, index, arg, input_b, value_b, true);
         }
         argv
+    }
+
+    fn push_arg(
+        &self,
+        argv: &mut Vec<String>,
+        index: usize,
+        arg: &ResolvedValueArg,
+        input_b: bool,
+        value_b: bool,
+        include_name: bool,
+    ) {
+        if include_name && arg.decl.is_option {
+            argv.push(arg.decl.name.clone());
+        }
+        if !arg.decl.takes_value {
+            return;
+        }
+        let positional_file = !arg.decl.is_option && arg.kind == Some(ValueKind::File);
+        let use_b = if index == self.selected {
+            value_b || (input_b && positional_file)
+        } else {
+            input_b && positional_file
+        };
+        if use_b {
+            argv.push(arg.value_b.clone());
+        } else {
+            argv.push(arg.value_a.clone());
+        }
     }
 
     pub(super) fn stdin(&self, input_b: bool) -> &str {
@@ -129,44 +160,43 @@ pub(super) enum Derivation {
 
 pub(super) struct ProbeWorkspaceCleanup {
     root: PathBuf,
-    preexisting: BTreeSet<OsString>,
-    passed: BTreeSet<String>,
+    observed: BTreeMap<String, bool>,
+    cleanup_words: BTreeSet<String>,
 }
 
 impl ProbeWorkspaceCleanup {
     pub(super) fn new(root: &Path) -> Self {
-        let preexisting: BTreeSet<OsString> = std::fs::read_dir(root)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.file_name())
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
         Self {
             root: root.to_path_buf(),
-            preexisting,
-            passed: BTreeSet::new(),
+            observed: BTreeMap::new(),
+            cleanup_words: BTreeSet::new(),
         }
     }
 
-    pub(super) fn note_values<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
+    fn allow_cleanup(&mut self, word: &str) {
+        if is_simple_workspace_name(word) {
+            self.cleanup_words.insert(word.to_string());
+        }
+    }
+
+    fn observe_values<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
         for value in values {
-            if is_simple_workspace_name(value) {
-                self.passed.insert(value.to_string());
+            if value.is_empty() || self.observed.contains_key(value) {
+                continue;
             }
+            let exists = std::fs::symlink_metadata(self.root.join(value)).is_ok();
+            self.observed.insert(value.to_string(), exists);
         }
     }
 }
 
 impl Drop for ProbeWorkspaceCleanup {
     fn drop(&mut self) {
-        for value in &self.passed {
-            let name = OsString::from(value);
-            if self.preexisting.contains(&name) {
+        for word in &self.cleanup_words {
+            if self.observed.get(word) != Some(&false) {
                 continue;
             }
-            let path = self.root.join(value);
+            let path = self.root.join(word);
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -179,31 +209,61 @@ impl Drop for ProbeWorkspaceCleanup {
     }
 }
 
+pub(super) struct ParsedHelp {
+    pub(super) declarations: Vec<RequiredArgDecl>,
+    pub(super) undecided_group: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OptionSpec {
+    names: Vec<String>,
+    takes_value: bool,
+}
+
 pub(super) fn request_names(goal: &str, option: &str) -> bool {
     request_named_options(goal)
         .iter()
         .any(|name| name == option)
 }
 
-pub(super) fn parse_required_args(
-    help_text: &str,
-    legacy_pattern: bool,
-) -> Option<Vec<RequiredArgDecl>> {
-    let usage = usage_text(help_text)?;
-    let tokens = usage_tokens(&usage);
-    if tokens.is_empty() {
-        return None;
-    }
+pub(super) fn parse_required_args(help_text: &str, legacy_pattern: bool) -> Option<ParsedHelp> {
+    let specs = parse_option_specs(help_text);
+    let Some(usage) = usage_text(help_text) else {
+        if !legacy_pattern {
+            return None;
+        }
+        return Some(ParsedHelp {
+            declarations: vec![legacy_pattern_declaration(&specs)],
+            undecided_group: false,
+        });
+    };
+    let scan = scan_usage_groups(&usage, legacy_pattern);
+    let tokens = usage_tokens(&scan.cleaned_usage);
     let positional_names = positional_names(help_text);
     let mut decls = Vec::new();
     let mut index = 1;
     while index < tokens.len() {
-        let token = &tokens[index];
+        let token = tokens[index]
+            .trim_matches(|ch| matches!(ch, '(' | ')' | '|'))
+            .to_string();
+        if token.is_empty() || token == "|" {
+            index += 1;
+            continue;
+        }
         if token.starts_with('-') && token.len() > 1 {
-            let (name, attached_shape) = split_option_token(token);
-            let spec_takes = option_takes_value(help_text, &name);
+            let (name, attached_shape) = split_option_token(&token);
+            let spec = spec_for_name(&specs, &name);
+            let aliases = spec
+                .map(|spec| spec.names.clone())
+                .unwrap_or_else(|| vec![name.clone()]);
+            let spec_takes = spec.map(|spec| spec.takes_value);
             let next = tokens.get(index + 1);
-            let next_available = next.is_some_and(|next| !next.starts_with('-'));
+            let next_available = next.is_some_and(|next| {
+                !next.starts_with('-')
+                    && !next.starts_with('|')
+                    && !next.starts_with('(')
+                    && !next.starts_with(')')
+            });
             let consume_next = attached_shape.is_none()
                 && next_available
                 && match spec_takes {
@@ -213,7 +273,7 @@ pub(super) fn parse_required_args(
                         .iter()
                         .any(|positional| Some(positional) == next),
                 };
-            let (takes_value, shape) = if let Some(shape) = attached_shape {
+            let (mut takes_value, mut shape) = if let Some(shape) = attached_shape {
                 (true, shape)
             } else if consume_next {
                 index += 1;
@@ -223,35 +283,44 @@ pub(super) fn parse_required_args(
             } else {
                 (false, ValueShape::Unknown)
             };
+            let is_pattern_alias = aliases.iter().any(|alias| alias == LEGACY_PATTERN_OPTION);
+            let mut final_name = name;
+            let mut legacy_decl = false;
+            if legacy_pattern && is_pattern_alias {
+                legacy_decl = true;
+                final_name = LEGACY_PATTERN_OPTION.to_string();
+                takes_value = true;
+                shape = ValueShape::Unknown;
+            }
             decls.push(RequiredArgDecl {
-                name,
+                name: final_name,
                 is_option: true,
                 takes_value,
                 shape,
                 required: true,
+                aliases,
+                legacy_pattern: legacy_decl,
             });
         } else {
             decls.push(RequiredArgDecl {
                 name: token.clone(),
                 is_option: false,
                 takes_value: true,
-                shape: parse_shape(token),
+                shape: parse_shape(&token),
                 required: true,
+                aliases: Vec::new(),
+                legacy_pattern: false,
             });
         }
         index += 1;
     }
-    if legacy_pattern
-        && !decls
-            .iter()
-            .any(|decl| decl.is_option && decl.name == LEGACY_PATTERN_OPTION)
-    {
-        decls.insert(
-            0,
-            optional_option_declaration(help_text, &usage, LEGACY_PATTERN_OPTION),
-        );
+    if legacy_pattern && !decls.iter().any(|decl| decl.legacy_pattern) {
+        decls.insert(0, legacy_pattern_declaration(&specs));
     }
-    Some(decls)
+    Some(ParsedHelp {
+        declarations: decls,
+        undecided_group: scan.undecided_group,
+    })
 }
 
 pub(super) fn derive(
@@ -262,7 +331,9 @@ pub(super) fn derive(
     cleanup: &mut ProbeWorkspaceCleanup,
 ) -> anyhow::Result<Derivation> {
     for decl in declarations {
-        if let ValueShape::Choices(choices) = &decl.shape {
+        if !decl.legacy_pattern
+            && let ValueShape::Choices(choices) = &decl.shape
+        {
             match choices.len() {
                 0 => return Ok(Derivation::NotChecked("empty_choices".to_string())),
                 1 => return Ok(Derivation::NotChecked("single_choice".to_string())),
@@ -281,50 +352,76 @@ pub(super) fn derive(
     if value_indices.is_empty() {
         return Ok(Derivation::NotChecked("no_value_argument".to_string()));
     }
+    let legacy_order = declarations.iter().any(|decl| decl.legacy_pattern);
     let selected = declarations
         .iter()
-        .enumerate()
-        .filter(|(_, decl)| decl.takes_value)
-        .find(|(_, decl)| decl.is_option && named.iter().any(|name| name == &decl.name))
+        .position(|decl| decl.legacy_pattern && decl.takes_value)
+        .or_else(|| {
+            declarations
+                .iter()
+                .enumerate()
+                .filter(|(_, decl)| decl.takes_value)
+                .find(|(_, decl)| decl.is_option && decl_matches_named(decl, &named))
+                .map(|(index, _)| index)
+        })
         .or_else(|| {
             declarations
                 .iter()
                 .enumerate()
                 .find(|(_, decl)| decl.takes_value && decl.is_option)
+                .map(|(index, _)| index)
         })
         .or_else(|| {
             declarations
                 .iter()
                 .enumerate()
                 .find(|(_, decl)| decl.takes_value)
+                .map(|(index, _)| index)
         })
-        .map(|(index, _)| index)
         .expect("at least one value argument exists");
 
     let mut reserved = BTreeSet::new();
+    for decl in declarations {
+        if let ValueShape::Choices(choices) = &decl.shape {
+            for choice in choices {
+                reserved.insert(choice.clone());
+            }
+        }
+    }
     let text_value_a = choose_free_word(root, TEXT_VALUE_A, &mut reserved);
     let text_value_b = choose_free_word(root, TEXT_VALUE_B, &mut reserved);
+    cleanup.allow_cleanup(&text_value_a);
+    cleanup.allow_cleanup(&text_value_b);
     let text_input_a = format!("{text_value_a} one\nneutral zulu\n{text_value_b} two\n");
     let text_input_b = format!("{text_value_a} three\nneutral zulu\n{text_value_b} four\n");
     let mut trials = Vec::new();
     for (index, decl) in declarations.iter().enumerate() {
         let kind = if decl.takes_value {
-            Some(match &decl.shape {
-                ValueShape::Choices(_) => ValueKind::Choice,
-                ValueShape::Unknown => ValueKind::Text,
-            })
+            if decl.legacy_pattern {
+                Some(ValueKind::Text)
+            } else {
+                Some(match &decl.shape {
+                    ValueShape::Choices(_) => ValueKind::Choice,
+                    ValueShape::Unknown => ValueKind::Text,
+                })
+            }
         } else {
             None
         };
         let tried = if decl.takes_value {
-            match &decl.shape {
-                ValueShape::Choices(_) => vec![ValueKind::Choice],
-                ValueShape::Unknown => vec![ValueKind::Text],
+            if decl.legacy_pattern {
+                vec![ValueKind::Text]
+            } else {
+                match &decl.shape {
+                    ValueShape::Choices(_) => vec![ValueKind::Choice],
+                    ValueShape::Unknown => vec![ValueKind::Text],
+                }
             }
         } else {
             Vec::new()
         };
         let text_candidate = choose_free_word(root, &format!("alpha_probe_{index}"), &mut reserved);
+        cleanup.allow_cleanup(&text_candidate);
         trials.push(Trial {
             kind,
             tried,
@@ -348,12 +445,21 @@ pub(super) fn derive(
             .enumerate()
             .map(|(index, decl)| trial_value(decl, &trials[index]))
             .collect::<Vec<_>>();
-        cleanup.note_values(values.iter().map(String::as_str));
-        let args = build_argv(declarations, &values);
+        cleanup.observe_values(values.iter().map(String::as_str));
+        let args = build_argv(declarations, &values, legacy_order);
         let borrowed = args.iter().map(String::as_str).collect::<Vec<_>>();
         let run = run_cli(root, entrypoint, &borrowed, INPUT_A)?;
         let lower = run.stderr.to_ascii_lowercase();
+        if (lower.contains("one of the arguments") && lower.contains("is required"))
+            || lower.contains("not allowed with argument")
+        {
+            return Ok(Derivation::NotChecked("argument_set_undecided".to_string()));
+        }
         if let Some(index) = refused_argument_index(&lower, declarations) {
+            if declarations[index].legacy_pattern {
+                converged = true;
+                break;
+            }
             let passed = &values[index];
             let has_invalid_number =
                 lower.contains("invalid int value") || lower.contains("invalid float value");
@@ -394,13 +500,18 @@ pub(super) fn derive(
             ));
         }
         if lower.contains("can't open") || lower.contains("no such file") {
-            if let Some(index) = find_arg_for_error(&lower, declarations, &values)
-                && value_appears_in_message(&lower, &values[index])
-                && !trials[index].tried.contains(&ValueKind::File)
-            {
-                trials[index].kind = Some(ValueKind::File);
-                trials[index].tried.push(ValueKind::File);
-                continue;
+            if let Some(index) = find_arg_for_error(&lower, declarations, &values) {
+                if declarations[index].legacy_pattern {
+                    converged = true;
+                    break;
+                }
+                if value_appears_in_message(&lower, &values[index])
+                    && !trials[index].tried.contains(&ValueKind::File)
+                {
+                    trials[index].kind = Some(ValueKind::File);
+                    trials[index].tried.push(ValueKind::File);
+                    continue;
+                }
             }
         }
         converged = true;
@@ -469,16 +580,14 @@ pub(super) fn derive(
             value_b,
         });
     }
-    cleanup.note_values(
+    cleanup.observe_values(
         args.iter()
             .flat_map(|arg| [arg.value_a.as_str(), arg.value_b.as_str()]),
     );
     let value_a = args[selected].value_a.clone();
     let value_b = args[selected].value_b.clone();
-    let request_names_selected = declarations[selected].is_option
-        && named
-            .iter()
-            .any(|name| name == &declarations[selected].name);
+    let request_names_selected =
+        declarations[selected].is_option && decl_matches_named(&declarations[selected], &named);
     Ok(Derivation::Ready(DerivedValues {
         args,
         selected,
@@ -490,6 +599,7 @@ pub(super) fn derive(
         positional_fixture_a,
         positional_fixture_b,
         request_names_selected,
+        legacy_order,
     }))
 }
 
@@ -517,8 +627,36 @@ fn trial_value(decl: &RequiredArgDecl, trial: &Trial) -> String {
     }
 }
 
-fn build_argv(declarations: &[RequiredArgDecl], values: &[String]) -> Vec<String> {
+fn build_argv(
+    declarations: &[RequiredArgDecl],
+    values: &[String],
+    legacy_order: bool,
+) -> Vec<String> {
     let mut args = Vec::new();
+    if legacy_order {
+        for (index, decl) in declarations.iter().enumerate() {
+            if !decl.is_option && decl.takes_value {
+                args.push(values[index].clone());
+            }
+        }
+        for (index, decl) in declarations.iter().enumerate() {
+            if decl.is_option && !decl.legacy_pattern {
+                args.push(decl.name.clone());
+                if decl.takes_value {
+                    args.push(values[index].clone());
+                }
+            }
+        }
+        for (index, decl) in declarations.iter().enumerate() {
+            if decl.is_option && decl.legacy_pattern {
+                args.push(decl.name.clone());
+                if decl.takes_value {
+                    args.push(values[index].clone());
+                }
+            }
+        }
+        return args;
+    }
     for (index, decl) in declarations.iter().enumerate() {
         if decl.is_option {
             args.push(decl.name.clone());
@@ -530,6 +668,12 @@ fn build_argv(declarations: &[RequiredArgDecl], values: &[String]) -> Vec<String
     args
 }
 
+fn decl_matches_named(decl: &RequiredArgDecl, named: &[String]) -> bool {
+    named
+        .iter()
+        .any(|name| decl.name == *name || decl.aliases.iter().any(|alias| alias == name))
+}
+
 fn refused_argument_index(lower_stderr: &str, declarations: &[RequiredArgDecl]) -> Option<usize> {
     let marker = "error: argument ";
     let start = lower_stderr.find(marker)? + marker.len();
@@ -538,9 +682,16 @@ fn refused_argument_index(lower_stderr: &str, declarations: &[RequiredArgDecl]) 
         .split_once(':')
         .map(|(label, _)| label.trim())
         .unwrap_or(rest);
+    let parts = label.split('/').map(str::trim).collect::<Vec<_>>();
     declarations.iter().position(|decl| {
         let name = decl.name.to_ascii_lowercase();
-        label == name || label.split('/').any(|part| part.trim() == name)
+        if parts.iter().any(|part| *part == name) {
+            return true;
+        }
+        decl.aliases.iter().any(|alias| {
+            let alias = alias.to_ascii_lowercase();
+            name == alias || parts.iter().any(|part| *part == alias)
+        })
     })
 }
 
@@ -566,7 +717,17 @@ fn find_arg_for_error(
         return Some(index);
     }
     for (index, decl) in declarations.iter().enumerate() {
-        if decl.is_option && lower_stderr.contains(&decl.name.to_ascii_lowercase()) {
+        if !decl.is_option {
+            continue;
+        }
+        let name = decl.name.to_ascii_lowercase();
+        let aliases = decl
+            .aliases
+            .iter()
+            .map(|alias| alias.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        if lower_stderr.contains(&name) || aliases.iter().any(|alias| lower_stderr.contains(alias))
+        {
             return Some(index);
         }
     }
@@ -647,46 +808,146 @@ fn choose_free_word(root: &Path, preferred: &str, reserved: &mut BTreeSet<String
     }
 }
 
-fn optional_option_declaration(help_text: &str, usage: &str, option: &str) -> RequiredArgDecl {
-    let takes_value = option_takes_value(help_text, option).unwrap_or(true);
-    let shape = if takes_value {
-        option_shape_in_usage(usage, option).unwrap_or(ValueShape::Unknown)
-    } else {
-        ValueShape::Unknown
-    };
+fn legacy_pattern_declaration(specs: &[OptionSpec]) -> RequiredArgDecl {
+    let mut aliases = specs
+        .iter()
+        .find(|spec| spec.names.iter().any(|name| name == LEGACY_PATTERN_OPTION))
+        .map(|spec| spec.names.clone())
+        .unwrap_or_default();
+    if !aliases.iter().any(|name| name == LEGACY_PATTERN_OPTION) {
+        aliases.push(LEGACY_PATTERN_OPTION.to_string());
+    }
     RequiredArgDecl {
-        name: option.to_string(),
+        name: LEGACY_PATTERN_OPTION.to_string(),
         is_option: true,
-        takes_value,
-        shape,
+        takes_value: true,
+        shape: ValueShape::Unknown,
         required: false,
+        aliases,
+        legacy_pattern: true,
     }
 }
 
-fn option_shape_in_usage(usage: &str, option: &str) -> Option<ValueShape> {
-    let cleaned = usage.replace(['[', ']'], " ");
-    let tokens = cleaned.split_whitespace().collect::<Vec<_>>();
-    for (index, token) in tokens.iter().enumerate() {
-        if let Some((name, value)) = token.split_once('=') {
-            if name == option && !value.is_empty() {
-                return Some(parse_shape(value));
+fn parse_option_specs(help_text: &str) -> Vec<OptionSpec> {
+    let mut specs = Vec::new();
+    let mut in_options = false;
+    for raw in help_text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        if !indented && trimmed.ends_with(':') {
+            let lower = trimmed.to_ascii_lowercase();
+            in_options = matches!(lower.as_str(), "options:" | "optional arguments:");
+            continue;
+        }
+        if !in_options {
+            continue;
+        }
+        let content = raw.trim_start();
+        if !content.starts_with('-') {
+            continue;
+        }
+        let invocation = content.split("  ").next().unwrap_or(content);
+        let mut names = Vec::new();
+        let mut takes_value = false;
+        for token in invocation.split_whitespace() {
+            let cleaned = token.trim_matches(',');
+            if cleaned.is_empty() {
+                continue;
             }
-            continue;
+            if cleaned.starts_with('-') {
+                for part in cleaned.split('/') {
+                    let part = part.trim_matches(',');
+                    if part.starts_with('-') && part.len() > 1 && !names.iter().any(|n| n == part) {
+                        names.push(part.to_string());
+                    }
+                }
+            } else if !cleaned
+                .chars()
+                .all(|ch| matches!(ch, ',' | '[' | ']' | '.' | '|' | '{' | '}'))
+            {
+                takes_value = true;
+            }
         }
-        if *token != option {
-            continue;
+        if !names.is_empty() {
+            specs.push(OptionSpec { names, takes_value });
         }
-        let next = tokens.get(index + 1)?;
-        if next.starts_with('-')
-            || next.starts_with('|')
-            || next.starts_with('(')
-            || next.starts_with(')')
-        {
-            return None;
-        }
-        return Some(parse_shape(next));
     }
-    None
+    specs
+}
+
+fn spec_for_name<'a>(specs: &'a [OptionSpec], name: &str) -> Option<&'a OptionSpec> {
+    specs
+        .iter()
+        .find(|spec| spec.names.iter().any(|candidate| candidate == name))
+}
+
+fn scan_usage_groups(usage: &str, legacy_pattern: bool) -> UsageScan {
+    let chars = usage.chars().collect::<Vec<char>>();
+    let mut cleaned = String::new();
+    let mut undecided_group = false;
+    let mut bracket_depth = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '[' => {
+                bracket_depth += 1;
+                cleaned.push('[');
+                index += 1;
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cleaned.push(']');
+                index += 1;
+            }
+            '(' if bracket_depth == 0 => {
+                let start = index;
+                let mut depth = 0usize;
+                let mut end = None;
+                let mut probe = index;
+                while probe < chars.len() {
+                    match chars[probe] {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                end = Some(probe);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    probe += 1;
+                }
+                if let Some(end_index) = end {
+                    let length = chars[start..=end_index].len();
+                    cleaned.push_str(&" ".repeat(length));
+                    if !legacy_pattern {
+                        undecided_group = true;
+                    }
+                    index = end_index + 1;
+                } else {
+                    cleaned.push(chars[index]);
+                    index += 1;
+                }
+            }
+            ch => {
+                cleaned.push(ch);
+                index += 1;
+            }
+        }
+    }
+    UsageScan {
+        cleaned_usage: cleaned,
+        undecided_group,
+    }
+}
+
+struct UsageScan {
+    cleaned_usage: String,
+    undecided_group: bool,
 }
 
 fn write_fixture_pair(
@@ -732,41 +993,6 @@ fn parse_shape(token: &str) -> ValueShape {
         return ValueShape::Choices(choices);
     }
     ValueShape::Unknown
-}
-
-fn option_takes_value(help_text: &str, option: &str) -> Option<bool> {
-    let mut in_options = false;
-    for raw in help_text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let indented = raw.starts_with(' ') || raw.starts_with('\t');
-        if !indented && trimmed.ends_with(':') {
-            let lower = trimmed.to_ascii_lowercase();
-            in_options = matches!(lower.as_str(), "options:" | "optional arguments:");
-            continue;
-        }
-        if !in_options {
-            continue;
-        }
-        let content = raw.trim_start();
-        if !content.starts_with('-') {
-            continue;
-        }
-        let invocation = content.split("  ").next().unwrap_or(content);
-        let tokens = invocation
-            .split_whitespace()
-            .map(|part| part.trim_end_matches(','))
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>();
-        if !tokens.iter().any(|part| *part == option) {
-            continue;
-        }
-        let has_value = tokens.iter().any(|part| !part.starts_with('-'));
-        return Some(has_value);
-    }
-    None
 }
 
 fn usage_text(help_text: &str) -> Option<String> {
