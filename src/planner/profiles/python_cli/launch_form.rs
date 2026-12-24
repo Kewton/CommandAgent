@@ -109,37 +109,39 @@ pub(crate) fn classify_line(
         return None;
     }
     let command = trimmed.strip_prefix("$ ").unwrap_or(trimmed).trim();
-    let mut words = command.split_whitespace().peekable();
-    let first = *words.peek()?;
-    if console_scripts.iter().any(|script| script == first) {
+    let words = command.split_whitespace().collect::<Vec<_>>();
+    let first = *words.first()?;
+    if console_scripts.iter().any(|script| script == first)
+        && !words.get(1).is_some_and(|word| word.starts_with('='))
+    {
         return Some(LaunchForm::ConsoleScript);
     }
     let mut environment = false;
-    let mut first = first;
+    let mut index = 0;
     if is_environment_assignment(first) {
         if !PYTHONPATH_ASSIGNMENTS.contains(&first) {
             return None;
         }
         environment = true;
-        words.next();
-        first = *words.peek()?;
+        index = 1;
     }
-    if !matches!(first, "python" | "python3") {
+    if !matches!(words.get(index).copied(), Some("python" | "python3")) {
         return None;
     }
-    words.next();
+    index += 1;
     let mut module_form = false;
     let target = loop {
-        let word = words.next()?;
+        let word = *words.get(index)?;
+        index += 1;
         if word == "-m" {
-            let module = words.next()?;
+            let module = *words.get(index)?;
             if module.starts_with('-') {
                 return None;
             }
             module_form = true;
             break module;
         }
-        if word == "-c" {
+        if word.starts_with("-c") {
             return None;
         }
         if word.starts_with('-') {
@@ -238,20 +240,29 @@ pub(crate) fn repair_guidance(
         return None;
     }
     let root = root?;
+    let legacy_cli = profile.is_some_and(is_manifest_cli_profile);
     let locations = allowed_locations(root, profile, goal).ok()?;
     let programs = locations
         .into_iter()
         .map(|location| LaunchProgram::load(root, location))
         .collect::<Vec<_>>();
-    Some(render_repair_guidance(&programs))
+    Some(render_repair_guidance(&programs, legacy_cli))
 }
 
-fn render_repair_guidance(programs: &[LaunchProgram]) -> String {
-    let mut out = String::from(
-        "README launch form: the README needs a fenced usage example inside a section (## heading or deeper) that starts the resolved program. Accepted forms:\n",
-    );
+fn render_repair_guidance(programs: &[LaunchProgram], legacy_cli: bool) -> String {
+    let mut out = String::from(if legacy_cli {
+        "README launch form: the README needs a usage example inside a section (## heading or deeper) that starts the resolved program. Accepted forms:\n"
+    } else {
+        "README launch form: the README needs a fenced usage example inside a section (## heading or deeper) that starts the resolved program. Accepted forms:\n"
+    });
     for program in programs {
         let entrypoint = &program.location.entrypoint;
+        if legacy_cli {
+            out.push_str(&format!(
+                "- python3 {entrypoint} --help  (resolved program {entrypoint})\n"
+            ));
+            continue;
+        }
         let module = module_of(entrypoint);
         out.push_str(&format!(
             "- python3 {entrypoint} --help  (resolved program {entrypoint})\n\
@@ -265,8 +276,10 @@ fn render_repair_guidance(programs: &[LaunchProgram]) -> String {
             ));
         }
     }
-    out.push_str(
-        "Put the example in a closed fenced code block (or on a line starting with `$ `) under a heading of level 2 or deeper. Fix README.md only; do not change the program location or package.",
-    );
+    out.push_str(if legacy_cli {
+        "Put the example in a section under a heading of level 2 or deeper. Fix README.md only; do not change the program location or package."
+    } else {
+        "Put the example in a closed fenced code block (or on a line starting with `$ `) under a heading of level 2 or deeper. Fix README.md only; do not change the program location or package."
+    });
     out
 }

@@ -195,6 +195,62 @@
       "pyproject": "pyproject-app.toml",
       "readme": "script-outside-fence.md",
       "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "direct-path-after-unclosed-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-after-unclosed-fence.md",
+      "expect": "pass"
+    },
+    {
+      "id": "direct-path-after-inline-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-after-inline-fence.md",
+      "expect": "pass"
+    },
+    {
+      "id": "direct-path-after-mismatched-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-after-mismatched-fence.md",
+      "expect": "pass"
+    },
+    {
+      "id": "direct-path-whole-readme-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-whole-readme-fenced.md",
+      "expect": "pass"
+    },
+    {
+      "id": "direct-path-heading-in-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "direct-path-heading-in-fence.md",
+      "expect": "pass"
+    },
+    {
+      "id": "pyproject-excerpt-fenced",
+      "files": ["src/app/main.py"],
+      "pyproject": "pyproject-app.toml",
+      "readme": "pyproject-excerpt-fenced.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "prose-after-malformed-fence",
+      "files": ["src/app/main.py"],
+      "pyproject": "pyproject-app.toml",
+      "readme": "prose-after-malformed-fence.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
+    },
+    {
+      "id": "code-cluster-flag",
+      "files": ["src/app/main.py"],
+      "pyproject": null,
+      "readme": "code-cluster-flag.md",
+      "expect": "cli_readme_structure:cli_invocation_missing"
     }
   ]
 }

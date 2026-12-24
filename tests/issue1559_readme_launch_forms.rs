@@ -169,6 +169,41 @@ fn issue1559_old_cli_profile_contract_is_unchanged() {
 }
 
 #[test]
+fn issue1559_old_cli_repair_prompt_names_direct_path_only() {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &["cli/main.py".to_string(), "src/app/main.py".to_string()],
+    );
+    std::fs::write(
+        dir.path().join("README.md"),
+        "# Tool\n\n## Usage\n\nSee the source.\n",
+    )
+    .unwrap();
+    let report = verify_readme(dir.path(), Some("cli"));
+    assert!(!report.is_pass());
+    assert!(
+        report
+            .profile_failures
+            .iter()
+            .any(|reason| reason == MISSING),
+        "{report:?}"
+    );
+    let context = RepairContext {
+        profile: Some("cli".to_string()),
+        overall_goal: Some("Build a small CLI".to_string()),
+        workspace_root: Some(dir.path().to_path_buf()),
+        prompt_layout: PromptLayout::Stable,
+        ..RepairContext::default()
+    };
+    let prompt = build_repair_prompt_with_context("verify-readme", &report, &context);
+    assert!(prompt.contains("python3 cli/main.py"), "{prompt}");
+    assert!(prompt.contains("README.md only"), "{prompt}");
+    assert!(!prompt.contains("-m"), "{prompt}");
+    assert!(!prompt.contains("PYTHONPATH"), "{prompt}");
+}
+
+#[test]
 fn issue1559_wrong_module_gets_accepted_forms_and_readme_only_fix_passes() {
     let dir = tempfile::tempdir().unwrap();
     write_files(dir.path(), &["src/app/main.py".to_string()]);

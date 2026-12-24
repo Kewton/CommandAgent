@@ -139,18 +139,24 @@ fn verify_readme_structure(root: &Path, profile: Option<&str>, goal: Option<&str
     let Ok(readme) = std::fs::read_to_string(root.join("README.md")) else {
         return vec!["cli_readme_structure:readme_missing".to_string()];
     };
-    if profile.is_some_and(is_manifest_cli_profile) {
-        let programs = locations
-            .into_iter()
-            .map(|location| location.entrypoint)
-            .collect::<Vec<_>>();
-        return verify_readme_structure_legacy(&readme, &programs);
+    let entrypoints = locations
+        .iter()
+        .map(|location| location.entrypoint.clone())
+        .collect::<Vec<_>>();
+    let legacy = verify_readme_structure_legacy(&readme, &entrypoints);
+    if profile.is_some_and(is_manifest_cli_profile) || legacy.is_empty() {
+        return legacy;
     }
     let programs = locations
         .into_iter()
         .map(|location| launch_form::LaunchProgram::load(root, location))
         .collect::<Vec<_>>();
-    verify_readme_structure_python_cli(&readme, &programs)
+    let new_forms = verify_readme_structure_python_cli(&readme, &programs);
+    if new_forms.is_empty() {
+        new_forms
+    } else {
+        legacy
+    }
 }
 
 fn verify_readme_structure_legacy(readme: &str, programs: &[String]) -> Vec<String> {
@@ -224,9 +230,9 @@ fn markdown_lines(readme: &str) -> Vec<MarkdownLine> {
     let mut index = 0;
     while index < raw.len() {
         let trimmed = raw[index].trim();
-        if let Some(marker) = fence_marker(trimmed) {
+        if let Some((marker, marker_len)) = fence_opening(trimmed) {
             let mut end = index + 1;
-            while end < raw.len() && !raw[end].trim().starts_with(marker) {
+            while end < raw.len() && !fence_closes(raw[end], marker, marker_len) {
                 end += 1;
             }
             let closed = end < raw.len();
@@ -256,14 +262,25 @@ fn markdown_lines(readme: &str) -> Vec<MarkdownLine> {
     lines
 }
 
-fn fence_marker(trimmed: &str) -> Option<&'static str> {
-    if trimmed.starts_with("```") {
-        Some("```")
-    } else if trimmed.starts_with("~~~") {
-        Some("~~~")
-    } else {
-        None
+fn fence_opening(line: &str) -> Option<(char, usize)> {
+    let marker = line.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
     }
+    let run = line.chars().take_while(|ch| *ch == marker).count();
+    if run < 3 {
+        return None;
+    }
+    let rest = &line[run..];
+    if marker == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((marker, run))
+}
+
+fn fence_closes(line: &str, marker: char, open_len: usize) -> bool {
+    let trimmed = line.trim();
+    trimmed.chars().count() >= open_len && trimmed.chars().all(|ch| ch == marker)
 }
 
 fn markdown_heading_level(line: &str) -> Option<usize> {
