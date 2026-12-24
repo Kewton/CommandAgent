@@ -45,6 +45,16 @@ data = sys.stdin.read().strip() or "empty"
 print(f"app: {data}")
 "#;
 
+const HELPER_CLI: &str = r#"import sys
+import helper
+
+if not helper.OK:
+    raise SystemExit(1)
+data = sys.stdin.read().strip() or "empty"
+print(f"app: {data}")
+"#;
+const HELPER_FIX_COMMAND: &str = "cp fix/valid.txt src/app/helper.py";
+
 fn config(root: PathBuf, events: PathBuf) -> Config {
     Config {
         workspace_root: root.clone(),
@@ -275,6 +285,14 @@ impl Flow {
 }
 
 fn run_flow(repair_replies: Vec<AssistantReply>) -> Flow {
+    run_flow_with(repair_replies, BROKEN_CLI, None)
+}
+
+fn run_flow_with(
+    repair_replies: Vec<AssistantReply>,
+    main_cli: &'static str,
+    helper: Option<(&'static str, &'static str)>,
+) -> Flow {
     let dir = tempfile::tempdir().unwrap();
     assert!(
         compiled_pyc_files(dir.path()).is_empty(),
@@ -295,19 +313,24 @@ fn run_flow(repair_replies: Vec<AssistantReply>) -> Flow {
         Vec::new(),
         AssistantReply::text("unused"),
     );
+    let mut initial_writes = vec![
+        write_call("pyproject.toml", PYPROJECT),
+        write_call("src/app/main.py", main_cli),
+    ];
+    if let Some((helper_source, fix_source)) = helper {
+        initial_writes.push(write_call("src/app/helper.py", helper_source));
+        initial_writes.push(write_call("fix/valid.txt", fix_source));
+    }
     let execution_replies = vec![
-        tool_reply(vec![
-            write_call("pyproject.toml", PYPROJECT),
-            write_call("src/app/main.py", BROKEN_CLI),
-        ]),
+        tool_reply(initial_writes),
         AssistantReply::text("dependency verification complete"),
-        tool_reply(vec![write_call("src/app/main.py", BROKEN_CLI)]),
+        tool_reply(vec![write_call("src/app/main.py", main_cli)]),
     ];
     let mut execution = ScriptedClient::new(
         "exec",
         execution_replies,
         repair_replies,
-        tool_reply(vec![write_call("src/app/main.py", BROKEN_CLI)]),
+        tool_reply(vec![write_call("src/app/main.py", main_cli)]),
     )
     .with_pyc_root(dir.path().to_path_buf());
     let repair_prompts = execution.repair_prompts.clone();
@@ -417,6 +440,36 @@ fn edit_then_second_repair_without_edit_continues_to_a_later_edit() {
     assert!(
         !flow.loop_stop_before_first_write(),
         "the second repair's read-only batch must not end it"
+    );
+}
+
+#[test]
+fn bash_fix_outside_starting_paths_costs_one_extra_reply_and_passes() {
+    let flow = run_flow_with(
+        vec![
+            bash_reply(HELPER_FIX_COMMAND),
+            AssistantReply::text("helper fixed"),
+        ],
+        HELPER_CLI,
+        Some(("OK = False\n", "OK = True\n")),
+    );
+
+    assert!(flow.result.is_ok(), "{:?}", flow.result);
+    assert!(
+        flow.named("final_acceptance_repair_no_source_change")
+            .is_empty()
+    );
+    let complete = flow.named("final_acceptance_repair_complete");
+    assert_eq!(complete.len(), 1, "{complete:?}");
+    assert_eq!(
+        complete[0]["changed_paths"],
+        json!(["src/app/helper.py"]),
+        "{complete:?}"
+    );
+    assert_eq!(
+        flow.repair_prompts.len(),
+        2,
+        "a Bash-only helper fix outside the starting paths costs one extra model reply"
     );
 }
 

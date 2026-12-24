@@ -377,6 +377,24 @@ fn is_excluded_dir_component(component: &str) -> bool {
     EXCLUDED_COMPONENTS.contains(&component) || component.starts_with(".commandagent-eval-")
 }
 
+/// Issue #1551: whether a path is a by-product under the legacy workspace
+/// snapshot rule used for run progress.
+pub(super) fn path_is_excluded(path: &str) -> bool {
+    let normalized = path.trim().trim_start_matches("./").replace('\\', "/");
+    let components = normalized
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect::<Vec<_>>();
+    let Some((last, parents)) = components.split_last() else {
+        return true;
+    };
+    parents
+        .iter()
+        .any(|component| is_excluded_dir_component(component))
+        || is_excluded_dir_component(last)
+        || has_excluded_extension(last)
+}
+
 /// Issue #1328: component exclusion per view. The legacy view keeps its exact
 /// rule. In the expanded view runtime state is always hidden and a generated
 /// directory is hidden only while untracked.

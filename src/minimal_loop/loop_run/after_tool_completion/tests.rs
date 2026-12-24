@@ -8,7 +8,7 @@ use super::super::{
     run_session_with_outcome_with_options,
 };
 use super::{
-    after_tool_stop_allowed, has_change, looks_like_action_prompt,
+    after_tool_stop_allowed, changed, looks_like_action_prompt, path_counts_as_change,
     required_paths_satisfied_after_tool, stop,
 };
 use crate::config::{
@@ -31,6 +31,10 @@ const STEP_KINDS: [RunSessionStepKind; 6] = [
 
 fn paths(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| item.to_string()).collect()
+}
+
+fn paths_change(items: &[&str]) -> bool {
+    items.iter().any(|item| path_counts_as_change(item))
 }
 
 /// The decision the loop takes after a tool batch: the paths are satisfied
@@ -212,29 +216,18 @@ fn final_acceptance_repair_without_edit_does_not_emit_the_stop() {
     let required = paths(&["pyproject.toml", "src/app/main.py"]);
     let final_repair = RunSessionOptions::final_acceptance_repair();
 
-    assert!(
-        stop(
-            Some(&events),
-            &final_repair,
-            &required,
-            has_change(&[], None)
-        )
-        .is_none()
-    );
+    assert!(stop(Some(&events), &final_repair, &required, paths_change(&[])).is_none());
     assert!(!events.exists());
     assert!(
         stop(
             Some(&events),
             &final_repair,
             &required,
-            has_change(
-                &paths(&[
-                    "src/__pycache__/main.cpython-312.pyc",
-                    ".next/cache/webpack.pack",
-                    "node_modules/pkg/index.js"
-                ]),
-                Some("read_only_stagnation")
-            )
+            paths_change(&[
+                "src/__pycache__/main.cpython-312.pyc",
+                ".next/cache/webpack.pack",
+                "node_modules/pkg/index.js"
+            ])
         )
         .is_none()
     );
@@ -244,7 +237,7 @@ fn final_acceptance_repair_without_edit_does_not_emit_the_stop() {
         Some(&events),
         &final_repair,
         &required,
-        has_change(&paths(&["src/app/main.py"]), None),
+        paths_change(&["src/app/main.py"]),
     )
     .unwrap()
     .into_outcome(paths(&["src/app/main.py"]), 2, 2, 0, None, None);
@@ -257,13 +250,43 @@ fn final_acceptance_repair_without_edit_does_not_emit_the_stop() {
 }
 
 #[test]
-fn released_bound_artifact_hold_counts_as_a_real_change() {
-    assert!(has_change(&[], Some("final_repair_artifact_unchanged")));
-    assert!(!has_change(&[], Some("read_only_stagnation")));
+fn bound_target_change_counts_and_byproduct_change_does_not() {
+    let _sandbox = crate::tools::os_sandbox::SandboxTestState::acquire();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bound.txt"), "before\n").unwrap();
+    let carryover = crate::minimal_loop::stagnation_carryover::EscalationCarryoverHandle::new();
+    carryover.bind_repair_targets(&["bound.txt".to_string()]);
+    let options = crate::minimal_loop::stagnation_carryover::attach_to_options(
+        RunSessionOptions::final_acceptance_repair(),
+        carryover,
+    );
+    let cfg = config(dir.path());
+    let completion = super::super::implementation_completion::ImplementationCompletion::capture(
+        &cfg,
+        &options,
+        &[],
+    );
+
+    assert!(
+        completion.feedback(&cfg, &options, false).is_some(),
+        "the bound target starts unchanged and held"
+    );
+    assert!(!changed(&[], &cfg, &completion));
+    assert!(!changed(
+        &["src/__pycache__/main.cpython-312.pyc".to_string()],
+        &cfg,
+        &completion
+    ));
+
+    std::fs::write(dir.path().join("bound.txt"), "after\n").unwrap();
+    assert!(
+        changed(&[], &cfg, &completion),
+        "a bound target raw-byte change is a real change"
+    );
 }
 
 #[test]
-fn has_change_ignores_by_products_and_counts_source_edits() {
+fn path_rule_matches_workspace_progress_by_products() {
     for by_product in [
         "__pycache__",
         "src/__pycache__/main.cpython-312.pyc",
@@ -278,15 +301,14 @@ fn has_change_ignores_by_products_and_counts_source_edits() {
         "target/debug/app",
         "coverage/lcov.info",
         ".cache/tool",
+        ".pytest_cache",
+        ".pytest_cache/v/cache",
         ".commandagent/evidence/python-cli-behavior.json",
         ".commandagent-eval-x/state.json",
         ".anvil/run.json",
-        "dist/bundle.js",
-        "build/out.js",
-        "out/result.txt",
     ] {
         assert!(
-            !has_change(&[by_product.to_string()], None),
+            !path_counts_as_change(by_product),
             "by-product counted: {by_product}"
         );
     }
@@ -296,13 +318,14 @@ fn has_change_ignores_by_products_and_counts_source_edits() {
         "pyproject.toml",
         "tests/smoke_check.py",
         "src/helper.py",
+        "dist/bundle.js",
+        "build/out.js",
+        "out/result.txt",
+        "src/build/main.py",
     ] {
-        assert!(
-            has_change(&[source.to_string()], None),
-            "source ignored: {source}"
-        );
+        assert!(path_counts_as_change(source), "source ignored: {source}");
     }
-    assert!(!has_change(&[], None));
+    assert!(!paths_change(&[]));
 }
 
 const REPAIR_REQUESTS: [&str; 14] = [

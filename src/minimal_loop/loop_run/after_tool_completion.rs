@@ -26,9 +26,11 @@ use std::path::Path;
 
 use serde_json::json;
 
+use crate::config::Config;
 use crate::eval_events;
 use crate::tools::path_guard::resolve_existing;
 
+use super::implementation_completion::ImplementationCompletion;
 use super::{RunSessionOptions, RunSessionOutcome, RunSessionScope, RunStopReason, missing_paths};
 
 #[cfg(test)]
@@ -72,32 +74,19 @@ fn is_final_acceptance_repair(options: &RunSessionOptions) -> bool {
     options.final_repair.is_some()
 }
 
-/// Whether the paths changed during this repair include a real edit. By-products
-/// follow the existing side-effect path and workspace-policy exclusions. A prior
-/// bound-artifact hold that is no longer holding also means a real change.
-pub(super) fn has_change(changed_paths: &[String], previous_blocking_reason: Option<&str>) -> bool {
-    previous_blocking_reason == Some("final_repair_artifact_unchanged")
-        || changed_paths.iter().any(|path| is_real_change_path(path))
+/// Issue #1551: whether this repair made a real change. By-products follow the
+/// existing workspace-progress rule; a bound target change uses the #956 check.
+pub(super) fn changed(
+    changed_paths: &[String],
+    config: &Config,
+    implementation_completion: &ImplementationCompletion,
+) -> bool {
+    implementation_completion.bound_target_changed(&config.workspace_root)
+        || changed_paths.iter().any(|path| path_counts_as_change(path))
 }
 
-fn is_real_change_path(path: &str) -> bool {
-    let normalized = path.trim().trim_start_matches("./").replace('\\', "/");
-    let hidden = normalized
-        .split('/')
-        .filter(|component| !component.is_empty() && *component != ".")
-        .any(|component| {
-            component.starts_with(".commandagent-eval-")
-                || !crate::tools::workspace_policy::WorkspacePolicy::Normal
-                    .allows_component(component)
-        });
-    let side_effect = crate::planner::side_effect_paths::diagnose_expected_path(&normalized, "")
-        .is_some_and(|diagnosis| diagnosis.should_drop());
-    let bytecode = normalized
-        .rsplit('/')
-        .next()
-        .and_then(|name| name.rsplit_once('.'))
-        .is_some_and(|(_, extension)| matches!(extension, "pyc" | "pyo"));
-    !(hidden || side_effect || bytecode)
+pub(super) fn path_counts_as_change(path: &str) -> bool {
+    !super::workspace_progress::path_is_excluded(path)
 }
 
 pub(super) struct AfterToolStop {
