@@ -24,13 +24,15 @@ what they can ignore. Every directory below exists in the current tree.
 | [`user/`](user/) | End-user task documents. | User docs |
 | [`dev/`](dev/) | Contributor contracts, guardrails, and harness documents. | Contributor docs |
 | [`dev-reports/`](../dev-reports/) | Per-Issue development reports, kept as an internal read-only archive. | Internal records |
-| [`workspace/`](../workspace/) | Maintainer runtime state and management records (`management/`, `tmp/`). | Internal records |
+| [`workspace/`](../workspace/) | Maintainer runtime state and management records (`management/`). `workspace/tmp/` is untracked local scratch. | Internal records |
 
 External contributors need the product code, `tests/`, `docs/guide/`,
 `docs/user/`, and `docs/dev/`. They can ignore `dev-reports/` and `workspace/`:
 both are internal maintainer records that remain in the tree as a read-only
-archive. Read them as historical evidence, not as current instructions, and do
-not treat them as a deliverable.
+archive. `workspace/tmp/` is untracked local scratch for temporary maintainer
+ledgers and briefs; it is ignored by Git and not part of the archive. Read
+tracked records as historical evidence, not as current instructions, and do not
+treat them as a deliverable.
 
 Maintainer policy (decision of 2026-11-30): `dev-reports/` and `workspace/`
 stay in-tree as internal records that end users and most contributors need not
