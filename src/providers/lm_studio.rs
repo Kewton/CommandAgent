@@ -906,15 +906,15 @@ impl LmStudioClient {
         ceiling_secs: u64,
     ) -> anyhow::Error {
         let detail = match status {
-            Some(code) => format!("last response was HTTP {code} for model `{model}`"),
-            None => format!("the endpoint refused the connection for model `{model}`"),
+            Some(code) => format!("last response was HTTP {code}"),
+            None => "the endpoint refused the connection".to_string(),
         };
         let outer = format!(
             "{} cold start wait exhausted after {waited_secs}s: {detail}\nHint: Wait for the backend to finish warming, raise the cold-start ceiling in the preset, then run `commandagent --doctor`.",
             self.kind.display_name()
         );
         let inner = format!(
-            "cold_start_timeout_secs ceiling of {ceiling_secs}s reached; raise cold_start_timeout_secs in the preset if the backend needs longer"
+            "cold_start_timeout_secs ceiling of {ceiling_secs}s reached for model `{model}`; raise cold_start_timeout_secs in the preset if the backend needs longer"
         );
         anyhow::anyhow!(inner).context(outer)
     }
