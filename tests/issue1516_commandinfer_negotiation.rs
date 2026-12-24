@@ -1462,3 +1462,84 @@ fn doctor_env_probe_without_writable_model_reports_not_negotiated() {
         "{message}"
     );
 }
+
+#[test]
+fn commandinfer_next_start_child() {
+    let Ok(mode) = std::env::var("ISSUE1516_CHILD_MODE") else {
+        return;
+    };
+    if !matches!(
+        mode.as_str(),
+        "next_start_loopback" | "next_start_remote_offline" | "next_start_missing_env"
+    ) {
+        return;
+    }
+    let workspace = std::path::PathBuf::from(
+        std::env::var("ISSUE1516_CHILD_WORKSPACE").expect("child workspace"),
+    );
+    let state = workspace.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut args = vec![
+        "commandagent".to_string(),
+        "--cwd".to_string(),
+        workspace.to_string_lossy().to_string(),
+        "--state-dir".to_string(),
+        state.to_string_lossy().to_string(),
+    ];
+    if mode == "next_start_remote_offline" {
+        args.push("--offline".to_string());
+    }
+    if mode == "next_start_missing_env" {
+        let error = format!(
+            "{:#}",
+            Config::from_cli(Cli::parse_from(args))
+                .expect_err("missing env must stop config resolution")
+        );
+        assert!(
+            error.contains("COMMANDINFER_BASE_URL is not set"),
+            "{error}"
+        );
+        return;
+    }
+    let config = Config::from_cli(Cli::parse_from(args)).expect("next start");
+    assert!(is_commandinfer(&config));
+    assert_eq!(config.context_budget, 6_144);
+    assert_eq!(config.field_sources.context_budget, "preset:default");
+    if mode == "next_start_remote_offline" {
+        assert_eq!(config.chat_timeout_secs, 180);
+    } else {
+        assert_eq!(config.chat_timeout_secs, 600);
+        assert_eq!(config.chat_timeout_source, "default:commandinfer_loopback");
+    }
+}
+
+#[test]
+fn next_start_after_init_keeps_budget_and_applies_loopback_timeout_at_runtime() {
+    let server = MockServer::start("200 OK", models_body("ci-model", Some(8_192)));
+    let workspace = tempfile::tempdir().unwrap();
+    let home = workspace.path().join("home");
+    std::fs::create_dir_all(home.join(".commandagent")).unwrap();
+    std::fs::write(
+        home.join(".commandagent/config.toml"),
+        "default_preset = \"default\"\n\n[preset.default]\nprovider = \"commandinfer\"\nbase_url = \"${COMMANDINFER_BASE_URL}\"\nmodel = \"ci-model\"\ncontext_budget = 6144\n",
+    )
+    .unwrap();
+    run_child_test(
+        "commandinfer_next_start_child",
+        workspace.path(),
+        "next_start_loopback",
+        &[("COMMANDINFER_BASE_URL", server.base_url().as_str())],
+    );
+    run_child_test(
+        "commandinfer_next_start_child",
+        workspace.path(),
+        "next_start_remote_offline",
+        &[("COMMANDINFER_BASE_URL", "http://192.0.2.10:8000")],
+    );
+    run_child_test(
+        "commandinfer_next_start_child",
+        workspace.path(),
+        "next_start_missing_env",
+        &[],
+    );
+}
