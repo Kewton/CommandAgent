@@ -686,11 +686,6 @@ impl Config {
         validation::validate_config_files(&workspace_root)?;
         lang::resolve(&workspace_root, cli.lang)?;
         crate::minimal_loop::request_pattern::validate_systemone_config(&workspace_root)?;
-        let selected_preset = default_preset::resolve_effective_preset_name(
-            &workspace_root,
-            cli.preset.as_deref(),
-            cli.no_preset,
-        )?;
         let preset = default_preset::load(&workspace_root, cli.preset.as_deref(), cli.no_preset)?;
         let default_preset_active = cli.preset.is_none() && !cli.no_preset && preset.is_some();
         let extension_root =
@@ -932,7 +927,7 @@ impl Config {
         // Issue #1236: the loop reads one process/thread value, so the accepted
         // run's limit is installed here rather than carried in every `Config`.
         install_recoverable_tool_error_repeat_limit(cli.recoverable_tool_error_repeat_limit);
-        let mut config = Self {
+        Self {
             workspace_root,
             state_dir,
             eval_events_path,
@@ -973,10 +968,8 @@ impl Config {
             profile_inference,
             style: cli.style,
             action,
-        };
-        let cold_start = cold_start::resolve(selected_preset.as_deref(), &config)?;
-        config.field_sources.cold_start = cold_start;
-        Ok(config)
+        }
+        .with_resolved_cold_start(cli.preset.as_deref(), cli.no_preset)
     }
 }
 
@@ -1686,17 +1679,7 @@ fn parse_usize_value(path: &Path, line_no: usize, key: &str, value: &str) -> any
         .with_context(|| format!("{}:{} {key} expects an integer", path.display(), line_no))
 }
 
-fn parse_u64_value(path: &Path, line_no: usize, key: &str, value: &str) -> anyhow::Result<u64> {
-    let value = if value.starts_with('"') {
-        parse_string_value(path, line_no, key, value)?
-    } else {
-        expand_env_references(value)
-            .with_context(|| format!("{}:{} {key}", path.display(), line_no))?
-    };
-    value
-        .parse::<u64>()
-        .with_context(|| format!("{}:{} {key} expects an integer", path.display(), line_no))
-}
+pub(crate) use cold_start::parse_u64_value;
 
 fn resolve_chat_timeout(
     override_secs: Option<u64>,

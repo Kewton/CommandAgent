@@ -9,8 +9,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
+
+use super::default_preset;
 use super::{
-    Config, ProviderRole, commandinfer, parse_string_value, parse_u64_value, strip_toml_comment,
+    Config, ProviderRole, commandinfer, expand_env_references, parse_string_value,
+    strip_toml_comment,
 };
 
 pub const PRESET_KEY: &str = "cold_start_timeout_secs";
@@ -232,6 +236,42 @@ pub fn for_role(config: &Config, role_is_commandinfer: bool) -> Resolved {
     } else {
         resolved.clone()
     }
+}
+
+impl Config {
+    /// Resolve cold-start configuration after the rest of the config exists,
+    /// keeping the call site in `config.rs` to one line.
+    pub(super) fn with_resolved_cold_start(
+        mut self,
+        cli_preset: Option<&str>,
+        no_preset: bool,
+    ) -> anyhow::Result<Self> {
+        let selected_preset = default_preset::resolve_effective_preset_name(
+            &self.workspace_root,
+            cli_preset,
+            no_preset,
+        )?;
+        let resolved = resolve(selected_preset.as_deref(), &self)?;
+        self.field_sources.cold_start = resolved;
+        Ok(self)
+    }
+}
+
+pub(crate) fn parse_u64_value(
+    path: &Path,
+    line_no: usize,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<u64> {
+    let value = if value.starts_with('"') {
+        parse_string_value(path, line_no, key, value)?
+    } else {
+        expand_env_references(value)
+            .with_context(|| format!("{}:{} {key}", path.display(), line_no))?
+    };
+    value
+        .parse::<u64>()
+        .with_context(|| format!("{}:{} {key} expects an integer", path.display(), line_no))
 }
 
 /// Validate the preset key value. The value is never echoed.
