@@ -4599,7 +4599,7 @@ setup() {{\n\
   printf '%s\\n' '{{\"event\":\"plan_final_contract\",\"completion_contract_path\":\".commandagent/test-contract.json\",\"required_final_artifacts\":[],\"completion_contract_generated\":true}}' > \"$COMMANDAGENT_EVAL_EVENTS\"\n\
 }}\n\
 case \" $* \" in\n\
-  *\" --run-ultra-plan \"*) sleep 1; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
+  *\" --run-ultra-plan \"*) sleep 1; mkdir -p cli; printf '%s\\n' 'print(\"updated\")' > cli/main.py; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
   *\" --ultra-plan-run \"*) sleep 1; setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
   *) setup; printf '%s' '{fixture}' >> \"$COMMANDAGENT_EVAL_EVENTS\" ;;\n\
 esac\n"

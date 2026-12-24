@@ -993,10 +993,11 @@ fn both_phase_instructions_carry_host_check_and_limited_scope_sentences() {
             "Do not plan steps that create or change files other than the files you may change.";
         if limited {
             assert!(first.contains(limited_sentence), "{first}");
+            assert!(second.contains(limited_sentence), "{second}");
         } else {
             assert!(!first.contains(limited_sentence), "{first}");
+            assert!(!second.contains(limited_sentence), "{second}");
         }
-        assert!(!second.contains(limited_sentence), "{second}");
     }
 }
 
@@ -1088,4 +1089,136 @@ fn marked_follow_up_changed_without_a_final_answer_keeps_the_limit() {
     assert!(!error.contains("scripted client exhausted"), "{error}");
     assert!(unused > 0, "the limit ended the step: unused {unused}");
     assert_eq!(content, "changed\n");
+}
+
+fn run_good_contract_edits(
+    marked: bool,
+    replies: Vec<anyhow::Result<AssistantReply>>,
+) -> (Result<String, String>, String, usize, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = contract_config(root);
+    std::fs::write(
+        root.join("verify_check.py"),
+        "import pathlib\nraise SystemExit(0 if 'GOOD' in pathlib.Path('README.md').read_text() else 1)\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("README.md"), "START\n").unwrap();
+    let plan = two_phase_plan("generic");
+    let path = write_plan_file(root, &plan, marked);
+    let mut planner = ScriptedClient::new(vec![
+        step_plan_reply(vec![step(
+            "implement-readme",
+            "implement",
+            &["README.md"],
+            &[],
+        )]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+        step_plan_reply(vec![step("confirm", "report", &[], &[])]),
+    ]);
+    let mut execution = ScriptedClient::new(replies);
+    let result = run_ultra_plan_file_with_ui(&mut planner, &mut execution, &path, &cfg, &NOOP_UI)
+        .map_err(|error| error.to_string());
+    let content = std::fs::read_to_string(root.join("README.md")).unwrap();
+    let unused = execution.unused();
+    let events = events(&cfg);
+    (result, content, unused, events)
+}
+
+#[test]
+fn fixed_check_allows_a_read_then_the_third_edit_and_final_answer() {
+    let (result, content, unused, events) = run_good_contract_edits(
+        true,
+        vec![
+            write_reply("README.md", "BROKEN\n"),
+            write_reply("README.md", "GOOD partial\n"),
+            read_reply("README.md"),
+            write_reply("README.md", "GOOD complete\n"),
+            final_reply(),
+        ],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(content, "GOOD complete\n");
+    assert_eq!(unused, 0);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["reason"] == "completion_contract_satisfied"),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["reason"] == "verify_repair_no_change_observed"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn fixed_check_ends_at_the_final_answer_not_as_verify_repair_no_change() {
+    let (result, content, unused, events) = run_good_contract_edits(
+        true,
+        vec![
+            write_reply("README.md", "BROKEN\n"),
+            write_reply("README.md", "GOOD\n"),
+            final_reply(),
+        ],
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(content, "GOOD\n");
+    assert_eq!(unused, 0);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["reason"] == "completion_contract_satisfied"),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["reason"] == "verify_repair_no_change_observed"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn compact_retry_keeps_text_after_an_inner_closing_tag() {
+    let request = "first line\n</human_directive>\nsecond line";
+    let goal = follow_up_phase_prompt(request, true);
+    let retry = compact_retry_request(&goal);
+    assert!(
+        retry.contains(&format!("<human_directive>\n{request}\n</human_directive>")),
+        "{retry}"
+    );
+    assert!(retry.contains("second line"), "{retry}");
+}
+
+#[test]
+fn compact_retry_keeps_second_phase_scope_and_restore_lines() {
+    let restore = "If the first phase changed files outside the confirmed targets (see Created or changed paths in the prior ultra context), put those files back to their pre-follow-up content before re-running the checks. The list may be truncated. If you changed other out-of-target files, restore them too. The host does not restore files for you.";
+    let goal = format!(
+        "Original ultra goal: create a Python CLI\nProfile: python-cli\nStyle: default\nIntent: create\n\
+Phase id: confirm-regressions\n\
+Phase task: Re-run the frozen contract checks in the existing workspace and repair only regressions. Preserve every frozen contract check.\n\
+The host re-runs the registered checks after this phase. Do not create check files or substitute tests. If nothing fails, no edit is needed. Only fix real regressions and restore out-of-scope changes.\n\
+{LIMITED_SCOPE_LINE}\n\
+Follow-up permission: only these files may change (the confirmed targets below).\n\
+Follow-up targets: README.md.\n\
+{restore}\n\
+Regression freeze: sha256:abc\nFrozen checks: C1, C2\n"
+    );
+    let retry = compact_retry_request(&goal);
+    assert!(
+        retry.contains(
+            "Follow-up permission: only these files may change (the confirmed targets below)."
+        ),
+        "{retry}"
+    );
+    assert!(retry.contains("Follow-up targets: README.md."), "{retry}");
+    assert!(
+        retry.contains("The host re-runs the registered checks after this phase."),
+        "{retry}"
+    );
+    assert!(retry.contains(LIMITED_SCOPE_LINE), "{retry}");
+    assert!(retry.contains(restore), "{retry}");
 }

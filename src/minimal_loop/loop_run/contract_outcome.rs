@@ -100,15 +100,18 @@ pub(super) fn map_contract_outcome(
 
 impl ContractRepair {
     /// Records the failure in the repair state and returns the feedback text.
-    /// A defer-only repair keeps the loop going without touching repair state.
+    /// A defer-only repair clears the stale repair record and keeps the loop
+    /// going; the final answer re-runs the checks.
     pub(super) fn apply(self, state: &mut VerifyRepairState, changed_paths: &[String]) -> String {
-        if !self.defer_only {
-            state.pending_error_context = self.feedback.error_context.clone();
-            state.pending_signature = Some(self.feedback.signature);
-            state.pending_target = Some(self.feedback.target);
-            state.changed_paths_at_failure = changed_paths.to_vec();
-            state.no_edit_turns = 0;
+        if self.defer_only {
+            *state = VerifyRepairState::default();
+            return self.feedback.feedback;
         }
+        state.pending_error_context = self.feedback.error_context.clone();
+        state.pending_signature = Some(self.feedback.signature);
+        state.pending_target = Some(self.feedback.target);
+        state.changed_paths_at_failure = changed_paths.to_vec();
+        state.no_edit_turns = 0;
         self.feedback.feedback
     }
 }

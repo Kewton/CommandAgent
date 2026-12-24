@@ -505,7 +505,7 @@ Frozen checks: {}",
     let confirmation_prompt = format!(
         "Re-run the frozen contract checks in the existing workspace and repair only regressions. Preserve every frozen contract check.\n\
 The host re-runs the registered checks after this phase. Do not create check files or substitute tests. If nothing fails, no edit is needed. Only fix real regressions and restore out-of-scope changes.\n\
-{scope_guidance}\n\
+{limited_scope_instruction}{scope_guidance}\n\
 If the first phase changed files outside the confirmed targets (see Created or changed paths in the prior ultra context), put those files back to their pre-follow-up content before re-running the checks. The list may be truncated. If you changed other out-of-target files, restore them too. The host does not restore files for you.\n\
 Regression freeze: {}\n\
 Frozen checks: {}",

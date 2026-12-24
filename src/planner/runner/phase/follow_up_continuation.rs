@@ -324,10 +324,12 @@ const LIMITED_SCOPE_SENTENCE: &str =
 const COMPACT_CONTEXT_FALLBACK_CHARS: usize = 600;
 
 /// The minimal phase context of the compact retry. Without a
-/// `<human_directive> ... </human_directive>` block it is byte-identical to the
-/// previous phase id/task lines (or the bounded single-line fallback). With the
-/// block the retry keeps the whole request, the permission and target lines, the
-/// host-rerun sentence and the limited-scope sentence, decided only by the block.
+/// `<human_directive> ... </human_directive>` block and without a
+/// `Follow-up permission:` line it is byte-identical to the previous phase
+/// id/task lines (or the bounded single-line fallback). Otherwise the retry keeps
+/// the whole request block (when present), the permission and target lines, the
+/// host-rerun sentence, the limited-scope sentence and the out-of-scope restore
+/// sentence.
 pub(crate) fn compact_retry_minimal_context(goal: &str) -> String {
     let minimal_context = phase_id_and_task_text(goal).unwrap_or_else(|| {
         compact_single_line(goal)
@@ -358,16 +360,29 @@ fn compact_single_line(value: &str) -> String {
 
 fn follow_up_retry_context(goal: &str) -> Option<String> {
     let lines = goal.lines().collect::<Vec<_>>();
-    let start = lines
+    let block = lines
         .iter()
-        .position(|line| line.trim() == HUMAN_DIRECTIVE_OPEN)?;
-    let close = lines
+        .position(|line| line.trim() == HUMAN_DIRECTIVE_OPEN)
+        .and_then(|start| {
+            lines
+                .iter()
+                .enumerate()
+                .skip(start + 1)
+                .rev()
+                .find_map(|(index, line)| {
+                    (line.trim() == HUMAN_DIRECTIVE_CLOSE).then_some((start, index))
+                })
+        });
+    let has_permission = lines
         .iter()
-        .enumerate()
-        .skip(start + 1)
-        .find_map(|(index, line)| (line.trim() == HUMAN_DIRECTIVE_CLOSE).then_some(index))?;
+        .any(|line| line.trim().starts_with("Follow-up permission:"));
+    if block.is_none() && !has_permission {
+        return None;
+    }
     let mut out = vec!["Follow-up context from the phase instruction:".to_string()];
-    out.extend(lines[start..=close].iter().map(|line| (*line).to_string()));
+    if let Some((start, close)) = block {
+        out.extend(lines[start..=close].iter().map(|line| (*line).to_string()));
+    }
     for line in &lines {
         let trimmed = line.trim();
         if trimmed.starts_with("Follow-up permission:") || trimmed.starts_with("Follow-up targets:")
@@ -385,6 +400,12 @@ fn follow_up_retry_context(goal: &str) -> Option<String> {
         .iter()
         .find(|line| line.trim() == LIMITED_SCOPE_SENTENCE)
     {
+        out.push(line.trim().to_string());
+    }
+    if let Some(line) = lines.iter().find(|line| {
+        line.trim()
+            .starts_with("If the first phase changed files outside the confirmed targets")
+    }) {
         out.push(line.trim().to_string());
     }
     Some(out.join("\n"))
