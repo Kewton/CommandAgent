@@ -18,18 +18,22 @@ break a larger goal into phases and repair failures along the way.
 
 ## Key concepts
 
-| Term | One-line meaning |
-| --- | --- |
-| **Gate 1** | The pre-execution confirmation card; it fixes the request, write boundary, models, and required checks, and nothing runs until you confirm it. |
-| **Profile** | Task guidance plus the minimum set of checks for that task family (`generic`, `nextjs`, `python-cli`, or `data`). |
-| **Pack** | Additional verification knowledge pinned by exact version and hash and frozen into the Gate 1 confirmation. |
-| **Trial** | One `commandagent` run that the management GUI delegates after an exact Gate 1 confirmation. |
+CommandAgent is organized around four standard concepts. A **Run** is one
+`commandagent` execution; its result reports what was actually verified.
 
-CLI Gate 1 confirmation cards default to English and render in Japanese under a
-`ja*` locale (`LANG=ja_JP.UTF-8`), with `--lang ja`, or with top-level
-`lang = "ja"`; `--lang en` and top-level `lang = "en"` override a `ja*`
-locale. The management GUI currently renders its labels in Japanese. The card
-layout is always the same, so the
+| Concept | One-line meaning |
+| --- | --- |
+| **Approval** | In the REPL and the GUI, Pre-flight Approval (the Gate 1 confirmation card) fixes the request, write boundary, models, and required checks; nothing runs until you confirm it. Direct commands such as `--prompt` run without this card. |
+| **Stack Template** | A Stack Preset (`profile`) supplies task guidance and the minimum checks for the task family (`generic`, `nextjs`, `python-cli`, or `data`), and an optional Pinned Rule Pack (`pack`) adds verification knowledge pinned by exact version and hash. |
+| **Verification Status** | The evidence-backed level (`assurance`) a Run actually earned, such as `static`, `partial`, or `full`; it is reported separately from the final verdict. |
+| **Admin Policy** | Optional operator-owned boundaries for a Run: the Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
+
+CLI Pre-flight Approval (Gate 1) confirmation cards default to English and
+render in Japanese under a `ja*` locale (`LANG=ja_JP.UTF-8`), with `--lang ja`,
+or with top-level `lang = "ja"`; `--lang en` and top-level `lang = "en"`
+override a `ja*` locale. The management GUI delegates the same Run through
+`/try/` and currently renders its labels in Japanese (including `トライアル`
+for a delegated Run). The card layout is always the same, so the
 [section-translation table](docs/guide/en/tutorial.md#type-the-request-and-read-the-gate-1-card)
 maps every Japanese label to its meaning.
 
@@ -48,7 +52,7 @@ played as a time-lapse.
   <img src="docs/assets/demo/cli-demo.gif" alt="Real terminal recording of the CommandAgent REPL: a request, the Gate 1 confirmation card, /confirm, and the phased run" width="900">
 </p>
 
-**GUI — one delegated Trial from the management GUI**
+**GUI — one delegated Run from the management GUI**
 
 <p align="center">
   <img src="docs/assets/demo/gui-demo.gif" alt="Real screen recording of the CommandAgent management GUI: sample goal, Gate 1 card, running phases, and the result" width="900">
@@ -56,7 +60,8 @@ played as a time-lapse.
 
 The GUI **Overview** is the product landing page: **Goal -> pre-execution
 confirmation -> plan/implement -> verify/repair -> verified result or honest
-failure**. It explains local-first operation, Gate 1, bounded writes, evidence,
+failure**. It explains local-first operation, Pre-flight Approval (Gate 1),
+bounded writes, evidence,
 and the [four extension layers](docs/guide/en/extensions.md) before showing live
 readiness and active-session data. Start at `/try/`, watch an active session at
 `/try/status/`, find sessions at `/try/history/`, and read terminal evidence at
@@ -149,16 +154,16 @@ one:
    the doctor and its provider reachability checks, and the first Gate 1
    confirmation
 2. [Detailed tutorial](docs/guide/en/tutorial.md) — a 20-minute walkthrough
-   with real screens through Gate 1–4 and one GUI Trial
+   with real screens through Gate 1–4 and one GUI Run
 3. [CLI reference](docs/guide/en/cli-reference.md) — every public flag,
    default, and conflict
 
 Other entry points:
 
 - [GUI getting started](docs/user/getting-started-gui.md) — setup readiness,
-  sample Trial, Gate 1, separate status/history/result pages, and the copyable
-  working directory (isolated per session by default, or an existing relative
-  directory selected below `--execution-root`)
+  sample Run, Pre-flight Approval (Gate 1), separate status/history/result
+  pages, and the copyable working directory (isolated per session by default,
+  or an existing relative directory selected below `--execution-root`)
 - [Extensions](docs/guide/en/extensions.md) — four layers, pack/profile supply,
   bounded draft-profile registration, assurance boundaries, and the path from
   a private extension to review;
@@ -333,10 +338,10 @@ commandagent --provider anthropic --model "<claude-model>" \
   --prompt "Review the current diff."
 ```
 
-Inside the REPL, a run always goes through Gate 1: type the request as plain
-text, review the Gate 1 card, and enter `/confirm <hash>` with the printed
-hash. These commands work directly in the REPL to inspect state or control the
-TUI session:
+Inside the REPL, a Run always goes through Pre-flight Approval (Gate 1): type
+the request as plain text, review the Gate 1 card, and enter `/confirm <hash>`
+with the printed hash. These commands work directly in the REPL to inspect
+state or control the TUI session:
 
 | Command | Purpose |
 | --- | --- |

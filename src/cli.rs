@@ -108,7 +108,7 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
 #[derive(Debug, Clone, Parser)]
 #[command(name = "commandagent")]
 #[command(
-    about = "Local-first coding agent with verified minimal-loop and structured-plan workflows"
+    about = "Local-first coding agent for verified minimal-loop and structured-plan workflows: Pre-flight Approval, Run, Verification Status, and Admin Policy"
 )]
 #[command(version = crate::build_info::VERSION)]
 #[command(group(
@@ -174,7 +174,7 @@ pub struct Cli {
     #[arg(
         long,
         help_heading = "Actions (use one)",
-        help = "Run one minimal-loop prompt instead of entering the TUI."
+        help = "Execute one minimal-loop Run with this prompt instead of entering the TUI."
     )]
     pub prompt: Option<String>,
     #[arg(
@@ -203,7 +203,7 @@ pub struct Cli {
             "ux_demo", "model_probe", "doctor", "completions", "generate_man"
         ],
         help_heading = "Actions (use one)",
-        help = "List compatible admitted packs and conformant packs found under `--extension-root`, including each source. Requires `--profile` and `--intent`."
+        help = "List compatible admitted Pinned Rule Packs and conformant packs found under `--extension-root`, including each source. Requires `--profile` and `--intent`."
     )]
     pub packs: bool,
     #[arg(
@@ -318,7 +318,7 @@ pub struct Cli {
             "init_profile", "doctor"
         ],
         help_heading = "Actions (use one)",
-        help = "List recent runs, or show one run by ID, without creating provider clients."
+        help = "List recent Runs, or show one Run by ID, without creating provider clients."
     )]
     pub runs: Option<Option<String>>,
     #[arg(
@@ -349,7 +349,7 @@ pub struct Cli {
             "summary_json", "goal"
         ],
         help_heading = "Actions (use one)",
-        help = "Check, without a provider call and leaving nothing behind, whether a non-interactive --prompt run's admission accepts the operator root's declarations (profile tools, structured stages, run budget) for this configuration, and show their pins. The isolation probe makes and removes a temporary area under the system temporary directory, holds a loopback socket, and starts a sandboxed child. Exit 0 when every check passes, 1 when one fails."
+        help = "Check, without a provider call and leaving nothing behind, whether a non-interactive --prompt Run's admission accepts the Admin Policy declarations (Admin Policy Directory = operator root, Pinned Custom Tools = profile tools, structured stages, Spend Cap = run budget) for this configuration, and show their pins. The isolation probe makes and removes a temporary area under the system temporary directory, holds a loopback socket, and starts a sandboxed child. Exit 0 when every check passes, 1 when one fails."
     )]
     pub operator_check: bool,
     #[arg(
@@ -559,7 +559,7 @@ pub struct Cli {
         long,
         value_name = "ID@VERSION",
         help_heading = "Planning and Verification",
-        help = "Activate an exact-version pack. A conflicting preset pack is rejected before the run."
+        help = "Activate an exact-version Pinned Rule Pack. A conflicting preset pack is rejected before the Run."
     )]
     pub pack: Option<String>,
     #[arg(
@@ -576,7 +576,7 @@ pub struct Cli {
         long,
         value_name = "DIR",
         help_heading = "Planning and Verification",
-        help = "Load local packs and `profiles/<id>/manifest.toml` draft profiles. External profiles are forced to draft and pinned by exact-byte hash."
+        help = "Load local Pinned Rule Packs and `profiles/<id>/manifest.toml` draft profiles (Stack Presets). External profiles are forced to draft and pinned by exact-byte hash."
     )]
     pub extension_root: Option<PathBuf>,
     #[arg(
@@ -627,7 +627,7 @@ pub struct Cli {
         hide_short_help = true,
         long,
         help_heading = "Planning and Verification",
-        help = "Set a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`."
+        help = "Select a Stack Preset: a compiled profile or an external draft ID. An external ID requires the extension root that declares `profiles/<id>/manifest.toml`."
     )]
     pub profile: Option<String>,
     #[arg(
@@ -739,7 +739,7 @@ pub struct Cli {
         value_enum,
         value_name = "en|ja",
         help_heading = "Display",
-        help = "Select the language for CLI Gate 1 confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LC_MESSAGES/LANG > default en (ja for ja* locales)."
+        help = "Select the language for CLI Pre-flight Approval (Gate 1) confirmation cards (en or ja). Precedence: this flag > top-level lang > LC_ALL/LC_MESSAGES/LANG > default en (ja for ja* locales)."
     )]
     pub lang: Option<LangArg>,
     #[arg(

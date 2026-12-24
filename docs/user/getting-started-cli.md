@@ -14,8 +14,16 @@ Learning path:
 [Configuration](../guide/en/configuration.md)
 
 This is the shortest path from a new checkout to one inspectable CommandAgent
-run. Use it for the terminal product. GUI operators should instead begin with
-[Getting started with the GUI](getting-started-gui.md).
+**Run**: one `commandagent` execution whose result reports what was actually
+verified. CommandAgent is organized around four standard concepts: **Approval**
+(in the REPL and the GUI, Pre-flight Approval is the Gate 1 confirmation card;
+direct commands such as `--prompt` run without this card), **Stack Template**
+(a Stack Preset `profile` plus an optional Pinned Rule Pack `pack`),
+**Verification Status** (the evidence-backed `assurance` level), and **Admin
+Policy** (optional operator-owned boundaries: Admin Policy Directory
+`operator root`, Spend Cap `run budget`, Pinned Custom Tools `profile tools`).
+Use this page for the terminal product. GUI operators should instead begin
+with [Getting started with the GUI](getting-started-gui.md).
 
 ## 1. Install or prepare the checkout
 
@@ -118,17 +126,17 @@ commandagent> Create a CLI --pattern filter command
 commandagent> /confirm sha256:<card-hash>
 ```
 
-Replace `<card-hash>` with the exact value shown after you read Gate 1. At the
-end, distinguish the process exit status, the final verdict, and the earned
-assurance level. Continue with the [detailed tutorial](../guide/en/tutorial.md)
-for the recorded CLI/GUI flow or the Japanese
-[ingest four-gate walkthrough](first-loop.md) for a profile-specific example.
-For another process, add `--summary-json` and follow the stable
-[headless handoff](headless.md).
+Replace `<card-hash>` with the exact value shown after you read the Pre-flight
+Approval (Gate 1) card. At the end, distinguish the process exit status, the
+final verdict, and the earned Verification Status (`assurance`). Continue with
+the [detailed tutorial](../guide/en/tutorial.md) for the recorded CLI/GUI flow
+or the Japanese [ingest four-gate walkthrough](first-loop.md) for a
+profile-specific example. For another process, add `--summary-json` and follow
+the stable [headless handoff](headless.md).
 
 ## 6. Compare one pack variable at a time
 
-List compatible, exact-version choices before selecting one:
+List compatible, exact-version Pinned Rule Pack choices before selecting one:
 
 ```bash
 commandagent --profile python-cli --intent create --packs
@@ -156,11 +164,16 @@ in [first-loop — pack A/B](first-loop.md#2-packを1パラメータだけ変え
 
 | Term | Meaning |
 | --- | --- |
-| Gate 1 | Pre-execution confirmation of the exact goal, identity, write boundary, and required checks. |
-| Gate 2 | The delegated execution and file-backed monitoring period. It is not acceptance. |
-| Gate 3 | Terminal evidence satisfied the fixed acceptance contract. Read the verdict and assurance separately. |
-| Gate 4 | Required evidence is missing or failed; preserve evidence and choose an explicit recovery or close action. |
-| profile | The domain contract that owns plan shape, checks, evidence vocabulary, and inference. |
+| Run | One `commandagent` execution; its result reports what was actually verified. The GUI delegates the same Run (`/try/` routes, `トライアル` label). |
+| Approval (Pre-flight Approval) | In the REPL and the GUI, the confirmation step before a Run: its card is the Gate 1 card, fixing the exact goal, identity, write boundary, and required checks. Direct commands such as `--prompt` run without this card. |
+| Stack Template | The 4-concept name for a Stack Preset (`profile`) plus an optional Pinned Rule Pack (`pack`). |
+| Verification Status / Level | The evidence-backed `assurance` earned by a Run (`static`, `partial`, `full`, with reduced or failed states such as `reduced` and `failed`); it is not interchangeable with the verdict. |
+| Admin Policy | Optional operator-owned boundaries for a Run: Admin Policy Directory (`operator root`), Spend Cap (`run budget`), and Pinned Custom Tools (`profile tools`). |
+| Gate 1 | Pre-flight Approval: pre-execution confirmation of the exact goal, identity, write boundary, and required checks in the REPL and the GUI. |
+| Gate 2 | Run monitoring: the delegated execution and file-backed monitoring period. It is not acceptance. |
+| Gate 3 | Verification result: terminal evidence satisfied the fixed acceptance contract. Read the verdict and Verification Status separately. |
+| Gate 4 | Failure and recovery: required evidence is missing or failed; preserve evidence and choose an explicit recovery or close action. |
+| profile | Stack Preset: the domain contract that owns plan shape, checks, evidence vocabulary, and inference. |
 | intent | The requested operation class: `create`, `fix`, or `investigate`. |
-| pack | Exact-version, exact-byte pinned additive guidance/check knowledge compatible with a profile and intent. |
-| assurance level / 保証水準 | The strongest level actually earned from evidence; `static`, `partial`, or `full` is not interchangeable with the verdict. |
+| pack | Pinned Rule Pack: exact-version, exact-byte pinned additive guidance/check knowledge compatible with a profile and intent. |
+| assurance level / 保証水準 | Verification Status (`assurance`): the strongest level actually earned from evidence; `static`, `partial`, or `full` is not interchangeable with the verdict. |
