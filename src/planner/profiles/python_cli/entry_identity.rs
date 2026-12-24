@@ -18,7 +18,7 @@ use crate::planner::profile::DomainProfile;
 use crate::planner::recovery_inspection::verifier_obligations::{FailureClass, failure};
 use crate::planner::step_plan::StepPlan;
 
-use super::{PythonCliProfile, explicit_goal_package, safe_python_package_name};
+use super::{PythonCliProfile, program_location, safe_python_package_name};
 
 /// Outcome of comparing a phase StepPlan with the workspace entry identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +50,22 @@ pub(crate) fn admit(config: &Config, phase: Option<&str>, plan: &StepPlan) -> an
 /// guidance) is not read as a request to change the entry.
 pub fn assess(root: &Path, plan: &StepPlan) -> EntryIdentity {
     let existing = existing_entries(root);
+    let requested = match program_location::parse_request_text(&plan.goal) {
+        Ok(program_location::RequestText::Phase { goal, .. }) => {
+            match program_location::requested_package_in_goal(goal) {
+                Ok(requested) => requested,
+                Err(issue) => return EntryIdentity::Repairable(issue.reason().to_string()),
+            }
+        }
+        Ok(program_location::RequestText::Plain(_)) => None,
+        Err(issue) => return EntryIdentity::Repairable(issue.reason().to_string()),
+    };
+    if let Some(requested) = requested.as_deref()
+        && !existing.is_empty()
+        && !existing.iter().any(|entry| entry == requested)
+    {
+        return EntryIdentity::Repairable(program_location::conflict_reason(requested, &existing));
+    }
     let named = named_entries(plan);
     if named.is_empty() {
         return EntryIdentity::Admitted;
@@ -67,13 +83,6 @@ pub fn assess(root: &Path, plan: &StepPlan) -> EntryIdentity {
             ))
         }
         [entry] => {
-            if let Some(requested) = original_goal(&plan.goal).and_then(explicit_goal_package)
-                && requested != *entry
-            {
-                return EntryIdentity::Repairable(format!(
-                    "python-cli entry identity is ambiguous: the original goal names src/{requested}/main.py, but the workspace's only entry is src/{entry}/main.py. The host does not rename, replace, move or delete either entry, and a second main.py would break the single-entry contract."
-                ));
-            }
             let conflicting = named
                 .iter()
                 .filter(|r| r.package != *entry)
@@ -212,18 +221,6 @@ fn module_package(token: &str, script_target_only: bool) -> Option<String> {
     let module = module.strip_prefix("src.").unwrap_or(module);
     let package = module.strip_suffix(".main")?;
     safe_python_package_name(package).then(|| package.to_string())
-}
-
-/// The user's original goal inside a phase prompt; phase tasks, examples and
-/// prior context that follow it are not user naming requests.
-fn original_goal(prompt: &str) -> Option<&str> {
-    let (_, rest) = prompt.split_once("Original ultra goal:")?;
-    let end = ["\nProfile:", "\nPhase id:", "\n\n"]
-        .iter()
-        .filter_map(|marker| rest.trim_start_matches('\n').find(marker))
-        .min();
-    let rest = rest.trim_start_matches('\n');
-    Some(end.map_or(rest, |end| &rest[..end]))
 }
 
 #[cfg(test)]

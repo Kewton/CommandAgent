@@ -1,10 +1,18 @@
 use std::path::Path;
 
+#[cfg(test)]
 use serde_json::json;
 
 use crate::planner::profile::{ProfileDeterministicStepPlan, ProfileQualityExpectations};
 use crate::planner::profiles::python_cli::{self, manifest};
-use crate::planner::step_plan::{PlanStep, StepKind, StepPlan};
+#[cfg(test)]
+use crate::planner::step_plan::StepKind;
+use crate::planner::step_plan::{PlanStep, StepPlan};
+
+mod shaping_owners;
+pub(crate) use shaping_owners::{
+    SHAPING_OWNER_LOSS_CATEGORY, push_shaping_owner_loss, shape_implementation_plan,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PhaseRole {
@@ -61,6 +69,29 @@ pub(crate) fn implementation_only_guidance(goal: &str) -> Option<&'static str> {
     )
 }
 
+pub(crate) fn append_profile_contract(
+    prompt: &mut String,
+    goal: &str,
+    profile: &str,
+    python_cli_only: bool,
+) {
+    if python_cli_only
+        && crate::planner::profile::canonical_profile_name(profile)
+            != crate::planner::profile_descriptor::PYTHON_CLI_PROFILE_ID
+    {
+        return;
+    }
+    if let Some(guidance) = crate::planner::profile::resolve_profile_runtime(profile).guidance(goal)
+    {
+        prompt.push_str("\n\nProfile contract:\n");
+        prompt.push_str(&guidance);
+        prompt.push_str(
+            "\nInclude expected_paths on the final step so deterministic verification can catch missing artifacts.",
+        );
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn canonicalize_implementation_plan(
     plan: &mut StepPlan,
     root: &Path,
@@ -271,7 +302,9 @@ fn profile_verify_commands() -> Vec<String> {
 }
 
 fn phase_role(phase_prompt: &str) -> Option<PhaseRole> {
-    let id = phase_field(phase_prompt, "Phase id:")?;
+    let id = python_cli::program_location::phase_id(phase_prompt)
+        .map(str::to_string)
+        .or_else(|| phase_field(phase_prompt, "Phase id:"))?;
     let phases = &manifest::get().plan.phases;
     if phases.first().is_some_and(|phase| phase.id == id) {
         Some(PhaseRole::Setup)
@@ -324,8 +357,32 @@ mod tests {
 
     fn phase_prompt(goal: &str, phase_id: &str, phase_task: &str) -> String {
         format!(
-            "Original ultra goal: {goal}\nProfile: python-cli\nIntent: create\nPhase id: {phase_id}\nPhase task: {phase_task}"
+            "Original ultra goal: {goal}\nProfile: python-cli\nStyle: default\nIntent: create\nPhase id: {phase_id}\nPhase task: {phase_task}"
         )
+    }
+
+    #[test]
+    fn partial_phase_headers_decide_the_role_without_reading_phase_task_names() {
+        let root = tempfile::tempdir().unwrap();
+        let partial =
+            "Phase id: cli-scaffold\nPhase task: Create src/greet/main.py for: Build a CLI";
+
+        assert_eq!(phase_role(partial), Some(PhaseRole::Setup));
+        let plan = deterministic_step_plan(partial, root.path(), "Build a CLI")
+            .expect("partial phase headers still decide the setup role")
+            .plan;
+        assert_eq!(
+            plan.steps[0].expected_paths,
+            ["pyproject.toml", "src/app/main.py"]
+        );
+        assert!(
+            !plan.steps[0]
+                .expected_paths
+                .iter()
+                .any(|path| path.contains("greet")),
+            "{:?}",
+            plan.steps[0].expected_paths
+        );
     }
 
     #[test]
@@ -502,6 +559,39 @@ mod tests {
 
         assert_eq!(appended, 0);
         assert!(report.is_pass(), "{report:?}");
+    }
+
+    #[test]
+    fn profile_contract_append_is_python_cli_only_for_lint_retries() {
+        use clap::Parser;
+
+        let goal = "Phase id: cli-implementation\nPhase task: Implement the CLI";
+        let config = |profile: &str| {
+            let mut config = crate::config::Config::from_cli(crate::cli::Cli::parse_from([
+                "commandagent",
+                "--ux-demo",
+            ]))
+            .unwrap();
+            config.profile = profile.to_string();
+            config
+        };
+
+        for profile in ["nextjs", "generic", "data", "ingest"] {
+            let mut prompt = "base retry prompt".to_string();
+            append_profile_contract(&mut prompt, goal, &config(profile).profile, true);
+            assert_eq!(
+                prompt, "base retry prompt",
+                "{profile} lint retry prompt changed by a byte"
+            );
+        }
+        let mut prompt = "base retry prompt".to_string();
+        append_profile_contract(&mut prompt, goal, &config("python-cli").profile, true);
+        assert!(prompt.contains("\n\nProfile contract:\n"), "{prompt}");
+        assert!(prompt.contains("Return implement steps only."), "{prompt}");
+
+        let mut initial = "initial prompt".to_string();
+        append_profile_contract(&mut initial, goal, &config("nextjs").profile, false);
+        assert!(initial.contains("\n\nProfile contract:\n"), "{initial}");
     }
 
     #[test]

@@ -1,0 +1,9 @@
+{
+  "source": "Model StepPlan proposals of planner attempts 2 and 3 from a real-model run on edb68571 (cli-implementation phase; personal paths removed)",
+  "fixture_sha256": {
+    "recorded/admission-attempt-2.json": "20abda6e7afa62a2718dcd7fa8ac86ab893c56368ae3ab19a70d4aa1bb15c503",
+    "recorded/admission-attempt-3.json": "f85d4567de2c752c8403a30dab173632f91a06cd510d3b3e97f315a6e886b6e4"
+  },
+  "replay": "tests/issue1539_shaping_owner_loss.rs replays the recorded model_proposal values through generate_step_plan_with_ui with a deterministic ChatClient",
+  "capture": "offline replay with no live model; no host path or secret is stored"
+}
