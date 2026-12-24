@@ -15,11 +15,11 @@ struct ChildGroupGuard(Option<Child>);
 
 impl Drop for ChildGroupGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            if child.try_wait().ok().flatten().is_none() {
-                let _ = terminate_process_group_by_pid(child.id());
-                let _ = child.wait();
-            }
+        if let Some(mut child) = self.0.take()
+            && child.try_wait().ok().flatten().is_none()
+        {
+            let _ = terminate_process_group_by_pid(child.id());
+            let _ = child.wait();
         }
     }
 }
