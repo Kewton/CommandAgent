@@ -9,9 +9,9 @@ use commandagent::tui::boundary_shell::ambiguity::{
 use commandagent::tui::boundary_shell::confirmation::{ExecutionPins, PackSelection};
 use commandagent::tui::boundary_shell::directive::follow_up_scope::{
     ACCEPTANCE_SNAPSHOT_MISMATCH_REASON, CheckAgainError, FollowUpPermission, FollowUpScope,
-    HostChildOutcome, PinnedContractChecks, SnapshotLimits, capture_baseline, emit_host_verdict,
-    evaluate_host_verdict, load_baseline, load_check_again_records, run_check_again,
-    verify_workspace,
+    FollowUpVerdictState, HostChildOutcome, PinnedContractChecks, SnapshotLimits, capture_baseline,
+    emit_host_verdict, evaluate_host_verdict, load_baseline, load_check_again_records,
+    run_check_again, verify_workspace,
 };
 use commandagent::tui::boundary_shell::directive_regression::freeze_from_full_with_workspace;
 use commandagent::tui::boundary_shell::family_catalog::TaskFamilyId;
@@ -348,6 +348,239 @@ fn follow_up_host_verdict_lists_changed_files_before_the_existing_end_event() {
         restored.state(),
         BoundaryState::AcceptanceReady(_)
     ));
+}
+
+#[test]
+fn documentation_only_follow_up_with_readme_scope_rejects_program_rewrite() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::create_dir_all(root.join("src/greet")).unwrap();
+    std::fs::write(root.join("README.md"), "old example\n").unwrap();
+    std::fs::write(root.join("src/greet/main.py"), "print('stable')\n").unwrap();
+    let program_before = std::fs::read(root.join("src/greet/main.py")).unwrap();
+    write_contract(
+        root,
+        &["README.md", "src/greet/main.py"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
+
+    let selection = FollowUpScope::only_these_files(vec!["README.md".to_string()]).unwrap();
+    let directive = shell
+        .begin_directive_with_selection(
+            "README.md に使い方の例を 1 つ追加してください。",
+            "run-001",
+            1,
+            Some(selection),
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(directive.artifact().issued_gate, "gate_3");
+    assert_eq!(
+        directive
+            .artifact()
+            .follow_up_scope
+            .as_ref()
+            .unwrap()
+            .permission,
+        FollowUpPermission::OnlyTheseFiles
+    );
+    assert_eq!(
+        directive
+            .artifact()
+            .follow_up_scope
+            .as_ref()
+            .unwrap()
+            .targets,
+        vec!["README.md".to_string()]
+    );
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+
+    let closure_root = root.to_path_buf();
+    let closure_events = events.clone();
+    let error = shell
+        .dispatch_directive(&continuation, || {
+            std::fs::write(closure_root.join("README.md"), "old example\n\nusage\n").unwrap();
+            std::fs::write(
+                closure_root.join("src/greet/main.py"),
+                "print('rewritten')\n",
+            )
+            .unwrap();
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("src/greet/main.py"),
+        "scope failure must name the rewritten program: {message}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("src/greet/main.py")).unwrap(),
+        b"print('rewritten')\n"
+    );
+    assert_ne!(
+        std::fs::read(root.join("src/greet/main.py")).unwrap(),
+        program_before
+    );
+
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    let stopped = event_position(&recorded, "human_directive_continuation_stopped");
+    assert!(verdict < stopped);
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(false));
+    assert_eq!(recorded[verdict]["verdict"], "failed");
+    assert_eq!(
+        recorded[verdict]["changed_files"],
+        json!(["README.md", "src/greet/main.py"])
+    );
+    assert_eq!(
+        recorded[verdict]["out_of_target_files"],
+        json!(["src/greet/main.py"])
+    );
+    assert_eq!(recorded[verdict]["out_of_target_count"], 1);
+    assert!(
+        recorded[verdict]["stop_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("src/greet/main.py")),
+        "{recorded:?}"
+    );
+    assert_eq!(recorded[stopped]["ok"], Value::Bool(false));
+
+    let projection =
+        commandagent::tui::boundary_shell::directive::follow_up_scope::project_follow_up_from_path(
+            Some(&events),
+        )
+        .unwrap();
+    assert_eq!(projection.state, FollowUpVerdictState::Failed);
+    let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+    assert!(!sheet.full);
+    assert!(sheet.markdown.contains("- Status: failed"));
+    assert!(
+        sheet
+            .section5
+            .as_deref()
+            .is_some_and(|reason| reason.contains("src/greet/main.py")),
+        "{sheet:?}"
+    );
+
+    let session = commandagent::tui::boundary_shell::directive_session::load_for_target(
+        &root.join("boundary-sessions"),
+        "run-001",
+    )
+    .unwrap();
+    let result = session.session().rounds[0]
+        .result
+        .as_ref()
+        .expect("recorded result");
+    assert_eq!(result.verdict, "failed");
+    assert!(
+        result.stop_reason.contains("src/greet/main.py"),
+        "{result:?}"
+    );
+
+    let mut restored =
+        BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()));
+    restored.restore_latest_terminal().unwrap().unwrap();
+    assert!(matches!(restored.state(), BoundaryState::FailureReady(_)));
+}
+
+fn assert_behavior_change_follow_up_passes(selection: FollowUpScope) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let events = root.join("events.jsonl");
+    let (mut shell, identity) = gate_three_shell(root, &events);
+    std::fs::create_dir_all(root.join("src/greet")).unwrap();
+    std::fs::write(root.join("README.md"), "doc\n").unwrap();
+    std::fs::write(root.join("src/greet/main.py"), "print('old')\n").unwrap();
+    write_contract(
+        root,
+        &["README.md", "src/greet/main.py"],
+        "python3 verify_check.py",
+        Some("print('ok')\n"),
+    );
+
+    let directive = shell
+        .begin_directive_with_selection(
+            "src/greet/main.py の出力を変えてください。",
+            "run-001",
+            1,
+            Some(selection),
+        )
+        .unwrap()
+        .clone();
+    shell.confirm_directive(directive.hash()).unwrap();
+    let continuation = shell
+        .prepare_confirmed_continuation(root, &events, &identity, &directive)
+        .unwrap();
+
+    let closure_root = root.to_path_buf();
+    let closure_events = events.clone();
+    let output = shell
+        .dispatch_directive(&continuation, || {
+            std::fs::write(closure_root.join("src/greet/main.py"), "print('new')\n").unwrap();
+            emit_full_follow_up_stop(&closure_events);
+            Ok("modified".to_string())
+        })
+        .unwrap();
+    assert_eq!(output, "modified");
+    assert_eq!(
+        std::fs::read(root.join("src/greet/main.py")).unwrap(),
+        b"print('new')\n"
+    );
+
+    let recorded = event_lines(&events);
+    let verdict = event_position(&recorded, "follow_up_host_verdict");
+    let stopped = event_position(&recorded, "human_directive_continuation_stopped");
+    assert_eq!(recorded[verdict]["ok"], Value::Bool(true), "{recorded:?}");
+    assert_eq!(recorded[verdict]["verdict"], "passed");
+    assert_eq!(
+        recorded[verdict]["changed_files"],
+        json!(["src/greet/main.py"])
+    );
+    assert_eq!(recorded[verdict]["changed_file_count"], 1);
+    assert_eq!(recorded[verdict]["out_of_target_files"], json!([]));
+    assert_eq!(recorded[verdict]["out_of_target_count"], 0);
+    assert_eq!(recorded[stopped]["ok"], Value::Bool(true));
+
+    let (sheet, _) = sheet::generate_with_outcome(&identity, Some(&events), true).unwrap();
+    assert!(sheet.full, "{sheet:?}");
+    let session = commandagent::tui::boundary_shell::directive_session::load_for_target(
+        &root.join("boundary-sessions"),
+        "run-001",
+    )
+    .unwrap();
+    let result = session.session().rounds[0]
+        .result
+        .as_ref()
+        .expect("recorded result");
+    assert_eq!(result.verdict, "passed");
+    assert_eq!(result.stop_reason, "completed");
+
+    let mut restored =
+        BoundaryShell::new(root.join("boundary-confirmations"), Some(events.clone()));
+    restored.restore_latest_terminal().unwrap().unwrap();
+    assert!(matches!(
+        restored.state(),
+        BoundaryState::AcceptanceReady(_)
+    ));
+}
+
+#[test]
+fn behavior_change_follow_up_with_only_program_target_passes() {
+    assert_behavior_change_follow_up_passes(
+        FollowUpScope::only_these_files(vec!["src/greet/main.py".to_string()]).unwrap(),
+    );
+}
+
+#[test]
+fn behavior_change_follow_up_with_any_file_passes() {
+    assert_behavior_change_follow_up_passes(FollowUpScope::any_file());
 }
 
 #[test]
