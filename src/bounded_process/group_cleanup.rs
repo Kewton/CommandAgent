@@ -158,7 +158,8 @@ pub(super) fn group_has_live_member(pgid: i32) -> Option<bool> {
 /// only wait for their parents, so the unreaped zombie leader is excluded.
 /// macOS lists only the group's own pids with `proc_listpgrppids` (including
 /// the zombie leader), grows the buffer if it filled it, and checks each pid
-/// with `proc_pidinfo`.
+/// with `proc_pidinfo`. A pid that `proc_pidinfo` cannot read with `ESRCH`
+/// has exited and is skipped.
 #[cfg(target_os = "macos")]
 fn platform_group_has_live_member(pgid: i32) -> Option<bool> {
     use std::mem::size_of;
@@ -171,14 +172,24 @@ fn platform_group_has_live_member(pgid: i32) -> Option<bool> {
             .checked_mul(size_of::<i32>())
             .and_then(|bytes| i32::try_from(bytes).ok())?;
         let mut pids = vec![0_i32; capacity];
+        // SAFETY: `__error` returns this thread's writable errno slot.
+        unsafe {
+            *libc::__error() = 0;
+        }
         // SAFETY: `pids` holds `bytes` bytes and outlives the call.
         let listed = unsafe {
             libc::proc_listpgrppids(pgid as libc::pid_t, pids.as_mut_ptr().cast(), bytes)
         };
+        // SAFETY: `__error` returns this thread's errno slot for the call above.
+        let listed_errno = unsafe { *libc::__error() };
         if listed < 0 {
             return None;
         }
         let count = usize::try_from(listed).ok()?;
+        // `proc_listpgrppids` reports failure as 0 entries with errno set.
+        if count == 0 && listed_errno != 0 {
+            return None;
+        }
         if count >= capacity {
             if capacity >= MAX_CAPACITY {
                 return None;
@@ -190,11 +201,21 @@ fn platform_group_has_live_member(pgid: i32) -> Option<bool> {
             // SAFETY: an all-zero `proc_bsdinfo` is a valid value of this plain struct.
             let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
             let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+            // SAFETY: `__error` returns this thread's writable errno slot.
+            unsafe {
+                *libc::__error() = 0;
+            }
             // SAFETY: `info` is writable for `size` bytes and outlives the call.
             let read = unsafe {
                 libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
             };
+            // SAFETY: `__error` returns this thread's errno slot for the call above.
+            let read_errno = unsafe { *libc::__error() };
             if read != size {
+                if read_errno == libc::ESRCH {
+                    // The pid exited (a zombie leader returns 0 with ESRCH).
+                    continue;
+                }
                 return None;
             }
             if info.pbi_status != ZOMBIE && i32::try_from(info.pbi_pgid).ok() == Some(pgid) {

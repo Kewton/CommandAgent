@@ -2447,4 +2447,118 @@ mod tests {
         assert_eq!(output.stdout, b"ok");
         assert!(output.stderr.is_empty());
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zombie_only_group_before_reap_has_no_live_member() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exit 0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        wait_for_child_exit_without_reaping(&mut child, "zombie leader before reap");
+        let pgid = i32::try_from(child.id()).unwrap();
+
+        assert_eq!(
+            super::group_cleanup::group_has_live_member(pgid),
+            Some(false)
+        );
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_command_leaves_no_term_event() {
+        event_log::clear();
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf ok; exit 7")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = run_with_timeout(&mut command, Duration::from_secs(30)).unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert_eq!(output.status.unwrap().code(), Some(7));
+        assert_eq!(output.stdout, b"ok");
+        let events = event_log::snapshot();
+        assert!(
+            !events.iter().any(|event| event == "term"),
+            "ordinary command must not signal the group: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftover_descendant_exiting_on_term_is_not_sigkilled() {
+        event_log::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let ready_path = quote_test_path(&ready);
+        let script = format!(
+            "sh -c \"touch {ready_path}; exec sleep 30\" >/dev/null 2>&1 & while [ ! -e {ready_path} ]; do sleep 0.02; done; exit 0"
+        );
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+
+        let output = wait_with_timeout_and_options(
+            child,
+            Duration::from_secs(30),
+            || false,
+            || false,
+            BoundedProcessOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(output.kind, BoundedProcessOutcomeKind::Exited);
+        assert!(output.success(), "{output:?}");
+        let events = event_log::snapshot();
+        assert!(
+            !events.iter().any(|event| event == "kill"),
+            "descendant exited on TERM; SIGKILL must not be sent: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event == "term"),
+            "cleanup should have signalled the descendant: {events:?}"
+        );
+        assert_no_live_group_member(pid);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_group_gone_returns_after_sigkill_without_using_limit() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("exec sleep 30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = spawn_child(&mut command).unwrap();
+        let pid = child.id();
+        kill_process_group_and_child(&mut child);
+        let started = Instant::now();
+
+        super::group_cleanup::wait_for_group_gone(pid);
+
+        let elapsed = started.elapsed();
+        assert_no_live_group_member(pid);
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "wait_for_group_gone used its 500 ms limit: {elapsed:?}"
+        );
+        let _ = child.wait();
+    }
 }
