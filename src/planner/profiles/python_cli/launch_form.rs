@@ -7,6 +7,8 @@
 use std::path::Path;
 
 use crate::planner::profile::canonical_profile_name;
+use crate::planner::repair::RepairContext;
+use crate::planner::verify::VerificationReport;
 
 use super::program_location::{self, ProgramLocation};
 
@@ -225,6 +227,23 @@ pub(crate) fn console_scripts_for(root: &Path, location: &ProgramLocation) -> Ve
         }
     }
     scripts
+}
+
+pub(crate) fn append_guidance(
+    prompt: &mut String,
+    report: &VerificationReport,
+    context: &RepairContext,
+) {
+    let Some(guidance) = repair_guidance(
+        context.workspace_root.as_deref(),
+        context.profile.as_deref(),
+        context.overall_goal.as_deref(),
+        &report.profile_failures,
+    ) else {
+        return;
+    };
+    prompt.push_str("\n\n");
+    prompt.push_str(&guidance);
 }
 
 pub(crate) fn repair_guidance(
