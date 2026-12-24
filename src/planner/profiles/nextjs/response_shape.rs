@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::api_contract::{api_routes, route_matches, source_files};
+use super::api_contract::{api_routes, select_route, source_files};
 
 mod local_flow;
 mod syntax;
@@ -44,9 +44,7 @@ pub(super) fn failure(root: &Path) -> Option<String> {
             let Some((response, method, url, fetch_end)) = fetch_binding(&client, i) else {
                 continue;
             };
-            let Some((route_path, route_text)) =
-                routes.iter().find(|(p, _)| route_matches(p, &url))
-            else {
+            let Some((route_path, route_text)) = select_route(&routes, &url) else {
                 continue;
             };
             let Some(server) = Source::parse(route_text) else {

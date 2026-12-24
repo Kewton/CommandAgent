@@ -1,0 +1,29 @@
+case_id = "issue1549-api-route-precedence"
+source = "recorded trial 01a2a4ae contract-wiring invariant failed with api_contract_failure POST /api/todos/reset used by src/lib/client-store.ts is not exported by src/app/api/todos/[id]/route.ts; the static src/app/api/todos/reset/route.ts exports POST"
+required_paths = []
+verify_commands = []
+required_capabilities = []
+required_evidence = []
+required_obligations = []
+deferred_verify_requirements = []
+evidence_hint_tokens = []
+acceptance_passed = true
+primary_reason = "pass"
+
+[route_closure]
+include = []
+exclude = []
+
+[weak_evidence]
+contains = []
+
+[diagnostics]
+contains = []
+
+[compile]
+expect = "not_checked"
+
+[fixture_contains]
+src/lib/client-store.ts = ["fetch(\"/api/todos/reset\", { method: \"POST\" })"]
+src/app/api/todos/reset/route.ts = ["export async function POST"]
+src/app/api/todos/route.ts = ["export async function POST"]
